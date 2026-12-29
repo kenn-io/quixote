@@ -46,9 +46,10 @@ driver.
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
   planner runs cost-based join ordering, column pruning, and subquery scoping;
   see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
-- **Ask questions about time series in Sancho.** In this experimental language, a
-  row can use only what was known at its time. Quixote checks that before a
-  program runs; see the [introduction](https://quixote.sh/sancho/).
+- **Let agents query in Sancho.** This experimental language is for relational
+  queries and time series on the same tables as SQL. Quixote finds many mistakes
+  before a program runs, such as a row that uses what was not known at its time;
+  see the [introduction](https://quixote.sh/sancho/).
 - **Run the usual query operations.** Filters, computed columns, inner, outer,
   semi, anti and cross joins, grouped aggregates, window functions, set
   operations, sorting and top-K, with AVX2 and NEON versions of the inner loops.

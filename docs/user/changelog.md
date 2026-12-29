@@ -12,7 +12,7 @@ published to PyPI.
 
 <small>2026-12-29</small>
 
-Adds [Sancho](sancho/index.md), an experimental language for time series, and packages for Linux on ARM. SQL can work with
+Adds [Sancho](sancho/index.md), an experimental query language for agents, and packages for Linux on ARM. SQL can work with
 time zones, moving medians and vectors. Fixes `regexp_replace`, which ignored some of its options without an error.
 Tables in memory are read much faster with many threads, and queries with little memory fail less often. **The update matters
 most if you use `regexp_replace` with options, or run Quixote in a small container.**
@@ -130,16 +130,18 @@ These old forms are an error that says what to write, in C++ from the compiler:
   for the type of the result (#1087).
 - `contains(s, NULL)` is NULL and was an error (#1145).
 
-### Sancho, an experimental language for time series
+### Sancho, an experimental query language for agents
 
-[Sancho](sancho/index.md) is a small language for questions such as "what was the last quote before each trade?". A program says
-which columns are times and which name a series. Quixote checks it before it reads a row, and refuses it if a
-row would use something that [was not known at its time](sancho/time.md). Mistakes of that kind are easy to make in SQL and hard to
-see in the result.
+[Sancho](sancho/index.md) is a small language for relational queries and time series, on the same tables as SQL. Quixote checks a program
+before it reads a row: names, types, values that can be missing, and time. It refuses a program in which a row would use something that
+[was not known at its time](sancho/time.md). Mistakes of that kind are easy to make in SQL and hard to see in the result.
 
-- Look up the last quote before each trade, a row by its key, or a total over many rows of another table.
-- Make bars of any length, and look along the rows: the row before, the last 20 rows or the last 5 minutes.
-- Work with days, weeks and months of a time zone, with conditions, sorting and about 50 functions.
+- Filter, group, sort, look up a row by its key, and add up rows of another table. If you know SQL,
+  [these pairs of queries](sancho/from-sql.md) show how.
+- Find the last quote before each trade, make bars of any length, and look along the rows: the row before, the last 20 rows or the last
+  5 minutes.
+- Work with days, weeks and months of a time zone, and with about 50 functions.
+- Unions, joins that give several rows for one, and functions of your own are missing. Use SQL for these.
 - `session.sancho(program)` runs a program in Python, `Session::Sancho` in C++, and an option of a statement in ADBC. The answer is a
   query like any other. `session.check_sancho(program)` gives a mistake as data, with its place and the repair, before there are
   any rows.

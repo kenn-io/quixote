@@ -12,7 +12,8 @@ What they do not mention is refused, most often with a message that ends with `i
 ([list](#not-supported-yet)). For an introduction, read [Sancho](index.md). For the rule against later data and
 for days, read [Time and look-ahead](time.md).
 
-A complete program, and its result on the tables of the introduction:
+A complete program, and its result on the tables of
+[trades and quotes](time.md#trades-quotes-and-bars):
 
 ```sancho
 --8<-- "examples/sancho/costs.sancho"

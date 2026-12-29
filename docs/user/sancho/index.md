@@ -13,8 +13,7 @@ Sancho is a query language for agents and people, built for relational queries
 and time series on the same tables and engine as [SQL](../sql.md). A program is
 a list of tables: each table states what one row is and defines its columns
 from top to bottom. Before reading a row, Quixote checks column names, types,
-missing values, and time rules, and returns mistakes with their location and
-repair. If you already know SQL, start with
+missing values, and time rules, and says where a mistake is and how to repair it. If you already know SQL, start with
 [Sancho for SQL users](from-sql.md).
 
 ## Start with orders and customers
@@ -119,13 +118,12 @@ A table can read any table above it, and the last table is the result:
 
 ## Why not just SQL
 
-Quixote checks a Sancho program before it reads a single row and rejects
-mistakes that SQL either runs silently or catches late:
+Sancho refuses some mistakes that SQL runs without a word:
 
 - **Missing values in conditions.** Customer `4` (`Di`) has a missing
   `country`, so `country` is declared `text?`. In SQL,
-  `CASE WHEN country = 'US' THEN 'US' ELSE 'other' END` silently labels her
-  `'other'`. Sancho refuses the program and tells you how to fix it:
+  `CASE WHEN country = 'US' THEN 'US' ELSE 'other' END` silently labels this
+  customer `'other'`. Sancho refuses the program and tells you how to fix it:
 
 ```sancho
 --8<-- "examples/sancho/from_sql/mistake_missing_if.sancho"
@@ -139,16 +137,21 @@ mistakes that SQL either runs silently or catches late:
 
 </div>
 
-- **Misspelled names and wrong types.** Writing `amont` instead of `amount`
-  fails at check time and lists the available columns (`orders has id, amount`).
 - **No silent row multiplication.** A lookup (`customers[customer]`) finds at
-  most one row and fails if a key appears twice. It can never double an order's
-  amount by joining it to a table with multiple line items per order.
+  most one row. If the data have two rows for the key that it looks for, the
+  program ends with an error when it runs. It can never double an order's amount
+  by joining it to a table with several items per order.
+- **Nothing from the future.** In a table with a `time`, a row cannot use what was
+  not known yet. [More below](#time-series-and-look-ahead).
+
+SQL refuses misspelled names and types that do not go together as well. Sancho
+also gives such a mistake [as data](#find-mistakes-before-there-are-data), with its
+place and the repair, so an agent does not have to read it out of a message.
 
 ## Time series and look-ahead
 
-When an input declares `series` and `time`, Sancho adds point-in-time lookups
-(`last(quotes of sym through ts)`), time bars (`floor(ts, 5 min)`), rolling
+When an input declares a `time`, and a `series` such as the symbol of a trade,
+Sancho adds point-in-time lookups (`last(quotes of sym through ts)`), time bars (`floor(ts, 5 min)`), rolling
 windows (`prior`, `last 20 rows of`, `last 5 min of`), and calendar days across
 time zones. It also tracks when each derived row becomes known and refuses any
 query that reads future data unless you mark the column `hindsight`.
@@ -170,9 +173,9 @@ only reads: it never modifies a table or opens a file.
 
 ### Find mistakes before there are data
 
-`session.check_sancho(program)` returns mistakes as structured data with their
-line, columns, message, and repair hint, or an empty list. Empty table schemas
-are enough, so an editor or an agent can check a query before touching data:
+`session.check_sancho(program)` returns a mistake as data, with its line, columns,
+message, and repair hint, or an empty list. For now it gives only the first one.
+Empty tables are enough, so an editor or an agent can check a query before touching data:
 
 ```python
 --8<-- "examples/sancho/check.py"
@@ -184,9 +187,9 @@ are enough, so an editor or an agent can check a query before touching data:
 
 ## What is missing
 
-Sancho does not replace SQL. Today it does not support unions, joins that
-return several matches for one row, `median`, quantiles, `rank`, sessions, or
-user-defined functions. Both languages read the same tables in the same
+Sancho does not replace SQL. Today it has no unions, no joins that return several
+matches for one row, no sessions, and no functions of your own. `median`,
+quantiles, and `rank` are missing too. Both languages read the same tables in the same
 session, so you can use SQL wherever you need those.
 
 Next: [Sancho for SQL users](from-sql.md), [Time and look-ahead](time.md),

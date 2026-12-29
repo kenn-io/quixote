@@ -131,8 +131,8 @@ make it look ahead either: Sancho refuses -1.
 ## A bar is known when it is over
 
 A bar carries the time at which it begins, but its highest price is known only when it ends.
-Looking up bars with `through ts` lets a trade at 14:31:40 read the 14:30 bar, which includes
-trades from the next three minutes. Sancho refuses that before reading a row and gives the repair:
+Looking up bars with `through ts` would let a trade at 14:31:40 read the 14:30 bar, which includes
+the trades of the next three minutes. Sancho refuses that before reading a row and gives the repair:
 
 ```sancho
 --8<-- "examples/sancho/early_bar.sancho"

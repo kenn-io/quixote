@@ -67,8 +67,8 @@ order `10` has two rows in `items`.
 
 ## Choose columns and rows
 
-Declare the columns you read under `input`. In `each row of`, the table's `key`
-stays automatically; list other source columns with `keep`, filter with
+Declare the columns you read under `input`. In `each row of`, the table's `key`,
+`series`, and `time` stay automatically; list other source columns with `keep`, filter with
 `where`, and compute new columns with `=`. Use `from ... through ...` for an
 inclusive `BETWEEN` (and `after` or `before` to exclude an endpoint).
 
@@ -395,6 +395,48 @@ them. In SQL, `sum` over zero rows is `NULL`, so customer `4` (`Di`) needs
 --8<-- "examples/sancho/from_sql/08_correlated.txt"
 ```
 
+## Subqueries in WHERE
+
+There are no subqueries inside of an expression. A single value such as an average
+comes from a `one group of` table above, and `paid.average` reads its only row. For
+values that depend on the row, see [Correlated subqueries](#correlated-subqueries).
+
+<div class="qx-grid qx-rosetta" markdown>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**SQL**
+
+</div>
+
+```sql
+--8<-- "examples/sancho/from_sql/19_scalar_subquery.sql"
+```
+
+</div>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**Sancho**
+
+</div>
+
+```sancho
+--8<-- "examples/sancho/from_sql/19_scalar_subquery.sancho"
+```
+
+</div>
+
+</div>
+
+```text
+--8<-- "examples/sancho/from_sql/19_scalar_subquery.txt"
+```
+
 ## DISTINCT and COUNT(DISTINCT)
 
 `SELECT DISTINCT` is a group table with no extra lines, because the group keys
@@ -433,7 +475,8 @@ are kept automatically:
 </div>
 
 `COUNT(DISTINCT customer)` takes two tables in Sancho: deduplicate the pairs
-first, then count rows per group.
+first, then count per group. `count(customer)` leaves out a missing customer, as
+SQL does; `count()` would count it.
 
 <div class="qx-grid qx-rosetta" markdown>
 
@@ -474,7 +517,8 @@ first, then count rows per group.
 ## FILTER
 
 `where` inside an aggregate function chooses which rows enter that aggregate.
-`one group of orders` makes a single-row summary of the whole table.
+`one group of orders` makes a single-row summary of the whole table. If no row
+is left, `sum` is `0` in Sancho and `NULL` in SQL.
 
 <div class="qx-grid qx-rosetta" markdown>
 
@@ -512,7 +556,8 @@ first, then count rows per group.
 
 `within all` aggregates over the whole table without a `GROUP BY`. You can also
 put the total in a `one group of orders` table above and divide by
-`whole.total`.
+`whole.total`. If the table has a `time`, a total over all rows uses later data,
+and the column needs the mark [`hindsight`](time.md#look-at-what-came-later).
 
 <div class="qx-grid qx-rosetta" markdown>
 
@@ -670,6 +715,10 @@ Ordered windows in Sancho (`history of`, `prior`, `last n rows of`, `last 5 min
 of`) follow the table's `time` column. A date used as `time` needs a time zone
 (such as `date in "UTC"`), because Sancho tracks when each day ends.
 
+`history of` goes row by row, like `ROWS UNBOUNDED PRECEDING`. SQL's default frame
+is another one: `sum(x) OVER (ORDER BY day)` gives all rows of one day the same
+sum, with the later rows of that day in it.
+
 Write `last up to 2 rows of amount` to match SQL's partial window on the first
 row. Plain `last 20 rows of amount` returns `missing` until 20 rows exist, so a
 short window never looks like a full one. See [Time and look-ahead](time.md)
@@ -756,8 +805,9 @@ Sancho parameters are named, typed, and can carry defaults; pass overrides as
   falling into `else` for an unknown value hides mistakes. Ask `x is present`
   or `x is missing`, or fill the value with `x otherwise "unknown"`.
 - **A lookup never multiplies rows.** `customers[customer]` expects one row per
-  key and fails at run time if two rows share a key. Looking up columns cannot
-  silently duplicate orders or inflate a `sum`, as a SQL join can.
+  key. If the key that it looks for has two rows, the program ends with an error
+  when it runs. The check before cannot see that, because it reads no data. So a
+  lookup cannot silently duplicate orders or inflate a `sum`, as a SQL join can.
 - **Each table states what one row is.** `each row of`, `each group of ... by`,
   or `one group of` fixes the grain in the first line of the table.
 - **The last table is the result.** Programs read top to bottom instead of
@@ -765,8 +815,10 @@ Sancho parameters are named, typed, and can carry defaults; pass overrides as
 - **Names from above can be used below.** A column defined on line 3 can be
   used on line 4 and in `having`, without repeating the expression.
 - **`/` divides to a float, and `/ 0` is `missing`.** `7 / 2` is `3.5`.
-  Dividing by zero produces `missing` (so the output type has `?`) instead of
-  failing the query or producing infinity.
+  Dividing by zero gives `missing`, where SQL here gives infinity. So the type of
+  the result has a `?`, unless the divisor is a number in the program.
+- **The sum of nothing is `0`.** In SQL it is `NULL`. `mean`, `min`, and `max` of
+  nothing are `missing`, as in SQL.
 - **Missing equals missing in a key.** Just as `GROUP BY` puts missing values
   in one group, a lookup by key or series matches `missing` to `missing`, so
   you can look up that group again.
@@ -781,7 +833,8 @@ for SQL.
 
 A lookup by key finds at most one row, so you cannot join `orders` to `items`
 starting from `orders` when one order has several items. Instead, **start from
-the table with the many rows** (`each row of items`) and look the order up:
+the table with the many rows** (`each row of items`) and look the order up. Orders
+without items then do not appear:
 
 <div class="qx-grid qx-rosetta" markdown>
 
@@ -838,8 +891,9 @@ SELECT id, amount FROM orders_2026;
 ### Ranking (`rank`, `dense_rank`, `row_number`)
 
 For top-n filtering, use `first n rows for each ...` as shown above. Along a
-`time` column, `count(history of this)` numbers rows from 1. When you need the
-rank number itself or numbering in another order, keep SQL:
+`time` column, `count(history of this)` numbers rows from 1. For a small table,
+`place = 1 + count(orders as o where o.amount > amount)` gives the rank by amount.
+It compares every row with every other, so keep SQL for a large one:
 
 ```sql
 SELECT id, rank() OVER (ORDER BY amount DESC) AS place
@@ -849,26 +903,13 @@ FROM orders;
 ### Running total in an order that is not a time
 
 Window frames (`history of`, `prior`, `last n rows of`) require a `time`
-column. For a cumulative sum ordered by `id` or `amount`, keep SQL:
+column. For a small table, `so_far = sum((orders as o where o.id <= id).amount)`
+gives the sum up to this `id`, again by comparing every row with every other. For a
+large one, keep SQL:
 
 ```sql
 SELECT id, sum(amount) OVER (ORDER BY id) AS so_far
 FROM orders;
-```
-
-### Subqueries inside an expression
-
-Sancho does not allow inline `SELECT` subqueries inside `WHERE` or column
-expressions. For a whole-table scalar like `WHERE amount > (SELECT avg(amount)
-FROM orders)`, put `table avg_order: one group of orders` above and compare
-against `avg_order.avg_amount`. For correlated aggregates or existence checks,
-use `let mine = orders as o where ...` or `exists(...)`. For anything else,
-keep SQL:
-
-```sql
-SELECT id, amount
-FROM orders
-WHERE amount > (SELECT avg(amount) FROM orders WHERE status = 'paid');
 ```
 
 ## SQL to Sancho quick reference
@@ -888,17 +929,18 @@ WHERE amount > (SELECT avg(amount) FROM orders WHERE status = 'paid');
 | `ORDER BY a DESC, b` | `sort by a down, b` |
 | `LIMIT 10` | `first 10 rows` |
 | `SELECT DISTINCT k FROM t` | `table r: each group of t by k` |
-| `COUNT(DISTINCT x)` | group by `k, x` in one table, then `count()` in the next |
-| `sum(x) FILTER (WHERE c)` | `sum(x where c)` |
-| `LEFT JOIN u ON u.id = t.u_id` | `u[u_id].col` |
+| `COUNT(DISTINCT x)` | group by `k, x` in one table, then `count(x)` in the next |
+| `sum(x) FILTER (WHERE c)` | `sum(x where c)`, which is `0` for no rows |
+| `LEFT JOIN u ON u.id = t.u_id` | `u[u_id].col`, with `key id` in `u` |
 | `INNER JOIN u ON u.id = t.u_id` | `let r = u[u_id]` then `where r is present` |
 | `WITH cte AS (...)` | `table cte: ...` above |
 | `EXISTS (SELECT 1 FROM u WHERE ...)` | `exists(u as x where ...)` |
+| `x > (SELECT avg(x) FROM t)` | `table all_rows: one group of t` with `average = mean(x)`, then `x > all_rows.average` |
 | `sum(x) OVER ()` | `sum(x within all)` or `one group of` table |
 | `sum(x) OVER (PARTITION BY k)` | `sum(x within k)` |
 | `QUALIFY row_number() OVER (PARTITION BY k ORDER BY x DESC) <= n` | `sort by x down` then `first n rows for each k` |
 | `date_trunc('month', day)::DATE` | `floor(day, 1 month)` |
-| `sum(x) OVER (ORDER BY t)` | `sum(history of x)` (with `time t`) |
+| `sum(x) OVER (ORDER BY t ROWS UNBOUNDED PRECEDING)` | `sum(history of x)` (with `time t`) |
 | `lag(x) OVER (ORDER BY t)` | `prior(x)` (with `time t`) |
 | `avg(x) OVER (ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)` | `mean(last up to 2 rows of x)` (with `time t`) |
 | `?` / `$1` parameters | `parameter name : type = default` |

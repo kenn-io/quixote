@@ -6,4 +6,4 @@ table pairs: each group of orders
     by status, customer
 
 table result: each group of pairs by status
-  customers = count()
+  customers = count(customer)
