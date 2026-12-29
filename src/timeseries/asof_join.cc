@@ -14,7 +14,7 @@ class AsofJoin final : public SeriesProbe {
   AsofJoin(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
            size_t contexts, SeriesStepRows steps, SortStepRows sorts)
       : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
-        match_(*plan.asof), max_hints_(steps.hints), contexts_(contexts), sorts_(sorts),
+        match_(*plan.asof), max_hints_(steps.hints), contexts_(contexts), looked_up_(steps.looked_up), sorts_(sorts),
         share_(std::max<uint64_t>(budget_->state()->limit / 16 / contexts, 16 << 10)) {
     const auto left = plan.left.plan->schema.fields.size();
     for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
@@ -27,6 +27,9 @@ class AsofJoin final : public SeriesProbe {
   struct Hints final : Local {
     using Local::Local;
     std::optional<std::pmr::vector<uint32_t>> last;  // For each series, near the last position found in it.
+    // The matches of the range at hand, and how many of them earlier results have.
+    std::optional<std::pmr::vector<SeriesIndex::Row>> rows;
+    size_t given = 0;
   };
   std::shared_ptr<Local> MakeLocal() override {
     return std::allocate_shared<Hints>(ResourceAllocator<Hints>(resource_), resource_.get());
@@ -76,22 +79,15 @@ class AsofJoin final : public SeriesProbe {
   }
 
   Batch Compute(const Range& range, Local& local, const QueryState&) const override {
-    std::pmr::vector<uint32_t> positions(range.count, SeriesIndex::none, resource_.get());
     auto& hints = static_cast<Hints&>(local);
-    if (match_.forward) {
-      if (match_.strict) FindRows<true, true>(range, hints, positions);
-      else FindRows<true, false>(range, hints, positions);
-    } else {
-      if (match_.strict) FindRows<false, true>(range, hints, positions);
-      else FindRows<false, false>(range, hints, positions);
-    }
+    // The rest of a range has its matches already.
+    if (!right_out_.empty() && !hints.rows) Find(range, hints);
     const auto input = Columns(range.left);
     std::pmr::vector<Column> columns(resource_.get());
-    std::pmr::vector<SeriesIndex::Row> rows(resource_.get());
-    if (!right_out_.empty()) {
-      rows.resize(range.count);
-      index_->Locate(positions, rows);
-      if (weigh_) rows.resize(Fitting(rows));
+    std::span<const SeriesIndex::Row> rows;
+    if (hints.rows) {
+      rows = std::span(*hints.rows).subspan(hints.given);
+      if (weigh_) rows = rows.first(Fitting(rows));
     }
     const auto& fields = plan_.schema.fields;
     columns.reserve(fields.size());
@@ -104,7 +100,28 @@ class AsofJoin final : public SeriesProbe {
       }
       columns.push_back(index_->Gather(budget_, source - input.size(), rows));
     }
-    return MakeSinkBatch(budget_, plan_.schema, right_out_.empty() ? range.count : rows.size(), columns);
+    const auto count = right_out_.empty() ? range.count : rows.size();
+    auto batch = MakeSinkBatch(budget_, plan_.schema, count, columns);
+    hints.given += count;
+    if (count == range.count) {
+      hints.rows.reset();
+      hints.given = 0;
+    }
+    return batch;
+  }
+
+  void Find(const Range& range, Hints& hints) const {
+    if (looked_up_) *looked_up_ += range.count;
+    std::pmr::vector<uint32_t> positions(range.count, SeriesIndex::none, resource_.get());
+    if (match_.forward) {
+      if (match_.strict) FindRows<true, true>(range, hints, positions);
+      else FindRows<true, false>(range, hints, positions);
+    } else {
+      if (match_.strict) FindRows<false, true>(range, hints, positions);
+      else FindRows<false, false>(range, hints, positions);
+    }
+    hints.rows.emplace(range.count, resource_.get());
+    index_->Locate(positions, *hints.rows);
   }
 
   // Sets the position of the matching row for each row that has one.
@@ -138,6 +155,7 @@ class AsofJoin final : public SeriesProbe {
 
   const AsofMatch match_;
   const size_t max_hints_, contexts_;
+  std::atomic<size_t>* const looked_up_;
   const SortStepRows sorts_;
   const uint64_t share_;
   std::vector<size_t> right_out_;  // the right columns in the result

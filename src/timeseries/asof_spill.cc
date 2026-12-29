@@ -60,7 +60,8 @@ AsofSpill::AsofSpill(std::shared_ptr<BudgetResource> resource, std::shared_ptr<Q
   keys_schema_ = Pick(rows_schema_, keys_slots_);
   matched_schema_ = plan.schema;
   matched_schema_.fields.push_back(rows_schema_.fields[keys_ + 1]);
-  matched_schema_.fields.back().name = "number";
+  // Nobody sees these names, and those of the user could be the same as one of ours.
+  for (size_t c = 0; c < matched_schema_.fields.size(); ++c) matched_schema_.fields[c].name = "c" + std::to_string(c);
 
   // A right row comes before the left rows of its time, or after them if it may not match these.
   auto by_time = std::make_shared<BoundPlan>(BindInput(rows_schema_));

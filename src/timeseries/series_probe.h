@@ -11,6 +11,7 @@ struct SeriesStepRows {
   size_t hints = 65536;
   // Whether to act as if there were no memory for the index.
   bool spill = false;
+  std::atomic<size_t>* looked_up = nullptr;  // Counts the left rows for which an as-of join looks for a match.
 };
 inline thread_local SeriesStepRows series_step_rows;
 

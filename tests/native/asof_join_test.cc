@@ -395,8 +395,34 @@ void OneLongMatch() {
   const auto left = session.Sql("SELECT i AS n, i AS ts FROM generate_series(0, 2999) AS g(i)").Collect();
   const auto right = session.Sql("SELECT CASE WHEN i = 1000 THEN 500 ELSE 10000 + i END AS ts, CASE WHEN i = 1000 THEN repeat('r', 50000) ELSE 'r' END AS b "
                                  "FROM generate_series(0, 4999) AS g(i)").Collect();
+  std::atomic<size_t> looked_up{0};
+  detail::series_step_rows.looked_up = &looked_up;
   const auto got = Run(session.FromTable(left).AsofJoin(session.FromTable(right), {}, {}, "ts", "ts"), 4 << 20, *runtime);
-  CHECK(got && got->grows && got->rows.rows == 3000);
+  detail::series_step_rows = {};
+  // A result has one or two of the 2,500 rows with the long match, but nobody looks for that match again.
+  CHECK(got && got->grows && got->rows.rows == 3000 && looked_up == 3000);
+}
+
+// Columns of the user can have the names that the engine could use for its own.
+void NamesOfTheUser() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({2, 1, 1 << 30, directory.path});
+  const Session session(runtime, 256 << 20);
+  const auto left = session.Sql("SELECT i AS number, i AS c0, i % 3 AS c1, i * 2 AS c2, i AS place, i AS ts FROM generate_series(0, 99) AS g(i)").Collect();
+  const auto right = session.Sql("SELECT i AS c3, i AS c4, i % 3 AS c1, i AS time, i AS ts FROM generate_series(0, 99) AS g(i)").Collect();
+  std::vector<std::string> names;
+  detail::RowSums sums;
+  for (const bool spill : {false, true}) {
+    detail::series_step_rows.spill = spill;
+    const auto result = session.FromTable(left).AsofJoin(session.FromTable(right), {"c1"}, {"c1"}, "ts", "ts").Collect();
+    detail::series_step_rows = {};
+    std::vector<std::string> got;
+    for (const auto& field : result.schema().fields) got.push_back(field.name);
+    detail::RowSums rows;
+    for (const auto& batch : result.batches()) rows.Add(batch);
+    CHECK(rows.rows == 100 && (!spill || (got == names && rows.ordered == sums.ordered)));
+    names = got, sums = rows;
+  }
 }
 
 // Each match goes to many left rows, which together are far larger than the memory.
@@ -449,6 +475,7 @@ int main() {
   RUN(StopsEarlyOnDisk());
   RUN(NoMemoryForTheIndex());
   RUN(OneLongMatch());
+  RUN(NamesOfTheUser());
   RUN(LongMatches());
   RUN(Rejects());
 }
