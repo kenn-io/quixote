@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 
+from . import zones
+
 SECOND = 10**9
 START = datetime(2026, 1, 5, 14, 30, tzinfo=timezone.utc)  # Before all times of random_programs.py, which lie within 12 seconds.
 # How long after the moment a new row becomes known: directly after it, among the others, and much later. The tables have microseconds.
@@ -33,17 +35,25 @@ def a_moment(random) -> int:
     return ticks(START.isoformat()) + after + random.randrange(1, 32) * SECOND // 2 + random.choice([0, 0, 1000, 700 * 10**6])
 
 
-def changed(random, columns: dict[str, list], new_value, time: str, delay: int, moment: int) -> list[tuple]:
+def later_time(random, moment: int) -> str:
+    return written(moment + random.choice(LATER))
+
+
+def changed(random, table, delay: int, moment: int) -> list[tuple]:
     """The rows of a table in which only those are the same, and in the same order, that are known by `moment`. Some of the others are gone, some
-    have other values, and there are new ones. They stand anywhere between the first. `new_value` draws one for a column."""
-    names = list(columns)
-    rows = list(zip(*columns.values(), strict=True))
-    early = [ticks(row[names.index(time)]) + delay <= moment for row in rows]
+    have other values, and there are new ones. They stand anywhere between the first."""
+    names = list(table.values)
+    rows = list(zip(*table.values.values(), strict=True))
+    early = [table.known_at(row[names.index(table.time)]) + delay <= moment for row in rows]
     late = [row for row, stays in zip(rows, early, strict=True) if not stays]
     out = [row for row, stays in zip(rows, early, strict=True) if stays]
     for old in [*(row for row in late if random.random() < 0.7), *([None] * random.choice([0, 1, 3, 8]))]:
-        row = {name: old[i] if old and random.random() < 0.5 else new_value(name) for i, name in enumerate(names)}
-        row[time] = written(moment - delay + random.choice(LATER))
+        # With a delay of centuries that would be centuries ago, where a moment minus the delay does not fit into 64 bits.
+        time = table.later_time(max(moment - delay, table.since))
+        if time is None:
+            continue
+        row = {name: old[i] if old and random.random() < 0.5 else table.new_value(name) for i, name in enumerate(names)}
+        row[table.time] = time
         out.insert(random.randrange(len(out) + 1), tuple(row.values()))
     return out
 
@@ -52,7 +62,12 @@ def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay
     """The rows of a timed table that are known by `moment`, as texts, because NaN is not equal to itself. Without the columns that have the mark
     `hindsight`, unless they are asked for."""
     delay = core.get("delay", 0) if delay is None else delay
-    times = rows.column(core["time"]).cast(pa.int64()).to_pylist()
+    times = rows.column(core["time"])
+    if pa.types.is_date(times.type):  # A day counts from its end in its time zone.
+        zone = core["columns"][core["time"]]["type"].split('"')[1]
+        times = [zones.end(zone, day) for day in times.cast(pa.int32()).to_pylist()]
+    else:
+        times = times.cast(pa.int64()).to_pylist()
     columns = [map(repr, rows.column(i).to_pylist()) for i, column in enumerate(core["columns"]) if marked or not column.get("hindsight")]
     return [row for time, *row in zip(times, *columns, strict=True) if time + delay <= moment]
 

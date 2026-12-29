@@ -10,7 +10,7 @@ from .aggregates import Options, Step, aggregate
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
 from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
                     stretches, with_keys)
-from .values import (EPOCH, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
+from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
 
 
@@ -72,7 +72,8 @@ class Making:
     def __init__(self, program: Program, table: Table):
         self.program, self.table = program, table
         self.rows: list[Row] = []
-        self.along: dict[tuple[int, int], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
+        self.along: dict[tuple[int, int, bool], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
+        self.for_all_rows = False  # Whether something is computed for each row, also where nobody asks for it.
 
     # Section 4
 
@@ -93,7 +94,7 @@ class Making:
         if not table.sorted:
             rows = self.rows
         for name, e in table.equations:
-            self.look_along(e)
+            self.look_along_all(e)
             for row, value in [(row, self.value(e, row, {})) for row in rows]:
                 row.values[name] = value
         if not all(self.holds(e, row, {}) for e in table.expects for row in rows):
@@ -112,8 +113,13 @@ class Making:
             for part in e.parts:
                 self.keep(part)
             return
-        self.look_along(e)
+        self.look_along_all(e)
         self.rows = [row for row in self.rows if self.holds(e, row, {})]
+
+    def look_along_all(self, e: Expr) -> None:
+        self.for_all_rows = True
+        self.look_along(e)
+        self.for_all_rows = False
 
     def look_along(self, e: Expr) -> None:
         """Computes every aggregate for every row or group, and what windows look along. So an error in it counts, also where no row looks at it,
@@ -202,6 +208,13 @@ class Making:
 
     def value(self, e: Expr, row: Row, walked: dict):
         """The value of an expression for the current row and the walked rows of the aggregates around it."""
+        found = self.computed(e, row, walked)
+        # What nobody asks for can be about a row for which a condition around it is not true.
+        if found is None and not e.type.optional and not self.for_all_rows:
+            raise NeverMissing(f"`{e.op}` of the type {e.type} is missing in a row of {self.table.name}")
+        return found
+
+    def computed(self, e: Expr, row: Row, walked: dict):
         if e.op == "value":
             return e.info
         if e.op == "line":
@@ -210,9 +223,9 @@ class Making:
             whose, name = e.info
             return (row if whose == "own" else row.sources[whose] if isinstance(whose, int) else walked[whose]).values[name]
         if (e.op == "shift" or e.op == "aggregate" and e.info.walks) and not walked:
-            if (id(e), id(row)) not in self.along:
-                self.along[id(e), id(row)] = self.looked(e, row, walked)
-            return self.along[id(e), id(row)]
+            if (at := (id(e), id(row), self.for_all_rows)) not in self.along:
+                self.along[at] = self.looked(e, row, walked)
+            return self.along[at]
         if e.op in ("shift", "aggregate"):
             return self.looked(e, row, walked)
         if e.op == "at":

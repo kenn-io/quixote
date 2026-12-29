@@ -24,6 +24,10 @@ class Unsettled(Exception):
     """The language does not say what the last digits of a number are, so there is no one right answer."""
 
 
+class NeverMissing(Exception):
+    """A value is missing whose type says that it never is. So the checker has accepted a program that it does not understand."""
+
+
 class ProgramFails(Exception):
     """An error of section 6.6: the program ends without a result."""
 

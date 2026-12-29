@@ -38,8 +38,12 @@ Its last line counts how often the mark `hindsight` or the delay of a table hide
 the programs no longer reach the rule.
 
 A right rule and a wrong one look the same as long as nobody writes a program between them. So a quarter of the files, `early_or_late_*.test`, has
-values that are known in time, just in time, or not at all, and the checker refuses about two of three. **Whoever adds a rule breaks it once in a
+values that are known in time, just in time, or not at all, and the checker refuses about two of three. Another quarter, `days_*.test`, has days in
+some place as the time of a table, on data around the nights in which clocks change, a date comes back or never comes (`random_days.py`). **Whoever adds a rule breaks it once in a
 local build,** runs these programs in the size of the nightly job (`--files 300`), and adds the form that is missing if they do not notice.
+
+**No value is missing that never can be.** The checker says of each value whether it can be missing. The interpreter does not take its word: if
+a value is missing at any step although its type has no `?`, the second command stops, too.
 
 ## What is where
 

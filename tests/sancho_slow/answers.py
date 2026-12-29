@@ -9,9 +9,9 @@ import pyarrow as pa
 
 from .core import Aggregate, Expr, Lines, Members, Own, Pick, Rows, Table
 from .tables import Program
-from .values import ProgramFails, Type, Unsettled, fits, to_float
+from .values import NeverMissing, ProgramFails, Type, Unsettled, fits, to_float
 
-__all__ = ["ProgramFails", "Unsettled", "answer"]
+__all__ = ["NeverMissing", "ProgramFails", "Unsettled", "answer"]
 
 ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC"),
          "date": pa.date32(), "time_of_day": pa.time64("ns")}
