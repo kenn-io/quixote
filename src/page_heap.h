@@ -54,10 +54,12 @@ class PageHeap {
     // Zero leaves it to the caller to call Tick.
     std::chrono::milliseconds idle{2000};
   };
-  // A quarter of the limit and at most 8 GiB. An eighth saves half as much time, and half
-  // of the limit no more than a quarter. Zero, which is off, under the address sanitizer,
-  // which finds a use after free only while nobody reuses the memory, and the C++
-  // allocator sees to that.
+  // A quarter of the limit and at most 8 GiB. With less than about 16 MiB for each thread,
+  // blocks go back to the system all the time, and that costs more than it saves. So many
+  // threads with little memory would be faster with more. But then a process in a small
+  // container comes too close to its limit, because not all of its memory is counted. Zero,
+  // which is off, under the address sanitizer, which finds a use after free only while
+  // nobody reuses the memory, and the C++ allocator sees to that.
   static uint64_t DefaultCap(uint64_t memory_limit) noexcept;
   // Nothing if `cap` is too small for one block, or if this system or process cannot reserve
   // the address space or give back single pages. Everything then works without the heap.
