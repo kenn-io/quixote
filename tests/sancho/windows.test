@@ -311,9 +311,9 @@ input trades
   price : float?
 
 table result: each row of trades
-  x = (1 if prior(price > 11) else 2) if price is present else 3
+  x = prior(1 if price > 11 else 2) if price is present else 3
 ----
-line 7, column 13: this condition can be missing, and then neither side is right
+line 7, column 24: this condition can be missing, and then neither side is right
     write `(…) otherwise false`, or ask `is missing` first
 
 # What a window looks along is calculated for every row, also for the last one, which nobody looks back to.
