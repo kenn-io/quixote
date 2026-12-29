@@ -52,7 +52,9 @@ not load Python, Arrow C++, or Parquet libraries.
     uv run --no-project --python .venv/bin/python examples/adbc_dbc.py
     ```
 
-    Pass `autocommit=True`, because Quixote has no other mode. Without `dbc`, the
+    Pass `autocommit=True`, because Quixote has no other mode. The registry can
+    offer a new release later than PyPI, and then lacks some of what this guide
+    describes. `SELECT version()` tells which release you have. Without `dbc`, the
     driver of the Python package can be [found by name](#other-adbc-tools) too.
 
 `quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
@@ -74,7 +76,7 @@ This gives each query 16 MiB, a quarter. Read resolved values with
 | --- | --- | --- |
 | `quixote.cpu_threads` | threads | The hardware threads that the process may use, often two for each core |
 | `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
-| `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free |
+| `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free. [Less in a small container](python.md#runtimes-sessions-and-limits) |
 | `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit` |
 | `quixote.kept_memory_limit` | bytes | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
 
@@ -121,6 +123,35 @@ tables with `CREATE TABLE ... AS`. A statement that is not a query, such as
 `INSERT` or `CREATE TABLE`, reports a `Count` column with its affected row count.
 A `SELECT` that finds nothing keeps its own columns and has no rows.
 
+## Several open cursors
+
+A cursor with rows that you have not read keeps the memory limit of its query, by default
+a quarter of the database's memory. With three or four such cursors, the next query waits,
+even `SELECT 1`. It never begins and there is no message. In a program with one thread
+nothing can end that but Ctrl-C:
+
+```python
+connection = quixote.adbc.connect()
+cursors = []
+for number in range(5):
+    cursor = connection.cursor()
+    cursor.execute("SELECT * FROM range(1000000)")
+    cursor.fetchone()  # the other rows stay unread
+    cursors.append(cursor)  # the fourth or fifth execute() waits for ever
+```
+
+Read all rows, or close a cursor as soon as you have enough of them, as
+`with connection.cursor() as cursor:` does. If you need many at once, give each query
+less memory:
+
+```python
+quixote.adbc.connect(db_kwargs={"quixote.query_memory_limit": str(256 * 1024 * 1024)})
+```
+
+The limit is free again as soon as the query has produced its last row, even if you have
+not read it. Small results often get there at once, but do not count on it: 5,000 rows
+from a Parquet file with many small row groups can keep the limit too.
+
 ## Behavior
 
 - Each new database starts empty and lives in memory. `quixote.adbc.connect()`
@@ -165,8 +196,9 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
   which cancels the connection's running queries.
 - When you ingest or bind string views, binary views, fixed-size binary,
   float16, or dictionaries, Quixote stores them as strings, binary, float32, or
-  the dictionary's value type, also inside lists, structs and maps. Dictionaries
-  of nested values, list views and lists of a fixed size are not supported.
+  the dictionary's value type, also inside lists, structs and maps. Lists of a
+  [fixed size](semantics.md#fixed-size-lists) become lists. Dictionaries of nested
+  values and list views are not supported.
 - Partitioned results, Substrait plans, and statistics are not supported.
 
 ## C and C++

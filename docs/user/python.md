@@ -112,10 +112,11 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
   the stream even if you stop early. A query cannot read a stream of its own
   runtime: use the first query itself in the same session, or its `collect()`.
-  Each open stream keeps the memory limit of its query, a quarter of the runtime's
-  unless you set another one. So the fourth or fifth query, whether you stream or
-  collect it, waits until you close a stream. Do not open several and read only the
-  last one. If you need more at once, pass a smaller `memory_limit` to each.
+  A stream that you have not read to its end counts like a running query, also while
+  nothing reads it. After three or four of them the next query
+  [waits](#runtimes-sessions-and-limits), without a message, and in a program with one
+  thread for ever. Read each stream to its end or close it. If you need more at once,
+  give each a smaller limit: `query.stream(memory_limit="256 MiB")`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
@@ -132,7 +133,8 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
-  much of it is free at the moment does not matter
+  much of it is free at the moment does not matter. In a container below 480 MiB it is less,
+  because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
   all of it while they run, also while a stream waits
 
@@ -190,7 +192,7 @@ On Linux with memory pages of 4 KiB, the usual size, a runtime keeps some memory
 that its queries have freed, so that the next query need not ask the system for
 it. Queries that follow each other closely then run faster, above all with many
 threads. By default the runtime keeps up to a quarter of its `memory_limit` and
-at most 8 GiB. With a `memory_limit` below 8 GiB it keeps none.
+at most 8 GiB.
 
 The memory goes back to the system when a query or its result needs the room,
 after about two seconds without use, and when the runtime closes. The runtime
@@ -202,6 +204,14 @@ use and results hold, and no query fails or spills to disk because of it.
 ```python
 runtime = qe.Runtime(kept_memory_limit=0)
 ```
+
+Two values cost more than they seem to:
+
+- **A small limit makes queries slower than none.** Keep at least 32 MiB for each
+  thread. With 1 MiB for all of them, queries take more than half as long again.
+- **Zero can end the process in a small container.** The C library then holds back
+  some of what queries have freed, no limit counts that, and the system stops a
+  process that exceeds the memory of its container.
 
 The runtime reserves addresses for this memory, far more than it can ever use:
 16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.

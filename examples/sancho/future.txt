@@ -1,0 +1,2 @@
+Sancho error at line 12, column 20: this takes rows of 'quotes' that come later than the row itself
+    write `last(quotes of sym through ts)` for the last row up to its time

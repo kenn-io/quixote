@@ -1,0 +1,43 @@
+# Dates from 1900 to 2099 are computed in blocks of 256 rows, and others one by one. Here all rows of many blocks are others.
+statement ok
+CREATE TABLE far AS SELECT DATE '3000-01-01' + CAST(range AS INTEGER) AS d FROM range(3000)
+
+query
+SELECT count(*) AS n, count(DISTINCT CAST(d AS VARCHAR)) AS texts, min(CAST(d AS VARCHAR)) AS first, max(CAST(d AS VARCHAR)) AS last, max(strftime(d, '%d.%m.%Y')) AS late FROM far
+----
+n int64  texts int64  first utf8  last utf8   late utf8
+3000     3000         3000-01-01  3008-03-19  31.12.3007
+
+# So many days that their number needs more than 32 bits.
+statement ok
+CREATE TABLE moments AS SELECT CAST(TIMESTAMP '2000-02-29 01:02:03' AS TIMESTAMP_S) AS t FROM range(3)
+
+# DuckDB adds an interval in microseconds, which end in the year 294247.
+skipif duckdb
+query
+SELECT DISTINCT year(t + INTERVAL 11759222 YEAR) AS y, month(t + INTERVAL 11759222 YEAR) AS m, CAST(t + INTERVAL 11759222 YEAR AS VARCHAR) AS text FROM moments
+----
+y int64   m int64  text utf8
+11761222  2        11761222-02-28 01:02:03
+
+# The microseconds between two dates can be too many for 64 bits, because the dates are too far from 1970 or from each other.
+statement ok
+CREATE TABLE spans AS SELECT DATE '1970-01-01' - 100000000 + CAST(range AS INTEGER) AS early, DATE '1970-01-01' + 100000000 AS late, DATE '1970-01-01' + 500000000 AS last FROM range(3)
+
+query
+SELECT date_diff('second', early, last) AS seconds, date_diff('microsecond', DATE '1970-01-01', late) AS micros FROM spans ORDER BY seconds
+----
+seconds int64   micros int64
+51839999827200  8640000000000000000
+51839999913600  8640000000000000000
+51840000000000  8640000000000000000
+
+statement error Invalid
+SELECT date_diff('microsecond', early, late) AS x FROM spans
+----
+overflow
+
+statement error Invalid
+SELECT date_diff('microsecond', late, last) AS x FROM spans
+----
+overflow

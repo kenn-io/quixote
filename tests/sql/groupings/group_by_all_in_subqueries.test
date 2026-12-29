@@ -1,0 +1,191 @@
+# GROUP BY ALL inside of LATERAL or another subquery. An item that reads only the query around has one value for all rows
+# here, also if it is a subquery. So it is no key, and without another key there is one group, even without rows.
+
+statement ok
+CREATE TABLE o (id INTEGER)
+
+statement count 2
+INSERT INTO o VALUES (1), (2)
+
+# Only the first row of o has rows here.
+statement ok
+CREATE TABLE p (a INTEGER, b INTEGER)
+
+statement count 3
+INSERT INTO p VALUES (1, 5), (1, 5), (1, 6)
+
+statement ok
+CREATE TABLE x (a INTEGER, name VARCHAR)
+
+statement count 2
+INSERT INTO x VALUES (1, 'one'), (2, 'two')
+
+# The item reads only the query around.
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id
+----
+id int32  k utf8  n int64
+1         one     3
+2         two     0
+
+query
+SELECT o.id, l.k, l.n FROM o LEFT JOIN LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ON true ORDER BY o.id
+----
+id int32  k utf8  n int64
+1         one     3
+2         two     0
+
+query
+SELECT o.id, l.k, l.i, l.n FROM o, LATERAL (SELECT EXISTS (SELECT 1 FROM x WHERE x.a = o.id + 1) AS k, o.id + 1 AS i, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id
+----
+id int32  k boolean  i int64  n int64
+1         true       2        3
+2         false      3        0
+
+query
+SELECT o.id, (SELECT z.n FROM (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) z) AS n FROM o ORDER BY o.id
+----
+id int32  n int64
+1         3
+2         0
+
+query
+SELECT o.id FROM o WHERE EXISTS (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id), count(*) FROM p WHERE p.a = o.id GROUP BY ALL) ORDER BY o.id
+----
+id int32
+1
+2
+
+query
+SELECT o.id FROM o WHERE NOT EXISTS (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id), count(*) FROM p WHERE p.a = o.id GROUP BY ALL) ORDER BY o.id
+----
+id int32
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL HAVING count(*) = 0) l ORDER BY o.id
+----
+id int32  k utf8  n int64
+2         two     0
+
+# Two levels down.
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE EXISTS (SELECT 1 FROM x AS y WHERE y.a = x.a AND y.a = o.id)) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id
+----
+id int32  k utf8  n int64
+1         one     3
+2         two     0
+
+query
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM x AS y WHERE y.a = 2 AND EXISTS (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id AND y.a = 2), count(*) FROM p WHERE p.a = o.id GROUP BY ALL)) ORDER BY o.id
+----
+id int32
+1
+2
+
+# With a key of its own, a row of o without rows of p has no group.
+query
+SELECT o.id, l.b, l.k, l.n FROM o, LATERAL (SELECT p.b, (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.b
+----
+id int32  b int32  k utf8  n int64
+1         5        one     2
+1         6        one     1
+
+query
+SELECT o.id, l.b, l.k, l.n FROM o LEFT JOIN LATERAL (SELECT p.b, (SELECT max(x.name) FROM x WHERE x.a = o.id) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ON true ORDER BY o.id, l.b
+----
+id int32  b int32  k utf8  n int64
+1         5        one     2
+1         6        one     1
+2         NULL     NULL    NULL
+
+# An item that reads only the rows here is a key, and so is one that reads both. The answer is that of GROUP BY 1.
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = p.b - 4) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.k
+----
+id int32  k utf8  n int64
+1         one     2
+1         two     1
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = p.b - 4) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY 1) l ORDER BY o.id, l.k
+----
+id int32  k utf8  n int64
+1         one     2
+1         two     1
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id AND p.b = 5) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id AND p.b = 5) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY 1) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2
+
+# The FROM of the item reads the query around, and its WHERE may read the rows here.
+statement ok
+CREATE TABLE q (id INTEGER, l INTEGER[])
+
+statement count 2
+INSERT INTO q VALUES (1, [5, 6]), (2, [5])
+
+query
+SELECT q.id, l.k, l.n FROM q, LATERAL (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b)) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) l ORDER BY q.id
+----
+id int32  k int32  n int64
+1         6        3
+2         5        0
+
+query
+SELECT q.id, l.k, l.n FROM q, LATERAL (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) l ORDER BY q.id, l.k
+----
+id int32  k int32  n int64
+1         5        2
+1         6        1
+
+query
+SELECT q.id, (SELECT sum(z.k) FROM (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b) AS k, count(*) AS n FROM p WHERE p.a = q.id GROUP BY ALL) z)::BIGINT AS s FROM q ORDER BY q.id
+----
+id int32  s int64
+1         11
+2         NULL
+
+query
+SELECT q.id FROM q WHERE EXISTS (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b)), count(*) FROM p WHERE p.a = q.id GROUP BY ALL) ORDER BY q.id
+----
+id int32
+1
+2
+
+query
+SELECT q.id FROM q WHERE EXISTS (SELECT (SELECT max(u.b) FROM unnest(q.l) AS u(b) WHERE u.b = p.b), count(*) FROM p WHERE p.a = q.id GROUP BY ALL) ORDER BY q.id
+----
+id int32
+1
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(d.name) FROM (SELECT a AS b, name FROM x WHERE a = o.id) AS d WHERE b < 5) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id
+----
+id int32  k utf8  n int64
+1         one     3
+2         two     0
+
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(d.name) FROM (SELECT a AS b, name FROM x WHERE a = o.id) AS d WHERE d.b = p.b - 4) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2
+
+# This one reads the query around in its own WHERE, and the rows here only further in.
+query
+SELECT o.id, l.k, l.n FROM o, LATERAL (SELECT (SELECT max(x.name) FROM x WHERE x.a = o.id AND EXISTS (SELECT 1 FROM x AS y WHERE y.a = p.b - 4 AND y.a = x.a)) AS k, count(*) AS n FROM p WHERE p.a = o.id GROUP BY ALL) l ORDER BY o.id, l.n
+----
+id int32  k utf8  n int64
+1         NULL    1
+1         one     2

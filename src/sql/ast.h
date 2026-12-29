@@ -5,6 +5,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,16 +15,42 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/value.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::sql {
 
+class ViewText;
 struct Position {
-  size_t line = 1;
-  size_t column = 1;
+  uint32_t line = 1;
+  uint32_t column = 1;
+  const ViewText* view = nullptr;  // of which this is a place in the query, or else it is one in the statement
 };
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
+bool NamesPlace(const EngineError& error);  // Whether its message begins with a place.
+
+class StatementText final : public detail::SourceText {
+ public:
+  std::string Describe(uint64_t at, const std::string& message) const override;
+  void ReadAs(const std::string& name) const override;
+
+ private:
+  mutable std::mutex mutex_;
+  mutable std::string name_;  // that another statement has last read the query by
+};
+class ViewText final : public detail::SourceText {
+ public:
+  explicit ViewText(std::string name) : name_(std::move(name)) {}
+  std::string Describe(uint64_t at, const std::string& message) const override;
+  void ReadAs(const std::string&) const override {}
+
+ private:
+  const std::string name_;
+};
+// For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, and
+// expressions that nobody wrote have it.
+detail::Place PlaceOf(const StatementText& statement, Position pos);
 
 // The tallest expression tree the recursive binder accepts: 1000 chained operators,
 // DuckDB's default max_expression_depth, have height 1001.
@@ -43,8 +70,6 @@ void SetNesting(ExprAst& expr);
 void SetNesting(TableRefAst& table);
 void SetNesting(QueryAst& query);
 
-struct ExprAst;
-struct QueryAst;
 struct WindowAst;
 struct Relation;
 struct OnScope;
@@ -137,6 +162,21 @@ inline ExprList& ExprList::operator=(const ExprList&) = default;
 inline ExprList& ExprList::operator=(ExprList&&) noexcept = default;
 inline ExprList::~ExprList() {
   if (!empty()) ReleaseDeep();
+}
+
+// A node without its parts.
+inline ExprAst Node(ExprKind kind, Position pos, std::string text = {}) {
+  ExprAst out;
+  out.kind = kind;
+  out.pos = pos;
+  out.text = std::move(text);
+  return out;
+}
+// A column of the plan by its physical name, which is its text too.
+inline ExprAst PhysicalColumn(const std::string& physical, Position pos) {
+  auto out = Node(ExprKind::Column, pos, physical);
+  out.physical = physical;
+  return out;
 }
 
 struct OrderAst {
@@ -277,6 +317,47 @@ struct QueryAst {
   uint32_t nesting = 1;
   std::shared_ptr<const OnScope> on_scope;  // set only by the planner, for a subquery in ON
 };
+
+// Calls `visit` for each part of an expression, a table or a query that has parts itself: an ExprAst, a TableRefAst or a
+// QueryAst. None is left out, wherever it stands.
+template <class Visit>
+struct AstParts {
+  const Visit& visit;
+  void operator()(const ExprAst& expr) const { visit(expr); }
+  void operator()(const TableRefAst& table) const { visit(table); }
+  void operator()(const QueryAst& query) const { visit(query); }
+  void operator()(const OrderAst& order) const { visit(order.expr); }
+  void operator()(const SelectItemAst& item) const { visit(item.expr); }
+  void operator()(const NamedWindowAst& window) const { (*this)(window.spec); }
+  void operator()(const CteAst& cte) const { (*this)(cte.query); }
+  void operator()(const WindowAst& window) const {
+    All(window.partition_by, window.order_by);
+    if (window.frame) All(window.frame->start.offset, window.frame->end.offset);
+  }
+  void operator()(const SetOpAst& set) const { All(set.left, set.right); }
+  void operator()(const ValuesAst& values) const { (*this)(values.rows); }
+  void operator()(const SelectAst& select) const {
+    All(select.distinct_on, select.items, select.from, select.where, select.group_by, select.grouping_sets, select.having, select.windows,
+        select.qualify);
+  }
+  template <class T> void operator()(const std::vector<T>& parts) const { for (const auto& part : parts) (*this)(part); }
+  template <class T> void operator()(const std::shared_ptr<T>& part) const { if (part) (*this)(*part); }
+  template <class T> void operator()(const std::optional<T>& part) const { if (part) (*this)(*part); }
+  template <class... T> void All(const T&... parts) const { ((*this)(parts), ...); }
+};
+template <class Visit>
+void ForEachPartOf(const ExprAst& expr, const Visit& visit) {
+  AstParts<Visit>{visit}.All(expr.args, expr.filter, expr.window, expr.subquery);
+}
+template <class Visit>
+void ForEachPartOf(const TableRefAst& table, const Visit& visit) {
+  AstParts<Visit>{visit}.All(table.left, table.right, table.on, table.subquery, table.func_args, table.at);
+}
+template <class Visit>
+void ForEachPartOf(const QueryAst& query, const Visit& visit) {
+  AstParts<Visit>{visit}.All(query.ctes, query.order_by);
+  std::visit(AstParts<Visit>{visit}, query.body);
+}
 
 struct ExplainAst {
   Position pos{};
@@ -437,7 +518,8 @@ struct StatementAst {
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
 using HostAggregateNames = std::function<bool(const std::string&)>;
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr);
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr,
+                            const ViewText* view = nullptr);
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement

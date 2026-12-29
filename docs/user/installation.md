@@ -13,17 +13,16 @@ unrelated web framework uses the same import name.
 
 !!! note "This guide describes the `main` branch"
 
-    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
-    window frames and `asof_join`, for example, need a
-    [build from source](#python-from-source). See also the
-    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
+    The latest release, 0.6.0, cannot do all of it: [Sancho](sancho/index.md), for example,
+    needs a [build from source](#python-from-source). See also the
+    [guide of 0.6.0](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
 
 ## Python wheel
 
-Release 0.5.1 has wheels for CPython 3.11 through 3.14 on Linux x86-64
+Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
-The next release adds CPython 3.15. The wheel has no Python dependencies. Add
-`pyarrow` to run the examples, which pass PyArrow batches and tables.
+The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
+pass PyArrow batches and tables.
 
 === "uv"
 
@@ -51,8 +50,8 @@ commands.
 
 ## Python from source
 
-Requires `uv` and a C11/C++20 toolchain. Run these commands in a checkout of the
-repository:
+Requires `uv` and a C11/C++20 toolchain, for example GCC 11 or later on
+Linux. Run these commands in a checkout of the repository:
 
 ```sh
 git clone https://github.com/kenn-io/quixote.git
@@ -75,14 +74,16 @@ dbc install quixote
 ```
 
 Any ADBC driver manager can then load `quixote` without Python. See
-[ADBC](adbc.md) for examples. The Python wheel also includes the driver.
+[ADBC](adbc.md) for examples. The registry can offer a new release later than
+PyPI. `SELECT version()` tells which one you have. The Python wheel also
+includes the driver.
 
 ## C++20 SDK
 
-Requires CMake 3.28 or later, Ninja and a C++20 toolchain. Standalone SDKs are
-qualified for Linux and macOS. The Windows SDK is not yet qualified. The SDK
-installs static libraries, and its C++ ABI may change between revisions. Run
-these commands in a checkout of the repository:
+Requires CMake 3.28 or later, Ninja and a C++20 toolchain, for example GCC 11 or
+later on Linux. Standalone SDKs are qualified for Linux and macOS. The Windows
+SDK is not yet qualified. The SDK installs static libraries, and its C++ ABI may
+change between revisions. Run these commands in a checkout of the repository:
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -94,6 +95,10 @@ cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building
 `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python. The
 Parquet target bundles its codecs.
+
+On Linux, link your program with the GCC that built the SDK, or a newer one. A
+program that you build on a new system may not start on an older one: built on
+Ubuntu 24.04, it needs glibc 2.38 or newer.
 
 ### Optional CMake components
 

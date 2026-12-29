@@ -173,7 +173,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
   check({a, hidden}, {-1, 0, 1}, {301, 301, 301});
   check({a, nulls}, {0, 3, {}}, {301, 301, 301});
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The budget fits one range and the retained endpoints, but not all
   // 4096 groups. Only the last group survives HAVING.
   const auto path = dir.File("ordered_sum.vortex");
@@ -183,7 +182,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
       .Filter(Col("total").Greater(LitDecimal("4094.00")));
   const auto result = query.Collect({.memory_limit = 64 << 10, .max_contexts = 1});
   CHECK(Values(result, 1) == (std::vector<Cell>{409500}));
-#endif
 }
 
 void BatchesLargerThanMaxRows(const Session& s, const TempDir& dir) {
@@ -693,13 +691,13 @@ void PartialPushdown(const Session& s, const TempDir& dir) {
     (void)Scan(s, {a}, 2, std::nullopt, vx::Pushdown::Always).Filter(mixed).Collect();
   }, ErrorCode::NotImplemented, "Vortex cannot evaluate");
 
-  // An AND evaluates both arms, but separate filters run in order. Moving a
-  // later condition past checked arithmetic would hide the error on id 0.
+  // A division by zero counts only in a row that all conditions keep, whatever their order. Alone it fails.
   const auto positive = id.Greater(Lit(int64_t{0}));
   const auto checked = Lit(int64_t{4}).IntDivide(id).Greater(Lit(int64_t{1}));
   const auto scan = Scan(s, {a}, 2);
-  ExpectThrows([&] { (void)scan.Filter(positive.And(checked)).Collect(); }, ErrorCode::Invalid, "division by zero");
-  ExpectThrows([&] { (void)scan.Filter(checked).Filter(positive).Collect(); }, ErrorCode::Invalid, "division by zero");
+  CHECK(Int64s(scan.Filter(positive.And(checked)).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  CHECK(Int64s(scan.Filter(checked).Filter(positive).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  ExpectThrows([&] { (void)scan.Filter(checked).Collect(); }, ErrorCode::Invalid, "division by zero");
   const auto computed = scan.Filter(positive).Filter(checked).Select({id}).Collect({.profile = true});
   CHECK(Int64s(computed, 0) == (std::vector<Cell>{1, 2}));
   const auto profile = computed.profile();

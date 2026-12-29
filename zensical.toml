@@ -23,8 +23,13 @@ nav = [
     { "Vortex" = "vortex.md" },
     { "Profiling" = "profiling.md" },
   ]},
+  { "Sancho (experimental)" = [
+    { "Introduction" = "sancho/index.md" },
+    { "Sancho reference" = "sancho/reference.md" },
+  ]},
   { "Reference" = [
     { "Benchmarks" = "benchmarks.md" },
+    { "Benchmark details" = "benchmarks-details.md" },
     { "Semantics & Limits" = "semantics.md" },
     { "Changelog" = "changelog.md" },
   ]},
@@ -95,4 +100,5 @@ full_output = "llms-full.txt"
 [project.plugins.llmstxt.sections]
 Start = ["index.md", "installation.md", "contribute.md"]
 Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "vortex.md", "profiling.md"]
-Reference = ["benchmarks.md", "semantics.md", "changelog.md"]
+"Sancho, an experimental language for time series" = ["sancho/index.md", "sancho/reference.md"]
+Reference = ["benchmarks.md", "benchmarks-details.md", "semantics.md", "changelog.md"]

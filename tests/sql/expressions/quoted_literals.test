@@ -34,6 +34,25 @@ x decimal128(2, 1)
 1.5
 2.3
 
+# A division computes in DOUBLE, and so a divisor in quotes keeps its fraction. It was rounded to 3 once, and 300 did not fit.
+query
+SELECT i, i / '2.5' AS a, i::TINYINT / '300' AS b, i::DECIMAL(4, 2) / '0.125' AS c, sum(i) OVER () / '1.6' AS d FROM (VALUES (1), (3), (NULL)) v(i) ORDER BY i
+----
+i int64  a float64  b float64              c float64  d float64
+1        0.4        0.0033333333333333335  8.0        2.5
+3        1.2        0.01                   24.0       2.5
+NULL     NULL       NULL                   NULL       2.5
+
+# DuckDB wants a cast.
+skipif duckdb
+query
+SELECT i, '2.5' / i AS a FROM (VALUES (1), (4), (NULL)) v(i) ORDER BY i
+----
+i int64  a float64
+1        2.5
+4        0.625
+NULL     NULL
+
 # Beside a quotient of FLOAT it is a FLOAT, too.
 query
 SELECT f, f / '1' = '0.1' AS a, f = '0.1' AS b, f * '2' = '0.5' AS c FROM (SELECT x::FLOAT AS f FROM (VALUES (0.1), (0.25), (NULL)) v(x)) q ORDER BY f

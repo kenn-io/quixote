@@ -300,13 +300,21 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+A join on disk finishes one partition after the other, so its rows come out in
+another order. A plan can ask for the order of the left rows
+(`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
+gets its place as a number before it goes to disk, and `RestoredOrder` merges the
+partitions by it. The result then goes to disk once more, unless it fits into a
+small part of the memory. A grouping looks at the order too if it takes the first or
+last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
 its unspecified output order. A projection right before a limit is computed after
-it, for the rows that are left, so an error in another row is not reported. Python accepts nonnegative integers through
+it, for the rows that are left, so an error in another row is not reported. One before a
+sort with a limit is computed after both, except for the sort keys. Python accepts nonnegative integers through
 UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
 Zero validates the full bound plan but skips all preceding execution, source
 claims and data pulls. Downstream reductions still see empty input normally.
@@ -579,8 +587,7 @@ memory is kept. Instead K yields: before a thread uses the memory that it takes,
 enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
-K is also at most a quarter of R and at most 8 GiB by default. It is off where R
-is below 8 GiB, because keeping less than 2 GiB cost more than it saved.
+K is also at most a quarter of R and at most 8 GiB by default, however small R is.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory

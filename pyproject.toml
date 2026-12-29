@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "quixote-engine"
-version = "0.5.1"
+version = "0.6.0"
 description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -49,7 +49,10 @@ interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-man
            "tzdata==2026.6; sys_platform == 'win32'"]
 release = ["cibuildwheel==4.4.0", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
-docs = ["zensical==0.1.1"]
+docs = ["zensical==0.1.1", "quixote-sancho-lexer"]
+
+[tool.uv.sources]
+quixote-sancho-lexer = { path = "docs/sancho-lexer", editable = true }
 
 [tool.scikit-build]
 minimum-version = "1.1.1"
@@ -64,7 +67,6 @@ sdist.include = [
   "/CMakeLists.txt", "/CMakePresets.json", "/README.md", "/LICENSE", "/NOTICE",
   "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
-  "/benchmarks/group_index_probe.cc",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
   "/scripts/check_sql_tests.py",
   "/scripts/loaded_libraries.py",
@@ -72,14 +74,13 @@ sdist.include = [
   "/scripts/windows_wheels.py",
   "/scripts/wheel_manifest.py",
   "/scripts/release_bundle.py", "/docs/release-bundle.md",
-  "/zensical.toml", "/docs/user/**",
+  "/zensical.toml", "/docs/user/**", "/docs/sancho-lexer/**",
 ]
 sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 
 [tool.scikit-build.cmake.define]
 QUIXOTE_BUILD_PYTHON = true
 QUIXOTE_BUILD_PARQUET = true
-QUIXOTE_EXPERIMENTAL_ACERO_GROUPING = false
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]
@@ -95,6 +96,8 @@ cmake.args = ["-G", "Ninja"]
 cmake.define.CMAKE_C_COMPILER = "clang-cl"
 cmake.define.CMAKE_CXX_COMPILER = "clang-cl"
 cmake.define.CMAKE_LINKER_TYPE = "LLD"
+# Neither Windows nor Python brings msvcp140.dll, so the C++ runtime goes into the wheel.
+cmake.define.CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/tools"]

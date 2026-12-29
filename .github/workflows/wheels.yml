@@ -258,6 +258,28 @@ jobs:
             --sdist build/release/source/*.tar.gz \
             --output-dir build/release/candidates/windows "${args[@]}" \
             2>&1 | tee build/release/candidates/windows/build.log
+      - name: Use a wheel on a Windows without the Visual C++ Redistributable
+        # The runner has the DLLs of the Redistributable, and the machine of a user may not. Python and the
+        # packages are installed here, so the container needs no network.
+        if: runner.os == 'Windows'
+        run: |
+          bare=build/release/bare
+          mkdir -p "$bare"
+          python=$(uv python find --managed-python 3.14.11)
+          cp -rL "$(dirname "$(cygpath -u "$python")")" "$bare/python"
+          cp tests/wheel/bare_windows.py "$bare/"
+          uv export --frozen --only-group interop --no-emit-project --no-hashes --output-file "$bare/constraints.txt"
+          uv pip install --python "$python" --target "$bare/packages" --constraints "$bare/constraints.txt" \
+            build/release/candidates/windows/*-cp314-*.whl pyarrow adbc-driver-manager
+          # On some runners the Docker service is not running yet, or not at all.
+          powershell -Command "Start-Service docker; (Get-Service docker).WaitForStatus('Running', '00:02:00')"
+          for _ in $(seq 30); do docker info > /dev/null 2>&1 && break; sleep 2; done
+          docker info --format 'Docker {{.ServerVersion}} runs {{.OSType}} containers'
+          image=mcr.microsoft.com/windows/servercore:ltsc2025
+          docker pull --quiet "$image"
+          MSYS_NO_PATHCONV=1 docker run --rm --env 'PYTHONPATH=C:\bare\packages' \
+            --volume "$(cygpath -w "$PWD/$bare"):C:\bare" "$image" \
+            'C:\bare\python\python.exe' 'C:\bare\bare_windows.py'
       - name: Run the ADBC validation suite against a candidate wheel's driver
         env:
           PLATFORM: ${{ matrix.platform }}

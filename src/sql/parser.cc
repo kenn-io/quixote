@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
 #include "cast_text.h"
+#include "made_once.h"
 #include "parquet/compression.h"
 #include "stack_guard.h"
 #include "sql/catalog.h"
@@ -56,10 +57,10 @@ bool IsIdentChar(unsigned char c) {
   return std::isalnum(c) || c == '_' || c == '$';
 }
 
-std::vector<Token> Tokenize(std::string_view input) {
+std::vector<Token> Tokenize(std::string_view input, const ViewText* view = nullptr) {
   std::vector<Token> tokens;
   size_t i = 0;
-  size_t line = 1, col = 1;
+  uint32_t line = 1, col = 1;
   auto advance = [&]() {
     if (input[i] == '\n') { ++line; col = 1; } else { ++col; }
     ++i;
@@ -72,7 +73,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       continue;
     }
     if (c == '/' && i + 1 < input.size() && input[i + 1] == '*') {
-      const Position start{line, col};
+      const Position start{line, col, view};
       int depth = 1;
       advance(); advance();
       while (i < input.size() && depth > 0) {
@@ -87,7 +88,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       if (depth > 0) Fail(start, "unterminated block comment");
       continue;
     }
-    const Position pos{line, col};
+    const Position pos{line, col, view};
     const size_t start = i;
     if (c == '\'') {
       advance();
@@ -224,7 +225,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     Fail(pos, std::string("unexpected character: '") + static_cast<char>(c) + "'");
   }
-  tokens.push_back({TokKind::Eof, {}, {}, {line, col}, input.size(), input.size()});
+  tokens.push_back({TokKind::Eof, {}, {}, {line, col, view}, input.size(), input.size()});
   return tokens;
 }
 
@@ -301,6 +302,11 @@ class Parser {
     if (++links > kMaxChainLength) Fail(p, "SQL expression chain exceeds the depth limit");
   }
 
+  // Gives a node its operands, which completes it.
+  void Finish(ExprAst& e, auto&&... operands) {
+    SetArgs(e, std::forward<decltype(operands)>(operands)...);
+    FinalizeExpr(e);
+  }
   void FinalizeExpr(ExprAst& e, uint32_t extra = 0) {
     uint32_t child = 0;
     for (const auto& a : e.args) child = std::max(child, a.ast_depth);
@@ -398,13 +404,13 @@ class Parser {
   }
 
   static bool IsAliasStopKeyword(std::string_view kw) {
-    static const std::unordered_set<std::string_view> stops = {
+    const auto& stops = detail::MadeOnce([] { return std::unordered_set<std::string_view>{
         "select", "from", "where", "group", "having", "order", "limit", "offset", "fetch",
         "union", "intersect", "except", "join", "inner", "left", "right", "full",
         "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
         "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
         "asc", "desc", "nulls", "over", "filter", "to", "format",
-    };
+    }; });
     return stops.count(kw) > 0;
   }
 
@@ -457,9 +463,10 @@ class Parser {
   }
 
   // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
-  std::string ParseArgumentName() {
+  // With `equals`, also over `name =`, as DuckDB writes it. Elsewhere that compares.
+  std::string ParseArgumentName(bool equals = false) {
     if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
-    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1) && !(equals && AtSym("=", 1))) return {};
     auto name = Advance().text;
     Advance();
     return name;
@@ -821,9 +828,7 @@ class Parser {
       from->kind = TableRefKind::TableFunc;
       from->pos = p;
       from->name = "read_parquet";
-      ExprAst arg;
-      arg.kind = ExprKind::String;
-      arg.pos = p;
+      auto arg = Node(ExprKind::String, p);
       arg.text = Advance().text;
       from->func_args.push_back(std::move(arg));
       SelectAst sel;
@@ -1008,9 +1013,7 @@ class Parser {
     };
     if (MatchKw("exclude")) {
       parse_list([&]() {
-        ExprAst col;
-        col.kind = ExprKind::Column;
-        col.pos = Peek().pos;
+        auto col = Node(ExprKind::Column, Peek().pos);
         col.text = ParseIdent();
         if (MatchSym(".")) {
           col.qualifier = std::move(col.text);
@@ -1240,13 +1243,7 @@ class Parser {
       if (AtSym(")")) Fail(p, "GROUPING SETS requires at least one grouping set");
       std::vector<std::vector<ExprAst>> out;
       do {
-        if ((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) {
-          auto child = ParseGroupingElement(has_sets);
-          if (out.size() + child.size() > kMaxGroupingSets) {
-            Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
-          }
-          for (auto& s : child) out.push_back(std::move(s));
-        } else if (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2)) {
+        if (((AtKw("rollup") || AtKw("cube")) && AtSym("(", 1)) || (AtKw("grouping") && AtKw("sets", 1) && AtSym("(", 2))) {
           auto child = ParseGroupingElement(has_sets);
           if (out.size() + child.size() > kMaxGroupingSets) {
             Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
@@ -1522,9 +1519,7 @@ class Parser {
       ref->kind = TableRefKind::TableFunc;
       ref->pos = p;
       ref->name = "read_parquet";
-      ExprAst arg;
-      arg.kind = ExprKind::String;
-      arg.pos = p;
+      auto arg = Node(ExprKind::String, p);
       arg.text = Advance().text;
       ref->func_args.push_back(std::move(arg));
       ref->alias = ParseOptionalTableAlias();
@@ -1547,7 +1542,7 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto pos = Peek().pos;
-          if (auto name = ParseArgumentName(); !name.empty()) {
+          if (auto name = ParseArgumentName(ref->name == "read_parquet"); !name.empty()) {
             ref->arg_names.resize(ref->func_args.size());
             ref->arg_names.push_back({std::move(name), pos});
           } else if (!ref->arg_names.empty()) {
@@ -1562,9 +1557,7 @@ class Parser {
       const bool numbered = AtKw("with") && AtKw("ordinality", 1);
       if ((ref->name == "range" || ref->name == "generate_series") && ref->arg_names.empty() && (numbered || std::ranges::any_of(ref->func_args, reads))) {
         // FROM t, range(t.n) is FROM t, unnest(range(t.n)). Without columns it is a table of its own, except to number it.
-        ExprAst list;
-        list.kind = ExprKind::Call;
-        list.pos = p;
+        auto list = Node(ExprKind::Call, p);
         list.text = "__" + ref->name;  // Here a step of zero is an error, see BindSeriesList.
         list.args = std::move(ref->func_args);
         FinalizeExpr(list);
@@ -1623,10 +1616,10 @@ class Parser {
   // Whether token k is an operator or starts a join or alias, so that the word before it
   // is a column or table called "from" or "table".
   bool AtContinuation(size_t k) const {
-    static const std::unordered_set<std::string_view> words = {
+    const auto& words = detail::MadeOnce([] { return std::unordered_set<std::string_view>{
         "and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "between", "similar", "as",
         "join", "inner", "left", "right", "full", "cross", "semi", "anti", "natural",
-    };
+    }; });
     return Peek(k).kind == TokKind::Ident && words.count(Peek(k).folded) > 0;
   }
 
@@ -1681,30 +1674,18 @@ class Parser {
 
   // value IN list, where the list does not stand in parentheses.
   QUIXOTE_OWN_FRAME ExprAst InListValue(ExprAst value, ExprAst list, bool negated, Position p) {
-    ExprAst in;
-    in.kind = ExprKind::Call;
-    in.pos = p;
-    in.text = "__in_list";
-    SetArgs(in, std::move(list), std::move(value));
-    FinalizeExpr(in);
+    auto in = Node(ExprKind::Call, p, "__in_list");
+    Finish(in, std::move(list), std::move(value));
     if (!negated) return in;
-    ExprAst out;
-    out.kind = ExprKind::Unary;
-    out.pos = p;
-    out.text = "not";
-    SetArgs(out, std::move(in));
-    FinalizeExpr(out);
+    auto out = Node(ExprKind::Unary, p, "not");
+    Finish(out, std::move(in));
     return out;
   }
   // value op ANY(list) or value op ALL(list).
   QUIXOTE_OWN_FRAME ExprAst CompareWithList(ExprAst value, std::string op, bool all, ExprAst list, Position p) {
-    ExprAst compare;
-    compare.kind = ExprKind::Call;
-    compare.pos = p;
-    compare.text = all ? "__compare_all" : "__compare_any";
+    auto compare = Node(ExprKind::Call, p, all ? "__compare_all" : "__compare_any");
     compare.extra = std::move(op);
-    SetArgs(compare, std::move(list), std::move(value));
-    FinalizeExpr(compare);
+    Finish(compare, std::move(list), std::move(value));
     return compare;
   }
 
@@ -1716,6 +1697,8 @@ class Parser {
       for (size_t i = 0; i < lhs.args.size(); ++i) {
         terms.push_back(ExpandTupleEquality(std::move(lhs.args[i]), std::move(rhs.args[i]), p));
       }
+      // Always in halves. CombineTerms() chains a few terms, which adds a level for each of them to a first value that
+      // may be deep already.
       auto build = [&](auto& self, size_t lo, size_t hi) -> ExprAst {
         if (lo + 1 == hi) return std::move(terms[lo]);
         const size_t mid = lo + (hi - lo) / 2;
@@ -1729,12 +1712,8 @@ class Parser {
       };
       return build(build, 0, terms.size());
     }
-    ExprAst eq;
-    eq.kind = ExprKind::Binary;
-    eq.pos = p;
-    eq.text = "=";
-    SetArgs(eq, std::move(lhs), std::move(rhs));
-    FinalizeExpr(eq);
+    auto eq = Node(ExprKind::Binary, p, "=");
+    Finish(eq, std::move(lhs), std::move(rhs));
     return eq;
   }
 
@@ -1757,12 +1736,8 @@ class Parser {
         more.push_back(std::move(right));
         continue;
       }
-      ExprAst e;
-      e.kind = ExprKind::Binary;
-      e.pos = p;
-      e.text = op;
-      SetArgs(e, std::move(left), std::move(right));
-      FinalizeExpr(e);
+      auto e = Node(ExprKind::Binary, p, op);
+      Finish(e, std::move(left), std::move(right));
       left = std::move(e);
     }
     if (!more.empty()) left = CombineTerms(op, std::move(more));
@@ -1785,12 +1760,8 @@ class Parser {
         DepthGuard guard(depth_, p);
         operand = ParseNot();
       }
-      ExprAst e;
-      e.kind = ExprKind::Unary;
-      e.pos = p;
-      e.text = "not";
-      SetArgs(e, std::move(operand));
-      FinalizeExpr(e);
+      auto e = Node(ExprKind::Unary, p, "not");
+      Finish(e, std::move(operand));
       return e;
     }
     return ParseComparison();
@@ -1804,52 +1775,40 @@ class Parser {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       if (MatchKw("isnull") || MatchKw("notnull")) {
-        ExprAst e;
-        e.kind = ExprKind::IsNull;
-        e.pos = p;
+        auto e = Node(ExprKind::IsNull, p);
         e.flag = tokens_[pos_ - 1].folded == "notnull";
-        SetArgs(e, std::move(left));
-        FinalizeExpr(e);
+        Finish(e, std::move(left));
         left = std::move(e);
         continue;
       }
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
-        if (MatchKw("null")) {
-          ExprAst e;
-          e.kind = ExprKind::IsNull;
-          e.pos = p;
+        // A condition that is neither true nor false is null.
+        if (MatchKw("null") || MatchKw("unknown")) {
+          auto e = Node(ExprKind::IsNull, p);
           e.flag = neg;
-          SetArgs(e, std::move(left));
-          FinalizeExpr(e);
+          Finish(e, std::move(left));
           left = std::move(e);
           continue;
         }
         if (MatchKw("true") || MatchKw("false")) {
           const bool expected = tokens_[pos_ - 1].folded == "true";
-          ExprAst e;
-          e.kind = ExprKind::IsBool;
-          e.pos = p;
+          auto e = Node(ExprKind::IsBool, p);
           e.flag = neg;
           e.flag2 = expected;
-          SetArgs(e, std::move(left));
-          FinalizeExpr(e);
+          Finish(e, std::move(left));
           left = std::move(e);
           continue;
         }
         if (MatchKw("distinct")) {
           ExpectKw("from");
-          ExprAst e;
-          e.kind = ExprKind::Binary;
-          e.pos = p;
-          e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
+          auto e = Node(ExprKind::Binary, p, neg ? "is_not_distinct_from" : "is_distinct_from");
           // The right side takes a comparison with it: a IS DISTINCT FROM (b = c).
-          SetArgs(e, std::move(left), ParseComparison(true));
-          FinalizeExpr(e);
+          Finish(e, std::move(left), ParseComparison(true));
           left = std::move(e);
           continue;
         }
-        Fail(Peek().pos, "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS");
+        Fail(Peek().pos, "expected NULL, UNKNOWN, TRUE, FALSE, or DISTINCT FROM after IS");
       }
 
       const bool negated = AtKw("not") &&
@@ -1861,13 +1820,10 @@ class Parser {
         auto low = ParsePattern();
         ExpectKw("and");
         auto high = ParsePattern();
-        ExprAst e;
-        e.kind = ExprKind::Between;
-        e.pos = p;
+        auto e = Node(ExprKind::Between, p);
         e.flag = negated;
         e.flag2 = sym;
-        SetArgs(e, std::move(left), std::move(low), std::move(high));
-        FinalizeExpr(e);
+        Finish(e, std::move(left), std::move(low), std::move(high));
         left = std::move(e);
         continue;
       }
@@ -1879,14 +1835,11 @@ class Parser {
           if (Peek().kind != TokKind::String) Fail(Peek().pos, "ESCAPE requires a string literal");
           esc = Advance().text;
         }
-        ExprAst e;
-        e.kind = ExprKind::Like;
-        e.pos = p;
+        auto e = Node(ExprKind::Like, p);
         e.flag = negated;
         e.flag2 = ilike;
         e.extra = std::move(esc);
-        SetArgs(e, std::move(left), std::move(pat));
-        FinalizeExpr(e);
+        Finish(e, std::move(left), std::move(pat));
         left = std::move(e);
         continue;
       }
@@ -1899,18 +1852,14 @@ class Parser {
         if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
           auto sub = std::make_shared<QueryAst>(ParseQuery());
           ExpectSym(")");
-          ExprAst e;
-          e.kind = ExprKind::InSubquery;
-          e.pos = p;
+          auto e = Node(ExprKind::InSubquery, p);
           e.flag = negated;
           SetArgs(e, std::move(left));
           e.subquery = std::move(sub);
           FinalizeExpr(e);
           left = std::move(e);
         } else {
-          ExprAst e;
-          e.kind = ExprKind::InList;
-          e.pos = p;
+          auto e = Node(ExprKind::InList, p);
           e.flag = negated;
           e.args.push_back(std::move(left));
           if (!AtSym(")")) {
@@ -1932,10 +1881,7 @@ class Parser {
           if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
             auto sub = std::make_shared<QueryAst>(ParseQuery());
             ExpectSym(")");
-            ExprAst e;
-            e.kind = ExprKind::QuantifiedSubquery;
-            e.pos = p;
-            e.text = std::move(op);
+            auto e = Node(ExprKind::QuantifiedSubquery, p, std::move(op));
             e.flag = is_all;
             SetArgs(e, std::move(left));
             e.subquery = std::move(sub);
@@ -1955,23 +1901,15 @@ class Parser {
             left.args.size() == rhs.args.size() && !left.args.empty()) {
           ExprAst conj = ExpandTupleEquality(std::move(left), std::move(rhs), p);
           if (op == "!=") {
-            ExprAst neg_ast;
-            neg_ast.kind = ExprKind::Unary;
-            neg_ast.pos = p;
-            neg_ast.text = "not";
-            SetArgs(neg_ast, std::move(conj));
-            FinalizeExpr(neg_ast);
+            auto neg_ast = Node(ExprKind::Unary, p, "not");
+            Finish(neg_ast, std::move(conj));
             conj = std::move(neg_ast);
           }
           left = std::move(conj);
           continue;
         }
-        ExprAst e;
-        e.kind = ExprKind::Binary;
-        e.pos = p;
-        e.text = std::move(op);
-        SetArgs(e, std::move(left), std::move(rhs));
-        FinalizeExpr(e);
+        auto e = Node(ExprKind::Binary, p, std::move(op));
+        Finish(e, std::move(left), std::move(rhs));
         left = std::move(e);
         continue;
       }
@@ -1996,23 +1934,15 @@ class Parser {
         if (MatchKw("escape")) {
           Fail(ep, "ESCAPE is not supported with SIMILAR TO", ErrorCode::NotImplemented);
         }
-        ExprAst e;
-        e.kind = ExprKind::Binary;
-        e.pos = p;
-        e.text = negated ? "not_similar_to" : "similar_to";
-        SetArgs(e, std::move(left), std::move(pat));
-        FinalizeExpr(e);
+        auto e = Node(ExprKind::Binary, p, negated ? "not_similar_to" : "similar_to");
+        Finish(e, std::move(left), std::move(pat));
         left = std::move(e);
         continue;
       }
       if (AtSym("~") || AtSym("!~") || AtSym("~*") || AtSym("!~*")) {
         std::string op = Advance().text;
-        ExprAst e;
-        e.kind = ExprKind::Binary;
-        e.pos = p;
-        e.text = std::move(op);
-        SetArgs(e, std::move(left), ParseConcat());
-        FinalizeExpr(e);
+        auto e = Node(ExprKind::Binary, p, std::move(op));
+        Finish(e, std::move(left), ParseConcat());
         left = std::move(e);
         continue;
       }
@@ -2024,12 +1954,8 @@ class Parser {
   // Parses an operator and its right side, and makes left the result.
   QUIXOTE_OWN_FRAME void ParseOperation(ExprAst& left, ExprAst (Parser::*right)()) {
     const auto& token = Advance();
-    ExprAst e;
-    e.kind = ExprKind::Binary;
-    e.pos = token.pos;
-    e.text = token.text == "**" ? "^" : token.text;
-    SetArgs(e, std::move(left), (this->*right)());
-    FinalizeExpr(e);
+    auto e = Node(ExprKind::Binary, token.pos, token.text == "**" ? "^" : token.text);
+    Finish(e, std::move(left), (this->*right)());
     left = std::move(e);
   }
 
@@ -2079,12 +2005,8 @@ class Parser {
       for (auto& part : right.args) left = AddTerm(std::move(left), op, std::move(part), p);
       return left;
     }
-    ExprAst e;
-    e.kind = ExprKind::Binary;
-    e.pos = p;
-    e.text = std::move(op);
-    SetArgs(e, std::move(left), std::move(right));
-    FinalizeExpr(e);
+    auto e = Node(ExprKind::Binary, p, std::move(op));
+    Finish(e, std::move(left), std::move(right));
     return e;
   }
 
@@ -2113,12 +2035,8 @@ class Parser {
       const Position p = Advance().pos;
       DepthGuard guard(depth_, p);
       auto arg = ParseAdd();
-      ExprAst e;
-      e.kind = ExprKind::Unary;
-      e.pos = p;
-      e.text = "~";
-      SetArgs(e, std::move(arg));
-      FinalizeExpr(e);
+      auto e = Node(ExprKind::Unary, p, "~");
+      Finish(e, std::move(arg));
       return e;
     }
     if (AtSym("+") || AtSym("-")) {
@@ -2127,12 +2045,8 @@ class Parser {
       DepthGuard guard(depth_, p);
       auto arg = ParseUnary();
       if (op == "+") return arg;
-      ExprAst e;
-      e.kind = ExprKind::Unary;
-      e.pos = p;
-      e.text = "-";
-      SetArgs(e, std::move(arg));
-      FinalizeExpr(e);
+      auto e = Node(ExprKind::Unary, p, "-");
+      Finish(e, std::move(arg));
       return e;
     }
     return ParsePostfix();
@@ -2141,9 +2055,7 @@ class Parser {
   // CAST(value AS type), after AS or the two colons.
   QUIXOTE_OWN_FRAME ExprAst ParseTypeRef(Position p, ExprAst value) {
     DepthGuard g(depth_, p);
-    ExprAst cast;
-    cast.kind = ExprKind::Cast;
-    cast.pos = p;
+    auto cast = Node(ExprKind::Cast, p);
     cast.args.push_back(std::move(value));
     const auto pos = Peek().pos;
     std::string type_name = detail::FoldAscii(ParseIdent());
@@ -2210,10 +2122,11 @@ class Parser {
   // STRUCT(name type, ...) or MAP(key, value), after the bracket.
   QUIXOTE_OWN_FRAME Type ParseNestedType(bool map, Position pos) {
     std::vector<Field> fields;
+    std::unordered_set<std::string> seen;
     do {
       const auto place = Peek().pos;
       std::string name = map ? (fields.size() ? "value" : "key") : ParseIdent();
-      if (!map && std::ranges::any_of(fields, [&](const Field& f) { return detail::FoldAscii(f.name) == detail::FoldAscii(name); }))
+      if (!map && !seen.insert(detail::FoldAscii(name)).second)
         Fail(place, "two fields of the struct have the name '" + name + "'");
       fields.push_back({std::move(name), ParseType(), !map || !fields.empty(), {}});
     } while (MatchSym(","));
@@ -2222,7 +2135,7 @@ class Parser {
     return NestedType(pos, [&] { return map ? Type::Map(std::move(fields[0]), std::move(fields[1])) : Type::Struct(std::move(fields)); });
   }
 
-  ExprAst ParsePostfix() {
+  ExprAst ParsePostfix(bool time_zone = false) {
     auto expr = ParsePrimary();
     size_t links = 0;
     for (;;) {
@@ -2233,6 +2146,8 @@ class Parser {
         expr = ParseSubscript(std::move(expr));
       } else if (MatchSym(".")) {
         expr = ParseFieldAccess(std::move(expr));
+      } else if (!time_zone && AtKw("at") && AtKw("time", 1) && AtKw("zone", 2)) {
+        expr = ParseAtTimeZone(std::move(expr));
       } else {
         break;
       }
@@ -2240,12 +2155,23 @@ class Parser {
     return expr;
   }
 
+  // AT TIME ZONE binds stronger than the operators, so its zone is a value with its own postfixes. A second one takes the
+  // whole result of the first.
+  QUIXOTE_OWN_FRAME ExprAst ParseAtTimeZone(ExprAst timestamp) {
+    const Position p = Peek().pos;
+    for (int words = 0; words < 3; ++words) Advance();
+    DepthGuard guard(depth_, p);
+    auto call = Node(ExprKind::Call, p, "timezone");
+    auto zone = ParsePostfix(true);
+    call.args.push_back(std::move(zone));
+    call.args.push_back(std::move(timestamp));
+    FinalizeExpr(call);
+    return call;
+  }
+
   // [a, b], after the bracket.
   QUIXOTE_OWN_FRAME ExprAst ParseListLiteral(Position p) {
-    ExprAst list;
-    list.kind = ExprKind::Call;
-    list.pos = p;
-    list.text = "__list_literal";
+    auto list = Node(ExprKind::Call, p, "__list_literal");
     if (!AtSym("]")) {
       do { list.args.push_back(ParseExpr()); } while (MatchSym(","));
     }
@@ -2256,10 +2182,7 @@ class Parser {
 
   // MAP {'a': 1, k: 2}, after the brace. The keys are expressions, unlike the names of a struct.
   QUIXOTE_OWN_FRAME ExprAst ParseMapLiteral(Position p) {
-    ExprAst map;
-    map.kind = ExprKind::Call;
-    map.pos = p;
-    map.text = "map";
+    auto map = Node(ExprKind::Call, p, "map");
     map.args.resize(2);
     for (auto& list : map.args) {
       list.kind = ExprKind::Call;
@@ -2281,10 +2204,7 @@ class Parser {
 
   // {'a': 1, b: 2}, after the brace.
   QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
-    ExprAst fields;
-    fields.kind = ExprKind::Call;
-    fields.pos = p;
-    fields.text = "struct_pack";
+    auto fields = Node(ExprKind::Call, p, "struct_pack");
     if (AtSym("}")) Fail(Peek().pos, "a struct needs at least one field, as in {'a': 1}");
     do {
       if (Peek().kind != TokKind::String && Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent)
@@ -2308,16 +2228,9 @@ class Parser {
   }
 
   QUIXOTE_OWN_FRAME ExprAst FieldAst(ExprAst value, std::string name, Position p) {
-    ExprAst field;
-    field.kind = ExprKind::String;
-    field.pos = p;
-    field.text = std::move(name);
-    ExprAst access;
-    access.kind = ExprKind::Call;
-    access.pos = value.pos;
-    access.text = "struct_field";
-    SetArgs(access, std::move(value), std::move(field));
-    FinalizeExpr(access);
+    auto field = Node(ExprKind::String, p, std::move(name));
+    auto access = Node(ExprKind::Call, value.pos, "struct_field");
+    Finish(access, std::move(value), std::move(field));
     return access;
   }
 
@@ -2348,13 +2261,9 @@ class Parser {
 
   // TIMESTAMP_S '...' is CAST('...' AS TIMESTAMP_S), and so for the other units.
   QUIXOTE_OWN_FRAME ExprAst ParseUnitLiteral() {
-    ExprAst cast;
-    cast.kind = ExprKind::Cast;
-    cast.pos = Peek().pos;
+    auto cast = Node(ExprKind::Cast, Peek().pos);
     cast.text = Advance().folded;
-    ExprAst text;
-    text.kind = ExprKind::String;
-    text.pos = cast.pos;
+    auto text = Node(ExprKind::String, cast.pos);
     text.text = Advance().text;
     cast.args.push_back(std::move(text));
     FinalizeExpr(cast);
@@ -2362,10 +2271,7 @@ class Parser {
   }
 
   static ExprAst IntegerAst(std::string_view text, Position p) {
-    ExprAst number;
-    number.kind = ExprKind::Number;
-    number.pos = p;
-    number.text = text;
+    auto number = Node(ExprKind::Number, p, std::string(text));
     return number;
   }
 
@@ -2373,9 +2279,7 @@ class Parser {
   ExprAst IntervalFromText(const std::string& text, Position p) {
     auto parts = ParseIntervalText(text, p);
     if (parts.size() == 1) return std::move(parts.front());
-    ExprAst e;
-    e.kind = ExprKind::Interval;
-    e.pos = p;
+    auto e = Node(ExprKind::Interval, p);
     e.args = std::move(parts);
     FinalizeExpr(e);
     return e;
@@ -2428,10 +2332,7 @@ class Parser {
     if (!TryNormalizeIntervalUnit(unit_text)) return IntervalFromText(val_text + " " + unit_text, p);
     // Validate integer count
     (void)ParseSqlInt64(val_text, p);
-    ExprAst e;
-    e.kind = ExprKind::Interval;
-    e.pos = p;
-    e.text = std::move(unit_text);
+    auto e = Node(ExprKind::Interval, p, std::move(unit_text));
     e.extra = std::move(val_text);
     return e;
   }
@@ -2452,28 +2353,19 @@ class Parser {
     CountParseWork(p);
 
     if (t.kind == TokKind::Number) {
-      ExprAst e;
-      e.kind = ExprKind::Number;
-      e.pos = p;
-      e.text = t.text;
+      auto e = Node(ExprKind::Number, p, t.text);
       e.flag2 = !t.folded.empty();  // decimal point without exponent
       e.flag = t.is_float || e.flag2;  // any non-integer literal
       Advance();
       return e;
     }
     if (t.kind == TokKind::String) {
-      ExprAst e;
-      e.kind = ExprKind::String;
-      e.pos = p;
-      e.text = t.text;
+      auto e = Node(ExprKind::String, p, t.text);
       Advance();
       return e;
     }
     if (t.kind == TokKind::Param) {
-      ExprAst e;
-      e.kind = ExprKind::Param;
-      e.pos = p;
-      e.text = t.text;
+      auto e = Node(ExprKind::Param, p, t.text);
       e.param_index = TakeParam();
       return e;
     }
@@ -2481,18 +2373,14 @@ class Parser {
       if (AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
-        ExprAst e;
-        e.kind = ExprKind::ScalarSubquery;
-        e.pos = p;
+        auto e = Node(ExprKind::ScalarSubquery, p);
         e.subquery = std::move(sub);
         SetNesting(e);
         return e;
       }
       auto inner = ParseExpr();
       if (MatchSym(",")) {
-        ExprAst tup;
-        tup.kind = ExprKind::Tuple;
-        tup.pos = p;
+        auto tup = Node(ExprKind::Tuple, p);
         tup.args.push_back(std::move(inner));
         do {
           tup.args.push_back(ParseExpr());
@@ -2505,15 +2393,11 @@ class Parser {
       return inner;
     }
     if (MatchKw("null")) {
-      ExprAst e;
-      e.kind = ExprKind::Null;
-      e.pos = p;
+      auto e = Node(ExprKind::Null, p);
       return e;
     }
     if (MatchKw("true") || MatchKw("false")) {
-      ExprAst e;
-      e.kind = ExprKind::Boolean;
-      e.pos = p;
+      auto e = Node(ExprKind::Boolean, p);
       e.flag = tokens_[pos_ - 1].folded == "true";
       return e;
     }
@@ -2521,18 +2405,14 @@ class Parser {
       ExpectSym("(");
       auto sub = std::make_shared<QueryAst>(ParseQuery());
       ExpectSym(")");
-      ExprAst e;
-      e.kind = ExprKind::Exists;
-      e.pos = p;
+      auto e = Node(ExprKind::Exists, p);
       e.flag = false;
       e.subquery = std::move(sub);
       SetNesting(e);
       return e;
     }
     if (MatchKw("case")) {
-      ExprAst e;
-      e.kind = ExprKind::Case;
-      e.pos = p;
+      auto e = Node(ExprKind::Case, p);
       if (!AtKw("when")) {
         e.flag = true;  // simple CASE <operand> WHEN ...
         e.args.push_back(ParseExpr());
@@ -2548,9 +2428,7 @@ class Parser {
       if (MatchKw("else")) {
         e.args.push_back(ParseExpr());
       } else {
-        ExprAst n;
-        n.kind = ExprKind::Null;
-        n.pos = Peek().pos;
+        auto n = Node(ExprKind::Null, Peek().pos);
         e.args.push_back(std::move(n));
       }
       ExpectKw("end");
@@ -2584,9 +2462,7 @@ class Parser {
       if (canonical == "dow" || canonical == "weekday") canonical = "dayofweek";
       else if (canonical == "doy") canonical = "dayofyear";
       else if (canonical == "weekofyear") canonical = "week";
-      ExprAst call;
-      call.kind = ExprKind::Call;
-      call.pos = p;
+      auto call = Node(ExprKind::Call, p);
       if (canonical == "year" || canonical == "quarter" || canonical == "month" ||
           canonical == "week" || canonical == "day" || canonical == "hour" ||
           canonical == "minute" || canonical == "second" || canonical == "dayofweek" ||
@@ -2594,10 +2470,7 @@ class Parser {
         call.text = std::move(canonical);
         SetArgs(call, std::move(arg));
       } else {
-        ExprAst unit;
-        unit.kind = ExprKind::String;
-        unit.pos = p;
-        unit.text = field;
+        auto unit = Node(ExprKind::String, p, field);
         call.text = "date_part";
         SetArgs(call, std::move(unit), std::move(arg));
       }
@@ -2608,23 +2481,16 @@ class Parser {
     // Typed literals: DATE '...', TIMESTAMP '...', DECIMAL '...'
     if (AtKw("date") && Peek(1).kind == TokKind::String) {
       Advance();
-      ExprAst e;
-      e.kind = ExprKind::Date;
-      e.pos = p;
+      auto e = Node(ExprKind::Date, p);
       e.text = Advance().text;
       return e;
     }
     // X'0A1B' (no space before the quote) is a byte string: from_hex('0A1B').
-    if ((AtKw("x") || AtKw("X")) && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
+    if (AtKw("x") && Peek(1).kind == TokKind::String && Peek(0).end == Peek(1).begin) {
       Advance();
-      ExprAst text;
-      text.kind = ExprKind::String;
-      text.pos = p;
+      auto text = Node(ExprKind::String, p);
       text.text = Advance().text;
-      ExprAst call;
-      call.kind = ExprKind::Call;
-      call.pos = p;
-      call.text = "from_hex";
+      auto call = Node(ExprKind::Call, p, "from_hex");
       call.args.push_back(std::move(text));
       FinalizeExpr(call);
       return call;
@@ -2632,23 +2498,15 @@ class Parser {
     // TIME '...' is CAST('...' AS TIME).
     if (AtKw("time") && Peek(1).kind == TokKind::String) {
       Advance();
-      ExprAst text;
-      text.kind = ExprKind::String;
-      text.pos = p;
+      auto text = Node(ExprKind::String, p);
       text.text = Advance().text;
-      ExprAst cast;
-      cast.kind = ExprKind::Cast;
-      cast.pos = p;
-      cast.text = "time";
+      auto cast = Node(ExprKind::Cast, p, "time");
       // More than six fraction digits keep nanoseconds: TIME(9).
       const auto dot = text.text.find('.');
       const bool nanos = dot != std::string::npos && text.text.size() - dot - 1 > 6;
       cast.args.push_back(std::move(text));
       if (nanos) {
-        ExprAst digits;
-        digits.kind = ExprKind::Number;
-        digits.pos = p;
-        digits.text = "9";
+        auto digits = Node(ExprKind::Number, p, "9");
         cast.args.push_back(std::move(digits));
       }
       FinalizeExpr(cast);
@@ -2662,9 +2520,7 @@ class Parser {
       const bool utc = Advance().folded == "with";
       Advance();
       Advance();
-      ExprAst e;
-      e.kind = ExprKind::Timestamp;
-      e.pos = p;
+      auto e = Node(ExprKind::Timestamp, p);
       e.text = Advance().text;
       e.flag = utc;
       e.flag2 = !utc;  // explicitly naive: a written UTC offset is ignored, as in PostgreSQL
@@ -2672,18 +2528,14 @@ class Parser {
     }
     if ((AtKw("timestamp") || AtKw("timestamptz")) && Peek(1).kind == TokKind::String) {
       const bool utc = Advance().folded == "timestamptz";
-      ExprAst e;
-      e.kind = ExprKind::Timestamp;
-      e.pos = p;
+      auto e = Node(ExprKind::Timestamp, p);
       e.text = Advance().text;
       e.flag = utc;
       return e;
     }
     if ((AtKw("decimal") || AtKw("numeric")) && Peek(1).kind == TokKind::String) {
       Advance();
-      ExprAst e;
-      e.kind = ExprKind::Decimal;
-      e.pos = p;
+      auto e = Node(ExprKind::Decimal, p);
       e.text = Advance().text;
       return e;
     }
@@ -2708,16 +2560,12 @@ class Parser {
       // Qualified column or table.* or struct field access (a.b or a.b.c)
       if (MatchSym(".")) {
         if (MatchSym("*")) {
-          ExprAst star;
-          star.kind = ExprKind::Star;
-          star.pos = p;
+          auto star = Node(ExprKind::Star, p);
           star.qualifier = name;
           return star;
         }
         std::string second = ParseIdent();
-        ExprAst col;
-        col.kind = ExprKind::Column;
-        col.pos = p;
+        auto col = Node(ExprKind::Column, p);
         col.qualifier = name;
         col.text = std::move(second);
         // Handle deeper dot chains (e.g. t.struct_col.field) as struct_field calls
@@ -2732,10 +2580,7 @@ class Parser {
         }
         return col;
       }
-      ExprAst col;
-      col.kind = ExprKind::Column;
-      col.pos = p;
-      col.text = name;
+      auto col = Node(ExprKind::Column, p, name);
       col.flag = quoted;
       return col;
     }
@@ -2743,10 +2588,7 @@ class Parser {
   }
 
   ExprAst ParseFunctionCall(Position p, std::string fn) {
-    ExprAst call;
-    call.kind = ExprKind::Call;
-    call.pos = p;
-    call.text = std::move(fn);
+    auto call = Node(ExprKind::Call, p, std::move(fn));
     call.host_aggregate = host_aggregates_ && host_aggregates_(detail::FoldAscii(call.text));
     std::optional<Position> nulls_pos;  // of IGNORE NULLS or RESPECT NULLS
     if (call.text == "substring" || call.text == "substr") {
@@ -2783,9 +2625,7 @@ class Parser {
       while (MatchSym(",")) call.args.push_back(ParseExpr());
       ExpectSym(")");
     } else if (AtSym("*") && call.text == "count") {
-      ExprAst star;
-      star.kind = ExprKind::Star;
-      star.pos = Advance().pos;
+      auto star = Node(ExprKind::Star, Advance().pos);
       call.args.push_back(std::move(star));
       ExpectSym(")");
     } else {
@@ -2975,79 +2815,19 @@ class Parser {
 
 namespace {
 
-// The largest `nesting` among the parts of a node.
-struct Deepest {
-  uint32_t value = 0;
-  void Add(const ExprAst& e) { value = std::max(value, e.nesting); }
-  void Add(const OrderAst& o) { Add(o.expr); }
-  void Add(const SelectItemAst& item) { Add(item.expr); }
-  void Add(const NamedWindowAst& w) { Add(w.spec); }
-  void Add(const CteAst& cte) { Add(cte.query); }
-  void Add(const TableRefAst& t) { value = std::max(value, t.nesting); }
-  void Add(const QueryAst& q) { value = std::max(value, q.nesting); }
-  void Add(const WindowAst& w) {
-    Add(w.partition_by);
-    Add(w.order_by);
-    if (!w.frame) return;
-    Add(w.frame->start.offset);
-    Add(w.frame->end.offset);
-  }
-  template <class T> void Add(const std::vector<T>& parts) { for (const auto& part : parts) Add(part); }
-  template <class T> void Add(const std::shared_ptr<T>& part) { if (part) Add(*part); }
-  template <class T> void Add(const std::optional<T>& part) { if (part) Add(*part); }
-};
-
 template <class Node>
-void SetFrom(Node& node, const Deepest& parts) {
-  node.nesting = parts.value + 1;
+void SetFromParts(Node& node) {
+  uint32_t deepest = 0;
+  ForEachPartOf(node, [&](const auto& part) { deepest = std::max(deepest, part.nesting); });
+  node.nesting = deepest + 1;
   if (node.nesting > detail::DepthLimit(kMaxNesting)) Fail(node.pos, "SQL nesting depth exceeds limit");
 }
 
 }  // namespace
 
-void SetNesting(ExprAst& expr) {
-  Deepest parts;
-  parts.Add(expr.args);
-  parts.Add(expr.filter);
-  parts.Add(expr.window);
-  parts.Add(expr.subquery);
-  SetFrom(expr, parts);
-}
-
-void SetNesting(TableRefAst& table) {
-  Deepest parts;
-  parts.Add(table.left);
-  parts.Add(table.right);
-  parts.Add(table.on);
-  parts.Add(table.subquery);
-  parts.Add(table.func_args);
-  parts.Add(table.at);
-  SetFrom(table, parts);
-}
-
-void SetNesting(QueryAst& query) {
-  Deepest parts;
-  parts.Add(query.ctes);
-  parts.Add(query.order_by);
-  if (const auto* set = std::get_if<SetOpAst>(&query.body)) {
-    parts.Add(set->left);
-    parts.Add(set->right);
-  } else if (const auto* values = std::get_if<ValuesAst>(&query.body)) {
-    parts.Add(values->rows);
-  } else {
-    const auto& select = std::get<SelectAst>(query.body);
-    parts.Add(select.distinct_on);
-    parts.Add(select.items);
-    parts.Add(select.from);
-    parts.Add(select.where);
-    parts.Add(select.group_by);
-    parts.Add(select.grouping_sets);
-    parts.Add(select.having);
-    parts.Add(select.windows);
-    parts.Add(select.qualify);
-  }
-  SetFrom(query, parts);
-}
+void SetNesting(ExprAst& expr) { SetFromParts(expr); }
+void SetNesting(TableRefAst& table) { SetFromParts(table); }
+void SetNesting(QueryAst& query) { SetFromParts(query); }
 
 void ExprList::ReleaseDeep() noexcept {
   constexpr uint32_t kRecurse = 32;  // what may be left to the destructors of the elements
@@ -3066,10 +2846,7 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   auto combine = [&](auto& self, size_t begin, size_t end) -> ExprAst {
     if (end - begin == 1) return std::move(terms[begin]);
     const size_t middle = terms.size() <= kMaxNestedTerms ? end - 1 : begin + (end - begin) / 2;
-    ExprAst e;
-    e.kind = ExprKind::Binary;
-    e.pos = terms[middle].pos;
-    e.text = op;
+    auto e = Node(ExprKind::Binary, terms[middle].pos, std::string(op));
     e.args.reserve(2);
     e.args.push_back(self(self, begin, middle));
     e.args.push_back(self(self, middle, end));
@@ -3081,8 +2858,8 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits) {
-  Parser parser(sql, Tokenize(sql), std::move(host_aggregates), limits);
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits, const ViewText* view) {
+  Parser parser(sql, Tokenize(sql, view), std::move(host_aggregates), limits);
   return parser.ParseSingle();
 }
 

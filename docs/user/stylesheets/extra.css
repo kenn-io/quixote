@@ -37,6 +37,14 @@
   --qx-accent-soft: rgba(15, 118, 110, 0.09);
   --qx-accent-ring: rgba(15, 118, 110, 0.28);
   --qx-btn-primary-fg: #ffffff;
+
+  --qx-sancho-row: #0f766e;
+  --qx-sancho-role: #6d4aff;
+  --qx-sancho-time: #b45309;
+  --qx-sancho-hindsight: #9f1239;
+  --qx-sancho-hindsight-bg: rgba(159, 18, 57, 0.12);
+  --qx-sancho-missing: #1e40af;
+  --qx-sancho-comment: #6b6b74;
 }
 
 [data-md-color-scheme="slate"] {
@@ -73,6 +81,14 @@
   --qx-accent-soft: rgba(45, 212, 191, 0.12);
   --qx-accent-ring: rgba(45, 212, 191, 0.35);
   --qx-btn-primary-fg: #042f2e;
+
+  --qx-sancho-row: #2dd4bf;
+  --qx-sancho-role: #c4b5fd;
+  --qx-sancho-time: #fbbf24;
+  --qx-sancho-hindsight: #fb7185;
+  --qx-sancho-hindsight-bg: rgba(251, 113, 133, 0.18);
+  --qx-sancho-missing: #3b9bff;
+  --qx-sancho-comment: #8b8b95;
 }
 
 /* Steady desktop typographic scale across wide displays */
@@ -351,6 +367,54 @@ html {
   background-color: var(--qx-hover);
 }
 
+/* ==========================================================================
+   Sancho programs — a color for each job, and time stands out. Each has a contrast
+   of 4.7 or more, and color-blind readers can tell them apart.
+   ========================================================================== */
+
+.language-sancho :is(.k, .kc, .kt, .bp, .ow, .o, .p, .mi, .mf, .s2, .se) {
+  color: var(--qx-muted);
+}
+
+.language-sancho :is(.n, .na, .nc, .nf, .nl) {
+  color: var(--md-code-fg-color);
+}
+
+/* What is defined here: tables and columns. */
+.language-sancho :is(.na, .nc),
+.language-sancho :is(.kd, .k-Role, .k-Time, .k-Hindsight) {
+  font-weight: 700;
+}
+
+.language-sancho .kd {
+  color: var(--qx-sancho-row);
+}
+
+.language-sancho .k-Role {
+  color: var(--qx-sancho-role);
+}
+
+.language-sancho :is(.k-Time, .m-Duration, .ld) {
+  color: var(--qx-sancho-time);
+}
+
+/* The exception to "nothing from the future". */
+.language-sancho .k-Hindsight {
+  color: var(--qx-sancho-hindsight);
+  background-color: var(--qx-sancho-hindsight-bg);
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px var(--qx-sancho-hindsight-bg);
+}
+
+.language-sancho .k-Missing {
+  color: var(--qx-sancho-missing);
+}
+
+.language-sancho .c1 {
+  color: var(--qx-sancho-comment);
+  font-style: italic;
+}
+
 /* Framed Fumadocs-style tabbed sets */
 .md-typeset .tabbed-set {
   border: 1px solid var(--qx-border);
@@ -520,6 +584,11 @@ html {
   min-width: 0;
   padding: 0.48rem 0.68rem;
   border-top: none;
+}
+
+/* A name such as `QUIXOTE_BUILD_ADBC` stays whole, and the column gets the room for it. */
+.md-typeset table:not([class]) td code {
+  word-break: normal;
 }
 
 .md-typeset table:not([class]) tbody tr + tr td {

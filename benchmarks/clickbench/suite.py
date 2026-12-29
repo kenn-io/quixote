@@ -106,8 +106,7 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
             cmd.append("--open-scans")
     elif engine in CONFIGURATIONS:
         config = CONFIGURATIONS[engine]
-        cmd = ["uv", "run", "--no-project", f"benchmarks/clickbench/bench_{config.engine}.py", *common,
-               "--configuration", engine]
+        cmd = [*config.script("clickbench"), *common, "--configuration", engine]
         if config.engine == "datafusion":
             env["TOKIO_WORKER_THREADS"] = str(threads)
     else:

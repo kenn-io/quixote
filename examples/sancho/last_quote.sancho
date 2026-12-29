@@ -1,0 +1,16 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table fills: each row of trades
+  let quote = last(quotes of sym through ts)
+  keep price, size
+  over = price - (quote.bid + quote.ask) * 0.5

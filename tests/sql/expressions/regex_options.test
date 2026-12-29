@@ -1,0 +1,58 @@
+# The options of the functions with regular expressions.
+query
+SELECT s, regexp_replace(s, 'a', '-', 'gi') AS every, regexp_replace(s, 'a', '-', 'i') AS first, regexp_replace(s, 'a', '-', 'g') AS small, regexp_replace(s, 'a', '-', '') AS plain, regexp_replace(s, 'b|a', '-', 'ig') AS either
+FROM (VALUES ('Banana'), ('ABA'), ('É'), (''), (NULL)) AS v(s) ORDER BY s
+----
+s utf8  every utf8  first utf8  small utf8  plain utf8  either utf8
+""      ""          ""          ""          ""          ""
+ABA     -B-         -BA         ABA         ABA         ---
+Banana  B-n-n-      B-nana      B-n-n-      B-nana      --n-n-
+É       É           É           É           É           É
+NULL    NULL        NULL        NULL        NULL        NULL
+
+query
+SELECT s, regexp_matches(s, 'é', 'i') AS has, regexp_matches(s, 'É$', 'c') AS as_written, regexp_extract(s, '(c)(a)', 2, 'i') AS part, regexp_extract(s, 'FÉ', 'i') AS all_of_it, regexp_matches(s, '^caf', ' i ') AS begins
+FROM (VALUES ('CAFÉ'), ('café'), ('Cafe')) AS v(s) ORDER BY s
+----
+s utf8  has boolean  as_written boolean  part utf8  all_of_it utf8  begins boolean
+CAFÉ    true         true                A          FÉ              true
+Cafe    false        false               a          ""              true
+café    true         false               a          fé              true
+
+# The last one of c and i counts, and also that of s and the ones that mean the opposite.
+query
+SELECT regexp_matches('A', 'a', 'ic') AS ic, regexp_matches('A', 'a', 'ci') AS ci, regexp_matches(x, 'a.b') AS none, regexp_matches(x, 'a.b', 's') AS s, regexp_matches(x, 'a.b', 'sn') AS sn, regexp_matches(x, 'a.b', 'ms') AS ms,
+  regexp_matches(x, 'A.B', 'si') AS si, regexp_replace(x || x, 'B|a.', '-', 'gis') AS replaced
+FROM (SELECT 'a' || chr(10) || 'b' AS x)
+----
+ic boolean  ci boolean  none boolean  s boolean  sn boolean  ms boolean  si boolean  replaced utf8
+false       true        false         true       false       true        true        ----
+
+# As plain text, with every letter that has a meaning in a pattern.
+query
+SELECT regexp_replace('a.b.c', '.', '<\0>', 'gl') AS dots, regexp_matches('x\.+*?()|[]{}^$y', '\.+*?()|[]{}^$Y', 'li') AS every_sign, regexp_matches('aab', 'a+b', 'l') AS no_repeat, regexp_extract('1+1=2', '1+1', 'l') AS sum
+----
+dots utf8  every_sign boolean  no_repeat boolean  sum utf8
+a<.>b<.>c  true                false              1+1
+
+query
+SELECT name FROM (VALUES ('Émile'), ('emile'), ('ÉMILE')) AS v(name) WHERE regexp_matches(name, '^é', 'i') ORDER BY name
+----
+name utf8
+ÉMILE
+Émile
+
+statement error Invalid
+SELECT regexp_replace('a', 'a', 'x', 'gx')
+----
+unknown option in 'gx'; a regular expression takes c, i, l, m, n, p and s, and g in regexp_replace
+
+statement error Invalid
+SELECT regexp_matches('a', 'a', 'g')
+----
+the option 'g' is only for regexp_replace
+
+statement error Invalid
+SELECT regexp_matches('a', 'a', NULL)
+----
+regexp_matches options argument requires a constant string literal

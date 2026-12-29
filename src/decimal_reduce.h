@@ -8,6 +8,7 @@ struct DecimalProduct {
   size_t left_column, right_column;
   Type product_type, factor_type;
   std::optional<Int128> subtract_from;
+  const BoundExpr* product = nullptr;  // for errors
 
   template<bool count_matches>
   uint64_t Accumulate(const FilterRanges&, const Column& left, const Column& right,

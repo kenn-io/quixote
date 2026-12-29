@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "host_defaults.h"
+#include "made_once.h"
 #include "page_heap.h"
 #include "quixote/runtime.h"
 
@@ -272,7 +273,7 @@ uint64_t DetectHostPhysicalMemory() {
 }  // namespace
 
 std::size_t ThreadCacheBytes() {
-  static const std::size_t known = [] {
+  return MadeOnce([] {
     uint64_t bytes = 0;
 #if defined(__APPLE__)
     // Of the fast cores.
@@ -285,8 +286,7 @@ std::size_t ThreadCacheBytes() {
     if (const long found = sysconf(_SC_LEVEL2_CACHE_SIZE); found > 0) bytes = static_cast<uint64_t>(found);
 #endif
     return bytes ? static_cast<std::size_t>(std::clamp<uint64_t>(bytes, 256 << 10, 4 << 20)) : std::size_t{1} << 20;
-  }();
-  return known;
+  });
 }
 
 std::vector<std::size_t> ParseCpuList(std::string_view text) {
@@ -320,7 +320,7 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
 }
 
 std::size_t LastCacheBytes(std::size_t threads) {
-  static const std::vector<std::size_t> caches = [] {
+  return LastCacheBytes(threads, MadeOnce([] {
 #ifdef __linux__
     return DetectLastCaches();
 #else
@@ -338,8 +338,7 @@ std::size_t LastCacheBytes(std::size_t threads) {
 #endif
     return found;
 #endif
-  }();
-  return LastCacheBytes(threads, caches);
+  }));
 }
 
 CgroupPaths ParseProcSelfCgroup(std::string_view content) {
@@ -517,6 +516,11 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
   return *value;
 }
 
+uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept {
+  constexpr uint64_t kUncounted = 96 << 20;
+  return std::max(std::min(bytes / 10 * 8, bytes - std::min(bytes, kUncounted)), bytes / 2);
+}
+
 }  // namespace quixote::detail
 
 namespace quixote {
@@ -553,17 +557,14 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
 #endif
   options.io_threads = DefaultIoThreads(options.cpu_threads);
 
-  uint64_t total_memory = detail::DetectHostPhysicalMemory();
+  const uint64_t host_memory = detail::DetectHostPhysicalMemory();
+  uint64_t limit = host_memory / 10 * 8;
 #ifdef __linux__
-  if (auto cgroup_mem = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, total_memory)) {
-    total_memory = total_memory ? std::min(total_memory, *cgroup_mem) : *cgroup_mem;
-  }
+  // It is less than the memory of the host.
+  if (const auto container = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, host_memory))
+    limit = detail::DefaultLimitInContainer(*container);
 #endif
-  if (total_memory > 0) {
-    options.memory_limit = std::max<uint64_t>(1, (total_memory / 10) * 8);
-  } else {
-    options.memory_limit = kFallbackMemoryLimit;
-  }
+  options.memory_limit = limit ? limit : kFallbackMemoryLimit;
   return options;
 }
 

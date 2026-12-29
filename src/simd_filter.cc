@@ -178,7 +178,7 @@ uint64_t DictionaryMask(const std::byte* ids, unsigned n, std::span<const uint32
     auto words = vdupq_n_u32(members.front());
     if (members.size() > 1) {
       auto word = [&](uint32_t id) { return id == UINT32_MAX ? 0u : members[id >> 5]; };
-      words = {word(indices[0]), word(indices[1]), word(indices[2]), word(indices[3])};
+      words = uint32x4_t{word(indices[0]), word(indices[1]), word(indices[2]), word(indices[3])};
       indices = vandq_s32(indices, vdupq_n_s32(31));
     }
     const auto flags = vshlq_u32(vdupq_n_u32(1), indices);

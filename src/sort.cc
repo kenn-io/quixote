@@ -259,6 +259,7 @@ struct ExternalSort {
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
+  size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -596,6 +597,7 @@ class SortState {
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
+    if (cut_remaining_.load(std::memory_order_acquire)) return CutSlice(query);
     if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) {
@@ -617,7 +619,7 @@ class SortState {
       if (buffered_.empty()) MaybeFlush();  // Until then there are fewer and fewer batches.
       return InvokeResult::Ready;
     }
-    if (cut_.phase != Cut::Phase::None) return CutStep();
+    if (cut_.phase != Cut::Phase::None) return CutStep(query);
     if (!input_finished_ && (!external_ || !external_->flush)) {
       std::optional<Batch> batch;
       uint64_t batch_ordinal = 0;
@@ -626,13 +628,19 @@ class SortState {
         batch.swap(external_->remainder);
         batch_ordinal = external_->remainder_ordinal;
       } else {
-        bool wake_producer = false;
+        bool wake_producer = false, together = false;
         {
           auto& source = *input_->channel;
           std::lock_guard lock(source.mutex);
           batch = source.TakeBatch(&wake_producer, &batch_ordinal);
           if (batch && output_->op) output_->op->Input(batch->num_rows());
           eof = !batch && source.finished;
+          together = batch && source.has_batch.load(std::memory_order_relaxed) && DropsTogether();
+          if (together) TakeAll(source, std::move(*batch), batch_ordinal, &wake_producer);
+        }
+        if (together) {
+          DropTogether(query);
+          return InvokeResult::Ready;
         }
         if (wake_producer) query.Wake();
         if (batch && output_->totals) output_->totals->Add(*batch);
@@ -683,7 +691,7 @@ class SortState {
           indexed_batches_ = batches_.size();
         }
         if (plan_->row_limit && StartCut()) {
-          query.Wake();
+          StartCutPass(query, Cut::Phase::Count, batches_.size());
           return InvokeResult::Ready;
         }
         MaybeFlush();
@@ -1582,16 +1590,18 @@ class SortState {
     uint64_t number = 0, row = 0;   // Its place in the input, which decides among rows with equal keys.
   };
   struct Cut {
-    enum class Phase : uint8_t { None, Count, Copy };
+    enum class Phase : uint8_t { None, Count, Copy, Drop };
     Phase phase = Phase::None;
     std::optional<Bound> bound, candidate;
     uint64_t rows = 0, before = 0;  // The rows that the sort has, and those before the candidate.
     uint64_t next = 0;              // How many rows it has when it looks again.
-    size_t batch = 0, kept = 0;     // The next batch of a phase, and how many batches it has kept.
+    size_t first = 0;               // The first batch of a pass. Those before it have been cut.
     bool exact = false;
     bool drops = false;             // Whether new rows have to come before the bound.
   };
   static constexpr uint64_t kCopyRows = 10;
+  // The number of a batch of which no row comes before the bound.
+  static constexpr uint64_t kDropped = UINT64_MAX;
 
   // The number of the next batch, if the input comes in its order.
   uint64_t NextNumber(uint64_t rows) {
@@ -1686,9 +1696,7 @@ class SortState {
       if (error.code() != ErrorCode::ResourceLimit) throw;
     }
     if (!cut_.candidate) return false;
-    cut_.before = cut_.batch = cut_.kept = 0;
     cut_.exact = false;
-    cut_.phase = Cut::Phase::Count;
     return true;
   }
 
@@ -1796,25 +1804,49 @@ class SortState {
     return visited;
   }
 
-  InvokeResult CutStep() {
-    ProfileScope phase(output_->op, "Sort.Cut");
-    for (uint64_t rows = 0; cut_.batch < batches_.size() && rows < order_rows_; ++cut_.batch) {
-      rows += batches_[cut_.batch].num_rows();
-      if (cut_.phase == Cut::Phase::Count) CountBeforeCandidate(batches_[cut_.batch], batch_numbers_[cut_.batch]);
-      else if (KeepBefore(batches_[cut_.batch], batch_numbers_[cut_.batch])) {
-        const auto index = cut_.kept++;
-        if (index < cut_.batch) batches_[index] = std::move(batches_[cut_.batch]);
-        batch_numbers_[index] = batch_numbers_[cut_.batch];
-        cut_.rows += batches_[index].num_rows();
-        for (uint64_t row = 0; external_ && row < batches_[index].num_rows(); ++row) order_.rows.push_back({index, row});
-      }
+  // All contexts share the last `count` batches in a pass, as in OrderSlice(). Context 0 begins it, and goes on in CutStep()
+  // when it is over.
+  void StartCutPass(QueryState& query, Cut::Phase phase, size_t count) {
+    cut_.phase = phase;
+    cut_.first = batches_.size() - count;
+    cut_before_.store(0, std::memory_order_relaxed);
+    cut_remaining_.store(count, std::memory_order_relaxed);
+    cut_available_.store(count, std::memory_order_release);
+    query.Wake();
+  }
+
+  InvokeResult CutSlice(QueryState& query) {
+    std::optional<ProfileScope> profile;
+    uint64_t rows = 0, before = 0;
+    size_t done = 0;
+    while (rows < order_rows_) {
+      // Nothing else can be read before this. A late caller may find the pass finished, or claim a batch of the next one.
+      auto available = cut_available_.load(std::memory_order_relaxed);
+      while (available && !cut_available_.compare_exchange_weak(available, available - 1, std::memory_order_acquire,
+                                                                std::memory_order_relaxed)) {}
+      if (!available) break;
+      if (!profile) profile.emplace(output_->op, "Sort.Cut");
+      auto& batch = batches_[cut_.first + available - 1];
+      auto& number = batch_numbers_[cut_.first + available - 1];
+      rows += batch.num_rows();
+      if (cut_.phase == Cut::Phase::Count) before += CountBeforeCandidate(batch, number);
+      else if (!KeepBefore(batch, number)) number = kDropped;
+      ++done;
     }
-    if (cut_.batch < batches_.size()) return InvokeResult::Ready;
+    if (!done) return InvokeResult::Waiting;
+    cut_before_.fetch_add(before, std::memory_order_relaxed);
+    if (cut_remaining_.fetch_sub(done, std::memory_order_acq_rel) == done) query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult CutStep(QueryState& query) {
+    ProfileScope phase(output_->op, "Sort.Cut");
     if (cut_.phase == Cut::Phase::Count) {
+      cut_.before = cut_before_.load(std::memory_order_relaxed);
       if (cut_.before < *plan_->row_limit) {
         // Too many rows tie with the candidate on the first key, or the sample was misleading.
         if (std::exchange(cut_.exact, true)) return EndCut();
-        cut_.before = cut_.batch = 0;
+        StartCutPass(query, Cut::Phase::Count, batches_.size());
         return InvokeResult::Ready;
       }
       cut_.bound.swap(cut_.candidate);
@@ -1823,23 +1855,68 @@ class SortState {
       // To copy the rows that stay takes longer than to sort all, if they are many. The scan drops rows in any case.
       if (cut_.before > cut_.rows / kCopyRows) return EndCut();
       cut_.drops = true;
-      cut_.phase = Cut::Phase::Copy;
-      cut_.batch = cut_.rows = 0;
+      cut_.rows = 0;
       ranks_.reset();
       order_.rows.clear();
+      StartCutPass(query, Cut::Phase::Copy, batches_.size());
       return InvokeResult::Ready;
     }
-    batches_.erase(batches_.begin() + cut_.kept, batches_.end());
-    batch_numbers_.resize(cut_.kept);
-    indexed_batches_ = external_ ? batches_.size() : 0;
-    cut_.next = 2 * cut_.rows;
-    return EndCut();
+    auto kept = cut_.first;
+    for (size_t b = kept; b < batches_.size(); ++b) {
+      if (batch_numbers_[b] == kDropped) continue;
+      if (kept < b) batches_[kept] = std::move(batches_[b]);
+      batch_numbers_[kept] = batch_numbers_[b];
+      cut_.rows += batches_[kept].num_rows();
+      for (uint64_t row = 0; external_ && row < batches_[kept].num_rows(); ++row) order_.rows.push_back({kept, row});
+      ++kept;
+    }
+    batches_.erase(batches_.begin() + kept, batches_.end());
+    batch_numbers_.resize(kept);
+    if (cut_.phase == Cut::Phase::Copy) {
+      indexed_batches_ = external_ ? batches_.size() : 0;
+      cut_.next = 2 * cut_.rows;
+      return EndCut();
+    }
+    cut_.phase = Cut::Phase::None;
+    if (UseHeap()) query.Wake();
+    else if (StartCut()) StartCutPass(query, Cut::Phase::Count, batches_.size());
+    return InvokeResult::Ready;
   }
 
-  void CountBeforeCandidate(const Batch& batch, uint64_t number) {
-    const auto count = cut_.exact ? std::nullopt : CountByFirstKey(*plan_, batch, cut_.candidate->keys);
-    if (count) cut_.before += *count;
-    else VisitBefore(batch, number, *cut_.candidate, [&](uint64_t) { ++cut_.before; });
+  // Whether all contexts drop the rows of new batches after the bound. While they do, the query holds a few batches more.
+  // A sort that can go to disk takes no more rows at once than its index has room for.
+  bool DropsTogether() const {
+    return cut_.drops && !external_ && contexts_ > 1 && !ScanDropped() && !SortMemory{*budget_, input_->channel.get()}.Short();
+  }
+
+  // Adds a batch and those that wait behind it, one for each context at most. The caller has the lock of the source.
+  void TakeAll(OutputState& source, Batch first, uint64_t ordinal, bool* wake_producer) {
+    cut_.first = batches_.size();
+    batches_.push_back(std::move(first));
+    batch_numbers_.push_back(ordinal);
+    while (batches_.size() - cut_.first < contexts_) {
+      auto batch = source.TakeBatch(wake_producer, &ordinal);
+      if (!batch) return;
+      if (output_->op) output_->op->Input(batch->num_rows());
+      batches_.push_back(std::move(*batch));
+      batch_numbers_.push_back(ordinal);
+    }
+  }
+
+  // Starts a pass for these batches. That also wakes the stage before this one.
+  void DropTogether(QueryState& query) {
+    for (size_t b = cut_.first; b < batches_.size(); ++b) {
+      if (output_->totals) output_->totals->Add(batches_[b]);
+      if (!unordered_input_) batch_numbers_[b] = NextNumber(batches_[b].num_rows());
+    }
+    StartCutPass(query, Cut::Phase::Drop, batches_.size() - cut_.first);
+  }
+
+  uint64_t CountBeforeCandidate(const Batch& batch, uint64_t number) const {
+    if (const auto count = cut_.exact ? std::nullopt : CountByFirstKey(*plan_, batch, cut_.candidate->keys)) return *count;
+    uint64_t before = 0;
+    VisitBefore(batch, number, *cut_.candidate, [&](uint64_t) { ++before; });
+    return before;
   }
 
   InvokeResult EndCut() {
@@ -1849,12 +1926,15 @@ class SortState {
     return InvokeResult::Ready;
   }
 
-  // Drops the rows of a new batch that do not come before the bound. False if none are left.
-  bool DropAfterBound(Batch& batch, uint64_t number) {
-    // The scan has dropped them if there is one key. Of more keys it knows the first, and of a text only the statistics.
-    if (const auto* cutoff = input_->channel->cutoff.get(); cutoff && cutoff->only_key && !cutoff->is_text()) return true;
-    return KeepBefore(batch, number);
+  // Whether the scan has dropped the rows after the bound. It does if there is one key. Of more keys it knows the first, and
+  // of a text only the statistics.
+  bool ScanDropped() const {
+    const auto* cutoff = input_->channel->cutoff.get();
+    return cutoff && cutoff->only_key && !cutoff->is_text();
   }
+
+  // Drops the rows of a new batch that do not come before the bound. False if none are left.
+  bool DropAfterBound(Batch& batch, uint64_t number) { return ScanDropped() || KeepBefore(batch, number); }
 
   // Copies the rows of a batch that come before the bound, unless that are most of them. False if there are none.
   bool KeepBefore(Batch& batch, uint64_t number) {
@@ -1963,13 +2043,44 @@ class SortState {
   void ScheduleMerge() {
     auto& ext = *external_;
     // A single long string can exceed the normal frame target. Leave room for
-    // output and upstream work and reduce merge width for these runs.
+    // output and upstream work and reduce merge width for these runs. At the end of the input the steps below have given
+    // their memory back.
     const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
-                                            2, ExternalSort::max_fan_in);
+                                            2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     const auto n = ext.runs.size();
-    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
-    ext.merge_count = std::min(n, fan_in);
+    if (!input_finished_) {
+      // All of one level, or a run that is already merged would be written again with every few new ones.
+      const auto newest = std::span(ext.runs).last(std::min(n, fan_in));
+      if (n < fan_in || !std::ranges::all_of(newest, [&](const auto& run) { return run.level == newest.back().level; })) return;
+    }
+    // At the end only so many that the last merge can take the rest. The newest runs are the shortest.
+    ext.merge_count = input_finished_ && n > fan_in ? std::min(fan_in, n - fan_in + 1) : std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
+  }
+
+  // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back
+  // later. So begin again with half of these runs. Until the input ends, all merges then take only so many, but still of
+  // one level, so the rows are not written more often than that takes. False if there are no fewer to merge, or if the next
+  // stage has already got some of the rows.
+  bool MergeFewer(size_t have) {
+    auto& ext = *external_;
+    const auto count = std::max<size_t>(have / 2, 2);
+    if ((ext.emitted && ext.final_merge) || have < 2 || count >= ext.merge_count) return false;
+    const auto others = ext.runs.size() - count;
+    for (size_t i = ext.runs.size() - ext.merge_count; i < ext.runs.size(); ++i) {
+      auto& run = ext.runs[i];
+      run.row = 0;
+      if (i >= others && !ext.emitted) continue;  // This is still its first head.
+      run.head.reset();
+      run.reader = {};
+      run.eof = false;
+    }
+    ext.merge_count = count;
+    ext.final_merge = false;
+    ext.fan_in = count;
+    ext.emitted = 0;
+    ext.destination.reset();
+    return true;
   }
 
   InvokeResult MergeStep(QueryState& query) {
@@ -1983,11 +2094,17 @@ class SortState {
         std::lock_guard lock(output_->mutex);
         if (output_->batch) return output_->BlockProducer();
       }
-      for (auto& run : runs) {
+      for (size_t i = runs.size(); i--;) {  // The newest first: if there are fewer to merge, it is those.
+        auto& run = runs[i];
         if (run.head && run.row == run.head->num_rows()) run.head.reset();
         if (!run.head && !run.eof) {
-          query.StartIO(0, [this, &run] {
-            run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+          query.StartIO(0, [this, &run, have = ext.emitted ? runs.size() : runs.size() - 1 - i] {
+            try {
+              run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
+              return;
+            }
             run.eof = !run.head;
             run.row = 0;
           });
@@ -2036,7 +2153,14 @@ class SortState {
           rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
         std::optional<Batch> batch;
         const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
-        if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        try {
+          if (!rows.empty()) batch.emplace(Materialize(rows, mode));
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(runs.size())) throw;
+          order_.rows.clear();
+          batches_.clear();
+          return InvokeResult::Ready;
+        }
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
@@ -2179,6 +2303,9 @@ class SortState {
   bool heap_ = false;
   std::optional<Batch> pending_;
   Cut cut_;
+  // Of a pass over the batches: how many nobody has claimed yet, how many are not done, and the rows before the candidate.
+  std::atomic<size_t> cut_available_{0}, cut_remaining_{0};
+  std::atomic<uint64_t> cut_before_{0};
   uint64_t next_batch_number_ = 0, next_row_ordinal_ = 0, batch_number_ = 0, next_row_ = 0;
   bool from_end_ = false;  // KeepBest takes the rows of the pending batch from its end.
   std::shared_ptr<BudgetResource> collected_resource_;
@@ -2696,14 +2823,14 @@ class ParallelTopKState {
     if (position_ < output_rows) {
       auto& dst = locals_[merge_target_];
       const auto count = std::min<size_t>(emit_chunk_rows_, output_rows - position_);
-      std::pmr::vector<SortRow> rows(resource_.get());
-      rows.reserve(count);
-      for (size_t i = 0; i < count; ++i) {
-        const auto& e = dst.heap[position_ + i];
-        rows.push_back({e.batch, e.row});
-      }
       std::optional<Batch> batch;
       try {
+        std::pmr::vector<SortRow> rows(resource_.get());
+        rows.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+          const auto& e = dst.heap[position_ + i];
+          rows.push_back({e.batch, e.row});
+        }
         batch.emplace(MaterializeRows(budget_, resource_.get(), plan_->schema, dst.batches, rows));
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -3057,7 +3184,7 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
 }
 
 // Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
-// unless it has nulls, whose flag then shares the word with the value.
+// unless it has nulls, whose flag then shares the word with the value, or is the only one, for a compact index.
 void KeyOrder::Pack() {
   const auto integer = [&](std::size_t k) { return keys_[k].measured; };
   for (std::size_t first = 0; first < keys_.size();) {
@@ -3069,7 +3196,7 @@ void KeyOrder::Pack() {
       if (total + width > 64) break;
       total += width;
     }
-    if (end - first > 1 || (end - first == 1 && keys_[first].has_nulls)) {
+    if (end - first > 1 || (end - first == 1 && (keys_[first].has_nulls || keys_.size() == 1))) {
       keys_[first].packed = uint8_t(std::min<std::size_t>(end - first, UINT8_MAX));
       end = first + keys_[first].packed;
       for (auto k = first; k < end; ++k) {
@@ -3385,7 +3512,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
 }
 
 void KeyOrder::AllocateIndex() {
-  const auto& first = keys_.front();
+  auto& first = keys_.front();
   position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
   const auto key_bits = first.bits + first.has_nulls + first.shift;
   // No later pass may need another word or a depth-first traversal.
@@ -3411,6 +3538,21 @@ void KeyOrder::AllocateIndex() {
     slices_.resize(active_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
+    // One integer without nulls sorts faster unmeasured. But only its range shows whether a compact index will do, which
+    // takes half as much.
+    if (keys_.size() == 1 && !first.measured && (first.kind == Kind::Signed || first.kind == Kind::Unsigned)) {
+      if (entries_) wide.deallocate(std::exchange(entries_, nullptr), count_);
+      if (scratch_) wide.deallocate(std::exchange(scratch_, nullptr), count_);
+      std::pmr::vector<Shared>(resource_).swap(level_);
+      std::pmr::vector<Range>(resource_).swap(next_level_);
+      try {
+        ranges_.assign(active_, {UINT64_MAX, 0});
+        first.measured = true;
+        return;
+      } catch (const EngineError& no_ranges) {
+        if (no_ranges.code() != ErrorCode::ResourceLimit) throw;
+      }
+    }
     // Without histograms keep the serial passes and their fixed offsets.
     std::pmr::vector<Start>(resource_).swap(starts_);
     std::pmr::vector<Shared>(resource_).swap(level_);
@@ -3835,12 +3977,12 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
             }
           }
           if (build_batch_ < batches_.size()) break;
+          if (ranges_.empty()) AllocateIndex();
           if (!ranges_.empty()) {
             position_ = 0;
             phase_ = Phase::Measure;
             return Status::Parallel;
           }
-          AllocateIndex();
           if (!slices_.empty()) {
             if (batch_order_) allocator.deallocate(std::exchange(batch_order_, nullptr), batches_.size());
             active_ = 0;

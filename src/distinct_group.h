@@ -196,6 +196,8 @@ class DistinctState {
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
+  // Maximum total text bytes per distinct row in a staged chunk (StrRef uses uint32_t offsets).
+  static constexpr uint32_t kMaxRowText = UINT32_MAX;
 
   enum class LaneKind : uint8_t { Fixed64, Text, WideDecimal128 };
 
@@ -214,7 +216,8 @@ class DistinctState {
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
-                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes());
+                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes(),
+                uint32_t max_row_text = kMaxRowText, size_t partition_threshold = kPartitionThreshold);
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;
@@ -440,6 +443,8 @@ class DistinctState {
   size_t contexts_;
   uint64_t input_rows_;
   size_t cache_bytes_;
+  uint32_t max_row_text_;
+  size_t partition_threshold_;
   size_t key_count_;
   std::vector<LaneKind> key_kinds_;
   size_t key_text_count_ = 0;

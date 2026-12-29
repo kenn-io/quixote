@@ -2494,6 +2494,7 @@ void ParallelSpillPublishRetryPreservesSource() {
       [invoke = std::move(invoke), output, &consumer_mutex, &seen, &seen_count,
        &batches_seen, &pressure, &wide_pad, &tiny_pad](QueryState& state, size_t index) {
         const auto res = invoke(state, index);
+        if (output->sink_wake.exchange(false)) state.Wake();  // As the driver of a query does: context 0 takes the batches.
         if (index == 0) {
           while (true) {
             std::optional<Batch> taken;
@@ -2833,6 +2834,12 @@ void QuantileWithLittleScratch() {
   numbers[left ^ 1] = 5;
   numbers[right ^ 1] = 1;
   CHECK(evaluate(numbers, Type::Int64, v.Median()) == 3);
+  // The last, unpaired row is the only value between the two bounds.
+  std::array<int64_t, 33> odd;
+  std::fill_n(odd.begin(), 16, -2);
+  std::fill_n(odd.begin() + 16, 16, 9);
+  odd.back() = 5;
+  CHECK(evaluate(odd, Type::Int64, v.Median()) == 5);
   std::array<double, 32> floating;
   std::fill_n(floating.begin(), 16, -0.0);
   std::fill_n(floating.begin() + 16, 16, std::numeric_limits<double>::quiet_NaN());

@@ -24,6 +24,13 @@ reads the footer and exposes those fields in that order. Include fields used by
 filters as well as outputs. Omit `columns` to select every field. Use
 `columns=[]` to count rows without reading value columns.
 
+Some older programs wrote texts without a note in the file that they are text. Such a
+column is a `BLOB`. `qe.scan_parquet(path, binary_as_string=True)` reads each of them as
+text, and so do `read_parquet('path', binary_as_string => true)` in SQL and
+`ParquetScanOptions::binary_as_string` in C++. A query fails if it returns one of these
+texts and it is not valid UTF-8. For a single column, `decode(column)` in SQL gives the
+same text, but more slowly.
+
 Pass a single file, a directory of `.parquet` files, a glob pattern (`*`, `?`,
 `[...]`, `**`), or a nonempty iterable of them to scan several files in order.
 Glob matches and directory entries are sorted by path. Each path can be a string
@@ -62,10 +69,15 @@ Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
-per group as per page. A dictionary takes at most as much space as two pages without
+per group as per page. Columns with long texts, blobs or lists get fewer rows per page, so
+that a page has about 16 MiB at most. A dictionary takes at most as much space as two pages without
 one, so larger pages allow dictionaries with more values. With little memory left, the
 writer does without one. The writer closes the temporary file before publishing
-it. To replace an existing destination, pass `overwrite=True`.
+it. To replace an existing destination, pass `overwrite=True`. The new file then has
+the permissions of the old one and its group, but it belongs to you. If you cannot give it
+that group, others may do only what all of them could do before. If the old file has an ACL
+or you may not read it, the new one has permissions for you only. A link is replaced and
+not followed.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
@@ -317,6 +329,9 @@ A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
 or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
+
+Some writers add a checksum to each page. Quixote does not look at it, so damage inside a
+page can give wrong values without an error.
 
 A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
 reads one that does not, it raises an error that names the column and the file.

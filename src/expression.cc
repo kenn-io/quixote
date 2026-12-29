@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "expression.h"
+#include "plan_work.h"
 #include "time_format.h"
+#include "time_zone.h"
 #include "regex_engine.h"
 #include "window_frame.h"
 #include "host_aggregate.h"
@@ -162,6 +164,12 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   node.fields.reserve(when_then.size());
   for (auto& e : when_then) AddField(node, {}, std::move(e));
   return Make(std::move(node));
+}
+Expr detail::ExprAccess::AtTimeZone(Expr timestamp, std::string zone) {
+  return Make({Op::AtTimeZone, std::move(zone), 0, Type::TimestampUs(), timestamp.node_});
+}
+Expr detail::ExprAccess::InstantOf(Expr local_time, std::string zone, InstantRule rule) {
+  return Make({Op::AtTimeZone, std::move(zone), static_cast<int64_t>(rule), Type::TimestampUs(), local_time.node_});
 }
 Expr detail::ExprAccess::LastDay(Expr date) { return Make({Op::LastDay, {}, 0, Type::Date32, date.node_}); }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
@@ -435,46 +443,22 @@ Expr Expr::DayOfYear() const { return detail::ExprAccess::Make({detail::Op::DayO
 Expr Expr::Week() const { return detail::ExprAccess::Make({detail::Op::Week, {}, 0, Type::Int64, node_}); }
 Expr Expr::Quarter() const { return detail::ExprAccess::Make({detail::Op::Quarter, {}, 0, Type::Int64, node_}); }
 Expr Expr::Epoch() const { return detail::ExprAccess::Make({detail::Op::Epoch, {}, 0, Type::Float64, node_}); }
-Expr Coalesce(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "coalesce requires at least two arguments");
+Expr detail::ExprAccess::Fold(Op op, const char* name, std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, std::string(name) + " requires at least two arguments");
   // Keep the evaluation stack shallow while preserving left-to-right precedence.
   while (expressions.size() > 1) {
     size_t count = 0;
     for (size_t i = 0; i < expressions.size(); i += 2) {
       if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Coalesce, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+      else expressions[count++] = Make({op, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
     }
     expressions.erase(expressions.begin() + count, expressions.end());
   }
   return expressions.front();
 }
-Expr Greatest(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "greatest requires at least two arguments");
-  while (expressions.size() > 1) {
-    size_t count = 0;
-    for (size_t i = 0; i < expressions.size(); i += 2) {
-      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Greatest, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
-    }
-    expressions.erase(expressions.begin() + count, expressions.end());
-  }
-  return expressions.front();
-}
-Expr Least(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "least requires at least two arguments");
-  while (expressions.size() > 1) {
-    size_t count = 0;
-    for (size_t i = 0; i < expressions.size(); i += 2) {
-      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Least, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
-    }
-    expressions.erase(expressions.begin() + count, expressions.end());
-  }
-  return expressions.front();
-}
+Expr Coalesce(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Coalesce, "coalesce", std::move(expressions)); }
+Expr Greatest(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Greatest, "greatest", std::move(expressions)); }
+Expr Least(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Least, "least", std::move(expressions)); }
 Expr Expr::Month() const {
   return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int64, node_});
 }
@@ -637,6 +621,20 @@ Expr Expr::ILike(Expr pattern, std::string escape) const {
 Expr Expr::Replace(std::string from, std::string to) const {
   return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
 }
+namespace {
+bool IsConstantText(const detail::ExprNode& node) { return node.op == detail::Op::Literal && node.type.is_text(); }
+}  // namespace
+Expr detail::ExprAccess::FindText(Expr text, Expr other, TextPlace place) {
+  if (const auto& node = Get(other); IsConstantText(node))
+    return place == TextPlace::Anywhere ? text.Contains(node.name) : place == TextPlace::Begin ? text.StartsWith(node.name) : text.EndsWith(node.name);
+  return Make({Op::FindText, {}, static_cast<int64_t>(place), Type::Boolean, text.node_, other.node_});
+}
+Expr detail::ExprAccess::Replace(Expr text, Expr from, Expr to) {
+  ExprNode node{Op::Replace, {}, 0, Type::Utf8, text.node_, to.node_};
+  if (IsConstantText(Get(from))) node.name = Get(from).name;
+  else node.otherwise = from.node_;
+  return Make(std::move(node));
+}
 Expr Expr::RegexpLike(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::RegexpLike, std::move(pattern), 0, Type::Boolean, node_});
 }
@@ -757,6 +755,23 @@ void Widen(Binding& operand, Type target) {
   operand.expr = std::move(cast);
 }
 
+// An integer as a decimal, with as many digits as its type can need, or as a literal has. False for other types.
+bool ToDecimal(Binding& x) {
+  if (x.field.type.id() == TypeId::Decimal128) return true;
+  if (!x.field.type.integer_bits()) return false;
+  if (x.expr->op == Op::Literal) {
+    auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+    auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+    bound->decimal = lit.value;
+    x.expr = std::move(bound);
+    x.field.type = lit.type;
+    return true;
+  }
+  const int bits = x.field.type.integer_bits();
+  Widen(x, Type::Decimal128(bits == 64 ? (x.field.type.is_unsigned_integer() ? 20 : 19) : bits == 32 ? 10 : 5, 0));
+  return true;
+}
+
 Type CommonInteger(Type a, Type b, bool comparison = false) {
   if (a.is_unsigned_integer() == b.is_unsigned_integer())
     return a.integer_bits() >= b.integer_bits() ? a : b;
@@ -787,12 +802,28 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
   Widen(right, target);
 }
 
+// As Promote, for a comparison, which also takes an integer beside a decimal.
+void PromoteForCompare(Binding& a, Binding& b) {
+  Promote(a, b, true);
+  if (a.field.type == b.field.type || (a.field.type.id() != TypeId::Decimal128 && b.field.type.id() != TypeId::Decimal128)) return;
+  ToDecimal(a);
+  ToDecimal(b);
+}
+
 // C Data field names are NUL-terminated. Keep literal bytes intact in the
 // bound expression and escape embedded NUL only in its display name.
 std::string LiteralName(std::string name) {
-  for (auto pos = name.find('\0'); pos != name.npos; pos = name.find('\0', pos + 2))
-    name.replace(pos, 1, "\\0");
-  return name;
+  const auto first = name.find('\0');
+  if (first == name.npos) return name;
+  const auto nuls = static_cast<size_t>(std::count(name.begin() + static_cast<std::ptrdiff_t>(first), name.end(), '\0'));
+  std::string out;
+  out.reserve(name.size() + nuls);
+  out.append(name, 0, first);
+  for (size_t i = first; i < name.size(); ++i) {
+    if (name[i] == '\0') out.append("\\0", 2);
+    else out.push_back(name[i]);
+  }
+  return out;
 }
 
 // Conditional branches can disagree about child nullability. Names, metadata,
@@ -925,6 +956,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     return !value || (*value)->op == Op::TypedNull ? LitNull(to) : CastAs(ExprAccess::Share(*value), to, mode);
   };
   ExprNode cast{pack.op};
+  cast.place = pack.place;
   // Elements whose types must be known first. The cast reads them from here, because binding them once more would double
   // the work with every level.
   BoundPlan elements;
@@ -972,6 +1004,10 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
 
 std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
 bool CanOverflow(const BoundExpr& e);
+// The number of nodes a non-memoizing pass visits in a bound expression, counting a shared subexpression
+// once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
+// comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
+uint64_t SaturatingNodes(const BoundExpr& e);
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
   if (!e.type.integer_bits()) return false;
@@ -982,6 +1018,7 @@ bool SumAlwaysFits(const BoundExpr& e) {
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
+  ChargePlanWork();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (IsDistinctAggregate(node.op))
     throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
@@ -1033,6 +1070,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = true;
     return {result, {"null", node.type, true, {}}};
   }
+  result->place = node.place;
   if (IsAggregate(node.op)) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
@@ -1361,36 +1399,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         NestedCommonType(from.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
-      // The second is for SYMMETRIC.
-      return {node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high), inside};
+      // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for
+      // SYMMETRIC), so Bind's work stays linear but the tree a later non-memoizing pass walks need not.
+      // Charge that size, so a probe that is itself a large such tree (nested types wrapped in a list,
+      // say, nested in turn) is capped here rather than exploding in a downstream walk.
+      auto between = node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high);
+      ChargePlanWork(SaturatingNodes(*between));
+      return {std::move(between), inside};
     }
-    auto unify = [&](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return true;
-          if (!x.field.type.integer_bits()) return false;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return true;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-          return true;
-        };
-        if (to_decimal(a) && to_decimal(b)) return;
-      }
-    };
-    unify(left, low);
-    unify(left, high);
-    unify(low, high);
-    unify(left, low);
+    PromoteForCompare(left, low);
+    PromoteForCompare(left, high);
+    PromoteForCompare(low, high);
+    PromoteForCompare(left, low);
     const bool decimals = left.field.type.id() == TypeId::Decimal128 &&
                           low.field.type.id() == TypeId::Decimal128 &&
                           high.field.type.id() == TypeId::Decimal128;
@@ -1418,32 +1438,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Binding> items;
     items.reserve(node.fields.size());
     for (const auto& f : node.fields) items.push_back(Bind(*f.second, input, false, extract));
-    auto unify = [&](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return true;
-          if (!x.field.type.integer_bits()) return false;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return true;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-          return true;
-        };
-        to_decimal(a);
-        to_decimal(b);
-      }
-    };
-    for (auto& item : items) unify(left, item);
-    for (auto& item : items) unify(left, item);
+    for (auto& item : items) PromoteForCompare(left, item);
+    for (auto& item : items) PromoteForCompare(left, item);
     bool nullable = left.field.nullable;
     for (const auto& item : items) {
       nullable |= item.field.nullable;
@@ -1486,27 +1482,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::IsDistinctFrom) {
     auto right = Bind(*node.right, input, false, extract);
-    Promote(left, right, true);
-    if (left.field.type != right.field.type &&
-        (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
-      auto to_decimal = [](Binding& x) {
-        if (x.field.type.id() == TypeId::Decimal128) return;
-        if (!x.field.type.integer_bits()) return;
-        if (x.expr->op == Op::Literal) {
-          auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-          auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-          bound->decimal = lit.value;
-          x.expr = std::move(bound);
-          x.field.type = lit.type;
-          return;
-        }
-        const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-            : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-        Widen(x, Type::Decimal128(digits, 0));
-      };
-      to_decimal(left);
-      to_decimal(right);
-    }
+    PromoteForCompare(left, right);
     const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool ok = decimals || left.field.type == right.field.type;
     if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, right.field.type); ok = true; }
@@ -1531,31 +1507,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       thens.push_back(Bind(*node.fields[2 * k + 1].second, input, false, extract));
     }
     auto else_b = Bind(*node.otherwise, input, false, extract);
-    auto unify_cmp = [](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return;
-          if (!x.field.type.integer_bits()) return;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-        };
-        to_decimal(a);
-        to_decimal(b);
-      }
-    };
-    for (auto& w : whens) unify_cmp(left, w);
-    for (auto& w : whens) unify_cmp(left, w);
+    for (auto& w : whens) PromoteForCompare(left, w);
+    for (auto& w : whens) PromoteForCompare(left, w);
     for (const auto& w : whens) {
       const bool decimals = left.field.type.id() == TypeId::Decimal128 && w.field.type.id() == TypeId::Decimal128;
       bool ok = decimals || left.field.type == w.field.type;
@@ -1723,6 +1676,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
           throw EngineError(ErrorCode::Type, "epoch requires Date32, Date64, Timestamp or Time");
         break;
+      case Op::AtTimeZone:
+        name = "timezone";
+        if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, "a time zone requires Timestamp");
+        if (node.value && !type.timezone().empty()) throw EngineError(ErrorCode::Type, "the instant of a local time requires a Timestamp without a time zone");
+        result->time_zone = TimeZone::Find(node.name);
+        if (!result->time_zone) throw EngineError(ErrorCode::Invalid, "unknown time zone '" + node.name + "'");
+        result->type = Type::Timestamp(type.unit(), type.timezone().empty() ? "UTC" : "");
+        break;
       case Op::DateAddInterval: {
         name = "date_add_interval";
         if (!type.is_date() && type.id() != TypeId::Timestamp)
@@ -1831,6 +1792,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Repeat: name = "repeat"; break;
       case Op::Reverse: name = "reverse"; break;
       case Op::Strpos: name = "strpos"; break;
+      case Op::FindText:
+        name = std::array{"contains", "starts_with", "ends_with"}[static_cast<size_t>(node.value)];
+        break;
       case Op::LikeExpr: name = node.value ? "ilike" : "like"; break;
       case Op::InitCap: name = "initcap"; break;
       case Op::Ascii: name = "ascii"; break;
@@ -1870,9 +1834,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->regex = nullptr;
       }
     }
-    if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
+    if (regex || (node.op == Op::Replace && !node.otherwise) || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
-        node.op == Op::Strptime)
+        node.op == Op::Strptime || node.op == Op::AtTimeZone)
       arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {
@@ -1912,6 +1876,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires an integer count");
       if (node.op == Op::Strpos && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
+      if ((node.op == Op::FindText || node.op == Op::Replace) && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8");
       if (node.op == Op::LikeExpr && !rhs.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 pattern");
       if (node.op == Op::Translate && !rhs.is_text())
@@ -1940,8 +1906,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
       if ((node.op == Op::Substr || node.op == Op::Slice) && !other.field.type.integer_bits())
         throw EngineError(ErrorCode::Type, name + " requires integer positions");
-      if (node.op == Op::Translate && !other.field.type.is_text())
-        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
+      if ((node.op == Op::Translate || node.op == Op::Replace) && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8");
       if ((node.op == Op::LPad || node.op == Op::RPad || node.op == Op::Translate) &&
           other.field.type.offset_width() == 8)
         result->type = other.field.type;
@@ -2194,6 +2160,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   std::vector<Binding> terms;
   auto collect = [&](auto& self, const ExprNode& node) -> void {
     CheckStack();
+    ChargePlanWork();
     if (node.op != op) {
       terms.push_back(Bind(node, input, false, extract));
       return;
@@ -2206,6 +2173,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
     CheckStack();
+    ChargePlanWork();
     if (node.op != op) return std::move(*next++);
     auto left = self(self, *node.left);
     auto right = self(self, *node.right);
@@ -2275,6 +2243,7 @@ struct SpecialAggregates {
 };
 void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
   CheckStack();
+  ChargePlanWork();
   found.collected |= ReadsCollected(node.op);
   found.distinct |= IsDistinctAggregate(node.op);
   found.extreme |= KeepsKey(node.op);
@@ -2416,7 +2385,10 @@ bool DecimalCanFail(const BoundExpr& e) {
 
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
-  if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
+  if (e.type.id() == TypeId::Decimal128) {
+    const bool arithmetic = e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply || e.op == Op::Negate;
+    return !(arithmetic && overflow == Overflow::Accepted) && DecimalCanFail(e);
+  }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
@@ -2492,6 +2464,7 @@ bool MakesSeries(const BoundExpr& e) {
 }
 bool MakesSeries(const ExprNode& e) {
   CheckStack();
+  ChargePlanWork();
   return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
          std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field.second); });
 }
@@ -2545,9 +2518,14 @@ struct ExprWalk {
     return seen.emplace(&e, all).first->second;
   }
 };
+uint64_t SaturatingNodes(const BoundExpr& e) {
+  ExprWalk walk;
+  return walk.Of(e).nodes;
+}
 // How often the expression uses a column that `input` computes.
 size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   CheckStack();
+  ChargePlanWork();
   if (node.op == Op::Column) {
     const auto field = std::ranges::find(input.schema.fields, node.name, &Field::name);
     return field != input.schema.fields.end() && IsComputed(*input.values[field - input.schema.fields.begin()]);
@@ -2653,7 +2631,17 @@ bool ContainsReduction(const ExprNode& node);
 BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 }  // namespace
 
+// Every row has a constant, as in `count(1)`, so nobody has to look at it. Not for a distinct count, which counts it once.
+static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const BoundExpr> reduction) {
+  if (reduction->op != Op::Count || reduction->left->op != Op::Literal || reduction->left->nullable) return reduction;
+  auto rows = std::make_shared<BoundExpr>(*reduction);
+  rows->op = Op::CountRows;
+  rows->left.reset();
+  return rows;
+}
+
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
+  const PlanWorkAllowance allowance(expressions.size());
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
   const auto special = FindSpecial(expressions);
   if (special.collected) return BindCollected(input, {}, expressions);
@@ -2692,7 +2680,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     }
     plan.aggregate = binding.aggregate;
     first = false;
-    plan.values.push_back(std::move(binding.expr));
+    plan.values.push_back(CountsAllRows(std::move(binding.expr)));
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
@@ -2858,6 +2846,7 @@ std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
@@ -2865,6 +2854,7 @@ bool ContainsDistinct(const ExprNode& node) {
 
 bool ContainsReduction(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   return IsAggregate(node.op) || (node.left && ContainsReduction(*node.left)) ||
          (node.right && ContainsReduction(*node.right)) || (node.otherwise && ContainsReduction(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsReduction(*field.second); });
@@ -2878,6 +2868,7 @@ void CheckReductions(const std::vector<Expr>& aggregates) {
 // Whether an expression makes a list, struct or map of values that are none.
 bool MakesNested(const ExprNode& node) {
   CheckStack();
+  ChargePlanWork();
   if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
@@ -2888,6 +2879,7 @@ bool MakesNested(const ExprNode& node) {
 // this can take long, as for a regular expression.
 void FindNestedExtremes(const ExprNode& node, const BoundPlan& input, std::vector<const ExprNode*>& found) {
   CheckStack();
+  ChargePlanWork();
   if (KeepsKey(node.op)) {
     const auto nested = [](const Field& field) { return field.type.is_nested(); };
     if (!node.type.is_nested() && (MakesNested(*node.left) || std::ranges::any_of(input.schema.fields, nested)) &&
@@ -2903,6 +2895,7 @@ void FindNestedExtremes(const ExprNode& node, const BoundPlan& input, std::vecto
 TreePtr<const ExprNode> Replace(const TreePtr<const ExprNode>& node, const std::vector<const ExprNode*>& found,
                                 const std::vector<Expr>& with) {
   CheckStack();
+  ChargePlanWork();
   if (!node) return node;
   if (const auto at = std::ranges::find(found, node.get()); at != found.end()) return ExprAccess::Node(with[at - found.begin()]);
   auto copy = *node;
@@ -2943,6 +2936,7 @@ std::optional<std::pair<BoundPlan, std::vector<Expr>>> AddExtremeKeys(const Boun
 
 void FindDistinct(const ExprNode& node, std::vector<const ExprNode*>& found) {
   CheckStack();
+  ChargePlanWork();
   if (IsDistinctAggregate(node.op)) found.push_back(&node);
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child) FindDistinct(*child, found);
@@ -3167,6 +3161,7 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
+  const PlanWorkAllowance allowance(keys.size() + aggregates.size());
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
   const auto special = FindSpecial(aggregates);
   if (special.collected) return BindCollected(input, keys, aggregates);
@@ -3204,7 +3199,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
       value->nullable = binding.field.nullable = false;
       binding.expr = std::move(value);
     }
-    plan.values.push_back(std::move(binding.expr));
+    plan.values.push_back(CountsAllRows(std::move(binding.expr)));
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
@@ -3237,6 +3232,7 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
 BoundPlan BindSingleRow(const BoundPlan& input) {
   auto plan = StageInput(input);
   plan.single_row = true;
+  plan.single_row_place = current_place;
   for (auto& field : plan.schema.fields) field.nullable = true;
   for (auto& value : plan.values) {
     auto copy = std::make_shared<BoundExpr>(*value);
@@ -3340,12 +3336,14 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
-    if (ReadsCollected(node.op))
+    const bool extreme_row = node.op == Op::FirstKept && node.value == 2 && node.fields.size() == 1;
+    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op)) || node.otherwise))
       throw EngineError(ErrorCode::NotImplemented,
-                        "quantiles and aggregates that order or pair their rows are not supported as window functions");
+                        "quantiles and aggregates that order their rows are not supported as window functions");
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
+    fn.place = node.place;
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
     const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);
@@ -3399,6 +3397,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
           fn.aggregate = std::move(aggregate.expr);
+        }
+        if (HasSecondColumn(node.op)) {
+          fn.by = WindowValueColumn(projected, Bind(extreme_row ? *node.fields[0].second : *node.right, source, false));
+          field.nullable = true;
         }
       }
       if (fn.frame && RunsByRow(*fn.frame, fn.op, value.field.type)) {
@@ -3812,9 +3814,6 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  return;  // That grouping reads its keys as text.
-#endif
   if (!plan.aggregate) return;
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };

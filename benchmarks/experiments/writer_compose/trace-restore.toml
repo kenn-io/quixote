@@ -1,9 +1,0 @@
-[[build]]
-name = "disable-task-tracer"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo", "-B", "$native_build", "-DQUIXOTE_TASK_TRACE=OFF"]
-[[build]]
-name = "restore-normal-images"
-cwd = "$repo"
-timeout = 1200
-argv = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target", "write_probe", "writer_compose_candidate_mixed", "writer_compose_retained_mixed"]

@@ -140,28 +140,6 @@ const char* StoredKeys(std::span<const Field> fields, const char* at) {
 }
 
 // The totals of y and x over the pairs so far, by Welford's method and Chan's merge.
-struct PairMoments {
-  uint64_t count = 0;
-  double mean_y = 0, mean_x = 0, yy = 0, xx = 0, yx = 0;
-
-  // An infinity or a NaN leaves no defined totals, in whatever order rows arrive.
-  static PairMoments Of(double y, double x) {
-    const double dy = y - y, dx = x - x;
-    return {.count = 1, .mean_y = y, .mean_x = x, .yy = dy, .xx = dx, .yx = dy * dx};
-  }
-  void Merge(const PairMoments& other) {
-    const double total = static_cast<double>(count + other.count);
-    const double share = static_cast<double>(other.count) / total, weight = static_cast<double>(count) * share;
-    const double dy = other.mean_y - mean_y, dx = other.mean_x - mean_x;
-    mean_y += dy * share;
-    mean_x += dx * share;
-    // Weighted first, because the product of two differences can overflow where its share of the total fits.
-    yy += other.yy + dy * weight * dy;
-    xx += other.xx + dx * weight * dx;
-    yx += other.yx + dy * weight * dx;
-    count += other.count;
-  }
-};
 PairMoments LoadMoments(std::string_view bytes) {
   PairMoments moments;
   if (bytes.size() != sizeof(moments)) throw EngineError(ErrorCode::IO, "invalid grouped pair statistics");
@@ -179,15 +157,6 @@ PairMoments PairAt(const BoundExpr& aggregate, const Vector& values, uint64_t ro
   const auto fields = aggregate.left->type.fields();
   const auto number = [&](size_t f) { return NumberAt(fields[f].type, values.packed_fields[f], row); };
   return PairMoments::Of(number(1), number(2));
-}
-// Null for too few pairs. A division by zero gives NaN, as in DuckDB.
-std::optional<double> Statistic(Op op, const PairMoments& m) {
-  const auto n = static_cast<double>(m.count);
-  if (op == Op::CovarPop) return m.yx / n;
-  if (op == Op::CovarSamp) return m.count > 1 ? std::optional(m.yx / (n - 1)) : std::nullopt;
-  if (op == Op::RegrSlope) return m.xx == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / m.xx;
-  const double spread = std::sqrt(m.yy) * std::sqrt(m.xx);
-  return spread == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / spread;
 }
 
 void ReadEntries(const BoundExpr& expr, std::string_view bytes, std::pmr::vector<Entry>& entries, CancelCheck& check) {
@@ -268,6 +237,15 @@ std::string_view BuildList(const BoundExpr& expr, std::span<const Entry> entries
   return built.Copy(building);
 }
 }  // namespace
+
+std::optional<double> Statistic(Op op, const PairMoments& m) {
+  const auto n = static_cast<double>(m.count);
+  if (op == Op::CovarPop) return m.yx / n;
+  if (op == Op::CovarSamp) return m.count > 1 ? std::optional(m.yx / (n - 1)) : std::nullopt;
+  if (op == Op::RegrSlope) return m.xx == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / m.xx;
+  const double spread = std::sqrt(m.yy) * std::sqrt(m.xx);
+  return spread == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / spread;
+}
 
 namespace {
 // The fields of a struct after its condition, each a validity byte and, unless null, its bytes.

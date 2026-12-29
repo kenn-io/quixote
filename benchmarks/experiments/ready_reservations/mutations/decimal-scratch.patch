@@ -1,5 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -94 +94 @@
--        quantum * (sizeof(int64_t) + sizeof(Int128)) + (quantum + 7) / 8);
-+        quantum * (sizeof(int64_t) + 0) + (quantum + 7) / 8);

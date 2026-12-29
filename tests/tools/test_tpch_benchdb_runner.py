@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import benchdb_runner
+from benchmarks.tpch.audited import make_audited_context
 
 
 def test_parse_scale_specs_and_cpu_list() -> None:
@@ -136,7 +137,7 @@ def test_audited_context_rejects_unverified_scans_and_from_arrow(tmp_path: Path)
         def scan_parquet(self, path, *, columns=None):
             return _FakeQuery(f"parquet -> {path}")
 
-    audited, resolve = benchdb_runner._make_audited_context(None, _FakeSession(), {allowed_file.resolve()})
+    audited, resolve = make_audited_context(_FakeSession(), {allowed_file.resolve()})
     with pytest.raises(PermissionError, match="from_arrow"):
         audited.from_arrow(None)
     with pytest.raises(PermissionError, match="disallowed scan path"):

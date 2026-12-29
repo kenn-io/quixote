@@ -255,6 +255,10 @@ Platform differences the build handles:
 - `cmake/msvc_int128_packing.h` is included first in every C++ source. MSVC's
   headers pack standard-library types to 8 bytes, which would place `__int128`
   members of `std::optional` and similar types where clang's aligned loads fault.
+- The wheel and the `windows` preset link the C++ runtime statically
+  (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`). Its DLLs come only with the Visual C++
+  Redistributable, and without them `import quixote` fails. The C runtime stays the one of
+  Windows. `scripts/windows_wheels.py` refuses a wheel that needs other DLLs.
 - Core links compiler-rt's builtins library for 128-bit division and
   conversions; the SDK installs a copy as `quixote_builtins.lib`.
 - Test executables reserve an 8 MiB stack, as Linux gives its main thread. With
@@ -419,7 +423,7 @@ application selection is always the explicit API argument.
 ## Optional Parquet reader and writer
 
 The Parquet component builds two private PIC static codecs from vendored sources:
-Zstandard 1.5.7, and the Brotli decoder. No system package, external codec prefix
+Zstandard 1.6.0, and the Brotli decoder. No system package, external codec prefix
 or download is needed. Their upstream archives and file hashes are in
 `third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
 archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary
@@ -528,7 +532,7 @@ The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.6.0.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
@@ -556,7 +560,7 @@ Python installation is needed. For one runtime:
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.6.0.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```
@@ -586,7 +590,8 @@ every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
 the ADBC validation suite. The native tests also run on the optional TBB executor,
 with the oldest oneTBB that it accepts. The Python module of this job is built
-without TBB, like the wheels.
+without TBB, like the wheels. A second job compiles the library with GCC on an ARM
+machine, and runs nothing.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that

@@ -78,10 +78,29 @@ void TestExactMapTakesTheWordsOfItsRange() {
   filter.Insert(low - 1);
   CHECK(filter.same_members(parallel) && filter.distinct_keys() == keys.size());
 }
+
+// Neighbors that belong to one word of the map are set together. With these steps they share a word, or are just in the next one.
+void TestKeysInSteps() {
+  auto* resource = std::pmr::new_delete_resource();
+  for (const int64_t step : {1, 31, 32, 63, 64, 65, 128}) {
+    for (const int64_t low : {int64_t{-640}, int64_t{7}}) {
+      std::vector<int64_t> keys;
+      for (int64_t i = 0; i < 300; ++i) keys.push_back(low + i * step);
+      RuntimeFilter one_by_one(low, keys.back(), keys.size(), 1 << 16, resource, true), together(low, keys.back(), keys.size(), 1 << 16, resource, true);
+      for (const auto key : keys) one_by_one.Insert(key);
+      CHECK(one_by_one.dense() && one_by_one.distinct_keys() == keys.size());
+      CHECK(together.InsertRangeAtomic(keys) == keys.size());
+      CHECK(together.InsertRangeAtomic(keys) == 0);
+      together.AddDistinct(keys.size());
+      CHECK(together.same_members(one_by_one));
+    }
+  }
+}
 }  // namespace
 
 int main() {
   TestExactMapTakesTheWordsOfItsRange();
+  TestKeysInSteps();
   auto* resource = std::pmr::new_delete_resource();
   for (bool wide : {false, true}) {
     const int64_t lo = wide ? INT64_MIN : -511, hi = wide ? INT64_MAX : 777;

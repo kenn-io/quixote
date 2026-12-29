@@ -1,7 +1,0 @@
-diff --git a/src/parquet/page_header.cc b/src/parquet/page_header.cc
---- a/src/parquet/page_header.cc
-+++ b/src/parquet/page_header.cc
-@@ -41,3 +41,2 @@
-     if (incomplete_) return std::nullopt;
--    if (present != 7) Invalid("missing required Parquet page field");
-     if (sizes[1] < 0 || sizes[2] < 0) Invalid("negative Parquet page size");

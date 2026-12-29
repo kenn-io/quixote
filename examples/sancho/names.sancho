@@ -1,0 +1,11 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table doubled: each row of trades
+  price = price * 2                    -- the new price, from the old one
+  more  = price + 1                    -- reads the new one
+  paid  = trades.price * float(size)   -- reads the old one
+  keep all except size

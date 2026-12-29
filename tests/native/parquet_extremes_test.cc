@@ -135,6 +135,13 @@ void GroupsWithAndWithoutStatistics() {
     CHECK(Rows(asked.table) == expected(files) && (asked.pages > 0) == pages && asked.groups_skipped == skipped);
     // A profile counts the rows all the same.
     CHECK(asked.rows_in == static_cast<uint64_t>(files) * kRows && asked.rows_out == asked.rows_in);
+    // Every footer has the number of rows, with or without statistics.
+    for (const std::string count : {"count(*)", "count(1)", "count('x')"}) {
+      const auto counted = Ask(session, "SELECT " + count + " AS a FROM " + name);
+      CHECK(Rows(counted.table) == Lines{std::to_string(files * kRows)} && counted.pages == 0 && counted.groups_skipped == files * (kRows / kGroup));
+      CHECK(counted.rows_in == static_cast<uint64_t>(files) * kRows && counted.rows_out == counted.rows_in);
+    }
+    CHECK(Rows(Ask(session, std::string("SELECT count(NULL) AS a, count(CAST(NULL AS INTEGER)) AS b FROM ") + name).table) == Lines{"0|0"});
   }
 }
 

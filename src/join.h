@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include "pipeline.h"
 
 namespace quixote::detail {
@@ -45,7 +46,23 @@ struct JoinPlan {
   std::optional<BoundPlan> filter;
   std::vector<std::size_t> output_columns;
   std::optional<AsofMatch> asof{};
+  // The left rows come out in the order in which they came, also if the join goes to disk. Without this they do so only in
+  // memory. It costs nothing if the next step does not look at the order.
+  bool keeps_order = false;
+  // Joins that also give out right rows cannot do that.
+  bool KeepsLeftOrder() const {
+    return keeps_order && (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti);
+  }
 };
+// When several contexts match the rows of a join that went to disk: from this much memory for each of them on, and how many left rows
+// one of them takes at first. A join takes the numbers of the thread that submits it. Tests can lower them for small inputs.
+struct JoinReplaySteps {
+  uint64_t context_bytes = 2 << 20;
+  uint32_t rows = 1024;
+  std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
+};
+inline thread_local JoinReplaySteps join_replay_steps;
+
 // Whether a join reads its build side in the order of the scan below it, although nobody
 // needs that order for the result. The join then has fewer cache misses, and it indexes
 // one or two integer keys without a hash table if they arrive sorted. But the contexts

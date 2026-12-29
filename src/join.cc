@@ -6,6 +6,7 @@
 #include "pair_filter.h"
 #include "join_lookup.h"
 #include "range_publisher.h"
+#include "restored_order.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "group_hash.h"
@@ -1898,7 +1899,7 @@ class BuildStore {
                               const Schema& schema, const Batch& left, std::span<const Pair> pairs,
                               const QueryState& query, bool use_projected = true, uint64_t room = UINT64_MAX) const {
     std::pmr::vector<Column> columns(&resource);
-    const auto nleft = left.schema().fields.size();
+    const auto nleft = plan_.left.plan->schema.fields.size();  // `left` can have a number too, see GraceJoin.
     columns.reserve(schema.fields.size());
     std::pmr::vector<uint32_t> offsets(&resource);
     offsets.reserve(pairs.size());
@@ -2567,15 +2568,23 @@ class GraceJoin {
     uint8_t depth = 0;
   };
  public:
-  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
-      : plan_(plan), budget_(budget), r_(r), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
-        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
+  // With `order` the rows come out with the number of their left row in one more column. The left rows get it when they are
+  // read, and take it with them to disk.
+  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts,
+            const RestoredOrder* order, JoinReplaySteps steps)
+      : plan_(plan), budget_(budget), r_(r), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
+        contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
         left_hits_(r), read_hits_(r), right_hits_(r) {
     const auto nleft = plan.left.plan->schema.fields.size();
     matches_.AddMatches(plan);
+    if (order_) {
+      left_schema_.fields.push_back(order_->numbered().fields.back());
+      matches_.fixed += sizeof(int64_t);
+      others_.fixed += sizeof(int64_t);
+    }
     for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
       const auto& type = plan.schema.fields[out].type;
       const auto source = static_cast<uint32_t>(plan.output_columns.empty() ? out : plan.output_columns[out]);
@@ -2712,6 +2721,7 @@ class GraceJoin {
         std::lock_guard lock(out.mutex);
         if (out.batch) return out.BlockProducer();
         out.batch.swap(p.pending);
+        if (order_) out.batch_ordinal = 2 * pass_ + 1;
         out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
@@ -2774,7 +2784,7 @@ class GraceJoin {
           const auto count = FitPairs(others_, *chunk_, *probe_frame_, p.result, PairShare(), others_.largest);
           if (count < p.result.size()) next = p.result[count].left;
           p.result.resize(count);
-          p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result, q);
+          p.pending = Gather(*probe_frame_, p.result, q);
           unmatched_ = next;
           return InvokeResult::Ready;
         }
@@ -2799,6 +2809,7 @@ class GraceJoin {
       return InvokeResult::Ready;
     }
     chunk_.reset();
+    ++pass_;
     chunk_ready_ = probe_done_ = false;
     tail_ = tail_published_ = hit_offset_ = 0;
     probe_reader_ = {};
@@ -2842,13 +2853,14 @@ class GraceJoin {
   InvokeResult EmitNullKeys(QueryState& q, size_t index, Partition& part, ProbeContext& p) {
     if (!part.probe && !part.build) {
       parts_.pop_back();
+      ++pass_;
       return InvokeResult::Ready;
     }
     const bool build = !part.probe;
     return IO(q, index, [this, &part, &p, build] {
       auto& file = build ? part.build : part.probe;
       auto& reader = build ? build_reader_ : probe_reader_;
-      const auto& input = (build ? plan_.right : plan_.left).plan->schema;
+      const auto& input = build ? plan_.right.plan->schema : left_schema_;
       auto batch = reader.Next(*file, input, budget_);
       if (!batch) {
         file.reset();
@@ -2864,7 +2876,8 @@ class GraceJoin {
         else if ((source >= nleft) == build) columns.push_back(Columns(*batch)[build ? source - nleft : source]);
         else columns.push_back(NullColumn(budget_, plan_.schema.fields[out].type, batch->num_rows()));
       }
-      p.pending = MakeSinkBatch(budget_, plan_.schema, batch->num_rows(), columns);
+      if (order_) columns.push_back(Columns(*batch).back());
+      p.pending = MakeSinkBatch(budget_, order_ ? order_->numbered() : plan_.schema, batch->num_rows(), columns);
     });
   }
 
@@ -2881,7 +2894,7 @@ class GraceJoin {
     splitting_build_ = split_->build.has_value();
     return IO(q, index, [this] {
       auto& file = splitting_build_ ? split_->build : split_->probe;
-      const auto& schema = (splitting_build_ ? plan_.right : plan_.left).plan->schema;
+      const auto& schema = splitting_build_ ? plan_.right.plan->schema : left_schema_;
       if (auto batch = split_reader_.Next(*file, schema, budget_)) staged_.push_back(*batch);
       else {
         file.reset();
@@ -2950,7 +2963,15 @@ class GraceJoin {
     // Slice first so row indices remain representable for large imported batches.
     std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), r_);
     for (auto& col : columns) col.offset += first;
-    auto slice = MakeSinkBatch(budget_, batch.schema(), n, columns);
+    const bool numbers = order_ && !build && !split_;
+    if (numbers) {
+      auto rows = MutableBuffer::Allocate(budget_, n * sizeof(int64_t));
+      std::iota(reinterpret_cast<int64_t*>(rows.data()), reinterpret_cast<int64_t*>(rows.data()) + n, next_row_);
+      columns.push_back({std::move(rows).Freeze(), {}});
+      next_row_ += n;
+      bytes += n * sizeof(int64_t);
+    }
+    auto slice = MakeSinkBatch(budget_, numbers ? left_schema_ : batch.schema(), n, columns);
     input_offset_ += n;
     if (input_offset_ == batch.num_rows()) {
       staged_.pop_front();
@@ -3255,9 +3276,23 @@ class GraceJoin {
     return InvokeResult::Ready;
   }
 
+  Batch Gather(const Batch& left, std::span<const Pair> pairs, const QueryState& q) {
+    auto rows = *chunk_->Gather(budget_, *r_, plan_.schema, left, pairs, q);
+    if (!order_) return rows;
+    const auto& from = Columns(left).back();
+    auto numbers = MutableBuffer::Allocate(budget_, pairs.size() * sizeof(int64_t));
+    auto* out = reinterpret_cast<int64_t*>(numbers.data());
+    for (const auto pair : pairs) *out++ = Read<int64_t>(from, pair.left);
+    std::pmr::vector<Column> columns(Columns(rows).begin(), Columns(rows).end(), r_);
+    columns.push_back({std::move(numbers).Freeze(), {}});
+    return MakeSinkBatch(budget_, order_->numbered(), pairs.size(), columns);
+  }
+
   InvokeResult ReadProbe(QueryState& q, size_t index, Partition& part) {
     return IO(q, index, [this, &part] {
-      read_frame_ = probe_reader_.Next(*part.probe, plan_.left.plan->schema, budget_);
+      read_frame_ = probe_reader_.Next(*part.probe, left_schema_, budget_);
+      // The numbers in a file grow, so a limit can have enough by now.
+      if (read_frame_ && order_ && Read<int64_t>(Columns(*read_frame_).back(), 0) > order_->last_number()) read_frame_.reset();
       if (!read_frame_) { probe_done_ = true; return; }
       if (!TrackMatchedLeft(plan_.type)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
@@ -3271,9 +3306,9 @@ class GraceJoin {
   // batch costs a handoff for few rows. Aim for one batch per range, going by
   // the matches of the ranges already published from this build chunk.
   uint32_t ProbeRows() const {
-    if (!probed_rows_) return kLookup;
+    if (!probed_rows_) return steps_.rows;
     const auto rows = matches_.pairs * probed_rows_ / std::max(probed_pairs_, probed_rows_);
-    return std::max<uint64_t>(rows / kLookup, 1) * kLookup;
+    return std::max<uint64_t>(rows / steps_.rows, 1) * steps_.rows;
   }
 
   InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
@@ -3284,6 +3319,7 @@ class GraceJoin {
         std::lock_guard output(out.mutex);
         if (out.batch) return out.BlockProducer();
         out.batch.swap(p.pending);
+        if (order_) out.batch_ordinal = 2 * pass_;
         out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
@@ -3302,6 +3338,7 @@ class GraceJoin {
       if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
       p.left = probe_frame_;
       p.begin = position_;
+      if (steps_.together && position_ != published_) ++*steps_.together;
       p.count = std::min<uint64_t>(ProbeRows(), probe_frame_->num_rows() - position_);
       position_ += p.count;
       p.lane = p.probed = 0;
@@ -3349,7 +3386,7 @@ class GraceJoin {
     if (!left_hits_.empty())
       for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
     if (!pairs.empty() && emits)
-      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs, q);
+      p.pending = Gather(*p.left, pairs, q);
     if (!right_hits_.empty())
       for (auto pair : pairs) right_hits_.Set(pair.right);
     p.candidates.erase(p.candidates.begin(), p.candidates.begin() + taken);
@@ -3412,10 +3449,17 @@ class GraceJoin {
   const JoinPlan& plan_;
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
+  const RestoredOrder* const order_;
+  Schema left_schema_;    // of the files, with the number if there is one
+  int64_t next_row_ = 0;  // the number of the next left row
+  // Counts the chunks and the files with null keys. What comes out of each has growing numbers, if the pairs and the rows
+  // without a partner count as two.
+  uint64_t pass_ = 0;
   // For a few contexts to probe an index in memory. After a join on disk the rows have another order, so the choice
   // should not depend on the number of threads.
   const uint64_t probe_bytes_;
   const size_t contexts_;
+  const JoinReplaySteps steps_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
   const size_t holders_, all_contexts_;
@@ -4498,12 +4542,20 @@ class JoinState {
 class SpillableJoinState final : public JoinState {
  public:
   SpillableJoinState(const std::shared_ptr<BudgetResource>& r, const std::shared_ptr<QueryBudget>& budget,
-                     const JoinPlan& plan, size_t contexts)
-      : JoinState(r, budget, plan, contexts), grace_(plan, budget, r.get(), contexts) {}
+                     const JoinPlan& plan, size_t contexts, const OutputState& output, JoinReplaySteps steps)
+      : JoinState(r, budget, plan, contexts),
+        order_(plan.KeepsLeftOrder() && output.ordered_output
+                   ? std::make_unique<RestoredOrder>(r, budget, plan.schema, output.wanted_rows, contexts) : nullptr),
+        grace_(plan, budget, r.get(), contexts, order_.get(), steps) {
+    if (order_) order_->rows().op = output.op;
+  }
 
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
+    // First what comes after the join, so that it does not run ahead.
+    if (built && order_)
+      if (const auto result = order_->Invoke(query, index, output); result != InvokeResult::Waiting || order_->rows().finished) return result;
     StateLock lock(mutex_, broken_, std::defer_lock);
     // During replay only the owner of the next range can publish it. That
     // worker must observe the current output slot even if a peer holds the lock.
@@ -4512,6 +4564,10 @@ class SpillableJoinState final : public JoinState {
     if (broken_) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
+    if (built && order_) {
+      const auto result = grace_.Replay(query, index, left, order_->rows(), local, lock);
+      return result == InvokeResult::Finished ? InvokeResult::Ready : result;
+    }
     if (built) return grace_.Replay(query, index, left, output, local, lock);
     ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
     const bool spilling = grace_.spilled();
@@ -4541,6 +4597,7 @@ class SpillableJoinState final : public JoinState {
   }
 
  private:
+  const std::unique_ptr<RestoredOrder> order_;  // If the next step looks at the order of the left rows.
   GraceJoin grace_;
   std::atomic<bool> in_memory_{false};
 };
@@ -4602,7 +4659,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
     std::shared_ptr<JoinState> state;
     std::shared_ptr<SpillableJoinState> spill;
   };
-  return [=, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
+  return [=, steps = join_replay_steps, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
       if (r->ledger()->spill && !plan->right_keys.empty()) {
@@ -4614,7 +4671,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
           right->max_buffered_rows = std::max(right->max_buffered_rows, left->max_buffered_rows);
         }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
-            r, query.budget(), *plan, contexts);
+            r, query.budget(), *plan, contexts, *output, steps);
         lazy->spill->SetBounds(bounds);
         return;
       }

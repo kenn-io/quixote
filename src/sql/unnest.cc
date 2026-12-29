@@ -49,15 +49,6 @@ std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_
 
 namespace {
 
-ExprAst PhysicalColumn(const std::string& physical, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Column;
-  out.pos = pos;
-  out.text = physical;
-  out.physical = physical;
-  return out;
-}
-
 ColumnRef HiddenColumn(const std::string& physical, Type type, bool nullable) {
   return {"", "", physical, detail::FoldAscii(physical), physical, type, nullable, true};
 }
@@ -192,10 +183,7 @@ struct Rows {
 ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::string>& right, Position pos) {
   std::vector<ExprAst> terms;
   for (size_t i = 0; i < left.size(); ++i) {
-    ExprAst equal;
-    equal.kind = ExprKind::Binary;
-    equal.pos = pos;
-    equal.text = "=";
+    auto equal = Node(ExprKind::Binary, pos, "=");
     equal.args = {PhysicalColumn(left[i], pos), PhysicalColumn(right[i], pos)};
     SetNesting(equal);
     terms.push_back(std::move(equal));
@@ -331,6 +319,40 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
   return ranked;
 }
 
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order) {
+  std::vector<Expr> groups, out, first;
+  for (const auto& key : keys) {
+    groups.push_back(Col(key));
+    out.push_back(Col(key));
+  }
+  try {
+    // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
+    // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower
+    // for two columns and one sort key, and up to four times faster for more.
+    if (order.empty() || columns.size() + order.size() <= 3) {
+      for (const auto& column : columns) {
+        first.push_back(Col(column).First(order).Alias(column));
+        out.push_back(Col(column));
+      }
+    } else {
+      const std::string row = st.FreshCol("__first");
+      std::vector<std::pair<std::string, Expr>> fields;
+      for (const auto& column : columns) {
+        const auto field = std::to_string(fields.size());  // a column can have no name, and a field needs one
+        fields.emplace_back(field, Col(column));
+        out.push_back(Col(row).StructField(field).Alias(column));
+      }
+      first.push_back(StructPack(std::move(fields)).First(order).Alias(row));
+    }
+    auto found = query.GroupBy(std::move(groups), std::move(first)).Select(std::move(out));
+    (void)found.schema();
+    return found;
+  } catch (const EngineError&) {  // A window takes more: an order by a list or by many keys, or a value of the deepest type.
+    return {};
+  }
+}
+
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
   const Domain domain = MakeDomain(st, outer, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
@@ -409,9 +431,7 @@ std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
   const std::string function = UnnestName(unnest), name = unnest.alias.empty() ? function : unnest.alias;
   const std::string list = detail::FoldAscii(name) == "__list" ? "__list_" : "__list";
   const auto column = [&](const std::string& qualifier, const std::string& text) {
-    ExprAst out;
-    out.kind = ExprKind::Column;
-    out.pos = unnest.pos;
+    auto out = Node(ExprKind::Column, unnest.pos);
     out.qualifier = qualifier;
     out.text = text;
     return out;

@@ -26,6 +26,7 @@ struct ValueEncoding {
   // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
   uint32_t fixed = 0;
   bool uuid = false;  // The column has the texts of these UUIDs.
+  bool unmarked = false;  // The file has bytes and does not say what they are.
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
@@ -206,7 +207,8 @@ struct TableFile {
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
-                                        const TableColumns* table = nullptr, std::span<const TableFile> table_files = {});
+                                        const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
+                                        bool binary_as_string = false);
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -256,5 +258,5 @@ bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> col
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
-                          const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
+                          const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {}, bool binary_as_string = false);
 }  // namespace quixote::detail::parquet_scan

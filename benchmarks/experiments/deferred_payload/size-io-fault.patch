@@ -1,6 +1,0 @@
---- a/src/parquet/scan.cc
-+++ b/src/parquet/scan.cc
-@@ -249,2 +249 @@
--      query.StartIO(index, [this, &context] { context.current_size = plan_.file->size(); });
--      return {{}, false, ScanStatus::Waiting};
-+      context.current_size = plan_.file->size();
