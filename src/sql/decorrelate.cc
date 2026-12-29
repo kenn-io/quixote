@@ -2821,6 +2821,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const bool lag = (fn == "lag") == (offset >= 0);
     if (offset < 0) offset = NegateIntervalCount(offset, ast.args[1].pos);
     raw_win = lag ? val.expr.Lag(offset, fallback, ignore_nulls) : val.expr.Lead(offset, fallback, ignore_nulls);
+    if (!offset) computed_default.reset();  // A row always finds itself, also with a NULL that IGNORE NULLS would pass over.
     if (computed_default) has_row = lag ? Lit(true).Lag(offset) : Lit(true).Lead(offset);
     result_type = val.type;
   } else if (reads_row) {

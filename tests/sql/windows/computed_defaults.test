@@ -35,6 +35,17 @@ id int64  a int64  b decimal128(2, 1)
 4         4        5.5
 5         40       5.0
 
+# A row finds itself, also if it has a NULL.
+query
+SELECT id, lag(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS a, lead(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS b, lead(x, 0, x + id) OVER (PARTITION BY g ORDER BY id) AS c FROM t ORDER BY id
+----
+id int64  a int64  b int64  c int64
+1         10       10       10
+2         NULL     NULL     NULL
+3         30       30       30
+4         40       40       40
+5         50       50       50
+
 # The default takes the type of the value.
 query
 SELECT id, lag(d, 1, id) OVER (ORDER BY id) AS a, typeof(lag(d, 1, id) OVER (ORDER BY id)) AS b, lag(id, 1, d) OVER (ORDER BY id) AS c FROM t WHERE d IS NOT NULL ORDER BY id
