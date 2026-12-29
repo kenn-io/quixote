@@ -26,7 +26,7 @@ relational queries and time series.
 </p>
 
 <p class="qx-speed-line" markdown>
-On TPC-H, Quixote SQL has the lowest total on all three machines we measured; on 64 threads of an AMD EPYC 7763 in a warm session, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on Parquet V1 files ([benchmarks](benchmarks.md)).
+On TPC-H, it has the lowest total of the engines we measured, on all three machines. DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on our 64-core server, in warm sessions. [How we measure](benchmarks.md)
 </p>
 
 <div class="qx-hero-controls" markdown>
@@ -268,7 +268,9 @@ Writing the same lookup in Sancho fails at check time with the exact repair.
 Calling `session.check_sancho(program)` returns the mistake as data with its
 line, columns, message, and hint, even against empty table schemas.
 
-<div class="qx-pane qx-pane--narrow" markdown>
+<div class="qx-grid" markdown>
+
+<div class="qx-pane" markdown>
 
 <div class="qx-pane-head" markdown>
 
@@ -287,6 +289,8 @@ line, columns, message, and hint, even against empty table schemas.
 ```text
 --8<-- "examples/front_page/lookahead_broken.txt"
 ```
+
+</div>
 
 </div>
 

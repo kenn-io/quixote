@@ -872,7 +872,7 @@ body:has(.qx-home) .md-sidebar--secondary {
   letter-spacing: -0.036em;
   font-weight: 750;
   margin: 0 0 0.75rem;
-  max-width: 24ch;
+  max-width: 13.5em;  /* One sentence on each line. */
 }
 
 .qx-home h1 .headerlink,
@@ -1003,10 +1003,6 @@ body:has(.qx-home) .md-sidebar--secondary {
   border-radius: 12px;
   background-color: var(--qx-bg);
   overflow: hidden;
-}
-
-.qx-pane--narrow {
-  max-width: 42rem;
 }
 
 .qx-pane-head {
@@ -1221,11 +1217,6 @@ body:has(.qx-home) .md-sidebar--secondary {
   max-width: 48rem;
   font-size: 0.78rem;
   line-height: 1.6;
-}
-
-.qx-diagnostic {
-  margin-top: 0.75rem;
-  max-width: 56rem;
 }
 
 .qx-diagnostic pre > code {
