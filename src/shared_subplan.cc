@@ -447,19 +447,11 @@ class SharedPlanner {
   // level of a query reads the one below twice, the work doubles with each of them. That ends
   // at a node that is `kRepeated` in a row with several readers, one node inside the other, if
   // one of them is sure to read it in full. Whatever comes of that, such as an error in its last row,
-  // then comes without sharing too. A grouping is shared if every reader is sure to read all rows, as in the arms of a
-  // UNION ALL without a LIMIT. It gives no row before it has all, and each reader that computes it again needs the
-  // memory for its groups. But a filter on the keys goes below the grouping of its reader. So if a value can fail the
-  // grouping, a reader with a filter may get by without that group, and nothing is shared. `whole` is whether the
-  // caller takes all rows of the query.
+  // then comes without sharing too. A total, which is one row, is shared if every reader is sure to read it, as in the
+  // arms of a UNION ALL without a LIMIT. It comes only after all rows below it, so nobody waits longer for it. That is
+  // not so simple for groups: there can be many to hold, and a reader with a filter on the keys may do without some
+  // that are large, or fail. `whole` is whether the caller takes all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
-    // Inputs come first.
-    for (const auto* node : order_) {
-      if (kept_.contains(node)) continue;
-      bool can_fail = CanFail(*node);
-      ForEachInput(*node, [&](const QueryData& input) { can_fail = can_fail || uses_.at(&input).can_fail; });
-      uses_.at(node).can_fail = can_fail;
-    }
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
@@ -475,7 +467,7 @@ class SharedPlanner {
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
                          (use.repeated >= kRepeated && use.sure == Sure::Values) ||
-                         (!use.leaves_rows && !use.leaves_values && !(use.can_fail && use.filtered) && Groups(node)))));
+                         (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
       const size_t scope = use.runs ? use.scope : NewScope(use.scope);
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
@@ -501,7 +493,6 @@ class SharedPlanner {
         const bool may_not_run = (!use.share && use.may_not_run) || MayNotRun(node, place, !leaves_rows);
         upstream.may_not_run |= may_not_run;
         upstream.leaves_values |= !needs_values;
-        upstream.filtered |= Filters(node, input) || (!use.share && use.filtered);
         upstream.leaves_rows |= may_not_run || stops || (leaves_rows && !ReadsAll(node, place));
         ++place;
       });
@@ -586,7 +577,6 @@ class SharedPlanner {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
     bool once = false;
-    bool can_fail = false;  // The node, or one below it.
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
@@ -595,8 +585,8 @@ class SharedPlanner {
     size_t scope = SIZE_MAX;
     bool runs = false;
     Sure sure = Sure::Nothing;
-    // Whether some reader may not run, may leave rows, may leave values, or may not need the groups of all keys.
-    bool may_not_run = false, leaves_rows = false, leaves_values = false, filtered = false;
+    // Whether some reader may not run, may leave rows, or may leave values.
+    bool may_not_run = false, leaves_rows = false, leaves_values = false;
     JoinChild result;
   };
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
@@ -607,27 +597,11 @@ class SharedPlanner {
     if (node.input->join) return place == 0;
     return node.input->set_op->kind == SetKind::UnionAll && place == 1 && !in_full;
   }
-  // Whether the rows of a node are groups. A list in one of them can become any number of rows, which are not worth
-  // keeping. Then the grouping below is shared.
-  static bool Groups(const QueryData& node) {
+  // Whether a node gives the one row of a grouping without keys. A list in it can become many.
+  static bool IsTotal(const QueryData& node) {
     auto stage = node.plan.get();
     while (stage && !stage->aggregate && !stage->unnest) stage = stage->upstream.get();
-    return stage && stage->aggregate;
-  }
-  // Whether the node needs only some rows of the input, by a condition or a partner.
-  static bool Filters(const QueryData& node, const QueryData& input) {
-    const auto conditions = [](const QueryData& of) {
-      size_t count = 0;
-      for (auto stage = of.plan.get(); stage; stage = stage->upstream.get()) count += stage->predicates.size();
-      return count;
-    };
-    if (node.right) return node.input->join || node.input->set_op->kind != SetKind::UnionAll || conditions(node);
-    return node.IsRecursion() || conditions(node) > conditions(input);  // The stages of the input are among those of the node.
-  }
-  // Whether a value can fail the node, apart from its inputs.
-  static bool CanFail(const QueryData& node) {
-    const auto& join = node.input->join;
-    return node.IsRecursion() || (join && join->filter && PlanCanFail(*join->filter)) || PlanCanFail(*node.plan);
+    return stage && stage->aggregate && stage->keys.empty();
   }
   // Whether a node takes all rows of the input at this place before it gives one.
   static bool ReadsAll(const QueryData& node, size_t place) {

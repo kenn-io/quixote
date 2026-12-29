@@ -1,4 +1,4 @@
-# Several arms of a UNION ALL read one grouping. They share it, and each has to see all of its rows.
+# Several arms of a UNION ALL read one grouping. They share a total, and each has to see all of the rows.
 
 statement ok
 CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', NULL), (4, NULL, 40), (5, 'b', 50), (6, 'c', NULL)) AS v(id, g, x)

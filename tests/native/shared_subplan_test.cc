@@ -86,30 +86,24 @@ size_t Groupings(const Session& session, const std::string& sql) {
   return std::ranges::count_if(result.profile()->operators, [](const auto& op) { return op.name == "GroupBy" && op.rows_in == 1000; });
 }
 
-// A union gives the rows of its first arm early. A grouping has none to give before it has read everything, so the arms can
-// share it if each of them is sure to take all of it. Under a LIMIT, or with a filter of its own, no arm may pay for the others.
-void ArmsOfAUnionShareAGrouping() {
+// A union gives the rows of its first arm early. A total has no row to give before it has read everything, so the arms can
+// share it if each of them is sure to take it. Under a LIMIT that is not so, and then no arm may pay for the others.
+void ArmsOfAUnionShareATotal() {
   Session session(MakeTestRuntime({.cpu_threads = 2}));
   session.Execute("CREATE TABLE t AS SELECT i AS id, i % 10 AS k FROM range(1000) AS r(i)");
   const std::string total = "WITH s AS (SELECT sum(id) AS a, count(*) AS n FROM t) ", groups = "WITH s AS (SELECT k, count(*) AS n FROM t GROUP BY k) ";
   for (const auto& [sql, times] : std::initializer_list<std::pair<std::string, size_t>>{
            {total + "SELECT a FROM s UNION ALL SELECT n FROM s UNION ALL SELECT a + n FROM s", 1},
-           {"WITH s AS (SELECT max(id) AS a, count(*) AS n FROM t) SELECT a FROM s WHERE a > 5 UNION ALL SELECT n FROM s WHERE n < 5", 1},
-           {total + "SELECT a FROM s WHERE a > 5 UNION ALL SELECT n FROM s WHERE n < 5", 2},  // The sum could leave its type.
+           {total + "SELECT a FROM s WHERE a > 5 UNION ALL SELECT n FROM s WHERE n < 5", 1},
+           {total + "SELECT max(x) AS m FROM (SELECT a AS x FROM s UNION ALL SELECT n FROM s) AS q", 1},
            {total + "SELECT a FROM s UNION ALL SELECT n FROM s ORDER BY 1 LIMIT 1", 1},
            {total + "SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 1", 1},
            {total + "SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 2", 2},
-           {total + "SELECT max(x) AS m FROM (SELECT a AS x FROM s UNION ALL SELECT n FROM s) AS q", 1},
            {total + "SELECT id FROM t UNION ALL SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 5", 0},
-           {groups + "SELECT k FROM s UNION ALL SELECT n FROM s", 1},
-           {groups + "SELECT k FROM s WHERE n > 5 UNION ALL SELECT count(*) FROM s UNION ALL SELECT max(n) FROM s ORDER BY 1", 1},
-           {groups + "SELECT k FROM s UNION ALL SELECT n FROM s LIMIT 0", 0},
-           {groups + "SELECT max(k) AS k FROM s UNION ALL SELECT max(n) FROM s LIMIT 2", 2},
-           {groups + "SELECT n FROM s WHERE k > 5 UNION ALL SELECT n FROM s WHERE k < 5", 1},
-           {"WITH s AS (SELECT k, max(id * 2) AS m FROM t GROUP BY k) SELECT m FROM s UNION ALL SELECT max(m) FROM s", 1},
-           {"WITH s AS (SELECT k, max(id * 2) AS m FROM t GROUP BY k) SELECT m FROM s UNION ALL SELECT m FROM s WHERE k < 5", 1},  // The second groups 500 rows.
            // Below a step that makes many rows of one.
            {total + ", u AS (SELECT unnest(range(n * 2)) AS x FROM s) SELECT max(x) AS x FROM u UNION ALL SELECT min(x) FROM u", 1},
+           // Groups can be many, and a reader may not need all.
+           {groups + "SELECT k FROM s UNION ALL SELECT n FROM s", 2},
        }) {
     if (const auto found = Groupings(session, sql); found != times)
       throw std::runtime_error(sql + ": grouped " + std::to_string(found) + " times and not " + std::to_string(times));
@@ -119,7 +113,7 @@ void ArmsOfAUnionShareAGrouping() {
 int main() {
   try {
     LastReaderLeavesDuringTheCopy();
-    ArmsOfAUnionShareAGrouping();
+    ArmsOfAUnionShareATotal();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
