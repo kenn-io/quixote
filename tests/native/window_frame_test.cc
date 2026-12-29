@@ -991,7 +991,7 @@ void RowRangesKeepFloatingPointBits() {
       Scoped steps(sort_step_rows, SortStepRows{.output = range});
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo"),
-                                v.CovarPop(Col("o")).Alias("c"), v.RegrSlope(Col("o")).Alias("slope"), Col("o").ArgMin(v).Alias("least")},
+                                v.CovarPop(Col("o")).Alias("c"), Col("o").RegrSlope(v).Alias("slope"), Col("o").ArgMin(v).Alias("least")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.max_contexts = contexts, .profile = true});
       CHECK(EvaluatedByRows(result.profile()));
