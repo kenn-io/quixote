@@ -97,6 +97,30 @@ ts timestamp(ns, UTC)   latest float64?  recent float64?
 2026-01-05 14:30:10+00  5.0              12.0
 2026-01-05 14:31:00+00  15.0             15.0
 
+# Below a `sort by` they stand by the time all the same, and only those of one time as it puts them. Without a time all of them do.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table smallest_total: each group of trades by sym
+  total = sum(size)
+  sort by total
+
+table largest_size: each row of trades
+  keep size
+  sort by size down
+
+table result: one group of smallest_total
+  smallest = first((smallest_total as o where true).sym)
+  largest  = last((smallest_total as o where true).sym)
+  earliest = first((largest_size as o where true).size)
+  at_one   = last((largest_size as o at 2026-01-05T14:30:10Z).size)
+----
+smallest utf8?  largest utf8?  earliest int64?  at_one int64?
+B               A              1                2
+
 # Bounds that have nothing to do with each other, and conditions that compare both rows.
 statement ok
 CREATE TABLE sessions AS SELECT * FROM (VALUES ('early', TIMESTAMPTZ '2026-01-05 14:30:00+00', TIMESTAMPTZ '2026-01-05 14:30:10+00'), ('late', TIMESTAMPTZ '2026-01-05 14:30:10+00', TIMESTAMPTZ '2026-01-05 15:00:00+00'))

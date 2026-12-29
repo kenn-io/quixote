@@ -52,7 +52,7 @@ class Anywhere:
         self.names, self.keys = before
 
     def literal(self, kind: str) -> str:
-        return self.pick(LITERALS[kind]) if kind in LITERALS else 'instant "2026-01-05T14:30:02Z"'
+        return self.pick(LITERALS[kind]) if kind in LITERALS else "2026-01-05T14:30:02Z"
 
     def plain(self, kind: str) -> str:
         """A value that is right here."""

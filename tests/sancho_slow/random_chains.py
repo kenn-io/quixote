@@ -5,7 +5,7 @@ For `first` and `last` it counts only among rows of one time, and for windows on
 programs into its files `chains_*.test`."""
 from __future__ import annotations
 
-LITERALS = {"int": ["1", "-2"], "float": ["1.5e0", "7"], "decimal": ["0.1", "3"], "text": ['"A"', '""'], "bool": ["true", "false"], "instant": ['instant "2026-01-05T14:30:04Z"']}
+LITERALS = {"int": ["1", "-2"], "float": ["1.5e0", "7"], "decimal": ["0.1", "3"], "text": ['"A"', '""'], "bool": ["true", "false"], "instant": ["2026-01-05T14:30:04Z"]}
 
 
 def bare(kind: str) -> str:
