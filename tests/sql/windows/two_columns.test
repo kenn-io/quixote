@@ -122,6 +122,18 @@ i int32  rows int32  pairs int64  pop float64
 8        8           4            0.375
 9        8           5            -1.0
 
+# What fails in a row that the filter leaves out does no harm. DuckDB computes both columns for all rows.
+skipif duckdb
+query
+SELECT i, arg_max(i, s::INTEGER) FILTER (WHERE s <> 'x') OVER w AS greatest, arg_min(s::INTEGER, i) FILTER (WHERE s <> 'x') OVER w AS least, round(covar_pop(s::INTEGER, s::INTEGER * i) FILTER (WHERE s <> 'x') OVER w, 9) AS pop
+FROM (VALUES (1, '5'), (2, 'x'), (3, '7'), (4, '6')) AS v(i, s) WINDOW w AS (ORDER BY i) ORDER BY i
+----
+i int64  greatest int64  least int32  pop float64
+1        1               5            0.0
+2        1               5            0.0
+3        3               5            8.0
+4        3               5            5.333333333
+
 # Lists and structs as values, constants, and the results of a GROUP BY.
 query
 SELECT i, arg_max([i, i], y) OVER (ORDER BY i) AS list, arg_min({'i': i, 's': s}, y) OVER (ORDER BY i DESC) AS struct, arg_min('c', y) OVER (ORDER BY i) AS constant, arg_min(NULL::DATE, y) OVER () AS none

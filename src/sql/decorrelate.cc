@@ -2872,13 +2872,21 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     auto b = BindExpr(st, ast.args[1], cols, group_env, nullptr);
     whole = extreme && a.whole;
     if (extreme && !expected_type) KeepColumnType(st, a);
+    if (extreme && a.is_untyped_null) {
+      if (expected_type) {
+        a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(a, untyped_params);
+      }
+    }
     for (auto* v : {&a, &b})
       if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), extreme ? Type(Type::Int32) : Type(Type::Float64));
-    // A row without one of the two does not count, so the filter can take away the first.
-    const auto value = filtered(std::move(a));
-    if (extreme) raw_win = detail::ExprAccess::ArgExtreme(value, std::move(b.expr), IsArgMaxName(fn));
-    else if (IsCountName(fn)) raw_win = IfElse(value.IsNotNull().And(b.expr.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
-    else raw_win = detail::ExprAccess::PairAggregate(PairStatistic(fn), value, std::move(b.expr));
+    // A row without one of the two does not count. Neither is computed for a row that the filter leaves out.
+    const auto first = filtered(std::move(a)), second = filtered(std::move(b));
+    if (extreme) raw_win = detail::ExprAccess::ArgExtreme(first, second, IsArgMaxName(fn));
+    else if (IsCountName(fn)) raw_win = IfElse(first.IsNotNull().And(second.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+    else raw_win = detail::ExprAccess::PairAggregate(PairStatistic(fn), first, second);
   } else if (IsAggregateName(fn)) {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     // Only a sum, average or count depends on how often a value occurs.
