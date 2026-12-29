@@ -89,6 +89,7 @@ most if you use `regexp_replace` with options, or run Quixote in a small contain
 
     A program that compares the whole text should read only the first line. The column counts characters and no longer
     bytes (#1133, #1176).
+
 - **An error in a row that a `LIMIT` leaves out does not count any more,** also with an `ORDER BY`, as in
   `SELECT CAST(s AS INTEGER) FROM t ORDER BY id LIMIT 10`. Only the rows that stay are computed (#1062).
 - **An error in a column that nobody reads does not count any more.** If a view casts a text to a number, and a statement
