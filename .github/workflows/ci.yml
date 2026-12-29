@@ -157,3 +157,17 @@ jobs:
         with:
           path: prefix/ccache-store
           key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+
+  linux-arm:
+    # Clang compiles the NEON code for the Mac, and GCC takes less than Clang. Only the library, and without optimization: this
+    # looks for code that GCC does not compile for ARM.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Compile the library with GCC for ARM
+        run: |
+          g++ --version | head -n 1
+          cmake -S . -B build/arm -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF \
+            -DCMAKE_C_FLAGS_DEBUG=-O0 -DCMAKE_CXX_FLAGS_DEBUG=-O0 \
+            -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_ADBC=ON
+          cmake --build build/arm
