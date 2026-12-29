@@ -325,6 +325,21 @@ def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(da
         publish.collect(data)
 
 
+def test_a_set_can_lack_an_engine_that_only_a_text_names(data: Path):
+    toml = (data / "published.toml").read_text()
+    for path in (data / "set").rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "chdb"]))
+        for result in path.parent.glob("chdb-*.json"):
+            result.unlink()
+    with pytest.raises(ValueError, match="chdb at 64 threads has 0 of 3 rounds"):
+        publish.collect(data)
+    (data / "published.toml").write_text('not_in_tables = ["chdb"]\n' + toml)
+    summary = publish.collect(data)
+    assert "chDB" not in publish.render(f"threads {WARM}", summary)
+    with pytest.raises(ValueError, match="there is no result for chdb"):
+        publish.render(f"time {WARM}/v1 64 chdb", summary)
+
+
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})
@@ -345,6 +360,43 @@ def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     # The machines that it names have to be complete all the same.
     shutil.rmtree(round_of(data, number=3))
     with pytest.raises(ValueError, match="epyc-7763: tpch-100 v1 warm-session: polars at 64 threads has 2 of 3 rounds"):
+        publish.collect(data)
+
+
+def test_a_machine_can_keep_its_results_of_the_set_before_and_everything_says_so(data: Path, monkeypatch):
+    laptop, before = whole_set.Machine("m5max", "Apple M5 Max", (18,), ("tpch-100",), 0.5), "c" * 40
+    monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("arm", 18): laptop})
+    monkeypatch.setattr(publish, "same_engine", lambda commit, other: commit == {"v0.5.1": BASELINE}.get(other, other))
+    for cell in whole_set.cells(laptop):
+        if cell.part != whole_set.RELEASE:
+            for number in range(1, cell.rounds + 1):
+                write_suite(whole_set.directory(data / "old" / cell.engine, cell, number), {(cell.engine, 18): 100.0 + number}, condition=cell.condition, commit=before,
+                            version="1.0" if has_client(cell.engine) else "0.9", clients={}, host={**HOST, "cpu_model": "arm", "visible_cpus": 18}, **(V2 if cell.files == "v2" else {}))
+    current = (data / "published.toml").read_text().replace('release = "0.5.1"\n', 'version = "0.7.0"\n').replace('["set"]', '["set/warm-session", "set/first-run", "old"]')
+    for release in (data / "set").glob("*/*/release-round-*"):
+        shutil.rmtree(release)
+    (data / "published.toml").write_text(current)
+    # Without a word about it, the other commit is a mistake.
+    with pytest.raises(ValueError, match="No version changes within a set"):
+        publish.collect(data)
+    earlier = f'[[earlier]]\nmachine = "m5max"\nmain = "{before}"\nversion = "0.6.0"\n'
+    (data / "published.toml").write_text(current + earlier + 'data = ["clickbench"]\n')
+    with pytest.raises(ValueError, match="No version changes within a set"):
+        publish.collect(data)
+    (data / "published.toml").write_text(current + earlier)
+    summary, there = publish.collect(data), "tpch-100/m5max/warm-session"
+    old, new = (publish.render(f"threads {place}", summary) for place in (there, WARM))
+    assert "with Quixote 0.6.0." in old and "| Quixote SQL 0.6.0 | v1 |" in old and "| ClickHouse local 0.9 | v1 |" in old and "0.7.0" not in old
+    assert "0.6.0" not in new and "| Quixote SQL 0.7.0 | v1 |" in new and "| ClickHouse local 1.0 | v1 |" in new
+    assert publish.render("commit", summary) == "[`aaaaaaaa`](https://github.com/kenn-io/quixote/commit/" + MAIN + "), and [`cccccccc`](https://github.com/kenn-io/quixote/commit/" + before + ") for Apple M5 Max"
+    # A chart with both names the versions of each.
+    summary["charts"] = [{"name": "both", "kind": "against", "title": "T", "subtitle": "S", "engines": [OPENED, "clickhouse-local"], "files": "v1", "at": [[WARM, 64], [there, 18]]}]
+    summary["tables"][f"{there}/v1"]["engines"][OPENED]["threads"]["18"]["total_s"] = 1.0
+    text = " ".join(_texts(publish.charts_of(summary)["both-light.svg"]))
+    assert re.search(r"Medians of all runs\. Quixote SQL 0\.7\.0, ClickHouse local 1\.0\. Laptop, TPC-H SF 100: Quixote SQL 0\.6\.0, ClickHouse local 0\.9\.", text)
+    # An entry that fits nothing is a mistake too.
+    (data / "published.toml").write_text(current.replace(', "old"', "") + 'machines = ["epyc-7763"]\n' + earlier)
+    with pytest.raises(ValueError, match="an \\[\\[earlier\\]\\] for m5max, but none of its results are there"):
         publish.collect(data)
 
 
