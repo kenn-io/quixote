@@ -22,9 +22,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File  # noqa: E402
-from sancho_slow.answers import answer  # noqa: E402
+from sancho_slow.answers import ProgramFails, Unsettled, answer  # noqa: E402
 
-ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC")}
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
 # and which of them a `max` gives is nobody's promise.
 VALUES = {
@@ -34,14 +33,17 @@ VALUES = {
     "int": {"BIGINT": [1, -2, 3, 2**53 + 1, -(2**63)], "SMALLINT": [1, -2, 300], "UBIGINT": [1, 2, 2**63 - 1]},
     "float": {"DOUBLE": [1.5, -3.25, 0.1, 7.0, 1e300, 1e-300, math.nan, math.inf, -math.inf], "FLOAT": [1.5, -3.25, math.nan, math.inf],
               "INTEGER": [1, -2, 2**31 - 1]},
+    "decimal": {"DECIMAL(9, 2)": [0.5, -12.25, 1234567.89, 3], "DECIMAL(4, 1)": [0.1, -0.3, 999.9], "SMALLINT": [1, -2, 300]},
 }
+WRITTEN = {"decimal": "decimal(9, 2)"}  # In an input, where a type is not written as it is called here.
 NAMES = ["low", "a", "b_1", "twice", "x_y", "key", "last", "price", "size", "note", "first"]
 
 
 class Table:
-    """A table that the program can use: the type of each column, and what the lines below have to know."""
-    def __init__(self, name, columns, optional=(), series=(), time=None, keys=()):
-        self.name, self.columns, self.optional = name, columns, set(optional)
+    """A table that the program can use. `columns` has the type of each column, with a `?` if it can be missing."""
+    def __init__(self, name, columns, series=(), time=None, keys=(), exact=()):
+        self.name, self.columns = name, columns
+        self.exact = exact  # Numbers of which a sum is exact, so it does not depend on the order in which the engine adds them.
         self.series, self.time, self.keys = list(series), time, list(keys)
 
     def fixed(self):
@@ -66,7 +68,7 @@ def make_input(file, name):
     if chance() < 0.3:
         columns["id"] = "int"
         keys = ["id"]
-    others = {"price": "float", "x_y": "float", "last": "float", "size": "int", "flag": "bool", "note": "text"}
+    others = {"price": "float", "x_y": "float", "last": "float", "size": "int", "flag": "bool", "note": "text", "cost": "decimal", "fee": "decimal"}
     columns |= {column: others[column] for column in file.random.sample(sorted(others), pick([1, 2, 3, 4]))}
     optional = [column for column in columns if column not in (time, *keys) and chance() < 0.4]
 
@@ -91,12 +93,22 @@ def make_input(file, name):
             role = ""
         elif role in roles:
             roles[role].append(column)
-        lines.append(f"  {role} {column} : {kind}".replace("   ", "  ") + "?" * (column in optional))
+        lines.append(f"  {role} {column} : {WRITTEN.get(kind, kind)}".replace("   ", "  ") + "?" * (column in optional))
     for role, column in below:
         lines.append(f"  {role} {column}")
         if role in roles:
             roles[role].append(column)
-    return Table(name, columns, optional, roles["series"], time, roles["key"]), lines
+    return Table(name, {column: kind + "?" * (column in optional) for column, kind in columns.items()}, roles["series"], time, roles["key"],
+                 [column for column, kind in kinds.items() if kind in ("FLOAT", "BIGINT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")]), lines
+
+
+def bare(kind):
+    return kind.removesuffix("?")
+
+
+def missing(*values):
+    """A `?` if one of these values can be missing. Each is a text and its type."""
+    return "?" * any(kind.endswith("?") for _, kind in values)
 
 
 class Lines:
@@ -107,28 +119,95 @@ class Lines:
         self.made, self.text, self.fresh = {}, [], 0
 
     def names(self, *kinds):
-        return [name for name, kind in self.scope.items() if kind in kinds]
+        return [(name, kind) for name, kind in self.scope.items() if bare(kind) in kinds]
 
-    def number(self, depth=0):
-        """A value of the type float."""
+    def value(self, kind, depth=0):
+        """A value of this type as text, which can stand beside any operator, and its type."""
         pick, chance = self.random.choice, self.random.random()
-        floats, ints = self.names("float"), self.names("int")
-        if depth > 2 or chance < 0.4:
-            return pick([*floats, *floats, *(f"float({name})" for name in ints), "2.5e0", "float(3)"])
-        if chance < 0.5:
-            return f"-({self.number(depth + 1)})"
-        # Beside a float, a whole number and a decimal are floats.
-        sides = [self.number(depth + 1), pick([self.number(depth + 1), "0.5", "3", "1_000.25", *ints])]
+        there = self.names(kind)
+        if depth > 2 or chance < 0.4 or kind in ("text", "instant") and there and chance < 0.8:
+            written = {"float": ["2.5e0", "float(3)"], "int": ["3", "-7"], "decimal": ["0.25", "-7.5", "10.0"], "bool": ["true"], "text": ['"A"', '"é"']}.get(kind, [])
+            if not there and not written:
+                return None
+            return pick([*there, *there, *((text, kind) for text in written)])
+        if chance < 0.55 and (made := self.chosen(kind, depth + 1)):
+            return made
+        if kind == "bool":
+            return self.condition(depth + 1)
+        if kind in ("text", "instant"):
+            return self.value(kind, 3)
+        a, b = self.value(kind, depth + 1), self.value(kind, depth + 1)
+        if chance < 0.65:
+            return f"(-{a[0]})" if a[0][0] != "-" else a[0], a[1]
+        if kind == "float" and chance < 0.75:
+            of, divisor = pick([a, self.value("int", depth + 1)]), pick([b, self.value("int", 3), ("4", "int")])
+            return f"({of[0]} / {divisor[0]})", "float" + ("?" if divisor[0] != "4" else missing(of))
+        if kind == "float" and chance < 0.8:
+            return f"({self.value('decimal', depth + 1)[0]} / {self.value('decimal', depth + 1)[0]})", "float?"
+        if kind == "decimal" and chance < 0.9:
+            b = self.value("int", 3)  # As exact as a decimal.
+        if kind == "float" and chance < 0.95:
+            # Beside a float, a whole number and a decimal are floats.
+            b = pick([self.value("int", depth + 1), ("0.5", "float"), ("1_000.25", "float")])
+        sides = [a, b]
         self.random.shuffle(sides)
-        text = f" {pick('+-*')} ".join(sides)
-        return f"({text})" if depth else text
+        return f"({sides[0][0]} {pick('+-*')} {sides[1][0]})", kind + missing(a, b)
+
+    def chosen(self, kind, depth):
+        """One of two values."""
+        pick, chance = self.random.choice, self.random.random()
+        a, b = self.value(kind, depth), self.value(kind, depth)
+        if not a or not b:
+            return None
+        if chance < 0.4:
+            return (f"({a[0]} otherwise {b[0]})", b[1]) if a[1].endswith("?") else None
+        if chance < 0.6 and (optional := [name for name, own in self.scope.items() if own == f"{kind}?"]):
+            # In one of the branches it is known to be there.
+            name = pick(optional)
+            before, self.scope[name] = self.scope[name], kind
+            a = self.value(kind, depth)
+            self.scope[name] = before
+            return (f"({a[0]} if {name} is present else {b[0]})", kind + missing(a, b)) if pick([True, False]) else (f"({b[0]} if {name} is missing else {a[0]})", kind + missing(a, b))
+        condition = self.condition(depth)
+        if condition[1] == "bool?":
+            condition = (f"({condition[0]} otherwise {pick(['true', 'false'])})", "bool")
+        if chance < 0.7:
+            b = ("missing", kind + "?")
+        return f"({a[0]} if {condition[0]} else {b[0]})", kind + missing(a, b)
+
+    def condition(self, depth=0):
+        pick, chance = self.random.choice, self.random.random()
+        if depth < 3 and chance < 0.3:
+            a, b = self.condition(depth + 1), self.condition(depth + 1)
+            return f"({a[0]} {pick(['and', 'or'])} {b[0]})", "bool" + missing(a, b)
+        if chance < 0.4:
+            a = self.condition(depth + 1) if depth < 3 else ("true", "bool")
+            return f"(not {a[0]})", a[1]
+        kind = pick(["float", "float", "int", "decimal", "text", "instant", "bool"])
+        a = self.value(kind, 2)
+        if not a:
+            return "true", "bool"
+        if chance < 0.5:
+            return f"({a[0]} is {pick(['present', 'missing'])})", "bool"
+        b = self.value(kind, 2)
+        if chance < 0.6:
+            return f"({a[0]} same as {pick([b[0], 'missing'])})", "bool"
+        if chance < 0.7:
+            c = pick([self.value(kind, 2), ("missing", "?")])
+            return f"({a[0]} {pick(['in', 'not in'])} ({b[0]}, {c[0]}))", "bool" + missing(a, b, c)
+        if chance < 0.8:
+            c = self.value(kind, 2)
+            return f"({a[0]} {pick(['from', 'after'])} {b[0]} {pick(['before', 'through'])} {c[0]})", "bool" + missing(a, b, c)
+        if kind == "text" and chance < 0.9:
+            return f"({a[0]} like {pick(['"_"', '"%A%"', b[0]])})", "bool" + missing(a, b)
+        return f"({a[0]} {pick(['==', '!=', '<', '<=', '>', '>='])} {b[0]})", "bool" + missing(a, b)
 
     def any(self):
         """A value and its type."""
-        if self.random.random() < 0.5 and self.scope:
-            name = self.random.choice(sorted(self.scope))
-            return name, self.scope[name]
-        return self.number(), "float"
+        if self.random.random() < 0.4 and self.scope:
+            return self.random.choice(sorted(self.scope.items()))
+        value, kind = self.value(self.random.choice(["float", "float", "int", "decimal", "bool", "text"]))
+        return value[1:-1] if value[0] == "(" and value[-1] == ")" else value, kind
 
     def name(self):
         """One that means nothing yet, or replaces a column of the source."""
@@ -143,7 +222,7 @@ class Lines:
         """The last row of an input, or nothing."""
         there = [table for table in self.inputs if table.series and table.time]
         # Where both sides can be missing, there is no lookup yet.
-        keys = [name for name in self.names("text") if name in self.source.columns and name not in self.source.optional]
+        keys = [name for name, kind in self.names("text") if name in self.source.columns and kind == "text"]
         if not self.source.time or not there or not keys:
             return None
         table = self.random.choice(there)
@@ -155,6 +234,9 @@ class Lines:
         self.text.append(f"  {name} = {value}")
         self.made[name] = self.scope[name] = kind
 
+    def where(self):
+        return f"where {self.condition()[0]}"
+
     def rows(self):
         self.made = {column: self.source.columns[column] for column in self.source.fixed()}
         free = [column for column in self.source.columns if column not in self.made]
@@ -165,16 +247,19 @@ class Lines:
                 table, text = found
                 if chance < 0.05:
                     column = self.random.choice(sorted(table.columns))
-                    self.equation(self.name(), f"{text}.{column}", table.columns[column])
+                    self.equation(self.name(), f"{text}.{column}", bare(table.columns[column]) + "?")
                     continue
                 self.fresh += 1
                 row = f"row_{self.fresh}"
                 self.text.append(f"  let {row} = {text}")
-                self.scope |= {f"{row}.{column}": kind for column, kind in table.columns.items()}
-            elif chance < 0.4:
+                self.scope |= {f"{row}.{column}": bare(kind) + "?" for column, kind in table.columns.items()}
+            elif chance < 0.35:
                 self.fresh += 1
-                self.text.append(f"  let v{self.fresh} = {(value := self.any())[0]}")
-                self.scope[f"v{self.fresh}"] = value[1]
+                value, kind = self.any()
+                self.text.append(f"  let v{self.fresh} = {value}")
+                self.scope[f"v{self.fresh}"] = kind
+            elif chance < 0.45:
+                self.text.append(f"  {self.where()}")
             elif chance < 0.55 and free and (column := free.pop()) not in self.made:
                 self.text.append(f"  keep {column}")
                 self.made[column] = self.source.columns[column]
@@ -192,10 +277,18 @@ class Lines:
         for _ in range(self.random.choice([1, 2, 4])):
             self.scope = {name: kind for name, kind in members.items() if name not in self.made or name in own}
             argument, kind = self.any()
-            value, kind = self.random.choice([("count()", "int"), (f"count({argument})", "int"), (f"min({argument})", kind), (f"max({argument})", kind)])
+            kind = bare(kind) + "?" * (not keys or kind.endswith("?"))
+            if self.source.exact and self.random.random() < 0.3:
+                argument = self.random.choice(self.source.exact)
+                own_kind = bare(self.source.columns[argument])
+                forms = [(f"sum({self.source.name}.{argument})", own_kind), (f"mean({self.source.name}.{argument})", "float" + "?" * (not keys or self.source.columns[argument].endswith("?")))]
+            else:
+                forms = [("count()", "int"), (f"count({argument})", "int"), (f"min({argument})", kind), (f"max({argument})", kind)]
+            value, kind = self.random.choice(forms)
             self.scope = own = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
-            if self.random.random() < 0.3 and kind in ("int", "float"):
-                value, kind = f"float({value}) {self.random.choice('+-*')} {self.number(2)}", "float"
+            if self.random.random() < 0.3 and bare(kind) in ("int", "decimal", "float"):
+                other = self.value(bare(kind), 2)
+                value, kind = f"{value} {self.random.choice('+-*')} {other[0]}", bare(kind) + missing(("", kind), other)
             self.equation(self.name(), value, kind)
 
 
@@ -204,12 +297,13 @@ def make_program(random, inputs, input_lines):
     for number in range(random.choice([1, 1, 2, 3])):
         source, name = random.choice(tables[-2:]), f"r{number}"
         lines, chance = Lines(random, source, inputs), random.random()
+        where = f" {lines.where()}" if random.random() < 0.2 else ""
         if chance < 0.6:
             header = f"each row of {source.name}"
             series, time = lines.rows()
             keys = source.keys
         else:
-            instants = {column for column, kind in source.columns.items() if kind == "instant"}
+            instants = {column for column, kind in source.columns.items() if bare(kind) == "instant"}
             keys = [] if chance < 0.7 else random.sample(sorted(source.columns), min(len(source.columns), random.choice([1, 1, 2])))
             if len(instants.intersection(keys)) > 1:
                 keys = keys[:1]
@@ -217,9 +311,8 @@ def make_program(random, inputs, input_lines):
             lines.groups(keys)
             time = next((key for key in keys if key == source.time), None)
             series = [key for key in keys if key != time] if time else []
-        text += [f"table {name}: {header}", *lines.text, ""]
-        # What can be missing, the checker knows better.
-        tables.append(Table(name, lines.made, set(lines.made), series, time, keys))
+        text += [f"table {name}: {header}{where}", *lines.text, ""]
+        tables.append(Table(name, lines.made, series, time, keys))
     return "\n".join(text).rstrip()
 
 
@@ -244,11 +337,14 @@ def write_file(sqltest, path, seed, count):
         if core is None:
             continue
         data = {table["name"]: file.duckdb.table(table["name"]).to_arrow_table() for table in core if table["kind"] == "input"}
-        for table in core:
-            if table["kind"] == "input":
-                schema = pa.schema([(column["name"], ARROW[column["type"]]) for column in table["columns"]])
-                data[table["name"]] = data[table["name"]].select(schema.names).cast(schema)
-        result = answer(core, data)
+        try:
+            result = answer(core, data)
+        except Unsettled:
+            continue
+        except ProgramFails:
+            # A whole number is too large. The interpreter computes each step in its turn, and the engine can see that nothing depends on it,
+            # so it can have an answer. The other way round, it may not fail where the interpreter does not.
+            continue
         if any(value == 0.0 for column in result.columns if pa.types.is_floating(column.type) for value in column.to_pylist()):
             continue
         names, rows = rows_of(result)

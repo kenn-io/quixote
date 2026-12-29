@@ -23,6 +23,7 @@ class ActiveStatement;
 struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
+struct UnreadColumn;
 
 std::string FoldAscii(std::string_view text);
 // Whether an optional component reads and writes files of this format, by its lower-case name.
@@ -60,6 +61,8 @@ inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
+  // The columns that the Arrow data had besides, or null. The table cannot be changed then.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
 };
 
 struct FileCatalogEntry {
@@ -350,7 +353,8 @@ struct CatalogAccess {
                                 std::vector<std::string> paths, Schema schema, bool temporary = false,
                                 const std::vector<std::string>& primary_key = {});
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
-  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
+                              std::shared_ptr<const std::vector<UnreadColumn>> unread = {});
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
   static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,

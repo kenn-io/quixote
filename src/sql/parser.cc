@@ -2288,9 +2288,26 @@ class Parser {
     return e;
   }
 
+  // number * INTERVAL 1 unit
+  ExprAst TimesInterval(ExprAst number, std::string unit, Position p) {
+    auto one = Node(ExprKind::Interval, p, std::move(unit));
+    one.extra = "1";
+    auto product = Node(ExprKind::Binary, p, "*");
+    Finish(product, std::move(number), std::move(one));
+    return product;
+  }
+
   ExprAst ParseInterval(Position p) {
-    // Supports INTERVAL '90' DAY, INTERVAL '90 days', INTERVAL 90 DAY, and as an Interval
+    // Supports INTERVAL '90' DAY, INTERVAL '90 days', INTERVAL 90 DAY, INTERVAL (n) DAY, and as an Interval
     // with parts in args, INTERVAL '1 year 2 months'.
+    if (MatchSym("(")) {  // INTERVAL (n) DAY
+      auto number = ParseExpr();
+      ExpectSym(")");
+      const auto unit = Peek().kind == TokKind::Ident ? TryNormalizeIntervalUnit(Peek().folded) : std::nullopt;
+      if (!unit) Fail(Peek().pos, "expected INTERVAL unit (DAY, MONTH, YEAR, ...)");
+      Advance();
+      return TimesInterval(std::move(number), *unit, p);
+    }
     std::string val_text, unit_text;
     if (Peek().kind == TokKind::String) {
       std::string raw = Advance().text;
@@ -2695,6 +2712,9 @@ class Parser {
     if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     if (call.text == "date_add" && call.args.size() == 2 && !call.flag && !call.filter && !call.window)
       return AddTerm(std::move(call.args[0]), "+", std::move(call.args[1]), p);
+    if (call.text.starts_with("to_") && call.args.size() == 1 && !call.flag && !call.filter && !call.window)
+      if (const auto unit = TryNormalizeIntervalUnit(call.text.substr(3)); unit && call.text.ends_with('s'))
+        return TimesInterval(std::move(call.args[0]), *unit, p);
     FinalizeExpr(call);
     return call;
   }

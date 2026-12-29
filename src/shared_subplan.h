@@ -51,6 +51,8 @@ struct QueryData {
   // by evaluating it once in full, even under a LIMIT or in one arm of a UNION ALL, where another
   // reader could stop early or give its first rows sooner.
   bool read_whole = false;
+  // The columns that its Arrow data have besides. SQL has names for them. A query over this one has not.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
   std::shared_ptr<const SourceTexts> texts = JoinTexts(left ? left->texts : nullptr, right ? right->texts : nullptr);
   // A recursion has its seed on the left, no right side and nothing to bind.
   bool IsRecursion() const { return left && !right && !bind; }

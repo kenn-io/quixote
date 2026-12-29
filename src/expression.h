@@ -618,6 +618,9 @@ bool GroupingCanFail(const BoundPlan& grouping);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
 bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
+// 1 if `expr` reads one column and nowhere falls as its values rise, and -1 if it nowhere rises. It cannot fail then, and a
+// NULL gives a NULL. 0 if that is not certain.
+int Direction(const BoundExpr& expr);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {

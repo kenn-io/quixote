@@ -482,6 +482,11 @@ void SanchoTest() {
       {"sums in brackets", [&](size_t n) { return row(Repeat("x - (", n) + "x" + Repeat(")", n)); }, 60},
       {"minus signs", [&](size_t n) { return row(Repeat("- ", n) + "x"); }, 60},
       {"calls", [&](size_t n) { return row(Repeat("float(", n) + "x" + Repeat(")", n)); }, 60},
+      {"conditions", [&](size_t n) { return row("1 if x > 0" + Repeat(" and x > 1 or x > 2", n / 2) + " else 2"); }, 100},
+      {"conditions in brackets", [&](size_t n) { return row(Repeat("(x > 0) == (", n) + "x > 1" + Repeat(")", n)); }, 40},
+      {"negations", [&](size_t n) { return row(Repeat("not ", n) + "x > 1"); }, 60},
+      {"choices", [&](size_t n) { return row(Repeat("1 if x > 2 else ", n) + "2"); }, 40},
+      {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
       {"lookups", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = last(t of s through ts).x"; })); }, 40, 200},
@@ -497,7 +502,7 @@ void SanchoTest() {
   refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
   refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
-  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through "})
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < "})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 

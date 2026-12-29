@@ -611,7 +611,7 @@ void TestStress() {
 // A query with little memory is right, or says that it needs more. Everything else is a failure.
 void TestLittleMemory() {
   // The sort has to write to disk with 256 KiB, and it cannot run with 1 KiB.
-  const std::string sorts = "query\nSELECT max(i) AS m, count(*) AS n FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n2999     3000\n";
+  const std::string sorts = "query\nSELECT max(r) AS m, count(*) AS n FROM (SELECT row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n3000     3000\n";
   const auto sort = Write("sort.test", sorts);
   for (const std::string stress : {"", "--stress"}) {
     Words arguments{"--memory", "256", sort};

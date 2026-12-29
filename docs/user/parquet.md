@@ -40,6 +40,9 @@ directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
 Quixote reads each footer when you build the query and schedules row groups
 across files when you run it. Selected fields must have the same names and
 types. If any file allows nulls in a field, the result allows nulls there.
+Files of several programs can stand in one folder. Some, such as Polars, note 64-bit offsets
+for text, bytes and lists. If one file does, the result has these types too, whatever the
+order of the files.
 
 Keep the files unchanged while their queries exist. A query raises an `OSError`
 if a file it needs was rewritten, replaced or deleted after you built the query,
@@ -362,6 +365,9 @@ files are unsupported.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
+- `SELECT min(column), max(column)` without a filter reads no data of row groups whose
+  statistics have the two values. That is also so for something that only rises or only falls with
+  the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`.
 - If a query needs a column only for `count(column)`, the scan does not read it in
   row groups without a NULL there, as the statistics tell. Damaged data in it stays
   unnoticed too. So use another function, such as `max(length(name))`, to check that a

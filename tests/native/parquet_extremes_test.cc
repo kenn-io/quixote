@@ -177,6 +177,22 @@ void OtherQueries() {
   }
 }
 
+// The extremes of something that rises or falls with a column come from those of the column.
+void ConvertedColumns() {
+  auto session = MakeSession();
+  SetFiles(session, "t", {Own(session, "SELECT epoch_ms(946555200000 + i * 3600000) AS ts, (i % 300 - 100)::SMALLINT AS small FROM range(1000) AS r(i)",
+                              {.row_group_rows = 300, .page_rows = 100})});
+  for (const auto& [query, reads] : {std::pair{"SELECT min(year(ts::DATE)) AS a, max(year(ts)) AS b, year(max(DATE '2000-01-01' - small::INTEGER)) AS c, min(7 - small::BIGINT) AS d FROM t", false},
+                                     {"SELECT max(day(ts)) AS a FROM t", true}, {"SELECT min(small::BIGINT * small::BIGINT) AS a FROM t", true}}) {
+    const auto [table, pages, pages_skipped, skipped, in, read] = Ask(session, query, 2);
+    CHECK(table.num_rows() == 1 && (pages > 0) == reads);
+    if (!reads) CHECK(Rows(table) == std::vector<std::string>{"1999|2000|2000|-192"});
+  }
+  // A grouping right above the scan, as the C++ and Python APIs make it.
+  const auto direct = Ask(session.Sql("SELECT * FROM t").GroupBy({}, {Col("small").Cast(Type::Int64).Min().Alias("a"), Col("small").Cast(Type::Int64).Max().Alias("b")}), 2);
+  CHECK(direct.pages == 0 && Rows(direct.table) == std::vector<std::string>{"-100|199"});
+}
+
 // What a footer says about each group of the first column.
 File WithStatistics(const File& file, const std::function<void(format::Statistics&)>& change) {
   return WithFooter(*file, [&](format::FileMetaData& footer) {
@@ -405,6 +421,7 @@ int main() {
   RUN(GroupsWithAndWithoutStatistics());
   RUN(ThreadsShareOnlyGroupsThatAreRead());
   RUN(OtherQueries());
+  RUN(ConvertedColumns());
   RUN(OnlyActualExtremesCount());
   RUN(TextsNeedMarksAndCounts());
   RUN(LongTextsThatOurWriterCuts());

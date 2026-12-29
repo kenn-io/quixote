@@ -35,6 +35,40 @@ id int64  a int64  b decimal128(2, 1)
 4         4        5.5
 5         40       5.0
 
+# Lists, structs and maps. The keys of a map have no NULL, but the default can. The result keeps the type of the value, so 2.5 becomes 3.
+query
+SELECT id, lead(map_keys(m), 1, []::VARCHAR[]) OVER (ORDER BY id) AS a, lag(map_keys(m), 1, [g]) OVER (ORDER BY id) AS b, lag([id], 1, [2.5]) OVER (ORDER BY id) AS c
+FROM (SELECT id, g, MAP {'k': x} AS m FROM t) AS q ORDER BY id
+----
+id int64  a list<item: utf8>  b list<item: utf8>  c list<item: int64>
+1         ["k"]               ["a"]               [3]
+2         ["k"]               ["k"]               [1]
+3         ["k"]               ["k"]               [2]
+4         ["k"]               ["k"]               [3]
+5         []                  ["k"]               [4]
+
+query
+SELECT id, lead({'keys': map_keys(m), 'n': id}, 1, {'keys': [g, NULL], 'n': NULL}) OVER (ORDER BY id) AS a, lead([map_keys(m)], 1, [NULL, [g]]) OVER (ORDER BY id) AS b
+FROM (SELECT id, g, MAP {'k': x} AS m FROM t) AS q ORDER BY id
+----
+id int64  a struct<keys: list<item: utf8>, n: int64>  b list<item: list<item: utf8>>
+1         {keys: ["k"], n: 2}                         [["k"]]
+2         {keys: ["k"], n: 3}                         [["k"]]
+3         {keys: ["k"], n: 4}                         [["k"]]
+4         {keys: ["k"], n: 5}                         [["k"]]
+5         {keys: ["b", NULL], n: NULL}                [NULL, ["b"]]
+
+query
+SELECT id, lag(m, 1, MAP {'none': NULL}) OVER (ORDER BY id) AS a, lead(MAP {id: map_keys(m)}, 2, MAP {0: [NULL]}) OVER (ORDER BY id) AS b
+FROM (SELECT id, MAP {'k': x} AS m FROM t) AS q ORDER BY id
+----
+id int64  a map<utf8, int64>  b map<int64, list<item: utf8>>
+1         {"none" = NULL}     {3 = ["k"]}
+2         {"k" = 10}          {4 = ["k"]}
+3         {"k" = NULL}        {5 = ["k"]}
+4         {"k" = 30}          {0 = [NULL]}
+5         {"k" = 40}          {0 = [NULL]}
+
 # A row finds itself, also if it has a NULL.
 query
 SELECT id, lag(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS a, lead(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS b, lead(x, 0, x + id) OVER (PARTITION BY g ORDER BY id) AS c FROM t ORDER BY id

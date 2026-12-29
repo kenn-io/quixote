@@ -102,14 +102,14 @@ A value that fails is an error only if a row needs it. Within one `SELECT` you c
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
 - The conditions in `WHERE` on the same table can stand in any order.
+- A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
   window or a subquery in it.
 
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
-  or if nobody reads the column
+- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
@@ -562,7 +562,8 @@ does not take later rows with the same key. Peers stand in input order. SQL has 
 words for these two.
 
 Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
-Quantiles, `string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows.
+`string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows. A
+quantile sorts the values of each partition once and keeps up to 36 bytes for each row of it.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
@@ -810,9 +811,12 @@ single-consumer cursor, so choose iteration or an Arrow consumer for that cursor
 
 A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
 takes and checks only the data of the columns that it needs. So damaged data in another
-column, like offsets that descend, is not an error then. The types of all columns are
-checked, and one that Quixote cannot read is an error even if no query needs that column.
-Registering a table checks all of its data.
+column, like offsets that descend, is not an error then. Registering a table checks all of
+its data.
+
+Arrow data can have a column of a type that Quixote does not have, such as a duration. In SQL,
+only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`
+leaves it out. `from_arrow()` fails at once: leave the column out of the data first.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`

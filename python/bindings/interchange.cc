@@ -254,8 +254,15 @@ bool IsPolarsLazyFrame(nb::handle input) {
 }
 
 namespace {
-// Takes over the stream that a producer gives. Needs the GIL.
-std::shared_ptr<PythonSource> OpenStream(nb::handle input) {
+enum class Reader { Sql, Other };
+// An error leaves the data as they are, so this comes before anything takes them over.
+void RequireReader(Reader reader, const detail::UnreadColumns& unread) {
+  if (!unread.empty() && reader != Reader::Sql)
+    throw EngineError(ErrorCode::NotImplemented, unread.front().why + ". Leave it out of the data, or register them and name the columns in SQL");
+}
+
+// Takes over the stream that a producer gives, without the columns that cannot be read. Needs the GIL.
+std::shared_ptr<PythonSource> OpenStream(nb::handle input, Reader reader, detail::UnreadColumns& unread) {
   nb::object capsule = input.attr("__arrow_c_stream__")();
   auto* stream = CapsulePointer<ArrowArrayStream>(capsule, "arrow_array_stream");
   if (!stream->get_schema || !stream->get_next) throw nb::value_error("incomplete Arrow stream");
@@ -266,8 +273,9 @@ std::shared_ptr<PythonSource> OpenStream(nb::handle input) {
   auto* pending = state.get();
   Owned<ArrowArrayStream> wrapped;
   wrapped.value = {PythonStream::Schema, PythonStream::Next, PythonStream::Error, PythonStream::Free, state.release()};
-  try { source->inner = ImportStream(&wrapped.value); }
+  try { source->inner = detail::interop::ImportReadable(&wrapped.value, unread); }
   catch (...) { error->Rethrow(); throw; }
+  RequireReader(reader, unread);
   pending->owns = true;
   stream->release = nullptr;
   return source;
@@ -288,7 +296,8 @@ std::shared_ptr<PythonSource> OpenAgain(const PythonOwner& table, const std::vec
         for (const auto column : *columns) wanted.append(column);
         input = input.attr("select")(wanted);
       }
-      source = OpenStream(input);
+      detail::UnreadColumns unread;  // The same as the first time.
+      source = OpenStream(input, Reader::Sql, unread);
     }
     catch (...) {
       if (!std::current_exception()) StopThread();
@@ -320,9 +329,8 @@ nb::object InMemory(nb::handle input) {
   if (IsInstanceOf(input, "pandas", "DataFrame")) return nb::module_::import_("pyarrow").attr("Table").attr("from_pandas")(input);
   return {};
 }
-}  // namespace
 
-std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
+std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader reader) {
   if (nb::isinstance<Table>(input)) {
     return std::make_unique<PyQuery>(session.value->FromTable(nb::cast<Table>(input)), session.value);
   }
@@ -346,6 +354,11 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
   if (PyType_Check(input.ptr())) {
     throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
   }
+  detail::UnreadColumns unread;
+  const auto make = [&](Query query) {
+    if (!unread.empty()) query = detail::QueryAccess::WithUnread(query, std::make_shared<const detail::UnreadColumns>(std::move(unread)));
+    return std::make_unique<PyQuery>(std::move(query), session.value);
+  };
   if (nb::hasattr(input, "__arrow_c_array__")) {
     nb::object pair = input.attr("__arrow_c_array__")();
     if (!PyTuple_Check(pair.ptr()) || PyTuple_GET_SIZE(pair.ptr()) != 2) {
@@ -362,24 +375,32 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     wrapped.value.release = ForeignOwner<ArrowArray>::Free;
     wrapped.value.private_data = holder.release();
     // Rejection leaves both capsules live. Adoption below cannot allocate.
-    auto batch = ImportArray(schema, &wrapped.value);
+    auto batch = detail::interop::ImportReadable(schema, wrapped, unread);
+    RequireReader(reader, unread);
+    auto query = make(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})));
     pending->original = *array;
     array->release = nullptr;
-    return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
+    detail::interop::Release(schema);
+    return query;
   }
   if (nb::hasattr(input, "__arrow_c_stream__")) {
     // A table can be read again and again. Of another producer nobody knows whether it would begin anew, and a reader that
     // is at its end would give no rows, without an error.
     const auto again = InMemory(input);
-    const auto first = again.is_valid() ? OpenStream(again) : OpenStream(input);
+    const auto first = OpenStream(again.is_valid() ? nb::handle(again) : input, reader, unread);
     // A Series can be a stream of one column that is not in a record batch.
     const bool selects = detail::interop::HasColumns(*first->inner);
-    if (!selects && !again.is_valid()) return std::make_unique<PyQuery>(session.value->FromSource(first), session.value);
+    if (!selects && !again.is_valid()) return make(session.value->FromSource(first));
     const bool selectable = selects && again.is_valid() && IsInstanceOf(again, "pyarrow", "Table");
+    auto places = detail::PlacesOfOthers(&unread, first->schema().fields.size());
     // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.
-    auto open = [first, selects, selectable, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
+    auto open = [first, selects, selectable, places = std::move(places), all = first->schema().fields.size() + unread.size(), table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
                  opened = std::make_shared<std::atomic<bool>>(false)](const ScanRequest& request) -> std::shared_ptr<BatchSource> {
-      if (selectable && request.columns.size() < first->schema().fields.size()) return OpenAgain(*table, &request.columns);
+      if (selectable && request.columns.size() < all) {
+        std::vector<std::size_t> wanted;
+        for (const auto column : request.columns) wanted.push_back(places[column]);
+        return OpenAgain(*table, &wanted);
+      }
       auto stream = first;
       if (opened->exchange(true)) {
         if (!table) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
@@ -392,10 +413,15 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
       return part;
     };
     auto schema = first->schema();
-    return std::make_unique<PyQuery>(session.value->FromSource(std::move(schema), std::move(open)), session.value);
+    return make(session.value->FromSource(std::move(schema), std::move(open)));
   }
   throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
 }
+
+}  // namespace
+
+std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) { return Import(session, input, Reader::Other); }
+std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input) { return Import(session, input, Reader::Sql); }
 
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input) {
   return FromArrow(session, input);

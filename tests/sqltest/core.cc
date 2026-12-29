@@ -40,24 +40,44 @@ std::string Places(const std::vector<std::size_t>& places) {
   return List<std::size_t>(places, [](const auto& place) { return std::to_string(place); });
 }
 
-std::string OfType(const Type& type) { return "\"type\": " + Json(Name(type.kind)) + ", \"optional\": " + (type.optional ? "true" : "false"); }
+std::string OfType(const Type& type) { return "\"type\": " + Json(Name(type)) + ", \"optional\": " + (type.optional ? "true" : "false"); }
 
 std::string Show(const ValuePtr& value) {
   using Op = Value::Op;
   std::string op, more;
   switch (value->op) {
-    case Op::Literal: op = "literal", more = ", \"text\": " + Json(value->text); break;
+    case Op::Literal: case Op::Given: op = "literal", more = ", \"text\": " + Json(value->text); break;
     case Op::Source: op = "source", more = ", \"column\": " + std::to_string(value->index); break;
     case Op::Found: op = "found", more = ", \"step\": " + std::to_string(value->step) + ", \"column\": " + std::to_string(value->index); break;
     case Op::Own: op = "step", more = ", \"step\": " + std::to_string(value->step); break;
     case Op::ToFloat: op = "float"; break;
+    case Op::ToDecimal: op = "convert"; break;
     case Op::Minus: op = "minus"; break;
     case Op::Add: op = "+"; break;
     case Op::Subtract: op = "-"; break;
     case Op::Multiply: op = "*"; break;
     case Op::Count: op = "count"; break;
+    case Op::Sum: op = "sum"; break;
+    case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
     case Op::Max: op = "max"; break;
+    case Op::Missing: op = "missing"; break;
+    case Op::Divide: op = "/"; break;
+    case Op::Equal: op = "=="; break;
+    case Op::NotEqual: op = "!="; break;
+    case Op::Less: op = "<"; break;
+    case Op::LessEqual: op = "<="; break;
+    case Op::Greater: op = ">"; break;
+    case Op::GreaterEqual: op = ">="; break;
+    case Op::Like: op = "like"; break;
+    case Op::Same: op = "same"; break;
+    case Op::In: op = "in"; break;
+    case Op::IsMissing: op = "is_missing"; break;
+    case Op::Not: op = "not"; break;
+    case Op::And: op = "and"; break;
+    case Op::Or: op = "or"; break;
+    case Op::If: op = "if"; break;
+    case Op::Otherwise: op = "otherwise"; break;
   }
   if (!value->parts.empty()) more += ", \"parts\": " + List<ValuePtr>(value->parts, Show);
   return "{\"op\": " + Json(op) + ", " + OfType(value->type) + more + "}";
@@ -80,15 +100,16 @@ std::string Show(const TableCore& table) {
          }) +
          ", \"keys\": " + Places(table.keys) + ", \"series\": " + Places(table.series) + (table.time ? ", \"time\": " + std::to_string(*table.time) : "") +
          ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") +
-         (input ? "" : ", \"source\": " + std::to_string(table.source) + ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); })) + "}";
+         (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
+                          ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); })) + "}";
 }
 }  // namespace
 
 std::string CoreAsJson(std::string_view program) {
   try {
-    return List<TableCore>(Check(Parse(program)), [](const TableCore& table) { return Show(table); });
-  } catch (const quixote::EngineError&) {
-    return {};
+    return "\"core\": " + List<TableCore>(Check(Parse(program)), [](const TableCore& table) { return Show(table); });
+  } catch (const quixote::EngineError& error) {
+    return "\"refused\": " + Json(error.what());
   }
 }
 }  // namespace sqltest

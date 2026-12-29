@@ -129,7 +129,7 @@ input quotes
 table result: each row of trades
   mid = last(quotes of sym, sym through ts).mid
 ----
-line 12, column 33: expected ')', found 'through'
+line 12, column 27: expected ')', found ','
     several series stand in parentheses, as in `quotes of (sym, venue) through ts`
 
 # Names.
@@ -237,7 +237,7 @@ table result: each row of trades
   keep price
 ----
 line 2, column 11: there is no type 'double'
-    the types are bool, int, float, text, instant
+    the types are bool, int, decimal(p, s), float, text, instant
 
 program error Invalid
 input trades
@@ -385,31 +385,9 @@ input trades
   price : float
 
 table result: each group of trades by sym
-  x = mean(price)
+  x = median(price)
 ----
-line 7, column 7: the function `mean` is not supported yet
-
-program error NotImplemented
-input trades
-  series sym : text
-  time ts : instant
-  price : float
-
-table result: each row of trades
-  x = price / 2.0
-----
-line 7, column 13: a division is not supported yet
-
-program error NotImplemented
-input trades
-  series sym : text
-  time ts : instant
-  price : float
-
-table result: each row of trades
-  x = 1.0 if price > 2.0 else 2.0
-----
-line 7, column 11: `if` is not supported yet
+line 7, column 7: the function `median` is not supported yet
 
 program error Invalid
 input trades

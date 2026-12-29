@@ -130,10 +130,11 @@ Column JoinParts(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
 }
 
 struct Node {
-  Node(const Field& field, std::pmr::memory_resource* r) : field(field), shape(r), children(r) {
-    for (const auto& child : field.type.fields()) children.emplace_back(child, r);
+  Node(const Field& field, const Type& type, std::pmr::memory_resource* r) : field(field), type(type), shape(r), children(r) {
+    for (size_t c = 0; c < type.fields().size(); ++c) children.emplace_back(field.type.fields()[c], type.fields()[c].type, r);
   }
-  const Field& field;
+  const Field& field;  // In the file.
+  const Type& type;    // Of the values.
   Shape shape;
   bool initialized = false;
   std::pmr::vector<Node> children;
@@ -141,7 +142,7 @@ struct Node {
   uint64_t rows = 0;  // of values
 
   Column Finish(const std::shared_ptr<QueryBudget>& budget, uint64_t rows) {
-    if (!field.type.is_nested()) {
+    if (!type.is_nested()) {
       if (this->rows != rows) Invalid("Parquet nested child length disagrees");
       return std::move(values);
     }
@@ -149,8 +150,8 @@ struct Node {
     if (std::ranges::find(shape.valid, 0) != shape.valid.end())
       values.validity = PackBits(budget, shape.valid);
     auto child_rows = rows;
-    if (field.type.has_list_offsets()) {
-      values.offset_width = field.type.offset_width();
+    if (type.has_list_offsets()) {
+      values.offset_width = type.offset_width();
       auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, values.offset_width));
       child_rows = shape.offsets.back();
       if (values.offset_width == 8) std::memcpy(offsets.data(), shape.offsets.data(), offsets.size());
@@ -160,8 +161,8 @@ struct Node {
       }
       values.offsets = std::move(offsets).Freeze();
     }
-    values.children = NestedColumns::Make(budget, field.type, child_rows, [&](size_t c) {
-      return StoredField(field.type.fields()[c], children[c].Finish(budget, child_rows));
+    values.children = NestedColumns::Make(budget, type, child_rows, [&](size_t c) {
+      return StoredField(type.fields()[c], children[c].Finish(budget, child_rows));
     });
     return std::move(values);
   }
@@ -275,12 +276,12 @@ struct NestedReader::Assembly {
     }
   };
 
-  Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, int64_t rows,
+  Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, const Type& type, int64_t rows,
            std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer,
            std::string_view column, std::string_view file, const HiddenRows* hidden, uint64_t first_row)
       : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), column(column), file(file),
         hidden(hidden && hidden->Count(first_row, first_row + rows) ? hidden : nullptr), first_row(first_row),
-        leaves(leaves), ranges(std::move(ranges)), root(field, &resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {}
+        leaves(leaves), ranges(std::move(ranges)), root(field, type, &resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {}
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
   ZstdDecoder& decoder;
@@ -308,10 +309,6 @@ struct NestedReader::Assembly {
     range.Validate(range.values, footer);
     input = PageInput(budget, range.offset, range.length);
     levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
-    reader.emplace(budget, decoder, path.type, path.definition != 0, range.values,
-                   range.codec, leaves[leaf].encoding);
-    reader->SetPageLevels(*levels);
-    reader->SetSource(column, file);
     values = &root;
     int16_t definition = 0, repetition = 0;
     for (const auto child : path.children) {
@@ -323,6 +320,10 @@ struct NestedReader::Assembly {
       }
       values = &values->children[child];
     }
+    reader.emplace(budget, decoder, values->type, path.definition != 0, range.values,
+                   range.codec, leaves[leaf].encoding);
+    reader->SetPageLevels(*levels);
+    reader->SetSource(column, file);
   }
 
   void FinishLeaf() {
@@ -337,7 +338,7 @@ struct NestedReader::Assembly {
     size_t count = 0;
     for (const auto& part : parts) count += part.rows;
     if (parts.size() == 1 && !parts.front().column.value_width) values->values = std::move(parts.front().column);
-    else values->values = JoinParts(budget, values->field.type, parts);
+    else values->values = JoinParts(budget, values->type, parts);
     values->rows = count;
     parts.clear();
     reader.reset();
@@ -347,12 +348,12 @@ struct NestedReader::Assembly {
 };
 
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
-                           int64_t rows, std::span<const NestedLeaf> leaves,
+                           const Type& type, int64_t rows, std::span<const NestedLeaf> leaves,
                            std::vector<ColumnRange> ranges, int64_t footer, std::string_view column, std::string_view file,
                            const HiddenRows* hidden, uint64_t first_row)
     : resource_(budget),
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
-          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, column, file, hidden, first_row)) {}
+          resource_, std::move(budget), decoder, field, type, rows, leaves, std::move(ranges), footer, column, file, hidden, first_row)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
   return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();

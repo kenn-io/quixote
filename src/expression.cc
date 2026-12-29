@@ -2423,6 +2423,35 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
 }
 
+int Direction(const BoundExpr& e) {
+  CheckStack();
+  // A local time can fall when the clocks change, and a NaN has its own place in an order.
+  const auto is_time = [](const Type& type) { return type.id() == TypeId::Timestamp && type.timezone().empty(); };
+  // The days of all times in a coarser unit do not fit into a DATE.
+  const auto has_day = [&](const Type& type) { return is_time(type) && (type.unit() == TimeUnit::Micro || type.unit() == TimeUnit::Nano); };
+  switch (e.op) {
+    case Op::Column: return e.type.integer_bits() || e.type == Type::Date32 || is_time(e.type);
+    case Op::Cast:
+      return (e.left->type.integer_bits() ? !OperatorCanFail(e) : has_day(e.left->type) && e.type == Type::Date32) ? Direction(*e.left) : 0;
+    case Op::Year: return Direction(*e.left);
+    case Op::DateAddDays: {
+      if (e.type != Type::Date32 || e.left->op != Op::Literal || !e.right->type.integer_bits()) return 0;
+      const auto [least, most] = IntegerBounds(*e.right);
+      return e.left->value + least >= INT32_MIN && e.left->value + most <= INT32_MAX ? Direction(*e.right) : 0;
+    }
+    case Op::Negate: return e.type.integer_bits() && !e.can_overflow ? -Direction(*e.left) : 0;
+    case Op::Add: case Op::Subtract: case Op::Multiply: {
+      if (!e.type.integer_bits() || e.can_overflow) return 0;
+      const auto left = LiteralInteger(*e.left), right = LiteralInteger(*e.right);
+      if (left.has_value() == right.has_value()) return 0;
+      const int direction = Direction(right ? *e.left : *e.right);
+      if (e.op == Op::Multiply) return right.value_or(left.value_or(0)) < 0 ? -direction : direction;
+      return e.op == Op::Subtract && left ? -direction : direction;
+    }
+    default: return 0;
+  }
+}
+
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
   // The operand of another operator, unlike a result, is not stored as text.
@@ -3337,9 +3366,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
     const bool extreme_row = node.op == Op::FirstKept && node.value == 2 && node.fields.size() == 1;
-    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op)) || node.otherwise))
-      throw EngineError(ErrorCode::NotImplemented,
-                        "quantiles and aggregates that order their rows are not supported as window functions");
+    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op) && !IsQuantile(node.op)) || node.otherwise))
+      throw EngineError(ErrorCode::NotImplemented, "aggregates that order their rows are not supported as window functions");
+    if (IsQuantile(node.op) && node.value & QuantileFlags::kDistinct)
+      throw EngineError(ErrorCode::NotImplemented, "quantiles of distinct values are not supported as window functions");
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
@@ -3388,6 +3418,8 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         base.op = BaseAggregateOp(node.op);
         if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
+        if (IsQuantile(node.op) && value.field.type.is_nested())
+          throw EngineError(ErrorCode::NotImplemented, "quantiles of lists, structs and maps are not supported as window functions");
         if (base.op == Op::Sum && value.field.type == Type::Boolean) {
           field.type = Type::Int64;
           field.nullable = true;
@@ -3397,6 +3429,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
           fn.aggregate = std::move(aggregate.expr);
+        }
+        if (IsQuantile(node.op)) {
+          fn.op = fn.aggregate->op;  // The median of a type without a midpoint is a discrete one.
+          field.nullable = true;
         }
         if (HasSecondColumn(node.op)) {
           fn.by = WindowValueColumn(projected, Bind(extreme_row ? *node.fields[0].second : *node.right, source, false));

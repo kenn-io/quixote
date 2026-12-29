@@ -200,6 +200,24 @@ bool IsDateOnlyIntervalUnit(std::string_view canonical_unit) {
          canonical_unit == "week" || canonical_unit == "day";
 }
 
+// The INTERVAL that is a factor of a product, as in n * INTERVAL 1 DAY, or `ast` itself. Null if there is none.
+const ExprAst* FindInterval(const ExprAst& ast, std::vector<const ExprAst*>* other_factors = nullptr) {
+  if (ast.kind == ExprKind::Interval) return &ast;
+  if (ast.kind != ExprKind::Binary || ast.text != "*") return nullptr;
+  detail::CheckStack();
+  for (const size_t side : {0, 1}) {
+    if (const auto* interval = FindInterval(ast.args[side], other_factors)) {
+      // The other side stays whole: a product of numbers has its own type, which can overflow.
+      if (other_factors) other_factors->push_back(&ast.args[1 - side]);
+      return interval;
+    }
+  }
+  return nullptr;
+}
+bool IsIntervalOrMultiple(const ExprAst& ast) {
+  return ast.kind == ExprKind::Interval || (ast.kind == ExprKind::Binary && ast.text == "*" && FindInterval(ast));
+}
+
 bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
                          const ExprAst& ast, std::chrono::sys_days& out) {
   if (ast.kind == ExprKind::Date) {
@@ -2699,6 +2717,25 @@ std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const 
   return node.value;
 }
 
+// The type with parts that can all be null, except for the keys of a map. These need no order any more either.
+Type WithNullableParts(const Type& type) {
+  detail::CheckStack();
+  const auto part = [](Field field, bool nullable) {
+    field.type = WithNullableParts(field.type);
+    field.nullable = field.nullable || nullable;
+    return field;
+  };
+  if (type.is_list()) {
+    auto item = part(type.value_field(), true);
+    return type.offset_width() == 8 ? Type::LargeList(std::move(item)) : Type::List(std::move(item));
+  }
+  if (type.id() == TypeId::kMap) return Type::Map(part(type.key_field(), false), part(type.item_field(), true));
+  if (type.id() != TypeId::kStruct) return type;
+  std::vector<Field> fields;
+  for (const auto& field : type.fields()) fields.push_back(part(field, true));
+  return Type::Struct(std::move(fields));
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
@@ -2706,7 +2743,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
+  if (IsStringAggName(fn) || IsListAggName(fn) || fn.starts_with("percentile_"))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
@@ -2821,6 +2858,12 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
                          val.is_untyped_null ? expected_type : std::optional<Type>(val.type));
       if (!val.is_untyped_null) {
+        // The result has the type of the value, as in DuckDB. But a default can have a NULL where no value has one, such as
+        // in a list beside map_keys(m).
+        if (val.type.is_nested() && !fb.is_untyped_null && fb.type != val.type) {
+          const auto type = WithNullableParts(val.type);
+          val = CoerceTo(st, std::move(val), type, ast.args[0].pos);
+        }
         fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
       } else if (!fb.is_untyped_null) {
         whole = fb.whole;
@@ -2903,6 +2946,15 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     auto value = filtered(std::move(val));
     raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (IsQuantileName(fn)) {
+    if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported with OVER", ErrorCode::NotImplemented);
+    const size_t arity = fn == "median" ? 1 : 2;
+    if (ast.args.size() != arity) Fail(ast.pos, fn + " requires " + std::to_string(arity) + " argument" + (arity > 1 ? "s" : ""));
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    KeepColumnType(st, val);
+    whole = val.whole;
+    if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
+    raw_win = BindQuantile(st, ast, fn, filtered(std::move(val)), whole);
   } else if (const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn); extreme || IsPairName(fn)) {
     if (ast.args.size() != 2)
       Fail(ast.pos, fn + " requires 2 arguments", extreme && ast.args.size() == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
@@ -3480,16 +3532,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {std::move(res), Type::Boolean, false, nullptr};
       }();
       // DATE / TIMESTAMP +/- INTERVAL
-      if ((op == "+" || op == "-") &&
-          (ast.args[0].kind == ExprKind::Interval || ast.args[1].kind == ExprKind::Interval))
+      if ((op == "+" || op == "-") && (IsIntervalOrMultiple(ast.args[0]) || IsIntervalOrMultiple(ast.args[1])))
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         std::chrono::sys_days cdate;
         if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
         ConstTimestamp cts;
         if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
-        const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
+        const bool lhs_intv = IsIntervalOrMultiple(ast.args[0]);
         if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract temporal value from INTERVAL");
-        const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
+        std::vector<const ExprAst*> factors;
+        const auto& intv = *FindInterval(lhs_intv ? ast.args[0] : ast.args[1], &factors);
+        if (!intv.args.empty()) Fail(intv.pos, "an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY", ErrorCode::NotImplemented);
         const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
         const std::string unit = NormalizeIntervalUnit(intv.text, intv.pos, "interval");
         const bool date_only = IsDateOnlyIntervalUnit(unit);
@@ -3517,7 +3570,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                    (dt.type.unit() == TimeUnit::Second || dt.type.unit() == TimeUnit::Milli)) {
           out_type = Type::Timestamp(TimeUnit::Micro, dt.type.timezone());
         }
-        return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr, {}, dt.has_param};
+        auto count = Lit(cnt);
+        bool has_param = dt.has_param;
+        for (const auto* factor : factors) {
+          auto number = BindExpr(st, *factor, cols, group_env, windows, Type::Int64);
+          if (!number.is_untyped_null && !number.type.integer_bits())
+            Fail(factor->pos, "an INTERVAL can be multiplied by whole numbers only, got " + number.type.ToString(), ErrorCode::Type);
+          has_param |= number.has_param;
+          number = CoerceTo(st, std::move(number), Type::Int64, factor->pos);
+          count = factor == factors.front() && cnt == 1 ? std::move(number.expr) : count.Multiply(std::move(number.expr));
+        }
+        return {dt.expr.DateAddInterval(unit, std::move(count)), out_type, false, nullptr, {}, has_param};
       }();
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);

@@ -88,4 +88,6 @@ struct QuantilePosition {
   Int128 part, whole;
 };
 QuantilePosition LocateQuantile(const BoundExpr& quantile, uint64_t count);
+// The value of a continuous quantile, as a lane of its type, from the ones at both places, which are of the type `input`.
+Int128 Interpolate(const BoundExpr& quantile, const Type& input, const QuantilePosition& position, Int128 lower, Int128 upper);
 }  // namespace quixote::detail

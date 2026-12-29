@@ -170,7 +170,14 @@ class SlowSancho(DuckDB):
         return "core" not in test if "program" in test else "answer" in test
 
     def program(self, test):
-        return self.answer(test["core"], {table["name"]: self.query(f'SELECT * FROM "{table["name"]}"') for table in test["core"] if table["kind"] == "input"})
+        engine = self
+
+        class Tables(dict):
+            """Reads a table when it is asked for. An input that the result does not need can be missing."""
+            def __missing__(self, name):
+                return engine.query(f'SELECT * FROM "{name}"')
+
+        return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):
         return ours == [" ".join(column) for column in theirs]

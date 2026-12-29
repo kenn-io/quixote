@@ -611,7 +611,10 @@ is special about some of them.
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
   its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
   smaller unit is supported in the text form, and one of a month or longer is
-  not. `INTERVAL (expr) DAY` with a column is not supported yet.
+  not.
+- The number of units can come from a column: `ts + n * INTERVAL 1 DAY`,
+  `ts + INTERVAL (n) DAY` and `ts + to_days(n)` are the same, for all ten units
+  (`to_months`, `to_hours`, ...). `n` is a whole number; DuckDB also takes fractions.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -786,8 +789,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg` and
-`list` with `OVER`; and subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
+`DISTINCT` values with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -923,10 +926,10 @@ order of the list says nothing about the order in which they happen:
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
   join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries. A column that can fail, such as a cast from
-  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
-  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
-  number, although nobody reads `v`. Leave such a column out of the subquery.
+  joins, aggregates, and subqueries. What nobody reads is not computed, so it
+  cannot fail: `SELECT id FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` works
+  for a text that is no number. `DISTINCT`, and `UNION` without `ALL`, read all
+  columns of their input.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into

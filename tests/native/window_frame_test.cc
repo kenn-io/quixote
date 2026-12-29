@@ -305,7 +305,7 @@ void FramesAcrossPartitionRanges() {
   Session session(runtime, 384 << 20);
   for (const auto& [start, end, exclude] : {std::tuple<int64_t, int64_t, bool>{-2, 0, false}, {-1, 1, false}, {-9, -1, false}, {1, 6, false},
                                             {-100, 100, false}, {0, 100, false}, {-9, 6, true}, {-100, 100, true}}) {
-    std::vector<Cell> count, sum, low, high, distinct, first;
+    std::vector<Cell> count, sum, low, high, distinct, first, middle;
     for (size_t row = 0; row < values.size(); ++row) {
       std::vector<int64_t> frame;
       Cell leading;
@@ -328,6 +328,8 @@ void FramesAcrossPartitionRanges() {
       sum.push_back(total);
       low.push_back(least);
       high.push_back(most);
+      std::ranges::sort(frame);
+      middle.push_back(frame.empty() ? Cell{} : Cell{frame[(frame.size() - 1) / 2]});
     }
     const auto v = Col("v");
     // The order key counts the rows of a partition, so a distance in it is as many rows.
@@ -335,10 +337,10 @@ void FramesAcrossPartitionRanges() {
       auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({"p"}, {{"o"}},
                   {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
-                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
+                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first"), v.QuantileDisc(0.5).Alias("mid")},
                   {unit, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
           .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
-                   Col("d"), Col("first")})
+                   Col("d"), Col("first"), Col("mid")})
           .Collect({.profile = true});
       CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
       CHECK(Values(result, 2) == count);
@@ -348,6 +350,7 @@ void FramesAcrossPartitionRanges() {
       CHECK(Values(result, 6) == high);
       CHECK(Values(result, 7) == distinct);
       CHECK(Values(result, 8) == first);
+      CHECK(Values(result, 9) == middle);
       // The ranges did run apart.
       CHECK(HasSpan(result.profile(), "Window.Partition"));
     }

@@ -212,7 +212,8 @@ static void ReadAs(const Query& given, const std::string& name) {
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names, const detail::UnreadColumns* unread) {
+                    const std::vector<std::string>* override_names) {
+  const auto unread = detail::QueryAccess::UnreadOf(q);
   const auto& sc = q.schema();
   const size_t named = override_names ? override_names->size() : 0, others = unread ? unread->size() : 0;
   const size_t total = sc.fields.size() + others;
@@ -231,7 +232,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
       proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
       const std::string disp = i < named ? (*override_names)[i] : column.name;
       out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
-      out_cols.back().unreadable = std::make_shared<const std::string>(column.why);
+      out_cols.back().unreadable = {unread, &column};
       continue;
     }
     const auto& f = sc.fields[i - other];
@@ -243,7 +244,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 }
 
 void RequireReadable(const ColumnRef& column, Position pos) {
-  if (column.unreadable) Fail(pos, *column.unreadable, ErrorCode::NotImplemented);
+  if (column.unreadable) Fail(pos, column.unreadable->why, ErrorCode::NotImplemented);
 }
 
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
@@ -353,7 +354,8 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
                 const std::vector<std::string>& paths, const detail::FileScanOptions& options = {}) {
   auto& opened = st.statement.file_scans[{format, paths, options}];
-  if (opened) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened));
+  if (opened)
+    return detail::QueryAccess::WithUnread(detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened)), opened->unread());
   auto& left_open = st.statement.left_open;
   if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
   std::shared_ptr<const detail::OpenedFiles> left;
@@ -361,13 +363,7 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
     if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
   Query q = hooks.scan(st.session, paths, options, left);
   opened = detail::QueryAccess::Data(q).input->scan;
-  return q;
-}
-
-// The columns that the files behind this query have besides. Null if there are none, or if it does not read files.
-std::shared_ptr<const detail::UnreadColumns> UnreadOf(const Query& files) {
-  const auto& input = detail::QueryAccess::Data(files).input;
-  return input && input->scan ? input->scan->unread() : nullptr;
+  return opened ? detail::QueryAccess::WithUnread(q, opened->unread()) : q;
 }
 
 // Thrown only while the types of parameters are found, when an argument of a table function has no
@@ -619,24 +615,23 @@ std::vector<KeyDependency> DeclaredKeys(const detail::StoredCatalogObject& obj, 
 Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
                             std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
   // A table, a registered query or a file: every read of it gives the same rows.
-  auto read = [&](Query q, const detail::UnreadColumns* unread = nullptr) {
+  auto read = [&](Query q) {
     std::vector<ColumnRef> cols;
     const Query table = q;
-    q = RenameToFresh(st, table, std::move(qualifier), cols, col_aliases, unread);
-    auto keys = DeclaredKeys(obj, table.schema(), cols, unread);
+    const auto unread = detail::QueryAccess::UnreadOf(table);
+    q = RenameToFresh(st, table, std::move(qualifier), cols, col_aliases);
+    auto keys = DeclaredKeys(obj, table.schema(), cols, unread.get());
     Relation rel{q, std::move(cols), std::move(keys)};
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
   };
-  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(detail::QueryAccess::WithUnread(st.session.FromTable(t->table), t->unread));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
     ReadAs(r->query, obj.name);
     return read(r->query);
   }
-  if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-    const auto files = ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths);
-    return read(files, UnreadOf(files).get());
-  }
+  if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload))
+    return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths));
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
                                detail::FoldAscii(obj.name);
@@ -1984,7 +1979,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format), OptionsOf(ref));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases, UnreadOf(q).get());
+      q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Join: {
@@ -2152,7 +2147,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.alias = it.replace[i];
         }
         if (c.unreadable && expanded.expr.physical == c.physical)
-          Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
+          Fail(it.expr.pos, c.unreadable->why + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
         // Stop while expanding, not after the whole list is built, so a star over a wide input or
         // stars multiplied through nested views cannot allocate an unbounded SELECT list. Each level's
         // output feeds the next as input, so capping every expansion bounds the whole chain.
@@ -4861,7 +4856,7 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
       if (f.name == c.physical) nullable = f.nullable;
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
-    rows.push_back({c.name, c.unreadable ? "cannot be read" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
+    rows.push_back({c.name, c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
   }
   return MakeUtf8Table({"column_name", "column_type", "null", "key"}, std::move(rows));
 }
@@ -5170,6 +5165,8 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::
   if (!object) Fail(pos, "table does not exist: " + name);
   const auto* stored = std::get_if<detail::TableCatalogEntry>(&object->payload);
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
+  // The new rows would be without the column.
+  if (stored->unread) Fail(pos, "cannot " + std::string(verb) + " " + name + ": " + stored->unread->front().why, ErrorCode::NotImplemented);
   return {std::move(target), stored->table, object->version};
 }
 
