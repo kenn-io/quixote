@@ -17,6 +17,7 @@ class Expr:
     at           the name of the walked row that becomes the current one
     aggregate    an Aggregate, with the arguments as parts
     pick, there  a Pick. `pick` is the value of its one part with that row
+    line         a line of the table, its one part, where a condition of the same table reads it
     functions    what they were given as constants, such as a zone
     """
     op: str

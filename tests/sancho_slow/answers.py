@@ -156,7 +156,7 @@ class Reader:
             return Expr("column", kind, [], ("own", self.printed["columns"][e["key"]]["name"]))
         if op == "step":
             if self.before_rows:
-                return self.expr(self.printed["steps"][e["step"]]["value"], whose)
+                return Expr("line", kind, [self.expr(self.printed["steps"][e["step"]]["value"], whose)])
             self.steps.add(e["step"])
             return Expr("column", kind, [], ("own", f"step {e['step']}"))
         if op == "found":

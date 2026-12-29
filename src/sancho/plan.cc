@@ -335,20 +335,43 @@ class Planner {
     Names keys = {};                    // Of a group.
   };
 
-  // The rows for which all conditions are true. One after the other: rows that a condition drops compute nothing for the next one, and
-  // look up nothing.
+  // The rows for which all conditions are true. One after the other, also the parts of an `and`: rows that one of them drops compute
+  // nothing for the next one, and look up nothing.
   void Where(Work& work) {
     for (const auto& condition : work.table.where) {
-      for (const auto s : StepsFor(*condition, work)) {
-        work.only_found = Rejects(work.table, *condition, s);
-        Take(work, s);
-        work.only_found = false;
+      std::vector<const Value*> ready;  // The parts for which everything is computed.
+      const auto keep = [&] {
+        for (const auto* part : ready) AskAlong(work, *part), Settle(work, *part);
+        Flush(work);
+        std::vector<Expr> all;
+        for (const auto* part : ready) all.push_back(Compile(work, *part));
+        work.query = work.query.Filter(sql::FoldBalanced(std::move(all), &Expr::And));
+        ready.clear();
+      };
+      for (const auto* part : PartsOf(*condition)) {
+        const auto steps = StepsFor(*part, work);
+        if (!steps.empty() && !ready.empty()) keep();
+        for (const auto s : steps) {
+          work.only_found = Rejects(work.table, *condition, s);
+          Take(work, s);
+          work.only_found = false;
+        }
+        ready.push_back(part);
       }
-      AskAlong(work, *condition);
-      Settle(work, *condition);
-      Flush(work);
-      work.query = work.query.Filter(Compile(work, *condition));
+      keep();
     }
+  }
+
+  // The parts of an `and`, in their order.
+  static std::vector<const Value*> PartsOf(const Value& condition) {
+    std::vector<const Value*> out, left{&condition};
+    while (!left.empty()) {
+      const auto* at = left.back();
+      left.pop_back();
+      if (at->op == Op::And) left.push_back(at->parts[1].get()), left.push_back(at->parts[0].get());
+      else out.push_back(at);
+    }
+    return out;
   }
 
   // Whether a value is missing in each row for which the lookup in this step has found nothing.
@@ -842,14 +865,7 @@ class Planner {
     for (const auto& part : value.parts) Settle(work, *part, Waits::Pass);
     if (!work.others.contains(value.step)) {
       SettleLookup(work, lookup);
-      std::vector<const Value*> conditions, left;
-      if (lookup.where) left.push_back(lookup.where.get());
-      while (!left.empty()) {
-        const auto* at = left.back();
-        left.pop_back();
-        if (at->op == Op::And) left.push_back(at->parts[1].get()), left.push_back(at->parts[0].get());
-        else conditions.push_back(at);
-      }
+      const auto conditions = lookup.where ? PartsOf(*lookup.where) : std::vector<const Value*>{};
       for (const auto* condition : conditions) AskAlong(work, *condition), Settle(work, *condition);
       Other other;
       other.columns = Found(rows.names, other.found);

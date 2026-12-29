@@ -114,3 +114,27 @@ A         2026-01-05 14:30:02+00  B            NULL          0.5
 A         2026-01-05 14:30:02+00  B            NULL          0.25
 B         2026-01-05 14:30:03+00  A            9.5           NULL
 C         2026-01-05 14:30:01+00  A            -3.0          NULL
+
+# A row that the first part of a condition drops computes nothing for the second one. The size of C does not fit an int if it doubles.
+statement ok
+CREATE TABLE sizes AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 3::BIGINT), ('C', TIMESTAMPTZ '2026-01-05 14:30:03+00', 9223372036854775807)) AS t(sym, ts, size)
+
+program
+input sizes
+  series sym : text
+  time ts : instant
+  size : int
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of sizes
+  let quote = last(quotes of sym through ts)
+  twice = size * 2
+  where quote.mid > 1.0 and twice > 5
+----
+sym utf8  ts timestamp(ns, UTC)   twice int64
+A         2026-01-05 14:30:02+00  6
