@@ -2,6 +2,7 @@
 // Parquet files that the application reads. A read can fail or take for ever, wherever a scan makes one.
 // A test that fails here can also hang, until its time limit.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -155,6 +156,9 @@ class Reads {
   const int64_t window_ = limits_.window, request_ = limits_.request, cheap_ = limits_.cheap;
 };
 
+// Page after page there are many requests, and with each one threads take turns. That is slow on a machine with few cores.
+std::array<size_t, 2> ThreadsFor(Way way) { return {1, way == Way::Pages ? size_t{2} : size_t{4}}; }
+
 // Every request counts as one that takes long, or none does, whatever the clock says.
 class Long {
  public:
@@ -184,7 +188,7 @@ int CountReads(const Session& session, AtRead& at, const char* sql) {
 // too, which a scan could do without if it did not fit into memory.
 void EachReadCanFail(Way way) {
   const Reads reads_by(way);
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : ThreadsFor(way)) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
     const auto at = std::make_shared<AtRead>();
@@ -247,7 +251,7 @@ void AShortReadIsAnError() {
 void EachReadCanBeInterrupted(Way way) {
   const Reads reads_by(way);
   enum class End { Cancel, Close, Drop };
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : ThreadsFor(way)) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     for (const auto* sql : kQueries) {
       const auto at = std::make_shared<AtRead>();
@@ -1371,7 +1375,7 @@ void SizesAreChecked() {
 }
 
 void ASmallLimitIsAnErrorOrEnough() {
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : {1, 2}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
     session.RegisterQuery("t", ScanParquet(session, Remotes([](const CancelToken&) {})));

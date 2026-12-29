@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/parquet/scan.cc" = "30a8d80f6e46fb007bbc38428bbc57dfb1de298c52b06bd931cf020c8672e230"
-
-
-[[build]]
-name = "restore-io-size-check"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "--unidiff-zero", "$repo/benchmarks/experiments/deferred_payload/size-io-fault.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

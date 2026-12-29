@@ -1,5 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -79 +79 @@
--    output_columns.Add(plan_->values.size(), 3 * sizeof(Column));
-+    output_columns.Add(plan_->values.size(), 0);

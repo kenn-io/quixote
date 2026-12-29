@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "d734f11aa313ccadd4587179460ae5b7c877ca9e366037ff9a8effd47445c4c8"
-
-[[build]]
-name = "retain-io-slot-through-callback"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/read_continuation/carrier-retire.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

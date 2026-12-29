@@ -7,7 +7,7 @@ Quixote is a C++20 query engine for Arrow data and Parquet files. Call it from
 SQL, Python, ADBC, or C++. It includes a standalone Parquet reader and writer,
 a cost-based SQL optimizer, and AVX2 and NEON kernels, with no Arrow C++
 dependency. Coding agents wrote most of it under strict test and benchmark
-rules, and a maintainer reviews every change.
+rules, and a maintainer decides what is built and released.
 </p>
 
 <div class="qx-actions" markdown>
@@ -19,39 +19,24 @@ rules, and a maintainer reviews every change.
 
 </div>
 
-!!! note "This guide describes the `main` branch"
-
-    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
-    window frames and `asof_join`, for example, need a
-    [build from source](installation.md#python-from-source). See also the
-    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
-
 ## Benchmarks
 
-Every query in both suites runs on local Parquet files and is verified against
-DuckDB reference answers before timing across three quiet machines: a 64-core
-AMD EPYC 7763 server, an 18-core Apple M5 Max laptop, and a 12-core AMD Ryzen
-AI 9 HX 370 mini-PC with 28 GiB of RAM.
+The total time of the 22 queries of TPC-H SF 100, and of the 43 queries of ClickBench, on 64 cores of an
+AMD EPYC 7763. `v1` and `v2` are the same rows, with the encodings of Parquet V1 and V2. Every answer is checked.
+In a warm session Quixote has the lowest totals here, and
+other engines are faster [at some of the queries](benchmarks.md#clickbench).
+On ClickBench, who is ahead depends on the machine and on the number of threads: ClickHouse on this server at 16 threads and fewer and on a laptop, and
+Quixote on a mini-PC with 12 cores. In first runs on the server the two are about even.
 
-!!! warning "We withdrew our DuckDB times"
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 22 queries of TPC-H SF 100 on 64 cores, for each engine and set of files](assets/tpch-sf100-warm-session-totals-dark.svg#only-dark)
 
-    Our script made DuckDB plan each query twice, which cost it a second read of
-    the TPC-H files' footers. We also did not turn on or mention DuckDB's option
-    to keep footers in memory. The published DuckDB times were too high, so we
-    removed them. We are measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
+![Warm session: total time of the 43 queries of ClickBench on 64 cores, for each engine and set of files](assets/clickbench-warm-session-totals-light.svg#only-light)
+![Warm session: total time of the 43 queries of ClickBench on 64 cores, for each engine and set of files](assets/clickbench-warm-session-totals-dark.svg#only-dark)
 
-These times are from December 2026, for Quixote 0.5.0 (`faa130c`), with the files
-already in the page cache. Each is the sum of the median times of all queries. We
-are checking the scripts of the other engines too.
-
-| Workload | Machine | Qx plans | Qx SQL | Polars | DataFusion | chDB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| TPC-H SF 100 | EPYC 7763 (64c) | **10.71 s** | **13.01 s** | 15.92 s | 52.11 s | 54.04 s |
-| TPC-H SF 100 | M5 Max (18c) | **15.90 s** | **17.19 s** | 21.85 s | 41.49 s | 53.32 s |
-| TPC-H SF 100 | Ryzen AI 9 (12c) | **29.93 s** | **32.08 s** | 56.30 s | 190.53 s | 385.07 s |
-| ClickBench | M5 Max (18c) | - | **8.24 s** | - | 10.40 s | 17.83 s |
-| ClickBench | EPYC 7763 (64c) | - | 9.64 s | - | 12.74 s | **8.10 s** |
-| ClickBench | Ryzen AI 9 (12c) | - | **25.95 s** | - | 52.94 s | 30.72 s |
+In December 2026 we took our DuckDB times down, because our script had made DuckDB slower than it is. These are new ones, measured with a
+corrected script: <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> on the `v1` files, where we had published 30.15 s.
+[What went wrong](benchmarks.md#corrections).
 
 <div class="qx-actions" markdown>
 [Full benchmarks](benchmarks.md){ .md-button }
@@ -166,7 +151,8 @@ On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
 Coding agents wrote the Parquet V1/V2 reader and writer, AVX2 and NEON
 operators, DPccp join ordering, hash-join spilling, and ADBC driver. A
-maintainer reviews and merges every change.
+maintainer decides what is built and released. An agent merges changes that
+pass every check and an automated review.
 
 The repository supplies the rules and the verification harness:
 
@@ -230,7 +216,7 @@ Perfetto and OTLP.
 ## Status
 
 Quixote is alpha software and runs on a single machine. The latest release is
-`0.5.1`. The Python, C++, and SQL APIs will change as development continues (see
+`0.6.0`. The Python, C++, and SQL APIs will change as development continues (see
 [SQL optimizer and known limits](sql.md#query-optimizer)).
 
 For coding agents, the full site is published as [llms.txt](llms.txt) and

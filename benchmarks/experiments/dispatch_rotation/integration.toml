@@ -1,4 +1,0 @@
-[[build]]
-name = "rotation-guards"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", "$source/benchmarks/experiments/dispatch_rotation/integration.patch"]

@@ -2408,6 +2408,95 @@ void SortWakesProducersOnceForHalfAQueue() {
   }
 }
 
+// If there is no memory for a frame of rows, several heaps write one row alone. If there is none for the result, a sort hands on
+// half of it, or goes to disk after all. Here everything but `room` bytes is taken during one step, each of them in turn. In a step
+// that has such a way out the sort has to go on. In the others it can also say that it needs more memory, but no row is ever lost.
+void SortsWithoutRoomForAFrame(size_t contexts, std::optional<uint64_t> limit, bool to_disk, bool collect) {
+  using namespace quixote::detail;
+  constexpr uint64_t kMemory = 16 << 20;  // With less, several contexts would not keep a heap each.
+  constexpr int64_t kRows = 600, kBatch = 100;
+  const auto path = MakeTestDirectory("quixote-sort-room");
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+  MaybeValues values;
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, id;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      values.push_back(i * 7919 % 211);  // Each value two or three times.
+      k.push_back(values.back());
+      id.push_back(i);
+    }
+    batches.push_back(FixtureBatch(schema, {k, id}));
+  }
+  const auto expected = StableOrder(values, false, false, limit.value_or(kRows));
+  struct Outcome { size_t steps = 0, writes = SIZE_MAX, hands_on = SIZE_MAX; bool answers = false; };  // The first step that does so.
+  // The seed determines the order of the steps, so all runs with one seed are the same up to the chosen step.
+  const auto run = [&](uint64_t seed, size_t chosen, uint64_t room) {
+    auto [runtime, order] = ChosenOrder::Make({contexts, 1, 4 * kMemory, path});
+    Session session(runtime, kMemory);
+    order->Seed(seed);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->internal_sink = true;
+    input->max_buffered = batches.size();
+    for (const auto& batch : batches) input->PushBatch(batch);
+    input->finished = true;
+    auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    plan->row_limit = limit;
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, input), plan, output, collect, contexts);
+    Outcome outcome;
+    std::vector<Cell> got;
+    std::optional<MutableBuffer> half, rest;
+    size_t step = 0, before = 0;  // This one, and the one before it of the first context, which writes and hands on.
+    bool done = false;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (done) return InvokeResult::Finished;
+      step = outcome.steps++;
+      if (runtime->stats().total_spilled_bytes) outcome.writes = std::min(outcome.writes, before);
+      // When the sort has taken half of its input, so much is gone that it goes to disk.
+      if (to_disk && !half && input->Count() <= batches.size() / 2) half.emplace(MutableBuffer::Allocate(state.budget(), kMemory / 2));
+      if (step == chosen) rest.emplace(MutableBuffer::Allocate(state.budget(), kMemory - state.budget()->state()->Used() - room));
+      const auto result = invoke(state, index);
+      rest.reset();
+      if (std::unique_lock lock(output->mutex); output->batch) {
+        const auto part = Values(Table::FromBatches(schema, {*std::exchange(output->batch, {})}), 1);
+        lock.unlock();
+        outcome.hands_on = std::min(outcome.hands_on, step);
+        got.insert(got.end(), part.begin(), part.end());
+        state.Wake();
+        return InvokeResult::Ready;
+      }
+      if (output->table) outcome.hands_on = before;  // It has the table one step after its last rows.
+      if (!index) before = step;
+      if (!output->table && !output->finished) return result;
+      done = true;
+      half.reset();
+      state.Wake();
+      return InvokeResult::Finished;
+    }, {}, {}, contexts);
+    try {
+      order->RunToEnd(*query);
+      outcome.answers = true;
+      CHECK((collect ? Values(*output->table, 1) : got) == expected);
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      rest.reset();
+      half.reset();
+    }
+    return outcome;
+  };
+  for (uint64_t seed = 0; seed < 3; ++seed) {
+    const auto usual = run(seed, SIZE_MAX, 0);
+    CHECK(usual.answers && (usual.writes != SIZE_MAX) == to_disk);
+    for (const uint64_t room : {512, 2048})
+      for (size_t chosen = 0; chosen < usual.steps; ++chosen) {
+        const auto outcome = run(seed, chosen, room);
+        // One row with all that belongs to its frame needs more than 512 bytes. One context has no way out when it writes.
+        if (to_disk ? chosen == usual.writes && contexts > 1 && room == 2048 : chosen == usual.hands_on) CHECK(outcome.answers);
+      }
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 // Producers that sleep before a full queue wake up again, wherever the consumer pauses: when it has
 // taken some batches, but not half of them, and when the input itself pauses before its last ones.
 // A lost wake-up leaves the query asleep, so this test would not end.
@@ -4711,6 +4800,12 @@ void SortsWithParallelOutput() {
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
   SortWakesProducersOnceForHalfAQueue();
+  for (const bool to_disk : {true, false})
+    for (const bool collect : {true, false}) {
+      SortsWithoutRoomForAFrame(2, 200, to_disk, collect);
+      SortsWithoutRoomForAFrame(1, 200, to_disk, collect);
+      SortsWithoutRoomForAFrame(1, {}, to_disk, collect);
+    }
   for (const bool cancel : {false, true}) {
     ProducersWakeAfterEachPause({}, cancel);
     ProducersWakeAfterEachPause(5, cancel);
