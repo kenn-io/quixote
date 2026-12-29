@@ -3,12 +3,15 @@
 Independent Arrow-compatible C++20 query engine with a lean Python API.
 The approved contracts are in [docs/design/engine.md](docs/design/engine.md).
 The active goal is [docs/development-goal.md](docs/development-goal.md).
-Read the relevant experiment's notes before repeating it. Measurements and
+Read the relevant experiment's notes before repeating it. Those of the studies up to
+December 2026, with their recipes and patches, are in
+[the last commit that has them](https://github.com/kenn-io/quixote/tree/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments).
+Measurements and
 rejected attempts up to December 25, 2026 are in
 [an old log](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md),
 each for the commit it names. Later ones are in the text of their pull requests.
 
-`0.5.1` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+`0.6.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
 Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
 tracked as `agent-ready` GitHub issues, led by SQL query planning and scaling
 past 32 cores. Keep the Python, C++, SQL and ADBC APIs, installed-artifact
@@ -206,7 +209,8 @@ hook.
 - Before optimizing a profiled function, verify which branch the measured input
   reaches. Full/empty mask words bypass sparse compaction; function-level sample
   weights alone do not identify an inner loop's cost.
-- Qualify Linux CPU profiles with the `allocation_cost` recipes: matching ELF
+- Qualify Linux CPU profiles with the
+  [`allocation_cost` recipes](https://github.com/kenn-io/quixote/tree/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/allocation_cost): matching ELF
   symbols, per-thread timers and real worker registration. The old process
   timer failed CPU/sample balance across equal workers. Do not use its weights
   as a reliable cost split; preserve unprofiled performance evidence separately.

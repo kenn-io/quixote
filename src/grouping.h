@@ -598,6 +598,22 @@ class GroupKeyStorage final : public std::pmr::memory_resource {
   std::pmr::monotonic_buffer_resource arena_;
 };
 
+struct GroupSlice {
+  size_t source, begin, end;
+  // A dense range counts bitmap words and holds one block or its second half.
+  bool dense_words = false;
+  uint32_t dense_rows = 0;
+};
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+struct GroupContext;
+
+// Combine equal endpoints of sorted groups. On success, slices name the finished groups in key order.
+// If either bound would be exceeded, the original states can still go through the ordinary merge.
+bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
+                        std::pmr::vector<GroupSlice>& slices);
+#endif
+
 struct GroupContext {
   std::optional<GroupKeyStorage> key_storage;
   std::optional<GroupState> state;

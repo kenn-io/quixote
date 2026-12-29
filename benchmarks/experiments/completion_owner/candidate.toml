@@ -1,5 +1,0 @@
-[[build]]
-name = "borrow-completion-owner"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i",
-  "$source/benchmarks/experiments/completion_owner/runtime.patch"]

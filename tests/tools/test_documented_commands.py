@@ -28,7 +28,7 @@ def commands(text: str) -> list[tuple[str, list[str]]]:
 def documented() -> list:
     pages = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
     # The notes of a finished study have the commands of its time, and the pages of others have their own scripts.
-    pages = [page for page in pages if not page.startswith(("benchmarks/experiments/", "third_party/"))]
+    pages = [page for page in pages if not page.startswith("third_party/")]
     return [pytest.param(script, arguments, id=f"{page}: {script} {' '.join(arguments)}"[:120])
             for page in pages for script, arguments in commands((ROOT / page).read_text(encoding="utf-8"))]
 

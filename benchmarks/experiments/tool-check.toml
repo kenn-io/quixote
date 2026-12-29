@@ -1,6 +1,0 @@
-[[check]]
-name = "tools"
-cwd = "$work"
-argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest",
-  "$source/tests/tools",
-  "-q", "--tb=short"]

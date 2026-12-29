@@ -100,8 +100,9 @@ struct OutputState {
     }
     if (extra.empty()) {
       const auto cap = max_buffered > 1 ? max_buffered - 1 : 1;
-      extra.resize(cap);
+      // `extra` comes last. If there is no memory for the other one, the next context must not find a ring.
       extra_ordinals.resize(cap);
+      extra.resize(cap);
     }
     const auto slot = (extra_head + extra_count) % extra.size();
     extra[slot].emplace(std::move(value));

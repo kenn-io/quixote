@@ -47,6 +47,17 @@ void SumsOfASubqueryAreReused(const std::shared_ptr<Runtime>& runtime) {
       {"SELECT id, count(*)" + shops + large + ") GROUP BY id", twice}, {"SELECT id, avg(units)" + shops + large + ") GROUP BY id", twice}});
 }
 
+// Operators of bits and functions of numbers are like + in a plan. A key that another one determines is computed after the grouping, and
+// NULL for an outer row without a match never equals anything, so an inner join is enough.
+void OperatorsOfBitsAreLikeOthers(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (i BIGINT, j BIGINT)", "INSERT INTO t VALUES (1, 1), (6, 1), (3, 2), (NULL, 3)"});
+  std::vector<Plan> plans{{"SELECT j, j & 1, count(*) FROM t GROUP BY j, j & 1", {{"group [", 1}, {"__gk", 0}}}};
+  for (const std::string item : {"max(v.i) + 1", "max(v.i) & 7", "max(v.i) ^ 2", "sin(max(v.i))", "gcd(max(v.i), 6)"})
+    plans.push_back({"SELECT j FROM t WHERE i = (SELECT " + item + " FROM t v WHERE v.j = t.j)", {{"inner join", 1}, {"left join", 0}}});
+  Check(session, plans);
+}
+
 // A condition that a semi join has settled leaves no filter behind the join, which would copy every row that stays.
 void SettledConditionsLeaveNoFilter(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -184,6 +195,7 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(SumsOfASubqueryAreReused(runtime));
+  RUN(OperatorsOfBitsAreLikeOthers(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));

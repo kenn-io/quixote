@@ -2789,6 +2789,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::lock_guard output_lock(output_->mutex);
       others += static_cast<double>(output_->Count()) * last;
       if (others > 0 && others + bytes > share * static_cast<double>(taken.size())) {
+        // A step that has ended can be all that is in the way. If a filter left none of its rows, no batch reaches the next
+        // stage when it goes out, so only this wakes the context.
+        ordered_waiting_ = true;
         texts_->output_blocked = output_->batch.has_value();
         if (texts_->output_blocked) output_->producer_blocked = true;
         return 0;
@@ -3114,14 +3117,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query));
   }
 
-  struct GroupSlice {
-    size_t source, begin, end;
-    // The range counts bitmap words of dense counts, not group IDs. It is one block, or the second half of one, and has so
-    // many keys.
-    bool dense_words = false;
-    uint32_t dense_rows = 0;
-  };
-
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Group IDs are dense in insertion order. A morsel whose integer prefix
   // range misses every other morsel can publish its new groups directly.
@@ -3182,49 +3177,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return true;
   }
 
-  // Plan contiguous output slices without copying the group payloads. Abort
-  // before combining any rows if interleaved ranges would make tiny batches.
   bool PrepareOrderedGroups(size_t to_merge) {
-    if (std::ranges::any_of(plan_->values, [](const auto& expr) {
-          return ExtendedAggregate(*expr);
-        })) return false;
-    for (const auto& group : groups_)
-      if (group.state->OrderedKeys().size() != group.state->size()) return false;
-    auto* resource = resource_.get();
-    struct Cursor { size_t source, begin; int64_t key; };
-    std::pmr::vector<Cursor> cursors(resource);
-    for (size_t i = 0; i < groups_.size(); ++i) {
-      const auto keys = groups_[i].state->OrderedKeys();
-      if (!keys.empty()) cursors.push_back({i, 0, keys.front()});
-    }
-    const auto later = [](const Cursor& a, const Cursor& b) { return a.key > b.key; };
-    std::make_heap(cursors.begin(), cursors.end(), later);
-    std::pmr::vector<GroupSlice> slices(resource);
+    // Leave the spill decision unchanged for variable-size groups.
+    if (spill_ && has_variable_groups_ &&
+        MergeExceedsHeadroom(to_merge + groups_[*merge_target_].state->size(), true, *merge_target_)) return false;
+    std::pmr::vector<GroupSlice> slices(resource_.get());
     const auto max_slices = std::min<size_t>(4096, groups_.size() + to_merge / 256);
-    while (!cursors.empty()) {
-      if (slices.size() == max_slices) return false;
-      std::pop_heap(cursors.begin(), cursors.end(), later);
-      const auto cursor = cursors.back();
-      cursors.pop_back();
-      const auto keys = groups_[cursor.source].state->OrderedKeys();
-      const size_t end = cursors.empty() ? keys.size() :
-          std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
-      slices.push_back({cursor.source, cursor.begin, end});
-      if (end < keys.size()) {
-        cursors.push_back({cursor.source, end, keys[end]});
-        std::push_heap(cursors.begin(), cursors.end(), later);
-      }
-    }
-    // Adjacent slices can share exactly their boundary key. Fold left to
-    // right so a key split across three or more contexts is emitted once.
-    for (size_t i = 1; i < slices.size(); ++i) {
-      auto& prev = slices[i - 1];
-      const auto& next = slices[i];
-      auto& a = *groups_[prev.source].state;
-      auto& b = *groups_[next.source].state;
-      if (a.Key(prev.end - 1)[0] == b.Key(next.begin)[0])
-        b.MergeRow(next.begin, a, --prev.end);
-    }
+    // At most one quantum of 64-bit values while other contexts wait. Leave room for growth and output.
+    const auto max_bytes = std::min<uint64_t>(32768 * sizeof(int64_t), GroupHeadroom() / 8);
+    if (!MergeOrderedGroups(groups_, max_slices, max_bytes, slices)) return false;
     std::reverse(slices.begin(), slices.end());
     group_slices_.swap(slices);
     CountUnpublished();
@@ -6922,6 +6883,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     size_t hops = 0;
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
+    bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
     auto flush_deferred = [&] {
       if (deferred_wake) {
         if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.Wake();
@@ -6988,12 +6950,18 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         // itself has to ask it. That is so for every result but Ready, whatever the reason to wait, because all others can
         // have passed that stage before, and nobody tells them. One with a read under way comes back. If another context is
         // in that stage, it looks again, and after a write to disk all do. The stage can also leave the batches there on
-        // purpose, so it is asked again only if there are new ones.
-        const bool must_ask = stage.output->keeps_rows && (added || !asked);
+        // purpose, so it is asked again only if there are new ones, or if a context waits for room since then.
+        bool waits_for_room = false;
+        if (stage.output->keeps_rows) {
+          std::lock_guard output_lock(stage.output->mutex);
+          waits_for_room = stage.output->producer_blocked;
+        }
+        const bool must_ask = stage.output->keeps_rows && (added || !asked || (waits_for_room && !asked_for_room));
         // Any other consumer has been woken. This context is only faster, if it can drain the full channel at once.
         if (must_ask || (blocked && !stage.output->keeps_rows && !asked && hops < 3 && !query.ShouldYield())) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
+          asked_for_room = waits_for_room;
           i = stage.output->consumer + 1;
           continue;
         }

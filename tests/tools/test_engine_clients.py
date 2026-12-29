@@ -157,7 +157,7 @@ def test_every_explanation_rests_on_a_run_without_our_script():
 
 def test_a_suite_names_the_engines_that_our_scripts_slow_down(tmp_path: Path, monkeypatch):
     client_ms = {"duckdb": 1000.0, "datafusion": 800.0}
-    for engine in ("duckdb", "datafusion", "chdb"):
+    for engine in ("duckdb", "duckdb-dev", "datafusion", "chdb"):
         (tmp_path / f"{engine}-8t-warm-session.json").write_text(json.dumps(_report(engine, Q01=1000.0)))
 
     def run(cmd: list[str], env: dict, timeout: float | None, pass_fds: tuple = ()) -> bool:
@@ -172,8 +172,9 @@ def test_a_suite_names_the_engines_that_our_scripts_slow_down(tmp_path: Path, mo
     args = argparse.Namespace(condition="warm-session", out_dir=tmp_path, data_dir=tmp_path, runs=3, queries=None, numa_node=0, lock=None,
                               max_background_cpus=None, settle_timeout=1.0)
     manifest: dict = {}
-    for _ in range(2):  # The second time, a resumed suite runs no client again. One engine timed out and has no result.
-        assert suite.check_clients("tpch", ["duckdb", "duckdb-metadata-cache", "datafusion", "chdb"], 8, args, [], manifest, lambda: None) == [
+    # The second time, a resumed suite runs no client again. One engine timed out and has no result, and a development build has no client.
+    for _ in range(2):
+        assert suite.check_clients("tpch", ["duckdb", "duckdb-metadata-cache", "duckdb-dev", "datafusion", "chdb"], 8, args, [], manifest, lambda: None) == [
             "datafusion"]
     assert manifest["client_checks"]["datafusion"]["slower"] == 0.25
     assert set(manifest["client_checks"]) == {"duckdb", "datafusion"}

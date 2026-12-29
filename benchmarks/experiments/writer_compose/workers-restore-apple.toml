@@ -1,4 +1,0 @@
-[[build]]
-name = "restore-parent-targets"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$native_build"]

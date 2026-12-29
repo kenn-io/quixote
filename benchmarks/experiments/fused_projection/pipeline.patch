@@ -1,4 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -382,0 +383 @@
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/fused_projection/tests.cmake")
