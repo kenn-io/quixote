@@ -1,6 +1,0 @@
-# Trace overhead makes these diagnostics unsuitable for throughput acceptance.
-[[check]]
-name = "retained-noise-writes"
-cwd = "$work"
-timeout = 180
-argv = ["strace", "-ff", "-ttt", "-T", "-e", "trace=write,close,rename,unlink,fsync,fdatasync", "-o", "$output/writes", "taskset", "-c", "4-7", "$writer_retained_image", "plain", "4194304", "4", "16", "0", "zstd", "$work", "noise"]

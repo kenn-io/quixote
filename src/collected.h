@@ -3,6 +3,7 @@
 #include "kernels.h"
 #include "kernels_ext.h"
 #include "quantile.h"
+#include <optional>
 
 namespace quixote::detail {
 // Some aggregates need every value of a group at once. Op::Collect keeps them as the
@@ -40,6 +41,32 @@ inline bool StoresBytes(Op op) { return op == Op::Collect || op == Op::KeepFirst
 // For string_agg and list, BoundExpr::value is whether to take each value once, text is the
 // separator, and decimal has two bits for each ordering key: descending, then nulls first.
 inline bool OrdersCollected(Op op) { return op == Op::StringAgg || op == Op::ListAgg || op == Op::FirstKept; }
+
+// The number of some pairs of y and x, their means, and the totals of the products of their distances from these.
+struct PairMoments {
+  uint64_t count = 0;
+  double mean_y = 0, mean_x = 0, yy = 0, xx = 0, yx = 0;
+
+  // An infinity or a NaN leaves no defined totals, in whatever order rows arrive.
+  static PairMoments Of(double y, double x) {
+    const double dy = y - y, dx = x - x;
+    return {.count = 1, .mean_y = y, .mean_x = x, .yy = dy, .xx = dx, .yx = dy * dx};
+  }
+  void Merge(const PairMoments& other) {
+    const double total = static_cast<double>(count + other.count);
+    const double share = static_cast<double>(other.count) / total, weight = static_cast<double>(count) * share;
+    const double dy = other.mean_y - mean_y, dx = other.mean_x - mean_x;
+    mean_y += dy * share;
+    mean_x += dx * share;
+    // Weighted first, because the product of two differences can overflow where its share of the total fits.
+    yy += other.yy + dy * weight * dy;
+    xx += other.xx + dx * weight * dx;
+    yx += other.yx + dy * weight * dx;
+    count += other.count;
+  }
+};
+// Null for too few pairs, of which there is at least one. A division by zero gives NaN, as in DuckDB.
+std::optional<double> Statistic(Op op, const PairMoments& moments);
 
 // Whether a row is collected at all. Its validity has been checked.
 inline bool Collects(const Vector& values, uint64_t row) {

@@ -1,0 +1,76 @@
+# A SELECT with an aggregate and no GROUP BY always has one row, so EXISTS over it is true. That holds also if the
+# aggregate stands only in a subquery of the SELECT list or of ORDER BY.
+
+statement ok
+CREATE TABLE o (id INTEGER)
+
+statement count 2
+INSERT INTO o VALUES (1), (2)
+
+# Only the first row of o has rows here.
+statement ok
+CREATE TABLE p (a INTEGER, b INTEGER)
+
+statement count 2
+INSERT INTO p VALUES (1, 5), (1, 6)
+
+statement ok
+CREATE TABLE x (n INTEGER)
+
+statement count 2
+INSERT INTO x VALUES (5), (20)
+
+query
+SELECT id FROM o WHERE NOT EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+
+query
+SELECT id, EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id) AS e FROM o ORDER BY id
+----
+id int32  e boolean
+1         true
+2         true
+
+# It can stand in many places of the subquery, and further in.
+foreach item "(SELECT sum(p.b))" "1 + (SELECT count(*) FROM x WHERE x.n > max(p.b))" "(SELECT max(x.n) FROM x HAVING max(x.n) > sum(p.b))" "(SELECT x.n FROM x ORDER BY x.n + sum(p.b) LIMIT 1)" "(SELECT max(v) FROM (SELECT sum(p.b) AS v) z)" "sum(p.b) IN (SELECT n FROM x)" "EXISTS (SELECT 1 FROM x WHERE x.n > sum(p.b))" "(SELECT max(x.n) FROM x WHERE x.n > (SELECT min(p.b)))"
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT ${item} FROM p WHERE p.a = o.id) ORDER BY id
+----
+id int32
+1
+2
+
+endloop
+
+query
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM p WHERE p.a = o.id ORDER BY (SELECT sum(p.b))) ORDER BY id
+----
+id int32
+1
+2
+
+# These belong to the subquery itself, or stand beside a GROUP BY. So the rows of p count.
+foreach query "SELECT (SELECT sum(x.n) FROM x) FROM p WHERE p.a = o.id" "SELECT (SELECT sum(x.n + p.b) FROM x) FROM p WHERE p.a = o.id" "SELECT (SELECT max(x.n) FROM x WHERE x.n > p.b) FROM p WHERE p.a = o.id" "SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id GROUP BY p.b" "SELECT (SELECT sum((SELECT p.b))) FROM p WHERE p.a = o.id" "SELECT (WITH w AS (SELECT max(n) AS v FROM x) SELECT v FROM w) FROM p WHERE p.a = o.id"
+
+query
+SELECT id FROM o WHERE EXISTS (${query}) ORDER BY id
+----
+id int32
+1
+
+endloop
+
+# As in any other subquery, an aggregate that reads both queries, has a subquery itself, or stands in VALUES or WITH is
+# refused. DuckDB can answer these.
+foreach item "(SELECT max(p.b + o.id))" "(SELECT sum(p.b + (SELECT 0)))" "(SELECT max(v) FROM (VALUES (sum(p.b))) t(v))" "(WITH w AS (SELECT sum(p.b) AS v) SELECT v FROM w)"
+
+# See above.
+skipif duckdb
+statement error NotImplemented
+SELECT id FROM o WHERE EXISTS (SELECT ${item} FROM p WHERE p.a = o.id)
+----
+outer query
+
+endloop

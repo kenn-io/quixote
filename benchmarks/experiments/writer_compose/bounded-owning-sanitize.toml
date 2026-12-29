@@ -1,5 +1,0 @@
-[[build]]
-name = "configure-owning-sanitizers"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo", "-B", "$san_build", "-UQUIXOTE_WRITER_PORT_SOURCE",
-  "-DQUIXOTE_TASK_TRACE=OFF", "-DQUIXOTE_BUILD_BENCHMARKS=OFF"]

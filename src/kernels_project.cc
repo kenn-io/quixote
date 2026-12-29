@@ -7,6 +7,7 @@
 #include "nested_key.h"
 #include "kernels_output.h"
 #include "profile.h"
+#include "quantile.h"
 #include "range_selection.h"
 #include "scan_predicate.h"
 #include <array>
@@ -333,6 +334,13 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    if (IsQuantile(expr.op) && expr.left->op == Op::Column && c + 1 < plan.values.size()) {
+      const auto values = ColumnVector(expr.left->type, input[expr.left->column], begin);
+      if (const auto n = ProjectQuantiles(budget, plan, c, values, count, selection, columns, scratch.query)) {
+        c += n - 1;
+        continue;
+      }
+    }
     if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey) {
       scratch.next = 0;
       const auto values = Evaluate(scratch, *expr.left, input, begin, count, selection);

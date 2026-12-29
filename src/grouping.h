@@ -41,12 +41,6 @@ inline uint64_t RadixNumericLaneHash(int64_t value, bool valid) noexcept {
   if (!valid) return 0x9e3779b97f4a7c15ULL;
   return __builtin_bswap64(static_cast<uint64_t>(value) * 11400714785074694791ULL);
 }
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-using GroupHash = uint32_t;
-inline uint32_t CombineGroupHashes(uint32_t previous, uint32_t hash) {
-  return previous ^ (hash + 0x9e3779b9u + (previous << 6) + (previous >> 2));
-}
-#else
 using GroupHash = uint64_t;
 
 // Integer multiply/byte-swap and combine adapted from Arrow Hashing64 at the
@@ -59,7 +53,6 @@ inline uint64_t HashGroupKey(uint64_t previous, int64_t value, bool valid) {
   }
   return previous ^ (hash + 0x9e3779b9UL + (previous << 6) + (previous >> 2));
 }
-#endif
 
 // The lookup table stores one 64-bit lane per key. Wider values use local
 // dictionary IDs, translated by value when contexts merge or spill. A decimal
@@ -180,18 +173,6 @@ class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
              std::pmr::memory_resource* key_storage);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-           std::span<const uint32_t> hashes, std::span<uint32_t> ids);
-  uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint32_t hash) {
-    uint32_t id = 0;
-    Map(key, valid, {&hash, 1}, {&id, 1});
-    return id;
-  }
-  uint32_t FindOne(int64_t value, uint8_t valid) {
-    return FindOrInsert({&value, 1}, {&valid, 1}, HashNumericGroupKey(value, valid));
-  }
-#else
   uint32_t FindOne(int64_t value, uint8_t valid) {
     const auto hash = HashGroupKey(0, value, valid);
     if (slots_.empty()) Grow();
@@ -276,13 +257,11 @@ class GroupState {
   uint32_t FindInterned(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash, bool sampled);
   // Stores a key with an appended string as a new group.
   uint32_t AppendGroup(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash);
-#endif
   static constexpr size_t small_groups = 16;
   // `accumulating` is the plan whose rows are being added. It differs from
   // `plan` where it has distinct aggregates, which read no rows.
   bool ReuseDecimalColumn(const BoundPlan& accumulating, size_t aggregate);
   void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // A nonempty, index-free integer state has strictly increasing, non-null keys.
   std::span<const int64_t> OrderedKeys() const {
     return slots_.empty() && distinct_bits_.empty() ? std::span<const int64_t>(keys_) : std::span<const int64_t>{};
@@ -366,7 +345,6 @@ class GroupState {
   std::span<const KeyRange> KeyRanges() const { return ranges_; }
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
-#endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
   uint32_t PartitionHash(std::span<const int64_t> keys, std::span<const uint8_t> valid) const;
   // Rows whose first `prefix` keys agree go to one bucket, unless the hash of
@@ -376,20 +354,14 @@ class GroupState {
   // Adds the hashes of the first `prefix` keys of every `step`th row.
   void SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uint32_t>& hashes) const;
   size_t PackedRows() const {
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    return 0;
-#else
     return packed_rows_.size();
-#endif
   }
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The most that `rows` more groups can allocate at once, beside the text of
   // their keys and beside what their aggregates store elsewhere. Nothing if
   // the groups are not held one entry each.
   std::optional<size_t> GrowthBytes(size_t rows) const;
-#endif
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
@@ -417,9 +389,7 @@ class GroupState {
   // aggregates of their slots: the summary's groups from `begin` to `end`.
   void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);
   void MergePartialsWithSwiss(const Batch&, SwissTable&, swiss_util::TempVectorStack&);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   void MergePartialsTextKey(const Batch&, uint32_t& null_group);
-#endif
   void MapKeysWithSwiss(SwissTable&, swiss_util::TempVectorStack&, std::span<const int64_t> keys,
                         std::span<const uint8_t> valid, std::span<const uint32_t> hashes,
                         std::span<uint32_t> ids);
@@ -435,16 +405,12 @@ class GroupState {
   // After DropLookup, while this context still owns the entire partition.
   // Returns false if another step is needed before publication.
   bool KeepTopK(const GroupTopK&, size_t step_rows = 32768);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  std::size_t size() const { return keys_.size() / key_count_; }
-#else
   std::size_t size() const {
     return partition_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
          : compact_sums_ ? keys_.size()
          : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
          : distinct_count_;
   }
-#endif
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
@@ -468,22 +434,9 @@ class GroupState {
   const BoundPlan& plan;
  private:
   size_t EncodePartial(size_t row, std::byte* destination, uint8_t width, bool brief) const;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  struct Lookup {
-    explicit Lookup(std::pmr::memory_resource* resource)
-        : table(resource), temp(resource, 8 * SwissTable::kMiniBatchLength) {}
-    SwissTable table;
-    swiss_util::TempVectorStack temp;
-  };
-
-  void MapMinibatch(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-                    std::span<const uint32_t> hashes, std::span<uint32_t> ids);
-  std::optional<Lookup> lookup_;
-#else
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
-#endif
   void MergePartialPayload(size_t id, std::string_view record, uint8_t width, size_t single_bytes,
                            size_t short_bytes, std::optional<GroupState>& full);
   std::pmr::memory_resource* resource_;
@@ -492,7 +445,6 @@ class GroupState {
   std::pmr::vector<uint8_t> valid_;
   std::pmr::vector<Accumulator> accumulators_;
   std::pmr::vector<GroupHash> hashes_;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
   // Appended groups that are not in slots_. While any exist, slots_ is not empty.
   uint32_t unindexed_ = 0;
@@ -554,7 +506,6 @@ class GroupState {
   // The partition's SwissTable or string pool supplies group IDs.
   // These dense payloads have neither per-group hashes nor packed rows.
   bool partition_indexed_ = false;
-#endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;
@@ -597,6 +548,20 @@ class GroupKeyStorage final : public std::pmr::memory_resource {
   bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
   std::pmr::monotonic_buffer_resource arena_;
 };
+
+struct GroupSlice {
+  size_t source, begin, end;
+  // A dense range counts bitmap words and holds one block or its second half.
+  bool dense_words = false;
+  uint32_t dense_rows = 0;
+};
+
+struct GroupContext;
+
+// Combine equal endpoints of sorted groups. On success, slices name the finished groups in key order.
+// If either bound would be exceeded, the original states can still go through the ordinary merge.
+bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
+                        std::pmr::vector<GroupSlice>& slices);
 
 struct GroupContext {
   std::optional<GroupKeyStorage> key_storage;

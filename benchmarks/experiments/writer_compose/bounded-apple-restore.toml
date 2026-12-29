@@ -1,8 +1,0 @@
-[[build]]
-name = "restore-native-source-dependencies"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$native_build"]
-[[build]]
-name = "restore-sanitizer-source-dependencies"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$san_build"]

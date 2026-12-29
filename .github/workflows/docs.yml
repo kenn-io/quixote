@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "docs/user/**"
+      - "docs/sancho-lexer/**"
       - "README.md"
       - "examples/**"
       - "zensical.toml"

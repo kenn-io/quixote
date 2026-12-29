@@ -40,6 +40,10 @@ bool IsArgMinName(std::string_view fn) { return fn == "arg_min" || fn == "argmin
 bool IsPairName(std::string_view fn) {
   return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope" || fn == "regr_count";
 }
+detail::Op PairStatistic(std::string_view fn) {
+  return fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
+         : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
+}
 // The aggregates that are 0 and not null without rows.
 bool IsCountName(std::string_view fn) { return fn == "count" || IsCountIfName(fn) || fn == "regr_count"; }
 }  // namespace
@@ -762,38 +766,6 @@ SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inn
   return out;
 }
 
-// Check if an expression references only columns in `allowed_cols` (either by physical name or resolution).
-bool ReferencesOnly(const ExprAst& ast, const std::vector<ColumnRef>& allowed_cols,
-                    const std::vector<ColumnRef>& forbidden_cols) {
-  if (ast.kind == ExprKind::Column) {
-    if (!ast.physical.empty()) {
-      for (const auto& c : allowed_cols) if (c.physical == ast.physical) return true;
-      for (const auto& c : forbidden_cols) if (c.physical == ast.physical) return false;
-      return true;
-    }
-    if (ResolveColumn(allowed_cols, ast.qualifier, ast.text, ast.pos, true)) return true;
-    if (ResolveColumn(forbidden_cols, ast.qualifier, ast.text, ast.pos, true)) return false;
-    return true;
-  }
-  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
-      ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
-    return false;
-  }
-  for (const auto& a : ast.args) {
-    if (!ReferencesOnly(a, allowed_cols, forbidden_cols)) return false;
-  }
-  if (ast.filter && !ReferencesOnly(*ast.filter, allowed_cols, forbidden_cols)) return false;
-  if (ast.window) {
-    for (const auto& p : ast.window->partition_by) {
-      if (!ReferencesOnly(p, allowed_cols, forbidden_cols)) return false;
-    }
-    for (const auto& o : ast.window->order_by) {
-      if (!ReferencesOnly(o.expr, allowed_cols, forbidden_cols)) return false;
-    }
-  }
-  return true;
-}
-
 bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols,
                    const std::vector<ColumnRef>& shadowed_cols) {
   if (ast.kind == ExprKind::Column) {
@@ -1131,7 +1103,11 @@ Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
 namespace {
 // Pure scalar expressions built only from constants, which the planner can
 // evaluate once during binding so scans and SIMD range filters see literals.
-bool IsFoldableScalar(const detail::ExprNode& n) {
+// `seen` counts the nodes. Those of the longest chain that the parser allows, 1,000 terms, are not charged: each term of
+// `a + 1 + 2 + ...` looks through all terms before it again, which allocates nothing.
+bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
+  detail::CheckStack();
+  if (++seen > 4096) detail::ChargePlanWork();
   using Op = detail::Op;
   switch (n.op) {
     case Op::Literal:
@@ -1184,6 +1160,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Week:
     case Op::Quarter:
     case Op::Epoch:
+    case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strftime:
@@ -1193,6 +1170,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
+    case Op::FindText:
     case Op::Like:
     case Op::LikeExpr:
     case Op::Substr:
@@ -1265,13 +1243,17 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     default:
       return false;
   }
-  if (n.left && !IsFoldableScalar(*n.left)) return false;
-  if (n.right && !IsFoldableScalar(*n.right)) return false;
-  if (n.otherwise && !IsFoldableScalar(*n.otherwise)) return false;
+  if (n.left && !IsFoldableScalar(*n.left, seen)) return false;
+  if (n.right && !IsFoldableScalar(*n.right, seen)) return false;
+  if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen)) return false;
   for (const auto& f : n.fields) {
-    if (!IsFoldableScalar(*f.second)) return false;
+    if (!IsFoldableScalar(*f.second, seen)) return false;
   }
   return true;
+}
+bool IsFoldableScalar(const detail::ExprNode& n) {
+  size_t seen = 0;
+  return IsFoldableScalar(n, seen);
 }
 
 }  // namespace
@@ -1657,6 +1639,7 @@ std::pair<Type, Expr> CastField(const detail::ExprNode& node, const Type& from, 
 // start. An INTEGER that is NULL could not become a DATE.
 Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
   const auto cast = [&](const Expr& value) { return detail::ExprAccess::SqlCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
@@ -1807,6 +1790,7 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
 
 Expr RewriteUntypedNullExpr(Expr expr, Type target) {
   detail::CheckStack();
+  detail::ChargePlanWork();
   const auto& node = detail::ExprAccess::Get(expr);
   switch (node.op) {
     case detail::Op::TypedNull:
@@ -2499,10 +2483,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     raw_agg = detail::ExprAccess::OrderedAggregate(op, std::move(v.expr), std::move(order),
                                                    first ? fn : std::move(separator),
                                                    first ? fn == "any_value" : ast.flag, filter_cond, fn == "last");
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    result_type = detail::BindSelect(detail::BindInput(sc), {raw_agg}).schema.fields.front().type;
+    result_type = InferExprType(cols, raw_agg);
   } else if (extreme || IsPairName(fn)) {
     const bool pair = !extreme;
     if (arguments != 2)
@@ -2513,18 +2494,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     for (auto* v : {&a, &b})
       if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), pair ? Type(Type::Float64) : Type(Type::Int32));
     if (pair) {
-      const auto op = fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
-                    : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
-      raw_agg = detail::ExprAccess::PairAggregate(op, a.expr, b.expr, filter_cond);
+      raw_agg = detail::ExprAccess::PairAggregate(PairStatistic(fn), a.expr, b.expr, filter_cond);
       result_type = Type::Float64;
     } else {
       result_type = a.type;
       raw_agg = detail::ExprAccess::ArgExtreme(std::move(a.expr), std::move(b.expr), IsArgMaxName(fn), filter_cond, bind_order());
     }
-    Schema sc;
-    sc.fields.reserve(cols.size());
-    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-    (void)detail::BindSelect(detail::BindInput(sc), {raw_agg});  // Reports arguments of the wrong type.
+    (void)InferExprType(cols, raw_agg);  // Reports arguments of the wrong type.
     if (fn == "regr_count") {
       // The other statistics need totals of the pairs. This one is a count of the rows with a pair.
       is_count = true;
@@ -2699,8 +2675,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn) || IsArgMaxName(fn) || IsArgMinName(fn) ||
-      IsPairName(fn))
+  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
@@ -2718,6 +2693,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   };
 
   Expr raw_win = RowNumber();
+  std::optional<Expr> computed_default, has_row;  // Of lag and lead: a default that reads the row, and TRUE from the row that they read.
   Type result_type = Type::Int64;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
@@ -2836,7 +2812,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       } else if (!ContainsColumnRef(fb_node) && !val.type.is_nested()) {
         fallback = FoldConstant(st.session, std::move(fb.expr), val.type);
       } else {
-        fallback = std::move(fb.expr);
+        computed_default = std::move(fb.expr);
       }
     } else if (val.is_untyped_null) {
       if (expected_type) {
@@ -2851,6 +2827,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const bool lag = (fn == "lag") == (offset >= 0);
     if (offset < 0) offset = NegateIntervalCount(offset, ast.args[1].pos);
     raw_win = lag ? val.expr.Lag(offset, fallback, ignore_nulls) : val.expr.Lead(offset, fallback, ignore_nulls);
+    if (!offset) computed_default.reset();  // A row always finds itself, also with a NULL that IGNORE NULLS would pass over.
+    if (computed_default) has_row = lag ? Lit(true).Lag(offset) : Lit(true).Lead(offset);
     result_type = val.type;
   } else if (reads_row) {
     const bool nth = fn == "nth_value";
@@ -2894,6 +2872,29 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     auto value = filtered(std::move(val));
     raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn); extreme || IsPairName(fn)) {
+    if (ast.args.size() != 2)
+      Fail(ast.pos, fn + " requires 2 arguments", extreme && ast.args.size() == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+    if (ast.flag && !extreme) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    auto a = BindExpr(st, ast.args[0], cols, group_env, nullptr, extreme ? expected_type : std::nullopt);
+    auto b = BindExpr(st, ast.args[1], cols, group_env, nullptr);
+    whole = extreme && a.whole;
+    if (extreme && !expected_type) KeepColumnType(st, a);
+    if (extreme && a.is_untyped_null) {
+      if (expected_type) {
+        a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(a, untyped_params);
+      }
+    }
+    for (auto* v : {&a, &b})
+      if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), extreme ? Type(Type::Int32) : Type(Type::Float64));
+    // A row without one of the two does not count. Neither is computed for a row that the filter leaves out.
+    const auto first = filtered(std::move(a)), second = filtered(std::move(b));
+    if (extreme) raw_win = detail::ExprAccess::ArgExtreme(first, second, IsArgMaxName(fn));
+    else if (IsCountName(fn)) raw_win = IfElse(first.IsNotNull().And(second.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+    else raw_win = detail::ExprAccess::PairAggregate(PairStatistic(fn), first, second);
   } else if (IsAggregateName(fn)) {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     // Only a sum, average or count depends on how often a value occurs.
@@ -2929,27 +2930,42 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }
 
-  std::string phys = st.FreshCol("__win");
-  Expr aliased = raw_win.Alias(phys);
-  Schema sc;
-  sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-  if (group_env) {
-    for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
-  }
-  result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
-  st.whole_parts = whole;
-  ExprAst key = ast;
-  if (!defer_type) {
-    for (const auto& existing : windows) {
-      if (!existing.untyped_null && existing.result_type == result_type &&
-          AstStructurallyEqual(existing.key_ast, key)) {
-        return {Col(existing.physical), existing.result_type, false, nullptr};
+  // The column with the result of `raw`. A call that was written as `key` before has one already.
+  const auto add = [&](const Expr& raw, ExprAst key) -> BoundVal {
+    std::string phys = st.FreshCol("__win");
+    Expr aliased = raw.Alias(phys);
+    Schema sc;
+    sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    if (group_env) {
+      for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
+    }
+    result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+    if (!defer_type) {
+      for (const auto& existing : windows) {
+        if (!existing.untyped_null && existing.result_type == result_type && AstStructurallyEqual(existing.key_ast, key))
+          return {Col(existing.physical), existing.result_type, false, nullptr};
       }
     }
+    windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
+    return {Col(phys), result_type, defer_type, nullptr, untyped_params};
+  };
+  st.whole_parts = whole;
+  if (!computed_default) return add(raw_win, ast);
+  // lag(x, n, y) is lag(x, n) where that row is there, and y of this row elsewhere. A window passes on a TRUE only from a row
+  // that is there. With IGNORE NULLS, it finds no NULL.
+  ExprAst key = ast;
+  key.args.pop_back();
+  auto value = add(raw_win, key);
+  auto found = value.expr;
+  if (!ignore_nulls) {
+    key.args.front() = {};
+    key.args.front().kind = ExprKind::Boolean;
+    key.args.front().flag = true;
+    found = add(*has_row, std::move(key)).expr;
   }
-  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
-  return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
+  value.expr = IfElse(found.IsNull(), std::move(*computed_default), std::move(value.expr));
+  return value;
 }
 
 // One end of a frame as a signed literal offset, or unbounded.
@@ -3471,14 +3487,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr, {}, dt.has_param};
       }();
-      // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
-      if (op == "+" || op == "-") {
-        std::chrono::sys_days cdate;
-        if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
-        ConstTimestamp cts;
-        if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
-      }
-
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4241,10 +4249,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       if (fn == "mod") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, "MOD requires 2 arguments");
-        ExprAst synthetic;
-        synthetic.kind = ExprKind::Binary;
-        synthetic.pos = ast.pos;
-        synthetic.text = "%";
+        auto synthetic = Node(ExprKind::Binary, ast.pos, "%");
         synthetic.args = ast.args;
         SetNesting(synthetic);
         return BindExpr(st, synthetic, cols, group_env, windows, expected_type);
@@ -4460,27 +4465,20 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
       }();
-      if (fn == "replace") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Replace(RequireConstString(ast.args[1], "REPLACE from"),
-                               RequireConstString(ast.args[2], "REPLACE to")),
-                s.type, false, nullptr};
-      }();
-      if (fn == "starts_with" || fn == "prefix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.StartsWith(RequireConstString(ast.args[1], fn + " prefix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "ends_with" || fn == "suffix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.EndsWith(RequireConstString(ast.args[1], fn + " suffix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, "CONTAINS requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Contains(RequireConstString(ast.args[1], "CONTAINS needle")), Type::Boolean, false, nullptr};
+      if (fn == "replace" || fn == "contains" || fn == "starts_with" || fn == "prefix" || fn == "ends_with" || fn == "suffix")
+        return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const size_t count = fn == "replace" ? 3 : 2;
+        if (ast.args.size() != count) Fail(ast.pos, fn + " requires " + std::to_string(count) + " arguments");
+        std::vector<BoundVal> texts;
+        for (const auto& arg : ast.args) {
+          auto v = BindExpr(st, arg, cols, group_env, windows, Type::Utf8);
+          // Only the first one can be a number, which becomes a text.
+          if (!texts.empty() && !v.is_untyped_null && !v.type.is_text()) Fail(arg.pos, fn + " requires a string, got " + v.type.ToString(), ErrorCode::Type);
+          texts.push_back(CoerceTo(st, std::move(v), Type::Utf8, arg.pos));
+        }
+        if (count == 3) return {detail::ExprAccess::Replace(texts[0].expr, texts[1].expr, texts[2].expr), texts[0].type, false, nullptr};
+        const auto place = fn == "contains" ? detail::TextPlace::Anywhere : fn == "starts_with" || fn == "prefix" ? detail::TextPlace::Begin : detail::TextPlace::End;
+        return {detail::ExprAccess::FindText(texts[0].expr, texts[1].expr, place), Type::Boolean, false, nullptr};
       }();
       if (fn == "string_split" || fn == "str_split" || fn == "split" || fn == "string_to_array")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -5051,6 +5049,16 @@ namespace {
 // row is compared with.
 enum class SubqueryUse { Value, Existence, Comparison };
 
+// Whether there is an aggregate in an expression, a table or a query, in any place and at any depth.
+template <class Node>
+bool HasAggregateAnywhere(const Node& node) {
+  detail::CheckStack(node.nesting);
+  bool found = false;
+  if constexpr (std::same_as<Node, ExprAst>) found = IsAggregateCall(node);
+  if (!found) ForEachPartOf(node, [&](const auto& part) { found = found || HasAggregateAnywhere(part); });
+  return found;
+}
+
 // Whether the functions below can answer a correlated subquery by joining on the equalities in
 // its WHERE. They evaluate its SELECT list from its own rows alone.
 bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vector<ColumnRef>& own,
@@ -5068,8 +5076,14 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
       })) {
     return false;
   }
-  if (use == SubqueryUse::Existence) {  // nothing reads the SELECT list
-    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); });
+  if (use == SubqueryUse::Existence) {
+    // Nothing reads the SELECT list. But an aggregate in a subquery there can belong to this query and make a total of it,
+    // with a row for each outer row. That is rare, so nobody asks here to which query one belongs.
+    const auto nested = [](const ExprAst& e) {
+      return AnyPart(e, [](const ExprAst& part) { return part.subquery && HasAggregateAnywhere(*part.subquery); });
+    };
+    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); }) &&
+           std::ranges::none_of(sel.items, nested, &SelectItemAst::expr) && std::ranges::none_of(sub.order_by, nested, &OrderAst::expr);
   }
   bool aggregate = sel.having.has_value();
   for (const auto& it : sel.items) aggregate = aggregate || ContainsAggregate(it.expr);
@@ -5209,12 +5223,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
                            inner.columns[0].untyped_null, inner.columns[0].whole, inner.columns[0].untyped_params});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = sq_ast.pos;
-    col_ast.text = phys;
-    col_ast.physical = phys;
-    return col_ast;
+    return PhysicalColumn(phys, sq_ast.pos);
   }
 
   // Correlated scalar subquery
@@ -5378,12 +5387,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true,
                            val_untyped, val_bv.whole, std::move(val_untyped_params)});
 
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = sq_ast.pos;
-    col_ast.text = phys;
-    col_ast.physical = phys;
-    return col_ast;
+    return PhysicalColumn(phys, sq_ast.pos);
   }
 
   // Correlated non-aggregate scalar subquery:
@@ -5435,12 +5439,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
                          val_untyped, val_bv.whole, std::move(val_untyped_params)});
   RestoreRelationCols(rel);
 
-  ExprAst col_ast;
-  col_ast.kind = ExprKind::Column;
-  col_ast.pos = sq_ast.pos;
-  col_ast.text = sq_phys;
-  col_ast.physical = sq_phys;
-  return col_ast;
+  return PhysicalColumn(sq_phys, sq_ast.pos);
 }
 
 // Decorrelate top-level EXISTS / NOT EXISTS conjunct, mutating `rel`.
@@ -5546,12 +5545,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
     proj.push_back(std::move(mark_expr).Alias(mark_p));
     rel.query = rel.query.Select(std::move(proj));
     rel.columns.push_back({"", "", mark_p, detail::FoldAscii(mark_p), mark_p, Type::Boolean, true, true});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = in_ast.pos;
-    col_ast.text = mark_p;
-    col_ast.physical = mark_p;
-    return col_ast;
+    return PhysicalColumn(mark_p, in_ast.pos);
   };
 
   const auto& own = joinable.columns();
@@ -5931,14 +5925,9 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = in_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, in_ast.pos);
       scalar.subquery = in_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = in_ast.pos;
-      compare.text = negated ? "!=" : "=";
+      auto compare = Node(ExprKind::Binary, in_ast.pos, negated ? "!=" : "=");
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -6032,12 +6021,7 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
 
 ExprAst MakeMarkColAst(Relation& rel, std::string mark_phys, bool nullable, Position pos) {
   rel.columns.push_back({"", "", mark_phys, detail::FoldAscii(mark_phys), mark_phys, Type::Boolean, nullable, true});
-  ExprAst col_ast;
-  col_ast.kind = ExprKind::Column;
-  col_ast.pos = pos;
-  col_ast.text = mark_phys;
-  col_ast.physical = std::move(mark_phys);
-  return col_ast;
+  return PhysicalColumn(mark_phys, pos);
 }
 
 // Decorrelate EXISTS / NOT EXISTS in expression context (OR / NOT / CASE / SELECT / HAVING)
@@ -6249,14 +6233,9 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = in_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, in_ast.pos);
       scalar.subquery = in_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = in_ast.pos;
-      compare.text = negated ? "!=" : "=";
+      auto compare = Node(ExprKind::Binary, in_ast.pos, negated ? "!=" : "=");
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -6493,12 +6472,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     proj.push_back(std::move(mark_expr).Alias(mark_p));
     rel.query = rel.query.Select(std::move(proj));
     rel.columns.push_back({"", "", mark_p, detail::FoldAscii(mark_p), mark_p, Type::Boolean, true, true});
-    ExprAst col_ast;
-    col_ast.kind = ExprKind::Column;
-    col_ast.pos = q_ast.pos;
-    col_ast.text = mark_p;
-    col_ast.physical = mark_p;
-    return col_ast;
+    return PhysicalColumn(mark_p, q_ast.pos);
   };
 
   const auto& own = joinable.columns();
@@ -6577,14 +6551,9 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     for (const auto& it : raw.items) global_aggregate = global_aggregate || ContainsAggregate(it.expr);
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || ContainsAggregate(o.expr);
     if (global_aggregate) {
-      ExprAst scalar;
-      scalar.kind = ExprKind::ScalarSubquery;
-      scalar.pos = q_ast.pos;
+      auto scalar = Node(ExprKind::ScalarSubquery, q_ast.pos);
       scalar.subquery = q_ast.subquery;
-      ExprAst compare;
-      compare.kind = ExprKind::Binary;
-      compare.pos = q_ast.pos;
-      compare.text = op;
+      auto compare = Node(ExprKind::Binary, q_ast.pos, op);
       compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
       SetNesting(compare);
       return compare;
@@ -6866,9 +6835,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
     remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c));
   }
   if (remaining.empty()) {
-    ExprAst tr;
-    tr.kind = ExprKind::Boolean;
-    tr.pos = pred.pos;
+    auto tr = Node(ExprKind::Boolean, pred.pos);
     tr.flag = true;
     return tr;
   }

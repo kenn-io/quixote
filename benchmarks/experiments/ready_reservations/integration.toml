@@ -1,5 +1,0 @@
-[[build]]
-name = "reservation-guards"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$source/benchmarks/experiments/ready_reservations/integration.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

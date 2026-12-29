@@ -1,15 +1,18 @@
 #!/usr/bin/env -S uv run --no-sync python
-"""Run the tests in tests/sql with DuckDB, or with the installed quixote package, and compare the answers with those in the files.
+"""Run the tests in tests/sql and tests/sancho with DuckDB, or with the installed quixote package, and compare the answers with
+those in the files.
 
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py sancho build/dev/sqltest tests/sancho
 
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
 Such a mark that is not needed is an error. One difference needs no mark: a number such as 1 is a BIGINT in Quixote and an
-INTEGER in DuckDB.
+INTEGER in DuckDB. DuckDB leaves out the programs in Sancho. With `sancho` it makes only the tables, and the slow interpreter in
+tests/sancho_slow answers the programs.
 """
 import argparse
 from decimal import Decimal
@@ -17,6 +20,7 @@ import functools
 import itertools
 import json
 import math
+from pathlib import Path
 import re
 import struct
 import subprocess
@@ -136,6 +140,9 @@ class DuckDB:
         rows = self.connection.execute(sql).fetchall()
         return rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else None
 
+    def leaves_out(self, test):
+        return "program" in test
+
     def differs(self, test, error):
         return ""
 
@@ -147,6 +154,26 @@ class DuckDB:
             a, b = words(ours.removeprefix(name + " ")), words(kind)
             return ours.startswith(name + " ") and len(a) == len(b) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(a, b))
         return len(ours) == len(theirs) and all(same(a, *b) for a, b in zip(ours, theirs))
+
+
+class SlowSancho(DuckDB):
+    """The slow interpreter, for the programs that the checker accepts. The tables are those that DuckDB makes."""
+    name = "The slow interpreter"
+
+    def __init__(self):
+        super().__init__()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+        from sancho_slow.answers import ProgramFails, answer
+        self.answer, self.errors = answer, (ProgramFails, self.errors)
+
+    def leaves_out(self, test):
+        return "core" not in test if "program" in test else "answer" in test
+
+    def program(self, test):
+        return self.answer(test["core"], {table["name"]: self.query(f'SELECT * FROM "{table["name"]}"') for table in test["core"] if table["kind"] == "input"})
+
+    def same_names(self, ours, theirs):
+        return ours == [" ".join(column) for column in theirs]
 
 
 class Quixote:
@@ -164,8 +191,17 @@ class Quixote:
     def query(self, sql):
         return self.collect(self.session, sql)
 
+    def leaves_out(self, test):
+        return False
+
+    def program(self, test):
+        return self.valid(self.session.sancho(test["sql"]))
+
     def collect(self, session, sql):
-        table = pa.table(session.sql(sql).collect())
+        return self.valid(session.sql(sql))
+
+    def valid(self, query):
+        table = pa.table(query.collect())
         table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
         return table
 
@@ -204,6 +240,9 @@ class QuixoteCopies(Quixote):
 
     def query(self, sql):
         return self.collect(self.copy(), sql)
+
+    def program(self, test):
+        return self.valid(self.copy().sancho(test["sql"]))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
@@ -306,7 +345,11 @@ def difference(engine, test):
     if "same" in test:
         return "`query same` is for generated tests, which only the test program runs. Give this query an answer"
     try:
-        if "answer" in test:
+        if "program" in test:
+            table = engine.program(test)
+            names, rows = rows_of(table)
+            names = [(name, type_ + "?" * field.nullable) for (name, type_), field in zip(names, table.schema)]
+        elif "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
         else:
             count = engine.execute(test["sql"])
@@ -331,7 +374,7 @@ def difference(engine, test):
 
 
 # What makes a new engine for each file. All files run with one after the other.
-ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS],
+ENGINES = {"duckdb": [DuckDB], "sancho": [SlowSancho], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS],
            "quixote-arrow": [functools.partial(QuixoteArrow, form) for form in QuixoteArrow.FORMS]}
 
 
@@ -341,6 +384,8 @@ def compare(make, files):
     for path, tests in files.items():
         engine = make()
         for test in tests:
+            if engine.leaves_out(test):
+                continue
             found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
             if bool(found) == bool(reason):
                 same, explained = same + (not found), explained + bool(found)

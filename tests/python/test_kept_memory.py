@@ -49,16 +49,14 @@ def test_memory_stays_with_the_runtime_until_it_closes(table):
     assert sum(first["total"].to_pylist()) == sum(range(ROWS))
 
 
-@pytest.mark.parametrize("options", [{"kept_memory_limit": 0}, {"kept_memory_limit": None}, {}])
-def test_small_runtimes_and_zero_keep_nothing(table, options):
-    # A quarter of 256 MiB would save less than it costs, so the default is off there.
-    with make_runtime(memory_limit="256 MiB", **options) as runtime, qe.Session(runtime) as session:
+def test_zero_keeps_nothing(table):
+    with make_runtime(memory_limit="256 MiB", kept_memory_limit=0) as runtime, qe.Session(runtime) as session:
         group(session, table)
         assert runtime.kept_memory_limit == runtime.stats()["kept_bytes"] == 0
 
 
 def test_the_default_is_a_quarter_and_at_most_8_gib():
-    for memory, kept in (("16 GiB", 4 << 30), ("64 GiB", 8 << 30), ("7 GiB", 0)):
+    for memory, kept in (("64 MiB", 16 << 20), ("7 GiB", 7 << 28), ("16 GiB", 4 << 30), ("64 GiB", 8 << 30)):
         with make_runtime(memory_limit=memory) as runtime:
             assert runtime.kept_memory_limit == (kept if KEEPS and not SANITIZED else 0)
     # More than the runtime may use at all is as much as it may use.

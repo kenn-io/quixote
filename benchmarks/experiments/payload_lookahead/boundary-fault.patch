@@ -1,5 +1,0 @@
---- a/src/parquet/scan.cc
-+++ b/src/parquet/scan.cc
-@@ -211 +211 @@
--        if (count && filter.reader.BufferedMatch(filter.input, count,
-+        if (count && filter.reader.BufferedMatch(filter.input, static_cast<uint32_t>(max_rows),
