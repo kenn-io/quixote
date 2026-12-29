@@ -2398,6 +2398,33 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
 }
 
+int Direction(const BoundExpr& e) {
+  CheckStack();
+  // A local time can fall when the clocks change, and a NaN has its own place in an order.
+  const auto is_time = [](const Type& type) { return type.id() == TypeId::Timestamp && type.timezone().empty(); };
+  switch (e.op) {
+    case Op::Column: return e.type.integer_bits() || e.type == Type::Date32 || is_time(e.type);
+    case Op::Cast:
+      return (e.left->type.integer_bits() ? !OperatorCanFail(e) : is_time(e.left->type) && e.type == Type::Date32) ? Direction(*e.left) : 0;
+    case Op::Year: return Direction(*e.left);
+    case Op::DateAddDays: {
+      if (e.type != Type::Date32 || e.left->op != Op::Literal || !e.right->type.integer_bits()) return 0;
+      const auto [least, most] = IntegerBounds(*e.right);
+      return e.left->value + least >= INT32_MIN && e.left->value + most <= INT32_MAX ? Direction(*e.right) : 0;
+    }
+    case Op::Negate: return e.type.integer_bits() && !e.can_overflow ? -Direction(*e.left) : 0;
+    case Op::Add: case Op::Subtract: case Op::Multiply: {
+      if (!e.type.integer_bits() || e.can_overflow) return 0;
+      const auto left = LiteralInteger(*e.left), right = LiteralInteger(*e.right);
+      if (left.has_value() == right.has_value()) return 0;
+      const int direction = Direction(right ? *e.left : *e.right);
+      if (e.op == Op::Multiply) return right.value_or(left.value_or(0)) < 0 ? -direction : direction;
+      return e.op == Op::Subtract && left ? -direction : direction;
+    }
+    default: return 0;
+  }
+}
+
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
   // The operand of another operator, unlike a result, is not stored as text.

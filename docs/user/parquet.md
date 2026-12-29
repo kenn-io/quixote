@@ -355,6 +355,9 @@ files are unsupported.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
+- `SELECT min(column), max(column)` without a filter reads no data of row groups whose
+  statistics have the two values. That is also so for something that only rises or only falls with
+  the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`.
 - If a query needs a column only for `count(column)`, the scan does not read it in
   row groups without a NULL there, as the statistics tell. Damaged data in it stays
   unnoticed too. So use another function, such as `max(length(name))`, to check that a

@@ -1,0 +1,67 @@
+# The least value of something that rises with a column comes from the column's least value, and that of something that falls
+# from its greatest.
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 100::USMALLINT, -5::TINYINT, TIMESTAMP '2024-02-29 23:59:59', 'a'), (2, 65535, 127, TIMESTAMP '1969-12-31 00:00:01', 'b'), (3, NULL, NULL, NULL, 'c'), (4, 0, -128, TIMESTAMP '2024-03-01 00:00:00', 'a'), (5, 7, 0, TIMESTAMP '2000-01-01 12:00:00', NULL)) AS v(id, u, i, ts, s)
+
+query
+SELECT min(ts::DATE) AS a, max(ts::DATE) AS b, min(year(ts)) AS c, max(year(ts::DATE)) AS d, max(ts) AS e, count(*) AS n FROM t
+----
+a date32    b date32    c int64  d int64  e timestamp(us)      n int64
+1969-12-31  2024-03-01  1969     2024     2024-03-01 00:00:00  5
+
+query
+SELECT min(DATE '1970-01-01' + u::INTEGER) AS a, max(DATE '1970-01-01' + u::INTEGER) AS b, min(5 - i::BIGINT) AS c, max(5 - i::BIGINT) AS d, min(i::BIGINT * -3) AS e, max(i::BIGINT * -3) AS f, min(-i::BIGINT) AS g, max(2 * i::BIGINT + 1) AS h FROM t
+----
+a date32    b date32    c int64  d int64  e int64  f int64  g int64  h int64
+1970-01-01  2149-06-06  -122     133      -381     384      -127     255
+
+# Several from one column, one of them in an expression and with a FILTER, and a sum that needs the rows.
+query
+SELECT max(u::BIGINT + 1) - min(u::BIGINT + 1) AS a, min(u::BIGINT + 1) FILTER (WHERE i > 0) AS b, max(i::BIGINT * 1000) FILTER (WHERE s = 'a') AS c, sum(u::BIGINT + 1)::BIGINT AS d, min(u)::BIGINT AS e FROM t WHERE id <> 3
+----
+a int64  b int64  c int64  d int64  e int64
+65535    65536    -5000    65646    0
+
+# Without any row, without any value, and for each group.
+query
+SELECT min(ts::DATE) AS a, max(5 - i::BIGINT) AS b, count(i) AS n FROM t WHERE id > 100
+----
+a date32  b int64  n int64
+NULL      NULL     0
+
+query
+SELECT min(ts::DATE) AS a, max(5 - i::BIGINT) AS b, count(*) AS n FROM t WHERE id = 3
+----
+a date32  b int64  n int64
+NULL      NULL     1
+
+query
+SELECT s, min(ts::DATE) AS a, max(5 - i::BIGINT) AS b FROM t GROUP BY s ORDER BY s NULLS LAST
+----
+s utf8  a date32    b int64
+a       2024-02-29  133
+b       1969-12-31  -122
+c       NULL        NULL
+NULL    2000-01-01  5
+
+statement ok
+CREATE VIEW days AS SELECT DATE '2000-01-01' - i::INTEGER AS falls, DATE '2000-01-01' + i::INTEGER AS rises FROM t
+
+query
+SELECT min(falls) AS a, max(falls) AS b, min(rises) AS c, max(rises) AS d, max(rises) > max(falls) AS e FROM days HAVING min(rises) < DATE '2000-01-01'
+----
+a date32    b date32    c date32    d date32    e boolean
+1999-08-27  2000-05-08  1999-08-26  2000-05-07  false
+
+# These do not rise or fall everywhere, or can fail: they need each row.
+query
+SELECT min(i::BIGINT * i::BIGINT) AS a, max(abs(i::BIGINT)) AS b, max(u::BIGINT % 10) AS c, max(CASE WHEN i > 0 THEN 0 ELSE i::BIGINT END) AS d, min(month(ts)) AS e, min(i::BIGINT + u::BIGINT) AS f FROM t
+----
+a int64  b int64  c int64  d int64  e int64  f int64
+0        128      7        0        1        -128
+
+statement error Invalid
+SELECT min(9223372036854775807 - 10 + id * id) FROM t
+----
+overflow
