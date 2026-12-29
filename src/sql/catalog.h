@@ -346,15 +346,10 @@ struct CatalogAccess {
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
   static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
-  // Bounds for glob and directory expansion (tests lower the thread_local limits).
-  static constexpr size_t kMaxGlobEntries = 1'000'000;
-  static constexpr size_t kMaxGlobMatches = 100'000;
-  inline static thread_local size_t max_glob_entries = kMaxGlobEntries;
-  inline static thread_local size_t max_glob_matches = kMaxGlobMatches;
-
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
   static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
-                                                 const std::function<void()>& check_cancel = {});
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail
