@@ -13,8 +13,10 @@ specification of the language and without a look at the planner. It computes row
     text → checker in C++ → core ─┬→ planner → engine ─→ rows
                                   └→ this interpreter ─→ rows, which have to be the same
 
-So it finds faults of the planner and the engine. A fault of the checker is in the core, and both sides follow it. For those there are
-the files in `tests/sancho`, whose answers and messages people have read.
+So it finds faults of the planner and the engine. A fault of the checker is in the core, and both sides follow it. Against that there are
+two things. `roles.py` reads the text of the program itself. It works out the columns, the key, the series, the time, the delay and the order of
+each table, and stops if the core has something else. For the expressions there are the files in `tests/sancho`, whose answers and
+messages people have read.
 
 ## Run it
 
@@ -37,13 +39,22 @@ engine has to give both answers too.
 Its last line counts how often the mark `hindsight` or the delay of a table hides a difference. If one of these numbers is 0 in a large run,
 the programs no longer reach the rule.
 
-A right rule and a wrong one look the same as long as nobody writes a program between them. So a quarter of the files, `early_or_late_*.test`, has
-values that are known in time, just in time, or not at all, and the checker refuses about two of three. Another quarter, `days_*.test`, has days in
+A right rule and a wrong one look the same as long as nobody writes a program between them. So one file of six, `early_or_late_*.test`, has
+values that are known in time, just in time, or not at all, and the checker refuses about two of three. Another one, `days_*.test`, has days in
 some place as the time of a table, on data around the nights in which clocks change, a date comes back or never comes (`random_days.py`). **Whoever adds a rule breaks it once in a
 local build,** runs these programs in the size of the nightly job (`--files 300`), and adds the form that is missing if they do not notice.
 
 **No value is missing that never can be.** The checker says of each value whether it can be missing. The interpreter does not take its word: if
 a value is missing at any step although its type has no `?`, the second command stops, too.
+
+## No program ends the process
+
+Most mistakes in a program are values in a place where they mean nothing, and the checker has to know all of them. `anywhere_*.test` has such
+programs (`random_anywhere.py`): right but for one to four values, which can be anything. A refusal is fine, and so is an answer that is the same on
+both sides. The second command stops if the test program ends or something in it goes wrong, and says for which program. It asks that of twenty times
+as many programs as stand in the files.
+
+`chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 
 ## What is where
 

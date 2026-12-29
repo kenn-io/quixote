@@ -58,6 +58,11 @@ def changed(random, table, delay: int, moment: int) -> list[tuple]:
     return out
 
 
+def listed(values: pa.ChunkedArray) -> list:
+    """The values. Those that are times stand as nanoseconds, because Python has no smaller part of a time than a microsecond."""
+    return (values.cast(pa.int64()) if pa.types.is_timestamp(values.type) else values).to_pylist()
+
+
 def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay: int | None = None) -> list[tuple]:
     """The rows of a timed table that are known by `moment`, as texts, because NaN is not equal to itself. Without the columns that have the mark
     `hindsight`, unless they are asked for."""
@@ -68,7 +73,7 @@ def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay
         times = [zones.end(zone, day) for day in times.cast(pa.int32()).to_pylist()]
     else:
         times = times.cast(pa.int64()).to_pylist()
-    columns = [map(repr, rows.column(i).to_pylist()) for i, column in enumerate(core["columns"]) if marked or not column.get("hindsight")]
+    columns = [map(repr, listed(rows.column(i))) for i, column in enumerate(core["columns"]) if marked or not column.get("hindsight")]
     return [row for time, *row in zip(times, *columns, strict=True) if time + delay <= moment]
 
 

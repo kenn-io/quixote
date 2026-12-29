@@ -1,0 +1,281 @@
+"""The key, the series, the time and the order of each table, from the text of the program alone, as docs/design/sancho.md says.
+
+The interpreter takes the expressions of a program from the core that the checker prints. If it took the roles from there, too, a mistake of the checker in
+them would be on both sides, and no comparison could show it. So `compare` works them out a second time and says where the core has something else. It reads
+only as much of a program as it needs: whole lines, the lists of names in them, and the few forms of a group key that are made from a time."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
+import functools
+import re
+
+from . import zones
+from .values import DAY
+
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\d_]*(?:\.[\d_]+)?(?:[eE][-+]?\d+)?|\w+|[=!<>]=|\S')
+UNITS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9, "h": 3600 * 10**9}
+MOST_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}  # Of a period.
+
+
+class Differs(AssertionError):
+    """The core has something else than the program says."""
+
+
+@dataclass
+class Shape:
+    """What is known of a table without a look at its values. `order` are the columns that put rows of one series and one time in order."""
+    name: str
+    kind: str
+    source: str | None = None
+    single: bool = False  # Whether it can have only one row, so that a lookup needs no key.
+    columns: list[str] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
+    series: list[str] = field(default_factory=list)
+    time: str | None = None
+    zone: str | None = None  # Of a time that is a date.
+    clock: bool = False
+    delay: int | None = 0  # Nothing if it is written in a way that is not read here.
+    ties: list[str] = field(default_factory=list)
+    sorted: bool = False  # Whether a `sort by` here or above says in which order the rows are given out.
+    sort: list[bool] = field(default_factory=list)  # For each value of `sort by` whether it goes down.
+    first: int | None = None
+    for_each: list[str] = field(default_factory=list)
+
+
+def split(tokens: list[str], sign: str = ",") -> list[list[str]]:
+    """The parts between the signs that stand in no bracket."""
+    parts, depth = [[]], 0
+    for token in tokens:
+        depth += (token in "([") - (token in ")]")
+        if token == sign and not depth:
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return parts
+
+
+def without_brackets(tokens: list[str]) -> list[str]:
+    while tokens[:1] == ["("] and tokens[-1] == ")" and all(sum((t == "(") - (t == ")") for t in tokens[:n]) > 0 for n in range(1, len(tokens))):
+        tokens = tokens[1:-1]
+    return tokens
+
+
+def in_lines(program: str) -> list[tuple[bool, list[str]]]:
+    """The lines as words and signs, and whether each belongs to the declaration above it."""
+    lines: list[tuple[bool, list[str]]] = []
+    for text in program.split("\n"):
+        tokens = TOKEN.findall(re.sub(r'("(?:[^"\\]|\\.)*")|--.*', lambda found: found[1] or "", text))
+        indent = len(text) - len(text.lstrip(" "))
+        if tokens and indent >= 4:
+            lines[-1][1].extend(tokens)
+        elif tokens:
+            lines.append((indent > 0, tokens))
+    return lines
+
+
+@functools.lru_cache(maxsize=None)
+def lengths(zone: str) -> tuple[int, int]:
+    """The longest day of a zone, and the most that lies between the ends of two days that follow each other. Only a day near a jump of the clocks is no
+    ordinary one. From 2038 on the rules stay the same."""
+    before = zones.offset(zone, 0)
+    near = {0}
+    for day in range(1, 27_000):
+        if (now := zones.offset(zone, day * zones.DAY_SECONDS)) != before:
+            near.update(range(max(day - 3, 1), day + 4))
+        before = now
+    ends = {day: zones.end(zone, day) for day in {*near, *(day - 1 for day in near if day)}}
+    return max(ends[day] - zones.beginning(zone, day) for day in near), max([DAY, *(ends[day] - ends[day - 1] for day in near if day)])
+
+
+class Reader:
+    """Reads a program from the top. `moments` are for each table the columns that are an instant in every row."""
+    def __init__(self, program: str, moments: dict[str, list[str]]):
+        self.moments = moments
+        self.values: dict[str, list[str]] = {}  # Of the whole program.
+        self.shapes: dict[str, list[Shape]] = {}  # For each name the table, and one more behind it if `keep only` picks from it.
+        declared: list[list[list[str]]] = []
+        for belongs, tokens in in_lines(program):
+            if belongs:
+                declared[-1].append(tokens)
+            else:
+                declared.append([tokens])
+        for (head, *lines) in declared:
+            if head[0] in ("let", "parameter"):
+                self.values[head[1]] = head[head.index("=") + 1:] if "=" in head else []
+            elif head[0] == "input":
+                self.shapes[head[1]] = [self.input(head[1], lines)]
+            else:
+                self.table(head[2:] if head[0] == "hindsight" else head[1:], lines)
+
+    def plain(self, tokens: list[str], source: Shape | None) -> list[str]:
+        """An expression with the values of the program put in for their names. A column of the source hides them."""
+        out = []
+        for at, token in enumerate(tokens):
+            named = token in self.values and not (source and token in source.columns) and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] not in (["("], ["."])
+            out += ["(", *self.plain(self.values[token], None), ")"] if named else [token]
+        return without_brackets(out)
+
+    def duration(self, tokens: list[str], source: Shape) -> int | None:
+        tokens = self.plain(tokens, source)
+        if len(tokens) == 2 and tokens[1] in UNITS:
+            length = Fraction(tokens[0].replace("_", "")) * UNITS[tokens[1]]
+            return int(length) if length.denominator == 1 else None
+        return None
+
+    def input(self, name: str, lines: list[list[str]]) -> Shape:
+        made, types = Shape(name, "input"), {}
+        roles = {"key": made.keys, "series": made.series, "time": []}
+        for tokens in lines:
+            role = tokens[0] if tokens[0] in roles and tokens[1] != ":" else None
+            tokens = tokens[1:] if role else tokens
+            if tokens[0] == "known" and tokens[1] != ":":
+                made.delay = self.delay(tokens[1:])
+            elif tokens[1:2] == [":"]:
+                made.columns.append(tokens[0])
+                types[tokens[0]] = tokens[2:]
+            if role:
+                roles[role] += [names[0] for names in split(tokens)]
+        if roles["time"]:
+            made.time, made.clock = roles["time"][0], True
+            of = types[made.time]
+            made.zone = of[2][1:-1] if of[:2] == ["date", "in"] else None
+        return made
+
+    def delay(self, tokens: list[str]) -> int | None:
+        """Of `known ts + 2 h`."""
+        first, *more = split(self.plain(tokens, None), "+")
+        return 0 if not more else self.duration(more[0], Shape("", "")) if len(more) == 1 else None
+
+    def table(self, head: list[str], lines: list[list[str]]) -> None:
+        name, _, *head = head  # The colon.
+        kind = "one" if head[0] == "one" else "groups" if head[1] == "group" else "rows"
+        source = self.shapes[head[3]][-1]
+        made = Shape(name, kind, source.name, kind == "one" or kind == "rows" and source.single)
+        if kind == "rows":
+            for column in (*source.keys, *source.series, *([source.time] if source.time else []), *source.ties):
+                self.add(made, column)
+            made = replace(made, keys=source.keys, series=source.series, time=source.time, zone=source.zone, clock=source.clock, delay=source.delay, ties=source.ties, sorted=source.sorted)
+        elif kind == "groups":
+            by = head[5:]
+            depths = [sum((t in "([") - (t in ")]") for t in by[:at]) for at in range(len(by))]
+            end = next((at for at, token in enumerate(by) if token == "where" and not depths[at]), len(by))
+            self.group_keys(made, source, split(by[:end]))
+        only = self.lines(made, source, lines)
+        self.shapes[name] = [made]
+        if only:
+            stays = {column for column in made.columns if column in only}
+            picked = replace(made, kind="rows", source=name, columns=only, sort=[], first=None, for_each=[])
+            if not stays.issuperset(made.keys):
+                picked.keys = []
+            if not stays.issuperset([*made.series, *([made.time] if made.time else []), *made.ties]):
+                picked = replace(picked, series=[], time=None, zone=None, clock=False, delay=0, ties=[])
+            self.shapes[name].append(picked)
+
+    @staticmethod
+    def add(made: Shape, column: str) -> None:
+        if column not in made.columns:
+            made.columns.append(column)
+
+    def group_keys(self, made: Shape, source: Shape, keys: list[list[str]]) -> None:
+        """One of the keys is the time if it is made from that of the source. If the source has no clock, the one that is a moment
+        puts the groups in order, and a day does if the program says so."""
+        moments = []
+        for tokens in keys:
+            said = tokens[0] == "time" and len(tokens) > 1 and tokens[1] != "="
+            name, *rest = tokens[1:] if said else tokens
+            self.add(made, name)
+            found = self.moment(rest[1:] or [name], source) if source.clock else None
+            if found or said:
+                moments.append((said, name, *(found or (None, 0))))
+        made.keys, made.ties = list(made.columns), list(made.columns)
+        if not source.clock:
+            made.time = next((name for said, name, *_ in moments if said), None) or next((name for name in made.keys if name in self.moments[made.name]), None)
+        elif moments:
+            _, made.time, made.zone, later = max(moments, key=lambda moment: moment[0])
+            made.clock = True
+            made.delay = None if source.delay is None or later is None else source.delay + later
+        if made.time:
+            made.series = [name for name in made.keys if name != made.time]
+
+    def moment(self, tokens: list[str], source: Shape) -> tuple[str | None, int | None] | None:
+        """Whether a key is made from the time of the source: the zone if it is a day, and how long after it the last row can come."""
+        tokens = self.plain(tokens, source)
+        if tokens in ([source.time], [source.name, ".", source.time]):
+            return source.zone, 0
+        if len(tokens) < 4 or tokens[1] != "(" or tokens[-1] != ")":
+            return None
+        function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
+        of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
+        if function == "date" and len(arguments) == 2 and of_time and not source.zone:
+            return arguments[1][0][1:-1], 0  # A day counts from its end, so all of it is there.
+        if function != "floor" or len(arguments) < 2:
+            return None
+        if len(arguments[1]) == 2 and arguments[1][1].rstrip("s") in MOST_DAYS and arguments[1][1] != "s":
+            most = MOST_DAYS[arguments[1][1].rstrip("s")] if arguments[1][0] == "1" else None
+            if len(arguments) == 3 and of_time and not source.zone:
+                longest, step = lengths(zone := arguments[2][0][1:-1])
+                return None, None if most is None else longest + (most - 1) * step
+            day = self.moment(arguments[0], source) if len(arguments) == 2 else None
+            zone = day[0] if day and arguments[0][0] != "floor" else None
+            return (zone, None if most is None else (most - 1) * lengths(zone)[1]) if zone else None
+        return (None, self.duration(arguments[1], source)) if of_time and not source.zone else None
+
+    def lines(self, made: Shape, source: Shape, lines: list[list[str]]) -> list[str] | None:
+        """The columns and the end of a table. What `keep only` leaves is given back."""
+        lines = [line[1:] if line[0] == "hindsight" and line[1] != "=" else line for line in lines]
+        inherited, own = list(made.columns), {line[0] for line in lines if line[1] == "="}
+        own |= {names[0] for line in lines if line[0] == "keep" and line[1] not in ("=", "all", "only") for names in split(line[1:])}
+        for line in lines:
+            word, *rest = line
+            if rest[0] == "=":
+                self.add(made, word)
+            elif word == "keep" and rest[0] == "only" and len(rest) > 1:
+                return [names[0] for names in split(rest[1:])]
+            elif word == "keep" and rest[0] == "all":
+                left_out = {names[0] for names in split(rest[2:])} if rest[1:2] == ["except"] else set()
+                for column in source.columns:
+                    if column in inherited or column not in own and column not in left_out:
+                        self.add(made, column)
+            elif word == "keep":
+                for names in split(rest):
+                    self.add(made, names[0])
+            elif word == "sort":
+                made.sort, made.sorted = [part[-1] == "down" and len(part) > 1 for part in split(rest[1:])], True
+            elif word == "first":
+                made.first = int(rest[0].replace("_", ""))
+                made.for_each = [names[0] for names in split(rest[4:])] if rest[2:4] == ["for", "each"] else []
+        return None
+
+
+def compare(program: str, core: list[dict]) -> None:
+    """Whether the core has the same tables with the same roles in the same order, or `Differs`. It is asked only for the types of group keys."""
+    moments = {table["name"]: [column["name"] for column in table["columns"] if column["type"] == "instant" and not column["optional"]] for table in reversed(core)}
+    shapes = Reader(program, moments).shapes
+    places: dict[str, list[int]] = {}
+    single: list[bool] = []
+    for at, printed in enumerate(core):
+        name, columns = printed["name"], [column["name"] for column in printed["columns"]]
+        above = places.setdefault(name, [])
+        if len(above) >= len(shapes.get(name, [])):
+            raise Differs(f"the core has the table {name} once more than the program")
+        shape = shapes[name][len(above)]
+
+        def named(those):
+            return [columns[one] for one in those]
+        have = {"kind": printed["kind"], "columns": columns, "keys": named(printed["keys"]), "series": named(printed["series"]), "time": named([printed["time"]] if "time" in printed else []),
+                "clock": printed["clock"], "delay": printed.get("delay", 0), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
+                "sort": [down for _, down in printed.get("sort", [])], "first": printed.get("first"), "for each": named(printed.get("for_each", [])), "source": printed.get("source")}
+        want = {"kind": shape.kind, "columns": shape.columns, "keys": shape.keys, "series": shape.series, "time": [shape.time] if shape.time else [], "clock": shape.clock,
+                "delay": have["delay"] if shape.delay is None else shape.delay, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first, "for each": shape.for_each,
+                "source": places[shape.source][-1] if shape.source else None}
+        for what, should in want.items():
+            if have[what] != should:
+                raise Differs(f"{what} of the table {name}: the core has {have[what]}, and by the program it is {should}")
+        for step in printed.get("steps", []):
+            if "lookup" in step and step["lookup"]["by"] == "key" and not step["lookup"]["keys"] and not single[step["lookup"]["table"]]:
+                raise Differs(f"the table {name} takes the only row of {core[step['lookup']['table']]['name']}, which can have several")
+        above.append(at)
+        single.append(shape.single)
+    if any(len(places.get(name, [])) != len(made) for name, made in shapes.items()):
+        raise Differs("the program has more tables than the core")

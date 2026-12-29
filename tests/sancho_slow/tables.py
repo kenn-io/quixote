@@ -53,7 +53,7 @@ class Program:
         return self.made[id(table)]
 
     def rows_with(self, table: Table, names: list[str], values: list) -> list[Row]:
-        """The rows of a table in its order alone, that have the same values in these columns."""
+        """The rows of a table that have the same values in these columns, by time. Those of one time, and all without a time, stand as the table gives them."""
         def mark(values: list) -> tuple:  # Equal for values that are the same, so that not every lookup has to look at every row.
             return tuple("NaN" if value != value else value for value in values)
 
@@ -62,7 +62,7 @@ class Program:
         known = (id(table), *names)
         if known not in self.found:
             self.found[known] = {}
-            for row in stably_sorted(self.rows(table), by_order(table.seen)):
+            for row in stably_sorted(self.rows(table), by_order(table.seen)[:1] if table.timed else []):
                 self.found[known].setdefault(mark(of_row(row)), []).append(row)
         return with_keys(self.found[known].get(mark(values), []), values, of_row)
 
