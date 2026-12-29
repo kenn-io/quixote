@@ -141,9 +141,21 @@ see in the result.
 
 ### Faster { #faster-070 }
 
-Whole suites over Parquet files take about as long as with 0.6.0: on a dual 64-core EPYC 7763, TPC-H at scale factor 100 takes 1 to
-5 % less time, and ClickBench the same. The gains are in particular cases. Their seconds and milliseconds are from the same
-machine if nothing else is said, and percentages also come from others.
+Whole suites over Parquet files take about as long as with 0.6.0. We compared the packages of both versions on a dual 64-core EPYC 7763.
+These are the seconds for all queries of a suite together, first with 0.6.0 and then with 0.7.0:
+
+| | | 8 threads | 64 threads | 128 threads |
+| --- | --- | ---: | ---: | ---: |
+| TPC-H, scale factor 100 | later runs in a process | 49.1 → 46.4 | 8.88 → 8.56 | 8.03 → 8.01 |
+| | first run, in a new process | 49.8 → 47.7 | 10.6 → 10.4 | 12.1 → 12.1 |
+| ClickBench | later runs in a process | 20.5 → 20.0 | 5.10 → 5.01 | 5.31 → 5.08 |
+| | first run, in a new process | 22.8 → 22.4 | 8.02 → 7.85 | 12.9 → 12.7 |
+
+Each query counts with the median of two or three rounds, in which the versions took turns. Others compiled on the machine meanwhile, so
+do not compare these times with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
+
+The larger gains are in particular cases. Their seconds and milliseconds come from our own builds, on the same machine if nothing else is
+said. Percentages also come from other machines.
 
 - **Tables in memory with many threads.** The threads no longer wait for each other to get the next rows. A `sum` over 100 million
   rows takes 12 instead of 54 ms with 64 threads, and `count(*)` for each of a million numbers 29 instead of 62 ms. The threads
@@ -182,9 +194,12 @@ machine if nothing else is said, and percentages also come from others.
 
 **What can disappoint:**
 
-- **With 128 or more threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
-  process for each run, took 8 seconds with 64 threads and 14 to 16 with 128 or 192. 0.6.0 does the same. Later runs in a process
-  do not have this. `cpu_threads=64` avoids it (#1194).
+- **With more than 64 threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
+  process for each query, takes 7.9 seconds with 64 threads, 12.7 with 128 and 14.8 with 192. 0.6.0 does the same. Later runs in a
+  process do not have this. `cpu_threads=64` avoids it (#1194).
+- **Two queries of ClickBench that group by the URL** take 5 to 9 % longer with 192 threads. With 128 or fewer they do not.
+- **Small statements take a little longer with one thread.** Five of them take 439 instead of 419 µs together, and more
+  than half of the difference is planning. With 8 threads they take a little less than before.
 - With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).
 - `count(DISTINCT x)` over a small table with many groups can take up to 15 ms longer (#1142).
 - **The packages are about a tenth larger:** 15.7 instead of 14.4 MB for Linux with x86-64, 10.6 instead of 9.6 MB for macOS, and 11.7
