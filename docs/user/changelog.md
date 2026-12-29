@@ -180,12 +180,12 @@ in later runs of one process, first with the package of 0.6.0 and then with that
 
 | | 8 threads | 64 threads |
 | --- | ---: | ---: |
-| TPC-H, scale factor 100 | 49.1 → 46.4 | 8.88 → 8.56 |
-| ClickBench | 20.5 → 20.0 | 5.10 → 5.01 |
+| TPC-H, scale factor 100 | 48.4 → 46.4 | 8.83 → 8.50 |
+| ClickBench | 20.3 → 19.9 | 5.12 → 4.97 |
 
-With 128 threads or more, the rounds of our measurement did not agree well enough to give a difference. We measured on a dual 64-core
-EPYC 7763 on which other work kept 5 to 21 of the 128 cores busy. Both versions took turns in every round, so the differences hold, but do
-not compare the seconds with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
+With 128 threads, ClickBench takes 3 % less time and TPC-H the same. With 192, ClickBench takes the same. We measured on a quiet dual
+64-core EPYC 7763, with both versions in turns. Do not compare the seconds with those of the [benchmarks page](benchmarks.md), which come
+from other scripts. The peak memory is the same.
 
 The larger gains are in particular cases. Their seconds and milliseconds come from our own builds, on the same machine if nothing else is
 said. Percentages also come from other machines.
@@ -228,11 +228,11 @@ said. Percentages also come from other machines.
 **What can disappoint:**
 
 - **With more than 64 threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
-  process for each query, takes 7.9 seconds with 64 threads, 12.7 with 128 and 14.8 with 192. 0.6.0 does the same. Later runs in a
+  process for each query, takes 7.8 seconds with 64 threads, 14.3 with 128 and 15.9 with 192. 0.6.0 does the same. Later runs in a
   process do not have this. `cpu_threads=64` avoids it (#1194).
-- **Two queries of ClickBench that group by the URL** take 5 to 9 % longer with 192 threads. With 128 or fewer they do not.
-- **Small statements take a little longer with one thread.** Five of them take 439 instead of 419 µs together, and more
-  than half of the difference is planning. With 8 threads they take a little less than before.
+- **Two queries of ClickBench that group by the URL** take 5 to 10 % longer with 192 threads. With 128 or fewer they do not.
+- **Small statements take a little longer with one thread.** Five of them take 436 instead of 417 µs together, and two thirds of the
+  difference is planning. With 8 threads the times vary too much to give a difference.
 - With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).
 - `count(DISTINCT x)` over a small table with many groups can take up to 15 ms longer (#1142).
 - **The packages are about a tenth larger:** 15.7 instead of 14.4 MB for Linux with x86-64, 10.6 instead of 9.6 MB for macOS, and 11.7
