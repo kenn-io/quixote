@@ -8,6 +8,186 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.7.0
+
+<small>2026-12-30</small>
+
+Adds [Sancho](sancho/index.md), an experimental language for time series, and packages for Linux on ARM. SQL can work with
+time zones, moving medians and vectors. Fixes `regexp_replace`, which ignored some of its options without an error.
+Tables in memory are read much faster with many threads, and queries with little memory fail less often. **The update matters
+most if you use `regexp_replace` with options, or run Quixote in a small container.**
+
+**When you upgrade**
+
+- **Run queries again that use `regexp_replace` with `i`, `s` or `l` among its options,** as in
+  `regexp_replace(s, 'a', '-', 'gi')`. Earlier releases ignored these letters. A pattern that begins with `(?i)` was always right.
+- **`upper`, `lower` and `initcap` change all letters now,** and no longer only those of ASCII. `upper('café')` is `CAFÉ` and was
+  `CAFé`. If you stored such texts as keys, compute them again. A `GROUP BY lower(name)` can give fewer groups, because
+  `Zoë` and `ZOË` now fall into one.
+- **In a container with less than 480 MiB, queries get less memory by default,** so that the system does not end the process.
+  A query that needs nearly all of the old limit is refused there. Set `memory_limit` to get it back.
+- **Error messages can contain a line of your statement.** If you write passwords or keys into SQL, they can now
+  show up in a log. [Pass them as parameters](sql.md#pass-values-to-a-statement). See [all changes](#changes-070).
+
+### Wrong results that are fixed { #wrong-results-070 }
+
+0.6.0 gives these without an error, and so do all releases since 0.3.0:
+
+- **`regexp_replace` ignored the options `i`, `s` and `l`.** `regexp_replace('aAbA', 'a', '-', 'gi')` gave `-AbA`, and now gives
+  `--b-`. It also ignored letters that are no options, which are an error now. `g` was always right, and so were
+  Python and C++, where the options stand in the pattern. `regexp_matches` and `regexp_extract` refused options, and
+  now take the same ones without `g` (#1163).
+- **`EXISTS` could be false for a subquery that always has a row.** This needs an aggregate in a subquery of its own inside of
+  the `EXISTS`, as in `WHERE EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id)`. Such a query has one row
+  for every `o.id`, but rows without a partner in `p` were left out. `EXISTS (SELECT sum(p.b) FROM p ...)` was always
+  right. A few of these queries are refused now, and the message says why (#1076).
+
+### Crashes and needless errors that are fixed
+
+- **Containers.** The system could end a process in a small container, because freed memory was not used again if the limit was
+  below 8 GiB. Now it is, and the default limit leaves more room for Python and other libraries (#1135, #1146).
+- **When the computer itself is out of memory,** a window function on several threads could end the whole process. Now this is a
+  memory error (#1115).
+- **Memory limits.** Some groupings by a whole number failed with a limit above one that works, if they have a spill directory and
+  less than 2 MiB for each thread (#1083). `ORDER BY ... LIMIT` could give up although it had a way to go on (#1088).
+- **A short statement could take gigabytes outside of the memory limit.** `DESCRIBE` of 24 `WITH` queries, each with a
+  `struct_pack` of the one before, took 1 GB and 8 seconds, and twice that with each further one. Now a nested type with more
+  than 65,536 fields or 16 MiB of names is an error (#1091).
+- **A `WHERE` with thousands of conditions** took gigabytes to plan, also outside of the memory limit. 16,000 conditions such as
+  `id <> 1 AND id <> 2` need 66 MiB now and needed 4 GiB (#1187).
+- **File patterns with several `**`,** such as `**/*/**`, looked into the same folders again and again. Now each folder is read
+  once for each part of the pattern, and a cancel works meanwhile (#1096).
+- **A row with more than 4 GiB of text** in a `DISTINCT` could get into a wrong group. Now it is an error (#1097).
+- **`GROUP BY`.** A column that stands there twice was refused if a subquery reads it (#1156). `GROUP BY ALL` refused some items
+  with nested subqueries (#1077) and with windows (#1157).
+- **A Parquet folder that several programs write into,** such as Polars and PyArrow, could not be read as one table. With a
+  text column, 0.6.0 said "incompatible Parquet type". Lists failed even between PyArrow and DuckDB. Real differences are still
+  an error (#1167).
+- **An Arrow table with a column that Quixote cannot read,** such as a duration or a column of only `null`, was refused as a whole
+  in SQL. Now it works if the query leaves this column out. If not, the error names the column and its type.
+  `from_arrow()` still refuses such a table (#1161).
+- **Arrow.** A table was refused if every record of a column is NULL and one of its fields is a dictionary (#1122). A small slice
+  of a large column of lists could fail with "exceeds the memory limit", because the whole column was converted (#1126).
+- **Cancelling through ADBC.** `StatementCancel` had no effect while a statement was still planned, which can take seconds. And
+  cancelling a `CREATE TABLE ... AS` also ended the other results of its connection that were still being read. Now it ends
+  only its own statement, at any time (#1153).
+- **`pip install` on Linux with an ARM processor** compiled the source, and has failed since 0.4.0. There are
+  packages now (#1154, #1160).
+
+### What changes for your code { #changes-070 }
+
+- `upper`, `lower` and `initcap` know all letters of Unicode 15, in SQL, Python and C++. Each letter becomes exactly one other, so
+  `upper('ß')` stays `ß` (#1128, #1171).
+- **The text of an error has more lines.** The first one is the message as before, now also with the place for a value
+  that failed while the query ran. After it come the line of the statement and a mark:
+
+    ```text
+    SQL error at line 3, column 8: invalid cast: a string cannot be converted to int32
+    LINE 3:        CAST(quantity AS INTEGER) AS total
+                   ^
+    ```
+
+    A program that compares the whole text should read only the first line. The column counts characters and no longer
+    bytes (#1133, #1176).
+- **An error in a row that a `LIMIT` leaves out does not count any more,** also with an `ORDER BY`, as in
+  `SELECT CAST(s AS INTEGER) FROM t ORDER BY id LIMIT 10`. Only the rows that stay are computed (#1062).
+- **An error in a column that nobody reads does not count any more.** If a view casts a text to a number, and a statement
+  does not use that column, a text that is no number was an error behind a join or a sort. Now the column is not computed (#1144).
+- `CAST(ts AS DATE)` and `date_trunc()`, compared with a constant, no longer fail for a time that is too far away
+  for the type of the result (#1087).
+- `contains(s, NULL)` is NULL and was an error (#1145).
+
+### Sancho, an experimental language for time series
+
+[Sancho](sancho/index.md) is a small language for questions such as "what was the last quote before each trade?". A program says
+which columns are times and which name a series. Quixote checks it before it reads a row, and refuses it if a
+row would use something that [was not known at its time](sancho/time.md). Mistakes of that kind are easy to make in SQL and hard to
+see in the result.
+
+- Look up the last quote before each trade, a row by its key, or a total over many rows of another table.
+- Make bars of any length, and look along the rows: the row before, the last 20 rows or the last 5 minutes.
+- Work with days, weeks and months of a time zone, with conditions, sorting and about 50 functions.
+- `session.sancho(program)` runs a program in Python, `Session::Sancho` in C++, and an option of a statement in ADBC. The answer is a
+  query like any other. `session.check_sancho(program)` gives a mistake as data, with its place and the repair, before there are
+  any rows.
+- **It is experimental.** Words and rules can still change in any release (#1127, #1166, #1190, #1191, #1199, #1200, #1201).
+
+### New in SQL { #sql-070 }
+
+- **Time zones.** `ts AT TIME ZONE 'America/New_York'` gives the time in a place, and `timezone(zone, ts)` is the same.
+  `time_bucket(INTERVAL 1 DAY, ts, 'America/New_York')` counts by the days there, which have 23 or 25 hours twice a year. The rules
+  of all zones come with the package, so the answer does not depend on the computer (#1136, #1151).
+- **`time_bucket` takes the place where the buckets begin,** as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks that
+  begin on a Tuesday. An interval shifts the buckets, as in `time_bucket(INTERVAL 1 WEEK, d, INTERVAL '-1 day')` (#1172).
+- **More functions with `OVER`:** `median` and quantiles (#1170), and `arg_min`, `arg_max`, `corr`, `covar_pop`,
+  `covar_samp`, `regr_slope` and `regr_count` (#1143). The default of `lag` and `lead` can be a column, as in
+  `lag(x, 1, x)` (#1137, #1180).
+- **A number of days or months from a column:** `ordered + terms * INTERVAL 1 DAY`, `INTERVAL (n) MONTH` and `to_days(n)`. Whole
+  numbers only (#1177).
+- **Texts from a column** in `contains`, `starts_with`, `ends_with` and `replace` (#1145). `x IS UNKNOWN` (#1155).
+- **Parquet files whose texts are not marked as text,** as Hive and older versions of Spark wrote them:
+  `read_parquet('hits_*.parquet', binary_as_string => true)`, and the same option for `scan_parquet` in Python and C++ (#1132).
+
+### New in Python and C++ { #python-070 }
+
+- **Linux on ARM,** such as AWS Graviton or a Linux container on a Mac, has packages for Python 3.11 to 3.15 and a C++ SDK (#1160).
+- **Vectors,** such as embeddings, can be read from Arrow's `fixed_size_list` and Polars' `Array`. They come out as
+  ordinary lists, and [the guide shows](semantics.md#fixed-size-lists) how to get the size back (#1055).
+- **Distances in nanoseconds** for window frames, `asof_join`, `window_join`, `fill_gaps` and `ewm_mean`, as in
+  `range_between((-500, "nanosecond"), 0)` (#1138).
+- The new functions with `OVER` also work in `window()`. `window_join()` takes the median and quantiles.
+- **`asof_join` goes to disk** if its right input does not fit into memory and there is a spill directory (#1140).
+
+### Faster { #faster-070 }
+
+Whole suites over Parquet files take about as long as with 0.6.0: on a dual 64-core EPYC 7763, TPC-H at scale factor 100 takes 1 to
+5 % less time, and ClickBench the same. The gains are in particular cases. Their seconds and milliseconds are from the same
+machine if nothing else is said, and percentages also come from others.
+
+- **Tables in memory with many threads.** The threads no longer wait for each other to get the next rows. A `sum` over 100 million
+  rows takes 12 instead of 54 ms with 64 threads, and `count(*)` for each of a million numbers 29 instead of 62 ms. The threads
+  used to sleep meanwhile, so such queries take more CPU time now (#1090).
+- **`ORDER BY ... LIMIT`** computes the other columns only for the rows that stay, and all threads take part. Two sums over 20
+  million rows with 16 threads take 8 instead of 18 ms with `LIMIT 10`, and 32 instead of 144 ms with a limit of a million
+  (#1062, #1152).
+- **Conditions on days, months and years** are now looked up as a range of the column. `date_trunc('month', d) = DATE '2020-03-01'`
+  over 4 million rows takes 2 instead of 35 ms with one thread. A Parquet file can skip what lies outside (#1087).
+- **Parquet files with Zstd,** mostly on Macs: TPC-H takes 11 % less time on an M2, and 1 to 5 % less on other machines (#1118).
+- **`count(DISTINCT x)` for each of millions of groups** is up to 4 times as fast and needs a third of the memory (#1142).
+- **Medians and quantiles by group:** 215 → 128 ms for 1,024 groups of 8 million rows (#1106), and up to 43 % less memory
+  for millions of groups (#1119).
+- **Sums, averages, `min` and `max` by one whole number** with few different values take 12 to 50 % less time (#1084).
+- **Answers from the footers of Parquet files:** `count(*)` and `count(1)` alone (#1123), and `min` and `max` of a
+  converted column, such as `max(ts::DATE)` (#1158).
+- **On disk.** Groupings that go to disk with very little memory are 2 to 3.5 times as fast (#1061). A join of 100 million rows, of
+  which one half has a partner, takes 11 instead of 18 seconds with 64 threads and 1 GiB (#1063).
+- **`(SELECT ... ORDER BY ts DESC LIMIT 1)` for each row,** compared with `<=` only, keeps one row and not all pairs. With 10,000
+  rows in both tables it takes 0.75 instead of 5.9 seconds, and 6 MiB instead of 2.7 GiB (#1085).
+- **Columns that nobody reads** are left out also if they could fail, and with them their windows. A sum over a subquery with
+  an unread `rank()` over 2 million rows takes 0.6 instead of 43 ms with 4 threads, on a busy workstation (#1144).
+- **Joins with `IS NOT DISTINCT FROM`,** where a NULL matches a NULL, no longer test every pair of rows. With 20,000 rows in both
+  tables and one thread, they take 3 ms and not 4 seconds, on a busy workstation. The same goes for `MERGE`, `EXISTS` and `IN`
+  (#1181).
+- **`MERGE` over wide tables.** With 600 columns, five `UPDATE` clauses and an `INSERT`, it takes 0.15 instead of 6 seconds,
+  on a busy workstation (#1188).
+- **Groupings with many millions of groups** use all threads to the end. ClickBench query 15, with 18 million users, takes 226 instead
+  of 271 ms with 16 threads (#1164).
+- **A condition on a `LATERAL` subquery** that compares with `<` or `>` only is tested before the rows are paired. With 10,000 rows in
+  both tables and one thread, such a query takes 9 ms and not 2.8 seconds (#1082).
+- **Totals that several arms of a `UNION ALL` read** are computed once (#1139).
+- **Queries over a PyArrow table** ask only for the columns that they read. This matters most for wide tables (#1130).
+- **With a memory limit below 8 GiB** and up to 16 threads, ClickBench takes up to 9 % less time and a plain sort
+  13 to 24 % less (#1135).
+
+**What can disappoint:**
+
+- **With 128 or more threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
+  process for each run, took 8 seconds with 64 threads and 14 to 16 with 128 or 192. 0.6.0 does the same. Later runs in a process
+  do not have this. `cpu_threads=64` avoids it (#1194).
+- With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).
+- `count(DISTINCT x)` over a small table with many groups can take up to 15 ms longer (#1142).
+- The package for each platform grows by about 150 kB for the time zones.
+
 ## 0.6.0
 
 <small>2026-12-28</small>
@@ -346,8 +526,8 @@ Also faster:
   worse plan than in 0.5.1.
 - **A join that goes to disk** gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
 - **On a Mac,** files that are compressed with Zstd are read more slowly than they could be, as in 0.5.1, because of the compiler
-  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We plan to change
-  that in 0.6.1.
+  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We changed
+  that in [0.7.0](#faster-070).
 
 **On a machine with two sockets, set [`cpu_threads`](python.md#runtimes-sessions-and-limits) yourself.** The default takes all
 hardware threads. In our measurements with TPC-H on a dual 64-core EPYC 7763, that was the slowest choice. Try one thread for

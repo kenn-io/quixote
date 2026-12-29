@@ -19,12 +19,6 @@ rules, and a maintainer decides what is built and released.
 
 </div>
 
-!!! note "This guide describes the `main` branch"
-
-    The latest release, 0.6.0, cannot do all of it: [Sancho](sancho/index.md), for example,
-    needs a [build from source](installation.md#python-from-source). See also the
-    [guide of 0.6.0](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
-
 ## Benchmarks
 
 The total time of the 22 queries of TPC-H SF 100, and of the 43 queries of ClickBench, on 64 cores of an
@@ -222,7 +216,7 @@ Perfetto and OTLP.
 ## Status
 
 Quixote is alpha software and runs on a single machine. The latest release is
-`0.6.0`. The Python, C++, and SQL APIs will change as development continues (see
+`0.7.0`. The Python, C++, and SQL APIs will change as development continues (see
 [SQL optimizer and known limits](sql.md#query-optimizer)).
 
 For coding agents, the full site is published as [llms.txt](llms.txt) and

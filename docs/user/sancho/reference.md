@@ -12,11 +12,6 @@ What they do not mention is refused, most often with a message that ends with `i
 ([list](#not-supported-yet)). For an introduction, read [Sancho](index.md). For the rule against later data and
 for days, read [Time and look-ahead](time.md).
 
-!!! note "Not in the latest release yet"
-
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
-
 A complete program, and its result on the tables of the introduction:
 
 ```sancho

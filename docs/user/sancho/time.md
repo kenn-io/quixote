@@ -11,11 +11,6 @@ Whoever tests an idea on old data can fool themselves with a value that nobody h
 Sancho refuses such a program before it reads a row. This page says how it decides that, and what to
 write in the usual cases.
 
-!!! note "Not in the latest release yet"
-
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
-
 ## When a row is known
 
 | Row | Known |

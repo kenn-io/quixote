@@ -9,11 +9,6 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 
 **Experimental.** The language and its calls can still change in every release.
 
-!!! note "Not in the latest release yet"
-
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
-
 Sancho is a query language for time series and tables. A program is a list of
 tables. For each table you say what one row of it is, and then you give each column
 a value.
