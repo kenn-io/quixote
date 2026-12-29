@@ -136,8 +136,7 @@ Type TypeOf(const TypeName& type, bool column = false) {
     if (words::Has(words::kTypesLater, type.name)) NotYet(type.place, "the type " + type.name);
     Refuse(type.place, "there is no type '" + type.name + "'", std::string("the types are bool, int, decimal(p, s), float, text, instant, date, date in \"America/New_York\", time_of_day") + (column ? "" : ", duration"));
   }
-  if (!type.zone.empty()) NeedZone(type.zone, type.zone_place);
-  return {*kind, type.optional, type.precision, type.scale, type.zone};
+  return {*kind, type.optional, type.precision, type.scale, type.zone.empty() ? "" : ZoneName(type.zone, type.zone_place)};
 }
 
 TableCore CheckInput(const Input& input) {

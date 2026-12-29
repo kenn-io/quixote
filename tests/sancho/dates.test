@@ -292,6 +292,25 @@ table result: each row of days
 ----
 line 5, column 15: '24:00' is no time of day
 
+# A time zone is the same one in capital and small letters, for a type, a function and a cut.
+program
+input days
+  key id : int
+  day : date in "europe/berlin"?
+  ts : instant?
+
+table result: each row of days
+  keep id
+  begin = midnight(day, "Europe/Berlin") == midnight(date(day), "EUROPE/BERLIN")
+  same  = date(ts, "utc") == date(ts, "UTC")
+  keep only id, begin, same
+----
+id int64  begin boolean?  same boolean?
+1         true            true
+2         true            true
+3         true            true
+4         NULL            NULL
+
 # The rules of the zones are used for some years, and the calendar has an end.
 program error Invalid
 input days

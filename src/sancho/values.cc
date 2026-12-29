@@ -33,8 +33,8 @@ int64_t DaysAfterFirst(const std::string& period) {
   return (months == 12 ? 366 : months == 3 ? 92 : months == 1 ? 31 : days) - 1;
 }
 
-void NeedZone(const std::string& name, Place place) {
-  if (detail::TimeZone::Exists(name)) return;
+std::string ZoneName(const std::string& name, Place place) {
+  if (const auto spelled = detail::TimeZone::Spelled(name); !spelled.empty()) return std::string(spelled);
   const auto similar = detail::TimeZone::Similar(name);
   Refuse(place, "there is no time zone '" + name + "'", similar.empty() ? "write a name of the IANA database, such as \"Europe/Paris\"" : "did you mean \"" + std::string(similar) + "\"?");
 }

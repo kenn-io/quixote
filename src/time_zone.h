@@ -19,7 +19,9 @@ class TimeZone {
  public:
   // Nullptr if no zone has this name. The case of its letters does not matter.
   static std::shared_ptr<const TimeZone> Find(std::string_view name);
-  static bool Exists(std::string_view name);
+  static bool Exists(std::string_view name) { return !Spelled(name).empty(); }
+  // The name as IANA writes it, or nothing if no zone has it.
+  static std::string_view Spelled(std::string_view name);
   static std::vector<std::string_view> Names();
   // For an error about such a name: a similar one, or nothing.
   static std::string_view Similar(std::string_view name);
