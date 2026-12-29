@@ -8,6 +8,7 @@
 
 #include "c_locale.h"
 #include "sancho/core.h"
+#include "sancho/words.h"
 #include "stack_guard.h"
 
 namespace quixote::sancho {
@@ -78,8 +79,7 @@ TableCore CheckInput(const Input& input) {
     constexpr std::array kinds{Kind::Bool, Kind::Int, Kind::Float, Kind::Text, Kind::Instant};
     const auto kind = std::ranges::find(kinds, c.type.name, [](Kind k) { return Name(k); });
     if (kind == kinds.end()) {
-      constexpr std::array<std::string_view, 5> later{"decimal", "date", "time_of_day", "duration", "period"};
-      if (std::ranges::find(later, c.type.name) != later.end()) NotYet(c.type.place, "the type " + c.type.name);
+      if (words::Has(words::kTypesLater, c.type.name)) NotYet(c.type.place, "the type " + c.type.name);
       Refuse(c.type.place, "there is no type '" + c.type.name + "'", "the types are bool, int, float, text, instant");
     }
     out.columns.push_back({c.name, {*kind, c.type.optional}, c.place, {}});
@@ -378,12 +378,8 @@ class TableChecker {
       static const std::map<std::string, std::string, std::less<>> others{
           {"avg", "mean(x)"}, {"average", "mean(x)"}, {"stddev", "std(x)"}, {"len", "length(x)"}, {"coalesce", "x otherwise y"}, {"ifnull", "x otherwise y"},
           {"lag", "prior(x)"}, {"lead", "next(x)"}, {"date_trunc", "floor(ts, 5 min)"}, {"time_bucket", "floor(ts, 5 min)"}, {"row_number", "place(x)"}};
-      constexpr std::array<std::string_view, 45> later{
-          "sum", "mean", "median", "quantile", "arg_min", "arg_max", "first", "last", "single", "std", "corr", "any", "every", "rank", "place", "decayed_mean",
-          "exists", "prior", "next", "abs", "sign", "mod", "floor", "ceil", "round", "exp", "ln", "log10", "sqrt", "least", "greatest", "int", "decimal",
-          "text", "date", "midnight", "instant", "year", "month", "day", "length", "concat", "lower", "upper", "substring"};
       if (const auto other = others.find(node.text); other != others.end()) Refuse(node.place, "there is no function '" + node.text + "'", "write `" + other->second + "`");
-      if (std::ranges::find(later, node.text) != later.end()) NotYet(node.place, "the function `" + node.text + "`");
+      if (words::Has(words::kFunctionsLater, node.text) || node.text == "last") NotYet(node.place, "the function `" + node.text + "`");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
     if (!Grouped()) {

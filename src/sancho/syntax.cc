@@ -6,6 +6,7 @@
 #include <set>
 #include <utility>
 
+#include "sancho/words.h"
 #include "stack_guard.h"
 #include "utf8_check.h"
 
@@ -34,24 +35,6 @@ using Tokens = std::vector<Token>;
 
 bool Letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
 bool Digit(char c) { return c >= '0' && c <= '9'; }
-
-template <size_t N>
-bool OneOf(std::string_view word, const std::array<std::string_view, N>& words) {
-  return std::ranges::find(words, word) != words.end();
-}
-
-// Words that no column, table or function can have as its name.
-bool Reserved(std::string_view word) {
-  constexpr std::array<std::string_view, 23> words{
-      "and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "from", "after", "before",
-      "through", "where", "within", "all", "of", "as", "true", "false", "missing", "present", "this"};
-  return OneOf(word, words);
-}
-bool Unit(std::string_view word) {
-  constexpr std::array<std::string_view, 16> units{"ns", "us", "ms", "s", "min", "h", "day", "days", "week", "weeks",
-                                                   "month", "months", "quarter", "quarters", "year", "years"};
-  return OneOf(word, units);
-}
 
 // The tokens of one line, without its comment.
 class Lexer {
@@ -95,7 +78,7 @@ class Lexer {
     if (Digit(c)) return Number();
     if (c == '"') return Text();
     constexpr std::array<std::string_view, 4> pairs{"==", "!=", "<=", ">="};
-    if (OneOf(line_.substr(at_, 2), pairs)) return Take(Token::Kind::Sign, 2);
+    if (words::Has(pairs, line_.substr(at_, 2))) return Take(Token::Kind::Sign, 2);
     if (std::string_view("-+*/^()[],.:=<>?").find(c) != std::string_view::npos) return Take(Token::Kind::Sign, 1);
     if (c == '\t') Refuse(place_, "a tab", "indent with spaces");
     std::size_t n = 1;
@@ -184,17 +167,17 @@ class Parser {
 
   const Token& token(std::size_t ahead = 0) const { return tokens_[std::min(at_ + ahead, tokens_.size() - 1)]; }
   Place place() const { return token().place; }
-  bool Sees(std::string_view text, std::size_t ahead = 0) const {
+  bool Sees(words::Word word, std::size_t ahead = 0) const {
     const auto& t = token(ahead);
-    return (t.kind == Token::Kind::Name || t.kind == Token::Kind::Sign) && t.text == text;
+    return (t.kind == Token::Kind::Name || t.kind == Token::Kind::Sign) && t.text == word.text;
   }
-  bool Take(std::string_view text) {
-    if (!Sees(text)) return false;
+  bool Take(words::Word word) {
+    if (!Sees(word)) return false;
     ++at_;
     return true;
   }
-  void Need(std::string_view text, const std::string& hint = {}) {
-    if (!Take(text)) Fail("expected '" + std::string(text) + "', found " + Found(), hint);
+  void Need(words::Word word, const std::string& hint = {}) {
+    if (!Take(word)) Fail("expected '" + std::string(word.text) + "', found " + Found(), hint);
   }
   std::string Found() const { return token().kind == Token::Kind::End ? "the end of the line" : "'" + std::string(token().text) + "'"; }
 
@@ -215,7 +198,7 @@ class Parser {
     if (token().kind != Token::Kind::End) Fail("unexpected " + Found());
   }
 
-  bool SeesName(std::size_t ahead = 0) const { return token(ahead).kind == Token::Kind::Name && !Reserved(token(ahead).text); }
+  bool SeesName(std::size_t ahead = 0) const { return token(ahead).kind == Token::Kind::Name && !words::Has(words::kReserved, token(ahead).text); }
   std::pair<std::string, Place> Name(const std::string& what = "a name") {
     if (!SeesName()) {
       if (token().kind == Token::Kind::Name)
@@ -246,8 +229,8 @@ class Parser {
     constexpr std::array<std::string_view, 7> later{"if", "or", "and", "is", "in", "like", "same"};
     constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
     if (Sees("=")) Fail("'=' defines a name");
-    if (token().kind == Token::Kind::Name && OneOf(token().text, later)) NotYet(place(), "`" + std::string(token().text) + "`");
-    if (token().kind == Token::Kind::Sign && OneOf(token().text, comparisons)) NotYet(place(), "a comparison");
+    if (token().kind == Token::Kind::Name && words::Has(later, token().text)) NotYet(place(), "`" + std::string(token().text) + "`");
+    if (token().kind == Token::Kind::Sign && words::Has(comparisons, token().text)) NotYet(place(), "a comparison");
     return value;
   }
 
@@ -309,7 +292,7 @@ class Parser {
   NodePtr Primary() {
     const auto& t = token();
     const auto literal = [&](Node::Kind kind, std::string text) {
-      if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && Unit(token(1).text))
+      if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
         NotYet(t.place, "a length of time");
       ++at_;
       return Finish(Make(kind, t.place, text));
@@ -408,14 +391,14 @@ TypeName ParseType(Parser& in) {
 
 void ParseInputLine(Parser& in, Input& input) {
   const auto start = in.place();
-  constexpr std::array<std::pair<std::string_view, Role>, 3> roles{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
+  constexpr std::array<std::pair<words::Word, Role>, 3> roles{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
   const auto role = std::ranges::find_if(roles, [&](const auto& r) { return in.Sees(r.first); });
   const auto find = [&](const std::string& name) { return std::ranges::find(input.columns, name, &InputColumn::name); };
   // A word of the language is a name here if a colon follows.
   const bool has_role = role != roles.end() && !in.Sees(":", 1);
   if (has_role) {
-    const std::string word(role->first);
-    in.Take(word);
+    const std::string word(role->first.text);
+    in.Take(role->first);
     if (in.SeesName(1) && (in.Sees("order") || std::ranges::any_of(roles, [&](const auto& r) { return in.Sees(r.first); })))
       Refuse(in.place(), "a line gives one role", "write the second one on a line of its own below, such as `" + std::string(in.token().text) + " " +
                                                        std::string(in.token(1).text) + "`");
@@ -457,8 +440,9 @@ void ParseTableLine(Parser& in, Table& table) {
     line.all = in.Take("all");
     if (!line.all || in.Take("except")) line.names = in.Names("a column");
   } else {
-    constexpr std::array<std::string_view, 12> later{"where", "having", "sort", "first", "known", "expect", "hindsight", "define", "measure", "key", "series", "order"};
-    if (plain && (OneOf(in.token().text, later) || (in.Sees("time") && in.SeesName(1)))) NotYet(start, "a line with `" + std::string(in.token().text) + "`");
+    const auto word = in.token().text;
+    const bool role = (words::Has(words::kRoles, word) || words::Has(words::kRolesLater, word)) && (word != "time" || in.SeesName(1));
+    if (plain && (role || words::Has(words::kLinesLater, word))) NotYet(start, "a line with `" + std::string(in.token().text) + "`");
     std::tie(line.name, line.place) = in.Name("a column");
     if (in.Sees(":")) NotYet(in.place(), "a type in a table");
     if (!in.Take("=")) in.Fail("expected '=' after '" + line.name + "', found " + in.Found(), "a line of a table is `name = value`");
@@ -511,8 +495,7 @@ Program Parse(std::string_view text) {
       if (inside == In::Input) ParseInputLine(in, program.inputs.back());
       else ParseTableLine(in, program.tables.back());
     } else {
-      constexpr std::array<std::string_view, 5> later{"let", "parameter", "function", "use", "hindsight"};
-      if (OneOf(in.token().text, later)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
+      if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
       const bool input = in.Take("input");
       if (!input && !in.Take("table"))
         in.Fail("expected 'input' or 'table', found " + in.Found(),

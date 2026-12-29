@@ -432,3 +432,35 @@ table result: each row of trades
 ----
 line 5, column 7: expected a value, found 'if'
     write `a if price > 2 else b`
+
+# A function of the language is not unknown, and one of another language has its counterpart here.
+program error NotImplemented
+input trades
+  venue : text
+
+table result: each row of trades
+  open = contains(venue, "x")
+----
+line 5, column 10: the function `contains` is not supported yet
+
+program error Invalid
+input trades
+  price : float
+
+table result: one group of trades
+  mean = avg(price)
+----
+line 5, column 10: there is no function 'avg'
+    write `mean(x)`
+
+# A word of the language is a name where `=` or `:` follows.
+program error NotImplemented
+input trades
+  key : text
+  first : float
+
+table result: each row of trades
+  time = first
+  first 1 row
+----
+line 7, column 3: a line with `first` is not supported yet
