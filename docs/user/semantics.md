@@ -484,9 +484,9 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
 whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
 nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
-that stands inside a word. `initcap()` capitalizes the first ASCII letter of each
-word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
-lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+that stands inside a word. `initcap()` capitalizes the first letter of each word and
+lowercases the others. A word is made of ASCII letters and digits, and of all characters
+outside of ASCII that are no spaces. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
 Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
 one-character Utf8 string and raises an error for any other value.

@@ -64,11 +64,13 @@ size_t CountUtf8StartsAvx2(std::string_view text);
 size_t CountCharacters(std::string_view text);
 size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars = nullptr);
 int64_t StrposString(std::string_view text, std::string_view needle, LiteralSearch search, Utf8Counter count);
-void InitCapString(std::string_view text, char* dst);
-// Writes the text with every letter in upper or lower case, one character for one, and returns its size there. Some letters
-// of two bytes have another case of three, and none grows by more.
+// Both write the text with other cases of its letters, one character for one, and return its size there. Some letters of two
+// bytes have another case of three, and none grows by more.
 constexpr size_t LetterCaseRoom(size_t size) { return size + size / 2; }
 size_t ChangeLetterCase(std::string_view text, char* to, bool lower) noexcept;
+// The first letter of each word as Unicode has it in titles, mostly a capital, and the others in lower case. A word is made of
+// letters and digits, and of all characters outside of ASCII that are no spaces.
+size_t InitCapString(std::string_view text, char* to) noexcept;
 int32_t AsciiCodePoint(std::string_view text);
 size_t EncodeUtf8(uint32_t cp, char out[4]);
 }
