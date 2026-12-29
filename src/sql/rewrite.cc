@@ -511,21 +511,11 @@ namespace {
 constexpr const char* kPlace = "__qx_place";
 
 ExprAst BooleanLiteral(bool value, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Boolean;
-  out.pos = pos;
+  auto out = Node(ExprKind::Boolean, pos);
   out.flag = value;
   return out;
 }
 }  // namespace
-
-ExprAst PhysicalColumn(const std::string& physical, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Column;
-  out.pos = pos;
-  out.text = out.physical = physical;
-  return out;
-}
 
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
   auto out = std::make_shared<TableRefAst>();

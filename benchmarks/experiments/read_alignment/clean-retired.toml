@@ -1,6 +1,0 @@
-# Run only after verified capture of the padded layout's sanitizer images.
-[[build]]
-name = "clean-retired-sanitizer-layout"
-cwd = "$work"
-timeout = 180
-argv = ["$cmake", "--build", "$san_build", "--target", "clean"]

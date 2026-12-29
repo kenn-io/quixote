@@ -1,8 +1,0 @@
-[[build]]
-name = "remove-native-overlay-registration"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo", "-B", "$native_build", "-UQUIXOTE_WRITER_PORT_SOURCE"]
-[[build]]
-name = "remove-sanitizer-overlay-registration"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo", "-B", "$san_build", "-UQUIXOTE_WRITER_PORT_SOURCE"]

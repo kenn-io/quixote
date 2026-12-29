@@ -289,8 +289,8 @@ rewrite on:
 
 Use K = 10, 100, 1,000, 10,000, plus larger K to find where the rewrite stops
 paying. Set the eligibility threshold from that crossover. Two seven-block
-series per host, Linux x86-64 and Apple M4, recipes under
-`benchmarks/experiments/`, frozen evidence, adverse results kept.
+series per host, Linux x86-64 and Apple M4, with frozen evidence and adverse
+results kept.
 
 ## Skipping rows that cannot win
 

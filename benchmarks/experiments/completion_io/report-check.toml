@@ -1,6 +1,0 @@
-[[check]]
-name = "experiment-tool-contracts"
-cwd = "$repo"
-timeout = 180
-argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest", "-q",
-  "$repo/tests/tools/test_experiment.py"]

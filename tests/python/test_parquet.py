@@ -635,10 +635,9 @@ def test_multi_file_descriptor_lifetime(tmp_path):
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "gzip", "lz4"])
 def test_integers_from_pyarrow_and_for_other_readers(tmp_path, codec):
     import duckdb
-    from test_integers import TYPES, bounds
+    bounds = {pa.int8(): (-128, 127), pa.int16(): (-(2**15), 2**15 - 1), **{kind: (0, 2**kind.bit_width - 1) for kind in (pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64())}}
     data = {}
-    for t in TYPES:
-        lo, hi = bounds(t)
+    for t, (lo, hi) in bounds.items():
         data[str(t)] = pa.array([hi, hi // 2 + 1, None, lo] * 16 + list(range(hi - 63, hi + 1)), t)
     table = pa.table(data)
     src, dst = tmp_path / "in.parquet", tmp_path / "out.parquet"
@@ -654,8 +653,7 @@ def test_integers_from_pyarrow_and_for_other_readers(tmp_path, codec):
         assert db.read_parquet(str(dst)).to_arrow_table().equals(table)
     footer = pq.read_metadata(dst)
     assert footer.num_row_groups == 2
-    for i, t in enumerate(TYPES):
-        lo, hi = bounds(t)
+    for i, (t, (lo, hi)) in enumerate(bounds.items()):
         chunk = footer.row_group(0).column(i)
         assert chunk.physical_type == ("INT64" if t.bit_width == 64 else "INT32")
         assert (chunk.statistics.min, chunk.statistics.max, chunk.statistics.null_count) == (lo, hi, 16)

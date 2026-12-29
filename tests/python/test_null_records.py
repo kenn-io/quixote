@@ -27,6 +27,8 @@ def collect(column):
         (pa.struct([("inner", RECORD)]), [None, {"inner": None}, {"inner": {"f": None}}]),
         (pa.list_(RECORD), [[None], None, [], [None, {"f": None}]]),
         (pa.struct([("items", pa.list_(RECORD))]), [None, {"items": [None]}]),
+        (pa.struct([("pair", pa.list_(TEXTS, 2))]), [None, {"pair": None}, {"pair": [None, None]}]),
+        (pa.list_(RECORD, 2), [None, [None, {"f": None}]]),
     ],
 )
 def test_null_records_hide_their_dictionary_fields(type, rows):
@@ -37,6 +39,9 @@ def test_slices_of_null_records():
     records = pa.array([None] * 20 + [{"f": None}], RECORD)
     assert collect(records.slice(9, 3)) == [None] * 3
     assert collect(records.slice(19)) == [None, {"f": None}]
+    pairs = pa.array([None] * 20 + [{"pair": [None, None]}], pa.struct([("pair", pa.list_(TEXTS, 2))]))
+    assert collect(pairs.slice(9, 3)) == [None] * 3
+    assert collect(pairs.slice(19)) == [None, {"pair": [None, None]}]
 
 
 @pytest.mark.parametrize("nullable", [True, False])

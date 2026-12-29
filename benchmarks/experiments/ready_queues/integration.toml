@@ -1,5 +1,0 @@
-[[build]]
-name = "ready-queue-guards"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$source/benchmarks/experiments/ready_queues/integration.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }
