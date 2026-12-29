@@ -1,0 +1,13 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+
+table fills: each row of trades
+  let quote = last(quotes of sym)
+  over = price - quote.bid
