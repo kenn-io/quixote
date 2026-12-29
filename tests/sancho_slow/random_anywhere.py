@@ -32,6 +32,10 @@ class Anywhere:
         self.every = {source.name: source.columns, **{table.name: table.columns for table in tables}}  # All names. Some mean nothing here.
         self.lines: list[str] = []  # What the line needs above it.
         self.fresh = 0
+        # The last digit of a sum of floats depends on the order in which they are added. So only columns of floats with an exact sum are added up, and inside
+        # of any other sum there are no floats.
+        self.exact = {id(table.columns): [name for name in table.exact if bare(table.columns[name]) == "float"] for table in tables}
+        self.adding = False
 
     def pick(self, among):
         return self.random.choice(among)
@@ -71,7 +75,7 @@ class Anywhere:
             return self.plain(kind)
         self.strange -= 1
         if self.one_in(25):
-            kind = self.pick(KINDS)
+            kind = self.pick([other for other in KINDS if not self.adding or other != "float"])
         return self.pick([self.beside, self.beside, self.beside, self.aggregate, self.aggregate, self.aggregate, self.found, self.found, self.made, self.made, self.elsewhere])(kind)
 
     def beside(self, kind: str) -> str:
@@ -110,9 +114,16 @@ class Anywhere:
             self.every[name] = self.columns_of(others)
             self.lines.append(f"  let {name} = {others}")
             others = name
-        with self.among({others: self.every[others]} if others else {"": self.source.columns}):
-            name = self.pick(["count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"] if kind in ("int", "float", "decimal", "duration") else ["min", "max", "first", "last", "arg_min", "arg_max"])
-            arguments = [self.value(self.pick(COMMON) if name == "count" else kind), *([self.value(self.pick(COMMON))] if name.startswith("arg") else [])]
+        columns = self.every[others] if others else self.source.columns
+        with self.among({others or "": columns}):
+            exact = self.exact[id(columns)] if kind == "float" else []
+            name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["count", "sum", "sum", "sum"] if kind in ("int", "decimal", "duration") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
+            if exact and name in ("sum", "mean"):
+                arguments = [f"{others}.{self.pick(exact)}" if others else self.pick(exact)]
+            else:
+                before, self.adding = self.adding, self.adding or name == "sum"
+                arguments = [self.value(self.pick(COMMON) if name == "count" else kind), *([self.value(self.pick(COMMON))] if name.startswith("arg") else [])]
+                self.adding = before
             window = self.pick(WINDOWS) if self.keys is None and not others or self.one_in(8) else ""
             within = f" within {in_brackets([self.value(self.pick(['text', 'text', 'int', 'instant'])) for _ in range(self.pick([1, 1, 2]))]) if not self.one_in(6) else 'all'}" if self.one_in(5 if not others else 12) else ""
             where = f" where {self.value('bool')}" if self.one_in(4) else ""
@@ -153,7 +164,10 @@ class Anywhere:
             return f"{table.name}[{', '.join(self.value(bare(table.columns[key])) for key in table.keys)}].{name}"
         many = self.many()
         row = f"{self.pick(['last', 'last', 'last', 'first'])}({many})"
-        name = self.pick(self.columns_of(many, kind) or list(self.columns_of(many)))
+        there = self.columns_of(many, kind) or [name for name, own in self.columns_of(many).items() if not self.adding or bare(own) != "float"]
+        if not there:
+            return self.literal(kind)
+        name = self.pick(there)
         if self.one_in(2):
             return f"{row}.{name}"
         named = self.name("row_")
