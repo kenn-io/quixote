@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SQLTEST = Path(os.environ.get("QUIXOTE_TEST_EXTENSION_DIR", ROOT / "build/dev")) / "sqltest"
 # Passes on what the real checker says about each table that is no input, but for one word.
 WRONG = """#!{python}
-import json, subprocess, sys
+import json, os, subprocess, sys
+if "--list" not in sys.argv:
+    os.execv({sqltest!r}, [{sqltest!r}, *sys.argv[1:]])
 for line in subprocess.run([{sqltest!r}, *sys.argv[1:]], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8").stdout.splitlines():
     test = json.loads(line)
     for table in test.get("core") or []:

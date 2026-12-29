@@ -52,7 +52,8 @@ a value is missing at any step although its type has no `?`, the second command 
 Most mistakes in a program are values in a place where they mean nothing, and the checker has to know all of them. `anywhere_*.test` has such
 programs (`random_anywhere.py`): right but for one to four values, which can be anything. A refusal is fine, and so is an answer that is the same on
 both sides. The second command stops if the test program ends or something in it goes wrong, and says for which program. It asks that of twenty times
-as many programs as stand in the files.
+as many programs as stand in the files. It does not look for signs of a fault, because then it would miss those that nobody has thought of: each accepted
+program has to have an answer or an error that names one of its lines, and everything else is reported at once.
 
 `every_place.py` has a list of all places where a value can stand, and one of all that a value can read. `places_*.test` puts some of them together. The
 script itself tries each value in each place that stands inside of each other place, which are 6.6 million programs. **Whoever adds a place or something new to read adds

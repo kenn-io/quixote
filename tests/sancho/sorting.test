@@ -173,6 +173,22 @@ sym utf8  twice int64
 B         14
 A         12
 
+# Behind an operator `down` is a name, also behind one that is a word.
+program
+input trades
+  sym : text
+  size : int
+
+table result: each group of trades by sym
+  down = first(sym)
+  low = min(size)
+  sort by "B" same as down, low if sym == "B" else -low
+----
+sym utf8  down utf8  low int64
+C         C          2
+A         A          1
+B         B          7
+
 # A name can begin with an underscore, and `down` can be one.
 program
 input trades

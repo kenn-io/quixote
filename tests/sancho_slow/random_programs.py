@@ -18,9 +18,9 @@ import json
 import math
 import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
+import tempfile
 
 import duckdb
 import pyarrow as pa
@@ -830,30 +830,36 @@ def with_other_letters(random, program):
 SHOWN = 10  # So many failures of a file the test program shows.
 
 
-def ends_the_process(sqltest, path, programs, head):
-    """The programs that the test program does not refuse, answer or fail with an ordinary error, because it ends or something in it goes wrong. The file at
-    `path` has all of them afterwards."""
-    def run(*arguments):
-        ran = subprocess.run([sqltest, *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        return ran.stdout, ran.returncode not in (0, 1) or any(text in ran.stdout for text in (b"the test program failed", b", got Internal", b"This is a fault of Quixote"))
+def as_tests(head, programs):
+    """A file in which each program has to fail with a message that there is not. So the test program says of each what happened."""
+    return "\n".join([*head, *(f"program error Invalid\n{program}\n----\nno message says this\n" for program in programs)])
 
-    def written(chosen):
-        return "\n".join([*head, *(f"program error Invalid\n{program}\n----\n?\n" for program in chosen)])
 
-    path.write_text(written(programs), encoding="utf-8")
-    listed, wrong = run("--list", path)
-    if not wrong:  # A program that is refused goes no further. Each file of the others is so short that nothing of it is left out.
-        accepted = [program for program, test in zip(programs, (test for test in map(json.loads, listed.splitlines()) if "program" in test), strict=True) if "core" in test]
-        folder = path.with_suffix("")
-        folder.mkdir()
-        for at in range(0, len(accepted), SHOWN):
-            (folder / f"{at}.test").write_text(written(accepted[at:at + SHOWN]), encoding="utf-8")
-        wrong = accepted and run("-j", "2", folder)[1]
-        shutil.rmtree(folder)
-    if not wrong:
-        return []
+def faults(sqltest, path, programs, head):
+    """The programs at which the process ends, or at which something goes wrong that is not a mistake in the program or its data, with what the test program says.
+
+    This does not look for signs of a fault, because then it misses those that nobody has thought of. Each program has to be accounted for: it is refused with
+    a message about one of its lines, it has an answer, or it fails with such a message."""
+    path.write_text(as_tests(head, programs), encoding="utf-8")
+    ran = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        tests = [test for test in map(json.loads, ran.stdout.splitlines()) if "program" in test]
+    except ValueError:
+        tests = []
+    accepted = [program for program, test in zip(programs, tests) if "core" in test]
+    fine = ran.returncode == 0 and len(tests) == len(programs) and all("core" in test or test["refused"].startswith("Sancho error at line ") for test in tests)
+    if fine and accepted:
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            for at in range(0, len(accepted), SHOWN):
+                (Path(folder) / f"{at}.test").write_text(as_tests(head, accepted[at:at + SHOWN]), encoding="utf-8")
+            ran = subprocess.run([sqltest, "-j", "2", folder], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fine = ran.returncode == 1 and ran.stdout.count(b"  this has to fail, and it did not\n") + ran.stdout.count(b"\n    Invalid: Sancho error at line ") == len(accepted)
+    if fine:
+        return {}
     half = len(programs) // 2
-    return programs if not half else [program for part in (programs[:half], programs[half:]) for program in ends_the_process(sqltest, path, part, head)]
+    # What happens only now and then may not happen again in either half. Then it is one of all these.
+    found = {**faults(sqltest, path, programs[:half], head), **faults(sqltest, path, programs[half:], head)} if half else {}
+    return found or dict.fromkeys(programs, f"the process ends, or the engine is at fault (exit code {ran.returncode}):\n{ran.stdout[-1500:].decode(errors='replace')}")
 
 
 def cores(sqltest, path):
@@ -891,7 +897,13 @@ def write_answers(file, programs, answers):
 def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
-    inputs, lines = [], []
+    inputs, lines, wrong = [], [], {}
+
+    def report(found):  # At once, so that nothing which happens later can lose it.
+        for program, difference in found.items():
+            print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
+        wrong.update(found)
+
     late, days, anywhere, chains, places = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places"))
     many = 21 * count if anywhere or places else count
     if days or places:
@@ -910,24 +922,26 @@ def write_file(sqltest, path, seed, count, counts):
         make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
         programs = [make(random, inputs, lines) for _ in range(many)]
     if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
-        bad = ends_the_process(sqltest, path, programs, file.parts)
-        good = [program for program, core in zip(programs, cores(sqltest, path), strict=True) if core] if not bad else []
-        programs = [*bad, *good, *programs][:count]
+        report(faults(sqltest, path, programs, file.parts))
+        programs = [program for program in programs if program not in wrong]
+        path.write_text(as_tests(file.parts, programs), encoding="utf-8")
+        programs = [*(program for program, core in zip(programs, cores(sqltest, path), strict=True) if core), *programs][:count]
+        count = len(programs)
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
     programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()
-    wrong = dict.fromkeys(ends_the_process(sqltest, path, programs, file.parts), "the process ends")
-    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program if program not in wrong else 'It ends the process.'}\n----\n?\n" for program in programs)]), encoding="utf-8")
+    report(faults(sqltest, path, programs, file.parts))
+    path.write_text(as_tests(file.parts, [program if program not in wrong else "It is at fault." for program in programs]), encoding="utf-8")
     listed = cores(sqltest, path)
     for program, core in zip(programs, listed, strict=True):
         try:
             if core:
                 roles.compare(program, core)
         except Exception as error:  # Also if it cannot read a program that the checker accepts.
-            wrong[program] = f"{type(error).__name__}: {error}"
+            report({program: f"{type(error).__name__}: {error}"})
 
     def answers(asked=lambda core: core):
         found = []
@@ -935,7 +949,7 @@ def write_file(sqltest, path, seed, count, counts):
             try:
                 found.append(an_answer(file, core) if asked(core) else None)
             except NeverMissing as error:
-                wrong[program] = str(error)
+                report({program: str(error)})
                 found.append(None)
         return found
 
@@ -947,7 +961,7 @@ def write_file(sqltest, path, seed, count, counts):
         a, b = before[chosen], before[all_columns]
         counts["with and without `keep only`"] += a is not None and b is not None
         if listed[chosen] and (not listed[all_columns] or a is not None and b is not None and any(str(later_data.listed(a[name])) != str(later_data.listed(b[name])) for name in a.column_names)):
-            wrong[programs[chosen]] = f"other rows than without the last line:\n  {a}\n  {b}"
+            report({programs[chosen]: f"other rows than without the last line:\n  {a}\n  {b}"})
 
     # The same programs again, after all data have changed that become known after some moment. The engine sees the last of the changes.
     delays = {table["name"]: table.get("delay", 0) for core in listed if core for table in core if table["kind"] == "input"}
@@ -963,11 +977,9 @@ def write_file(sqltest, path, seed, count, counts):
         after = answers(later_data.timed)
         for program, core, a, b in zip(programs, listed, before, after, strict=True):
             if a is not None and b is not None and (difference := later_data.compare(core, a, b, moment, counts)):
-                wrong[program] = difference
+                report({program: difference})
     write_answers(file, programs, after)
     path.write_text("\n".join(file.parts), encoding="utf-8")
-    for program, difference in wrong.items():
-        print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr)
     return len(wrong)
 
 

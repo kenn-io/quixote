@@ -16,7 +16,8 @@ from . import zones
 from .values import DAY
 
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\d_]*(?:\.[\d_]+)?(?:[eE][-+]?\d+)?|\w+|[=!<>]=|\S')
-WORDS = {"and", "or", "not", "if", "else", "in", "otherwise"}  # Behind one of these, `down` is a name.
+# The words that cannot be names and have a value behind them. There `down` is a name.
+WORDS = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "from", "after", "before", "through", "where", "within", "of", "as"}
 UNITS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9, "h": 3600 * 10**9}
 MOST_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}  # Of a period.
 

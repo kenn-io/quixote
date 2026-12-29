@@ -181,7 +181,7 @@ def place_programs(random, count: int) -> tuple[list[Input], list[str]]:
 def main():
     import random
 
-    from random_programs import ends_the_process, insert
+    from random_programs import faults, insert
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sqltest", type=Path, help="the test program")
     parser.add_argument("folder", type=Path, help="a folder for a file of its own")
@@ -197,9 +197,9 @@ def main():
     while chosen := list(itertools.islice(mine, 500)):
         programs = [program(context, line, [place for place in (outer, inner) if place], read, kind) for outer, inner, read, kind, line, context in chosen]
         count += len(programs)
-        for wrong in ends_the_process(arguments.sqltest, arguments.folder / f"every_{part}.test", programs, head):
+        for wrong, difference in faults(arguments.sqltest, arguments.folder / f"every_{part}.test", programs, head).items():
             bad += 1
-            print("The process ends, or the engine is at fault:\n" + wrong[len(INPUTS) + 2:] + "\n", flush=True)
+            print(difference + "\n" + wrong[len(INPUTS) + 2:] + "\n", flush=True)
     print(f"{count} programs, {bad} end the process or show a fault of the engine")
     sys.exit(bad > 0)
 
