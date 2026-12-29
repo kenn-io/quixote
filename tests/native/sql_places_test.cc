@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// The place that a SQL error names, where one statement reads the query of another, and how long the texts live that places
-// point to. tests/sql/expressions/places_of_errors.test has the places within one statement.
+// The line that a SQL error shows, the place that it names where one statement reads the query of another, and how long the
+// texts live that places point to. tests/sql/expressions/places_of_errors.test has the places within one statement.
+#include <algorithm>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "check.h"
@@ -18,6 +20,7 @@
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "sql/ast.h"
+#include "sql/types.h"
 
 using namespace quixote;
 
@@ -29,7 +32,9 @@ std::string ErrorOf(const std::function<void()>& run) {
   try { run(); } catch (const EngineError& error) { return error.what(); }
   return "no error";
 }
-std::string Error(const Query& query) { return ErrorOf([&] { (void)query.Collect(); }); }
+// Without the line that follows.
+std::string FirstLine(const std::string& error) { return error.substr(0, error.find('\n')); }
+std::string Error(const Query& query) { return FirstLine(ErrorOf([&] { (void)query.Collect(); })); }
 std::string At(int column, const std::string& where = "") {
   return "SQL error at line 1, column " + std::to_string(column) + where + ": " + kFails;
 }
@@ -38,6 +43,98 @@ struct WithWords {
   Session session{MakeTestRuntime({2, 1, 64 << 20}), 16 << 20};
   WithWords() { (void)session.Execute("CREATE TABLE words AS SELECT * FROM (VALUES (1, '1'), (2, 'two'), (3, '3')) AS v(id, s)"); }
 };
+
+void TheLineIsBelowTheMessage() {
+  WithWords words;
+  const auto error = [&](const std::string& sql) { return ErrorOf([&] { (void)words.session.Execute(sql); }); };
+  const auto unknown = [](const std::string& where) { return "SQL error at line " + where + ": unknown column: nope"; };
+  // While a statement is parsed, planned and run.
+  CHECK(error("SELECT id,, s FROM words") == "SQL error at line 1, column 11: unexpected token in expression: ','\n"
+                                             "LINE 1: SELECT id,, s FROM words\n"
+                                             "                  ^");
+  CHECK(error("SELECT id,\n  nope\nFROM words") == unknown("2, column 3") + "\nLINE 2:   nope\n          ^");
+  CHECK(error("SELECT id,\n  CAST(s AS INTEGER) AS n\nFROM words") ==
+        std::string("SQL error at line 2, column 3: ") + kFails + "\nLINE 2:   CAST(s AS INTEGER) AS n\n          ^");
+  // In a script, the line counts from the start of the script. In a view, from that of its query.
+  CHECK(error("SELECT 1;\nSELECT 2;\n SELECT nope") == unknown("3, column 9") + "\nLINE 3:  SELECT nope\n                ^");
+  (void)words.session.Execute("CREATE VIEW v AS SELECT id,\n CAST(s AS INTEGER) AS n FROM words");
+  CHECK(error("SELECT n FROM v") == std::string("SQL error at line 2, column 2 of view 'v': ") + kFails +
+                                        "\nLINE 2:  CAST(s AS INTEGER) AS n FROM words\n         ^");
+  // More that is to say about an error goes into its message, and not below the line.
+  CHECK(error("WITH RECURSIVE r(l) AS (SELECT NULL UNION ALL SELECT list_contains(l, 1) FROM r)\nSELECT * FROM r") ==
+        "SQL error at line 1, column 68: list_contains requires a list. Column 'l' of the recursive query 'r' starts as a NULL "
+        "without a type. If this is about it, write for example CAST(NULL AS TIMESTAMP)\n"
+        "LINE 1: WITH RECURSIVE r(l) AS (SELECT NULL UNION ALL SELECT list_contains(l, 1) FROM r)\n"
+        "                                                                           ^");
+  // What is missing at the end is missing after the last word. There is nothing to show of an empty text.
+  CHECK(error("SELECT id FROM words WHERE\n\n -- nothing\n") ==
+        "SQL error at line 1, column 27: unexpected token in expression: end of input\n"
+        "LINE 1: SELECT id FROM words WHERE\n"
+        "                                  ^");
+  CHECK(FirstLine(error(" \n ")) == error(" \n "));
+
+  // A tab is one column. It becomes a space, or it would move the mark. A line can end as on Windows.
+  CHECK(error("SELECT id,\r\n\t\tnope\tAS n\r\nFROM words") == unknown("2, column 3") + "\nLINE 2:   nope AS n\n          ^");
+  // Columns count characters, and not their bytes.
+  CHECK(error("SELECT '\u00e4\u00f6\u00fc', nope FROM words") == unknown("1, column 15") +
+        "\nLINE 1: SELECT '\u00e4\u00f6\u00fc', nope FROM words\n                      ^");
+  // The mark allows for characters that are two columns wide in a terminal, or none, as an accent of its own.
+  CHECK(error("SELECT '\u6771\u4eac\U0001f642', nope FROM words") == unknown("1, column 15") +
+        "\nLINE 1: SELECT '\u6771\u4eac\U0001f642', nope FROM words\n                         ^");
+  CHECK(error("SELECT 'e\u0301', nope FROM words") == unknown("1, column 14") +
+        "\nLINE 1: SELECT 'e\u0301', nope FROM words\n                    ^");
+  // Whoever reads the error may expect valid UTF-8.
+  CHECK(error("SELECT id AS \u00e4 FROM words") == "SQL error at line 1, column 14: unexpected character: '\u00e4'\n"
+                                                 "LINE 1: SELECT id AS \u00e4 FROM words\n"
+                                                 "                     ^");
+  CHECK(error("SELECT /* \xff\xc3 */ nope FROM words") == unknown("1, column 17") +
+        "\nLINE 1: SELECT /* ?? */ nope FROM words\n                        ^");
+}
+
+// Another language can plan with the tables of SQL. It says where its text names one by a line and a column.
+void AnotherLanguageShowsItsOwnLine() {
+  WithWords words;
+  const auto table = words.session.Sql("SELECT 1.5 AS price");
+  const auto error = ErrorOf([&] {
+    (void)words.session.Sancho("-- \u00e4\ninput trades\n  price : float\n\ntable result: each row of trades\n  keep price\n",
+                               {}, {{"trades", table}, {"TRADES", table}});
+  });
+  CHECK(error == "SQL error at line 2, column 7: ambiguous per-call table name: trades\nLINE 2: input trades\n              ^");
+  const sql::SqlText text("a\n\u00e4b\n");
+  CHECK(text.At(1, 1).offset == 0 && text.At(2, 1).offset == 2 && text.At(2, 2).offset == 4 && text.At(2, 9).offset == 5);
+  CHECK(text.At(3, 1).offset == 6 && text.At(9, 9).offset == 6);
+}
+
+// Of a long line, which programs write, the error has a part with the place in it.
+void ALongLineIsCut() {
+  WithWords words;
+  std::string before, after;
+  for (int i = 0; i < 100; ++i) {
+    before += "'\u00e4' AS a" + std::to_string(i) + ", ";
+    after += ", '\u00f6' AS b" + std::to_string(i);
+  }
+  const auto shown = [&](const std::string& items) {
+    const auto error = ErrorOf([&] { (void)words.session.Execute("SELECT " + items + " FROM words"); });
+    const auto line = error.find("\nLINE 1: ") + 1, mark = error.find('\n', line) + 1;
+    CHECK(error.substr(0, line).find("unknown column: nope\n") != std::string::npos);
+    // The mark is below the word. Each letter of two bytes before it is one column.
+    auto text = error.substr(line, mark - line - 1);
+    const auto word = text.find("nope");
+    const auto accents = std::ranges::count(text.substr(0, word), '\xc3');
+    CHECK(error.substr(mark) == std::string(word - static_cast<size_t>(accents), ' ') + "^");
+    return text.substr(8);
+  };
+  const auto size = [](const std::string& text) { return text.size() - static_cast<size_t>(std::ranges::count(text, '\xc3')); };
+  CHECK(shown("nope").starts_with("SELECT nope FROM"));
+  const auto first = shown("nope" + after), last = shown(before + "nope"), middle = shown(before + "nope" + after);
+  CHECK(first.starts_with("SELECT nope, '\u00f6' AS b0") && first.ends_with("...") && size(first) == 83);
+  CHECK(last.starts_with("...") && last.ends_with("nope FROM words") && size(last) == 83);
+  CHECK(middle.starts_with("...") && middle.ends_with("...") && size(middle) == 86);
+  // One byte less or more than fits.
+  const auto fits = [](size_t n) { return "'" + std::string(n - std::string_view("SELECT '', nope FROM words").size(), 'x') + "', nope"; };
+  CHECK(shown(fits(80)).size() == 80 && !shown(fits(80)).starts_with("..."));
+  CHECK(shown(fits(81)).size() == 83 && shown(fits(81)).starts_with("..."));
+}
 
 void APlaceInAnotherStatementSaysSo() {
   WithWords words;
@@ -88,14 +185,14 @@ void AnErrorCanComeAfterTheStatementIsGone() {
     return session.Sql("SELECT n + 1 AS m FROM given", {}, {{"given", given}}).Stream();
   }();
   source->open.count_down();  // Now no query is left, and only the run can still hold the texts.
-  CHECK(ErrorOf([&] { while (rows.Next()) {} }) == At(12, " of the statement behind 'given'"));
+  CHECK(FirstLine(ErrorOf([&] { while (rows.Next()) {} })) == At(12, " of the statement behind 'given'"));
 }
 
 // Outside of SQL, queries can be joined to a chain of any length, and one can be there many times. A statement that reads the
 // last of them gives its name to all texts below.
 void ANameReachesTheTextsBelowOnce() {
   using detail::SourceTexts;
-  const auto text = std::make_shared<const sql::StatementText>();
+  const auto text = std::make_shared<const sql::SqlText>("SELECT 1");
   auto last = std::make_shared<SourceTexts>();
   last->Add(text);
   const auto above = [](std::initializer_list<std::shared_ptr<const SourceTexts>> texts) {
@@ -107,6 +204,28 @@ void ANameReachesTheTextsBelowOnce() {
   for (int i = 0; i < 1'000'000; ++i) last = above({last});
   last->ReadAs("all");
   CHECK(text->Describe(0, "x").find(" of the statement behind 'all': x") != std::string::npos);
+}
+
+// The planner computes constants early if it can, and drops the error if not. Looking for the place of each such error in a
+// long statement took longer than all the rest.
+void ADroppedErrorLooksForNoPlace() {
+  struct Counted : detail::SourceText {
+    std::string Describe(uint64_t at, const std::string& message) const override {
+      ++asked;
+      return std::to_string(at) + ": " + message;
+    }
+    void ReadAs(const std::string&) const override {}
+    mutable int asked = 0;
+  } text;
+  const Session session{MakeTestRuntime({1, 1, 64 << 20}), 16 << 20};
+  const auto cast = [&] {
+    const detail::PlaceScope here({&text, 7});
+    return Lit("two").Cast(Type::Int32);
+  }();
+  CHECK(!sql::TryFoldConstant(session, cast, Type::Int32));
+  CHECK(text.asked == 0);
+  CHECK(ErrorOf([&] { (void)sql::FoldConstant(session, cast, Type::Int32); }) == std::string("7: ") + kFails);
+  CHECK(text.asked == 1);
 }
 
 // A function of the host can keep what it makes while a statement is planned. The statement takes its text along when it goes.
@@ -129,9 +248,13 @@ void WhatTheHostMakesHasNothingOfTheStatement() {
 }  // namespace
 
 int main() {
+  RUN(TheLineIsBelowTheMessage());
+  RUN(ALongLineIsCut());
+  RUN(AnotherLanguageShowsItsOwnLine());
   RUN(APlaceInAnotherStatementSaysSo());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
   RUN(ANameReachesTheTextsBelowOnce());
+  RUN(ADroppedErrorLooksForNoPlace());
   RUN(WhatTheHostMakesHasNothingOfTheStatement());
   std::cout << "sql_places_test passed\n";
 }

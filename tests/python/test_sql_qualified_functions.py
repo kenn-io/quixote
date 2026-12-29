@@ -13,7 +13,7 @@ def test_only_a_list_of_names_is_taken_for_one():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         session.register("t", pa.table({"a": [1], "b": [10]}))
         for call in ("t(1)", "main.t(1)", "main.t()", "main.t(a.x)", "main.t(x + 1)", "main.nosuch(3)", "nosuch(3)", "nosuch.main.range(3)"):
-            with pytest.raises(NotImplementedError, match=r"unknown table function: [a-z.]+$"):
+            with pytest.raises(NotImplementedError, match=r"unknown table function: [a-z.]+\n"):
                 session.sql(f"SELECT * FROM {call}")
 
 

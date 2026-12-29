@@ -91,7 +91,8 @@ class Making:
         if not all(self.holds(e, row, {}) for e in table.expects for row in rows):
             raise ProgramFails(f"{table.name}: a row does not have what the program expects")
         rows = [row for row in rows if all(self.holds(e, row, {}) for e in table.having)]
-        rows = stably_sorted(rows, [(lambda row, e=e: self.value(e, row, {}), down) for e, down in table.sort])
+        keyed = [(row, [self.value(e, row, {}) for e, _ in table.sort]) for row in rows]
+        rows = [row for row, _ in stably_sorted(keyed, [(lambda pair, at=at: pair[1][at], down) for at, (_, down) in enumerate(table.sort)])]
         if table.first:
             count, names = table.first
             rows = first_for_each(rows, count, lambda row: [row.values[name] for name in names])
@@ -145,7 +146,7 @@ class Making:
             if table.split:
                 walked = stably_sorted(line, [(lambda row, value=value: value(row.sources[0]), down) for value, down in by_lines(table.sources[0].seen)])
                 put_in_lines([walked])
-                parts = stretches(walked, lambda row, before: self.holds(table.split, row, {}))
+                parts = stretches(walked, lambda row: self.holds(table.split, row, {}))
             for part in parts:
                 made.append(Row({name: key for (name, _), key in zip(table.keys, keys)}, members=[row.sources[0] for row in part]))
         return made

@@ -1040,14 +1040,14 @@ def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
         with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
             s.sql("SELECT 1 FROM (SELECT (SELECT v FROM tr WHERE tr.k = tl.k) AS s FROM tl) sub").collect()
 
-        # 11. Potentially throwing expression before a join/sort boundary must still throw
-        #     even when that column is not selected after the boundary.
+        # 11. An expression that can fail is not computed if its column is not selected after a join or a sort.
         zero_tbl = s.from_arrow(pa.table({"k": [1], "z": [0]}))
         one_tbl = s.from_arrow(pa.table({"k": [1]}))
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).join(one_tbl, "k").select("k").collect()
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).sort("k").select("k").collect()
+        fails = zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad"))
+        with pytest.raises(ValueError, match="division by zero"):
+            fails.collect()
+        for unread in (fails.join(one_tbl, "k").select("k"), fails.sort("k").select("k")):
+            assert pa.table(unread.collect()).to_pydict() == {"k": [1]}
         assert rt.stats()["working_live_bytes"] == 0
 
 

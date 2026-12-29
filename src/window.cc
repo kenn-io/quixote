@@ -511,7 +511,7 @@ Type TypeOf(const Schema& input, const WindowFunction& function) {
 bool RepeatsText(const Schema& input, const WindowFunction& function) {
   if (!TypeOf(input, function).has_byte_offsets()) return false;
   switch (function.op) {
-    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: case Op::FirstKept: return true;
+    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: case Op::FirstKept: case Op::QuantileDisc: return true;
     case Op::Lag: case Op::Lead: return function.ignore_nulls;
     default: return false;
   }

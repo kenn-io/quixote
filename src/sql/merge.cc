@@ -196,7 +196,7 @@ void PrepareMerge(const MergeAst& merge, PreparedChanges& out) {
     auto& all = last[static_cast<size_t>(clause.rows)];
     if (all)
       Fail(clause.pos, "this clause is never used, because the " + std::string(Written(clause.rows)) + " in line " +
-                           std::to_string(all->pos.line) + " before it has no condition and takes every row");
+                           std::to_string(all->pos.text->Line(all->pos.offset)) + " before it has no condition and takes every row");
     if (!clause.condition) all = &clause;
     const auto check = [&](const ExprAst& expr) {
       if (ContainsAggregate(expr) || ContainsWindow(expr) || ContainsUnnest(expr))

@@ -79,10 +79,10 @@ def test_other_layouts_become_types_of_the_engine(session, subtests):
 def test_types_that_the_engine_does_not_have(session):
     index = pa.array([0, 0])
     for column, message in [
-        (pa.array([None], pa.decimal128(2, -2)), "decimal scale"),
-        *((pa.DictionaryArray.from_arrays(index, values), "nested, null or dictionary-encoded dictionary values") for values in (
+        (pa.array([None], pa.decimal128(2, -2)), r"decimal128\(2, -2\)"),
+        *((pa.DictionaryArray.from_arrays(index, values), "dictionary") for values in (
             pa.array([[1]]), pa.array([{"a": 1}]), pa.array([None], pa.null()), pa.DictionaryArray.from_arrays(index, pa.array(["a"]))))]:
-        with pytest.raises(NotImplementedError, match=message):
+        with pytest.raises(NotImplementedError, match=f"column 'v': the type {message}.* is not supported"):
             session.from_arrow(pa.record_batch({"v": column}))
 
 

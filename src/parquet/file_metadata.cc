@@ -49,11 +49,11 @@ Codec ReadCodec(format::CompressionCodec::type codec) {
   }
 }
 
-// What a file says about a type that Quixote does not have, for an error.
+// What a file says about a type that Quixote does not have.
 std::string TypeInFile(const format::SchemaElement& field) {
   constexpr const char* physical[] = {"BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"};
   const auto type = static_cast<size_t>(field.type);
-  std::string text = "the type " + (type < std::size(physical) ? std::string(physical[type]) : std::to_string(type));
+  std::string text = type < std::size(physical) ? physical[type] : std::to_string(type);
   if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY) text += "(" + std::to_string(field.type_length) + ")";
   std::string annotation;
   if (field.__isset.logicalType) {
@@ -69,8 +69,9 @@ std::string TypeInFile(const format::SchemaElement& field) {
     annotation = name == format::_ConvertedType_VALUES_TO_NAMES.end() ? std::to_string(field.converted_type) : name->second;
   }
   if (!annotation.empty()) text += " with the annotation " + annotation;
-  return text + " is not supported";
+  return text;
 }
+[[noreturn]] void RefuseType(const format::SchemaElement& field) { Unsupported("the type " + TypeInFile(field) + " is not supported"); }
 
 // The unit of a TIME, or nothing for another type. Whether a time is in UTC has no place in an Arrow type, as in PyArrow.
 std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
@@ -172,7 +173,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
     return Type::Timestamp(TimeUnit::Micro);  // Nanoseconds would end in 2262, and many files have the year 9999.
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
-    Unsupported(TypeInFile(field));
+    RefuseType(field);
   if (!field.__isset.logicalType && !field.__isset.converted_type) {
     const bool wide = field.type == format::Type::INT64;
     encoding = {uint8_t(wide ? 8 : 4), false};
@@ -198,7 +199,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
                       (field.__isset.logicalType && set.DATE);
     if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
         (field.__isset.logicalType && !set.DATE))
-      Unsupported(TypeInFile(field));
+      RefuseType(field);
     encoding = {4, false};
     return Type::Date32;
   }
@@ -217,7 +218,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
     const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
     return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
-  Unsupported(TypeInFile(field));
+  RefuseType(field);
 }
 }
 
@@ -2053,11 +2054,13 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       }
     } catch (const EngineError& error) {
       if (!table && error.code() == ErrorCode::NotImplemented) {
-        const auto& name = roots[index].field.name;
+        const auto& root = roots[index];
+        const auto& name = root.field.name;
         auto why = "cannot read the Parquet column '" + name + "': " + error.what();
         if (columns) throw EngineError(error.code(), why);
-        left_out.push_back({index, name, std::move(why), !roots[index].children.empty() && !IsList(roots[index].field) &&
-            !IsMap(roots[index].field) && roots[index].field.repetition_type != format::FieldRepetitionType::REPEATED});
+        const bool map = IsMap(root.field), list = IsList(root.field) || root.field.repetition_type == format::FieldRepetitionType::REPEATED;
+        const bool is_struct = !root.children.empty() && !list && !map;
+        left_out.push_back({index, name, list ? "list" : map ? "map" : is_struct ? "struct" : TypeInFile(root.field), std::move(why), is_struct});
         continue;
       }
       if (!plan->ids_by_name) throw;

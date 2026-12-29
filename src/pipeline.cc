@@ -6643,6 +6643,50 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
   }
 }
 
+// The least value of something that rises with a column is that of the column's least value. So `min(day::DATE)` can take the
+// extremes of a file from its statistics, and compute the rest once. Only without keys: a sort of the groups looks for their
+// best rows in the values of the grouping itself. `plans` go from the consumer to the source.
+void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Schema& source, size_t at) {
+  const auto& plan = *plans[at];
+  if (!plan.aggregate || !plan.keys.empty() || plan.row_limit || plan.single_row || !plan.order.empty()) return;
+  const auto& input = at + 1 == plans.size() ? source : plans[at + 1]->schema;
+  const auto column = [](const Field& field, size_t c) { return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}); };
+  auto extremes = std::make_shared<BoundPlan>(plan);
+  auto select = std::make_shared<BoundPlan>(BoundPlan{plan.schema});
+  bool found = false;
+  for (size_t v = 0; v < plan.values.size(); ++v) {
+    const auto& value = plan.values[v];
+    const bool extreme = (value->op == Op::Min || value->op == Op::Max) && value->left->op != Op::Column;
+    const int direction = extreme ? Direction(*value->left) : 0;
+    auto& field = extremes->schema.fields[v];
+    if (!direction) {
+      select->values.push_back(column(field, v));
+      continue;
+    }
+    found = true;
+    size_t read = 0;
+    VisitColumnRefs(*value->left, [&](size_t c) { read = c; });
+    auto of_column = std::make_shared<BoundExpr>(*value);
+    if (direction < 0) of_column->op = value->op == Op::Min ? Op::Max : Op::Min;
+    of_column->left = column(input.fields[read], read);
+    of_column->type = field.type = input.fields[read].type;
+    extremes->values[v] = std::move(of_column);
+    std::vector<std::shared_ptr<const BoundExpr>> columns(input.fields.size());
+    columns[read] = column(field, v);
+    ExprCopies copies;
+    select->values.push_back(ReplaceColumns(value->left, columns, field.nullable, copies));
+  }
+  if (!found) return;
+  select->upstream = extremes;
+  plans[at] = extremes;
+  plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), select);
+  for (size_t p = at; p-- > 0;) {
+    auto above = std::make_shared<BoundPlan>(*plans[p]);
+    above->upstream = plans[p + 1];
+    plans[p] = above;
+  }
+}
+
 // Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
 // computes such a column. An unnest makes several rows of one, in the order of the elements.
 bool KeepsRows(const BoundPlan& plan) {
@@ -6659,6 +6703,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   LimitBeforeSelect(plans, input->schema);
   for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
+  for (size_t at = plans.size(); at-- > 0;) ExtremesBeforeSelect(plans, input->schema, at);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An
@@ -6955,6 +7000,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+  if (!plan->upstream) {
+    std::vector plans{std::move(plan)};
+    ExtremesBeforeSelect(plans, input->schema, 0);
+    plan = std::move(plans.front());
+  }
   // A single stage sizes the memory reservation of its query. A round has none of its own.
   if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate && !input->shared) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);

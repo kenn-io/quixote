@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "batch.h"
 #include "parquet_field_ids.h"
 #include "parquet_pages.h"
 #include "quixote/sql.h"
@@ -250,13 +251,27 @@ void LaterFootersThatAreWrong() {
   }
 }
 
-// What a writer notes about Arrow types can differ, but not in a column that somebody reads.
+// What a writer notes about Arrow types can differ. The result has one type for both, which holds the values of each file.
 void AnotherWidthOfOffsets() {
   const Session session(MakeTestRuntime());
-  const auto file = [](Type type) { return MakeFile(Keyed(1, 1), {.arrow = Schema{{{"key", Type::Int64, false, {}}, {"label", std::move(type), false, {}}}}}); };
-  const std::vector<Shared> files{file(Type::Utf8), file(Type::LargeUtf8())};
-  CHECK(Has(Fails(ErrorCode::Invalid, [&] { Scan(session, files); }), "incompatible Parquet type"));
-  CHECK((Rows(Scan(session, files, std::vector<std::string>{"key"}).Collect()) == std::vector<std::string>{"1", "1"}));
+  const auto file = [](Type type, int64_t key) { return MakeFile(Keyed(key, 1), {.arrow = Schema{{{"key", Type::Int64, false, {}}, {"label", std::move(type), false, {}}}}}); };
+  const auto small = file(Type::Utf8, 1), large = file(Type::LargeUtf8(), 2);
+  using Lines = std::vector<std::string>;
+  for (const auto& [files, rows] : {std::pair{std::vector{small, large}, Lines{"1|text 1", "2|text 2"}}, {{large, small}, {"2|text 2", "1|text 1"}}, {{small, small, large}, {"1|text 1", "1|text 1", "2|text 2"}}}) {
+    const auto scan = Scan(session, files);
+    CHECK(scan.schema().fields[1].type == Type::LargeUtf8() && Rows(scan.Collect()) == rows);
+    CHECK(Rows(scan.Filter(Col("label").Equal(LitUtf8("text 2"))).Collect()) == Lines{"2|text 2"});
+  }
+  CHECK(Scan(session, {small, small}).schema().fields[1].type == Type::Utf8);
+}
+
+// Both names of a map change together if one of them differs. One alone could become the same as the other.
+void NamesOfAMapStayDifferent() {
+  const auto map = [](std::string key, std::string item) { return Type::Map({std::move(key), Type::Utf8, false, {}}, {std::move(item), Type::Int64, true, {}}); };
+  const auto usual = map("key", "value");
+  for (const auto& [one, other] : {std::pair{map("left", "key"), map("right", "key")}, {map("value", "a"), map("value", "b")}, {map("a", "b"), map("b", "a")}, {map("keys", "values"), usual}})
+    CHECK(detail::TypeForBoth(one, other) == usual && detail::TypeForBoth(other, one) == usual);
+  CHECK(detail::TypeForBoth(map("left", "key"), map("left", "key")) == map("left", "key"));
 }
 
 // Two files without rows, one of them with an empty row group, and two with a row in each group.
@@ -286,6 +301,7 @@ int main() {
   RUN(StatisticsAndPagesOfEachFile());
   RUN(LaterFootersThatAreWrong());
   RUN(AnotherWidthOfOffsets());
+  RUN(NamesOfAMapStayDifferent());
   RUN(AQueryRunsAgainAfterACancelAndALowLimit());
   RUN(TheFirstBadFileIsReported());
   RUN(AFileThatCannotBeReadComesBeforeOneThatDoesNotFit());

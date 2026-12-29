@@ -28,12 +28,12 @@ using foreign::Malformed;
 using foreign::Source;
 
 // Live schema, format and children all the way down, before anything traverses them.
-void CheckSchemaTree(const ArrowSchema* schema, int depth) {
+void CheckLevel(const ArrowSchema* schema, int depth) {
   if (!schema || !schema->release || !schema->format) Malformed("released or missing schema");
   if (depth > 64) Malformed("schema nesting exceeds 64 levels");
   if (schema->n_children < 0 || (schema->n_children > 0 && !schema->children)) Malformed("invalid schema children");
-  for (int64_t i = 0; i < schema->n_children; ++i) CheckSchemaTree(schema->children[i], depth + 1);
-  if (schema->dictionary) CheckSchemaTree(schema->dictionary, depth + 1);
+  for (int64_t i = 0; i < schema->n_children; ++i) CheckLevel(schema->children[i], depth + 1);
+  if (schema->dictionary) CheckLevel(schema->dictionary, depth + 1);
 }
 
 bool HasExtension(const ArrowSchema* schema) {
@@ -83,11 +83,9 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 // Writes `field` with the converted format into `out`, keeping its name, nullability and metadata.
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out,
                   bool preserve_non_null = false) {
-  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
-    throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
+  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary))) RefuseType(field);
   if (const auto* values = field->dictionary) {
-    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n")
-      throw EngineError(ErrorCode::NotImplemented, "nested, null or dictionary-encoded dictionary values are unsupported");
+    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n") RefuseType(field);
   }
   ArrowSchemaInit(out);
   try {
@@ -686,14 +684,16 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
 
 }  // namespace
 
+void CheckSchemaTree(const ArrowSchema* schema) { CheckLevel(schema, 0); }
+
 bool NeedsNormalize(const ArrowSchema* schema) {
   if (!schema) return false;
-  CheckSchemaTree(schema, 0);
+  CheckSchemaTree(schema);
   return NodeNeedsNormalize(schema);
 }
 
 void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out) {
-  CheckSchemaTree(schema, 0);
+  CheckSchemaTree(schema);
   Owned<ArrowSchema> copy;
   ArrowError error{};
   Check(ArrowSchemaDeepCopy(schema, &copy.value), error);

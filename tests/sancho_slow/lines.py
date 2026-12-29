@@ -111,14 +111,13 @@ def groups(rows: list, keys) -> list[tuple[list, list]]:
 
 
 def stretches(line: list, begins) -> list[list]:
-    """`split when`: a new group begins at the first row and at each one for which `begins(row, the one before)` is true."""
+    """`split when`: a new group begins at the first row, and at each one for which `begins(row)` is true. It is computed for every row, so an
+    error in the first one counts."""
     made: list[list] = []
-    before = None
     for row in line:
-        if before is None or begins(row, before) is True:
+        if begins(row) is True or not made:
             made.append([])
         made[-1].append(row)
-        before = row
     return made
 
 

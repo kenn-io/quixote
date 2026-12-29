@@ -950,22 +950,24 @@ struct BoundMetadata {
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files, binary_as_string);
     parts.reserve(inputs.size());
-    if (table) data.schema = table->schema();
+    data.schema = table ? table->schema() : decoded.front().schema;
+    if (!table) data.unread = decoded.front().unread;
+    for (size_t f = 0; f < files.size(); ++f)
+      for (size_t c = 0; c < data.schema.fields.size(); ++c) {
+        auto& field = data.schema.fields[c];
+        const auto& other = decoded[f].schema.fields[c];
+        field.nullable |= other.nullable;
+        if (field.type == other.type) continue;
+        auto type = TypeForBoth(field.type, other.type);
+        if (!type) RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
+        field.type = std::move(*type);
+      }
     uint64_t ordinal = 0;
     for (size_t f = 0; f < files.size(); ++f) {
       auto& part = decoded[f];
-      if (parts.empty() && !table) {
-        data.schema = part.schema;
-        data.unread = part.unread;
-      } else {
-        for (size_t c = 0; c < data.schema.fields.size(); ++c) {
-          auto& field = data.schema.fields[c];
-          const auto& other = part.schema.fields[c];
-          if (field.type != other.type)
-            RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
-          field.nullable |= other.nullable;
-        }
-      }
+      // The readers give the type of the scan. How deep a value inside of a nested column is stays with the file.
+      for (size_t c = 0; c < data.schema.fields.size(); ++c)
+        if (auto& type = part.schema.fields[c].type; !type.is_nested()) type = data.schema.fields[c].type;
       for (auto& group : part.groups) {
         if (uint64_t(group.rows) > UINT64_MAX - ordinal)
           throw EngineError(ErrorCode::Invalid, "multi-file Parquet row count overflow");
@@ -1466,6 +1468,10 @@ class Plan final : public ScanPlan {
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
+  bool HasNoNulls(size_t column) const override {
+    return !metadata.schema.fields[column].type.is_nested() &&
+           std::ranges::all_of(metadata.groups, [&](const auto& group) { return group.rows <= 0 || group.Column(column).null_count == 0; });
+  }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
       const std::vector<bool>& wanted) const override {
@@ -2767,9 +2773,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       auto& column = context.chunks.emplace_back(stats.Column(c));
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
-        ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
+        const auto& type = plan_.schema().fields[c].type;
+        ColumnReader reader(budget_, context.decoder, type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
-            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
+            budget_, context.decoder, field, type, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
             plan_.schema().fields[c].name, path, plan_.hidden.get(), group.ordinal));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;

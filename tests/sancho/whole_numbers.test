@@ -1,0 +1,91 @@
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES (1::BIGINT, 7::BIGINT, 2::BIGINT), (2, -7, 0), (3, NULL, 5), (4, 9223372036854775807, 1)) AS t(id, a, b)
+
+# Whole numbers stay whole, and `/` gives a float. Dividing by 0 has no answer, so it is missing. A divisor that is written out is not 0.
+program
+input orders
+  key id : int
+  a : int?
+  b : int
+
+table result: each row of orders
+  where id < 4
+  sum   = a + b
+  less  = a - 1
+  times = -a * 3
+  half  = b / 2
+  rate  = a / b
+  hours = b / (60 * 60)
+  mixed = float(b) * 0.5
+----
+id int64  sum int64?  less int64?  times int64?  half float64  rate float64?  hours float64          mixed float64
+1         9           6            -21           1.0           3.5            0.0005555555555555556  1.0
+2         -7          -8           21            0.0           NULL           0.0                    0.0
+3         NULL        NULL         NULL          2.5           NULL           0.001388888888888889   2.5
+
+query
+SELECT id, a + b AS sum, a - 1 AS less, -a * 3 AS times, b / 2 AS half, a / nullif(b, 0) AS rate, b / (60 * 60) AS hours, b * 0.5::DOUBLE AS mixed
+FROM orders WHERE id < 4 ORDER BY id
+----
+id int64  sum int64  less int64  times int64  half float64  rate float64  hours float64          mixed float64
+1         9          6           -21          1.0           3.5           0.0005555555555555556  1.0
+2         -7         -8          21           0.0           NULL          0.0                    0.0
+3         NULL       NULL        NULL         2.5           NULL          0.001388888888888889   2.5
+
+# A result that does not fit is an error, and not a wrong number.
+program error Invalid
+input orders
+  a : int?
+
+table result: each row of orders
+  x = a + 1
+----
+integer overflow
+
+program error Invalid
+input orders
+  id : int
+
+table result: each row of orders
+  x = 9223372036854775807 * 2
+----
+integer overflow
+
+# Nobody asks for the number that does not fit.
+program
+input orders
+  key id : int
+  a : int?
+
+table all_of_them: each row of orders
+  next = a + 1
+
+table result: one group of all_of_them
+  rows = count()
+----
+rows int64
+4
+
+# The names of the table and of a column can be the same.
+program
+input orders
+  a : int?
+  b : int
+
+table result: one group of orders
+  orders = count()
+  most   = max(orders.b)
+----
+orders int64  most int64?
+4             5
+
+program error Invalid
+input orders
+  a : int?
+  b : int
+
+table result: each row of orders
+  x = a > float(b)
+----
+line 6, column 9: an int is compared with a float, and not every int is one
+    write `float(x)` for the one that is no float

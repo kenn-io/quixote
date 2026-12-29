@@ -7,14 +7,18 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "expression.h"
 #include "plan_work.h"
 #include "query.h"
+#include "scan.h"
 #include "stack_guard.h"
 
 namespace quixote::sancho {
@@ -35,7 +39,7 @@ struct Needs {
   std::vector<bool> columns, steps;
 };
 
-bool Aggregates(const Value& value) { return value.op == Op::Count || value.op == Op::Min || value.op == Op::Max; }
+bool Aggregates(const Value& value) { return value.op >= Op::Count && value.op <= Op::Max; }
 
 template <class F>
 void Walk(const Value& value, const F& visit) {
@@ -79,6 +83,7 @@ std::vector<Needs> FindNeeds(const Core& core) {
       if (own.columns[c]) read(table.columns[c].value);
     if (table.kind == TableCore::Kind::Groups)
       for (const auto key : table.keys) read(table.columns[key].value);
+    for (const auto& condition : table.where) read(condition);
     for (auto s = table.steps.size(); s-- > 0;) {
       if (!own.steps[s]) continue;
       if (const auto* value = std::get_if<ValuePtr>(&table.steps[s])) {
@@ -97,7 +102,8 @@ std::vector<Needs> FindNeeds(const Core& core) {
 
 class Planner {
  public:
-  Planner(sql::PlannerState& catalog, const Core& core) : catalog_(catalog), core_(core), needs_(FindNeeds(core)), done_(core.size()) {}
+  Planner(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core)
+      : catalog_(catalog), text_(text), core_(core), needs_(FindNeeds(core)), done_(core.size()) {}
 
   Query Run() {
     for (std::size_t t = 0; t < core_.size(); ++t) {
@@ -114,22 +120,23 @@ class Planner {
     Schema schema;
     for (std::size_t c = 0; c < names.size(); ++c) {
       columns.push_back(Col(names[c]));
-      schema.fields.push_back({table.columns[c].name, TypeOf(table.columns[c].type.kind), table.columns[c].type.optional, {}});
+      schema.fields.push_back({table.columns[c].name, TypeOf(table.columns[c].type), table.columns[c].type.optional, {}});
     }
     return detail::QueryAccess::WithSchema(query.Select(std::move(columns)), std::move(schema));
   }
 
  private:
-  static quixote::Type TypeOf(Kind kind) {
-    switch (kind) {
+  static quixote::Type TypeOf(const Type& type) {
+    switch (type.kind) {
       case Kind::Bool: return quixote::Type::Boolean;
       case Kind::Int: return quixote::Type::Int64;
       case Kind::Float: return quixote::Type::Float64;
       case Kind::Text: return quixote::Type::Utf8;
       case Kind::Instant: return quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
-      case Kind::Decimal: break;
+      case Kind::Decimal: return quixote::Type::Decimal128(type.precision, type.scale);
+      case Kind::Missing: break;
     }
-    throw EngineError(ErrorCode::Internal, "Sancho has planned a column of the type decimal");
+    throw EngineError(ErrorCode::Internal, "Sancho has planned a column of the type " + Name(type));
   }
 
   // A name that no other column has.
@@ -145,7 +152,12 @@ class Planner {
   static std::string OtherType(const quixote::Type& type, const Column& column) {
     if (column.type.kind == Kind::Float && type.integer_bits())
       return "not every number of 64 bits is a float: write `" + column.name + " : int`, and `float(" + column.name + ")` where a float is needed";
-    if (column.type.kind == Kind::Float && type.id() == TypeId::Decimal128) return "not every decimal is a float; in SQL, a view with `CAST(" + column.name + " AS DOUBLE)` rounds it";
+    if (type.id() == TypeId::Decimal128) {
+      const auto exact = "write `" + column.name + " : decimal(" + std::to_string(type.precision()) + ", " + std::to_string(type.scale()) + ")`";
+      return column.type.kind == Kind::Float ? "not every decimal is a float: " + exact + ", and `float(" + column.name + ")` where a float is needed" : exact;
+    }
+    if (column.type.kind == Kind::Decimal && type.integer_bits()) return "write `" + column.name + " : int`";
+    if (column.type.kind == Kind::Decimal && type.is_floating()) return "not every float is a decimal: write `" + column.name + " : float`";
     return {};
   }
 
@@ -159,16 +171,23 @@ class Planner {
       case Kind::Instant:
         if (type.id() != TypeId::Timestamp) return false;
         if (type.timezone().empty())
+          // Not a CAST: that has microseconds, and then a row can find another one that is only later.
           Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
-                 "if it is UTC, a view in SQL can say so: `CAST(" + column.name + " AS TIMESTAMP WITH TIME ZONE)`", ErrorCode::Type);
+                 "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
         return true;
-      case Kind::Decimal: break;
+      case Kind::Decimal: {
+        const auto before = column.type.precision - column.type.scale;
+        if (type.id() == TypeId::Decimal128) return type.scale() <= column.type.scale && type.precision() - type.scale() <= before;
+        const auto bits = type.integer_bits();
+        return bits && before >= (bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : type == quixote::Type::UInt64 ? 20 : 19);
+      }
+      case Kind::Missing: break;
     }
     return false;
   }
 
   Rows ReadInput(const TableCore& input, const Needs& needs) {
-    const auto found = sql::FindNamedTable(catalog_, input.name, {static_cast<uint32_t>(input.place.line), static_cast<uint32_t>(input.place.column)});
+    const auto found = sql::FindNamedTable(catalog_, input.name, text_.At(input.place.line, input.place.column));
     if (!found) Refuse(input.place, "there is no table '" + input.name + "'", "register it in the session, or give it with the call");
     const auto visible = [](const sql::ColumnRef& column) { return !column.hidden && !column.second_name; };
     std::vector<Expr> checks, columns;
@@ -192,18 +211,18 @@ class Planner {
       if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
-      if (at->unreadable) Refuse(column.place, *at->unreadable, {}, ErrorCode::NotImplemented);
+      if (at->unreadable) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
       if (!Fits(at->type, column, shown))
-        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), OtherType(at->type, column), ErrorCode::Type);
+        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;
       auto value = Col(at->physical);
-      if (at->nullable && !column.type.optional)
+      if (at->nullable && !column.type.optional && !detail::QueryAccess::HasNoNulls(found->query, at->physical))
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
-                                                                             needed[c] ? "" : "write `" + Name(column.type.kind) + "?`")));
+                                                                             needed[c] ? "" : "write `" + Name(column.type) + "?`")));
       if (column.type.kind == Kind::Int && at->type == quixote::Type::UInt64)
         checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
-      if (at->type != TypeOf(column.type.kind)) value = value.Cast(TypeOf(column.type.kind));
+      if (at->type != TypeOf(column.type)) value = value.Cast(TypeOf(column.type));
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));
     }
@@ -227,22 +246,19 @@ class Planner {
     const auto& source = *done_[table.source];
     Work work{table, source.query, source.names, std::vector<Names>(table.steps.size())};
     work.waits.resize(table.steps.size());
-    if (table.kind != TableCore::Kind::Rows) Group(work, needs);
-    for (std::size_t s = 0; s < table.steps.size(); ++s) {
-      if (!needs.steps[s]) continue;
-      if (const auto* value = std::get_if<ValuePtr>(&table.steps[s])) {
-        Settle(work, **value);
-        if (auto name = Plain(work, **value)) {
-          work.steps[s] = {std::move(*name)};
-          continue;
-        }
-        work.steps[s] = {Fresh()};
-        work.pending.push_back(Compile(work, **value).Alias(work.steps[s][0]));
-        work.waits[s] = true;
-      } else {
-        Join(work, std::get<Lookup>(table.steps[s]), work.steps[s]);
+    if (table.kind != TableCore::Kind::Rows) {
+      Group(work, needs);
+    } else {
+      // One after the other: rows that a condition drops compute nothing for the next one, and look up nothing.
+      for (const auto& condition : table.where) {
+        for (const auto s : StepsFor(*condition, work)) Take(work, s);
+        Settle(work, *condition);
+        Flush(work);
+        work.query = work.query.Filter(Compile(work, *condition));
       }
     }
+    for (std::size_t s = 0; s < table.steps.size(); ++s)
+      if (needs.steps[s] && work.steps[s].empty()) Take(work, s);
     Flush(work);
     Rows out{std::move(work.query), Names(table.columns.size())};
     std::vector<Expr> columns;
@@ -254,6 +270,47 @@ class Planner {
     }
     out.query = out.query.Select(OrOne(std::move(columns), Fresh()));
     return out;
+  }
+
+  // The steps that a condition needs and nobody has taken yet, in their order.
+  static std::set<std::size_t> StepsFor(const Value& condition, const Work& work) {
+    std::set<std::size_t> out;
+    std::vector<const Value*> left{&condition};
+    while (!left.empty()) {
+      const auto* root = left.back();
+      left.pop_back();
+      Walk(*root, [&](const Value& value) {
+        if ((value.op != Op::Own && value.op != Op::Found) || !work.steps[value.step].empty() || !out.insert(value.step).second) return;
+        const auto& step = work.table.steps[value.step];
+        if (const auto* own = std::get_if<ValuePtr>(&step)) left.push_back(own->get());
+        else for (const auto& key : std::get<Lookup>(step).keys) left.push_back(key.get());
+      });
+    }
+    return out;
+  }
+
+  static Expr Conditions(const Work& work, const TableCore& table) {
+    std::vector<Expr> all;
+    for (const auto& condition : table.where) all.push_back(Compile(work, *condition));
+    return sql::FoldBalanced(std::move(all), &Expr::And);
+  }
+
+  // Makes one step a column, or leaves it to the next query.
+  void Take(Work& work, std::size_t s) {
+    const auto& step = work.table.steps[s];
+    if (const auto* lookup = std::get_if<Lookup>(&step)) {
+      Join(work, *lookup, work.steps[s]);
+      return;
+    }
+    const auto& value = *std::get<ValuePtr>(step);
+    Settle(work, value);
+    if (auto name = Plain(work, value)) {
+      work.steps[s] = {std::move(*name)};
+      return;
+    }
+    work.steps[s] = {Fresh()};
+    work.pending.push_back(Compile(work, value).Alias(work.steps[s][0]));
+    work.waits[s] = true;
   }
 
   // Computes what waits, beside the columns that are there.
@@ -281,7 +338,11 @@ class Planner {
       case Op::Source: return work.source[value.index];
       case Op::Own: return work.steps[value.step][0];
       case Op::Found: return work.steps[value.step][value.index];
-      case Op::Count: case Op::Min: case Op::Max:
+      case Op::Sum:
+        // The engine has no sum of nothing, and here that is 0.
+        if (value.parts[0]->type.optional || work.table.kind == TableCore::Kind::OneGroup) return {};
+        [[fallthrough]];
+      case Op::Count: case Op::Mean: case Op::Min: case Op::Max:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
         return {};
       default: return {};
@@ -324,6 +385,7 @@ class Planner {
       keys.push_back(Col(members[column]).Alias(work.source[column]));
     }
     const Work inside{work.table, work.query, members, {}};
+    if (!work.table.where.empty()) work.query = work.query.Filter(Conditions(inside, work.table));
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
       Walk(*std::get<ValuePtr>(work.table.steps[s]), [&](const Value& value) {
@@ -334,43 +396,104 @@ class Planner {
           return;
         }
         const auto of = Compile(inside, *value.parts[0]);
-        aggregates.push_back((value.op == Op::Count ? of.Count() : value.op == Op::Min ? of.Min() : of.Max()).Alias(name));
+        aggregates.push_back((value.op == Op::Count ? of.Count() : value.op == Op::Sum ? of.Sum() : value.op == Op::Mean ? of.Avg() :
+                              value.op == Op::Min ? of.Min() : of.Max()).Alias(name));
       });
     }
     if (aggregates.empty()) aggregates.push_back(CountRows().Alias(Fresh()));
     work.query = work.query.GroupBy(std::move(keys), std::move(aggregates));
   }
 
+  static bool Known(const Value& value) { return value.op == Op::Literal || value.op == Op::Given; }
+
   static Expr Compile(const Work& work, const Value& value) {
     detail::CheckStack();
     if (const auto name = Plain(work, value)) return Col(*name);
     const auto part = [&](std::size_t i) { return Compile(work, *value.parts[i]); };
+    // An int beside a decimal is one as well.
+    const auto side = [&](std::size_t i) {
+      const auto& of = *value.parts[i];
+      if (value.type.kind != Kind::Decimal || of.type.kind != Kind::Int) return part(i);
+      return Known(of) ? LitDecimal(of.text) : part(i).Cast(quixote::Type::Decimal128(19, 0));
+    };
     switch (value.op) {
-      case Op::Literal: return Constant(value);
+      case Op::Literal: case Op::Given: return Constant(value);
       case Op::ToFloat: return part(0).Cast(quixote::Type::Float64);
+      case Op::ToDecimal: return part(0).Cast(TypeOf(value.type));
       case Op::Minus: return part(0).Negate();
-      case Op::Add: return part(0).Add(part(1));
-      case Op::Subtract: return part(0).Subtract(part(1));
-      case Op::Multiply: return part(0).Multiply(part(1));
+      case Op::Add: return Exact(side(0).Add(side(1)), value.type);
+      case Op::Subtract: return Exact(side(0).Subtract(side(1)), value.type);
+      case Op::Multiply: return Exact(side(0).Multiply(side(1)), value.type);
+      case Op::Divide: {
+        const auto &a = *value.parts[0], &b = *value.parts[1];
+        const auto unit = std::max(a.type.scale, b.type.scale);
+        const auto divisor = InUnits(part(1), b.type, unit);
+        // Only a divisor that is written out is never 0.
+        return InUnits(part(0), a.type, unit).Divide(b.op == Op::Literal && NearestFloat(b.text) != 0 ? divisor : NullIf(divisor, Lit(0.0)));
+      }
+      case Op::Equal: return part(0).Equal(part(1));
+      case Op::NotEqual: return part(0).NotEqual(part(1));
+      case Op::Less: return part(0).Less(part(1));
+      case Op::LessEqual: return part(0).LessEqual(part(1));
+      case Op::Greater: return part(0).Greater(part(1));
+      case Op::GreaterEqual: return part(0).GreaterEqual(part(1));
+      case Op::Like: return part(0).Like(part(1));
+      case Op::Same: return detail::ExprAccess::IsDistinctFrom(part(0), part(1), true);
+      case Op::In: {
+        const auto kind = value.parts[0]->type.kind;
+        const std::span members(value.parts.begin() + 1, value.parts.end());
+        // The engine can look for what is written out in the dictionaries and bounds of a file.
+        if ((kind == Kind::Int || kind == Kind::Text) && std::ranges::all_of(members, [](const auto& m) { return Known(*m) || m->op == Op::Missing; })) {
+          std::vector<InValue> list;
+          for (const auto& m : members) list.push_back(m->op == Op::Missing ? InValue(std::monostate{}) : kind == Kind::Int ? InValue(WholeNumber(m->text)) : InValue(m->text));
+          return part(0).IsIn(std::move(list));
+        }
+        std::vector<Expr> others;
+        for (std::size_t i = 1; i < value.parts.size(); ++i) others.push_back(part(i));
+        return detail::ExprAccess::InExprs(part(0), std::move(others));
+      }
+      case Op::IsMissing: return part(0).IsNull();
+      case Op::Not: return part(0).Not();
+      case Op::And: return part(0).And(part(1));
+      case Op::Or: return part(0).Or(part(1));
+      case Op::If: return IfElse(part(0), part(1), part(2));
+      case Op::Otherwise: return Coalesce({part(0), part(1)});
+      case Op::Sum: return Coalesce({Col(work.aggregates.at(&value)), Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+      case Op::Missing: return LitNull(TypeOf(value.type));
       default: throw EngineError(ErrorCode::Internal, "Sancho has planned a value before what it reads");
     }
+  }
+
+  // The engine gives the sum or product of two decimals no more digits than it can need. Here it always has 38.
+  static Expr Exact(Expr value, const Type& type) { return type.kind == Kind::Decimal ? value.Cast(TypeOf(type)) : value; }
+
+  // A number as so many units of 10^-scale, as a float. So 0.3 / 0.1 is 3 / 1. The float next to 0.3 is not quite that, but ten times it
+  // is next to 3. That holds below 2^51. Above, the last digits of a quotient can differ, and no number is too large.
+  static Expr InUnits(Expr value, const Type& type, int scale) {
+    if (type.kind != Kind::Float) value = value.Cast(quixote::Type::Float64);
+    return scale ? value.Multiply(Lit(NearestFloat("1e" + std::to_string(scale)))).Round() : value;
+  }
+
+  static int64_t WholeNumber(const std::string& text) {
+    int64_t number = 0;
+    std::from_chars(text.data(), text.data() + text.size(), number);
+    return number;
   }
 
   static Expr Constant(const Value& value) {
     switch (value.type.kind) {
       case Kind::Bool: return Lit(value.text == "true");
-      case Kind::Int: {
-        int64_t number = 0;
-        std::from_chars(value.text.data(), value.text.data() + value.text.size(), number);
-        return Lit(number);
-      }
+      case Kind::Int: return Lit(WholeNumber(value.text));
+      case Kind::Decimal: return LitDecimal(value.text).Cast(TypeOf(value.type));
       case Kind::Float: return Lit(NearestFloat(value.text));
       case Kind::Text: return LitUtf8(value.text);
+      case Kind::Instant: return LitTicks(WholeNumber(value.text), TypeOf(value.type));
       default: throw EngineError(ErrorCode::Internal, "Sancho has planned a literal of the type " + Name(value.type.kind));
     }
   }
 
   sql::PlannerState& catalog_;
+  const sql::SqlText& text_;
   const Core& core_;
   const std::vector<Needs> needs_;
   std::vector<std::optional<Rows>> done_;
@@ -378,5 +501,5 @@ class Planner {
 };
 }  // namespace
 
-Query Plan(sql::PlannerState& catalog, const Core& core) { return Planner(catalog, core).Run(); }
+Query Plan(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core) { return Planner(catalog, text, core).Run(); }
 }  // namespace quixote::sancho

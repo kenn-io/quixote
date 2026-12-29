@@ -64,9 +64,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
-  // For a column of a file whose type Quixote does not have: the error for a query that needs it. A name stands for it
+  // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
-  std::shared_ptr<const std::string> unreadable;
+  std::shared_ptr<const detail::UnreadColumn> unreadable;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -257,40 +257,25 @@ struct OuterContext {
 
 struct PlannedSelect;
 
-// SQL with its syntax tree, which points into this text. A short string holds its characters itself,
-// so this must stay where it is.
-struct ParsedText {
-  ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
-      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
-  // The query of a view.
-  ParsedText(std::string text, HostAggregateNames host_aggregates, std::string name)
-      : sql(std::move(text)), view(std::make_shared<const ViewText>(std::move(name))),
-        statement(ParseStatement(sql, std::move(host_aggregates), nullptr, view.get())) {}
-  ParsedText(const ParsedText&) = delete;
-  ParsedText& operator=(const ParsedText&) = delete;
-  const std::string sql;
-  const std::shared_ptr<const ViewText> view;
-  const StatementAst statement;
-};
-
 // What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
-  // `text_size` is that of the statement, for the limit on the work of planning. `time_us` is its time, or now.
-  StatementState(const detail::ActiveStatement& active, size_t text_size, std::optional<int64_t> time_us = {});
-  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog)
-      : StatementState(active, text_size, std::move(catalog), {}) {}
+  // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
+  // For a text in another language that is planned as a whole.
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
-  const size_t text_size;
+  const size_t text_size;  // for the limit on the work of planning
   // What the places of errors point to. The queries hold it, so it can outlive the planning.
   const std::shared_ptr<detail::SourceTexts> texts = std::make_shared<detail::SourceTexts>();
-  const StatementText& text;
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
@@ -316,9 +301,8 @@ struct StatementState {
   std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
-  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
-                 std::optional<int64_t> time_us);
-  static const StatementText& AddText(detail::SourceTexts& texts);
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
+                 detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
   const detail::TextScope text_scope_{&texts};
   const bool given_time_;
   detail::StatementReads own_reads_;
@@ -377,13 +361,13 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedText>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   // What a subquery has failed to read of the queries around it, set before the error says so. Whoever goes on after such
   // an error puts back what was here before.
   struct FailedReads {
-    using Places = std::set<std::pair<size_t, size_t>>;
+    using Places = std::set<size_t>;  // offsets
     bool outer = false;                    // a column that is out of reach
     const SelectAst* plan_again = nullptr;  // the SELECT to plan once more, now that there is a new entry below
     Places aggregates;  // where the SELECTs begin whose subqueries read their aggregates or computed group keys
@@ -541,11 +525,10 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
                       size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
-// `unread` are columns that the files behind `q` have besides. They get their places among the others.
+// The columns of UnreadOf(q) get their places among the others.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names = nullptr,
-                    const std::vector<detail::UnreadColumn>* unread = nullptr);
+                    const std::vector<std::string>* override_names = nullptr);
 // Whoever computes a column without BindExpr has to ask this first. Otherwise the query fails only when it runs.
 void RequireReadable(const ColumnRef& column, Position pos);
 

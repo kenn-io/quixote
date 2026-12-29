@@ -174,3 +174,75 @@ buy boolean?
 false
 true
 NULL
+
+# A sum of nothing is 0, and a mean of nothing is missing.
+program
+input trades
+  sym : text?
+  price : float
+  size : int?
+
+table result: each group of trades by sym
+  total  = sum(size)
+  paid   = sum(price * 2)
+  middle = mean(size)
+  small  = sum(size if (size < 3) otherwise false else 0) - 1
+----
+sym utf8?  total int64  paid float64  middle float64?  small int64
+A          3            43.0          1.5              2
+B          8            nan           4.0              -1
+NULL       7            6.0           7.0              -1
+
+query
+SELECT sym, coalesce(sum(size), 0)::BIGINT AS total, sum(price * 2) AS paid, avg(size) AS middle, coalesce(sum(CASE WHEN size < 3 THEN size ELSE 0 END), 0)::BIGINT - 1 AS small
+FROM trades GROUP BY sym ORDER BY sym NULLS LAST
+----
+sym utf8  total int64  paid float64  middle float64  small int64
+A         3            43.0          1.5             2
+B         8            nan           4.0             -1
+NULL      7            6.0           7.0             -1
+
+program
+input trades
+  price : float
+  size : int?
+
+table result: one group of trades where size > 100
+  total  = sum(size)
+  paid   = sum(price)
+  middle = mean(price)
+----
+total int64  paid float64  middle float64?
+0            0.0           NULL
+
+# A mean of whole numbers adds them exactly, also if a float cannot hold each of them.
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740993::BIGINT), (-9007199254740992)) AS t(size)
+
+program
+input large
+  size : int
+
+table result: one group of large
+  middle = mean(size)
+----
+middle float64?
+0.5
+
+program error Invalid
+input trades
+  size : int?
+
+table result: one group of trades
+  total = sum(size * 9223372036854775807)
+----
+overflow
+
+program error Invalid
+input trades
+  sym : text?
+
+table result: one group of trades
+  total = sum(sym)
+----
+line 5, column 15: `sum` is for numbers, and this is text
