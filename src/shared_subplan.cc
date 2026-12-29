@@ -728,6 +728,7 @@ const HostFunction* HostFunctionIn(const QueryData& step) {
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
+  output->texts = data.texts;
   auto [root, producers] = BuildPlan(data, collect, contexts);
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);

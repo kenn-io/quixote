@@ -39,6 +39,7 @@ struct WindowFunction {
   bool by_row = false;
   bool ignore_nulls = false;
   std::shared_ptr<const Decay> decay{};
+  Place place{};
 };
 // Whether the function reads the column `by`. As a window function, FirstKept is arg_min or arg_max.
 bool HasSecondColumn(Op op);

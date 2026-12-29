@@ -463,6 +463,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     out->row_limit = stage.row_limit;
     out->row_offset = stage.row_offset;
     out->single_row = stage.single_row;
+    out->single_row_place = stage.single_row_place;
     out->values.reserve(cols.size());
     for (size_t new_i = 0; new_i < cols.size(); ++new_i) {
       auto copy = std::make_shared<BoundExpr>(*stage.values[cols[new_i]]);

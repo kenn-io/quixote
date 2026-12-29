@@ -882,6 +882,18 @@ to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCod
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
 
+An error of a SQL statement names a place in it. If a value fails while the query
+runs, such as a text that is not a number, that is the expression that failed:
+
+```text
+SQL error at line 3, column 14: invalid cast: a string cannot be converted to int32
+```
+
+For an operator such as `+` it is the operator itself, and for `x::INTEGER` the type. In a
+view the error says `of view 'v'` and counts from the start of the view's query. If a
+statement reads a query that another `session.sql()` made, and the value fails in there,
+the error says `of the statement behind 'a'`, with the name that the statement reads it by.
+
 An error about a file is the one that Python's own `open` raises, such as
 `FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.
 `errno` says what is wrong, and `filename` is the path that you passed. If a file goes away

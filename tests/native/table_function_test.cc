@@ -323,7 +323,7 @@ void ArgumentsBecomeValues() {
   }
   CHECK(value("f64", "CAST(9007199254740993 AS DOUBLE)") == "9007199254740992.0" && value("dec", "CAST('0.125' AS DECIMAL(5, 2))") == "0.13");
   // An argument that cannot be computed.
-  FAILS_WITH("table function 'acme_i64': invalid integer division", f.session.Sql("SELECT 1 FROM acme_i64(1 // 0)"));
+  FAILS_WITH("line 1, column 26: invalid integer division", f.session.Sql("SELECT 1 FROM acme_i64(1 // 0)"));
   FAILS_WITH("line 1, column 24", f.session.Sql("SELECT 1 FROM acme_i64(CAST('a' AS BIGINT))"));
   // Or that takes much memory, which the runtime does not see while a statement is planned.
   Session large(f.runtime, 64 << 20);

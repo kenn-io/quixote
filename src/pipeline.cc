@@ -1521,7 +1521,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!reduced) {
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
                                          output_->filter_op);
-        if (!plan_->predicates.empty()) selection = selected;
+        // Without a list for a batch that keeps every row, the loops over its values are quicker.
+        if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
       }
     }
     if (output_->op) {
@@ -5202,7 +5203,7 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
         if (!rows) continue;
         if (state->seen + rows > 1) {
           state->row.reset();
-          throw EngineError(ErrorCode::Invalid, "scalar subquery returned more than one row");
+          ThrowAt(plan->single_row_place, ErrorCode::Invalid, "scalar subquery returned more than one row");
         }
         state->seen = 1;
         const auto budget = query.budget();
