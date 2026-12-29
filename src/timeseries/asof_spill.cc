@@ -32,7 +32,7 @@ AsofSpill::AsofSpill(std::shared_ptr<BudgetResource> resource, std::shared_ptr<Q
                      size_t contexts, SortStepRows steps, bool ordered)
     : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan), match_(*plan.asof), keys_(plan.left_keys.size()),
       rows_(InnerChannel()), sorted_(InnerChannel()), matched_(InnerChannel()), ordered_(InnerChannel()),
-      batch_bytes_(std::min<uint64_t>(budget_->state()->limit / 16 / contexts, 1 << 20)), changed_(resource_.get()), times_(resource_.get()) {
+      batch_bytes_(std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts, 16 << 10, 1 << 20)), changed_(resource_.get()), times_(resource_.get()) {
   const auto &left = plan.left.plan->schema, &right = plan.right.plan->schema;
   const auto add = [&](Field field, size_t from_left, size_t from_right) {
     field.name = "c" + std::to_string(rows_schema_.fields.size());

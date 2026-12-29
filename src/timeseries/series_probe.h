@@ -46,6 +46,10 @@ class SeriesProbe {
     explicit Local(std::pmr::memory_resource* resource) : lookup(resource) {}
     virtual ~Local() = default;
     SeriesIndex::Lookup lookup;
+    // The range at hand, or what is left of it.
+    std::optional<Batch> left;
+    uint64_t begin = 0, ordinal = 0;
+    size_t count = 0;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
   // Null if this kind of join has to have its index in memory.
@@ -57,7 +61,7 @@ class SeriesProbe {
   virtual void Prepared() {}
   // Frees what Prepare() made, once every result is out.
   virtual void Release() {}
-  // The output rows of a range. Runs on several contexts at the same time.
+  // The output rows of a range, or of its first rows. Runs on several contexts at the same time.
   virtual Batch Compute(const Range& range, Local& local, const QueryState& query) const = 0;
 
   // Calls visit(first, count, series) for each stretch of rows with equal keys. The series is
@@ -117,7 +121,11 @@ class SeriesProbe {
   uint64_t position_ = 0;
   uint64_t assigned_ = 0, published_ = 0;
   std::pmr::vector<std::shared_ptr<Local>> locals_;
-  std::pmr::vector<std::optional<Batch>> window_;  // Results by the number of their range.
+  struct Result {
+    std::optional<Batch> batch;
+    bool last = false;  // Whether nothing of the range is left.
+  };
+  std::pmr::vector<Result> window_;  // Results by the number of their range.
   bool waiting_ = false;
 };
 

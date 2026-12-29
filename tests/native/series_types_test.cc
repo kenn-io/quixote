@@ -287,7 +287,9 @@ void NarrowDecimalsDoNotStay() {
     if (!limited) {
       std::string columns;
       for (int c = 0; c < 40; ++c) columns += ", (i * " + std::to_string(c) + " * 0.01)::DECIMAL(9, 2) AS d" + std::to_string(c);
-      WriteParquet(session.Sql("SELECT i AS t" + columns + " FROM range(2400) AS r(i)"), (folder / "r.parquet").string(), {.row_group_rows = 80, .page_rows = 80});
+      const auto rows = session.Sql("SELECT i AS t" + columns + " FROM range(2400) AS r(i)");
+      WriteParquet(rows, (folder / "r.parquet").string(), {.row_group_rows = 80, .page_rows = 80});
+      WriteParquet(rows, (folder / "one.parquet").string(), {.row_group_rows = 2400, .page_rows = 2400});
     }
   }
   for (const bool limited : {false, true}) {
@@ -300,6 +302,16 @@ void NarrowDecimalsDoNotStay() {
     peaks[limited] = runtime->stats().peak_working_bytes;
   }
   CHECK(peaks[0] <= peaks[1] + peaks[1] / 20);
+  // With memory for the narrow ones only, the join goes to disk, also if it runs out of memory inside of a batch.
+  for (const bool limited : {false, true})
+    for (const auto& [file, kib] : {std::pair<std::string, uint64_t>{"r", 1600}, {"r", 1200}, {"r", 800}, {"one", 2200}, {"one", 1900}}) {
+      const auto runtime = MakeTestRuntime({1, 1, 64 << 20, folder});
+      Session session(runtime, kib << 10);
+      const auto right = ScanParquet(session, (folder / (file + ".parquet")).string());
+      const auto rows = Rows(session.Sql("SELECT 2399 AS t").AsofJoin(limited ? right.Limit(10'000) : right, {}, {}, "t", "t"));
+      CHECK(rows.size() == 1 && rows[0].ends_with(" | " + std::to_string(2399 * 38) + " | " + std::to_string(2399 * 39)));
+      CHECK(runtime->stats().total_spilled_bytes);
+    }
   std::filesystem::remove_all(folder);
 }
 #endif

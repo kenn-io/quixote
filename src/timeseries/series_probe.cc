@@ -56,7 +56,8 @@ bool SeriesProbe::Spill(QueryState& query, bool ordered) {
   auto spill = MakeSpill(ordered);
   if (!spill) return false;
   for (const auto& batch : index_->batches()) spill->Add(0, batch);
-  for (auto& [place, batch] : arrived_) spill->Add(place, std::move(*batch));
+  for (auto& [place, batch] : arrived_)
+    if (batch) spill->Add(place, std::move(*batch));
   arrived_.clear();
   index_.reset();
   spill_ = std::move(spill);
@@ -84,15 +85,16 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       if (!batch) break;
       any = true;
       if (output.op) output.op->BuildInput(batch->num_rows());
-      if (right.ordered_output) index_->Append(budget_, std::move(*batch));
-      else arrived_.emplace_back(place, std::move(*batch));
-      if (ShortOfMemory() && Spill(query, right.ordered_output)) return InvokeResult::Ready;
+      if (right.ordered_output) TryIndex([&] { index_->Append(budget_, *batch); });
+      if (!right.ordered_output || failed_) arrived_.emplace_back(place, std::move(*batch));
+      if ((failed_ || ShortOfMemory()) && Spill(query, right.ordered_output)) return InvokeResult::Ready;
     }
     if (finished && !arrived_.empty()) {
       std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
       for (auto& [place, batch] : arrived_) {
-        index_->Append(budget_, *batch);
-        batch.reset();  // The index may have made a wider copy.
+        TryIndex([&] { index_->Append(budget_, *batch); });
+        if (!failed_) batch.reset();  // The index may have made a wider copy.
+        if ((failed_ || ShortOfMemory()) && Spill(query, true)) return InvokeResult::Ready;
       }
       arrived_.clear();
     }
@@ -137,11 +139,11 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     return result;
   };
   // The window holds each range from the first that is not published to the last that a context took.
-  if (assigned_ - published_ == window_.size()) {
+  if (local->left ? window_[local->ordinal % window_.size()].batch.has_value() : assigned_ - published_ == window_.size()) {
     waiting_ = true;
     return leave(InvokeResult::OutputBlocked);
   }
-  while (!current_) {
+  while (!local->left && !current_) {
     bool finished;
     {
       std::lock_guard in(left.mutex);
@@ -153,24 +155,31 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     position_ = 0;
     if (!current_->num_rows()) current_.reset();
   }
-  std::optional<Batch> batch = current_;
-  const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
-  const auto ordinal = assigned_++;
-  position_ += range.count;
-  if (position_ == current_->num_rows()) current_.reset();
+  if (!local->left) {
+    local->left = current_;
+    local->begin = position_;
+    local->count = std::min<uint64_t>(probe_rows_, current_->num_rows() - position_);
+    local->ordinal = assigned_++;
+    position_ += local->count;
+    if (position_ == current_->num_rows()) current_.reset();
+  }
   lock.unlock();
   if (wake || consumed) query.Wake();
 
-  std::optional<Batch> result;
+  Result result;
   {
     ProfileScope phase(output.op, "SeriesJoin.Probe", ProfilePhase::Probe);
-    if (output.op) phase.rows = range.count;
-    result = Compute(range, *local, query);
+    result.batch = Compute({*local->left, local->begin, local->count}, *local, query);
+    const auto rows = result.batch->num_rows();
+    if (output.op) phase.rows = rows;
+    local->begin += rows;
+    local->count -= rows;
+    result.last = !local->count;
   }
-  batch.reset();
+  if (result.last) local->left.reset();
 
   lock.lock();
-  window_[ordinal % window_.size()] = std::move(result);
+  window_[local->ordinal % window_.size()] = std::move(result);
   wake = Publish(output);
   // Whoever publishes the last range lets a context see that there is nothing left to do.
   if (!current_ && assigned_ == published_) wake = true;
@@ -181,10 +190,10 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
 // Called with the lock held. Hands on the results that are next in order, as far as there is room.
 // Returns whether contexts that wait for a place in the window should look again.
 bool SeriesProbe::Publish(OutputState& output) {
-  const auto before = published_;
+  bool any = false;
   std::lock_guard out(output.mutex);
   while (published_ != assigned_) {
-    auto& batch = window_[published_ % window_.size()];
+    auto& [batch, last] = window_[published_ % window_.size()];
     if (!batch) break;
     if (output.Full()) {
       output.BlockProducer();
@@ -194,9 +203,11 @@ bool SeriesProbe::Publish(OutputState& output) {
     output.PushBatch(std::move(*batch));
     batch.reset();
     output.Notify();
-    ++published_;
+    any = true;
+    // Otherwise the context that has the rest of the range goes on with it.
+    if (last) ++published_;
   }
-  return published_ != before && std::exchange(waiting_, false);
+  return any && std::exchange(waiting_, false);
 }
 
 // Called with the lock held, when every range is published.
