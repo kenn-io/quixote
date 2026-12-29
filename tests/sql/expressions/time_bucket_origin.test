@@ -52,6 +52,24 @@ FROM (SELECT t, time_bucket(INTERVAL 100 MINUTE, t, TIMESTAMP '2021-05-05 00:07'
 n int64  good int64  buckets int64
 7754     7754        1009
 
+# Nothing is cut off an origin in nanoseconds. DuckDB counts it in microseconds, and needs a timestamp for a DATE.
+skipif duckdb
+query
+SELECT time_bucket(INTERVAL 1 MICROSECOND, t, TIMESTAMP_NS '2024-01-01 00:00:00.000000007') AS micro, time_bucket(INTERVAL 1 DAY, t, TIMESTAMP_NS '2030-01-01 00:00:00.000000007') AS day, time_bucket(INTERVAL 1 MONTH, t, TIMESTAMP_NS '2030-01-01 00:00:00.000000007') AS month,
+  time_bucket(INTERVAL 7 DAY, DATE '2024-07-03', DATE '400000-01-01') AS far
+FROM (VALUES (TIMESTAMP_NS '2024-07-03 00:00:00.000000006'), (TIMESTAMP_NS '2024-07-03 00:00:00.000000007')) AS v(t) ORDER BY t
+----
+micro timestamp(ns)            day timestamp(ns)              month timestamp(ns)  far date32
+2024-07-02 23:59:59.999999007  2024-07-02 00:00:00.000000007  2024-07-01 00:00:00  2024-06-29
+2024-07-03 00:00:00.000000007  2024-07-03 00:00:00.000000007  2024-07-01 00:00:00  2024-06-29
+
+# DuckDB counts it in microseconds.
+skipif duckdb
+statement error NotImplemented
+SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMP '2024-07-03', TIMESTAMP_NS '2024-01-01 00:00:00.000000007')
+----
+time_bucket with an origin in nanoseconds requires a timestamp in nanoseconds, got timestamp(us)
+
 # DuckDB takes it from a column.
 skipif duckdb
 statement error NotImplemented

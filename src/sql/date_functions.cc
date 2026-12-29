@@ -302,7 +302,8 @@ class DateFunctionBinder {
   }
 
   // The buckets of `value - offset`, put back by the offset. A date is a timestamp in between if it has to be, and a date again.
-  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, IntervalValue offset) {
+  // `nanos` are a part of the offset that only values in nanoseconds can have.
+  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, IntervalValue offset, int64_t nanos = 0) {
     const __int128 months = width.months, micros = width.days * kDay + width.micros;
     if (months && micros) Fail(ast_.args[0].pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
     if (micros > 0 && !offset.months) {  // Whole buckets change nothing, and could lead out of the range.
@@ -325,8 +326,13 @@ class DateFunctionBinder {
       add(value, part == 1'000'000 ? "second" : part == 1000 ? "millisecond" : "microsecond", sign * offset.micros / part);
       if (!value.type.is_date() && offset.micros) value.type = TypeAfter(value.type, part);
     };
+    const auto move_nanos = [&](BoundVal& value, int sign) {
+      if (nanos) value.expr = value.expr.Cast(Type::Int64).Add(Lit(sign * nanos)).Cast(value.type);
+    };
     move(v, -1);
+    move_nanos(v, -1);
     auto start = Bucket(std::move(v), months, micros);
+    move_nanos(start, 1);
     move(start, 1);
     return of_day ? Value(SqlCast(std::move(start.expr), start.type, type, ast_.pos), type) : start;
   }
@@ -349,22 +355,30 @@ class DateFunctionBinder {
     if (!IsTemporal(origin.type)) Fail(pos, "time_bucket takes an origin, an offset or the name of a time zone, not " + origin.type.ToString(), ErrorCode::Type);
     // A date with a timestamp as the origin gives timestamps, as in DuckDB.
     if (v.type.is_date() && !origin.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
-    const auto from = origin.type.is_date() ? SqlCast(AsDate(origin), Type::Date32, Type::TimestampUs(), pos) : SqlCast(origin.expr, origin.type, Type::TimestampUs(), pos);
     if (origin.has_param && st_.inferred_params && st_.params.empty()) return Value(LitNull(v.type), v.type);
     if (!IsStandaloneExpr(ast_.args[2], true)) Fail(pos, "time_bucket requires a constant origin", ErrorCode::NotImplemented);
-    const auto constant = FoldConstant(st_.session, from, Type::TimestampUs());
+    // In its own unit, so that nothing is cut off, and from there in 128 bits.
+    const bool day = origin.type.is_date();
+    const auto constant = FoldConstant(st_.session, day ? AsDate(origin) : origin.expr, day ? Type(Type::Date32) : origin.type);
     if (!constant || ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
-    const auto& node = detail::ExprAccess::Get(*constant);
+    constexpr __int128 kNanos = 1'000'000'000, kDayNanos = 86'400 * kNanos;
+    const auto at = detail::ExprAccess::Get(*constant).value * (day ? kDayNanos : kNanos / detail::TicksPerSecond(origin.type.unit()));
     const auto width = ReadInterval(ast_.args[0], fn_);
+    const __int128 length = (width.days * kDay + width.micros) * 1000;
     IntervalValue offset;
+    int64_t nanos = 0;
     if (width.months > 0) {
-      const auto date = detail::GregorianDate(detail::FloorQuotient(node.value, kDay));
+      const auto date = detail::GregorianDate(static_cast<int64_t>((at - Modulo(at, kDayNanos)) / kDayNanos));
       offset.months = Modulo(__int128{date.year} * 12 + date.month - 1 - 24000, width.months);
       v.expr = v.expr.DateTrunc("month");  // So that no day is cut off where a month is shorter.
-    } else {
-      offset.micros = node.value - detail::DaysFromCivil(int64_t{2000}, 1, 3) * __int128{kDay};
+    } else if (length > 0) {
+      const auto shift = Modulo(at - detail::DaysFromCivil(int64_t{2000}, 1, 3) * kDayNanos, length);
+      offset.micros = shift / 1000;
+      nanos = static_cast<int64_t>(shift % 1000);
+      if (nanos && (v.type.is_date() || v.type.unit() != TimeUnit::Nano))
+        Fail(pos, "time_bucket with an origin in nanoseconds requires a timestamp in nanoseconds, got " + v.type.ToString(), ErrorCode::NotImplemented);
     }
-    return BucketWithOffset(std::move(v), width, offset);
+    return BucketWithOffset(std::move(v), width, offset, nanos);
   }
 
   static __int128 Modulo(__int128 value, __int128 by) { return (value % by + by) % by; }
