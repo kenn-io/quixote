@@ -332,7 +332,7 @@ class RadixGroupState {
   const RadixGroupLayout& layout() const { return layout_; }
   size_t queued_bytes() const { return queued_bytes_.load(std::memory_order_relaxed); }
 
-  // No context can begin to read another part of the input. Some still read their last one, which can be a whole row group.
+  // No context can begin to read another part of the input, and few of them still read their last one.
   void InputEnds() { input_ends_.store(true, std::memory_order_relaxed); }
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();

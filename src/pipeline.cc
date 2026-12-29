@@ -1024,6 +1024,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return census_->ManyGroups(input_rows_, groups_.size());
   }
 
+  // Whether at most a quarter of the contexts still reads a scan, each a part of it that can be a whole row group. While
+  // more of them read, they can group what is queued as well as all contexts could later, and rows that wait take memory.
+  bool FewStillRead() const { return (locals_.size() - finished_inputs_) * 4 <= locals_.size(); }
+
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
   template<bool spillable>
@@ -1388,8 +1392,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (!active_ && spillable && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
-            if (radix_) radix_->InputEnds();
             if (++finished_inputs_ == locals_.size()) eof_ = true;
+            if (radix_ && FewStillRead()) radix_->InputEnds();
           }
           if (eof_ && !active_) wake_all = true;
           if (!wake_all && ordered_waiting_ && !plan_->aggregate) {
@@ -1746,7 +1750,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
             if (rows_wait) radix_->Defer();
-            if (finished_inputs_) radix_->InputEnds();
+            if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);
           }
         }
