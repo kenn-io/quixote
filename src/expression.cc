@@ -3330,9 +3330,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
     const bool extreme_row = node.op == Op::FirstKept && node.value == 2 && node.fields.size() == 1;
-    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op)) || node.otherwise))
-      throw EngineError(ErrorCode::NotImplemented,
-                        "quantiles and aggregates that order their rows are not supported as window functions");
+    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op) && !IsQuantile(node.op)) || node.otherwise))
+      throw EngineError(ErrorCode::NotImplemented, "aggregates that order their rows are not supported as window functions");
+    if (IsQuantile(node.op) && node.value & QuantileFlags::kDistinct)
+      throw EngineError(ErrorCode::NotImplemented, "quantiles of distinct values are not supported as window functions");
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
@@ -3380,6 +3381,8 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         base.op = BaseAggregateOp(node.op);
         if (IsDistinctAggregate(node.op) && value.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
+        if (IsQuantile(node.op) && value.field.type.is_nested())
+          throw EngineError(ErrorCode::NotImplemented, "quantiles of lists, structs and maps are not supported as window functions");
         if (base.op == Op::Sum && value.field.type == Type::Boolean) {
           field.type = Type::Int64;
           field.nullable = true;
@@ -3389,6 +3392,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
           fn.aggregate = std::move(aggregate.expr);
+        }
+        if (IsQuantile(node.op)) {
+          fn.op = fn.aggregate->op;  // The median of a type without a midpoint is a discrete one.
+          field.nullable = true;
         }
         if (HasSecondColumn(node.op)) {
           fn.by = WindowValueColumn(projected, Bind(extreme_row ? *node.fields[0].second : *node.right, source, false));

@@ -2,6 +2,8 @@
 #include "window_frame.h"
 #include "collected.h"
 #include "nested.h"
+#include "quantile.h"
+#include "sort.h"
 #include "temporal.h"
 
 #include <algorithm>
@@ -1202,15 +1204,64 @@ struct TextKey {
   auto operator<=>(const TextKey&) const = default;
 };
 
-// Aggregates over the different values in a frame. The partition's values are numbered
-// once, and a count for each number tells when the first of its rows enters the frame
-// and when the last one leaves it.
+// Numbers the values of the prepared rows in the order of their keys. Equal ones have the same number.
+template <class Key>
+class ValueNumbers {
+ public:
+  static constexpr uint32_t kNull = UINT32_MAX;
+  struct Entry {
+    Key key;
+    size_t row;
+  };
+  explicit ValueNumbers(std::pmr::memory_resource* resource) : entries_(resource), ids_(resource) {}
+
+  uint32_t operator[](size_t row) const { return ids_[row - base_]; }
+  // Returns how many different values there are. key_at(row) gives the key of a row that has a value.
+  template <class KeyAt>
+  size_t Assign(RowRange rows, ColumnCursor& column, const Interrupt& interrupt, KeyAt key_at) {
+    const auto count = rows.end - rows.begin;
+    if (count >= kNull) throw EngineError(ErrorCode::ResourceLimit, "too many rows in a partition for DISTINCT or a quantile");
+    base_ = rows.begin;
+    ids_.assign(count, kNull);
+    // Reserving memory writes to counters that every thread shares. With a buffer of its own for
+    // each of a million small partitions, the threads mostly waited for those counters.
+    auto& entries = entries_;
+    entries.clear();
+    entries.reserve(count);
+    ForEachIn(rows, interrupt, [&](size_t row) {
+      if (column.Valid(row)) entries.push_back({key_at(row), row});
+    });
+    size_t compared = 0;
+    std::sort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
+      if (!(++compared % (16 * kInterruptRows))) interrupt.Check();
+      return a.key < b.key;
+    });
+    uint32_t id = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      id += i && entries[i].key != entries[i - 1].key;
+      ids_[entries[i].row - base_] = id;
+    }
+    const size_t values = entries.empty() ? 0 : size_t(id) + 1;
+    if (entries.capacity() > kKeptEntries)
+      std::pmr::vector<Entry>(entries.get_allocator()).swap(entries);  // Make room for what the caller counts.
+    return values;
+  }
+
+ private:
+  static constexpr size_t kKeptEntries = 4096;
+  size_t base_ = 0;
+  std::pmr::vector<Entry> entries_;
+  std::pmr::vector<uint32_t> ids_;  // For each row.
+};
+
+// Aggregates over the different values in a frame. A count for each value tells when the first of its rows enters
+// the frame and when the last one leaves it.
 template <class Key>
 class DistinctInFrame : public FrameFunction {
  public:
   explicit DistinctInFrame(FunctionContext context)
-      : FrameFunction(std::move(context)), entries_(context_.resource.get()), ids_(context_.resource.get()),
-        rows_of_(context_.resource.get()), tree_(context_.resource.get()) {}
+      : FrameFunction(std::move(context)), numbers_(context_.resource.get()), rows_of_(context_.resource.get()),
+        tree_(context_.resource.get()) {}
 
   Column Evaluate(const FunctionInput& input) override {
     const auto& function = context_.function;
@@ -1233,11 +1284,11 @@ class DistinctInFrame : public FrameFunction {
           for (size_t part = 0; part < input.frames.parts; ++part) {
             frames_[part].Move(input.frames.ranges[part][i], input.interrupt,
                 [&](size_t row) {
-                  const auto id = ids_[row - base_];
+                  const auto id = numbers_[row];
                   if (id != kNull && !rows_of_[id]++) change(id, row, true);
                 },
                 [&](size_t row) {
-                  const auto id = ids_[row - base_];
+                  const auto id = numbers_[row];
                   if (id != kNull && !--rows_of_[id]) change(id, row, false);
                 });
           }
@@ -1249,41 +1300,11 @@ class DistinctInFrame : public FrameFunction {
     return output.Finish();
   }
 
-  struct Entry {
-    Key key;
-    size_t row;
-  };
-
  private:
-  static constexpr uint32_t kNull = UINT32_MAX;
-  static constexpr size_t kKeptEntries = 4096;
+  static constexpr uint32_t kNull = ValueNumbers<Key>::kNull;
 
   void Number(RowRange rows, ColumnCursor& column, const Interrupt& interrupt) {
-    const auto count = rows.end - rows.begin;
-    if (count >= kNull) throw EngineError(ErrorCode::ResourceLimit, "too many rows in a partition for DISTINCT");
-    base_ = rows.begin;
-    ids_.assign(count, kNull);
-    // Reserving memory writes to counters that every thread shares. With a buffer of its own for
-    // each of a million small partitions, the threads mostly waited for those counters.
-    auto& entries = entries_;
-    entries.clear();
-    entries.reserve(count);
-    ForEachIn(rows, interrupt, [&](size_t row) {
-      if (column.Valid(row)) entries.push_back({KeyAt(column, row), row});
-    });
-    size_t compared = 0;
-    std::sort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
-      if (!(++compared % (16 * kInterruptRows))) interrupt.Check();
-      return a.key < b.key;
-    });
-    uint32_t id = 0;
-    for (size_t i = 0; i < entries.size(); ++i) {
-      id += i && entries[i].key != entries[i - 1].key;
-      ids_[entries[i].row - base_] = id;
-    }
-    const size_t values = entries.empty() ? 0 : size_t(id) + 1;
-    if (entries.capacity() > kKeptEntries)
-      std::pmr::vector<Entry>(entries.get_allocator()).swap(entries);  // Make room for the counts.
+    const auto values = numbers_.Assign(rows, column, interrupt, [&](size_t row) { return KeyAt(column, row); });
     rows_of_.assign(values, 0);
     distinct_ = 0;
     sum_ = {};
@@ -1308,14 +1329,88 @@ class DistinctInFrame : public FrameFunction {
     for (tree_[node] = value; node > 1; node /= 2) tree_[node / 2] = tree_[node] + tree_[node ^ 1];
   }
 
-  size_t base_ = 0;
-  std::pmr::vector<Entry> entries_;     // To sort the values of the prepared rows.
-  std::pmr::vector<uint32_t> ids_;      // For each of these rows.
+  ValueNumbers<Key> numbers_;
   std::pmr::vector<uint32_t> rows_of_;  // How many rows of the frame hold each value.
   std::pmr::vector<double> tree_;
   std::array<MovingFrame, 3> frames_;
   DecimalSum sum_;
   uint64_t distinct_ = 0;
+};
+
+// The median and other quantiles. Every value of the frame counts at its number, in a tree of sums that finds the
+// n-th one in as many steps as the number of values has bits.
+template <class Key>
+class QuantileInFrame : public PickedRow {
+ public:
+  explicit QuantileInFrame(FunctionContext context)
+      : PickedRow(std::move(context)), numbers_(context_.resource.get()), row_of_(context_.resource.get()), counts_(context_.resource.get()) {}
+
+  Column Evaluate(const FunctionInput& input) override {
+    const auto& quantile = *context_.function.aggregate;
+    // A discrete one is the value of a row, of any type.
+    const bool discrete = quantile.op == Op::QuantileDisc;
+    std::optional<FixedOutput> output;
+    if (discrete) picked_.resize(input.count);
+    else output.emplace(context_.budget, input.output, input.count);
+    auto column = Cursor(input);
+    ForEachPreparedRow(input,
+        [&](RowRange rows) { Number(rows, column, input.interrupt); },
+        [&](size_t i) {
+          for (size_t part = 0; part < input.frames.parts; ++part)
+            frames_[part].Move(input.frames.ranges[part][i], input.interrupt, [&](size_t row) { Count(row, 1); }, [&](size_t row) { Count(row, UINT32_MAX); });
+          if (!present_) {
+            if (discrete) picked_[i] = kNoRow;
+            else output->SetNull(i);
+            return;
+          }
+          const auto place = LocateQuantile(quantile, present_);
+          const auto lower = RowAt(place.lower);
+          if (discrete) {
+            picked_[i] = lower;
+            return;
+          }
+          const auto value = column.template Get<Int128>(lower);
+          output->Set(i, Interpolate(quantile, context_.input, place, value, place.part ? column.template Get<Int128>(RowAt(place.upper)) : value));
+        });
+    return discrete ? Copy(input, column) : output->Finish();
+  }
+
+ private:
+  void Number(RowRange rows, ColumnCursor& column, const Interrupt& interrupt) {
+    const auto values = numbers_.Assign(rows, column, interrupt, [&](size_t row) -> Key {
+      if constexpr (std::is_same_v<Key, uint64_t>) return FloatWord(column.Get<double>(row));
+      else return column.Get<Key>(row);
+    });
+    base_ = rows.begin;
+    row_of_.assign(values, 0);
+    for (auto row = rows.begin; row < rows.end; ++row)
+      if (const auto id = numbers_[row]; id != ValueNumbers<Key>::kNull) row_of_[id] = static_cast<uint32_t>(row - base_);
+    counts_.assign(values + 1, 0);
+    present_ = 0;
+    for (auto& frame : frames_) frame.Restart(rows.begin);
+  }
+  // One row more or less with the value of this row. counts_[n] has those of the last values up to the n-th, as many as
+  // the lowest bit of n says.
+  void Count(size_t row, uint32_t change) {
+    const auto id = numbers_[row];
+    if (id == ValueNumbers<Key>::kNull) return;
+    present_ += static_cast<int32_t>(change);
+    for (size_t n = size_t{id} + 1; n < counts_.size(); n += n & (~n + 1)) counts_[n] += change;
+  }
+  // A row with the value that has this many before it.
+  size_t RowAt(uint64_t before) const {
+    size_t n = 0;
+    for (auto step = std::bit_floor(counts_.size() - 1); step; step /= 2)
+      if (n + step < counts_.size() && counts_[n + step] <= before) before -= counts_[n += step];
+    return base_ + row_of_[n];
+  }
+
+  ValueNumbers<Key> numbers_;
+  std::pmr::vector<uint32_t> row_of_;  // For each value a row that has it, counted from `base_`.
+  std::pmr::vector<uint32_t> counts_;
+  std::array<MovingFrame, 3> frames_;
+  size_t base_ = 0;
+  uint64_t present_ = 0;
 };
 
 template <bool max>
@@ -1365,6 +1460,12 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
       if (type.has_byte_offsets()) return std::make_unique<DistinctInFrame<TextKey>>(std::move(context));
       if (type.id() == TypeId::Decimal128) return std::make_unique<DistinctInFrame<Int128>>(std::move(context));
       return std::make_unique<DistinctInFrame<int64_t>>(std::move(context));
+    case Op::QuantileCont:
+    case Op::QuantileDisc:
+      if (type.has_byte_offsets()) return std::make_unique<QuantileInFrame<std::string_view>>(std::move(context));
+      if (type.is_floating()) return std::make_unique<QuantileInFrame<uint64_t>>(std::move(context));
+      if (type.id() == TypeId::Decimal128 || type == Type::UInt64) return std::make_unique<QuantileInFrame<Int128>>(std::move(context));
+      return std::make_unique<QuantileInFrame<int64_t>>(std::move(context));
     case Op::Lag:
     case Op::Lead:
     case Op::FirstValue:
@@ -1549,8 +1650,11 @@ size_t WindowFrames::BytesPerRow(const WindowFunction& function) {
   switch (function.op) {
     // The number of the row's value. Then either an entry to sort or, for each value, a count and two sums.
     case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct:
-      return sizeof(uint32_t) + std::max({sizeof(DistinctInFrame<Int128>::Entry), sizeof(DistinctInFrame<TextKey>::Entry),
+      return sizeof(uint32_t) + std::max({sizeof(ValueNumbers<Int128>::Entry), sizeof(ValueNumbers<TextKey>::Entry),
                                           sizeof(uint32_t) + 2 * sizeof(double)});
+    // The same number and an entry to sort. Then a row and a count for each value take less.
+    case Op::QuantileCont: case Op::QuantileDisc:
+      return sizeof(uint32_t) + std::max(sizeof(ValueNumbers<Int128>::Entry), sizeof(ValueNumbers<std::string_view>::Entry));
     // Its place, in a list that is copied when it grows to twice the size.
     default: return function.ignore_nulls ? 3 * sizeof(size_t) : 0;
   }

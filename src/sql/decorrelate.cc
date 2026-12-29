@@ -2672,7 +2672,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
+  if (IsStringAggName(fn) || IsListAggName(fn) || fn.starts_with("percentile_"))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
@@ -2869,6 +2869,15 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     auto value = filtered(std::move(val));
     raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (IsQuantileName(fn)) {
+    if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported with OVER", ErrorCode::NotImplemented);
+    const size_t arity = fn == "median" ? 1 : 2;
+    if (ast.args.size() != arity) Fail(ast.pos, fn + " requires " + std::to_string(arity) + " argument" + (arity > 1 ? "s" : ""));
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    KeepColumnType(st, val);
+    whole = val.whole;
+    if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
+    raw_win = BindQuantile(st, ast, fn, filtered(std::move(val)), whole);
   } else if (const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn); extreme || IsPairName(fn)) {
     if (ast.args.size() != 2)
       Fail(ast.pos, fn + " requires 2 arguments", extreme && ast.args.size() == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);

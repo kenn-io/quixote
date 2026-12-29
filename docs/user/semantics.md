@@ -562,7 +562,8 @@ does not take later rows with the same key. Peers stand in input order. SQL has 
 words for these two.
 
 Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
-Quantiles, `string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows.
+`string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows. A
+quantile sorts the values of each partition once and keeps up to 36 bytes for each row of it.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
