@@ -2093,8 +2093,8 @@ void State::EndPart(Context& context) noexcept {
 // ended. The others wait until the number grows or no part is left.
 //
 // It begins with as many as fit by the estimate. The next stage can take as much again for the first batch. For many queries
-// that is far too much, so Measure() looks at what they really took. This holds only for parts of about that size, so with a
-// larger one it goes down in proportion, and is measured again. If memory gets short later, some give way.
+// that is far too much, so Measure() looks at what they really took. This holds only for parts of about that size, so a
+// larger one begins anew. If memory gets short later, some give way.
 bool State::HasRoom(std::size_t index, Context& context, const Range& range) {
   auto& state = *budget_->state();
   auto now = fitting_.load(std::memory_order_seq_cst);
@@ -2107,8 +2107,8 @@ bool State::HasRoom(std::size_t index, Context& context, const Range& range) {
     readers = std::min(readers, plan_.positions->size());
   }
   const auto needs = Needs(range, rows), free = state.Available(), room = free - free / 8;
-  // The next stage gets only the rows of these positions, and no page.
-  const auto both = needs + (plan_.positions ? needs - Needs(range, 0) : needs);
+  // The next stage gets only a few rows from a fetch. The rest is for what the estimate leaves out.
+  const auto both = needs + (plan_.positions ? needs / 2 : needs);
   const auto kib = static_cast<uint32_t>(std::min<uint64_t>(needs >> 10, UINT32_MAX));
   const auto is_larger = [&] { return kib > uint64_t{now.kib} / 4 * 5; };
   const bool is_short = now.contexts > 1 && room < both;
@@ -2120,11 +2120,8 @@ bool State::HasRoom(std::size_t index, Context& context, const Range& range) {
     // It never grows here, because nobody would wake those that wait.
     auto fits = now.contexts ? now.contexts : MostContexts();
     // The memory of some queries is set aside before they start, and it is enough for all contexts.
-    if (room < both * std::min<size_t>(readers, fits) && !set_aside()) {
-      const auto in_proportion = uint64_t{fits} * now.kib / kib;
-      fits = static_cast<uint16_t>(!is_larger() ? fits - (fits + 3) / 4
-                                                : std::clamp<uint64_t>(now.contexts && !is_short ? in_proportion : room / both, 1, fits));
-    }
+    if (room < both * std::min<size_t>(readers, fits) && !set_aside())
+      fits = static_cast<uint16_t>(is_larger() ? std::clamp<uint64_t>(room / both, 1, fits) : fits - (fits + 3) / 4);
     changes = !BeginRound(now, std::max(kib, now.kib), fits) && is_larger();
   }
   context.kib = kib;

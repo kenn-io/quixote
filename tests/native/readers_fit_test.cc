@@ -21,6 +21,7 @@
 #include <iterator>
 #include <latch>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,9 +41,10 @@ constexpr uint64_t kLimit = 4 << 20;
 struct Reader {
   Reader(std::shared_ptr<parquet_scan::File> file, uint64_t end_row,
          const std::function<InvokeResult(Reader&, QueryState&, size_t)>& step, size_t usual = 4, uint64_t limit = kLimit,
-         uint32_t range_rows = kGroupRows)
+         uint32_t range_rows = kGroupRows, std::vector<uint64_t> positions = {})
       : runtime(MakeTestRuntime({1, 1, 2 * limit})), session(runtime, limit),
         plan(parquet_scan::MakeScan(std::move(file), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, range_rows)) {
+    if (!positions.empty()) plan = plan->FetchPositions(std::make_shared<std::pmr::vector<uint64_t>>(positions.begin(), positions.end()));
     RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState& query, size_t index) {
       if (!scan) {
         scan = plan->Open(query.budget(), {.outputs = {0}, .end_row = end_row}, 4, {});
@@ -160,6 +162,22 @@ void OldPartsDoNotCount(const std::string& path) {
     return Go(self, status);
   }, 4, kLimit / 2 * 3);
   CHECK(came_back == 2 && reader.rows == kGroups * kGroupRows);
+}
+
+// With so little memory, only one could read whole parts. But a fetch wants one row of each, so all four begin at once.
+// If it wants a single row, the last one may read it too, though there is room for only one such reader.
+void AFetchCountsOnlyItsRows(const std::string& path) {
+  for (const auto& [positions, free] : {std::pair{std::vector<uint64_t>{5, 20'005, 40'005, 60'005}, 1250u << 10}, {{70'000}, 300u << 10}}) {
+    size_t rested = 0;
+    Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+      if (!self.filled) self.Fill(query, free);
+      if (self.Rests(query, index)) return ++rested, InvokeResult::Waiting;
+      // Each one gets a part before any gets a second one, and the single one goes to the last context.
+      if (positions.size() == 4 ? self.batches[index] && std::ranges::count(self.batches, size_t{0}) : index < 3 && !self.batches[3]) return InvokeResult::Ready;
+      return Go(self, self.Next(query, index));
+    }, 4, kLimit, kGroupRows, positions);
+    CHECK(!rested && std::accumulate(reader.batches.begin(), reader.batches.end(), size_t{0}) == positions.size());
+  }
 }
 
 // A file of the application.
@@ -283,8 +301,9 @@ void ThreadsShareASmallLimit(const std::filesystem::path& dir) {
            Case{"SELECT i, s FROM plain ORDER BY k, i LIMIT 20", {830}, 3},
            // What the first parts take says nothing about the last ones.
            Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM grows", {6000, 20000}, 3},
-           // More threads read the short texts, and the next long ones are too many for so many threads.
-           Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM waves", {2500, 4000}, 3}}) {
+           // More threads read the short texts, and the next long ones are too many for so many threads. That can
+           // fail by chance: here once in 4,000 runs on a busy machine with many cores, with 2,500 or 6,000 KiB once in 200.
+           Case{"SELECT max(octet_length(s)) AS s, count(*) AS n FROM waves", {4000, 8000}, 3}}) {
     std::optional<RowSums> expected;
     for (const size_t threads : {size_t{1}, many}) {
       Session session(MakeTestRuntime({.cpu_threads = threads, .io_threads = 2}));
@@ -354,6 +373,7 @@ int main(int argc, char** argv) {
   RUN(RoomComesBack(path));
   RUN(RoomComesBack(uneven));
   RUN(OldPartsDoNotCount(uneven));
+  RUN(AFetchCountsOnlyItsRows(path));
   // Numbers that need all of their 64 bits. So each row group has about a twelfth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 250'000;
   const auto large = (dir / "large.parquet").string();
