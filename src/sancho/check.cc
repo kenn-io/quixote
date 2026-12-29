@@ -214,7 +214,8 @@ class TableChecker {
                                      Seen(rows_.at(name)).columns.front().name + "`");
     if (Grouped() && !in_aggregate_ && Find(source_.columns, name))
       Refuse(place, "'" + name + "' has many values in a group", "write for example `max(" + name + ")`, or put it behind `by`");
-    Refuse(place, "there is no '" + name + "' here", source_.name + " has " + List(source_.columns));
+    const bool null = name == "null" || name == "NULL" || name == "None";
+    Refuse(place, "there is no '" + name + "' here", null ? "write `missing`" : source_.name + " has " + List(source_.columns));
   }
 
   ValuePtr Named(const std::string& name, Place place) {
@@ -232,6 +233,27 @@ class TableChecker {
     if (rows_.contains(name)) Unknown(name, place);
     if (column && (!Grouped() || Find(out_.columns, name))) return OfSource(*column);
     Unknown(name, place);
+  }
+
+  // How a program writes a name or a column of a row, or nothing for all else.
+  static std::string Written(const Node& node) {
+    if (node.kind == Node::Kind::Name) return node.text;
+    const auto of = node.kind == Node::Kind::Column ? Written(*node.parts[0]) : "";
+    return of.empty() ? "" : of + "." + node.text;
+  }
+
+  // For a message: how to get a row of `other`, in the words of the program, so that it can be copied. `rows` is what stands there now.
+  std::string Example(const TableCore& other, const Node* rows = nullptr) const {
+    std::vector<std::string> keys;
+    if (rows) for (const auto& part : rows->parts) keys.push_back(Written(*part));
+    if (keys.size() != other.series.size() || std::ranges::find(keys, "") != keys.end()) {
+      keys.clear();
+      for (const auto s : other.series) keys.push_back(other.columns[s].name);
+    }
+    std::string of;
+    for (const auto& key : keys) of += (of.empty() ? "" : ", ") + key;
+    const auto time = source_.time ? source_.columns[*source_.time].name : other.time ? other.columns[*other.time].name : "ts";
+    return "last(" + other.name + " of " + (keys.size() == 1 ? of : keys.empty() ? "…" : "(" + of + ")") + " through " + time + ")";
   }
 
   // The step of the lookup, if `node` is one row of another table or a name for one.
@@ -271,7 +293,7 @@ class TableChecker {
     if (!source_.clock) NotYet(rows.place, "a lookup from a table without a time");
     const auto& own = source_.columns[*source_.time].name;
     if (!rows.upper)
-      Refuse(rows.place, "this takes rows of '" + other.name + "' that come later than the row itself", "write `last(" + other.name + " of … through " + own + ")` for the last row up to its time");
+      Refuse(rows.place, "this takes rows of '" + other.name + "' that come later than the row itself", "write `" + Example(other, &rows) + "` for the last row up to its time");
     out.upper = Bind(*rows.upper);
     if (out.upper->type.kind != Kind::Instant)
       Refuse(rows.upper->place, "'" + other.name + "." + time + "' is an instant, and this is " + Name(out.upper->type.kind));
@@ -331,7 +353,8 @@ class TableChecker {
       case Node::Kind::Arithmetic: return Arithmetic(node);
       case Node::Kind::Call: return Call(node);
       case Node::Kind::Rows:
-        Refuse(node.place, "these are many rows, and one value is needed", "write for example `last(" + node.text + " of sym through ts)`");
+        Refuse(node.place, "these are many rows, and one value is needed",
+               "write one of its columns, such as `" + Example(above_[places_.at(node.text)], &node) + "." + above_[places_.at(node.text)].columns.front().name + "`");
     }
     Refuse(node.place, "this has no value");
   }
@@ -365,7 +388,7 @@ class TableChecker {
       return OfSource(*column);
     }
     if (of.kind == Node::Kind::Name && places_.contains(of.text))
-      Refuse(of.place, "'" + of.text + "' is a table with many rows", "write for example `last(" + of.text + " of sym through ts)." + node.text + "`");
+      Refuse(of.place, "'" + of.text + "' is a table with many rows", "write for example `" + Example(above_[places_.at(of.text)]) + "." + node.text + "`");
     if (of.kind == Node::Kind::Name) (void)Named(of.text, of.place);
     Refuse(node.place, "only a row has columns", "a row is for example `last(quotes of sym through ts)`");
   }

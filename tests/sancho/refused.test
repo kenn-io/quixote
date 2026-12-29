@@ -16,7 +16,7 @@ table result: each row of trades
   mid = last(quotes of sym).mid
 ----
 Sancho error at line 12, column 14: this takes rows of 'quotes' that come later than the row itself
-    write `last(quotes of … through ts)` for the last row up to its time
+    write `last(quotes of sym through ts)` for the last row up to its time
 
 program error Invalid
 input trades
@@ -464,3 +464,89 @@ table result: each row of trades
   first 1 row
 ----
 line 7, column 3: a line with `first` is not supported yet
+
+# Words of other languages.
+program error Invalid
+input trades
+  price : float?
+
+table result: each row of trades
+  x = null
+----
+line 5, column 7: there is no 'null' here
+    write `missing`
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = case when price > 2.0 then 1.0 end
+----
+line 5, column 12: unexpected 'when'
+    write `a if price > 2 else b`
+
+# The hints use the names of the program, so that they can be copied.
+program error Invalid
+input bids
+  series code, place : text
+----
+line 2, column 22: a line with a type is about one column
+    give the columns their types first, and then write `series code, …`
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = last(bids of (code, place)).bid
+----
+line 14, column 12: this takes rows of 'bids' that come later than the row itself
+    write `last(bids of (code, place) through done)` for the last row up to its time
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = bids.bid
+----
+line 14, column 7: 'bids' is a table with many rows
+    write for example `last(bids of (code, place) through done).bid`
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = bids of (code, place) through done
+----
+line 14, column 7: these are many rows, and one value is needed
+    write one of its columns, such as `last(bids of (code, place) through done).code`

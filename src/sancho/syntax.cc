@@ -188,7 +188,7 @@ class Parser {
     if (word == "null" || word == "None" || word == "NULL") hint = "write `missing`";
     else if (word == "=" ) hint = "compare with `==`";
     else if (word == "join") hint = "a row looks into other tables by itself: `last(quotes of sym through ts)`";
-    else if (word == "if" || word == "case" || word == "CASE") hint = "write `a if price > 2 else b`";
+    else if (word == "if" || word == "case" || word == "CASE" || word == "when" || word == "WHEN") hint = "write `a if price > 2 else b`";
     else if (word == "over") hint = "write `sum(size within sym)` or `sum(history of size)`";
     else if (word == "<" && next == ">") hint = "unequal is `!=`";
     else if (word == "desc" || word == "asc") hint = "write `sort by size down`, or without `down` for upward";

@@ -155,7 +155,7 @@ class Planner {
         if (type.id() != TypeId::Timestamp) return false;
         if (type.timezone().empty())
           Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
-                 "give it one in the data; in SQL, `ts AT TIME ZONE 'UTC'`", ErrorCode::Type);
+                 "if it is UTC, a view in SQL can say so: `CAST(" + column.name + " AS TIMESTAMP WITH TIME ZONE)`", ErrorCode::Type);
         return true;
       case Kind::Decimal: break;
     }

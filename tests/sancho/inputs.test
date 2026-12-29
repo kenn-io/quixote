@@ -71,7 +71,22 @@ table result: each row of data
   keep local
 ----
 line 2, column 3: data.local is a timestamp(us), which names no moment without its time zone
-    give it one in the data; in SQL, `ts AT TIME ZONE 'UTC'`
+    if it is UTC, a view in SQL can say so: `CAST(local AS TIMESTAMP WITH TIME ZONE)`
+
+# Both hints that show SQL, as they stand in the messages.
+statement ok
+CREATE VIEW mended AS SELECT CAST(local AS TIMESTAMP WITH TIME ZONE) AS local, CAST(exact AS DOUBLE) AS exact FROM data
+
+program
+input mended
+  local : instant
+  exact : float
+
+table result: each row of mended
+  keep all
+----
+local timestamp(ns, UTC)  exact float64
+2026-01-05 14:30:00+00    1.25
 
 # A whole number has the same value as an int, whatever its size and sign. Above the largest one it is an error of its row.
 statement ok
@@ -142,6 +157,16 @@ table result: each row of wide
 ----
 line 2, column 3: wide.e is a uint64 in the data, which is no float
     not every number of 64 bits is a float: write `e : int`, and `float(e)` where a float is needed
+
+program error Type
+input data
+  exact : float
+
+table result: each row of data
+  keep exact
+----
+line 2, column 3: data.exact is a decimal128(5, 2) in the data, which is no float
+    not every decimal is a float; in SQL, a view with `CAST(exact AS DOUBLE)` rounds it
 
 program error Type
 input wide
