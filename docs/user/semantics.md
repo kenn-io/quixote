@@ -815,7 +815,7 @@ buffers and results that have not been handed to the caller.
 
 In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of the
 memory of the host, or of the container's cgroup if that is less (`R`). In a
-container below 640 MiB, `R` leaves 128 MiB free, but is at least half of it. It
+container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
 does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
 headroom for a nested `collect()` while a `stream()` is open. In C++,

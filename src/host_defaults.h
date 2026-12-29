@@ -47,7 +47,7 @@ std::optional<std::size_t> ParseCgroupV2CpuMax(std::string_view content);
 std::optional<std::size_t> ParseCgroupV1CpuQuota(std::string_view quota_text, std::string_view period_text);
 std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t host_bytes);
 // What a runtime may use by default in a container with `bytes` for all of its processes: 80%. But some of what a process
-// needs is counted nowhere, such as the memory of Python itself. So it leaves 128 MiB, or half of a very small container.
+// needs is counted nowhere, such as the memory of Python itself. So it leaves 96 MiB, or half of a very small container.
 uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept;
 
 // What a thread has of the fastest cache that is large enough for data: the L2 cache of its core, or its part of one that

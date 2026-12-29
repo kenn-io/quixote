@@ -517,7 +517,7 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
 }
 
 uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept {
-  constexpr uint64_t kUncounted = 128 << 20;
+  constexpr uint64_t kUncounted = 96 << 20;
   return std::max(std::min(bytes / 10 * 8, bytes - std::min(bytes, kUncounted)), bytes / 2);
 }
 
