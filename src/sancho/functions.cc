@@ -113,6 +113,8 @@ ValuePtr CheckText(Called call) {
   const auto kind = call.arguments[0]->type.kind;
   if (kind == Kind::Text) return std::move(call.arguments[0]);
   if (kind == Kind::Missing) Refuse(call.places[0], "nothing here says of which type this is", "write a value");
+  // A new type is written like none of these, so it is not known here by itself.
+  if (!Number(kind) && kind != Kind::Bool && kind != Kind::Instant) NotYet(call.place, "`text` of " + Name(call.arguments[0]->type));
   return Strict(std::move(call), {Kind::Text});
 }
 // Each value as a program writes it.
