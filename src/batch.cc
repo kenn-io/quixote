@@ -66,6 +66,7 @@ Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
     add_text(f.name.size());
     add_text(f.type.timezone().size());
     for (const auto& [key, value] : f.metadata) {
+      add_text(sizeof(Metadata::value_type));
       add_text(key.size());
       add_text(value.size());
     }

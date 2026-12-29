@@ -634,6 +634,11 @@ void NestedTypeLimitTests() {
     (void)Type::Struct({{"a", long_names}, {"b", long_names}});
   }, ErrorCode::ResourceLimit, "size limit");
 
+  ExpectThrows([&] {
+    Type meta = Type::Struct({Field{"m", Type::Int64, true, Metadata(1024, {"", ""})}});
+    for (int i = 0; i < 10; ++i) meta = Type::Struct({{"a", meta}, {"b", meta}});
+  }, ErrorCode::ResourceLimit, "size limit");
+
   // The same check stops chained CTEs that double a struct before DESCRIBE or result collection can walk it.
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
