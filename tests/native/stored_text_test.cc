@@ -58,6 +58,11 @@ const std::vector<std::string> kQueries{
     "SELECT few, last(i ORDER BY v) AS a, string_agg(empty, ',' ORDER BY i) AS b FROM {} WHERE i % 40 = 1 GROUP BY few",
     "SELECT few, sum(v) AS a FROM {} GROUP BY few ORDER BY a DESC, few LIMIT 3",
     "SELECT a.few, count(*) AS n FROM {} a JOIN {} b ON a.i = b.v GROUP BY a.few",
+    // The same text has another number in each row group, and texts of two columns share numbers. Only the texts may count.
+    "SELECT a.few, count(*) AS n FROM {} a JOIN {} b ON a.few = b.few WHERE a.i % 17 = 1 AND b.i % 13 = 2 GROUP BY a.few",
+    "SELECT a.many, b.many = a.many AS same, b.few > a.few AS more, count(*) AS n FROM {} a JOIN {} b ON a.i = b.v GROUP BY ALL",
+    "SELECT t, count(*) AS n FROM (SELECT few AS t FROM {} UNION ALL SELECT many FROM {} UNION ALL SELECT empty FROM {}) GROUP BY t",
+    "SELECT few, count(*) AS n FROM {} WHERE few IN (SELECT few FROM {} WHERE i % 4000 < 7) GROUP BY few",
     "SELECT few, many, empty, alone, bytes, nothing FROM {}",
 };
 
