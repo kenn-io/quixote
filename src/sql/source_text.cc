@@ -45,6 +45,7 @@ Character CharacterAt(std::string_view line, size_t at) {
 // Generated SQL can be one line of a megabyte.
 constexpr size_t kShown = 80;
 constexpr size_t kShownBefore = 30;  // at least, if there is more on both sides
+constexpr std::string_view kLine = "LINE ";
 
 // The part of a line around the byte `mark`, and a second line that has a mark below it.
 std::string Show(std::string_view line, size_t mark, const std::string& label) {
@@ -108,7 +109,7 @@ std::string SqlText::Describe(uint64_t at, const std::string& message) const {
   }
   error += ": " + message;
   if (line.find_first_not_of(" \t") == std::string_view::npos) return error;
-  return error + "\n" + Show(line, mark, "LINE " + number + ": ");
+  return error + "\n" + Show(line, mark, std::string(kLine) + number + ": ");
 }
 
 void SqlText::ReadAs(const std::string& name) const {
@@ -122,6 +123,14 @@ detail::Place PlaceOf(Position pos) {
 }
 
 bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }
+
+std::string AddToMessage(std::string error, const std::string& more) {
+  // The last two lines are the one shown and its mark, if there is one. A message can have several lines itself.
+  auto end = error.size();
+  if (const auto mark = error.rfind('\n'); mark != std::string::npos && mark && error.ends_with('^'))
+    if (const auto line = error.rfind('\n', mark - 1); line != std::string::npos && error.compare(line + 1, kLine.size(), kLine) == 0) end = line;
+  return error.insert(end, more);
+}
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
   throw EngineError(code, pos.text ? pos.text->Describe(pos.offset, message) : "SQL error: " + message);

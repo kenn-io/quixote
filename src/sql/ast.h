@@ -49,6 +49,8 @@ struct Position {
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
 bool NamesPlace(const EngineError& error);  // Whether its message begins with a place.
+// The text of an error with `more` at the end of its message. The line that it may show stays below that.
+std::string AddToMessage(std::string error, const std::string& more);
 // For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, but
 // ones that nobody wrote can have it.
 detail::Place PlaceOf(Position pos);

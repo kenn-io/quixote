@@ -59,6 +59,12 @@ void TheLineIsBelowTheMessage() {
   (void)words.session.Execute("CREATE VIEW v AS SELECT id,\n CAST(s AS INTEGER) AS n FROM words");
   CHECK(error("SELECT n FROM v") == std::string("SQL error at line 2, column 2 of view 'v': ") + kFails +
                                         "\nLINE 2:  CAST(s AS INTEGER) AS n FROM words\n         ^");
+  // More that is to say about an error goes into its message, and not below the line.
+  CHECK(error("WITH RECURSIVE r(l) AS (SELECT NULL UNION ALL SELECT list_contains(l, 1) FROM r)\nSELECT * FROM r") ==
+        "SQL error at line 1, column 68: list_contains requires a list. Column 'l' of the recursive query 'r' starts as a NULL "
+        "without a type. If this is about it, write for example CAST(NULL AS TIMESTAMP)\n"
+        "LINE 1: WITH RECURSIVE r(l) AS (SELECT NULL UNION ALL SELECT list_contains(l, 1) FROM r)\n"
+        "                                                                           ^");
   // What is missing at the end is missing after the last word. There is nothing to show of an empty text.
   CHECK(error("SELECT id FROM words WHERE\n\n -- nothing\n") ==
         "SQL error at line 1, column 27: unexpected token in expression: end of input\n"

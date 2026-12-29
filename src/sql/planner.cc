@@ -4639,10 +4639,11 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
       for (const auto i : nulls)
         if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
       const bool one = field != nulls.end() || nulls.size() == 1;
-      throw EngineError(error->code(), message + (one ? ". Column " : ". Columns ") + columns + " of the recursive query '" + cte.name +
-                                           (one ? "' starts as a NULL without a type. If this is about it," :
-                                                  "' start as a NULL without a type. If this is about one of them,") +
-                                           " write for example CAST(NULL AS TIMESTAMP)");
+      throw EngineError(error->code(),
+                        AddToMessage(message, (one ? ". Column " : ". Columns ") + columns + " of the recursive query '" + cte.name +
+                                                  (one ? "' starts as a NULL without a type. If this is about it," :
+                                                         "' start as a NULL without a type. If this is about one of them,") +
+                                                  " write for example CAST(NULL AS TIMESTAMP)"));
     }
     if (!types)
       Fail(cte.pos, "column '" + names[nulls[0]] + "' of the recursive query '" + cte.name +
