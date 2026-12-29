@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
+#include "stack_guard.h"
 #include "table_input.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
@@ -449,6 +450,38 @@ Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column,
   return result;
 }
 }  // namespace
+
+std::optional<Type> TypeForBoth(const Type& a, const Type& b) {
+  CheckStack();
+  if (a == b) return a;
+  if (a.is_text() && b.is_text()) return Type::LargeUtf8();
+  if (a.is_binary() && b.is_binary()) return Type::LargeBinary();
+  const auto both = [](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
+    auto type = TypeForBoth(x.type, y.type);
+    if (!type) return {};
+    return Field{x.name == y.name ? x.name : name, std::move(*type), x.nullable || y.nullable};
+  };
+  if (a.is_list() && b.is_list()) {
+    auto item = both(a.fields()[0], b.fields()[0], "element");
+    if (!item) return {};
+    return a.id() == TypeId::kList && b.id() == TypeId::kList ? Type::List(std::move(*item)) : Type::LargeList(std::move(*item));
+  }
+  if (a.id() != b.id()) return {};
+  if (a.id() == TypeId::kMap) {
+    auto key = both(a.key_field(), b.key_field(), "key"), item = both(a.item_field(), b.item_field(), "value");
+    if (!key || !item) return {};
+    return Type::Map(std::move(*key), std::move(*item), a.keys_sorted() && b.keys_sorted());
+  }
+  if (a.id() != TypeId::kStruct || a.fields().size() != b.fields().size()) return {};
+  std::vector<Field> fields;
+  for (size_t i = 0; i < a.fields().size(); ++i) {
+    if (a.fields()[i].name != b.fields()[i].name) return {};
+    auto field = both(a.fields()[i], b.fields()[i], "");
+    if (!field) return {};
+    fields.push_back(std::move(*field));
+  }
+  return Type::Struct(std::move(fields));
+}
 
 bool SameColumns(const Schema& to, const Schema& from) {
   return std::ranges::equal(to.fields, from.fields, [](const Field& a, const Field& b) {

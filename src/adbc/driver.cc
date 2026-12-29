@@ -985,6 +985,24 @@ const Table& ToTable(BoundData& bound) {
   return *bound.table;
 }
 
+// The rows with the types of `schema`, if only what TypeForBoth looks over is different. Polars, for example, calls every
+// text large.
+Table ForTable(const Schema& schema, Table data, const StatementState& st, const Operation& operation) {
+  const auto& fields = data.schema().fields;
+  if (detail::SameColumns(schema, data.schema()) || !std::ranges::equal(schema.fields, fields, [](const Field& a, const Field& b) {
+        return a.name == b.name && detail::TypeForBoth(a.type, b.type);
+      })) return data;
+  std::vector<Expr> columns;
+  for (const auto& field : schema.fields) columns.push_back(Col(field.name).Cast(field.type).Alias(field.name));
+  auto stream = st.connection->session->FromTable(std::move(data)).Select(std::move(columns)).Stream();
+  std::vector<Batch> batches;
+  while (auto batch = stream.Next()) {
+    if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
+    batches.push_back(std::move(*batch));
+  }
+  return Table::FromBatches(stream.schema(), std::move(batches));
+}
+
 int64_t Ingest(StatementState& st, const Operation& operation) {
   if (!st.bound) Fail(ADBC_STATUS_INVALID_STATE, "bulk ingest requires bound data");
   if (st.temporary && (st.target_catalog || st.target_schema))
@@ -1005,6 +1023,8 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
   Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
+  if (const auto stored = mode == Mode::Append || mode == Mode::CreateAppend ? target->Lookup(target->default_schema(), *st.target_table) : std::nullopt)
+    if (const auto* table = std::get_if<detail::TableCatalogEntry>(&stored->payload)) data = ForTable(table->table.schema(), std::move(data), st, operation);
   const auto status = [&] {
     try {
       return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,

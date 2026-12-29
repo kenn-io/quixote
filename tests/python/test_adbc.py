@@ -114,6 +114,23 @@ def test_declared_primary_key_through_sql(conn):
             cur.execute("ALTER TABLE people ADD PRIMARY KEY (k)")
 
 
+# Polars calls every text large. The table keeps the types that it has.
+def test_append_with_other_offsets(conn):
+    small = pa.table({"s": ["a", None], "l": pa.array([["x"], None], pa.list_(pa.string()))})
+    large = small.cast(pa.schema([("s", pa.large_string()), ("l", pa.large_list(pa.large_string()))]))
+    with conn.cursor() as cur:
+        for name, rows, more in (("small", small, large), ("large", large, small)):
+            cur.adbc_ingest(name, rows, mode="create")
+            assert cur.adbc_ingest(name, more, mode="append") == 2
+            cur.adbc_ingest(name, more, mode="create_append")
+            cur.execute(f"SELECT * FROM {name}")
+            result = cur.fetch_arrow_table()
+            assert result.schema.types == rows.schema.types and result.to_pylist() == rows.to_pylist() * 3
+            for other in (pa.table({"s": [1], "l": small["l"][:1]}), small.select(["l", "s"]), small.select(["s"])):
+                with pytest.raises(adbc_dbapi.Error, match="does not match the schema"):
+                    cur.adbc_ingest(name, other, mode="append")
+
+
 def test_errors_map_to_dbapi(conn):
     with conn.cursor() as cur:
         with pytest.raises(adbc_dbapi.ProgrammingError):
