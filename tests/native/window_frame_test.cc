@@ -952,10 +952,15 @@ void TextAcrossRanges() {
     const auto two = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({}, {{"o"}}, {t.FirstValue().Alias("first")}, {WindowFrame::Unit::Rows, -1, 0})
         .Collect({.profile = true});
-    CHECK(!EvaluatedByRows(two.profile()));
+    const auto latest = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"o"}}, {t.ArgMax(Col("o")).Alias("last")}, {WindowFrame::Unit::Rows, -1, 0})
+        .Collect({.profile = true});
+    CHECK(!EvaluatedByRows(two.profile()) && !EvaluatedByRows(latest.profile()));
     std::vector<Text> before{values[0]};
     before.insert(before.end(), values.begin(), values.end() - 1);
     CHECK(texts(two, 3) == before);
+    for (size_t row = 0; row < rows; ++row) if (values[row]) before[row] = values[row];
+    CHECK(texts(latest, 3) == before);
 
     // The first string can go into every row too. The last one up to a row is that of the row itself.
     const auto so_far = [&](const Expr& function) {
