@@ -28,7 +28,7 @@ def test_joins_get_the_order_of_registered_tables(make):
         want = registered.sql(QUERY)
         query = session.sql(QUERY, tables={name: make(table) for name, table in tables.items()})
         unknown = session.sql(QUERY, tables={name: table.to_reader() for name, table in tables.items()})
-        assert query.explain().replace("stream", "table") == want.explain()
+        assert query.explain().replace("scan", "table") == want.explain()
         # Without the numbers of rows the order is another one.
         assert unknown.explain().replace("stream", "table") != want.explain()
         for each in (query, want, unknown):

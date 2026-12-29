@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <functional>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "interchange/internal.h"
+#include "quixote/query.h"
+
+namespace quixote::detail::interop {
+// Record batches as a producer gave them. Nothing in them is checked or converted.
+struct ForeignBatches {
+  ForeignBatches() = default;
+  ForeignBatches(const ForeignBatches&) = delete;
+  ForeignBatches& operator=(const ForeignBatches&) = delete;
+  ~ForeignBatches() { for (auto& array : arrays) Release(&array); }
+  Owned<ArrowSchema> schema;
+  std::vector<ArrowArray> arrays;
+  std::vector<std::size_t> places;  // Where the columns that somebody asked for are among those of the batches.
+};
+
+// A table of the application that is in memory as a whole. Any thread calls the functions, also several at a time.
+struct TableInMemory {
+  Schema schema;
+  uint64_t rows = 0;
+  // All rows of these columns.
+  std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns)> open;
+  // The same, or so many pieces of so many rows of them, spread evenly over the table, if that takes less time. Null if
+  // both take long, or it fails.
+  std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns, uint64_t pieces, uint64_t rows)> look;
+};
+
+// Each thread checks and converts the rows that it reads, and of the columns only those that the query needs for them.
+Query ScanTable(const Session& session, std::shared_ptr<const TableInMemory> table);
+}  // namespace quixote::detail::interop

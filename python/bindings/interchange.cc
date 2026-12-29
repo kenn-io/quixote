@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
 #include "interchange/internal.h"
+#include "interchange/table_scan.h"
 #include "table_source.h"
 #include <cerrno>
 #include <exception>
@@ -281,23 +282,16 @@ std::shared_ptr<PythonSource> OpenStream(nb::handle input, Reader reader, detail
   return source;
 }
 
-// The same for a thread of the engine. With `columns`, `table` is a PyArrow table, and the stream has only these. To hand
-// over a batch, PyArrow makes several objects for each of its columns.
-std::shared_ptr<PythonSource> OpenAgain(const PythonOwner& table, const std::vector<std::size_t>* columns = nullptr) {
+// The same for a thread of the engine.
+std::shared_ptr<PythonSource> OpenAgain(const PythonOwner& table) {
   CallbackError error;
   std::shared_ptr<PythonSource> source;
   {
     WithGil lock;
     if (!lock) throw EngineError(ErrorCode::Cancelled, "Python is shutting down");
     try {
-      auto input = nb::borrow(table.object);
-      if (columns) {
-        nb::list wanted;
-        for (const auto column : *columns) wanted.append(column);
-        input = input.attr("select")(wanted);
-      }
       detail::UnreadColumns unread;  // The same as the first time.
-      source = OpenStream(input, Reader::Sql, unread);
+      source = OpenStream(table.object, Reader::Sql, unread);
     }
     catch (...) {
       if (!std::current_exception()) StopThread();
@@ -330,7 +324,93 @@ nb::object InMemory(nb::handle input) {
   return {};
 }
 
-std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader reader) {
+// Takes all batches that `table` gives now. Needs the GIL.
+void TakeBatches(nb::handle table, detail::interop::ForeignBatches& out) {
+  nb::object capsule = table.attr("__arrow_c_stream__")();
+  auto* stream = CapsulePointer<ArrowArrayStream>(capsule, "arrow_array_stream");
+  if (!stream->get_schema || !stream->get_next) throw nb::value_error("incomplete Arrow stream");
+  const auto check = [&](int code) {
+    if (PyErr_Occurred()) throw nb::python_error();
+    if (!code) return;
+    const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
+    throw EngineError(code == ENOMEM ? ErrorCode::ResourceLimit : ErrorCode::IO, message ? message : "Arrow stream callback failed");
+  };
+  if (!out.schema.value.release) check(stream->get_schema(stream, &out.schema.value));
+  const auto owner = std::make_shared<PythonOwner>(table);
+  for (;;) {
+    Owned<ArrowArray> next;
+    check(stream->get_next(stream, &next.value));
+    if (!next.value.release) return;
+    out.arrays.reserve(out.arrays.size() + 1);
+    WrapForeign(&next.value, owner);
+    out.arrays.push_back(next.value);
+    next.value.release = nullptr;
+  }
+}
+
+// A PyArrow table or a Polars frame. `places` says where the columns of `schema` are among all of its columns.
+std::shared_ptr<const detail::interop::TableInMemory> TableOf(nb::handle table, Schema schema, std::vector<std::size_t> places) {
+  using detail::interop::ForeignBatches;
+  auto out = std::make_shared<detail::interop::TableInMemory>();
+  out->schema = std::move(schema);
+  out->rows = nb::len(table);
+  auto owner = std::make_shared<PythonOwner>(table);
+  // To hand over a batch, PyArrow makes several objects for each column. So it is asked only for those that are needed.
+  const bool arrow = IsInstanceOf(table, "pyarrow", "Table");
+  const auto select = [owner, places = std::move(places), arrow](
+                          std::span<const std::size_t> columns, ForeignBatches& batches) {
+    auto from = nb::borrow(owner->object);
+    if (!arrow) {
+      for (const auto column : columns) batches.places.push_back(places[column]);
+      return from;
+    }
+    nb::list wanted;
+    for (const auto column : columns) {
+      wanted.append(places[column]);
+      batches.places.push_back(batches.places.size());
+    }
+    return nb::object(from.attr("select")(wanted));
+  };
+  out->open = [select](std::span<const std::size_t> columns) {
+    auto batches = std::make_shared<ForeignBatches>();
+    CallbackError error;
+    {
+      WithGil lock;
+      if (!lock) throw EngineError(ErrorCode::Cancelled, "Python is shutting down");
+      try { TakeBatches(select(columns, *batches), *batches); }
+      catch (...) {
+        if (!std::current_exception()) StopThread();
+        error.Capture();
+      }
+    }
+    error.Rethrow();
+    return batches;
+  };
+  out->look = [select, arrow, all = out->rows](std::span<const std::size_t> columns, uint64_t pieces, uint64_t rows) -> std::shared_ptr<const ForeignBatches> {
+    auto batches = std::make_shared<ForeignBatches>();
+    WithGil lock;
+    if (!lock) return nullptr;
+    try {
+      auto from = select(columns, *batches);
+      // It takes less time to get the addresses of a hundred batches than to make as many slices. Nobody reads the rows here.
+      const auto parts = arrow ? nb::cast<uint64_t>(from.attr("column")(0).attr("num_chunks")) : nb::cast<uint64_t>(from.attr("n_chunks")());
+      if (all > pieces * rows && parts > 128) {
+        if (!arrow) return nullptr;
+        nb::list slices;
+        for (uint64_t piece = 0; piece < pieces; ++piece) slices.append(from.attr("slice")((all - rows) * piece / (pieces - 1), rows));
+        from = nb::module_::import_("pyarrow").attr("concat_tables")(slices);
+      }
+      TakeBatches(from, *batches);
+      return batches;
+    } catch (...) {
+      if (!std::current_exception()) StopThread();
+      return nullptr;
+    }
+  };
+  return out;
+}
+
+std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader reader, bool keep_batches = false) {
   if (nb::isinstance<Table>(input)) {
     return std::make_unique<PyQuery>(session.value->FromTable(nb::cast<Table>(input)), session.value);
   }
@@ -391,16 +471,15 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
     // A Series can be a stream of one column that is not in a record batch.
     const bool selects = detail::interop::HasColumns(*first->inner);
     if (!selects && !again.is_valid()) return make(session.value->FromSource(first));
-    const bool selectable = selects && again.is_valid() && IsInstanceOf(again, "pyarrow", "Table");
-    auto places = detail::PlacesOfOthers(&unread, first->schema().fields.size());
+    // The scan divides large batches. A registered table keeps those of the application: some functions need no copy of a
+    // column that is in one piece.
+    if (selects && again.is_valid() && !keep_batches) {
+      auto table = TableOf(again, first->schema(), detail::PlacesOfOthers(&unread, first->schema().fields.size()));
+      return make(detail::interop::ScanTable(*session.value, std::move(table)));
+    }
     // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.
-    auto open = [first, selects, selectable, places = std::move(places), all = first->schema().fields.size() + unread.size(), table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
+    auto open = [first, selects, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
                  opened = std::make_shared<std::atomic<bool>>(false)](const ScanRequest& request) -> std::shared_ptr<BatchSource> {
-      if (selectable && request.columns.size() < all) {
-        std::vector<std::size_t> wanted;
-        for (const auto column : request.columns) wanted.push_back(places[column]);
-        return OpenAgain(*table, &wanted);
-      }
       auto stream = first;
       if (opened->exchange(true)) {
         if (!table) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
@@ -424,6 +503,7 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
 }  // namespace
 
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) { return Import(session, input, Reader::Other); }
+std::unique_ptr<PyQuery> FromArrowToRegister(PySession& session, nb::handle input) { return Import(session, input, Reader::Sql, true); }
 std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input) { return Import(session, input, Reader::Sql); }
 
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input) {

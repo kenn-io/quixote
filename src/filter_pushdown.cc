@@ -112,9 +112,16 @@ RowCount CountInSample(const Table& table, const std::vector<ExprPtr>& condition
 std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>& own, const Conditions& conditions, bool below_join) {
   constexpr int kMostLooks = 4;  // Small queries notice each of them.
   constexpr uint64_t kMostCostInCalendar = 16;
+  const bool in_memory = input.table || (input.scan && input.scan->IsInMemory());
   auto tested = own;
   const auto count = [&]() -> std::optional<RowCount> {
     if (input.table) return CountInSample(*input.table, tested);
+    if (in_memory) {
+      std::vector<bool> wanted(input.schema.fields.size());
+      for (const auto& expr : tested) VisitColumnRefs(*expr, [&](size_t c) { wanted[c] = true; });
+      const auto rows = input.scan->SomeRows(wanted, 64, 16);
+      return rows ? std::optional(CountInSample(*rows, tested)) : std::nullopt;
+    }
     // Rows that the footers do not rule out may all pass.
     const auto estimate = input.scan->EstimateScan(tested, std::vector<bool>(input.schema.fields.size()));
     return estimate ? std::optional<RowCount>({estimate->total_rows, estimate->surviving_rows}) : std::nullopt;
@@ -123,7 +130,7 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
   int looks = 0;
   for (const auto& [expr, saves] : conditions) {
     const auto cost = CostOf(*expr);
-    if (!saves || !cost || (input.table ? *cost >= saves : !input.scan)) continue;
+    if (!saves || !cost || (in_memory ? *cost >= saves : !input.scan)) continue;
     if (++looks > kMostLooks) break;
     // The query can say it of both sides of a join, and then it comes twice.
     if (std::ranges::any_of(tested, [&](const auto& e) { return BoundExprEqual(e, expr); })) continue;
@@ -141,7 +148,7 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
     if (!before) before = rows->all;
     const auto left = std::min(rows->passed, *before);
     // In a file, only the rows that are left are tested, and the others are not even read.
-    if (left <= *before / 2 && *cost * (input.table ? *before : left) < saves * (*before - left)) before = left;
+    if (left <= *before / 2 && *cost * (in_memory ? *before : left) < saves * (*before - left)) before = left;
     // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
     else if (!(input.scan && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
   }

@@ -654,10 +654,11 @@ uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   return offset(row + rows) - offset(row);
 }
 
+constexpr uint64_t kPieces = 64, kPieceRows = 16;
+
 // Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
 // where it matters how sure this is.
 FewRows LookAt(const Table& table, const BoundPlan& plan, const Columns& bounds) {
-  constexpr uint64_t kPieces = 64, kPieceRows = 16;
   constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
   const auto& fields = table.schema().fields;
   const uint64_t all = table.num_rows();
@@ -788,8 +789,8 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
 
-  if (input.table) {
-    stats.rows = static_cast<double>(input.table->num_rows());
+  if (input.table || (input.scan && input.scan->IsInMemory())) {
+    stats.rows = static_cast<double>(input.table ? input.table->num_rows() : input.scan->EstimatedRows().value_or(0));
     stats.base_rows = stats.rows;
     if (scan) {
       stats.looked_at = true;
@@ -1012,14 +1013,20 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
   for (const auto* stage : stages) needed = NeededFromInput(*stage, needed);
   std::optional<detail::ScanFilterEstimate> scan;
   std::optional<FewRows> seen;
-  if (input.table && memo.look) {
+  const bool in_memory = input.table || (input.scan && input.scan->IsInMemory());
+  if (in_memory && memo.look) {
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
       detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
-    seen = LookAt(*input.table, *bottom, bounds);
-    scan = seen->stats;
+    if (input.table) {
+      seen = LookAt(*input.table, *bottom, bounds);
+    } else if (const auto rows = input.scan->SomeRows(bounds, kPieces, kPieceRows)) {
+      seen = LookAt(*rows, *bottom, bounds);
+      seen->stats.total_rows = seen->stats.surviving_rows = input.scan->EstimatedRows().value_or(0);
+    }
+    if (seen) scan = seen->stats;
   }
-  if (input.scan) {
+  if (input.scan && !in_memory) {
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
       detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
