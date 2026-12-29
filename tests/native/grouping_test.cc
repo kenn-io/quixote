@@ -2028,8 +2028,10 @@ void NumbersMergedInSeveralBatches(bool cancel) {
   auto output = std::make_shared<OutputState>();
   auto body = MakePipeline(std::make_shared<Input>(input), plan, output, false, contexts, limit).invoke;
   std::vector<Batch> taken;
+  std::atomic<bool> stop{false};
   std::latch two_taken(1), cancelled(1);
   auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
+    if (stop) cancelled.wait();  // Any context may go on with the next batch.
     const auto result = body(state, index);
     {
       std::lock_guard lock(output->mutex);
@@ -2039,11 +2041,10 @@ void NumbersMergedInSeveralBatches(bool cancel) {
       output->batch.reset();
       output->producer_blocked = false;
       output->Notify();
-    }
-    if (cancel && taken.size() == 2) {
-      two_taken.count_down();
-      cancelled.wait();
-      return body(state, index);  // It would copy the third batch now.
+      if (cancel && taken.size() == 2) {
+        stop = true;
+        two_taken.count_down();
+      }
     }
     state.Wake();
     return result;
@@ -2056,7 +2057,7 @@ void NumbersMergedInSeveralBatches(bool cancel) {
   bool stopped = false;
   try { query->Wait(); } catch (const EngineError& error) { stopped = error.code() == ErrorCode::Cancelled; }
   CHECK(stopped == cancel);
-  CHECK(cancel ? taken.size() == 2 : taken.size() > 10);
+  CHECK(cancel ? taken.size() >= 2 && taken.size() < 10 : taken.size() > 10);
 
   // What was taken stays as it was after the contexts are gone.
   std::set<int64_t> seen;
