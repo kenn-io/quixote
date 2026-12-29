@@ -71,7 +71,14 @@ class AsofJoin final : public SeriesProbe {
     for (auto before = longest_.load(); before < longest && !longest_.compare_exchange_weak(before, longest);) {}
   }
   void Prepared() override {
-    if (rows_) probe_rows_ = std::clamp<uint64_t>(share_ / (bytes_ / rows_ + kRowScratch), 1, probe_rows_);
+    uint64_t width = kRowScratch;
+    if (rows_) width += bytes_ / rows_;
+    else // A row of nulls takes memory too.
+      for (const auto c : right_out_) {
+        const auto& type = RightType(c);
+        width += 1 + (type.is_nested() ? sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+      }
+    probe_rows_ = std::clamp<uint64_t>(share_ / width, 1, probe_rows_);
     weigh_ = longest_ > 2 * share_ / probe_rows_;
   }
   // How many of these right rows fit into the share of a result.

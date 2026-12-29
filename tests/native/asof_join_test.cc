@@ -437,6 +437,16 @@ void NamesOfTheUser() {
   }
 }
 
+// The nulls of rows without a match take memory as well.
+void NothingToMatch() {
+  const auto runtime = MakeTestRuntime({1, 1, 1 << 30});
+  const Session session(runtime, 256 << 20);
+  const auto left = session.Sql("SELECT i AS n, i AS ts FROM generate_series(0, 99999) AS g(i)").Collect();
+  const auto right = session.Sql("SELECT i AS ts, i AS a, i AS b, i AS c, 'text' AS d FROM generate_series(0, 9) AS g(i) WHERE i > 9").Collect();
+  const auto got = Run(session.FromTable(left).AsofJoin(session.FromTable(right), {}, {}, "ts", "ts"), 1 << 20, *runtime);
+  CHECK(got && got->grows && got->rows.rows == 100000);
+}
+
 // Each match goes to many left rows, which together are far larger than the memory.
 void LongMatches() {
   const Directory directory;
@@ -489,6 +499,7 @@ int main() {
   RUN(NoMemoryForTheIndex());
   RUN(OneLongMatch());
   RUN(NamesOfTheUser());
+  RUN(NothingToMatch());
   RUN(LongMatches());
   RUN(Rejects());
 }
