@@ -540,6 +540,13 @@ class Planner {
       return detail::ExprAccess::ArgExtreme(of, Argument(work, value, 1), value.op == Op::ArgMax, {}, std::move(keys));
     return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, of, std::move(keys), last ? "last" : "first", 1, {}, last);
   }
+  // The order in which `first` and `last` take rows of a table from several series: by the time if there is one, and else as the table gives them,
+  // like those of one time.
+  static std::vector<SortKey> OrderInTime(const Work& work, const TableCore& table, const Names& names, const std::vector<SortKey>& place) {
+    auto order = OrderOfRows(table, names, place);
+    if (table.time) order.insert(order.begin(), {There(work, names, *table.time)});
+    return order;
+  }
   // The order of the rows of a table, whose columns have these names.
   static std::vector<SortKey> OrderOfRows(const TableCore& table, const Names& names, const std::vector<SortKey>& place) {
     std::vector<SortKey> order;
@@ -692,7 +699,12 @@ class Planner {
       if (placed) work.query = work.query.Sort(work.place);
       std::vector<SortKey> keys;
       if (pass.ordered) {
-        for (const auto& name : pass.series ? inside : order) keys.push_back({name});
+        // Over several series `first` and `last` go by the time, and take those of one time as the table gives them.
+        const auto time = !pass.series && work.table.time ? OfTable(work, *work.table.time) : "";
+        if (!time.empty()) keys.push_back({time});
+        if (time.empty() || !follows)
+          for (const auto& name : pass.series ? inside : order)
+            if (name != time) keys.push_back({name});
         if (!placed) keys.insert(keys.end(), work.place.begin(), work.place.end());
       }
       work.query = detail::QueryAccess::Window(work.query, std::move(pass.together), std::move(keys), std::move(pass.calls));
@@ -1151,13 +1163,19 @@ class Planner {
       work.keys.push_back(Fresh());
       keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
     }
+    // Inside of one series they stand by the time already.
+    const auto& source = core_[work.table.source];
+    const bool one = !source.sorted && std::ranges::all_of(source.series, [&](auto s) {
+      return std::ranges::any_of(work.table.keys, [&](auto k) { const auto& key = *work.table.columns[k].value; return key.op == Op::Source && key.index == s; });
+    });
+    const auto order = !needs.ordered ? std::vector<SortKey>{} : one ? OrderOfRows(source, inside.source, inside.place) : OrderInTime(inside, source, inside.source, inside.place);
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
       const auto collect = [&](const Value& value) {
         if (!Aggregates(value) || LooksAlong(value) || OfOther(value)) return;
         const auto name = work.aggregates[&value] = Fresh();
         const detail::PlaceScope here(PlaceOf(work.text, value.place));
-        aggregates.push_back((Orders(value) ? InOrder(inside, value, OrderOfRows(core_[inside.table.source], inside.source, inside.place)) : AggregateOf(inside, value)).Alias(name));
+        aggregates.push_back((Orders(value) ? InOrder(inside, value, order) : AggregateOf(inside, value)).Alias(name));
       };
       if (const auto* value = std::get_if<ValuePtr>(&work.table.steps[s])) {
         Walk(**value, collect);

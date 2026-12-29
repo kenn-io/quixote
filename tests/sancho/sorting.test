@@ -132,6 +132,7 @@ size int64  sym utf8  ts timestamp(ns, UTC)
 2           C         2026-01-05 14:31:00+00
 1           A         2026-01-05 14:30:00+00
 
+# `first` and `last` go by the time if the table has one, whatever puts its rows in order.
 program
 input trades
   series sym : text
@@ -144,11 +145,11 @@ table ordered: each row of trades
   keep only size, sym, ts
 
 table result: one group of ordered
-  largest = first(sym)
-  least   = last(sym)
+  earliest = first(sym)
+  latest   = last(sym)
 ----
-largest utf8?  least utf8?
-B              A
+earliest utf8?  latest utf8?
+A               C
 
 # A table of rows comes in the order that `sort by` gave its source, also through several tables. The largest one is the first.
 program
