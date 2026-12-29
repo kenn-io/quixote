@@ -431,15 +431,20 @@ For a date in a zone, low and high say where its end lies.
 | --- | --- | --- |
 | `date(at, Z)` | low(at) | high(at) + longest |
 | `date(at, Z)` minus one or more days or months | none | high(at) + return |
-| the time of the row, if that is a date, minus one or more days or months | none | 0 |
+| any other date `d` minus one or more days or months | none | high(d) |
 | a date plus `n` days | its low | its high + `n` times step |
 | `floor(d, 1 month)` and others of a date | none | high(d) |
 | `midnight(d, Z)` | none | high(d - 1 day) |
 | `instant(d, c, Z)` | none | high(d) |
+| `floor(at, 1 day, Z)` and others of a moment | none | high(at) |
 
-The end of the cut `before b` into a table whose time is a date is high(b - 1 day) plus its delay.
-So `last(daily of sym before date(ts, Z))` is accepted for New York, and `through date(ts, Z)` is
-not.
+The end of the cut `before b` into a table whose time is a date is high(b - 1 day) plus its delay, and
+if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is accepted for
+New York, and `through date(ts, Z)` is not.
+
+These lines need two facts about the zones. **A date that is skipped does not come later,** and **no date
+comes back after a whole other day.** They are true for all zones in the years 1970 to 2199, and a test
+has to keep them true when the rules of the zones are updated.
 
 ### The delay of a table
 
@@ -486,10 +491,13 @@ induction over `e`:
 - *Rows before the current one.* They have no later time, so they are due as well. Their matching
   rows are those before the other current row, because one more would be due and would match.
   Along `within k` with the time among the `k`, all rows have the time of the current one.
-- *Bounds that are days.* A moment lies between the beginning and the end of its local date, so
-  that end comes at most *longest* after it. The day before ends at most *return* after any moment
-  of the day, by the meaning of these words, and earlier days end no later. `midnight(d, Z)` is no
-  later than the end of the day before, and `instant(d, c, Z)` no later than the end of `d`.
+- *Bounds that are days.* From the end of a day on every date is later, also than each earlier day. So
+  an earlier day never ends later. A moment lies between the beginning and the end of its local date,
+  so that end comes at most *longest* after it. The day before ends at most *return* after any moment
+  of the day, by the meaning of these words. The first day of a period is no later than any day in it.
+  A day that is not skipped has begun when the day before ends for good, so `midnight(d, Z)` is no later
+  than that, and `instant(d, c, Z)` no later than the end of `d`. The beginning of a period is the
+  beginning of the date of `at` or of an earlier one, which has begun by `at` because of the two facts.
 
 **The same rows are there.** The due rows of the source match. In a table of rows a due row has a
 due source row with the same time and the same delay, and `where` has the same value. In a table
