@@ -442,6 +442,9 @@ Query Query::Filter(Expr predicate) const {
     return detail::BindFilter(plan, predicate);
   }));
 }
+Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicates) {
+  return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
+}
 Query Query::Select(std::vector<Expr> expressions) const {
   return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
     return detail::BindSelect(plan, expressions);
@@ -510,7 +513,11 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
   return [target = stream.data_->cancel] { target->Cancel(); };
 }
 Query detail::QueryAccess::SingleRow(const Query& query) {
-  return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
+  // It is bound again if the rows of a shared part take the place of its input, and nobody says a place then.
+  return Query(detail::QueryData::Derive(query.data_, [place = current_place](const auto& plan) {
+    const PlaceScope here(place);
+    return BindSingleRow(plan);
+  }));
 }
 Query detail::QueryAccess::Nullable(const Query& query) {
   if (std::ranges::all_of(query.schema().fields, &Field::nullable)) return query;

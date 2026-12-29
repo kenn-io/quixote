@@ -105,7 +105,8 @@ std::string SqlText::Describe(uint64_t at, const std::string& message) const {
   if (!view_.empty()) error += " of view '" + view_ + "'";
   {
     const std::lock_guard lock(mutex_);
-    if (!read_as_.empty()) error += " of the statement behind '" + read_as_ + "'";
+    if (several_names_) error += " of another statement";
+    else if (!read_as_.empty()) error += " of the statement behind '" + read_as_ + "'";
   }
   error += ": " + message;
   if (line.find_first_not_of(" \t") == std::string_view::npos) return error;
@@ -114,6 +115,7 @@ std::string SqlText::Describe(uint64_t at, const std::string& message) const {
 
 void SqlText::ReadAs(const std::string& name) const {
   const std::lock_guard lock(mutex_);
+  several_names_ |= !read_as_.empty() && read_as_ != name;
   read_as_ = name;
 }
 
