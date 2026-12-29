@@ -291,16 +291,21 @@ other rows, too:
 - **all that a window goes along**, also if the window is still too short. So `prior(x * y, 7)` is
   an error if `x * y` does not fit in one row of the table, even in one of the last 7;
 - **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So
-  `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit.
+  `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit. In a `where`
+  that is every row that reaches the aggregate: the parts of an `and` are gone through one after
+  the other, and a row that one part drops does not reach the next.
 
 But if nobody reads the column at all, none of this counts.
 
-**In one case it is open whether the program ends:** if a row has an error and only a later step
-leaves it out. That step can be a second `where`, `having`, `first n rows`, a condition of a table
-further down, or a lookup that asks for other rows. An implementation can make each table whole
-that the last one needs, and then the error counts. Or it can leave out what nobody asks for, as
-the engine often does. So a program must not rely on either. A `where` above the calculation is
-the way to keep such a row out.
+**In two cases it is open whether the program ends.** An implementation can compute a value that
+is not needed, and then the error counts. Or it can leave it out, as the engine often does. So a
+program must not rely on either.
+
+- *A row has an error and only a later step leaves it out.* That step can be a second `where`,
+  `having`, `first n rows`, a condition of a table further down, or a lookup that asks for other
+  rows. A `where` above the calculation is the way to keep such a row out.
+- *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
+  line can have been computed before the condition is.
 
 If there are several errors, it is open which one is reported.
 
@@ -462,7 +467,9 @@ These lines need two facts about the zones. **A date that is skipped does not co
   come `w` after the start.
 - `each group of T` by `day = date(ts, Z)` has the delay of `T`, because a date counts from its
   end. By the first day of a period of at most `n` days it has that plus `n - 1` times step, and
-  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too.
+  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too. So all
+  periods of a kind count as long as the longest one. A shorter one is known later than it could
+  be, February by more than four days, but never too early.
 - Without such a key a table of groups has no clock, and is constant or open.
 
 **A table with a clock is accepted** if its source is not open, and until(e) is at most
