@@ -8,7 +8,371 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
-## Unreleased
+## 0.6.0
+
+<small>2026-12-28</small>
+
+Fixes wrong results of 0.5.1. Adds recursive queries, `MERGE`, `LATERAL`, `unnest`, lists, structs and maps, window
+frames, as-of joins and `fill_gaps` for time series. Many queries are faster, and queries over Parquet need far less
+memory. **We recommend this update to everyone**, because some results of 0.5.1 are wrong without
+an error.
+
+**When you upgrade**
+
+- Run queries again if they use something from [the first two lists](#the-five-worst-faults). 0.5.1 gave no error for wrong results.
+- If you load tables with ADBC and go on after a failed `adbc_ingest`, check these tables. They can have lost their rows.
+- **`cast()` in Python and C++ rounds now.** `2.7` cast to an integer gives 3 and not 2, without an error or a warning. See
+  [how to keep the old numbers](#what-changes-for-your-code).
+- **An integer that does not fit is an error now,** and no longer a wrong number. A query that ran before can fail because of it.
+- Some statements that 0.5.1 guessed at are errors now, such as `ORDER BY x` with two outputs called `x`.
+- An alias in the `WHERE` of a subquery now comes before a column of the outer query.
+- `FROM main.t(a, b)` calls a function now. See [all changes](#what-changes-for-your-code).
+
+### The five worst faults
+
+- **`//` on a `UBIGINT` column did not divide whole numbers.** `id // 4` gave 1.75 for 7, and now gives 1. So `GROUP BY id // 1000`
+  made a group for almost every id. Results from 2^53 on also lost their last digits. Numbers computed from such a column were
+  wrong as well: with a `BIGINT` b, `(u - b) // 10` gave 1.9 for 19. This affects 0.4.1, 0.5.0 and 0.5.1, in SQL, if the
+  other number is signed, as a plain `4` is. The result is now a `DECIMAL(20, 0)`, as with `%` (#926, #1018).
+- **`min` and `max` as a window over decimals in Parquet** could give a number that is not in the file. For a file that DuckDB
+  wrote, with values between 1.000 and 999999999.999, `max(d) OVER ()` gave 1.099 and `min(d) OVER ()` gave -727383.969. This
+  affects 0.4.1, 0.5.0 and 0.5.1, for windows without `PARTITION BY`, over all rows or with a frame from the first row. The
+  column is a `DECIMAL(10, s)` to `DECIMAL(18, s)`, and the file has several row groups and stores decimals as integers with
+  a dictionary, as DuckDB does. Files that PyArrow writes by default were right, and so were `min` and `max` without a window
+  (#905).
+- **A declared key of a Parquet file that was written again.** Say you registered a file with `primary_key="k"`, and later
+  the file was written again with its columns in another order. Then the column that now stood in the place of `k` counted as
+  the key, and a `GROUP BY` on several columns behind a join could merge groups that belong apart. This affects 0.3.0 to 0.5.1.
+  Now the key goes by name, and if the file has no such column any more, queries of the table are an error (#918).
+- **Several files through one ADBC query.** `SELECT * FROM read_parquet(?)` with several bound paths matched the columns by
+  their place. If the second file had `b = 44, a = 55`, it came out as `a = 44, b = 55`. This affects 0.3.0 to 0.5.1. Now
+  the columns go by name, and a file with other columns is an error (#918).
+- **A crash with a spill directory.** If a query ended early while a join worked on disk, the process could crash, or damage
+  its memory without a crash. A `LIMIT` above the join, a cancel or an error in another part of the query can end it early. This
+  affects 0.3.0, 0.4.1, 0.5.0 and 0.5.1, and only queries with a spill directory and a memory limit that is too small for
+  the join (#908).
+
+### Wrong results that are fixed
+
+0.5.1 gives these without an error:
+
+- **Integers that did not fit went around.** With two `INTEGER` columns, 2147483647 + 1 gave -2147483648. An unsigned 3 - 5 gave
+  4294967294, and `sum` of two values of 4611686018427387904 gave -9223372036854775808. Now `+`, `-`, `*`, a minus sign and `sum`
+  are an error then (#940, #962). See [what to write](#what-changes-for-your-code).
+- **A table could lose its rows through ADBC.** Say an `adbc_ingest` in mode `replace` failed because its data broke off. If the
+  same cursor then ran `executemany()` with the same text as before the ingest, the parameters replaced the whole table of the
+  ingest, and did not reach their own (#894).
+- **`round` of large integers.** `round(9007199254740993)` gave 9007199254740992.0, because it went by way of a `DOUBLE`. Now it is
+  9007199254740993 (#956).
+- **`ASOF` and `POSITIONAL JOIN`** ran as an ordinary join, because the word was read as an alias. Now they are an error
+  in SQL. Python and C++ have a real as-of join (#365, #527, #528).
+- **Subqueries.** `EXISTS (SELECT *, count(*) ...)` was true for every row (#369). `HAVING EXISTS (SELECT max(o.x) ...)`,
+  with an aggregate over the outer query, kept every group (#817). With `ROLLUP`, `CUBE` or `GROUPING SETS` over a
+  computed key such as `g % 2`, `EXISTS` and `IN` used the key also in the rows where it is left out, so a `HAVING` kept
+  too many rows (#870).
+- **Whole numbers beside fractions.** For a column `l` with the list `[2, 3]`, `list_contains(l, 2.5)` was true. In a map
+  with the keys 2 and 3, `m[2.5]` gave the value of 3 (#708).
+- **Very large numbers in lists and maps.** From 2^53 on, `list_contains`, `x IN list` and `m[key]` could miss a `DOUBLE` that
+  `=` finds, such as 9007199254740992e0 in a column with the list `[9007199254740993]`. Now they compare as `=` does, and as
+  DuckDB (#913).
+- **Numbers and operators.** `1_000` was read as 1, and `x ISNULL` as `x` (#365). `a IS DISTINCT FROM b = c` was
+  grouped the wrong way (#465).
+- **Strings.** `substr(s, -2)` gave the whole string, and now gives the last two characters (#398).
+- **Decimals as `DOUBLE`.** A decimal with more than 15 digits, and some averages, missed the nearest `DOUBLE` by one
+  step (#520).
+- **`DOUBLE` and `REAL` as decimals with many digits** could get wrong last digits, as in DuckDB:
+  `0.75::DOUBLE::DECIMAL(38, 26)` was 0.75000000000000007868514304. Now the digits are those of the stored number. With
+  few digits, SQL still rounds as people expect, so `0.015::DOUBLE::DECIMAL(9, 2)` stays 0.02. `cast()` in Python and C++
+  [rounds now too](#what-changes-for-your-code). Wrong in SQL since 0.4.0 and in `cast()` since 0.2.0 (#884).
+- **Parquet files that change.** A query over a file that was replaced after it was planned could mix the old footer with
+  new data. Now it fails with "Parquet file changed since planning" (#451, #693).
+- `list_contains([true], 2)` was true, and so were `2 IN [true]` and a lookup such as `MAP {true: 'yes'}[2]` (#1036).
+
+### Hangs and crashes that are fixed
+
+In 0.5.1 or earlier releases:
+
+- A query with `IN`, `EXISTS` or a join over a Parquet file could stand still for ever. Rare, since 0.2.0 (#847).
+- An `INSERT` with about 10,000 rows of `VALUES` ended the process (#601). 200,000 rows with 5 columns in one statement work now.
+- A statement of about a kilobyte with deeply nested `IN` lists of tuples could plan without end and take all memory. Now it is an
+  error (#1089, #1098).
+- `count(DISTINCT x)` in groups, and joins, could crash or never end at the memory limit (#518, #525).
+- `SELECT DISTINCT` and counts over whole numbers could fail for want of memory although they have a spill directory, if a NULL
+  or a far away number came late. With 8 threads and 24 to 48 MiB, 33 of 36 runs failed (#900).
+- A cancel that met a `LIMIT`, a slow Arrow stream that a query reads twice, and Python at its exit with an open stream could
+  hang (#446, #478, #481, #492). A `LIMIT` over a window could fail with "window cancelled" (#399).
+- A short statement with many `*` over a wide table, or over views that repeat them, could use tens of gigabytes outside of the
+  memory limit, until the process ended. More than about a million columns are an error now (#925).
+- A query over several Parquet files waited for ever if a named pipe had taken the place of one of them since it was planned (#984).
+- A query that ran out of disk space or memory while several threads wrote to disk sometimes said only
+  `spill write: Bad file descriptor`. Now it always gives the reason (#1028).
+- On Linux 5.9 and 5.10, such as Debian 11, reading a healthy Parquet file could fail with "Parquet file truncated during
+  read" (#1056).
+- An ADBC program that released a connection before its statements could crash the process (#1029).
+- With a spill directory, a window over long texts could fail with "memory limit exceeded" although a smaller limit works (#1027).
+- With a declared primary key, an aggregate could fail because of a row that the join drops (#1043).
+- On Windows, `import quixote` failed without Microsoft's Visual C++ Redistributable. It is not needed any more (#1044).
+- A child process that was forked while another thread ran the first statement of the program could wait for ever in its own first
+  statement (#1046).
+
+Also fixed, but we do not know whether a release has these: crashes with SQL that nests deeply (#394, #550) and at the memory
+limit (#750), reads outside of a damaged Parquet file (#548), strings that are not valid UTF-8 (#414, #436), and
+`COPY ... (OVERWRITE true)` that reported an error after it had replaced the file (#676).
+
+### What changes for your code
+
+- **`cast()` and `try_cast()` in Python and C++ round, as a SQL `CAST` does.** Before, they dropped the digits. `2.7` cast to
+  `int64` is now 3 and not 2, and `0.29` cast to `decimal128(9, 2)` is 0.29 and not 0.28. NumPy, pandas and Polars give 2 for the
+  first one. `cast(type, rounding="truncate")` gives the old numbers, in C++ `Cast(type, Rounding::Truncate)`. For whole numbers,
+  `x.trunc().cast(type)` gives them in 0.5.1 as well (#938).
+- **`+`, `-`, `*`, a minus sign and `sum` of integers fail if the result does not fit** (#940, #962). Cast an operand first, as in
+  `CAST(a AS BIGINT) + b` or `sum(CAST(x AS DECIMAL(38, 0)))`, and in Python `a.cast(qe.Type.int64) + b`. A `TRY_CAST` around the
+  sum comes too late. `a + 1` of an `INTEGER` column is a `BIGINT`, as before. Differences of unsigned columns and formulas for
+  hashes are the most likely ones to fail. For `sum`, only the total counts. The check makes
+  `sum(a + b)` take 1.5 to 2 times as long as in 0.5.1, with one thread. [Types and overflow](semantics.md#types-and-overflow) has the details.
+- **`sum(x) OVER (...)` of integers is a `BIGINT`,** or a `UBIGINT` for unsigned ones, like `sum` without `OVER`. It was a
+  `DECIMAL(38, 0)`, so Python got a `Decimal` and now gets an `int` (#940).
+- **`round` of an integer returns its own type** in SQL, not `DOUBLE`. `round(x, -2)` gives hundreds, and is an error if the result does
+  not fit. In Python and C++, `round()` takes integers now (#956).
+- **`month`, `day`, `hour`, `minute` and `second` are a `BIGINT`,** like `year` and all other parts of a date or time, in SQL, Python and
+  C++. They were an `INTEGER`. The numbers are the same, and `month(d)::INTEGER` gives the old type (#969).
+- **`INT8` in SQL is an error.** It meant one byte here, and means eight in DuckDB and PostgreSQL. Write `TINYINT` or `BIGINT` (#938).
+- A cast to `DATE64` gives whole days. It kept the time of day before (#938).
+- **In C++,** `Lit("text")` is a text. It compiled before and meant `true`. `batches()` of a table does not compile on a temporary
+  any more, as in `session.Sql(q).Collect().batches()`, which could crash. Keep the table in a variable. The same goes for
+  `Type::fields()`, `Type::timezone()` and `Value::as_string()` (#938).
+- **Errors where 0.5.1 guessed.** `0x10` and `1abc` (#365). `ORDER BY x` if two different outputs are called `x` (#383).
+  `WHERE s.f > 1` if two joined tables have a column `s`: write `t.s.f` (#435). A name in `ON` that belongs to a table
+  joined later (#420).
+- **An alias in the `WHERE` of a subquery** now comes before a column of the outer query, as in DuckDB. In
+  `SELECT v FROM t WHERE EXISTS (SELECT u.k AS v FROM u WHERE u.k = t.k AND v = 1)`, `v = 1` was about `t.v` and is now
+  about `u.k` (#367).
+- `FROM main.t(a, b)` calls a function now. Write `FROM main.t AS t(a, b)` to name columns (#504).
+- In SQL, `nullif(a, b)` has the type of `a`, not a common one (#709). A `FLOAT` prints as `0.0` and `100000.0`, not `0`
+  and `1e+05` (#391).
+- Every column of `CREATE TABLE ... AS` can hold NULL (#534).
+- **Errors about files** name the file and have the class that Python's `open` raises, such as `FileNotFoundError`. All are still
+  an `OSError`. But a folder without Parquet files was a `ValueError` and is a `FileNotFoundError` now (#896).
+- **A `Stream` as input of a query on the same runtime** is still an error, but now says to use `collect()`, and the stream stays
+  usable (#899).
+- **Wrong options of `COPY`** are an error before any statement of the script runs (#893). 0.5.1 took words that it did
+  not know in `OVERWRITE`, such as `yes`, for `false`, and it ran the `DROP TABLE t` of `DROP TABLE t; COPY ... (FORMAT csv)` before it refused the format.
+  `OVERWRITE 'yes'` now replaces the file. `CREATE OR REPLACE TABLE IF NOT EXISTS` is an error too (#896).
+- `register(name, data, primary_key=...)` changes nothing if the key is wrong. 0.5.1 raised the error, but had replaced the
+  table already (#891).
+- `SELECT CAST(s AS INT) FROM t LIMIT 1` casts only the row that it returns, so a bad value in another row is no error any
+  more (#604). With an `ORDER BY`, all rows are still cast. To avoid that, sort and limit in a subquery.
+- A query over an Arrow stream reads only the columns that it needs. So a damaged column, such as one with wrong offsets, is an error only
+  if the query uses it (#744).
+- On Linux, a runtime with a memory limit of 8 GiB or more keeps up to a quarter of it, and at most 8 GiB, for its next
+  queries. The process looks larger from outside. `kept_memory_limit=0` turns that off (#450).
+- **The wheels are larger**, because there is much more in them: 14 instead of 8 MB for Linux, 9.6 instead of 5.3 MB for macOS,
+  and 11 instead of 6 MB for Windows. `import quixote` takes as long as before. The wheel for Linux needs glibc 2.28, as the
+  guide says. The one of 0.5.1 also ran with 2.27.
+- **`GROUP BY ALL` groups by a subquery that reads the row.** `SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop)
+  FROM visits GROUP BY ALL` gives one line for each city. Before, it gave one line for each visit, and with `count(*)` beside it
+  the query failed (#1037).
+- **On Linux and macOS, a new Parquet file has the usual permissions of the user**, by the `umask`, so mostly `0644` and not
+  `0600`. Before, only the user could read it. A file that replaces another keeps the permissions and the group of the old one.
+  If the old file or the new one has an access control list, the new one is still for the user only (#1041).
+
+### New in SQL
+
+- `WITH RECURSIVE` (#484), `MERGE INTO` (#663), `LATERAL` (#378), and `range` and `generate_series` for numbers and dates,
+  also with columns as arguments (#459, #483, #853, #869).
+- **Subqueries** with any comparison, under `OR`, `NOT` and `CASE`, and inside each other, where they can also read a query
+  further out (#366, #378, #804, #817, #841, #870, #1031).
+- **Conditions in any order.** An error counts only for a row that no other condition beside it drops. So
+  `WHERE s::INTEGER > 3 AND g = 0` works if only rows with another `g` have a bad text, and `CASE WHEN z <> 0 AND 10 // z > 2` does
+  not divide by zero. The same holds for `OR` and `FILTER` (#962). A cast or a division can still fail for a dropped row if a
+  subquery with `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY` stands between it and the filter, or if only a join, `IN` or `EXISTS`
+  drops the row. So can an integer that does not fit after `+`, `-` or `*`, in fewer cases. The guide [has the details](semantics.md#types-and-overflow).
+- **`GROUP BY` with another name of the same type:** `SELECT x::INT ... GROUP BY x::INTEGER` (#897).
+- **Joins** without an equality, also `LEFT`, `RIGHT` and `FULL`, and `NATURAL JOIN` (#396). A subquery in the `ON` of an
+  outer join is still an error.
+- **Lists, structs and maps:** `[1, 2]`, `{'a': 1}`, `MAP {'a': 1}`, `unnest`, slices, `x IN l`, `s.*`, casts to `INTEGER[]` or
+  `STRUCT(...)`, and as keys of groups and sorts (#521, #535, #583, #589, #679, #703, #776, #788, #809, #823, #828, #872).
+- **Windows** with `ROWS`, `RANGE` and `GROUPS` frames, `EXCLUDE`, `FILTER`, `DISTINCT` and `IGNORE NULLS` (#372).
+- **Aggregates:** `median`, quantiles, `string_agg`, `list`, `arg_max`, ordered `first` and `last`, `corr`, `regr_slope`,
+  `bit_and`, `count_if` and more (#386, #390, #425, #469). Several quantiles of one column of numbers or times share their work
+  if they stand side by side in the `SELECT` (#1107). If times are equal, `first` and `last` take the row that comes first or
+  last in the table or file. After a join, add a second key to the order (#781). `sum` of a `BOOLEAN` counts the rows where it
+  is true, as in `sum(amount > 100)` (#967).
+- **Functions** for dates, text, bits and trigonometry, such as `strftime`, `time_bucket`, `string_split`, `s[2:4]`, `md5` and
+  `^` (#389, #398, #465, #767, #777, #860). Whole numbers with up to 38 digits (#721) and types such as `TIMESTAMP_NS` (#471).
+- **Booleans** with `<`, `<=`, `>` and `>=`, where `false` is less than `true`, also in Python and C++. The hour, minute and
+  second of a `DATE`, which are 0, and `date_trunc('hour', a_date)` (#930).
+- **Short forms** of DuckDB: `* EXCLUDE`, `* REPLACE`, `FROM t`, `UNION BY NAME` (#369), aliases in `WHERE`, `HAVING` and
+  later outputs (#367), quoted literals beside numbers and dates (#523), more casts (#391, #512).
+
+### New in Python and C++
+
+**For time series.** The names in brackets are those of C++:
+
+- `asof_join` (`AsofJoin`) finds the latest row at a time, such as the quote that was valid for each trade (#527, #528).
+  `window_join` (`WindowJoin`) aggregates the rows around a time (#599).
+- `fill_gaps` (`FillGaps`) adds the rows that are missing between two times, such as a bar for each minute without a trade.
+  It carries the last value on, or puts in 0 (#873).
+- `time_bucket` (`TimeBucket`) gives the start of the bucket, as in `time_bucket(timedelta(minutes=15))` (#875).
+  `last(order_by="ts")` (`Last`) gives the last value of a group, such as a closing price (#874).
+- `range_between(-timedelta(minutes=10), 0, exclude="following")` stops a window frame at the current row. Without it, a
+  trade also sees later trades of the same moment (#772).
+- `ewm_mean` averages with weights that fall with age (#658).
+
+**Also new in Python:**
+
+- Window frames, `median`, `list_agg` and most of the new functions of SQL as methods.
+- `group_by()` without keys takes all rows as one group for every aggregate, and `select()` takes `count_distinct()` (#890).
+  `tables=` accepts any mapping (#891). `scan_vortex()` takes folders and patterns (#893).
+- **Values for a statement:** `qe.sql("SELECT * FROM orders WHERE region = ? AND amount > ?", params=("east", 50))`, also with `$1` and
+  in `Session.sql()` and `execute()`. They are never read as SQL. In C++, `Session::Sql` and `Execute` take a list of `Value`. A
+  parameter can also stand after `LIMIT`, `OFFSET` and `FETCH FIRST`, also with ADBC (#944).
+- A query from `from_arrow()`, `from_polars()` or `tables=` over a PyArrow table or `ChunkedArray`, a Polars frame or a pandas frame can
+  run any number of times. Before, the second time was an error. A stream still runs once (#938, #968).
+- Wheels for Python 3.15 (#440). Programs end cleanly while a query still runs (#481).
+
+### Parquet, Arrow and ADBC
+
+- **Reads** Brotli (#370), timestamps in milliseconds and nanoseconds (#610) and the older `INT96` (#801), times of day
+  (#779), FLOAT16 and columns of only NULL (#814), bytes of a fixed length, and UUID, JSON and ENUM as strings (#892), and the
+  delta pages that DuckDB 2.0 writes for `INTEGER` (#368). A UUID only equals a string in lower case with hyphens. A
+  file can have columns of a type that we do not support, if the query does not read them (#774).
+- **Writes** bounds for more types of columns (#452), timestamps with all four units, where seconds become milliseconds
+  (#701), times of day (#702), and Zstd levels 1 to 22 with `compression_level` (#713). Timestamps also get the old
+  annotation, which some older readers need (#701).
+- **Smaller files** (#705, #712, #762). A string, `DOUBLE` or `INTEGER` column that repeats up to about 16,000 different values
+  now has one dictionary for each row group. A million rows with 3,000 different strings of 25 bytes take 1.8 instead of
+  6.9 MB, and most queries read them faster. Two things can get slower: a query that fetches a single row with short strings,
+  and writing some of the columns.
+- **ADBC** can append rows whose columns differ from the table only in whether they may be NULL, or in metadata. A NULL for a
+  `NOT NULL` column is still an error (#672). With a `None` among the parameters, an error names the mistake in the statement, such as a
+  mistyped column. 0.5.1 called it "incompatible SQL types" (#978).
+- `sink_parquet(path)` and `COPY` without `overwrite` also work on file systems without hard links, such as exFAT. The few that
+  cannot do it give an error that says that `overwrite=True` works (#1041).
+- **Long texts and blobs** can be written. A table with values of hundreds of kilobytes, such as images, ended with "Parquet page
+  exceeds format limit". Now a page takes about 16 MiB, so writing and reading such files also needs less memory (#1053).
+
+### Less memory
+
+- **Parquet with many threads.** Each thread used to take a row group, whatever the limit was. Now only as many read as
+  the memory allows, and long strings are taken in smaller pieces (#668, #765, #855, #865). These are the smallest memory
+  limits for one query that worked in all of three runs, with 16 threads and no spill directory. We tried steps of a third
+  to a half:
+
+  | | 0.5.1 | Now |
+  | --- | ---: | ---: |
+  | All rows after a filter, 12 columns, 40 row groups | 48 MiB | 3 MiB |
+  | `GROUP BY` a string, 4 row groups | 6 MiB | 1 MiB |
+  | `count(*)` behind `upper(s) LIKE '%99%'` | 6 MiB | 0.25 MiB |
+
+- **`GROUP BY` with long texts that many groups share.** 80,000 groups with one of four texts of 2,000 bytes needed more than
+  128 MiB without a spill directory, and now need 16 MiB (#979).
+- **With a spill directory**, a part of a query that is read more than once goes to disk too. A window over 3 million rows,
+  read twice, failed with 32 MiB and now works with 0.5 MiB (#627). A sort behind a join goes to disk only if its own rows
+  need that (#868), and it no longer fails when the join has taken the memory (#1039).
+- **What needs more,** over tables in memory:
+    - Grouping by tens of millions of growing whole numbers takes up to about 1.9 times the memory, and is four to five times as
+      fast. A `sum` and a `count(*)` for each of 30 million ids took 2.8 to 3.1 instead of 1.7 GiB, and about 200 instead of
+      835 ms with 8 threads.
+    - `count(*)` or `DISTINCT` for a few million whole numbers in no order, of which a few later ones are very far away from the
+      others, takes up to three times the memory and up to about 1.6 times as long.
+    - With 16 threads, `count(*)` for each of a few million ids in no order can take up to twice the memory, in half the time.
+    - `INTERSECT` and `EXCEPT` of millions of numbers take about a tenth more.
+
+    With a tight limit and no spill directory, such a query can fail although it worked in 0.5.1. A spill directory or a larger
+    limit helps.
+
+### Faster
+
+We compared the packages of 0.5.1 and 0.6.0 on a dual 64-core EPYC 7763, in warm sessions. These are the seconds for all
+queries of a suite together, first with 0.5.1 and then with 0.6.0:
+
+| | Parquet files | 1 thread | 8 threads | 128 threads |
+| --- | --- | ---: | ---: | ---: |
+| TPC-H, scale factor 10 | ordinary | 38.3 → 38.0 | 5.21 → 5.03 | 2.13 → 1.39 |
+| | newer encodings | 39.0 → 13.4 | 5.28 → 1.90 | 2.11 → 1.43 |
+| TPC-H, scale factor 100 | ordinary | 404 → 393 | 54.4 → 50.9 | 17.5 → 7.76 |
+| ClickBench | ordinary | 199 → 142 | 30.2 → 20.4 | 13.0 → 5.47 |
+| | newer encodings | 237 → 137 | 41.1 → 20.7 | 25.7 → 6.61 |
+
+- **With few threads, the files decide.** Over Parquet files as most programs write them today, TPC-H takes only 1 to 6 % less
+  time, because most of the work is to unpack Zstd. Over files with the newer encodings, which store the differences between
+  neighboring numbers, it takes about two thirds less. A preview of DuckDB 2.1 wrote these files.
+- **With 128 threads** nearly all queries are faster over both kinds of files, because more of the threads find work.
+- **ClickBench** takes 29 to 58 % less time over ordinary files, and 42 to 74 % less over the others.
+
+Each query counts with its fastest warm run in a round, and with the median of two to five rounds. With one thread, TPC-H at
+scale factor 100 and ClickBench had only one round. The [benchmarks page](benchmarks.md) compares Quixote with other engines. It
+shows medians over whole sessions with a build of our own, so its times for the same case are a little longer. The times for
+DuckDB that came with 0.5.0 and 0.5.1 were too high, and the page has new ones (#404).
+
+Some single queries gain much more. We ran 0.5.1 and this version in turns, with 8 threads on a busy workstation. In the weakest
+of six rounds, these were:
+
+- **at least 100 times faster:** an `INSERT` of 5,000 rows of `VALUES` (#601);
+- **at least 30 times:** `min`, `max` and `count` of a Parquet column, answered from the footer (#637), an `UPDATE` of one row in
+  5 million (#683), `GROUP BY ... LIMIT 10` without `ORDER BY` (#381), and `ILIKE '%text%'` (#640);
+- **at least 10 times:** `ORDER BY` with a large `LIMIT` (#654) or on a column that already rises (#607), regular expressions that
+  only match (#644), and `executemany()` through ADBC (#651);
+- **at least 3 times:** strings with few values from Parquet (#413, #594), `count(s)` where a file has no NULL (#851), moving sums
+  (#468), and `CASE` and sorts with strings (#638, #639, #477).
+
+Joins get a better order if a filter picks a range of keys and the tables cover different ranges, such as one year of a
+calendar that is much longer than the sales. This needs Parquet files, and a few queries get a worse order (#763).
+
+Also faster:
+
+- registering an Arrow table with strings (#898);
+- groupings with many groups (#737, #749, #887), also by ids in no order to which newer ones were added: `count(*)` for each of 3
+  million took about 17 instead of 67 ms with 8 threads (#1069);
+- `DISTINCT` over whole numbers that lie far apart (#895), and joins that carry strings (#854);
+- queries that only select columns of a table in memory, with 32 threads or more. With 8 threads, a few take a little longer (#911);
+- windows in which one value of `PARTITION BY` has most of the rows (#915), and `lag` (#613), both with many threads;
+- Snappy and LZ4 files (#598, #681), files with a few large row groups, as PyArrow writes them by default (#501, #503, #542,
+  #786), and writing Parquet with more than about 30 threads (#955);
+- several queries at once (#596, #754, #879), and queries with very many threads (#864).
+
+**What can disappoint:**
+
+- **Small statements take about 30 % longer to plan,** because SQL can do much more now. Five of them take 184 instead of 140 µs
+  together with one thread, and run about as fast as before (235 instead of 225 µs). You can notice this if you run thousands of
+  them one after another (#923, #924, #927, #928).
+- **Two queries of TPC-H at scale factor 10 are slower with 128 threads:** query 16 (72 instead of 58 ms) and query 22 (62
+  instead of 49 ms).
+- **A `GROUP BY` of integers that spread widely, with one thread and a limit of 40 GiB or more for the query,** can take far more
+  memory. ClickBench query 35, counted from 0, takes 9.1 instead of 0.7 GiB, and 3.8 instead of 2.4 s. With a limit of 20 GiB or
+  less, or with more threads, it is as before.
+- **A `LEFT JOIN` whose `WHERE` drops the rows without a partner** is now planned as a `JOIN`, and a few of these queries get a
+  worse plan than in 0.5.1.
+- **A join that goes to disk** gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
+- **On a Mac,** files that are compressed with Zstd are read more slowly than they could be, as in 0.5.1, because of the compiler
+  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We plan to change
+  that in 0.6.1.
+
+**On a machine with two sockets, set [`cpu_threads`](python.md#runtimes-sessions-and-limits) yourself.** The default takes all
+hardware threads. In our measurements with TPC-H on a dual 64-core EPYC 7763, that was the slowest choice. Try one thread for
+each core, and fewer if your queries are small.
+
+### For C++ applications (experimental)
+
+- Supply tables, catalogs, scalar functions, table functions and aggregates of your own (#377, #419, #464, #546, #674),
+  and learn which columns, values and keys a query needs (#387, #514, #530). A scalar function can take an aggregate in the
+  same `SELECT`, as in `estimate(sketch(users))` (#883).
+- A catalog of yours can give all tables of a statement from one moment, and older versions of a table with
+  `FROM lake.s.t AT (VERSION => 3)` or `AT (TIMESTAMP => ...)` (#671).
+- SQL can change such a catalog, each statement as a whole or not at all: `INSERT INTO lake.s.t SELECT ...` (#710), `CREATE TABLE`,
+  also with `AS SELECT`, and `DROP TABLE` (#929), and `UPDATE` and `DELETE` (#941). For the last two, your catalog says what
+  identifies a row, such as a key, or the file and the place in it. A Parquet scan can give you both numbers. `MERGE` does not
+  work there yet.
+- Read Parquet files from your own storage and write them there (#697, #669), and scan the files of a table format, with
+  field IDs, hidden rows and older types (#662, #670).
+- If your storage takes 1 ms or longer for each request, a query waits for up to 32 row groups at once and not only for one
+  with each thread. That is faster and needs more memory. `max_contexts` sets the number yourself (#706).
+- A `Session` gives each query 128 MiB if you name no limit. With 32 threads or more, that lets only some of the threads read a
+  Parquet file at a time, so that the memory is enough (#855). This can make a scan slower. A larger `query_memory_limit` avoids it (#1057).
+- Reads of your sources and files, and calls of your scalar functions, run on threads of their own. So they can wait for a
+  server without taking a CPU thread from other queries, but the query keeps its memory meanwhile (#697). Aggregates and the
+  callbacks of a cancel must not wait. [Extend Quixote from C++](cpp.md) says it for each call.
 
 ## 0.5.1
 
@@ -33,7 +397,7 @@ the Quixote logo and favicon across 5 merged pull requests since 0.5.0.
 
     On 2026-12-22 we withdrew the DuckDB times and every chart that showed one
     (#404). Our script made DuckDB plan each query twice, and we did not mention its
-    option to keep footers in memory. [What went wrong](benchmarks.md#benchmarks)
+    option to keep footers in memory. [What went wrong](benchmarks.md#corrections)
 
 ## 0.5.0
 

@@ -67,11 +67,19 @@ class CancelCheck {
   uint32_t steps_ = 0;
 };
 
+inline constexpr size_t kQuantileSample = 4096;
+
 // Evaluates a quantile of the collected values in each row. fields[0] has their type.
 // The caller has sized `out` for the result and cleared its validity. Tests use a
 // smaller sample to exercise selection on a small group.
 void EvaluateQuantile(const BoundExpr& quantile, const Vector& collected, uint64_t count, Selection selection,
-                      KernelScratch::Slot& out, const QueryState* query, size_t sample_rows = 4096);
+                      KernelScratch::Slot& out, const QueryState* query, size_t sample_rows = kQuantileSample);
+
+// Append the adjacent quantiles that can read one copy of each group. Returns
+// zero to let the ordinary expression evaluator handle a single reader.
+size_t ProjectQuantiles(const std::shared_ptr<QueryBudget>& budget, const BoundPlan& plan, size_t first,
+                        const Vector& collected, uint64_t count, Selection selection, std::pmr::vector<Column>& columns,
+                        const QueryState* query);
 
 // The place of a quantile among `count` sorted values: `lower`, or that part of the
 // way to `upper`. A discrete quantile has the same place for both.

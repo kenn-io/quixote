@@ -1,5 +1,0 @@
-[[check]]
-name = "runtime-object"
-cwd = "$work"
-argv = ["objdump", "-d", "-C", "-r",
-  "$native_build/quixote/CMakeFiles/quixote_core.dir/src/runtime.cc.o"]

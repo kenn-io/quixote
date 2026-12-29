@@ -1,5 +1,0 @@
-[[build]]
-name = "restore-completion-owner"
-cwd = "$source"
-argv = ["patch", "--batch", "--reverse", "-p1", "-i",
-  "$source/benchmarks/experiments/completion_owner/runtime.patch"]

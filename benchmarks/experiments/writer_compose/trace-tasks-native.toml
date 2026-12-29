@@ -1,5 +1,0 @@
-[[build]]
-name = "full-task-observer-capacity"
-cwd = "$repo"
-timeout = 1200
-argv = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target", "writer_compose_candidate_mixed", "writer_compose_retained_mixed"]

@@ -49,15 +49,6 @@ std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_
 
 namespace {
 
-ExprAst PhysicalColumn(const std::string& physical, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Column;
-  out.pos = pos;
-  out.text = physical;
-  out.physical = physical;
-  return out;
-}
-
 ColumnRef HiddenColumn(const std::string& physical, Type type, bool nullable) {
   return {"", "", physical, detail::FoldAscii(physical), physical, type, nullable, true};
 }
@@ -192,10 +183,7 @@ struct Rows {
 ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::string>& right, Position pos) {
   std::vector<ExprAst> terms;
   for (size_t i = 0; i < left.size(); ++i) {
-    ExprAst equal;
-    equal.kind = ExprKind::Binary;
-    equal.pos = pos;
-    equal.text = "=";
+    auto equal = Node(ExprKind::Binary, pos, "=");
     equal.args = {PhysicalColumn(left[i], pos), PhysicalColumn(right[i], pos)};
     SetNesting(equal);
     terms.push_back(std::move(equal));
@@ -409,9 +397,7 @@ std::shared_ptr<TableRefAst> UnnestAsTable(const TableRefAst& unnest) {
   const std::string function = UnnestName(unnest), name = unnest.alias.empty() ? function : unnest.alias;
   const std::string list = detail::FoldAscii(name) == "__list" ? "__list_" : "__list";
   const auto column = [&](const std::string& qualifier, const std::string& text) {
-    ExprAst out;
-    out.kind = ExprKind::Column;
-    out.pos = unnest.pos;
+    auto out = Node(ExprKind::Column, unnest.pos);
     out.qualifier = qualifier;
     out.text = text;
     return out;

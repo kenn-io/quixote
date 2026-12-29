@@ -156,12 +156,6 @@ ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
   return out;
 }
 
-TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
-  const auto parts = ParseIsoTimestampParts(text, pos);
-  if (parts.digits > 6) Fail(pos, "timestamp supports up to microsecond precision here: " + std::string(text));
-  return TimestampValue{ScaleTicks(parts.seconds, parts.nanos, TimeUnit::Micro, "timestamp", text, pos), parts.zoned};
-}
-
 int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset) {
   const auto parts = ParseIsoTimestampParts(text, pos);
   const int64_t seconds = apply_offset ? parts.seconds : parts.seconds + parts.offset_seconds;

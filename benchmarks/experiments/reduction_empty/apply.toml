@@ -1,8 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/masked_reduce/masked_reduce.cc" = "9e3acb8e654e983d6ed3def6a0736bd20eff82cef992b320557a45dcb9e26245"
-"$source/benchmarks/experiments/masked_reduce/masked_reduce_avx2.cc" = "5dbe5d33e74f0292f6b1f8cfaa3d85f7b42c1ab36bccf2d03a36ddd29bed9a60"
-
-[[build]]
-name = "skip-empty-reduction-groups"
-cwd = "$source"
-argv = ["patch", "--batch", "--fuzz=0", "-p1", "-i", "$repo/benchmarks/experiments/reduction_empty/integration.patch"]

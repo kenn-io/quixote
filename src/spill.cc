@@ -7,6 +7,7 @@
 #include "path_text.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -324,7 +325,17 @@ bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::share
 
 void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
   FrameHash hash;
-  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
+  // Collects what is too short for a write of its own. A query writes to free memory, so this must not fail if other
+  // steps have taken all of it. Then a few bytes on the stack do.
+  std::array<std::byte, 512> few;
+  MutableBuffer more;
+  std::span<std::byte> staging = few;
+  try {
+    more = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
+    staging = {more.data(), more.size()};
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
   size_t used = 0;
   auto flush = [&] {
     file.Append({staging.data(), used});

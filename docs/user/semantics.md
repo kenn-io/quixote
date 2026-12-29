@@ -173,6 +173,21 @@ return 0.0 for -0.0 inside such a value.
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
 
+#### Fixed-size lists
+
+Vectors, such as the embeddings of texts, often come as an Arrow `fixed_size_list` or a
+Polars `Array`. Quixote reads them as a `List` and does not copy the values. That holds for
+tables, streams, ADBC and Vortex files, and for Parquet files that Arrow wrote from such
+columns. Results and written files then have lists too. To get the fixed size back, cast the
+result in Arrow:
+
+```python
+vectors = result["v"].cast(pa.list_(pa.float32(), 768))
+```
+
+One batch can have up to 2,147,483,647 values in such a column, which is 2.7 million rows of 768.
+Split a larger one first, for example with `table.to_reader(max_chunksize=1_000_000)`.
+
 ### Arithmetic and conversions
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
@@ -291,7 +306,9 @@ than the width of the type gives zero. In SQL a plain number is a `BIGINT`, so `
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
 only a sign, digits and space around them, while a SQL `CAST` accepts and rounds the rest. For a
-decimal, both round the digits beyond its scale. A floating-point number
+decimal, both round the digits beyond its scale. For a floating-point number,
+`cast()` reads `0x10` as 16 and fails for a number beyond the range, such as `1e400`.
+A SQL `CAST` fails for `0x10` and gives infinity for `1e400`. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
@@ -765,7 +782,8 @@ in input order. An offset at or beyond the end returns an empty result.
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
 The expressions of the select list right before a limit are computed after it, so
-a row that the limit or its offset leaves out raises no error there either. DuckDB
+a row that the limit or its offset leaves out raises no error there either. That is
+also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.
@@ -874,7 +892,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
-| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, because Quixote does not wait until the disk has all of it. |
+| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, and the one that it replaced is gone then, because Quixote does not wait until the disk has all of it. If that matters, sync the file and its folder after the write, in Python with `os.fsync`, or on macOS with `fcntl.F_FULLFSYNC`. |
 
 ## Disk spilling
 

@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 #include "run_test.h"
+#include "show_row.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -150,7 +151,6 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   CHECK(actual == expected);
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 std::vector<std::vector<Cell>> SortedRows(const Table& table) {
   std::vector<std::vector<Cell>> rows(table.num_rows());
   for (size_t c = 0; c < table.schema().fields.size(); ++c) {
@@ -947,9 +947,7 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
     CHECK(std::filesystem::is_empty(directory));
   }
 }
-#endif
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // One context may fill most of its limit with groups by strings if they go to a
 // top-K. These tables pass the quarter of the limit at which any other grouping
 // by strings goes to disk. Every query must finish within its limit.
@@ -1085,7 +1083,6 @@ void CheckLargeTable(const std::filesystem::path& directory, size_t half) {
   }
   CHECK(std::filesystem::is_empty(directory));
 }
-#endif
 
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
@@ -1189,6 +1186,37 @@ void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std:
     CHECK(std::memcmp(Columns(*output)[0].values.data(), expected.data(), sizeof(expected)) == 0);
   }
   CHECK(ledger->stats().spilled_bytes == 0);
+}
+// A query writes to free memory. So that works even if the rest of the query has taken all of it.
+void CheckWriteWithoutMemory(const std::shared_ptr<MemoryLedger>& ledger) {
+  const auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  const Schema schema{{{"number", Type::Int64}, {"text", Type::Utf8}}};
+  std::vector<int64_t> numbers;
+  std::vector<int32_t> ends{0};
+  std::string text;
+  for (int64_t i = 0; i < 100; ++i) {
+    numbers.push_back(i * i);
+    text += std::to_string(i);
+    ends.push_back(int32_t(text.size()));
+  }
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(numbers)))},
+                           Column{Buffer::Copy(budget, std::as_bytes(std::span(text))), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(ends))), 4}};
+  const auto batch = MakeBatch(budget, schema, numbers.size(), columns);
+  SpillFile file(ledger);
+  {
+    const auto rest = MutableBuffer::Allocate(budget, budget->state()->Available());
+    SpillWriter::Write(file, batch, budget);
+    SpillWriter::Write(file, batch, budget);
+  }
+  SpillReader reader;
+  for (int frame = 0; frame < 2; ++frame) {
+    const auto read = reader.Next(file, schema, budget);
+    RowSums wrote, got;
+    wrote.Add(batch);
+    if (read) got.Add(*read);
+    CHECK(got.rows == wrote.rows && got.ordered == wrote.ordered);
+  }
+  CHECK(!reader.Next(file, schema, budget));
 }
 // Threads that write to one file take turns. After a failure of one, the others fail too, and any of them can be the first to
 // say so. All have to give the reason.
@@ -1296,22 +1324,20 @@ int main(int argc, char** argv) {
     auto name = path.string();
     CHECK(mkdtemp(name.data()));
     ledger->spill = std::make_shared<SpillDirectory>(name);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (argc == 3 && argv[1] == std::string_view("large-table")) {
       RUN(CheckLargeTable(name, argv[2] == std::string_view("1")));
       CHECK(std::filesystem::remove(name));
       return 0;
     }
-#endif
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     RUN(CheckFixedWidths(ledger, budget));
     RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckWriteWithoutMemory(ledger));
     RUN(CheckReasonOfALostFile(ledger, budget));
     RUN(CheckNarrowOperands(ledger));
     RUN(CheckLargeAveragePartials(ledger));
     RUN(CheckNumericPartitions(ledger));
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     RUN(CheckBufferedReplay(name));
     RUN(CheckPartitionTopK(name));
     RUN(CheckMemoryOfLargeLimit(name));
@@ -1329,7 +1355,6 @@ int main(int argc, char** argv) {
     RUN(CheckRowsThatWait(name));
     RUN(CheckGroupsThatStay(name));
     RUN(CheckPrepareMergeHeadroomSpill(name));
-#endif
     RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
     RUN(CheckFrameBatches(ledger));

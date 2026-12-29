@@ -162,6 +162,32 @@ SELECT max(sum) AS largest FROM (SELECT i, a + b AS sum FROM small) AS s WHERE i
 largest int8
 127
 
+# Nor do rows behind a LIMIT, also if it takes more than one batch.
+statement ok
+CREATE TABLE behind AS SELECT i, CASE WHEN i < 40000 THEN 1 ELSE 9223372036854775807 END AS x FROM range(60000) AS r(i)
+
+foreach rows "10" "32768" "32769"
+
+query
+SELECT count(*) - ${rows} AS missing, max(y) AS y FROM (SELECT x + 1 AS y FROM behind WHERE i >= 0 LIMIT ${rows}) AS s
+----
+missing int64  y int64
+0              2
+
+endloop
+
+foreach rows "39999" "40000"
+
+# DuckDB computes the rest of its batch.
+skipif duckdb
+query
+SELECT count(*) - ${rows} AS missing, max(y) AS y FROM (SELECT x + 1 AS y FROM behind WHERE i >= 0 LIMIT ${rows}) AS s
+----
+missing int64  y int64
+0              2
+
+endloop
+
 # Nor do rows of a subquery that a later step drops: a condition above a UNION, a join, or a subquery in a condition.
 statement ok
 CREATE TABLE good AS SELECT i, k FROM small WHERE i IN (1, 3, 5)
