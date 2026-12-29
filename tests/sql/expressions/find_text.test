@@ -59,13 +59,14 @@ i int64  other int64
 2        3
 3        1
 
-# Only a row that needs the result computes it.
+# Only a row that needs the result can fail.
 query
-SELECT i, CASE WHEN i = 1 THEN length(replace(repeat('ab', 1000), 'a', t)) END AS n FROM (VALUES (1, 'xyz'), (2, repeat('x', 1000))) AS v(i, t) ORDER BY i
+SELECT i, CASE WHEN i = 1 THEN replace(s, n::INTEGER::VARCHAR, t) END AS replaced, CASE WHEN i = 1 THEN contains(s, n::INTEGER::VARCHAR) END AS has
+FROM (VALUES (1, 'a7b', '7', '-'), (2, 'a7b', 'x', '-')) AS v(i, s, n, t) ORDER BY i
 ----
-i int64  n int64
-1        4000
-2        NULL
+i int64  replaced utf8  has boolean
+1        a-b            true
+2        NULL           NULL
 
 statement error Type
 SELECT contains(s, 1) FROM (VALUES ('a')) AS v(s)
