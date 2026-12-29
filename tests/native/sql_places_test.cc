@@ -3,7 +3,9 @@
 // texts live that places point to. tests/sql/expressions/places_of_errors.test has the places within one statement.
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,6 +19,7 @@
 #include "quixote/table_function.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "sql/ast.h"
 
 using namespace quixote;
 
@@ -134,22 +137,52 @@ void APlaceInAnotherStatementSaysSo() {
   CHECK(Error(session.Sql("SELECT n FROM r", {}, {{"r", reader}})) == At(8, " of view 'v'"));
 }
 
+// Gives its rows only when somebody opens it.
+class LateRows : public BatchSource {
+ public:
+  explicit LateRows(const Table& rows) : schema_(rows.schema()), rows_(rows.batches().front()) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    open.wait();
+    return std::exchange(rows_, std::nullopt);
+  }
+  void RequestCancel() noexcept override {}
+  std::latch open{1};
+
+ private:
+  const Schema schema_;
+  std::optional<Batch> rows_;
+};
+
 // Places point to texts that belong to the queries of a statement and to their runs.
 void AnErrorCanComeAfterTheStatementIsGone() {
   WithWords words;
   auto& session = words.session;
+  const auto source = std::make_shared<LateRows>(session.Sql("SELECT id, s FROM words").Collect());
   auto rows = [&] {
-    return session.Sql("SELECT n + 1 AS m FROM given", {}, {{"given", session.Sql(kNumbers)}}).Stream();
+    const auto given = session.Sql("SELECT id, CAST(s AS INTEGER) AS n FROM late", {}, {{"late", session.FromSource(source)}});
+    return session.Sql("SELECT n + 1 AS m FROM given", {}, {{"given", given}}).Stream();
   }();
+  source->open.count_down();  // Now no query is left, and only the run can still hold the texts.
   CHECK(FirstLine(ErrorOf([&] { while (rows.Next()) {} })) == At(12, " of the statement behind 'given'"));
+}
 
-  // Statements that each read the one before are a chain, however long. Letting go of it takes no more stack for that.
-  auto chain = std::make_shared<detail::SourceTexts>();
-  for (int i = 0; i < 1'000'000; ++i) {
-    auto next = std::make_shared<detail::SourceTexts>();
-    next->Add(std::shared_ptr<const detail::SourceTexts>(std::exchange(chain, nullptr)));
-    chain = std::move(next);
-  }
+// Outside of SQL, queries can be joined to a chain of any length, and one can be there many times. A statement that reads the
+// last of them gives its name to all texts below.
+void ANameReachesTheTextsBelowOnce() {
+  using detail::SourceTexts;
+  const auto text = std::make_shared<const sql::SqlText>("SELECT 1");
+  auto last = std::make_shared<SourceTexts>();
+  last->Add(text);
+  const auto above = [](std::initializer_list<std::shared_ptr<const SourceTexts>> texts) {
+    auto next = std::make_shared<SourceTexts>();
+    for (const auto& each : texts) next->Add(each);
+    return next;
+  };
+  for (int i = 0; i < 64; ++i) last = above({above({last}), above({last})});  // 2 to the power of 64 ways to the text
+  for (int i = 0; i < 1'000'000; ++i) last = above({last});
+  last->ReadAs("all");
+  CHECK(text->Describe(0, "x").find(" of the statement behind 'all': x") != std::string::npos);
 }
 
 // A function of the host can keep what it makes while a statement is planned. The statement takes its text along when it goes.
@@ -176,6 +209,7 @@ int main() {
   RUN(ALongLineIsCut());
   RUN(APlaceInAnotherStatementSaysSo());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
+  RUN(ANameReachesTheTextsBelowOnce());
   RUN(WhatTheHostMakesHasNothingOfTheStatement());
   std::cout << "sql_places_test passed\n";
 }

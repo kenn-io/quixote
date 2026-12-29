@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -62,10 +63,16 @@ class SourceTexts {
   void Add(const std::shared_ptr<const SourceTexts>& others) {
     if (others && others.get() != this && std::ranges::find(others_, others) == others_.end()) others_.push_back(others);
   }
-  // Another text reads the query as `name`.
+  // Another text reads the query as `name`. Where nobody wrote a text that joins others, the name goes to each of those. There
+  // can be a long chain of them, and one can be part of many.
   void ReadAs(const std::string& name) const {
-    if (!texts_.empty()) return texts_.front()->ReadAs(name);
-    for (const auto& others : others_) others->ReadAs(name);  // Nobody wrote a text that joins these.
+    std::unordered_set<const SourceTexts*> seen{this};
+    for (std::vector<const SourceTexts*> left{this}; !left.empty();) {
+      const auto* const next = left.back();
+      left.pop_back();
+      if (!next->texts_.empty()) next->texts_.front()->ReadAs(name);
+      else for (const auto& others : next->others_) if (seen.insert(others.get()).second) left.push_back(others.get());
+    }
   }
 
  private:
