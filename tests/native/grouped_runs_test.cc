@@ -9,10 +9,14 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "radix_group.h"
+#include <array>
+#include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
+#include <string>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -23,19 +27,17 @@ struct Memory {
 };
 constexpr size_t kPartitions = 16, kChunkRows = 64;
 
-// The groups of the input after the partitions, by key, and how many rows were staged for them.
+// The groups of the input after the partitions, by key, and how many rows were staged for them. For a text stands its length.
 struct Partitioned {
   std::map<std::vector<Cell>, std::vector<Cell>> groups;
   size_t staged = 0;
 };
-Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::vector<std::vector<Cell>>& columns,
-                      Selection selection = {}) {
+Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selection = {}) {
   Memory memory;
   KernelScratch scratch(&memory.resource);
   // No row is drained before the count.
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 20);
-  const auto input = FixtureBatch(schema, columns);
-  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, columns[0].size(), selection, 0).empty());
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, input.num_rows(), selection, 0).empty());
   Partitioned out{.staged = radix.PendingRows()};
   for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
   for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
@@ -47,7 +49,8 @@ Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::ve
       std::vector<Cell> cells;
       for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
         const auto v = ColumnVector(plan.schema.fields[c].type, Columns(batch)[c], 0);
-        cells.push_back(IsValid(v, r) ? Cell{static_cast<int64_t>(ReadLane(v, r))} : Cell{});
+        if (plan.schema.fields[c].type.has_byte_offsets()) cells.push_back(static_cast<int64_t>(ReadString(v, r)->size()));
+        else cells.push_back(IsValid(v, r) ? Cell{static_cast<int64_t>(ReadLane(v, r))} : Cell{});
       }
       CHECK(out.groups.emplace(std::vector<Cell>(cells.begin(), cells.begin() + keys),
                                std::vector<Cell>(cells.begin() + keys, cells.end())).second);
@@ -55,9 +58,33 @@ Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::ve
   }
   return out;
 }
+Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::vector<std::vector<Cell>>& columns, Selection selection = {}) {
+  return Partition(plan, FixtureBatch(schema, columns), selection);
+}
 
 const Schema kSchema{{{"k", Type::Int64, true}, {"m", Type::Int32, true}, {"v", Type::Int64, true}, {"d", Type::Decimal128(18, 0), true}}};
 int64_t Bits(double value) { return std::bit_cast<int64_t>(value); }
+
+// Exercise both ends of a staged row. In particular 32-bit keys can put the
+// last value halfway through a word, right before the next row's header.
+void RowsOfDifferentWidths() {
+  const std::vector<std::vector<Cell>> columns{
+      {INT64_MIN, 7, INT64_MIN, 7, {}}, {3, {}, 3, 0, -7}, {0, 11, 0, -2, 4}, {1, 2, 1, 3, 4}};
+  for (const auto& keys : std::vector<std::vector<size_t>>{
+           {1}, {0}, {0, 1}, {0, 2}, {0, 1, 2}, {0, 2, 3}, {0, 1, 2, 3}}) {
+    std::vector<Expr> by;
+    for (const auto k : keys) by.push_back(Col(kSchema.fields[k].name));
+    const auto plan = BindGroupBy(BindInput(kSchema), by, {CountRows()});
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t r = 0; r < columns[0].size(); ++r) {
+      std::vector<Cell> key;
+      for (const auto k : keys) key.push_back(columns[k][r]);
+      auto& count = expected.try_emplace(key, std::vector<Cell>{0}).first->second[0];
+      ++*count;
+    }
+    CHECK(Partition(plan, kSchema, columns).groups == expected);
+  }
+}
 
 // Every aggregate that a staged row can carry for a run, against a plain loop over the rows.
 void RunsAndNulls() {
@@ -216,6 +243,43 @@ void RunsAreFoundAgain() {
   for (int64_t i = 0; i < 16'384; ++i) for (auto& column : columns) column.push_back(i < 4096 ? i : i / 8);
   // 4,096 single rows and 1,536 runs of eight. A few thousand rows may pass before the next look.
   CHECK(Partition(plan, kSchema, columns).staged < 8192);
+}
+
+// Key 2 crosses two runs and key 5 crosses three. A refusal at the second
+// boundary must leave even the first one available to the ordinary merge.
+void QuantilesAcrossRuns() {
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}, {"m", Type::Int32, true}}};
+  const auto output = BindGroupBy(BindInput(schema), {Col("k")},
+      {Col("v").Median().Alias("middle"), Col("m").QuantileCont(0.25).Alias("lo"), CountRows()});
+  const auto& plan = *output.upstream;
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  std::array<GroupContext, 3> groups;
+  const auto add = [&](size_t i, const std::vector<std::vector<Cell>>& rows) {
+    const auto batch = FixtureBatch(schema, rows);
+    std::vector<Column> input(Columns(batch).begin(), Columns(batch).end());
+    input[0].validity = {};  // The non-null key column has no bitmap.
+    groups[i].Init(&memory.resource, plan);
+    AccumulateGroups(scratch, plan, input, 0, batch.num_rows(), {}, *groups[i].state);
+  };
+  add(0, {{5, 5, 6}, {4, 10, {}}, {20, 30, {}}});
+  add(1, {{1, 2, 2, 5}, {1, 10, {}, 1}, {1, 2, 3, 12}});
+  add(2, {{2, 2, 3, 5}, {20, 30, 99, 7}, {4, 5, {}, 4}});
+
+  std::pmr::vector<GroupSlice> slices(&memory.resource);
+  CHECK(!MergeOrderedGroups(groups, 16, 64, slices));
+  CHECK(MergeOrderedGroups(groups, 16, 1024, slices));
+  std::vector<Batch> batches;
+  for (const auto& slice : slices) {
+    const auto& state = *groups[slice.source].state;
+    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, state, slice.begin, slice.end - slice.begin);
+    batches.push_back(Project(memory.budget, &memory.resource, scratch, output, Columns(batch), 0, batch.num_rows(), {}));
+  }
+  const auto table = Table::FromBatches(output.schema, std::move(batches));
+  CHECK(Values(table) == (std::vector<Cell>{1, 2, 3, 5, 6}));
+  CHECK(Values(table, 1) == (std::vector<Cell>{Bits(1), Bits(20), Bits(99), Bits(5.5), {}}));
+  CHECK(Values(table, 2) == (std::vector<Cell>{Bits(1), Bits(2.75), {}, Bits(10), {}}));
+  CHECK(Values(table, 3) == (std::vector<Cell>{1, 4, 1, 4, 1}));
 }
 
 // Of rows with equal ranks in one run the first stays, for the least and for the greatest.
@@ -435,6 +499,73 @@ void FloatSumsStaySingle() {
   CHECK(least.staged == 128 && least.groups.at({5}) == (std::vector<Cell>{Bits(0.1), Bits(1e16)}));
 }
 
+// NaN is greater than every number, wherever it stands in a run.
+void NaNIsTheGreatestOfARun() {
+  const Schema schema{{{"k", Type::Int64, false}, {"x", Type::Float64, false}}};
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<std::vector<Cell>> columns(2);
+  // The runs of 16 rows have it first, in the middle, last, everywhere and nowhere.
+  for (int64_t i = 0; i < 1280; ++i) {
+    const auto k = i / 16, place = i % 16, kind = k % 5;
+    columns[0].push_back(k);
+    columns[1].push_back(Bits(kind == 3 || place == (kind == 0 ? 0 : kind == 1 ? 7 : kind == 2 ? 15 : -1) ? nan : 1.5 + (place + 5) % 16));
+  }
+  const auto result = Partition(BindGroupBy(BindInput(schema), {Col("k")}, {Col("x").Min(), Col("x").Max()}), schema, columns);
+  CHECK(result.staged == 80 && result.groups.size() == 80);
+  for (const auto& [key, values] : result.groups) {
+    const auto least = std::bit_cast<double>(*values[0]), greatest = std::bit_cast<double>(*values[1]);
+    const auto kind = *key[0] % 5;
+    CHECK(kind == 3 ? std::isnan(least) : least == 1.5);
+    CHECK(kind == 4 ? greatest == 16.5 : std::isnan(greatest));
+  }
+}
+
+// A scan leaves decimals of a file in 4 or 8 bytes. Without NULLs they are copied as they are, 1,024 rows at a time.
+void NarrowDecimalsWithoutNulls() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")}, {Col("d").Sum(), Col("d").Avg(), CountRows()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 5000; ++i)
+    for (size_t c = 0; c < 4; ++c) columns[c].push_back(c < 3 ? i * 3 % 700 : i * 7919 % 100'003 - 50'000);
+  const auto wide = FixtureBatch(kSchema, columns);
+  const auto expected = Partition(plan, wide).groups;
+  CHECK(expected.size() == 700);
+  const auto narrow = [&]<class T>() {
+    Memory memory;
+    constexpr size_t kBefore = 3;  // The column begins later in its buffer.
+    std::vector<T> values(kBefore, 99);
+    for (const auto& cell : columns[3]) values.push_back(static_cast<T>(*cell));
+    std::vector<Column> views(Columns(wide).begin(), Columns(wide).end());
+    views[3] = Column(Buffer::Copy(memory.budget, std::as_bytes(std::span(values))), {}, kBefore, sizeof(T));
+    CHECK(Partition(plan, MakeSinkBatch(memory.budget, kSchema, columns[0].size(), views)).groups == expected);
+  };
+  narrow.operator()<int32_t>();
+  narrow.operator()<int64_t>();
+}
+
+// Different keys can have the same hash. Then only the keys tell the rows apart, also beside texts.
+void EqualHashesOfDifferentKeys() {
+  // The number that takes the hash of a row from `before` to `after`.
+  const auto number = [](uint64_t before, uint64_t after) {
+    const auto lane = (before ^ after) - 0x9e3779b97f4a7c15ULL - (before << 6) - (before >> 2);
+    uint64_t factor = 11400714785074694791ULL, inverse = 1;
+    for (int i = 0; i < 64; ++i) inverse *= 2 - factor * inverse;  // Modulo 2^64.
+    return static_cast<int64_t>(__builtin_bswap64(lane) * inverse);
+  };
+  const auto step = [](uint64_t before, int64_t value) { return RadixStepHash(before, RadixNumericLaneHash(value, true)); };
+  const auto first = RadixStepHash(0, HashText("x")), other = RadixStepHash(first, HashText("ab")), longer = RadixStepHash(first, HashText("abc"));
+  const auto hash = step(step(other, 1), 5);
+  const auto n2 = number(step(other, 2), hash), n3 = number(step(longer, 1), hash);
+  CHECK(step(step(other, 2), n2) == hash && step(step(longer, 1), n3) == hash);
+  std::string rows;
+  for (int i = 0; i < 100; ++i)
+    rows += std::string(i ? ", " : "") + "('x', 'ab', 1, 5), ('x', 'ab', 2, " + std::to_string(n2) + "), ('x', 'abc', 1, " + std::to_string(n3) + ")";
+  const Session session(Runtime::Make({1, 1, 1 << 30}), 1 << 30);
+  const auto table = session.Sql("SELECT t, u, CAST(m AS BIGINT) AS m, CAST(n AS BIGINT) AS n FROM (VALUES " + rows + ") AS r(t, u, m, n)").Collect();
+  const auto plan = BindGroupBy(BindInput(table.schema()), {Col("t"), Col("u"), Col("m"), Col("n")}, {CountRows()});
+  CHECK(Partition(plan, FirstBatch(table)).groups ==
+        (std::map<std::vector<Cell>, std::vector<Cell>>{{{1, 2, 1, 5}, {100}}, {{1, 2, 2, n2}, {100}}, {{1, 3, 1, n3}, {100}}}));
+}
+
 // A staged decimal sum has 64 bits. Runs that need more are added row by row.
 void DecimalRunsBeyond64Bits() {
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")}, {Col("d").Sum(), CountRows()});
@@ -466,15 +597,20 @@ void DecimalRunsBeyond64Bits() {
 int main() {
   try {
     RUN(ARunIsOneStagedRow());
+    RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());
     RUN(EndsOfEveryIntegerType());
     RUN(FloatSumsStaySingle());
+    RUN(NaNIsTheGreatestOfARun());
+    RUN(NarrowDecimalsWithoutNulls());
+    RUN(EqualHashesOfDifferentKeys());
     RUN(DecimalRunsBeyond64Bits());
     RUN(RowsOfARunStillJoin());
     RUN(LongRunsAtTheStartOfEachBatch());
     RUN(RunsAreFoundAgain());
+    RUN(QuantilesAcrossRuns());
     RUN(EqualRanksKeepTheFirstOfARun());
     RUN(RowsOfARunAreHandedBack());
     RUN(ErrorsAreThoseOfSingleRows());

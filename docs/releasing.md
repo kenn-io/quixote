@@ -27,8 +27,8 @@ Before freezing an alpha, record these values in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.5.1`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.5.1` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.6.0`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.6.0` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
 | Platforms | CPython 3.11–3.15; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
@@ -153,7 +153,7 @@ does not establish that it ran against an installed artifact.
 
 | Public workflow | Behavioral checks |
 | --- | --- |
-| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_boolean.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
+| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_arrow_types.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
 | Aggregation followed by filter/project/limit | `tests/python/test_stages.py`, `test_limit.py`; installed `tests/consumer/query.cc` |
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |

@@ -47,6 +47,17 @@ void SumsOfASubqueryAreReused(const std::shared_ptr<Runtime>& runtime) {
       {"SELECT id, count(*)" + shops + large + ") GROUP BY id", twice}, {"SELECT id, avg(units)" + shops + large + ") GROUP BY id", twice}});
 }
 
+// Operators of bits and functions of numbers are like + in a plan. A key that another one determines is computed after the grouping, and
+// NULL for an outer row without a match never equals anything, so an inner join is enough.
+void OperatorsOfBitsAreLikeOthers(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (i BIGINT, j BIGINT)", "INSERT INTO t VALUES (1, 1), (6, 1), (3, 2), (NULL, 3)"});
+  std::vector<Plan> plans{{"SELECT j, j & 1, count(*) FROM t GROUP BY j, j & 1", {{"group [", 1}, {"__gk", 0}}}};
+  for (const std::string item : {"max(v.i) + 1", "max(v.i) & 7", "max(v.i) ^ 2", "sin(max(v.i))", "gcd(max(v.i), 6)"})
+    plans.push_back({"SELECT j FROM t WHERE i = (SELECT " + item + " FROM t v WHERE v.j = t.j)", {{"inner join", 1}, {"left join", 0}}});
+  Check(session, plans);
+}
+
 // A condition that a semi join has settled leaves no filter behind the join, which would copy every row that stays.
 void SettledConditionsLeaveNoFilter(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -172,6 +183,15 @@ void RangesOfKeys(const std::shared_ptr<Runtime>& runtime, const std::string& fo
   CHECK(session.Sql("SELECT * FROM old_sales, days, customers WHERE old_sales.day = days.day AND old_sales.customer = customers.customer").Collect().num_rows() == 0);
 }
 
+// LIMIT 1 for each outer row keeps one row for each in memory if there are many to choose from.
+void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
+  const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
+  Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
+                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}}});
+}
+
 // EXPLAIN writes a part that a query reads in many places only once, and then its number. Otherwise its text would double with
 // each level.
 void RepeatedPartsHaveANumber(const std::shared_ptr<Runtime>& runtime) {
@@ -198,12 +218,14 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(SumsOfASubqueryAreReused(runtime));
+  RUN(OperatorsOfBitsAreLikeOthers(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
   RUN(ConditionsMoveIntoLateral(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
+  RUN(OneRowOfManyIsKept(runtime));
   RUN(RepeatedPartsHaveANumber(runtime));
   CHECK(wrong == 0);
 }

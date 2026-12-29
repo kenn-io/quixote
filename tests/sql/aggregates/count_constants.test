@@ -1,0 +1,77 @@
+# A constant that is not NULL counts every row, as * does. With DISTINCT it counts once, and not at all without rows.
+
+statement ok
+CREATE TABLE t (k INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'a'), (1, NULL), (2, 'b'), (NULL, 'a'), (2, 'b')
+
+query
+SELECT count(*) AS a, count(1) AS b, count('x') AS c, count(false) AS d, count(DATE '2024-02-03') AS e, count(NULL) AS f, count(NULL::INTEGER) AS g FROM t
+----
+a int64  b int64  c int64  d int64  e int64  f int64  g int64
+5        5        5        5        5        0        0
+
+query
+SELECT count(DISTINCT 1) AS a, count(DISTINCT 'x') AS b, count(DISTINCT NULL) AS c FROM t
+----
+a int64  b int64  c int64
+1        1        0
+
+query
+SELECT count(DISTINCT 1) AS a, count(1) AS b, count(DISTINCT 1) + count(DISTINCT 2) AS c, count(DISTINCT k) AS d FROM t
+----
+a int64  b int64  c int64  d int64
+1        5        2        2
+
+query
+SELECT count(1) AS a, count(*) AS b, count(DISTINCT 1) AS c, count(DISTINCT 1) FILTER (WHERE k = 7) AS d FROM t WHERE k > 5
+----
+a int64  b int64  c int64  d int64
+0        0        0        0
+
+query
+SELECT count(DISTINCT 1) AS a FROM t WHERE k > 5
+----
+a int64
+0
+
+query
+SELECT count(1) FILTER (WHERE k = 1) AS a, count(1) FILTER (WHERE s IS NULL) AS b, count([k, 1]) AS c, count({'a': 1}) AS d FROM t
+----
+a int64  b int64  c int64  d int64
+2        1        5        5
+
+query
+SELECT k, count(1) AS a, count(*) AS b, count(DISTINCT 1) AS c, count(DISTINCT s) AS d FROM t GROUP BY k ORDER BY k NULLS FIRST
+----
+k int32  a int64  b int64  c int64  d int64
+NULL     1        1        1        1
+1        2        2        1        1
+2        2        2        1        1
+
+query
+SELECT k, count(1) AS n FROM t GROUP BY k HAVING count(1) > 1 AND count(DISTINCT 'x') = 1 ORDER BY k
+----
+k int32  n int64
+1        2
+2        2
+
+query
+SELECT k, s, count(1) OVER () AS a, count(1) OVER (PARTITION BY k) AS b, count(1) OVER (ORDER BY k NULLS FIRST, s NULLS FIRST ROWS 1 PRECEDING) AS c, count(DISTINCT 1) OVER (PARTITION BY s) AS d
+FROM t ORDER BY k NULLS FIRST, s NULLS FIRST
+----
+k int32  s utf8  a int64  b int64  c int64  d int64
+NULL     a       5        1        1        1
+1        NULL    5        2        2        1
+1        a       5        2        2        1
+2        b       5        2        2        1
+2        b       5        2        2        1
+
+query
+SELECT x, (SELECT count(1) FROM t WHERE t.k = v.x) AS a, (SELECT count(DISTINCT 1) FROM t WHERE t.k = v.x) AS b FROM (VALUES (1), (2), (3)) v(x) ORDER BY x
+----
+x int64  a int64  b int64
+1        2        1
+2        2        1
+3        0        0

@@ -405,15 +405,15 @@ void WrongOptions(Session& session) {
   rejects({.field_ids = {{1, 2}, {3, 4}}}, "column a needs 1 IDs and has 2");
   rejects({.field_ids = {{-1}, {2, 3}}}, "column a has a negative ID");
   rejects({.field_ids = {{1}, {2, 1}}}, "field ID 1 occurs twice");
-  // Each level has the one below it 16 times, so this has 16 to the power of 12 fields.
+  // Each column stays within the per-type nested field limit (2^16 - 2 = 65,534 fields), while 17
+  // columns together exceed ParquetSchemaLimits::nodes (1<<20).
   auto wide = Type::Int64;
-  for (int level = 0; level < 12; ++level) {
-    std::vector<Field> parts;
-    for (int i = 0; i < 16; ++i) parts.push_back({"f" + std::to_string(i), wide, true, {}});
-    wide = Type::Struct(std::move(parts));
-  }
+  for (int level = 0; level < 15; ++level) wide = Type::Struct({{"a", wide, true, {}}, {"b", wide, true, {}}});
+  Schema wide_schema;
+  for (int c = 0; c < 17; ++c) wide_schema.fields.push_back({"x" + std::to_string(c), wide, true, {}});
   auto file = std::make_shared<MemoryOutput>();
-  Fails<EngineError>(session.FromTable(Table::FromBatches({{{"x", wide, true, {}}}, {}}, {})), file, {.field_ids = {{1}}}, "too large");
+  Fails<EngineError>(session.FromTable(Table::FromBatches(wide_schema, {})), file,
+                     {.field_ids = std::vector<std::vector<int32_t>>(17, {1})}, "too large");
   bool failed = false;
   try { (void)WriteParquet(query, std::shared_ptr<OutputFile>()); }
   catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }

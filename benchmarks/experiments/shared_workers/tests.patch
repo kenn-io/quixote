@@ -1,8 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -422,3 +422,5 @@
- endif()
-
- include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/read_continuation/tests.cmake")
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/shared_workers/tests.cmake")

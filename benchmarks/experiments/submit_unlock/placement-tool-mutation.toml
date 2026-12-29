@@ -1,6 +1,0 @@
-[[check]]
-name = "must-count-return-moves"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-sync", "pytest", "-q", "tests/tools/test_pidstat_report.py::test_worker_summary_counts_return_moves_and_excludes_process_totals", "--tb=short", "--basetemp=$work/pidstat-tool-mutation"]
-expect_nonzero = true
-stdout_contains = "1 failed"

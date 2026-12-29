@@ -17,12 +17,18 @@
 
 namespace quixote {
 namespace detail {
+inline constexpr size_t kMaxNestedFields = 65536;
+inline constexpr size_t kMaxNestedTextBytes = 16u << 20;
+
 struct TypeFields {
-  explicit TypeFields(std::vector<Field> fields) : fields(std::move(fields)) {}
+  TypeFields(std::vector<Field> fields, size_t total_fields, size_t total_text_bytes)
+      : fields(std::move(fields)), total_fields(total_fields), total_text_bytes(total_text_bytes) {}
   explicit TypeFields(std::string timezone) : timezone(std::move(timezone)) {}
   mutable std::atomic<size_t> refs{1};
   std::vector<Field> fields;
   std::string timezone;  // a Timestamp's zone other than UTC
+  size_t total_fields = 0;
+  size_t total_text_bytes = 0;
 };
 }  // namespace detail
 
@@ -33,19 +39,40 @@ void Type::ReleaseFields(const detail::TypeFields* fields) noexcept {
   if (fields->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete fields;
 }
 bool Type::FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b) {
-  return a->fields == b->fields && a->timezone == b->timezone;
+  return a->total_fields == b->total_fields && a->total_text_bytes == b->total_text_bytes &&
+         a->fields == b->fields && a->timezone == b->timezone;
 }
 
 Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
   if (fields.empty()) throw EngineError(ErrorCode::Invalid, "nested type requires fields");
   std::unordered_set<std::string_view> names;
+  size_t total_fields = 0;
+  size_t total_text_bytes = 0;
+  auto add_text = [&](size_t bytes) {
+    if (bytes > detail::kMaxNestedTextBytes - total_text_bytes)
+      throw EngineError(ErrorCode::ResourceLimit, "nested type names exceed size limit");
+    total_text_bytes += bytes;
+  };
   for (const auto& f : fields) {
     if (f.name.empty() || f.name.find(char(0)) != std::string::npos || !names.insert(f.name).second)
       throw EngineError(ErrorCode::Invalid, "empty, duplicate or invalid nested field name");
     if (f.type.depth_ >= 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
     depth_ = std::max(depth_, static_cast<uint8_t>(1 + f.type.depth_));
+    const size_t child_fields = 1 + (f.type.is_nested() ? f.type.fields_->total_fields : 0);
+    if (child_fields > detail::kMaxNestedFields - total_fields)
+      throw EngineError(ErrorCode::ResourceLimit,
+                        "nested type exceeds " + std::to_string(detail::kMaxNestedFields) + " fields");
+    total_fields += child_fields;
+    add_text(f.name.size());
+    add_text(f.type.timezone().size());
+    for (const auto& [key, value] : f.metadata) {
+      add_text(sizeof(Metadata::value_type));
+      add_text(key.size());
+      add_text(value.size());
+    }
+    if (f.type.is_nested()) add_text(f.type.fields_->total_text_bytes);
   }
-  fields_ = new detail::TypeFields(std::move(fields));
+  fields_ = new detail::TypeFields(std::move(fields), total_fields, total_text_bytes);
 }
 Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
 Type Type::Timestamp(TimeUnit unit, std::string_view timezone) {

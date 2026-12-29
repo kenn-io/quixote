@@ -101,6 +101,7 @@ Expr Evaluate(const PlannerState& st, const std::string& what, const BoundVal& v
   try {
     return FoldConstant(st.session, value.expr, value.type).value_or(LitNull(value.type));
   } catch (const EngineError& error) {
+    if (NamesPlace(error)) throw;
     Fail(pos, what + ": " + error.what(), error.code());
   }
 }
@@ -121,7 +122,7 @@ std::optional<Value> Convert(PlannerState& st, const BoundVal& value, const Type
   } catch (const EngineError& error) {
     // Another number would need another type, and not a CAST.
     if (number) Fail(pos, takes + "and " + value.type.ToString() + " " + ValueOf(value.expr).ToString() + " is out of its range");
-    if (std::string_view(error.what()).starts_with("SQL error")) throw;  // has the position already
+    if (NamesPlace(error)) throw;
     Fail(pos, error.what(), error.code());
   }
   if (!converted) return Value::Null(type);

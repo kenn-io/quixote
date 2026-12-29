@@ -3,8 +3,10 @@
 #include "nested_copy.h"
 #include "string_search_block.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
+#include <span>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -210,17 +212,66 @@ static int DecodeCodePoint(std::string_view s) {
   return value;
 }
 
+struct CaseRange { int first, last, step, delta; };
+
+static constexpr int MapCase(std::span<const CaseRange> ranges, int cp) {
+  const auto it = std::lower_bound(ranges.begin(), ranges.end(), cp, [](const auto& r, int v) { return r.last < v; });
+  return it != ranges.end() && cp >= it->first && (cp - it->first) % it->step == 0 ? cp + it->delta : cp;
+}
+
 static int SimpleCaseFold(int cp) {
   if (cp < 128) return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
-  static constexpr struct { int first, last, step, delta; } folds[] = {
+  static constexpr CaseRange folds[] = {
 #include "regex_casefold.inc"
   };
-  const auto it = std::lower_bound(std::begin(folds), std::end(folds), cp,
-                                   [](const auto& r, int v) { return r.last < v; });
-  if (it != std::end(folds) && cp >= it->first && (cp - it->first) % it->step == 0) {
-    return cp + it->delta;
+  return MapCase(folds, cp);
+}
+
+#include "letter_case.inc"
+
+// The characters up to here have an array: Latin, Greek, Cyrillic, Armenian and Hebrew ones.
+static constexpr int kNearLetters = 0x600;
+static constexpr auto NearLetters(std::span<const CaseRange> ranges) {
+  std::array<uint16_t, kNearLetters> letters{};
+  for (int cp = 0; cp < kNearLetters; ++cp) letters[cp] = static_cast<uint16_t>(MapCase(ranges, cp));
+  return letters;
+}
+
+size_t ChangeLetterCase(std::string_view text, char* to, bool lower) noexcept {
+  static constexpr auto near_upper = NearLetters(kUpperCase), near_lower = NearLetters(kLowerCase);
+  const auto& near = lower ? near_lower : near_upper;
+  const std::span<const CaseRange> all = lower ? std::span<const CaseRange>(kLowerCase) : kUpperCase;
+  const auto byte = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
+  char* const begin = to;
+  for (size_t i = 0; i < text.size();) {
+    const auto c = byte(i);
+    if (c < 0x80) {
+      *to++ = static_cast<char>(near[c]);
+      ++i;
+      continue;
+    }
+    if (c >= 0xc2 && c < 0xc0 + (kNearLetters >> 6) && i + 1 < text.size() && (byte(i + 1) & 0xc0) == 0x80) {
+      const auto other = near[(c & 0x1f) << 6 | (byte(i + 1) & 0x3f)];
+      i += 2;
+      if (other >= 0x80 && other < 0x800) {
+        *to++ = static_cast<char>(0xc0 | other >> 6);
+        *to++ = static_cast<char>(0x80 | (other & 0x3f));
+      } else {
+        to += EncodeUtf8(other, to);
+      }
+      continue;
+    }
+    const auto next = NextCharacter(text, i);
+    // No letter from U+3000 to U+9FFF has a case, and Chinese and Japanese texts consist of little else.
+    const int cp = c >= 0xe3 && c <= 0xe9 ? -1 : DecodeCodePoint(text.substr(i, next - i));
+    const int other = cp < 0 ? cp : MapCase(all, cp);
+    if (other != cp) {
+      to += EncodeUtf8(static_cast<uint32_t>(other), to);
+      i = next;
+    }
+    while (i < next) *to++ = text[i++];
   }
-  return cp;
+  return static_cast<size_t>(to - begin);
 }
 
 static bool CharsMatch(std::string_view a, std::string_view b, bool case_insensitive) {

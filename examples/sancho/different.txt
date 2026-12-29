@@ -1,0 +1,3 @@
+symbols
+int
+2

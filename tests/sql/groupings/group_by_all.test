@@ -42,6 +42,15 @@ paid boolean  visits int64
 false         2
 true          3
 
+# Only a subquery inside of the subquery reads the row.
+query
+SELECT (SELECT max(s.city) FROM shops AS s WHERE EXISTS (SELECT 1 FROM shops WHERE shops.shop = visits.shop AND shops.city = s.city)) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY city
+----
+city utf8  visits int64
+Oslo       3
+Rome       1
+NULL       1
+
 query
 SELECT shop, (SELECT city FROM shops WHERE shops.shop = visits.shop) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY shop
 ----
@@ -74,10 +83,39 @@ city utf8  visits int64
 Oslo       5
 
 query
+SELECT (SELECT max(s.city) FROM shops AS s WHERE s.shop = (SELECT min(visits.shop))) AS city, count(*) AS visits FROM visits GROUP BY ALL ORDER BY city
+----
+city utf8  visits int64
+Oslo       5
+
+# Here visits is the table of the subquery. So there is no key, and one group also without rows.
+query
+SELECT (SELECT max(visits.city) FROM shops AS visits WHERE EXISTS (SELECT 1 FROM shops AS s WHERE s.shop = visits.shop)) AS city, count(*) AS visits FROM visits WHERE id > 9 GROUP BY ALL
+----
+city utf8  visits int64
+Rome       0
+
+query
 SELECT (SELECT max(visits.shop)) + row_number() OVER () AS n FROM visits GROUP BY ALL
 ----
 n int64
 4
+
+# The count belongs to the innermost query: 1, or 0 for NULL. DuckDB refuses windows that read the row with GROUP BY ALL.
+skipif duckdb
+query
+SELECT shop, rank() OVER (ORDER BY (SELECT count((SELECT visits.shop)))) AS place FROM visits GROUP BY ALL ORDER BY shop
+----
+shop int32  place int64
+1           2
+2           2
+3           2
+NULL        1
+
+statement error Invalid
+SELECT (SELECT city FROM shops WHERE shops.shop = visits.shop) || row_number() OVER () AS n FROM visits GROUP BY ALL
+----
+GROUP BY ALL cannot group on a window expression
 
 # DuckDB refuses GROUPING() with GROUP BY ALL.
 skipif duckdb

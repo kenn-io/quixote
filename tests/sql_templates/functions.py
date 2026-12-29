@@ -5,6 +5,7 @@ import datetime as dt
 from decimal import Decimal as D, ROUND_HALF_UP, localcontext
 import itertools
 import math
+import struct
 
 import pyarrow as pa
 
@@ -58,10 +59,29 @@ def rounding(file):
     file.table_of(sql + " ORDER BY nr", whole)
     file.table_of(sql + " WHERE nr % 3 <> 1 ORDER BY nr", whole.take([nr for nr in range(len(x)) if nr % 3 != 1]))
 
+    # A FLOAT is rounded by its own digits, and then to the nearest FLOAT.
+    def nearest(value):
+        near, = struct.unpack("I", struct.pack("f", abs(value)))
+        some = [(struct.unpack("f", struct.pack("I", bits))[0], bits % 2) for bits in range(max(near - 1, 0), near + 2)]
+        return math.copysign(min(some, key=lambda one: (abs(D(one[0]) - abs(value)), one[1]))[0], value)
+
+    singles = [0.0, 0.125, 1.25, 2.5, 2.675, 0.15, 99.5, 16777215.0, 2.0**63, 3.342e38, 2.0**-149, 2.0**-127, *(struct.unpack("f", struct.pack("I", file.random.randrange(0x7F7F0000)))[0] for _ in range(300))]
+    singles = [signed for single in singles for near in struct.unpack("f", struct.pack("f", single)) for signed in (near, -near)] + [math.inf, -math.inf, math.nan, None]
+    digits = [-40, -38, -17, -1, 0, 1, 2, 9, 12, 13, 38, 45, 100]
+    with localcontext() as context:
+        context.prec = 300
+        rounded = {f"r{k}": pa.array([one if one is None or not math.isfinite(one) else nearest(D(one).quantize(D(1).scaleb(-many), ROUND_HALF_UP)) for one in singles], pa.float32()) for k, many in enumerate(digits)}
+    file.arrow("singles", table(x=(pa.float32(), singles)))
+    file.table_of(f"SELECT nr, {', '.join(f'round(x, {many}) AS r{k}' for k, many in enumerate(digits))} FROM singles ORDER BY nr", pa.table({"nr": pa.array(range(len(singles)), pa.int64()), **rounded}))
+
     some = ["-125.500", "-1.250", "-0.500", "0.000", "0.500", "1.250", "125.500", None]
     file.arrow("v", table(x=(pa.float64(), [one and float(one) for one in some]), d=(pa.decimal128(7, 3), [one and D(one) for one in some])))
     file.compare("v", [f"{function}({column})" for function in ("abs", "floor", "ceil", "round") for column in "xd"] + [
         f"round({column}, {many})" for column in "xd" for many in (-100, -2, -1, 1, 6, 100) if (column, many) != ("x", 100)])  # DuckDB changes 125.5 there.
+    # The largest numbers have no room for a carry.
+    file.statement(f"CREATE TABLE ends AS SELECT * FROM (VALUES ({'9' * 38}), (-{'9' * 38}), (NULL)) AS q(d)", duckdb=False)
+    file.query("SELECT d, round(d, -2147483648) AS a, round(d, 2147483647) AS b, abs(d) AS c FROM ends", [f"{name} decimal128(38, 0)" for name in "dabc"], [(sign + "9" * 38, "0", sign + "9" * 38, "9" * 38) for sign in ("", "-")] + [(None,) * 4], nosort=True)
+    file.refused("Invalid", "overflow", "SELECT round(d, -1) FROM ends", "SELECT round(d, -38) FROM ends")
 
 
 def arithmetic(file):
@@ -180,6 +200,16 @@ def nullif(file):
                 "SELECT nullif(max(i), 10.0) AS v FROM t", "SELECT t.nr FROM t JOIN t u ON nullif(t.i, 1.0) = u.i ORDER BY 1"):
         file.query(sql)
     file.refused("Type", "incompatible SQL types", "SELECT nullif(i, day) FROM t")
+    # Each level has an argument of a wider type. If the first one stood twice in the plan, 40 levels would never end, as in DuckDB.
+    deep = "i"
+    for level in range(40):
+        deep = f"nullif({deep}, {('b', 'd', 'f', 'wide')[level % 4]})"
+    file.query(f"SELECT {deep} AS v FROM t ORDER BY nr", ["v int32"], [(1,), (None,), (None,)])
+    # Texts with offsets of two sizes. The type is that of the first one, also in a union with it.
+    file.statement("CREATE TABLE u AS SELECT nr, s, l::LARGE_VARCHAR AS l FROM (VALUES (1, 'a', 'a'), (2, 'b', 'c'), (3, NULL, 'd'), (4, 'a longer text than twelve', NULL)) AS q(nr, s, l)", duckdb=False)
+    for one, other, kind, left in (("s", "l", "utf8", [None, "b", None, "a longer text than twelve"]), ("l", "s", "large_utf8", [None, "c", "d", None])):
+        file.query(f"SELECT nullif({one}, {other}) AS v FROM u ORDER BY nr", [f"v {kind}"], [(value,) for value in left])
+        file.query(f"SELECT nullif({one}, {other}) AS v FROM u WHERE nr < 3 UNION ALL SELECT {one} FROM u WHERE nr < 2", [f"v {kind}"], [(value,) for value in [*left[:2], "a"]])
 
 
 # Most dates take a fast way, and the last two lie outside of it.

@@ -37,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name  # noqa: E402
-from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT  # noqa: E402
+from benchmarks.engines import has_client  # noqa: E402
 from benchmarks.file_reads import UNTRACED_ENGINES  # noqa: E402
 from benchmarks.first_run import read_missing  # noqa: E402
 from benchmarks.tpch.cpus import physical_cores, shared_machine, stop_children_too  # noqa: E402
@@ -51,11 +51,12 @@ OTHERS, RELEASE, MAIN = PARTS = ("others", "release", "main")
 QUIXOTE = ("quixote-sql-open", "quixote-sql", "quixote-sql-open-keys", "quixote")
 TPCH_ONLY = {"quixote", "quixote-sql-open-keys", "polars"}
 # At every thread count, each engine runs as the page shows it.
-SHOWN = ("quixote-sql-open", "quixote", "duckdb-metadata-cache", "clickhouse-local", "chdb", "datafusion-pushdown", "polars")
+SHOWN = ("quixote-sql-open", "quixote", "duckdb-metadata-cache", "duckdb-dev-metadata-cache", "clickhouse-local", "chdb", "datafusion-pushdown",
+         "polars")
 # At the highest one, these show what remembered footers and declared keys change.
 COMPARED = ("quixote-sql", "quixote-sql-open-keys", "duckdb")
 # The other defaults that we changed, one round for the table of settings.
-DEFAULTS = ("datafusion",)
+DEFAULTS = ("datafusion", "duckdb-dev")
 
 
 @dataclass(frozen=True)
@@ -229,7 +230,7 @@ def unchecked(checkouts: dict[str, Path], out: Path, wanted: list[Cell], machine
         suite = json.loads(path.read_text()) if path.exists() else {}
         if not cell.engine.startswith(UNTRACED_ENGINES) and cell.engine not in suite.get("file_reads", {}):
             found.append(f"{cell}: nobody counted its reads")
-        if cell.condition == WARM_SESSION and cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in WITH_CLIENT:
+        if cell.condition == WARM_SESSION and has_client(cell.engine):
             check = suite.get("client_checks", {}).get(cell.engine)
             if check is None:
                 found.append(f"{cell}: nobody compared our script with its own client")

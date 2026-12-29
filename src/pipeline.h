@@ -63,6 +63,7 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* scan_op = nullptr;
@@ -100,8 +101,9 @@ struct OutputState {
     }
     if (extra.empty()) {
       const auto cap = max_buffered > 1 ? max_buffered - 1 : 1;
-      extra.resize(cap);
+      // `extra` comes last. If there is no memory for the other one, the next context must not find a ring.
       extra_ordinals.resize(cap);
+      extra.resize(cap);
     }
     const auto slot = (extra_head + extra_count) % extra.size();
     extra[slot].emplace(std::move(value));

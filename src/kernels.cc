@@ -219,6 +219,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
+  if (expr.op == Op::AtTimeZone) return "a timestamp in the time zone '" + expr.text + "' is out of range";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
   if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
@@ -241,7 +242,9 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     if (index - 2 < of.fields.size()) return &of.fields[index - 2];
     return index - 2 == of.fields.size() ? &of.otherwise : nullptr;
   };
+  const auto* place = &expr.place;
   for (const BoundExpr* failed = &expr;;) {
+    if (failed->place.text) place = &failed->place;
     const BoundExpr* first = nullptr;
     const BoundExpr* cause = nullptr;
     for (size_t i = 0; !cause && operand(*failed, i); ++i) {
@@ -258,9 +261,9 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     }
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
-      if (failed->op == Op::MapPack) throw EngineError(ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
+      if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
       const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
-      throw EngineError(too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
+      ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
   }

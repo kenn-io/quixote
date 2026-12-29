@@ -306,7 +306,8 @@ A downstream limit stops the stages in its own input subtree.
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
 its unspecified output order. A projection right before a limit is computed after
-it, for the rows that are left, so an error in another row is not reported. Python accepts nonnegative integers through
+it, for the rows that are left, so an error in another row is not reported. One before a
+sort with a limit is computed after both, except for the sort keys. Python accepts nonnegative integers through
 UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
 Zero validates the full bound plan but skips all preceding execution, source
 claims and data pulls. Downstream reductions still see empty input normally.
@@ -579,8 +580,7 @@ memory is kept. Instead K yields: before a thread uses the memory that it takes,
 enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
-K is also at most a quarter of R and at most 8 GiB by default. It is off where R
-is below 8 GiB, because keeping less than 2 GiB cost more than it saved.
+K is also at most a quarter of R and at most 8 GiB by default, however small R is.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory

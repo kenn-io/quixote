@@ -14,6 +14,7 @@
 #include <set>
 #include <thread>
 
+#include "core.h"
 #include "run.h"
 #include "running.h"
 #include "show.h"
@@ -27,7 +28,8 @@ constexpr const char* kUsage = R"(usage: sqltest [options] FILE[:LINE] or FOLDER
 With a line, only the test on this line runs, after all statements before it.
 
   --stress          divide even a few rows among all threads, once with 2 and once with 3 of them
-  --little-memory   run each query with 256, 64, 32 and 16 KiB: it gives the right answer or says that it needs more
+  --little-memory   run each query with 256, 64, 32 and 16 KiB: it gives the right answer or says that it needs more.
+                    A query below `answers with N KiB` has to answer with that, on one thread
   --threads N       threads of the engine (4)
   --memory N        only this limit, in KiB
   -j N              files at a time (one for each core)
@@ -47,13 +49,6 @@ struct Target {
   std::size_t line = 0;
 };
 
-std::size_t Number(const std::string& text) {
-  std::size_t number = 0;
-  const auto* const end = text.data() + text.size();
-  const auto [rest, error] = std::from_chars(text.data(), end, number);
-  return error == std::errc{} && rest == end ? number : 0;
-}
-
 std::string Count(std::size_t number, const std::string& what, const std::string& more) {
   return std::to_string(number) + " " + (number == 1 ? what : more);
 }
@@ -62,6 +57,7 @@ struct Command {
   std::vector<Settings> runs{};  // Of each file, one after the other.
   std::size_t jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, kMostRunning);
   bool complete = false, list = false, help = false;
+  bool limits = false;  // Also run each query that has to answer with so much memory with just that.
   std::vector<Target> targets{};
   std::string name{}, mode{};  // The program, and what `runs` came from.
 
@@ -98,6 +94,7 @@ struct Command {
         settings.memory = memory, settings.threads = count;
         runs.push_back(settings);
       }
+    limits = little && !settings.stress;
     mode = std::string(settings.stress ? " --stress" : "") + (little ? " --little-memory" : "");
   }
 
@@ -129,20 +126,6 @@ struct Command {
   }
 };
 
-std::string Json(const std::string& text) {
-  std::string out = "\"";
-  for (const unsigned char c : text) {
-    if (c == '"' || c == '\\') out += '\\';
-    if (c >= 32) out += static_cast<char>(c);
-    else {
-      char code[8];
-      std::snprintf(code, sizeof(code), "\\u%04x", static_cast<unsigned>(c));
-      out += code;
-    }
-  }
-  return out + '"';
-}
-
 // For programs that compare the same tests with another engine.
 std::string List(const std::string& path, const std::vector<Record>& records) {
   std::string out;
@@ -150,6 +133,10 @@ std::string List(const std::string& path, const std::vector<Record>& records) {
     out += "{\"file\": " + Json(path) + ", \"line\": " + std::to_string(record.line) + ", \"loop\": " + Json(record.loop) + ", \"sql\": " + Json(record.sql) +
            ", \"duckdb_differs\": " + Json(record.duckdb_differs);
     if (!record.error_kind.empty()) out += ", \"kind\": " + Json(record.error_kind) + ", \"error\": " + Json(record.error_text);
+    if (record.program) {
+      const auto core = CoreAsJson(record.sql);
+      out += ", \"program\": true" + (core.empty() ? "" : ", \"core\": " + core);
+    }
     if (record.count) out += ", \"count\": " + std::to_string(*record.count);
     if (record.query) {
       if (record.same) out += ", \"same\": true";
@@ -227,6 +214,19 @@ class Run {
         At(line);
       };
       result.failures = AnswerPlainly(records, at);
+      std::set<std::size_t> limits;
+      if (command_.limits && result.failures.empty())
+        for (const auto& record : records)
+          if (record.limit) limits.insert(record.limit);
+      for (const auto limit : limits) {
+        auto chosen = records;
+        std::erase_if(chosen, [&](const Record& record) { return record.query && record.limit != limit; });
+        const Settings run{.threads = 1, .memory = limit};
+        result = RunTests(std::move(chosen), lines.size(), run, at);
+        options = Command::Options(run);
+        if (!result.failures.empty()) break;
+        result = {};  // The numbers at the end are those of the other runs.
+      }
       for (const auto& run : command_.runs) {
         if (!result.failures.empty()) break;
         const auto spilled = result.spilled, limited = result.limited;

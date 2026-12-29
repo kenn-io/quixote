@@ -586,7 +586,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
-    if (expr.exact_sum && !FitsResult(state[c], expr.type)) ThrowSumOverflow();
+    if (expr.exact_sum && !FitsResult(state[c], expr.type)) ThrowSumOverflow(expr.place);
     if (expr.type.is_nested() && KeepsKey(expr.op)) {
       return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
@@ -615,7 +615,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     if (plan.values[c]->type.id() == TypeId::Decimal128) {
       Int128 decimal = 0;
       if (valid && !decimals[c].Get(plan.values[c]->type, decimal))
-        throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+        ThrowAt(expr.place, ErrorCode::Invalid, "decimal sum overflow");
       Write(output, plan.schema.fields[c].type, 1, [](uint64_t row) { return row; },
             [=](uint64_t) { return decimal; }, [=](uint64_t) { return valid; });
     } else {

@@ -281,6 +281,20 @@ def test_a_report_with_older_settings_of_an_engine_is_measured_again(tmp_path: P
     assert not is_complete_report(path, "duckdb-metadata-cache", 8, "warm-session")
 
 
+@pytest.mark.parametrize("package", ["duckdb==2.1.0.dev5", "build/wheels/duckdb-2.1.0.dev5-cp312-abi3-manylinux_2_28_x86_64.whl"])
+def test_a_report_of_the_pinned_version_is_none_of_the_package_that_replaces_it(tmp_path: Path, monkeypatch, package: str):
+    from dataclasses import replace
+
+    from benchmarks.tpch.suite import is_complete_report
+
+    monkeypatch.setitem(CONFIGURATIONS, "duckdb-dev", replace(CONFIGURATIONS["duckdb-dev"], package=package))
+    path = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb-dev", 8, 30.0)]) / "duckdb-dev-8t-warm-session.json"
+    _rewrite(path, lambda r: r.update(version="2.1.0.dev5"))
+    assert is_complete_report(path, "duckdb-dev", 8, "warm-session")
+    _rewrite(path, lambda r: r.update(version="2.0.1"))
+    assert not is_complete_report(path, "duckdb-dev", 8, "warm-session")
+
+
 def test_cpu_time_of_an_engines_own_client_is_not_noise():
     before = cpus._own_cpu_seconds()
     subprocess.run([sys.executable, "-c", "import time\nwhile time.process_time() < 0.05: pass"], check=True)
@@ -443,8 +457,8 @@ def _scaling_dir(root: Path, name: str, commit: str, cpu: str, reports: list[tup
                   "pin": "physical", "dataset_sha256": "d" * 64, "condition": "warm-session", "timed_runs": 3, "runs": []}
     for engine, threads, seconds in reports:
         each = seconds * 1000 / 22
-        options = CONFIGURATIONS[engine].options if engine in CONFIGURATIONS else {}
-        report = {"condition": "warm-session", "engine": engine, "threads": threads, "version": "1", "runs": 3, "settings": {"options": options},
+        options, version = (CONFIGURATIONS[engine].options, CONFIGURATIONS[engine].version or "1") if engine in CONFIGURATIONS else ({}, "1")
+        report = {"condition": "warm-session", "engine": engine, "threads": threads, "version": version, "runs": 3, "settings": {"options": options},
                   "frontend": "plans" if engine == "quixote" else "sql", "file_format": "parquet",
                   "open_scans": "-open" in engine, "primary_keys": engine.endswith("-keys"), "one_runtime": True,
                   "total_median_ms": seconds * 1000, "summary": {"passed": 22, "failed": 0, "total": 22},

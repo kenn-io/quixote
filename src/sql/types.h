@@ -25,7 +25,6 @@ struct ParsedTimestamp {
   int64_t offset_seconds = 0;  // the written offset, already subtracted from seconds
 };
 ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos);
-TimestampValue ParseIsoTimestamp(std::string_view text, Position pos);  // microseconds
 // Ticks of `unit`; finer digits than the unit holds are truncated.
 // apply_offset false keeps the written wall-clock time (an explicitly naive literal).
 int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset = true);
