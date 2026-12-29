@@ -75,14 +75,15 @@ jobs:
             platform: linux
             ccache-archive: ccache-4.14.2-linux-x86_64-glibc.tar.xz
             ccache-sha: bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160
-            mold-archive: mold-3.0.0-x86_64-linux.tar.gz
+            mold-archive: v3.0.0/mold-3.0.0-x86_64-linux.tar.gz
             mold-sha: 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
-            ccache-archive: ccache-4.14.2-linux-aarch64-glibc.tar.xz
-            ccache-sha: 1f3c155db005d3d1b99ce5c8ce40a1afd45507fef0168c36a6b0fd6e628d0168
-            mold-archive: mold-3.0.0-aarch64-linux.tar.gz
-            mold-sha: 52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577
+            # These run with glibc 2.28, which the image of the wheels has. The usual ccache and mold 3.0.0 need a newer one on ARM.
+            ccache-archive: ccache-4.14.2-linux-aarch64-musl-static.tar.xz
+            ccache-sha: b1b583cd76980b291c4a25b95d8cb2cf1637b4a58083b9c53014780c7548f8d0
+            mold-archive: v2.42.0/mold-2.42.0-aarch64-linux.tar.gz
+            mold-sha: 3c9a0a3624aac8a2007569ae50c33b3129a0f0ae8bcc974aeee2f8939d295190
           - runner: macos-15
             platform: macos
             ccache-archive: ccache-4.14.2-darwin.tar.gz
@@ -187,7 +188,7 @@ jobs:
           MOLD_SHA: ${{ matrix.mold-sha }}
         run: |
           mkdir -p prefix/mold
-          curl -fL "https://github.com/rui314/mold/releases/download/v3.0.0/$MOLD_ARCHIVE" -o prefix/mold/archive
+          curl -fL "https://github.com/rui314/mold/releases/download/$MOLD_ARCHIVE" -o prefix/mold/archive
           printf '%s  %s\n' "$MOLD_SHA" prefix/mold/archive | shasum -a 256 --check
           tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
           rm prefix/mold/archive
