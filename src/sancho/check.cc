@@ -308,6 +308,8 @@ class TableChecker {
     return out_.steps.size() - 1;
   }
 
+  static constexpr auto kUntilThen = "until then, `float(x)` makes a float of an int";
+
   static ValuePtr Finished(ValuePtr value, Place place) {
     if (value->type.kind == Kind::Decimal) NotYet(place, "the type decimal", "beside a float, a number such as 0.5 is a float");
     return value;
@@ -352,7 +354,7 @@ class TableChecker {
         if (of.kind == Node::Kind::Float) return Float("-" + of.text, of.place);
         auto value = Bind(of);
         if (!Number(value->type.kind)) Refuse(node.place, "a minus is for numbers, and this is " + Name(value->type.kind));
-        if (value->type.kind != Kind::Float) NotYet(node.place, "arithmetic on " + Name(value->type.kind));
+        if (value->type.kind != Kind::Float) NotYet(node.place, "arithmetic on " + Name(value->type.kind), kUntilThen);
         const auto type = value->type;
         return Make({.op = Op::Minus, .type = type, .parts = {std::move(value)}});
       }
@@ -373,7 +375,7 @@ class TableChecker {
       if (!Number(kind))
         Refuse(node.place, "`" + node.text + "` is for numbers, and one side is " + Name(kind), kind == Kind::Text ? "texts are joined by `concat(a, b)`" : "");
     }
-    if (left->type.kind != Kind::Float && right->type.kind != Kind::Float) NotYet(node.place, "arithmetic without a float");
+    if (left->type.kind != Kind::Float && right->type.kind != Kind::Float) NotYet(node.place, "arithmetic without a float", kUntilThen);
     const Type type{Kind::Float, left->type.optional || right->type.optional};
     const auto op = node.text == "+" ? Op::Add : node.text == "-" ? Op::Subtract : Op::Multiply;
     return Make({.op = op, .type = type, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});

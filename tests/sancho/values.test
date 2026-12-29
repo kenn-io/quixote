@@ -113,6 +113,7 @@ table result: each row of numbers
   y = i + 1
 ----
 line 5, column 9: arithmetic without a float is not supported yet
+    until then, `float(x)` makes a float of an int
 
 # `float` rounds an int to the nearest one. What is missing stays missing.
 statement ok
