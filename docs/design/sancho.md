@@ -182,6 +182,10 @@ Each step takes the finished result of the one before.
 5. **`having`** keeps the rows for which a condition on the finished columns is true. It never
    changes a value in a row that stays, so a window in step 4 still sees the rows that go.
 6. **`sort by`, then `first n rows`,** or the first n rows for each value of some columns.
+7. **`keep only`** leaves the named columns, in this order. The rows and their order stay, also if the
+   columns that they were sorted by go. Without a column of the key the table has no key any more.
+   Without one of the series or the time it has neither series nor time, so a timed table is then
+   [open](#known-at).
 
 `sort by` changes the sequence in which the rows are given out. It does not change series and
 time: a window or lookup goes by those.
