@@ -423,7 +423,7 @@ application selection is always the explicit API argument.
 ## Optional Parquet reader and writer
 
 The Parquet component builds two private PIC static codecs from vendored sources:
-Zstandard 1.5.7, and the Brotli decoder. No system package, external codec prefix
+Zstandard 1.6.0, and the Brotli decoder. No system package, external codec prefix
 or download is needed. Their upstream archives and file hashes are in
 `third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
 archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary
@@ -590,7 +590,8 @@ every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
 the ADBC validation suite. The native tests also run on the optional TBB executor,
 with the oldest oneTBB that it accepts. The Python module of this job is built
-without TBB, like the wheels.
+without TBB, like the wheels. A second job compiles the library with GCC on an ARM
+machine, and runs nothing.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that

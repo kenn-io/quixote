@@ -543,6 +543,17 @@ void PlanWorkLimitTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT (" + between(16) + ") IS NOT NULL AS x" + from);
   }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // A Sancho program passes on columns instead: here each line all those above it. That costs little, up to a point.
+  (void)s.Execute("CREATE TABLE numbers AS SELECT 1.0::DOUBLE AS a0");
+  const auto chain = [](int lines) {
+    std::string program = "input numbers\n  a0 : float\n\ntable result: each row of numbers\n";
+    for (int i = 1; i <= lines; ++i) program += "  a" + std::to_string(i) + " = a" + std::to_string(i - 1) + " + 1.0\n";
+    return program;
+  };
+  CHECK(s.Sancho(chain(50)).Collect().num_rows() == 1);
+  const CapGuard low(200);
+  ExpectThrows([&] { (void)s.Sancho(chain(300)); }, ErrorCode::ResourceLimit, "Sancho error: the program is too large to plan");
 }
 
 // The limit above is for trees that double with each level. A large statement that only is long, or reads wide tables, has
@@ -1541,9 +1552,6 @@ void ReviewRegressionTests() {
     ExpectThrows([&] {
       (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
     }, ErrorCode::Invalid);
-    ExpectThrows([&] {
-      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
-    }, ErrorCode::Type, "literal");
   }
 
   // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)
@@ -2501,7 +2509,7 @@ void ParquetSqlTests() {
     // Decline: LIMIT 0.
     check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 0",
                "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 0", false);
-    // Decline: throwing deferred expression (modulo by zero on a losing row must still throw!).
+    // A modulo by zero on a losing row does not count, but as the key it is needed for each row.
     {
       std::vector<std::optional<int64_t>> big_k(2000), big_p(2000);
       for (int64_t i = 0; i < 2000; ++i) {
@@ -2513,13 +2521,12 @@ void ParquetSqlTests() {
       WriteParquet(s4.Sql("SELECT k, p FROM ovf_ref"), pq_ovf,
                    {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
       RegisterParquet(s4, "ovf_pq", pq_ovf);
-      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0; 100 % p MUST still fail!
-      ExpectThrows([&] {
-        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_ref ORDER BY k DESC LIMIT 5").Collect();
-      }, ErrorCode::Invalid);
-      ExpectThrows([&] {
-        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_pq ORDER BY k DESC LIMIT 5").Collect();
-      }, ErrorCode::Invalid);
+      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0.
+      for (const std::string table : {"ovf_ref", "ovf_pq"}) {
+        CHECK(IntValues(s4.Sql("SELECT 100 % p AS q, k FROM " + table + " ORDER BY k DESC LIMIT 5").Collect(), 0) ==
+              std::vector<std::optional<int64_t>>(5, 100));
+        ExpectThrows([&] { (void)s4.Sql("SELECT k, 100 % p AS q FROM " + table + " ORDER BY q DESC LIMIT 5").Collect(); }, ErrorCode::Invalid);
+      }
     }
     std::filesystem::remove_all(dir);
   }

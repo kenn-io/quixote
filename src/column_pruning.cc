@@ -124,8 +124,10 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
         if (kept[c]) in[c] = 1;
       for (const auto& k : spec.keys) in[k.column] = 1;
       for (size_t f = 0; f < nfns; ++f)
-        if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op))
+        if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op)) {
           in[spec.functions[f].column] = 1;
+          if (HasSecondColumn(spec.functions[f].op)) in[spec.functions[f].by] = 1;
+        }
       break;
     }
     case StageKind::Call: {
@@ -505,6 +507,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
       if (!actual_out[orig + f]) continue;
       auto fn = spec.functions[f];
       if (WindowFunctionHasInput(fn.op)) fn.column = up_map.slots[fn.column];
+      if (HasSecondColumn(fn.op)) fn.by = up_map.slots[fn.by];
       win->functions.push_back(std::move(fn));
       out->schema.fields.push_back(stage.schema.fields[orig + f]);
     }

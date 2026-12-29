@@ -65,6 +65,10 @@ size_t CountCharacters(std::string_view text);
 size_t PrefixBytes(std::string_view text, uint64_t chars, size_t* actual_chars = nullptr);
 int64_t StrposString(std::string_view text, std::string_view needle, LiteralSearch search, Utf8Counter count);
 void InitCapString(std::string_view text, char* dst);
+// Writes the text with every letter in upper or lower case, one character for one, and returns its size there. Some letters
+// of two bytes have another case of three, and none grows by more.
+constexpr size_t LetterCaseRoom(size_t size) { return size + size / 2; }
+size_t ChangeLetterCase(std::string_view text, char* to, bool lower) noexcept;
 int32_t AsciiCodePoint(std::string_view text);
 size_t EncodeUtf8(uint32_t cp, char out[4]);
 }

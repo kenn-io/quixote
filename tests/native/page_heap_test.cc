@@ -321,7 +321,7 @@ void SanitizerSeesFreedAndForeignBytes() {
 #else
   CHECK(PageHeap::DefaultCap(uint64_t{64} << 30) == uint64_t{8} << 30);
   CHECK(PageHeap::DefaultCap(uint64_t{16} << 30) == uint64_t{4} << 30);
-  CHECK(PageHeap::DefaultCap((uint64_t{8} << 30) - 1) == 0);
+  CHECK(PageHeap::DefaultCap(512 * MiB) == 128 * MiB);
 #endif
 }
 

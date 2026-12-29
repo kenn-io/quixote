@@ -9,11 +9,17 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 
 ## Current decision
 
-Use Acero's batched SwissTable algorithms for the next implementation. The
-fingerprint experiment below regresses common queries and is not adopted.
-`main` keeps the original linear lookup while the Acero candidate is
-qualified, with one exception that is in every build. Eligible groupings
-switch to hash partitions and SwissTable lookup once a context passes
+Groupings use the original linear lookup in the table of each context, and
+SwissTable lookup in hash partitions. Two replacements for the linear lookup
+were tried: Acero's batched SwissTable algorithms for every grouping, and a
+fingerprint index. Both slowed common queries down, so neither was adopted.
+Their code is no longer in the tree. Read it in
+[the last commit that has it](https://github.com/kenn-io/quixote/tree/0d38c2f70fa4e223d7ede85e8f5d948b68cf5362), where
+`QUIXOTE_EXPERIMENTAL_ACERO_GROUPING` turns the first one on and
+`src/group_index.{h,cc}` is the second. The rest of this page says how they
+worked and what they measured.
+
+Eligible groupings switch to hash partitions and SwissTable lookup once a context passes
 131,072 groups, fewer with more than eight contexts, or 16,384 with less
 than 64 MiB per context. A context may hold more if its groups repeat and the
 table still fits its share of the last cache (`RadixGroupState::TableLimit`).
@@ -30,10 +36,6 @@ mutex to transfer live bytes from working to held memory. With this change
 the skewed integer key was 17% slower at 18 threads on the M5 Max, compared
 with 130% slower when every allocation took the mutex. That loss, four slower
 ClickBench queries and slower string-key groupings that spill are accepted.
-
-The experimental `group_index.{h,cc}` compiles only into its standalone test.
-Its source and tests preserve the investigation. The public query benchmark
-remains useful for the Acero port.
 
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in the initial numeric grouping implementation (provenance in
@@ -62,7 +64,7 @@ Its table uses 32-bit hashes; qualify the matching hash path as part of the
 port, including deliberately colliding hashes. Do not silently truncate and
 assume the existing 64-bit hash has equivalent behavior.
 
-Implementation sequence:
+The plan for the port was:
 
 1. Copy the selected clean-pin files with source hashes and Apache attribution.
    Adapt private buffers and temporary vectors to context-owned budgeted PMR
@@ -84,7 +86,7 @@ Implementation sequence:
 
 ## Portable Acero port
 
-`src/swiss_table.{h,cc}` now carries the portable filter/find/new-key mapping
+`src/swiss_table.{h,cc}` carries the portable filter/find/new-key mapping
 and two-pass growth algorithm. The
 [source receipt](acero-swiss-table-provenance.json) identifies every original
 file by the clean-pin hash. Blocks keep Acero's reversed eight-byte stamps
@@ -92,14 +94,11 @@ and compact group IDs; temporary vectors use its padded LIFO discipline.
 PMR vectors replace Arrow buffers, exceptions replace Status, and memcpy-based
 loads avoid aliasing typed PMR storage through a different integer type.
 
-The portable port landed as a standalone test in PR #9. Ordinary SDK and
-wheel builds use SwissTable in hash partitions and keep the original
-linear lookup for the other grouping tables. Configure with
-`-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON` to select Acero for both ingestion
-and context merging. The standalone SwissTable test runs in either build.
-See the [benchmark and qualification commands](../../benchmarks/experiments/group_index/README.md).
+The portable port landed as a standalone test in PR #9. The build option used
+it for both ingestion and context merging. See the
+[benchmark and qualification commands](https://github.com/kenn-io/quixote/blob/0d38c2f70fa4e223d7ede85e8f5d948b68cf5362/benchmarks/experiments/group_index/README.md).
 
-In the Acero build, key expressions produce dense selected values, validities
+In that build, key expressions produced dense selected values, validities
 and Arrow's 32-bit integer hashes. Ingestion and merging split input into up to
 1024 keys per lookup. The table
 stores dense IDs and uses exact key and validity checks for hash collisions.
@@ -191,7 +190,7 @@ throughput by 2–3% over the revised candidate. The nullable tuple case lost
 4% in one series and gained 2% in the other. The trial adds another gather
 to a path that already loads the same blocks during filtering. It stays in
 the measured research artifacts. Sharing block loads between filtering and
-ID extraction is the next lookup experiment.
+ID extraction was the next lookup experiment.
 
 ## Fused single-key lookup
 
@@ -218,7 +217,7 @@ and compiler flags with `QUIXOTE_EXPERIMENTAL_ACERO_GROUPING` OFF and ON.
 | Two keys, 4 workers | 30.81 / 31.19 | 25.90 / 25.44 | 1.185× / 1.277× | 0.997× / 1.014× |
 | Two nullable keys, 4 workers | 34.39 / 34.92 | 33.67 / 34.28 | 1.000× / 1.000× | 1.005× / 1.021× |
 
-Keep the linear lookup as the default. Batching improved the first prototype,
+The linear lookup stayed the default. Batching improved the first prototype,
 but low-cardinality single-key queries still ran slower than both the linear
 lookup and the previous experimental binary. Non-null tuples retained their
 throughput advantage over linear. The nullable tuples were at parity.
@@ -229,7 +228,7 @@ worker. Both trials and the historical executables are in the Linux evidence
 capsule. Its research results directory is `quixote-fused-simd-20261129`.
 The archive SHA-256 is `31a23a9dd8c83fccf1e4f29ed06dee72fa2e88e14e4d3cec40d0047694d8be96`.
 It contains the measured executables, source, Q6 inputs, build flags and raw
-results. The [recipe](../../benchmarks/experiments/group_index/fused.toml)
+results. The [recipe](https://github.com/kenn-io/quixote/blob/0d38c2f70fa4e223d7ede85e8f5d948b68cf5362/benchmarks/experiments/group_index/fused.toml)
 replays all seven shapes.
 
 ## Fingerprint experiment
@@ -281,7 +280,7 @@ unaligned loads, including a final group immediately before a guard page.
 ## Owning-query measurements
 
 The first fingerprint table and the home-probe revision both pass functional
-checks, but neither clears the performance target. They remain test-only.
+checks, but neither clears the performance target.
 The original linear table remains the comparison, including cases where it wins.
 
 Median throughput relative to that original, with values above 1 faster:
@@ -305,6 +304,6 @@ The frontend and compiler optimization flags match across each host's versions.
 The initial GCC image outlines FindOne; the home revision removes that call.
 The home revision still loses to the original despite removing that call.
 Home placement and the smaller hot path changed together, so the screen does
-not isolate their individual costs. The next implementation ports Acero's
-batch lookup as described above. Scope here is in-memory numeric grouping. The original
+not isolate their individual costs. The port of Acero's batch lookup came
+next, as described above. Scope here is in-memory numeric grouping. The original
 Acero/page, mixed-query latency and full Q1 gates remain open.
