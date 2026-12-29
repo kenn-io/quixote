@@ -15,6 +15,8 @@ table result: each group of trades by sym
   high = max(price)
   low  = min(price)
 """
+SANCHO = {"quixote.statement.language": "sancho"}
+
 start = datetime(2026, 3, 2, 14, 30, tzinfo=timezone.utc)
 trades = pa.table({
     "sym": ["MSFT", "AAPL", "AAPL"],
@@ -29,9 +31,12 @@ with qe.Session() as session:
 with quixote.adbc.connect() as connection:
     with connection.cursor() as sql:
         sql.adbc_ingest("trades", trades)
-    with connection.cursor(adbc_stmt_kwargs={"quixote.statement.language": "sancho"}) as cursor:
+    with connection.cursor(adbc_stmt_kwargs=SANCHO) as cursor:
         cursor.execute(PROGRAM)
         assert cursor.fetch_arrow_table().equals(result)
 
-assert result.to_pydict() == {"sym": ["AAPL", "MSFT"], "high": [181.0, 420.25], "low": [180.25, 420.25]}
+assert result.to_pylist() == [
+    {"sym": "AAPL", "high": 181.0, "low": 180.25},
+    {"sym": "MSFT", "high": 420.25, "low": 420.25},
+]
 print(result)
