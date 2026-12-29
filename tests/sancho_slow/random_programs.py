@@ -42,15 +42,24 @@ VALUES = {
     "decimal": {"DECIMAL(9, 2)": [0.5, -12.25, 1234567.89, 3], "DECIMAL(4, 1)": [0.1, -0.3, 999.9], "SMALLINT": [1, -2, 300]},
 }
 WRITTEN = {"decimal": "decimal(9, 2)"}  # In an input, where a type is not written as it is called here.
+def always(_):
+    return True
+
+
 # Functions of one row: for each type of a result the name and the types of the arguments. The result can be missing if one of these can,
-# or with "all" only if all can.
+# or with "all" only if all can. `ln`, `log10` and `exp` are not here, because two libraries can differ in the last digit of them.
 FUNCTIONS = {
-    "int": [("abs", ["int"], any), ("least", ["int", "int"], all), ("greatest", ["int", "int", "int"], all)],
-    "decimal": [("abs", ["decimal"], any), ("greatest", ["decimal", "int"], all)],
-    "float": [("abs", ["float"], any), ("least", ["float", "float"], all), ("greatest", ["int", "float"], all)],
-    "text": [("least", ["text", "text"], all), ("greatest", ["text", "text"], all)],
+    "bool": [(name, ["text", "text"], any) for name in ("starts_with", "ends_with", "contains")],
+    "int": [("abs", ["int"], any), ("least", ["int", "int"], all), ("greatest", ["int", "int", "int"], all), ("sign", ["float"], any), ("sign", ["decimal"], any),
+            ("mod", ["int", "divisor"], any), ("round", ["decimal"], any), ("floor", ["decimal"], any), ("ceil", ["decimal"], any), ("length", ["text"], any), ("int", ["text"], always)],
+    "decimal": [("abs", ["decimal"], any), ("greatest", ["decimal", "int"], all), ("mod", ["decimal", "divisor"], any), ("round", ["decimal", "digits"], any)],
+    "float": [("abs", ["float"], any), ("least", ["float", "float"], all), ("greatest", ["int", "float"], all), ("sqrt", ["float"], always), ("sqrt", ["int"], always),
+              ("mod", ["float", "divisor"], any), ("round", ["float", "digits"], any)],
+    "text": [("least", ["text", "text"], all), ("greatest", ["text", "text"], all), ("lower", ["text"], any), ("upper", ["text"], any), ("concat", ["text", "text"], any),
+             ("left", ["text", "int"], any), ("substring", ["text", "int", "int"], any), ("replace", ["text", "text", "text"], any), ("text", ["int"], any), ("text", ["decimal"], any)],
     "instant": [("least", ["instant", "instant"], all)],
 }
+WRITTEN_OUT = {"divisor": ["3", "-7", "10"], "digits": ["0", "1", "2"]}
 NAMES = ["low", "a", "b_1", "twice", "x_y", "key", "last", "price", "size", "note", "first"]
 
 
@@ -149,6 +158,8 @@ class Lines:
 
     def value(self, kind, depth=0):
         """A value of this type as text, which can stand beside any operator, and its type."""
+        if kind in WRITTEN_OUT:
+            return self.random.choice(WRITTEN_OUT[kind]), kind
         pick, chance = self.random.choice, self.random.random()
         there = self.names(kind)
         if depth > 2 or chance < 0.4 or kind in ("text", "instant") and there and chance < 0.8:

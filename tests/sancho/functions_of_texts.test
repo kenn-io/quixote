@@ -1,0 +1,135 @@
+statement ok
+CREATE TABLE people AS SELECT * FROM (VALUES
+  (1::BIGINT, 'Élise', 2::BIGINT), (2, '  Öz ' || chr(160), -1), (3, 'ab%b_', 9), (4, '', 0), (5, NULL, 1), (6, 'Bob', NULL)) AS t(id, name, n)
+
+# Characters count, and not bytes.
+program
+input people
+  key id : int
+  name : text?
+  n : int?
+
+table result: each row of people
+  keep id
+  size  = length(name)
+  small = lower(name)
+  large = upper(name)
+  bare  = trim(name)
+  begin = left(name, 2)
+  end   = right(name, n)
+----
+id int64  size int64?  small utf8?  large utf8?  bare utf8?  begin utf8?  end utf8?
+1         5            élise        ÉLISE        Élise       Él           se
+2         6            "  öz  "     "  ÖZ  "     Öz          "  "         ""
+3         5            ab%b_        AB%B_        ab%b_       ab           ab%b_
+4         0            ""           ""           ""          ""           ""
+5         NULL         NULL         NULL         NULL        NULL         NULL
+6         3            bob          BOB          Bob         Bo           NULL
+
+# Places count from 1. Those outside of the text are left out, also before it.
+program
+input people
+  key id : int
+  name : text?
+  n : int?
+
+table result: each row of people
+  keep id
+  middle = substring(name, 2, 2)
+  early  = substring(name, -1, 3)
+  none   = substring(name, 1, -5)
+  some   = substring(name, n, 2)
+----
+id int64  middle utf8?  early utf8?  none utf8?  some utf8?
+1         li            É            ""          li
+2         " Ö"          " "          ""          ""
+3         b%            a            ""          ""
+4         ""            ""           ""          ""
+5         NULL          NULL         NULL        NULL
+6         ob            B            ""          NULL
+
+# These know no patterns: `%` is a character like others.
+program
+input people
+  key id : int
+  name : text?
+
+table result: each row of people
+  keep id
+  greeting = concat("Dear ", name, "!")
+  other    = replace(name, "b", "bb")
+  nothing  = replace(name, "", "x")
+  percent  = contains(name, "%")
+  from_a   = starts_with(name, "a")
+  to_e     = ends_with(name, "e")
+----
+id int64  greeting utf8?  other utf8?  nothing utf8?  percent boolean?  from_a boolean?  to_e boolean?
+1         Dear Élise!     Élise        Élise          false             false            true
+2         "Dear   Öz  !"  "  Öz  "     "  Öz  "       false             false            false
+3         Dear ab%b_!     abb%bb_      ab%b_          true              true             false
+4         Dear !          ""           ""             false             false            false
+5         NULL            NULL         NULL           NULL              NULL             NULL
+6         Dear Bob!       Bobb         Bob            false             false            false
+
+# A number in a text is written as in a program, with a minus or without. Else there is none.
+statement ok
+CREATE TABLE texts AS SELECT * FROM (VALUES (1::BIGINT, '12'), (2, '-1_000'), (3, '2.5'), (4, '1e3'), (5, ' 7'), (6, '+7'), (7, 'nan'), (8, ''), (9, '9223372036854775808')) AS t(id, word)
+
+program
+input texts
+  key id : int
+  word : text
+
+table result: each row of texts
+  keep id
+  whole = int(word)
+  number = float(word)
+  again = text(word)
+----
+id int64  whole int64?  number float64?        again utf8
+1         12            12.0                   12
+2         -1000         -1000.0                -1_000
+3         NULL          2.5                    2.5
+4         NULL          1000.0                 1e3
+5         NULL          NULL                   " 7"
+6         NULL          NULL                   +7
+7         NULL          NULL                   nan
+8         NULL          NULL                   ""
+9         NULL          9.223372036854776e+18  9223372036854775808
+
+program error Invalid
+input people
+  key id : int
+
+table result: each row of people
+  x = upper(id)
+----
+line 5, column 13: `upper` takes text here, and this is int
+
+program error Invalid
+input people
+  name : text?
+
+table result: each row of people
+  x = left(name, "2")
+----
+line 5, column 18: `left` takes int here, and this is text
+
+program error Invalid
+input people
+  name : text?
+
+table result: each row of people
+  x = substring(name, 2)
+----
+line 5, column 7: `substring` takes 3 values
+    write for example `substring(name, 2, 3)`
+
+program error NotImplemented
+input people
+  name : text?
+
+table result: each row of people
+  x = decimal(name, 9, 2)
+----
+`decimal` of a text

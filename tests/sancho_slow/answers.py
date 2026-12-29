@@ -155,6 +155,8 @@ class Reader:
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
                         [("through" if lookup["through"] else "before", self.expr(lookup["upper"], whose))])
             return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
+        if op == "round" and len(e["parts"]) == 2:
+            return Expr("round_to", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("count", "sum", "mean", "min", "max"):
             return Expr("aggregate", kind, [self.expr(part, "member") for part in e.get("parts", [])], Aggregate(op, Members("member")))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])

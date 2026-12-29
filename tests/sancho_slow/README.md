@@ -78,6 +78,7 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
 | `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `abs`, `ceil`, `concat`, `contains`, `decimal`, `ends_with`, `exp`, `float`, `floor`, `greatest`, `int`, `least`, `left`, `length`, `ln`, `log10`, `lower`, `mod`, `replace`, `right`, `round`, `sign`, `sqrt`, `starts_with`, `substring`, `text`, `trim`, `upper` | `parts` | the functions of these names. `round` can have the number of digits as a second part. The digits of a `decimal` are those of its type |
 
 A type is `bool`, `int`, `decimal(9, 2)` with other numbers, `float`, `text` or `instant`. If the table does not say otherwise, an operation is missing if a part is. An aggregate leaves out what is missing.
 A whole number that does not fit its type is an error, but only if the result needs the value.

@@ -1,0 +1,203 @@
+statement ok
+CREATE TABLE numbers AS SELECT id, n, x, cost::DECIMAL(9, 2) AS cost FROM (VALUES
+  (1::BIGINT, 7::BIGINT, 2.5::DOUBLE, 12.25::DECIMAL(9, 2)), (2, -7, -2.5, -0.50), (3, 0, 0, 0), (4, 9007199254740993, 'nan', 1234567.89), (5, NULL, NULL, NULL)) AS t(id, n, x, cost)
+
+# Whole numbers are an int. A half goes away from zero.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id != 4
+  keep id
+  below = floor(x)
+  above = ceil(x)
+  near  = round(x)
+  paid  = round(cost)
+  dimes = round(cost, 1)
+  third = round(x / 3, 2)
+  same  = round(n)
+----
+id int64  below int64?  above int64?  near int64?  paid int64?  dimes decimal128(9, 2)?  third float64?  same int64?
+1         2             3             3            12           12.30                    0.83            7
+2         -3            -2            -3           -1           -0.50                    -0.83           -7
+3         0             0             0            0            0.00                     0.0             0
+5         NULL          NULL          NULL         NULL         NULL                     NULL            NULL
+
+# NaN is above all numbers. The remainder has the sign of the divisor, so it counts on below zero, and a divisor of 0 has none.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  up    = sign(x)
+  way   = sign(cost)
+  days  = mod(n, 7)
+  back  = mod(n, -4)
+  part  = mod(x, 1)
+  cents = mod(cost, 1)
+  by_id = mod(10, n)
+----
+id int64  up int64?  way int64?  days int64?  back int64?  part float64?  cents decimal128(38, 2)?  by_id int64?
+1         1          1           0            -1           0.5            0.25                      3
+2         -1         -1          0            -3           0.5            0.50                      -4
+3         0          0           0            0            0.0            0.00                      NULL
+4         1          1           5            -3           nan            0.89                      10
+5         NULL       NULL        NULL         NULL         NULL           NULL                      NULL
+
+# Where a function has no value, it is missing.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  root  = sqrt(x)
+  log   = ln(cost)
+  power = log10(n)
+  grown = exp(x)
+----
+id int64  root float64?       log float64?        power float64?      grown float64?
+1         1.5811388300841898  2.505525936990736   0.8450980400142568  12.182493960703473
+2         NULL                NULL                NULL                0.0820849986238988
+3         0.0                 NULL                NULL                1.0
+4         nan                 14.026231580179926  15.954589770191003  nan
+5         NULL                NULL                NULL                NULL
+
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id != 1 and id != 2
+  keep id
+  whole = int(cost * 100)
+  exact = decimal(n, 19, 2)
+  cut   = decimal(x otherwise 1, 4, 1) if id != 4 else missing
+  words = concat(text(n), " and ", text(cost))
+----
+id int64  whole int64?  exact decimal128(19, 2)?  cut decimal128(4, 1)?  words utf8?
+3         0             0.00                      0.0                    0 and 0.00
+4         123456789     9007199254740993.00       NULL                   9007199254740993 and 1234567.89
+5         NULL          NULL                      1.0                    NULL
+
+# A result that can be missing is one whose arguments can, or that has no value for some of them.
+program
+input numbers
+  key id : int
+
+table result: each row of numbers
+  a = sign(id)
+  b = mod(id, 7)
+  c = mod(7, id)
+  d = exp(float(id - id))
+  e = sqrt(id)
+  f = decimal(id, 3, 0)
+  g = text(id > 2)
+----
+id int64  a int64  b int64  c int64?  d float64  e float64?          f decimal128(3, 0)  g utf8
+1         1        1        0         1.0        1.0                 1                   false
+2         1        2        1         1.0        1.4142135623730951  2                   false
+3         1        3        1         1.0        1.7320508075688772  3                   true
+4         1        4        3         1.0        2.0                 4                   true
+5         1        5        2         1.0        2.23606797749979    5                   true
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  n = int(x)
+----
+`int` is for whole numbers. Write `round(x)` for the nearest one
+
+program error Invalid
+input numbers
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  n = decimal(cost, 9, 1)
+----
+`decimal` would lose digits after the point. Write `round(x, 1)` first if that is meant
+
+program error Invalid
+input numbers
+  key id : int
+  x : float?
+
+table result: each row of numbers
+  n = floor(x * 1e30)
+----
+a value does not fit
+
+program error Invalid
+input numbers
+  key id : int
+  x : float?
+
+table result: each row of numbers
+  y = round(x, id)
+----
+line 6, column 16: how many digits stay after the point is the same for all rows, and stands here as a number
+    write for example `round(x, 2)`
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = round(x, -1)
+----
+line 5, column 16: the number of digits after the point is not below 0
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = decimal(x, 40, 2)
+----
+line 5, column 18: a decimal has 1 to 38 digits
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = decimal(x, 4, 5)
+----
+line 5, column 21: a decimal of 4 digits has 0 to 4 of them after the point
+
+program error Invalid
+input numbers
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  y = mod(cost, x)
+----
+line 6, column 7: a decimal and a float have no exact result together
+    write `float(x)` for the decimal
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = floor(x, 5)
+----
+line 5, column 7: `floor` takes one value
+    write for example `floor(x)`

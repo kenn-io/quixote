@@ -402,12 +402,12 @@ line 5, column 7: expected a value, found 'if'
 # A function of the language is not unknown, and one of another language has its counterpart here.
 program error NotImplemented
 input trades
-  venue : text
+  price : float
 
 table result: each row of trades
-  open = contains(venue, "x")
+  smooth = decayed_mean(price)
 ----
-line 5, column 10: the function `contains` is not supported yet
+line 5, column 12: the function `decayed_mean` is not supported yet
 
 program error Invalid
 input trades
