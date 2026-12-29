@@ -300,7 +300,7 @@ input days
 table result: each row of days
   y = midnight(day + 200 years, "Europe/Berlin")
 ----
-a time zone is known for the years 1970 to 2199
+line 5, column 7: a time zone is known for the years 1970 to 2199
 
 program error Invalid
 input days
@@ -309,7 +309,7 @@ input days
 table result: each row of days
   y = day + 8000 years
 ----
-the calendar has the years 1 to 9999, and this day lies outside of them
+line 5, column 11: the calendar has the years 1 to 9999, and this day lies outside of them
 
 # A timestamp is no day.
 program error Type

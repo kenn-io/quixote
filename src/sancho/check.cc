@@ -979,7 +979,7 @@ class TableChecker {
     if ((plus || minus) && a == Kind::Date && b == Kind::Period) {
       if (right->op != Op::Literal) Refuse(node.parts[1]->place, "a number of days or months is written out here", "a `let` of the program can name it");
       const auto type = left->type.With(optional);
-      return Make({.op = plus ? Op::Add : Op::Subtract, .type = type, .parts = {std::move(left), std::move(right)}});
+      return Make({.op = plus ? Op::Add : Op::Subtract, .type = type, .parts = {std::move(left), std::move(right)}, .place = node.place});
     }
     if (minus && a == Kind::Date && b == Kind::Date) return Calculated({.op = Op::Subtract, .type = {Kind::Int, optional}, .parts = InOneType({std::move(left), std::move(right)}, node.place)});
     const auto beside = [&](Kind x, Kind y) { return (a == x && b == y) || (a == y && b == x); };
