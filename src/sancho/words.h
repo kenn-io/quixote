@@ -33,7 +33,7 @@ inline constexpr auto kLinesLater = std::to_array<std::string_view>({
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
 inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "at", "known", "same"});
+    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for", "at", "known", "same"});
 
 inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "min", "max", "last", "float"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
