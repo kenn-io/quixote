@@ -37,14 +37,16 @@ def mod(a, b, kind: Type):
         a, b = to_float(a), to_float(b)
         if b == 0:
             return None
-        if not math.isfinite(a) or not math.isfinite(b):
+        if not math.isfinite(a) or b != b:
             return math.nan
+        if math.isinf(b):
+            return a if a == 0 or (a > 0) == (b > 0) else b
         return to_float(Fraction(a) - Fraction(b) * (Fraction(a) / Fraction(b)).__floor__())
     return fits(Fraction(a) - Fraction(b) * (Fraction(a) / Fraction(b)).__floor__(), kind) if kind.name == "decimal" else a % b
 
 
 def sign(x) -> int:
-    return 0 if x == 0 or x != x else 1 if x > 0 else -1
+    return compare(x, 0)  # So NaN, the largest value, has 1.
 
 
 def of_float(f, x):
@@ -131,6 +133,16 @@ def clock(time: int) -> str:
     if seconds % 60 or rest:
         text += f":{seconds % 60:02}"
     return text + (f".{rest:09}".rstrip("0") if rest else "")
+
+
+def lower(x: str) -> str:
+    """Each letter by itself, and one letter for one. Only İ has two in Python."""
+    return "".join(letter.lower()[0] for letter in x)
+
+
+def upper(x: str) -> str:
+    """The same. Where Python has two letters, as for ß, the letter stays, or is the one with which a word would begin (ᾀ, ᾈ)."""
+    return "".join(next((large for large in (letter.upper(), letter.title()) if len(large) == 1), letter) for letter in x)
 
 
 def substring(x: str, start: int, count: int) -> str:
