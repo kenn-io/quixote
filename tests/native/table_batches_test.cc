@@ -3,6 +3,7 @@
 // table at once, binds them to the query without a lock and only with the columns that the query names, so this goes
 // through every kind of aggregate, also those that depend on the place of a row, with batches of odd sizes and empty ones.
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -154,6 +155,35 @@ class Answers {
   const Table rows_;
   std::vector<Table> want_;
 };
+
+// With a low limit, contexts that gather groups or distinct values bind the batches of a table one after another, under
+// the lock of the stage. Otherwise more of them gather at the same time, and a query that has just enough memory fails.
+void CompareWaysToBind(const Table& table, size_t threads) {
+  constexpr uint64_t kLimit = 64 << 20;
+  const auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
+  Session session(runtime, kLimit);
+  session.RegisterTable("t", table);
+  auto& settings = ReadAheadSettings();
+  const auto before = settings.query_bytes.load();
+  std::atomic<uint64_t> bound{0};
+  settings.bound_by_steps = &bound;
+  const uint64_t all = table.batches().size();
+  for (const bool plenty : {true, false}) {
+    settings.query_bytes = kLimit / threads + (plenty ? 0 : 1);
+    const auto expect = [&](const char* sql, uint64_t want) {
+      bound = 0;
+      (void)session.Sql(sql).Collect();
+      if (bound != want)
+        throw std::runtime_error("steps bound " + std::to_string(bound) + " batches and not " + std::to_string(want) + " with " + (plenty ? "plenty of memory" : "a low limit") +
+                                 " and " + std::to_string(threads) + " threads\n" + sql);
+    };
+    expect("SELECT k, sum(v) AS a FROM t GROUP BY k", plenty ? all : 0);
+    expect("SELECT count(DISTINCT v) AS n FROM t", plenty ? all : 0);
+    expect("SELECT sum(v) AS a FROM t", all);
+  }
+  settings.bound_by_steps = nullptr;
+  settings.query_bytes = before;
+}
 }  // namespace
 
 int main() {
@@ -171,6 +201,7 @@ int main() {
       const Steps small(300);
       answers.Compare("uneven batches and steps of 300 rows", uneven, options, 256 << 20);
     }
+    for (const size_t threads : {1, 8}) CompareWaysToBind(thousands, threads);
     const Directory folder;
     for (const size_t threads : {1, 4})
       answers.Compare("batches of 1,000 rows and a spill directory", thousands, {threads, 1, uint64_t{1} << 30, folder.path}, 64 << 20);

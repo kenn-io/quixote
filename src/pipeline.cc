@@ -2300,6 +2300,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void Bind(Work& work) {
     ProfileScope acquire(output_->scan_op);
     work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
+    if (auto* count = ReadAheadSettings().bound_by_steps.load(std::memory_order_relaxed)) count->fetch_add(1, std::memory_order_relaxed);
   }
 
   // Goes on with the next batch that the step has taken, if there is one. So a step holds one bound batch at a time.
@@ -2387,6 +2388,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return more;
   }
 
+  // Whether the contexts may read a table as fast as they can. Each one gathers groups or distinct values of its own, and
+  // the more of them do so at the same time, the more memory that takes. So with a low limit they take turns at binding a
+  // batch, and a query that has just enough memory does not fail because it runs with more threads.
+  bool GathersFreely() const {
+    return (groups_.empty() && !has_distinct_) ||
+           budget_->state()->limit / locals_.size() >= ReadAheadSettings().query_bytes.load(std::memory_order_relaxed);
+  }
+
   template<bool spillable>
   std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
@@ -2469,7 +2478,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                                        large_table_reserve_ && LargeInputTable());
     if (count && texts_ && plan_->aggregate) count = RowsInShare(index, *current_, position_, count);
     const bool whole = !position_ && count == current_->num_rows();
-    if (unbound_ && (!whole || KeepsRows())) {
+    if (unbound_ && (!whole || KeepsRows() || !GathersFreely())) {
       current_ = ImportBatch(budget_, resource_.get(), *current_, false);
       unbound_ = false;
     }
@@ -2482,10 +2491,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // where there is plenty.
     uint64_t most = copy_rows_;
     if constexpr (!spillable) {
-      const auto& limits = ReadAheadSettings();
-      if (unbound_ && plan_->aggregate && !texts_ && !Page() &&
-          ((groups_.empty() && !has_distinct_) || budget_->state()->limit / locals_.size() >= limits.query_bytes.load(std::memory_order_relaxed)))
-        most = limits.step_rows.load(std::memory_order_relaxed);
+      if (unbound_ && plan_->aggregate && !texts_ && !Page())
+        most = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
     }
     if (count < most && position_ == current_->num_rows()) {
       const auto batches = input_->table->batches();
