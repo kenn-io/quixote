@@ -136,6 +136,26 @@ void LimitsTakeTheFirstRows(size_t threads) {
     return Join(left, t.Of(t.right), "k", "k", JoinType::Inner, keep).Limit(3000); }, threads) >= 2);
 }
 
+// With 2 MiB for each thread, several of them match rows at once, and the next ones are read meanwhile. That takes more than 1,024
+// rows of a partition that went to disk together, so most left rows have the same key. Its partner is short, for the size of the
+// result. Of the other left rows, some have two partners and some none.
+void SeveralThreadsMatchAtOnce() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({4, 2, 1 << 30, directory.path});
+  const Session session(runtime, 256 << 20);
+  const auto left = session.Sql("SELECT i AS n, CASE WHEN i % 20 = 0 THEN i * 7919 % 100000 ELSE -1 END AS k FROM generate_series(0, 99999) AS g(i)").Collect();
+  const auto right = session.Sql("SELECT i AS m, CASE WHEN i = 0 THEN -1 ELSE i % 2500 * 40 END AS k, CASE WHEN i = 0 THEN 'r' ELSE repeat('r', 2200) || i END AS b FROM generate_series(0, 4999) AS g(i)").Collect();
+  for (const auto type : {JoinType::Inner, JoinType::Left})
+    for (const uint64_t rows : {UINT64_MAX, uint64_t{1500}, uint64_t{10}}) {
+      // Computed texts count toward the limit.
+      const auto join = Join(session.FromTable(left), session.FromTable(right).Select({Col("m"), Col("k"), Col("b").Upper().Alias("b")}), "k", "k", type, true);
+      const auto query = rows == UINT64_MAX ? join : join.Limit(rows);
+      const auto want = Run(query, 256 << 20, *runtime), got = Run(query, 8 << 20, *runtime);
+      CHECK(want && want->grows && !want->spilled && want->rows.rows >= std::min<uint64_t>(rows, 95000));
+      CHECK(got && got->spilled && got->rows.rows == want->rows.rows && got->rows.ordered == want->rows.ordered);
+    }
+}
+
 // Each partition has a few of the long texts beside many short ones. In their order the long ones stand together, and no batch may
 // have more of them than the share of a thread.
 void LongRowsStandTogether() {
@@ -198,6 +218,7 @@ int main() {
     RUN(OrderGoesThroughTwoJoins(threads));
     RUN(LimitsTakeTheFirstRows(threads));
   }
+  RUN(SeveralThreadsMatchAtOnce());
   RUN(LongRowsStandTogether());
 #if !defined(_WIN32)
   RUN(ManyPartsNeedFewFiles());
