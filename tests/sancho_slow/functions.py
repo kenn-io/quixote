@@ -42,7 +42,10 @@ def mod(a, b, kind: Type):
         if math.isinf(b):
             return a if a == 0 or (a > 0) == (b > 0) else b
         return to_float(Fraction(a) - Fraction(b) * (Fraction(a) / Fraction(b)).__floor__())
-    return fits(Fraction(a) - Fraction(b) * (Fraction(a) / Fraction(b)).__floor__(), kind) if kind.name == "decimal" else a % b
+    if kind.name == "decimal":
+        a, b = fits(Fraction(a), kind), fits(Fraction(b), kind)  # Both with the digits of the result, as for a sum.
+        return fits(a - b * (a / b).__floor__(), kind)
+    return a % b
 
 
 def sign(x) -> int:

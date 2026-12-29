@@ -254,3 +254,17 @@ table result: each row of numbers
 ----
 line 5, column 7: `floor` takes one value
     write for example `floor(x)`
+
+# Two decimals get the digits after the point of both, as for a sum. If one has no room for them, that is an error.
+statement ok
+CREATE TABLE large AS SELECT 99999999999999999999999999999999999999::DECIMAL(38, 0) AS a, 0.07::DECIMAL(9, 2) AS b
+
+program error Invalid
+input large
+  a : decimal(38, 0)
+  b : decimal(9, 2)
+
+table result: each row of large
+  rest = mod(a, b)
+----
+a value does not fit decimal128(38, 2)
