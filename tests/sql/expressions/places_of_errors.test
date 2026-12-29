@@ -1,0 +1,194 @@
+# The error of a value that fails names the line and the column of the expression that failed. Each table has one bad text, and each
+# statement has more than one place that could be named.
+
+statement ok
+CREATE TABLE a AS SELECT * FROM (VALUES (1, '1', '10'), (2, '2', 'x'), (3, '3', '30')) AS v(id, good, bad)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1, '1', '10'), (2, 'y', '20'), (3, '3', '30')) AS v(id, bad, good)
+
+# The same function at two places, and either of them fails.
+statement error Invalid
+SELECT CAST(good AS INTEGER),
+       CAST(bad AS INTEGER) FROM a
+----
+SQL error at line 2, column 8: invalid cast: a string cannot be converted to int32
+
+statement error Invalid
+SELECT CAST(bad AS INTEGER),
+       CAST(good AS INTEGER) FROM a
+----
+SQL error at line 1, column 8: invalid cast: a string cannot be converted to int32
+
+# The operator of an expression, and not the whole of it.
+statement error Invalid
+SELECT CAST(good AS INTEGER) + 9223372036854775807 - CAST(good AS INTEGER) FROM a
+----
+SQL error at line 1, column 30: integer overflow
+
+statement error Invalid
+SELECT CASE WHEN id = 2 THEN CAST(bad AS INTEGER) ELSE CAST(good AS INTEGER) END FROM a
+----
+SQL error at line 1, column 30: invalid cast
+
+# Conditions move below joins, and joins compute some values later.
+statement error Invalid
+SELECT a.id FROM a JOIN b ON a.id = b.id
+WHERE CAST(b.good AS INTEGER) > 0 AND CAST(a.good AS INTEGER) > 0
+  AND CAST(b.bad AS INTEGER) > 0 AND CAST(a.id AS VARCHAR) <> 'z'
+----
+SQL error at line 3, column 7: invalid cast
+
+statement error Invalid
+SELECT a.id FROM a LEFT JOIN b ON a.id = b.id AND CAST(a.good AS INTEGER) < CAST(b.bad AS INTEGER)
+----
+SQL error at line 1, column 77: invalid cast
+
+statement error Invalid
+SELECT q.n, q.m FROM (SELECT id, id + 1 AS n, id + 9223372036854775805 AS m FROM a) q JOIN b ON q.id = b.id
+----
+SQL error at line 1, column 50: integer overflow
+
+# Two projections become one.
+statement error Invalid
+SELECT y + 1 FROM (
+  SELECT x AS y, CAST(good AS INTEGER) AS z FROM (
+    SELECT CAST(bad AS INTEGER) AS x, good FROM a) p) q
+----
+SQL error at line 3, column 12: invalid cast
+
+# Each branch of a union is a place of its own.
+statement error Invalid
+SELECT CAST(good AS INTEGER) FROM a UNION ALL
+SELECT CAST(good AS INTEGER) FROM b UNION ALL
+SELECT CAST(bad AS INTEGER) FROM b
+----
+SQL error at line 3, column 8: invalid cast
+
+# Keys, aggregates, conditions of aggregates, and windows.
+statement error Invalid
+SELECT CAST(good AS INTEGER) AS k, count(*) FROM a GROUP BY k, CAST(bad AS INTEGER)
+----
+SQL error at line 1, column 64: invalid cast
+
+statement error Invalid
+SELECT id % 2, sum(CAST(good AS INTEGER)), max(CAST(bad AS INTEGER)) FROM a GROUP BY 1
+----
+SQL error at line 1, column 48: invalid cast
+
+statement error Invalid
+SELECT count(*) FILTER (WHERE CAST(good AS INTEGER) > 0), count(*) FILTER (WHERE CAST(bad AS INTEGER) > 0) FROM a
+----
+SQL error at line 1, column 82: invalid cast
+
+statement error Invalid
+SELECT row_number() OVER (PARTITION BY CAST(good AS INTEGER) ORDER BY CAST(bad AS INTEGER)) FROM a
+----
+SQL error at line 1, column 71: invalid cast
+
+# A part that is read twice is computed once.
+statement error Invalid
+WITH w AS (SELECT id, CAST(good AS INTEGER) AS g, CAST(bad AS INTEGER) AS x FROM a)
+SELECT l.x, r.x FROM w AS l JOIN w AS r ON l.id = r.id AND l.g = r.g
+----
+SQL error at line 1, column 51: invalid cast
+
+# Subqueries become joins.
+statement error Invalid
+SELECT id, (SELECT max(CAST(b.good AS INTEGER)) FROM b WHERE b.id = a.id),
+  (SELECT max(CAST(b.bad AS INTEGER)) FROM b WHERE b.id = a.id) FROM a
+----
+SQL error at line 2, column 15: invalid cast
+
+statement error Invalid
+SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND CAST(b.bad AS INTEGER) > CAST(a.good AS INTEGER))
+----
+SQL error at line 1, column 70: invalid cast
+
+# A subquery that gives a second row for a value.
+statement error Invalid
+SELECT (SELECT max(id) FROM a), (SELECT id FROM b)
+----
+SQL error at line 1, column 33: scalar subquery returned more than one row
+
+statement error Invalid
+SELECT id, (SELECT b.id FROM b WHERE b.id = a.id), (SELECT b.id FROM b WHERE b.id > a.id) FROM a
+----
+SQL error at line 1, column 52: scalar subquery returned more than one row
+
+# A sum that is too large, over all rows, in groups and in a window.
+statement ok
+CREATE TABLE large AS SELECT id, 4611686018427387904 AS n, CAST('6' || repeat('0', 37) AS DECIMAL(38, 0)) AS d FROM a
+
+statement error Invalid
+SELECT sum(id), sum(n) FROM large
+----
+SQL error at line 1, column 17: a sum of integers does not fit into 64 bits
+
+statement error Invalid
+SELECT id % 1 AS k, sum(id), sum(n) FROM large GROUP BY k
+----
+SQL error at line 1, column 30: a sum of integers does not fit into 64 bits
+
+statement error Invalid
+SELECT sum(id) OVER (ORDER BY id), sum(n) OVER (ORDER BY id) FROM large
+----
+SQL error at line 1, column 36: a sum of integers does not fit into 64 bits
+
+statement error Invalid
+SELECT id % 1 AS k, sum(id), sum(d) FROM large GROUP BY k
+----
+SQL error at line 1, column 30: decimal sum overflow
+
+statement error Invalid
+SELECT sum(d * 1), sum(d * 2) FROM large
+----
+SQL error at line 1, column 26: decimal arithmetic overflow
+
+# The query of a view is another text.
+statement ok
+CREATE VIEW v AS SELECT id, CAST(good AS INTEGER) AS g,
+  CAST(bad AS INTEGER) AS x FROM a
+
+statement ok
+CREATE VIEW w AS SELECT id, CAST(good AS INTEGER) AS g FROM a
+
+statement error Invalid
+SELECT id, g, CAST(id AS VARCHAR), x + 1 FROM v WHERE g > 0
+----
+SQL error at line 2, column 3 of view 'v': invalid cast
+
+statement error Invalid
+SELECT CAST(b.bad AS INTEGER) FROM b JOIN w ON w.id = b.id AND w.g > 0
+----
+SQL error at line 1, column 8: invalid cast
+
+# INSERT converts what it gets to the types of the table.
+statement ok
+CREATE TABLE target (id INTEGER, n INTEGER)
+
+statement error Invalid
+INSERT INTO target VALUES (1, 10), (2, 20),
+  (3, 30), (4, 'forty')
+----
+SQL error at line 2, column 16: invalid cast
+
+statement error Invalid
+INSERT INTO target SELECT id, bad FROM a
+----
+SQL error at line 1, column 31: invalid cast
+
+statement ok
+INSERT INTO target VALUES (1, 10)
+
+statement error Invalid
+UPDATE target SET id = CAST('1' || id AS INTEGER),
+  n = CAST('x' || id AS INTEGER)
+----
+SQL error at line 2, column 7: invalid cast
+
+# An argument that has to be a constant is computed while the statement is planned. Its place is there once.
+statement error Invalid
+SELECT * FROM generate_series(CAST('1' AS INTEGER), 5 // 0)
+----
+SQL error at line 1, column 55: invalid integer division

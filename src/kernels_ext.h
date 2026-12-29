@@ -228,7 +228,7 @@ inline bool FitsResult(const Accumulator& a, const Type& type) {
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
-[[noreturn]] void ThrowSumOverflow(const Place& sum);
+[[noreturn]] void ThrowSumOverflow(const KeptPlace& sum);
 
 // The first row, or with `errors` all rows, where an operator with `can_overflow` leaves its type.
 std::optional<uint64_t> FindOverflow(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,

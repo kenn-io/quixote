@@ -1878,11 +1878,10 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
 
 // CAST, which can also do what SQL does not do on its own.
 BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
-  const auto place = PlaceOf(pos);
-  const detail::PlaceScope here(place);
   RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
     RecordUntypedParams(st, val.untyped_parts, target);
+    const detail::PlaceScope here(PlaceOf(pos));
     return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }
   if (val.is_untyped_null) {
@@ -1890,6 +1889,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
         st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
+  const detail::PlaceScope here(PlaceOf(pos));
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
   return FoldConstantVal(
@@ -3101,8 +3101,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
   detail::CheckStack(ast.nesting);
-  const auto place = PlaceOf(ast.pos);
-  const detail::PlaceScope here(place);
+  const detail::PlaceScope here(PlaceOf(ast.pos));
   const uint64_t refs_before = st.param_refs_seen;
   // What a value is made of says whether it is whole. After an error, the value around this one is in doubt.
   struct Parts {
@@ -5184,8 +5183,7 @@ class JoinableSubquery {
 // Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return replacement Column AST.
 ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_ast,
                              bool strict_null_rejecting_parent) {
-  const auto place = PlaceOf(sq_ast.pos);
-  const detail::PlaceScope here(place);
+  const detail::PlaceScope here(PlaceOf(sq_ast.pos));
   JoinableSubquery joinable(st, rel, sq_ast.subquery, SubqueryUse::Value);
   if (joinable.unnested() && joinable.unnested()->single_row) {
     return JoinSingleRow(st, rel, *joinable.unnested(), sq_ast.pos);

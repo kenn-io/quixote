@@ -31,6 +31,7 @@ std::string ErrorAt(uint64_t at, const std::string& where, const std::string& me
 class StatementText final : public detail::SourceText {
   std::string Describe(uint64_t at, const std::string& message) const override { return ErrorAt(at, "", message); }
 };
+constinit const StatementText kStatement;
 }  // namespace
 
 std::string ViewText::Describe(uint64_t at, const std::string& message) const {
@@ -38,11 +39,8 @@ std::string ViewText::Describe(uint64_t at, const std::string& message) const {
 }
 
 detail::Place PlaceOf(Position pos) {
-  static const StatementText statement;
   if (pos.line == 1 && pos.column == 1) return {};
-  // Nobody has to count who holds the text of the statement: it says nothing of its own.
-  if (!pos.view) return {std::shared_ptr<const detail::SourceText>(std::shared_ptr<void>(), &statement), Packed(pos)};
-  return {pos.view->shared_from_this(), Packed(pos)};
+  return {pos.view ? static_cast<const detail::SourceText*>(pos.view) : &kStatement, Packed(pos)};
 }
 
 bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }

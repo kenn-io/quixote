@@ -36,6 +36,7 @@ detail::Place PlaceOf(Position pos);
 class ViewText final : public detail::SourceText, public std::enable_shared_from_this<ViewText> {
  public:
   explicit ViewText(std::string name) : name_(std::move(name)) {}
+  std::shared_ptr<const detail::SourceText> Keep() const override { return shared_from_this(); }
   std::string Describe(uint64_t at, const std::string& message) const override;
 
  private:

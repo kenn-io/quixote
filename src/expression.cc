@@ -926,6 +926,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     return !value || (*value)->op == Op::TypedNull ? LitNull(to) : CastAs(ExprAccess::Share(*value), to, mode);
   };
   ExprNode cast{pack.op};
+  cast.place = pack.place;
   // Elements whose types must be known first. The cast reads them from here, because binding them once more would double
   // the work with every level.
   BoundPlan elements;
@@ -988,7 +989,6 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
   CheckStack();
   ChargePlanWork();
-  const PlaceScope place(node.place);
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (IsDistinctAggregate(node.op))
     throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
@@ -1040,6 +1040,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = true;
     return {result, {"null", node.type, true, {}}};
   }
+  result->place = KeptPlace(node.place);
   if (IsAggregate(node.op)) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
@@ -3269,7 +3270,7 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
 BoundPlan BindSingleRow(const BoundPlan& input) {
   auto plan = StageInput(input);
   plan.single_row = true;
-  plan.single_row_place = CurrentPlace();
+  plan.single_row_place = KeptPlace(current_place);
   for (auto& field : plan.schema.fields) field.nullable = true;
   for (auto& value : plan.values) {
     auto copy = std::make_shared<BoundExpr>(*value);
@@ -3379,7 +3380,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
-    fn.place = node.place;
+    fn.place = KeptPlace(node.place);
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
     const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);
