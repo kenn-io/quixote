@@ -16,9 +16,11 @@ from collections import Counter
 import itertools
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import duckdb
 import pyarrow as pa
@@ -27,8 +29,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import later_data  # noqa: E402
-from sancho_slow.answers import ProgramFails, Unsettled, answer  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, roles  # noqa: E402
+from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
 # and which of them a `max` gives is nobody's promise.
@@ -61,6 +63,7 @@ FUNCTIONS = {
 }
 WIDTHS = ["2 s", "5 s", "7 s", "1.5 s", "1 min", "7 min", "1 h"]
 WRITTEN_OUT = {"width": WIDTHS, "divisor": ["3", "-7", "10"], "digits": ["0", "1", "2"]}
+LONG = ["2500000 h", "2400000 h", "1600000 h", "2562047 h", "9223372036854775807 ns", "1 ns"]  # Two of them do not fit into 64 bits together.
 SHORT = ["500 ms", "1 s", "1.5 s", "2 s", "3 s", "4 s"]  # So that much is known before the last row of the data, and much is not.
 NAMES = ["low", "a", "b_1", "twice", "x_y", "key", "last", "price", "size", "note", "first"]
 
@@ -73,7 +76,9 @@ class Table:
         self.marked = set()  # Columns with `hindsight`, which no other can use without a mark.
         self.exact = exact  # Numbers of which a sum is exact, so it does not depend on the order in which the engine adds them.
         self.series, self.time, self.keys = list(series), time, list(keys)
-        self.values, self.new_value = {}, None  # Of an input: the values of each column, and a function that draws one for a column.
+        # Of an input: the values of each column, a function that draws one for a column, when a time is known, and one that is known later than a moment.
+        self.values, self.new_value, self.known_at, self.later_time = {}, None, later_data.ticks, None
+        self.since = later_data.ticks(later_data.START.isoformat())  # No new row is before.
         self.create = ""
 
     def fixed(self):
@@ -115,7 +120,8 @@ def make_input(file, name, timed=False):
     for column in columns:
         values[column] = [new_value(column) for _ in range(count)]
         if column in keys:
-            kinds[column], values[column] = "BIGINT", file.random.sample(range(count), count)
+            # Nobody checks a key. If it stands there twice, that is an error for whoever asks for it.
+            kinds[column], values[column] = "BIGINT", file.random.sample(range(count), count) if chance() < 0.8 else [pick(range(count)) for _ in range(count)]
     create = f"TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in kinds.items())})"
     file.statement(f"CREATE {create}")
     if count:
@@ -132,7 +138,7 @@ def make_input(file, name, timed=False):
             roles[role].append(column)
         lines.append(f"  {role} {column} : {WRITTEN.get(kind, kind)}".replace("   ", "  ") + "?" * (column in optional))
     if time and chance() < (0.4 if timed else 0.25):
-        below.append(("known", f"{time} + {pick(SHORT if timed else WIDTHS)}"))
+        below.append(("known", f"{time} + {pick(LONG[:3] if chance() < 0.1 else SHORT if timed else WIDTHS)}"))
     for role, column in below:
         lines.append(f"  {role} {column}")
         if role in roles:
@@ -140,6 +146,7 @@ def make_input(file, name, timed=False):
     table = Table(name, {column: kind + "?" * (column in optional) for column, kind in columns.items()}, roles["series"], time, roles["key"],
                   [column for column, kind in kinds.items() if kind in ("FLOAT", "BIGINT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")])
     table.values, table.new_value, table.create = values, new_value, create
+    table.later_time = lambda moment: later_data.later_time(file.random, moment)
     return table, lines
 
 
@@ -231,7 +238,7 @@ class Lines:
         keys = [self.names(bare(table.columns[key])) for key in (table.series if last else table.keys)]
         if not keys or not all(keys) or any(bare(table.columns[key]) == "float" for key in (table.series if last else table.keys)):
             return None
-        keys = [pick(there)[0] for there in keys]
+        keys = [self.key(table.columns[key], there) for key, there in zip(table.series if last else table.keys, keys)]
         cut = pick([" through ", " before ", " known by ", " at "]) + self.now if self.now and table.time else ""
         of = f"last({table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{cut})" if last else f"{table.name}[{', '.join(keys)}]"
         if last or not cut:
@@ -258,7 +265,7 @@ class Lines:
             cut = f" {pick(['from', 'after', 'before', 'through'])} {pick(times)[0]}"
         keys = [self.names(bare(columns.get(key, "none"))) for key in table.series]
         if keys and all(keys) and chance() < 0.6:
-            keys = [pick(there)[0] for there in keys]
+            keys = [self.key(columns[key], there) for key, there in zip(table.series, keys)]
             rows = f"{table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{cut}"
         else:
             same = [(name, there) for name, own in columns.items() if bare(own) in ("int", "text", "decimal", "bool") and (there := self.names(bare(own)))]
@@ -267,6 +274,9 @@ class Lines:
                 name, own = pick(sorted(columns.items()))
                 others = [text for text, _ in self.names(bare(own))] + {"int": ["3"], "text": ['"A"'], "float": ["2.5e0"], "decimal": ["0.25"]}.get(bare(own), [])
                 conditions.append(pick([f"o.{name} is present", *(f"o.{name} {pick(['<', '>=', '!='])} {other}" for other in others)]))
+            if same and chance() < 0.15 and (made := self.supposed(bare(columns[same[0][0]]))):
+                # To the right of an `and` its left side is known, and not the other way round.
+                conditions += [f"o.{same[0][0]} == {made[0]}", *([f"{made[1]} is present"] if chance() < 0.7 else [])]
             self.random.shuffle(conditions)
             if not conditions and self.now:
                 return None
@@ -318,6 +328,13 @@ class Lines:
                     window = f"next {size.removeprefix('up to ')} of "
             full = window.startswith("last") and "rows" in window and "up" not in window
             where = f" where {condition[0]}" if chance() < 0.25 and (condition := self.condition(2)) else ""
+            if chance() < 0.1 and (made := self.supposed("int" if behind else kind)):
+                # What stands behind `within` counts for all rows, so the `where` beside it does not help. For the argument it does.
+                if behind:
+                    behind = f" within ({within}, {made[0]})" if within else f" within {made[0]}"
+                else:
+                    of = made[0], bare(kind)
+                where = f" where {made[1]} is present" if chance() < 0.6 else where
             optional = "?" if full or where or window.startswith("next") else ""
             if kind == "int" and chance() < 0.5:
                 rows = window + "this" if window else "this"
@@ -412,10 +429,33 @@ class Lines:
         self.fresh += 1
         return self.random.choice(free) if free and self.random.random() < 0.7 else f"v{self.fresh}"
 
+    def supposed(self, kind):
+        """A value that has a meaning only if some name is there, and the name. The checker refuses it unless the program has asked, in a place that
+        counts for this one: `(1 if flag else 2)`. Without such a name nothing."""
+        there = [(name, bare(own)) for name, own in self.scope.items() if own.endswith("?")]
+        values = {"int": ("1", "2"), "text": ('"A"', '"B"'), "float": ("1.5e0", "2.5e0"), "instant": (self.now, f"{self.now} - 1 s")}
+        if not there or kind not in values or kind == "instant" and not self.now:
+            return None
+        name, own = self.random.choice(there)
+        yes, no = values[kind]
+        return f"({yes} if {name if own == 'bool' else f'{name} == {name}'} else {no})", name
+
+    def ask(self, name):
+        """Says for the whole table that a column is there, if a `where` can do that, or leaves it."""
+        if name in self.source.columns and self.random.random() < 0.5:
+            self.text.insert(0, f"  where {name} is present")
+
+    def key(self, kind, there):
+        """A value for a key or a series of another table: mostly a name out of `there`."""
+        if self.random.random() < 0.06 and (made := self.supposed(bare(kind))):
+            self.ask(made[1])
+            return made[0]
+        return self.random.choice(there)[0]
+
     def moment(self, depth=0):
         """A moment near the time of the row. The checker has to know whether that is early enough for a lookup, and refuses many."""
         pick, form = self.random.choice, self.random.randrange(8 if depth < 2 else 3)
-        a = pick([(self.source.time, "instant"), *self.names("instant")])
+        a = pick([(self.source.time, "instant"), *self.names("instant"), *([(f"prior({self.source.time})", "instant?")] if self.looking else [])])
         if form == 0:
             return a
         if form == 1:
@@ -442,7 +482,8 @@ class Lines:
         if not there or not keys:
             return None
         table, time = pick(there), self.source.time
-        series = [pick(keys) for _ in table.series]
+        self.now = time
+        series = [self.key("text", [(name, "text") for name in keys]) for _ in table.series]
         of = series[0] if len(series) == 1 else f"({', '.join(series)})"
         if not time:
             cut = ""
@@ -458,6 +499,9 @@ class Lines:
                 if chance() < 0.3:
                     # Often the bars before a point of another grid.
                     cut = f" before floor({time}, {pick(SHORT)}){pick(['', f' {pick('+-')} {pick(SHORT)}'])}"
+            if chance() < 0.06 and (made := self.supposed("instant")):
+                self.ask(made[1])
+                cut = f" {pick(['through', 'before', 'known by'])} {made[0]}"
             if chance() < 0.3 and not cut.startswith(" at"):
                 cut = f" {pick(['from', 'after'])} {time} - {pick(WIDTHS)}{cut}"
         return table, f"last({table.name} of {of}{cut})"
@@ -467,7 +511,23 @@ class Lines:
         self.made[name] = self.scope[name] = kind
 
     def where(self):
-        return f"where {self.condition()[0]}"
+        """A `where`. Often a part of it looks into another table, because then it matters in which order the engine goes through the parts."""
+        pick, chance, parts = self.random.choice, self.random.random, [self.condition()[0]]
+        if chance() < 0.5:
+            kind = pick(["int", "float", "text", "bool"])
+            if chance() < 0.4 and (row := self.lookup()) and not row[0].marked:
+                value = f"{row[1]}.{(column := pick(sorted(row[0].columns)))}"
+                kind = bare(row[0].columns[column])
+            else:
+                value = next((made[0] for made in (self.found(kind), self.over(kind)) if made), None)
+            if value:
+                other = self.value(kind, 2)
+                parts.append(f"{value} is present" if chance() < 0.4 or not other else f"{value} {pick(['==', '!=', '<', '>='])} {other[0]}")
+                # A number that does not fit is an error, but not in a row that a part before has dropped.
+                if numbers := self.names("int") if chance() < 0.6 else []:
+                    parts.append(f"{pick(numbers)[0]} {pick('+-*')} {pick([*numbers, ('2', 'int')])[0]} {pick(['!=', '<', '>='])} 3")
+        self.random.shuffle(parts)
+        return f"where {' and '.join(parts)}"
 
     def rows(self):
         self.busy = False
@@ -584,16 +644,31 @@ class Lines:
 
 
 def make_early_or_late(random, inputs, input_lines):
-    """A program with values of other tables that are known in time, just in time, or not at all. The checker has to know which. If it is wrong, a
-    row changes with later data. `make_program` gets there too seldom. The inputs are `timed`."""
+    """A program with values of other rows and tables that are known in time, just in time, or not at all. The checker has to know which. If it is
+    wrong, a row changes with later data. `make_program` gets there too seldom. The inputs are `timed`."""
     pick, chance = random.choice, random.random
     timed, tables, text, of = list(inputs), list(inputs), [*input_lines], pick(inputs)
-    if chance() < 0.6:
-        width, value = pick(SHORT), pick(sorted(of.columns))
-        text += [f"table bars: each group of {of.name} by {', '.join(of.series)}, start = floor({of.time}, {width})", f"  latest = last({of.name}.{value})", "  rows = count()", ""]
+    long = chance() < 0.08  # Two of these widths together do not fit into 64 bits.
+    if long or chance() < 0.6:
+        width, value = pick(LONG[:3] if long else SHORT), pick(sorted(of.columns))
+        text += [f"table bars: each group of {of.name} by {', '.join(of.series)}, start = floor({of.time}, {width})", f"  latest = last({of.name}.{value})", "  rows = count()"]
         columns = {**{key: "text" for key in of.series}, "start": "instant", "latest": of.columns[value], "rows": "int"}
+        if chance() < 0.6:
+            # Each member has a time of its own, up to the width later than that of its bar.
+            members = Lines(random, of, inputs, SHORT)
+            table, found = members.lookup()
+            column = pick(sorted(table.columns))
+            text.append(f"  near = last({found}.{column})")
+            columns["near"] = bare(table.columns[column]) + "?"
+            if chance() < 0.3:
+                return "\n".join(text)
         tables.append(Table("bars", columns, of.series, "start", [*of.series, "start"]))
         timed.append(tables[-1])
+        text.append("")
+        if long or chance() < 0.25:
+            text += [f"table wider: each group of bars by {', '.join(of.series)}, start = floor(start, {pick(LONG[:3] if long else SHORT)})", "  rows = sum(rows)", ""]
+            tables.append(Table("wider", {**{key: "text" for key in of.series}, "start": "instant", "rows": "int"}, of.series, "start", [*of.series, "start"]))
+            timed.append(tables[-1])
     if chance() < 0.15:
         found = Lines(random, of, [of], SHORT).lookup(early=False)
         text += [f"table marked: each row of {of.name}", f"  hindsight later = {found[1]}.{of.time}", ""]
@@ -605,29 +680,70 @@ def make_early_or_late(random, inputs, input_lines):
     text.append(f"table result: each row of {source.name}")
     if source.name == "marked" and chance() < 0.2:
         text.append("  seen = later")
-    for number in range(pick([1, 1, 2])):
+    lines.looking = chance() < 0.4  # A `where` stands above all that looks along the rows.
+    too_late = []  # Moments out of rows that can come later.
+    for number in range(pick([0, 1, 1, 2])):
         table, found = lines.lookup()
         if chance() < 0.15:
             # A key or a bound out of a row that can come later. The cut itself is early enough.
             late, row = lines.lookup(early=False)
             text.append(f"  let late_{number} = {row}")
+            too_late.append(f"late_{number}.{late.time}")
             key, bound = pick([(f"late_{number}.{late.series[0]}", ""), (sym, f" from late_{number}.{late.time}")])
             found = f"last({table.name} of {key}{bound} known by {time})"
+            if lines.looking and chance() < 0.3:
+                text.append(f"  w{number} = {pick(['prior(', 'max(history of ', 'last(last up to 2 rows of '])}late_{number}.{late.time})")
             if chance() < 0.3:
                 lines.scope |= {f"late_{number}.{column}": bare(kind) + "?" for column, kind in late.columns.items()}
-        elif table.name == "bars" and chance() < 0.3:
-            found = f"last(bars of {sym} before floor({time}, {width}) {pick('+-')} {pick(SHORT)})"
-        elif chance() < 0.1:
-            # Before the first row there is no other one, and then the least moment is the later one.
-            text.append(f"  let before_{number} = last({table.name} of {sym} before {time})")
-            found = f"last({table.name} of {sym} {pick(['through', 'before', 'known by'])} least(before_{number}.{table.time}, {time} + {pick(SHORT)}))"
+        elif table.name == "bars" and chance() < 0.5:
+            found = pick([f"bars[{sym}, {pick([lines.moment()[0], f'floor({time}, {width})', f'floor({time}, {width}) - {width}'])}]",
+                          f"last(bars of {sym} before floor({time}, {width}) {pick('+-')} {pick(SHORT)})"])
+        elif lines.looking and chance() < 0.3:
+            # The first row of a series has none before it, and then the least moment is the other one.
+            found = f"last({table.name} of {sym} {pick(['through', 'before', 'known by'])} {pick([f'prior({time}) + {pick(SHORT)}', f'least(prior({time}), {time} + {pick(SHORT)})'])})"
+        elif table.keys == ["id"] and chance() < 0.3:
+            found = f"{table.name}[{random.randrange(8)}]{pick(['', f' known by {time}'])}"
         text.append(f"  let found_{number} = {found}")
         column = f"found_{number}.{pick(sorted(table.columns))}"
-        text.append(f"  where {column} is {pick(['present', 'missing'])}" if chance() < 0.15 else f"  v{number} = {column}")
+        text.append(f"  where {column} is {pick(['present', 'missing'])}" if chance() < 0.15 and not lines.looking else f"  v{number} = {column}")
         lines.scope[f"found_{number}.{table.time}"] = "instant?"
-    if chance() < 0.2:
+    if chance() < 0.5:
+        # Many rows: a series, or those for which something is true. That can read a column with a mark, or a row that comes later.
+        table, found = lines.lookup()
+        rows = found.removeprefix("last(").removesuffix(")")
+        if chance() < 0.6:
+            name, key, cut = re.fullmatch(r"(\w+) of (\S+)(.*)", rows).groups()
+            if chance() < 0.4:
+                late, row = lines.lookup(early=False)
+                text.append(f"  let too_late = {row}")
+                too_late.append(f"too_late.{late.time}")
+            conditions = [f"o.{table.series[0]} == {key}", f"o.{table.time} != {time}", *(f"o.{table.time} < {moment}" for moment in too_late)]
+            if table.name == "marked":
+                conditions.append("o.later is present")
+            rows = f"{name} as o{cut} where {pick([' and ', ' or ']).join(random.sample(conditions, pick([1, 2])))}"
+        text.append(f"  let many = {rows}")
+        column = pick(sorted(table.columns))
+        text.append(f"  m = {pick(['count(many)', 'exists(many)', f'last(many.{column})', f'max(many.{column})', f'count(many.{column} where many.{table.time} < {time})'])}")
+    lines.looking = True
+    for number in range(pick([0, 1, 1])):
+        if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):
+            text.append(f"  a{number} = {value[0]}")
+    marked = chance() < 0.35
+    if marked:
         table, found = lines.lookup(early=False)
         text.append(f"  hindsight later_on = {found}.{pick(sorted(table.columns))}")
+    # What decides which rows there are, and in which order.
+    late = lines.along(pick(["int", "float", "text"]), 1, early=False) if chance() < 0.25 else None
+    if late and (has := chance() < 0.5):
+        text.append(f"  having ({late[0]}) is {pick(['present', 'missing'])}")
+    first = chance() < 0.25
+    if late and not has:
+        text.append(f"  sort by {late[0]}")
+    elif first:
+        text.append(f"  sort by {pick([time, time, sym])} down")
+    if first:
+        each = [time, "later_on"] if marked and chance() < 0.6 else random.sample([sym, time], pick([0, 1, 1, 2]))
+        text.append(f"  first {pick(['1 row', '2 rows'])}{' for each ' * bool(each)}{', '.join(each)}")
     return "\n".join(text)
 
 
@@ -650,6 +766,10 @@ def make_program(random, inputs, input_lines):
             if keys and not time and source.time and random.random() < 0.6:
                 time, own["start"] = "start", "instant"
                 written.insert(random.randrange(len(keys) + 1), f"start = floor({source.time}, {random.choice(WIDTHS)})")
+            elif keys and random.random() < 0.15 and (made := lines.supposed("int")):
+                own["which"] = "int"
+                written.append(f"which = {made[0]}")
+                where = f" where {made[1]} is present" if random.random() < 0.5 else where
             elif keys and not instants.intersection(keys) and random.random() < 0.2 and (value := lines.value("bool", 1)):
                 own["which"] = value[1]
                 written.append(f"which = {value[0]}")
@@ -665,6 +785,81 @@ def make_program(random, inputs, input_lines):
             whole = header.startswith("one group") or source.single == "exactly" and not where and not any(line.startswith("  where") for line in lines.text)
             tables[-1].single = "exactly" if whole and not any(line.startswith(("  having", "  first ")) and " = " not in line for line in lines.text) else "most"
     return "\n".join(text).rstrip()
+
+
+LENGTH = re.compile(r"(?:(?<= [+-] )|(?<=last )|(?<=up to )|(?<=^  first ))(\d+(?:\.\d+)?) (ms|s|min|h|rows?)\b")
+
+
+def with_long_lengths(random, program):
+    """The same with some lengths of time near the limit, so that their sums do not fit. Not beside `known by`: the engine calculates that moment minus
+    the delay, and ends with an error if that lies more than 292 years ago."""
+    if "known by" in program:
+        return program
+    return "\n".join(line if line.startswith("  known") else re.sub(r"\b\d+(\.\d+)? (ms|s|min|h)\b", lambda match: random.choice(LONG) if random.random() < 0.5 else match[0], line)
+                     for line in program.split("\n"))
+
+
+def with_parameters(random, program):
+    """The same program with parameters in the place of some lengths of time and sizes of windows. Each has the value that stood there, so the checker
+    has to judge it in the same way."""
+    given = []
+
+    def one(match):
+        if random.random() < 0.5:
+            return match[0]
+        number, unit = match.groups()
+        name = f"given_{len(given) + 1}"
+        if unit.startswith("row"):
+            given.append(f"parameter {name} : int = {number}")
+            return f"{name} {unit}"
+        if match.string[:match.start()].endswith("last ") or "." in number or random.random() < 0.5:
+            given.append(f"parameter {name} : duration = {number} {unit}")
+            return name
+        given.append(f"parameter {name} : int = {number}")
+        return f"{name} * 1 {unit}"
+
+    lines = [line if line.startswith("  known") else LENGTH.sub(one, line) for line in program.split("\n")]
+    return "\n".join([*given, *([""] if given else []), *lines])
+
+
+def with_other_letters(random, program):
+    """The same program with the names of some time zones in other letters. Their case does not matter."""
+    return re.sub(r'"[A-Z]\w+/\w+"', lambda zone: random.choice([zone[0], zone[0].lower(), zone[0].upper()]), program)
+
+
+SHOWN = 10  # So many failures of a file the test program shows.
+
+
+def as_tests(head, programs):
+    """A file in which each program has to fail with a message that there is not. So the test program says of each what happened."""
+    return "\n".join([*head, *(f"program error Invalid\n{program}\n----\nno message says this\n" for program in programs)])
+
+
+def faults(sqltest, path, programs, head):
+    """The programs at which the process ends, or at which something goes wrong that is not a mistake in the program or its data, with what the test program says.
+
+    This does not look for signs of a fault, because then it misses those that nobody has thought of. Each program has to be accounted for: it is refused with
+    a message about one of its lines, it has an answer, or it fails with such a message."""
+    path.write_text(as_tests(head, programs), encoding="utf-8")
+    ran = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        tests = [test for test in map(json.loads, ran.stdout.splitlines()) if "program" in test]
+    except ValueError:
+        tests = []
+    accepted = [program for program, test in zip(programs, tests) if "core" in test]
+    fine = ran.returncode == 0 and len(tests) == len(programs) and all("core" in test or test["refused"].startswith("Sancho error at line ") for test in tests)
+    if fine and accepted:
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            for at in range(0, len(accepted), SHOWN):
+                (Path(folder) / f"{at}.test").write_text(as_tests(head, accepted[at:at + SHOWN]), encoding="utf-8")
+            ran = subprocess.run([sqltest, "-j", "2", folder], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        fine = ran.returncode == 1 and ran.stdout.count(b"  this has to fail, and it did not\n") + ran.stdout.count(b"\n    Invalid: Sancho error at line ") == len(accepted)
+    if fine:
+        return {}
+    half = len(programs) // 2
+    # What happens only now and then may not happen again in either half. Then it is one of all these.
+    found = {**faults(sqltest, path, programs[:half], head), **faults(sqltest, path, programs[half:], head)} if half else {}
+    return found or dict.fromkeys(programs, f"the process ends, or the engine is at fault (exit code {ran.returncode}):\n{ran.stdout[-1500:].decode(errors='replace')}")
 
 
 def cores(sqltest, path):
@@ -702,40 +897,93 @@ def write_answers(file, programs, answers):
 def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
-    inputs, lines = [], []
-    late = path.stem.startswith("early_or_late")
-    for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-        table, text = make_input(file, name, timed=late)
-        inputs.append(table)
-        lines += [*text, ""]
-    programs = [(make_early_or_late if late else make_program)(random, inputs, lines) for _ in range(count)]
-    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
+    inputs, lines, wrong = [], [], {}
+
+    def report(found):  # At once, so that nothing which happens later can lose it.
+        for program, difference in found.items():
+            print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
+        wrong.update(found)
+
+    late, days, anywhere, chains, places = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places"))
+    many = 21 * count if anywhere or places else count
+    if days or places:
+        if days:
+            place, inputs, programs = random_days.day_programs(random, many)
+        else:
+            inputs, programs = every_place.place_programs(random, many)
+        for table in inputs:
+            file.statement(f"CREATE {table.create}")
+            file.insert(table.name, zip(*table.values.values()))
+    else:
+        for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
+            table, text = make_input(file, name, timed=late or anywhere)
+            inputs.append(table)
+            lines += [*text, ""]
+        make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
+        programs = [make(random, inputs, lines) for _ in range(many)]
+    if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
+        report(faults(sqltest, path, programs, file.parts))
+        programs = [program for program in programs if program not in wrong]
+        path.write_text(as_tests(file.parts, programs), encoding="utf-8")
+        programs = [*(program for program, core in zip(programs, cores(sqltest, path), strict=True) if core), *programs][:count]
+        count = len(programs)
+    programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
+    programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
+    programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
+    # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
+    whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
+    programs += whole.values()
+    report(faults(sqltest, path, programs, file.parts))
+    path.write_text(as_tests(file.parts, [program if program not in wrong else "It is at fault." for program in programs]), encoding="utf-8")
     listed = cores(sqltest, path)
-    before = [an_answer(file, core) for core in listed]
+    for program, core in zip(programs, listed, strict=True):
+        try:
+            if core:
+                roles.compare(program, core)
+        except Exception as error:  # Also if it cannot read a program that the checker accepts.
+            report({program: f"{type(error).__name__}: {error}"})
+
+    def answers(asked=lambda core: core):
+        found = []
+        for program, core in zip(programs, listed, strict=True):
+            try:
+                found.append(an_answer(file, core) if asked(core) else None)
+            except NeverMissing as error:
+                report({program: str(error)})
+                found.append(None)
+        return found
+
+    before = answers()
     write_answers(file, programs, before)
-    counts["answers"] += sum(result is not None for result in before)
+    counts["answers"] += (answered := sum(result is not None for result in before[:count]))
+    counts["ordinary"] += answered if path.stem.startswith("programs") else 0
+    for chosen, all_columns in zip(whole, range(count, len(programs)), strict=True):
+        a, b = before[chosen], before[all_columns]
+        counts["with and without `keep only`"] += a is not None and b is not None
+        if listed[chosen] and (not listed[all_columns] or a is not None and b is not None and any(str(later_data.listed(a[name])) != str(later_data.listed(b[name])) for name in a.column_names)):
+            report({programs[chosen]: f"other rows than without the last line:\n  {a}\n  {b}"})
 
     # The same programs again, after all data have changed that become known after some moment. The engine sees the last of the changes.
     delays = {table["name"]: table.get("delay", 0) for core in listed if core for table in core if table["kind"] == "input"}
-    wrong = {}
-    for more in reversed(range(8 if late else 1)):
-        moment = later_data.a_moment(random)
+    for more in reversed(range(8 if late or days else 1)):
+        moment = place.moment() if days else later_data.a_moment(random)
         execute = file.duckdb.execute if more else file.statement
         for table in inputs:
             if table.time:
-                rows = later_data.changed(random, table.values, table.new_value, table.time, delays.get(table.name, 0), moment)
+                rows = later_data.changed(random, table, delays.get(table.name, 0), moment)
                 execute(f"CREATE OR REPLACE {table.create}")
                 if rows:
                     execute(insert(table.name, rows))
-        after = [an_answer(file, core) if later_data.timed(core) else None for core in listed]
+        after = answers(later_data.timed)
         for program, core, a, b in zip(programs, listed, before, after, strict=True):
             if a is not None and b is not None and (difference := later_data.compare(core, a, b, moment, counts)):
-                wrong[program] = difference
+                report({program: difference})
     write_answers(file, programs, after)
     path.write_text("\n".join(file.parts), encoding="utf-8")
-    for program, difference in wrong.items():
-        print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr)
     return len(wrong)
+
+
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places"]  # Of the files.
 
 
 def main():
@@ -752,12 +1000,12 @@ def main():
             sys.exit(f"{old} is not from here, so this folder is for something else")
         old.unlink()
     counts = Counter()
-    wrong = sum(write_file(arguments.sqltest, arguments.folder / f"{'programs' if number % 4 else 'early_or_late'}_{number}.test", arguments.seed, arguments.programs, counts) for number in range(arguments.files))
-    answered = counts.pop("answers")
+    wrong = sum(write_file(arguments.sqltest, arguments.folder / f"{KINDS[number % len(KINDS)]}_{number}.test", arguments.seed, arguments.programs, counts) for number in range(arguments.files))
+    answered, ordinary = counts.pop("answers"), counts.pop("ordinary")
     print(f"{answered} programs with an answer, of {arguments.files * arguments.programs}. With other data after a moment: {dict(counts)}")
     if wrong:
-        sys.exit(f"{wrong} programs look ahead")
-    if answered < arguments.files * arguments.programs / 2:
+        sys.exit(f"{wrong} programs look ahead, change with `keep only`, miss a value that is never missing, have other roles than the text says, or end the process")
+    if ordinary < arguments.files // len(KINDS) * KINDS.count("programs") * arguments.programs / 2:  # In the other files many are refused on purpose.
         sys.exit("most programs are refused, so this tests little")
 
 

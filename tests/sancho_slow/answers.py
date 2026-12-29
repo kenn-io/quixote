@@ -9,9 +9,9 @@ import pyarrow as pa
 
 from .core import Aggregate, Expr, Lines, Members, Own, Pick, Rows, Table
 from .tables import Program
-from .values import ProgramFails, Type, Unsettled, fits, to_float
+from .values import NeverMissing, ProgramFails, Type, Unsettled, fits, to_float
 
-__all__ = ["ProgramFails", "Unsettled", "answer"]
+__all__ = ["NeverMissing", "ProgramFails", "Unsettled", "answer"]
 
 ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC"),
          "date": pa.date32(), "time_of_day": pa.time64("ns")}
@@ -110,7 +110,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
-        made.delay, made.timed = printed.get("delay", 0), "time" in printed
+        made.timed, made.delay = "time" in printed, printed.get("delay", 0)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
