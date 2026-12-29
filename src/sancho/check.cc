@@ -667,11 +667,18 @@ class TableChecker {
     Refuse(table.place, "'" + table.text + "' is a table with many rows", "write for example `" + example + "`");
   }
 
+  // The step that has this name. In a table of groups it is about a whole group, and has nothing for one of its rows.
+  std::optional<std::size_t> StepOf(const std::map<std::string, std::size_t>& names, const Node& node, const char* hint) const {
+    const auto at = names.find(node.text);
+    if (at == names.end()) return {};
+    if (scope_ != Scope::Line) Refuse(node.place, "'" + node.text + "' was found for a whole group, and this is about each of its rows", hint);
+    return at->second;
+  }
+
   // The step of the lookup, if `node` is one row of another table or a name for one.
   std::optional<std::size_t> Row(const Node& node) {
     if (node.kind == Node::Kind::Name) {
-      const auto row = rows_.find(node.text);
-      return row == rows_.end() ? std::nullopt : std::optional(row->second);
+      return StepOf(rows_, node, "write the lookup itself here");
     }
     if (node.kind == Node::Kind::ByKey) return ByKey(node, Above(node), node.parts);
     if (node.kind != Node::Kind::Call || node.parts.size() != 1 || node.parts[0]->kind != Node::Kind::Rows) return {};
@@ -702,8 +709,7 @@ class TableChecker {
   // The step of many rows of another table, if `node` is that or a name for it.
   std::optional<std::size_t> Many(const Node& node) {
     if (node.kind == Node::Kind::Name) {
-      const auto many = many_.find(node.text);
-      return many == many_.end() ? std::nullopt : std::optional(many->second);
+      return StepOf(many_, node, "calculate this in a table of rows first");
     }
     if (node.kind != Node::Kind::Rows) return {};
     if (const auto seen = written_.find(&node); seen != written_.end()) return seen->second;

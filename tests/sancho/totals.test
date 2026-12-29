@@ -349,3 +349,59 @@ A         2026-01-05 14:30:00+00  0
 A         2026-01-05 14:30:10+00  3
 A         2026-01-05 14:30:10+00  2
 A         2026-01-05 14:31:00+00  2
+
+# A row or rows that `let` has found for a group are nothing for one of its members.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each group of trades by sym, ts
+  let latest = last(trades of sym through ts)
+  where latest.size > 1
+  volume = sum(size)
+----
+line 8, column 9: 'latest' was found for a whole group, and this is about each of its rows
+    write the lookup itself here
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each group of trades by sym, ts
+  let latest = last(trades of sym through ts)
+  volume = sum(size * latest.size)
+----
+line 8, column 23: 'latest' was found for a whole group, and this is about each of its rows
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each group of trades by sym, ts
+  let until = trades of sym through ts
+  volume = sum(size where exists(until))
+----
+line 8, column 34: 'until' was found for a whole group, and this is about each of its rows
+    calculate this in a table of rows first
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each group of trades by sym, ts
+  let latest = last(trades of sym through ts)
+  where last(trades of sym through ts).size > 2
+  volume = sum(size) * latest.size
+----
+sym utf8  ts timestamp(ns, UTC)   volume int64?
+A         2026-01-05 14:30:10+00  15
+A         2026-01-05 14:31:00+00  16
+B         2026-01-05 14:30:10+00  49
