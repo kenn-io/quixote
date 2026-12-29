@@ -45,6 +45,7 @@ std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const E
     if (!constant) return std::nullopt;
     return detail::ExprAccess::Get(*constant).value;
   } catch (const EngineError& e) {
+    if (NamesPlace(e)) throw;
     Fail(pos, fn + ": " + e.what(), e.code());
   }
 }

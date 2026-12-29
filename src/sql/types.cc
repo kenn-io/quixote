@@ -21,9 +21,34 @@
 
 namespace quixote::sql {
 
+namespace {
+uint64_t Packed(Position pos) { return uint64_t{pos.line} << 32 | pos.column; }
+
+std::string ErrorAt(uint64_t at, const std::string& where, const std::string& message) {
+  return "SQL error at line " + std::to_string(at >> 32) + ", column " + std::to_string(static_cast<uint32_t>(at)) + where + ": " + message;
+}
+
+class StatementText final : public detail::SourceText {
+  std::string Describe(uint64_t at, const std::string& message) const override { return ErrorAt(at, "", message); }
+};
+}  // namespace
+
+std::string ViewText::Describe(uint64_t at, const std::string& message) const {
+  return ErrorAt(at, " of view '" + name_ + "'", message);
+}
+
+detail::Place PlaceOf(Position pos) {
+  static const StatementText statement;
+  if (pos.line == 1 && pos.column == 1) return {};
+  // Nobody has to count who holds the text of the statement: it says nothing of its own.
+  if (!pos.view) return {std::shared_ptr<const detail::SourceText>(std::shared_ptr<void>(), &statement), Packed(pos)};
+  return {pos.view->shared_from_this(), Packed(pos)};
+}
+
+bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }
+
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
-  throw EngineError(code, "SQL error at line " + std::to_string(pos.line) +
-                              ", column " + std::to_string(pos.column) + ": " + std::move(message));
+  throw EngineError(code, pos.view ? pos.view->Describe(Packed(pos), message) : ErrorAt(Packed(pos), "", message));
 }
 
 int64_t ParseSqlInt64(std::string_view text, Position pos) {

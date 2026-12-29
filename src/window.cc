@@ -1021,7 +1021,7 @@ class WindowState {
     if (fn.op == Op::Avg || output == Type::Float64)
       return {FinishExtended(*fn.aggregate, state.acc, &state.wide, {})};
     Int128 sum;
-    if (!state.wide.Get(output, sum)) ThrowWindowSum(output);
+    if (!state.wide.Get(output, sum)) ThrowWindowSum(fn, output);
     return {sum};
   }
 
@@ -1038,7 +1038,7 @@ class WindowState {
       return {FinishExtended(*fn.aggregate, acc, &wide, {})};
     }
     Int128 sum;
-    if (!wide.Get(output, sum)) ThrowWindowSum(output);
+    if (!wide.Get(output, sum)) ThrowWindowSum(fn, output);
     return {sum};
   }
 

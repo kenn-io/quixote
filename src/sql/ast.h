@@ -14,16 +14,33 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/value.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::sql {
 
+class ViewText;
 struct Position {
-  size_t line = 1;
-  size_t column = 1;
+  uint32_t line = 1;
+  uint32_t column = 1;
+  const ViewText* view = nullptr;  // of which this is a place in the query, or else it is one in the statement
 };
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
+bool NamesPlace(const EngineError& error);  // Whether its message begins with a place.
+// For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, and
+// expressions that nobody wrote have it.
+detail::Place PlaceOf(Position pos);
+
+// The query of a view. Its places say so.
+class ViewText final : public detail::SourceText, public std::enable_shared_from_this<ViewText> {
+ public:
+  explicit ViewText(std::string name) : name_(std::move(name)) {}
+  std::string Describe(uint64_t at, const std::string& message) const override;
+
+ private:
+  const std::string name_;
+};
 
 // The tallest expression tree the recursive binder accepts: 1000 chained operators,
 // DuckDB's default max_expression_depth, have height 1001.
@@ -437,7 +454,8 @@ struct StatementAst {
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
 using HostAggregateNames = std::function<bool(const std::string&)>;
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr);
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr,
+                            const ViewText* view = nullptr);
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement

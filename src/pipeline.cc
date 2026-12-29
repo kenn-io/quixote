@@ -5249,7 +5249,7 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
         if (!rows) continue;
         if (state->seen + rows > 1) {
           state->row.reset();
-          throw EngineError(ErrorCode::Invalid, "scalar subquery returned more than one row");
+          ThrowAt(plan->single_row_place, ErrorCode::Invalid, "scalar subquery returned more than one row");
         }
         state->seen = 1;
         const auto budget = query.budget();

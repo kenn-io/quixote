@@ -262,9 +262,14 @@ struct PlannedSelect;
 struct ParsedText {
   ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
       : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
+  // The query of a view.
+  ParsedText(std::string text, HostAggregateNames host_aggregates, std::string name)
+      : sql(std::move(text)), view(std::make_shared<const ViewText>(std::move(name))),
+        statement(ParseStatement(sql, std::move(host_aggregates), nullptr, view.get())) {}
   ParsedText(const ParsedText&) = delete;
   ParsedText& operator=(const ParsedText&) = delete;
   const std::string sql;
+  const std::shared_ptr<const ViewText> view;
   const StatementAst statement;
 };
 

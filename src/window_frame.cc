@@ -175,9 +175,9 @@ bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
   }
 }
 
-void ThrowWindowSum(Type type) {
-  if (type.integer_bits()) ThrowSumOverflow();
-  throw EngineError(ErrorCode::Invalid, "window sum overflow");
+void ThrowWindowSum(const WindowFunction& function, Type type) {
+  if (type.integer_bits()) ThrowSumOverflow(function.place);
+  ThrowAt(function.place, ErrorCode::Invalid, "window sum overflow");
 }
 
 void SimplifyFrame(WindowFunction& function) {
@@ -757,7 +757,7 @@ void SetExact(FixedOutput& output, size_t row, const WindowFunction& function, T
   if (type == Type::Float64)
     return output.Set(row, static_cast<int64_t>(FinishExtended(*function.aggregate, {0, count}, &sum, {})));
   Int128 value;
-  if (!sum.Get(type, value)) ThrowWindowSum(type);
+  if (!sum.Get(type, value)) ThrowWindowSum(function, type);
   output.Set(row, value);
 }
 

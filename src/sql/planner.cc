@@ -645,7 +645,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates));
+  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates), obj.name);
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -5079,9 +5079,10 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
                      size_t source_count, Position pos) {
   auto inner = std::make_shared<QueryAst>(source);
   const auto* select = std::get_if<SelectAst>(&inner->body);
+  const auto item_of = [&](size_t j) { return select ? ItemForColumn(*select, j, source_count) : nullptr; };
   const auto constant_item = [&](size_t j) -> const ExprAst* {
     if (!select || !select->grouping_sets.empty()) return nullptr;
-    const ExprAst* expr = ItemForColumn(*select, j, source_count);
+    const ExprAst* expr = item_of(j);
     const bool constant = expr && (expr->kind == ExprKind::Null || expr->kind == ExprKind::String ||
                                    expr->kind == ExprKind::Param);
     return constant ? expr : nullptr;
@@ -5112,7 +5113,8 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
       value.pos = pos;
       value.text = "__insert_c" + std::to_string(*source_of[i]);
     }
-    item.expr = CastTo(std::move(value), table.fields[i].type, pos);
+    const auto* written = source_of[i] ? item_of(*source_of[i]) : nullptr;
+    item.expr = CastTo(std::move(value), table.fields[i].type, written ? written->pos : pos);
     outer_select.items.push_back(std::move(item));
   }
   QueryAst outer;
