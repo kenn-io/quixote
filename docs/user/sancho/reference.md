@@ -284,7 +284,7 @@ time down before the program reads it:
 
 ```python
 session.execute("CREATE VIEW large AS SELECT * FROM trades WHERE size >= 200")
-session.execute("CREATE VIEW hourly AS SELECT sym, date_trunc('hour', ts) AS hour, price FROM trades")
+session.execute("CREATE VIEW hourly AS SELECT sym, ts, date_trunc('hour', ts) AS hour, price FROM trades")
 session.execute("CREATE VIEW means AS SELECT sym, avg(price) AS mean_price FROM trades GROUP BY sym")
 ```
 
@@ -293,9 +293,14 @@ row of each series, and a value of the whole group beside each row, such as the 
 the symbol. For the other direction, such as sorting,
 `session.register("result", session.sancho(program))` lets SQL read the result.
 
-**Sancho believes the time that a view gives it.** The total of an hour is known at the end of
-that hour. If a lookup is to find such a row, give it the end as its time, and not the beginning:
-`date_trunc('hour', ts) + INTERVAL 1 HOUR`.
+**Sancho cannot look into a view.** There, "nothing from the future" is up to you:
+
+- A rounded time is for `by`, as in `each group of hourly by sym, hour`. The `time` of the input
+  stays `ts`. With `time hour`, a trade at 14:30 could find one of 14:36.
+- The total of an hour is known at the end of the hour. If a lookup is to find it, its time is
+  `date_trunc('hour', ts) + INTERVAL 1 HOUR`.
+- A value of a whole group, such as the largest price of the symbol, has the later trades in it
+  too. Beside a single trade it tells the future.
 
 ## Grammar
 

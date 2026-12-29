@@ -113,6 +113,9 @@ Every message has a line and a column. Most have a second line with the repair.
 `through ts` counts a quote that has the very same time as the trade. Write
 `before ts` if you do not want that.
 
+Sancho takes your word for the `time` of an input, and it cannot look into a view in SQL.
+[What to watch there](reference.md#not-supported-yet) is in the reference.
+
 ## Run a program
 
 `session.sancho(program)` gives the same lazy query as `session.sql`. The inputs are
