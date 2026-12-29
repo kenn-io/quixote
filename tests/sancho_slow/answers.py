@@ -110,7 +110,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
-        made.delay = printed.get("delay", 0)
+        made.delay, made.timed = printed.get("delay", 0), "time" in printed
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}

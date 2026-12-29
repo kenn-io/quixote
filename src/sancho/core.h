@@ -176,7 +176,9 @@ struct TableCore {
   };
   std::vector<End> having = {};        // What has to be true for a finished row.
   std::vector<End> sort = {};          // Rows that are the same in these stay in their order. A missing value comes last, also downward.
-  bool sorted = false;  // Whether the rows stand in the order of a `sort by`, of this table or of the one that `keep only` picks from.
+  // Whether the rows are given out in the order of a `sort by`, of this table or of one that it is made from, row by row. Then `follows` says
+  // whether they come in such an order from the source. Windows and lookups go by series and time all the same.
+  bool sorted = false, follows = false;
   std::optional<int64_t> first = {};   // Only so many rows are left, or so many with the same values in the columns
   std::vector<std::size_t> for_each = {};  // in these places.
   Place first_place = {};

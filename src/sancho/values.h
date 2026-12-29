@@ -21,8 +21,8 @@ inline bool IsDayOf(const Value& value) { return value.op == Value::Op::Function
 inline bool FloorsToPeriod(const Value& value) {
   return value.op == Value::Op::Function && value.text == "floor" && value.parts.size() > 1 && value.parts[1]->type.kind == Type::Kind::Period;
 }
-// Refuses a name that is no time zone.
-void NeedZone(const std::string& name, Place place);
+// The name of a time zone as IANA writes it, so that one zone has one name here. A name that is no zone is refused.
+std::string ZoneName(const std::string& name, Place place);
 // The value with another type of the same kind, such as a date without its zone.
 ValuePtr WithType(const ValuePtr& value, Type type);
 // A node of the core. Counts its parts.

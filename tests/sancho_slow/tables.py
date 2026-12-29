@@ -40,6 +40,11 @@ def by_lines(table_lines) -> list[tuple]:
     return [*((column(name), False) for name in table_lines.series), *by_order(table_lines)]
 
 
+def in_time(table: Table, rows: list[Row]) -> list[Row]:
+    """Rows of several series as `first` and `last` take them: by the time if the table has one, and those of one time as the table gives them."""
+    return stably_sorted(rows, by_order(table.seen)[:1]) if table.timed else rows
+
+
 class Program:
     """The tables of a program with data for its inputs: for each a list of rows, each a dictionary."""
     def __init__(self, data: dict[str, list[dict]]):
@@ -71,7 +76,8 @@ class Making:
     """One table while it is made. `rows` are those of section 4 after step 4."""
     def __init__(self, program: Program, table: Table):
         self.program, self.table = program, table
-        self.rows: list[Row] = []
+        self.rows: list[Row] = []  # In their series, for windows, and
+        self.given: list[Row] = []  # as the table gives them.
         self.along: dict[tuple[int, int], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
 
     # Section 4
@@ -86,10 +92,13 @@ class Making:
             for row in rows:
                 row.values[name] = self.value(e, row, {})
         self.must_be_unique(rows)
-        if not table.sorted:
-            rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
-        put_in_lines(series_of(rows, self.series_values) if table.lines.series or table.lines.order else [rows])
         self.rows = rows
+        if table.timed or not table.sorted:
+            self.rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
+        put_in_lines(series_of(self.rows, self.series_values) if table.lines.series or table.lines.order else [self.rows])
+        if not table.sorted:
+            rows = self.rows
+        self.given = rows
         for name, e in table.equations:
             self.look_along(e)
             for row, value in [(row, self.value(e, row, {})) for row in rows]:
@@ -176,7 +185,7 @@ class Making:
     def grouped(self, rows: list[Row]) -> list[Row]:
         table = self.table
         if table.kind == "one":
-            return [Row(members=[row.sources[0] for row in rows])]
+            return [Row(members=in_time(table.sources[0], [row.sources[0] for row in rows]))]
         if table.kind != "group":
             return rows
         made = []
@@ -187,7 +196,7 @@ class Making:
                 put_in_lines([walked])
                 parts = stretches(walked, lambda row: self.holds(table.split, row, {}))
             for part in parts:
-                made.append(Row({name: key for (name, _), key in zip(table.keys, keys)}, members=[row.sources[0] for row in part]))
+                made.append(Row({name: key for (name, _), key in zip(table.keys, keys)}, members=in_time(table.sources[0], [row.sources[0] for row in part])))
         return made
 
     # Section 6
@@ -291,7 +300,7 @@ class Making:
 
     def window(self, line: Own, row: Row, walked: dict) -> list[Row]:
         if line.way == "within":
-            return peers(self.rows, row, lambda r: [self.value(e, r, walked) for e in line.within])
+            return in_time(self.table, peers(self.given, row, lambda r: [self.value(e, r, walked) for e in line.within]))
         if line.way == "history":
             return row.line[:row.at + 1]
         if line.count is not None:

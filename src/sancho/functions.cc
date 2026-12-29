@@ -267,12 +267,12 @@ ValuePtr CheckExtreme(Called call) {
 constexpr int64_t kDay = 86'400'000'000'000;
 
 // The zone of an argument, which is a text that is written out.
-const std::string& Zone(const Called& call, std::size_t place) {
-  const auto& zone = *call.arguments[place];
+const std::string& Zone(Called& call, std::size_t place) {
+  auto& zone = call.arguments[place];
   Need(call, place, Kind::Text);
-  if (!Written(zone)) Refuse(call.places[place], "a time zone is the same for all rows", "write its name here, or in a `let` of the program");
-  NeedZone(zone.text, call.places[place]);
-  return zone.text;
+  if (!Written(*zone)) Refuse(call.places[place], "a time zone is the same for all rows", "write its name here, or in a `let` of the program");
+  zone = Literal(Kind::Text, ZoneName(zone->text, call.places[place]));
+  return zone->text;
 }
 // A date can be one of any zone, or of the one that the call names.
 void SameZone(const Called& call, std::size_t place, const std::string& zone) {
