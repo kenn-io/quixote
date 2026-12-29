@@ -170,6 +170,7 @@ void DecayedMeansByTime() {
     for (auto& time : times) if (time) *time *= ticks;
     check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20, "second"), twenty);
     check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20'000'000, "microsecond"), twenty);
+    check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20'000'000'000, "nanosecond"), twenty);
     // A half-life between two units of the time, such as 1.5 seconds.
     check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(1500, "millisecond"), [&](size_t a, size_t b) { return twenty(a, b) * 20 / 1.5; });
   }

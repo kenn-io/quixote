@@ -729,7 +729,7 @@ void Bind(nb::module_& module) {
   module.def("_after_fork_in_child", &AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux with 4 KiB pages keeps memory so far.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. In a small container, 96 MiB or half\nof it stay free. Thread counts are positive integers. memory_limit accepts integer bytes\nor a KiB/MiB/GiB string. Caller-held output can exceed this admission limit.\nkept_memory_limit is the most memory to keep between queries, and zero keeps none. It\ndefaults to a quarter of memory_limit and at most 8 GiB. Only Linux with 4 KiB pages keeps\nmemory so far.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill, nb::handle kept) {
       auto options = RuntimeOptions::HostDefaults();
@@ -919,6 +919,14 @@ void Bind(nb::module_& module) {
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
+    .def("sancho", [](PySession& self, std::string_view program, nb::handle tables) {
+      const auto extra = SqlTables(self, tables);
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(self.value->Sancho(program, extra), self.value);
+    }, "program"_a, nb::kw_only(), "tables"_a = nb::none(),
+       "EXPERIMENTAL: this and the language can still change. Plan a program in Sancho, a language for\n"
+       "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
+       "sql() finds by the same names. tables maps extra names to sources for this program only.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();

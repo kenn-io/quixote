@@ -1,0 +1,133 @@
+# Two trades of A and two quotes of A have the same time.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:03+00', 20.0::DOUBLE, 5::BIGINT),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.5, 1),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 11.0, 2),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 10.75, 3),
+  ('C', TIMESTAMPTZ '2026-01-05 14:30:01+00', 7.0, 4)) AS t(sym, ts, price, size)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 10.25::DOUBLE),
+  ('A', TIMESTAMPTZ '2026-01-05 14:29:59+00', 10.0),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 10.5),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:04+00', 19.0),
+  ('C', TIMESTAMPTZ '2026-01-05 14:30:00+00', NULL)) AS t(sym, ts, mid)
+
+# The question that the language began with. B has no quote yet, and the one of C has no price.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table fills: each row of trades
+  let quote = last(quotes of sym through ts)
+  keep sym
+  above = price - quote.mid
+
+table result: each group of fills by sym
+  trades = count()
+  quoted = count(above)
+  most   = max(above)
+----
+sym utf8  trades int64  quoted int64  most float64?
+A         3             3             0.5
+B         1             0             NULL
+C         1             0             NULL
+
+query
+SELECT sym, count(*) AS trades, count(price - mid) AS quoted, max(price - mid) AS most
+FROM (SELECT sym, price, (SELECT q.mid FROM quotes q WHERE q.sym = t.sym AND q.ts <= t.ts ORDER BY q.ts DESC, q.mid DESC LIMIT 1) AS mid FROM trades t) f
+GROUP BY sym ORDER BY sym
+----
+sym utf8  trades int64  quoted int64  most float64
+A         3             3             0.5
+B         1             0             NULL
+C         1             0             NULL
+
+# `through` takes the last of the quotes that come at the time of the trade, and `before` takes none of them. The rows come by
+# symbol and time, and those at the same time as they stand in the table.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  keep price
+  through_ts = last(quotes of sym through ts).mid
+  before_ts  = last(quotes of sym before ts).mid
+----
+sym utf8  ts timestamp(ns, UTC)   price float64  through_ts float64?  before_ts float64?
+A         2026-01-05 14:30:00+00  10.5           10.0                 10.0
+A         2026-01-05 14:30:02+00  11.0           10.5                 10.0
+A         2026-01-05 14:30:02+00  10.75          10.5                 10.0
+B         2026-01-05 14:30:03+00  20.0           NULL                 NULL
+C         2026-01-05 14:30:01+00  7.0            NULL                 NULL
+
+statement ok
+CREATE TABLE names AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-01 00:00:00+00', 'A'),
+  ('C', TIMESTAMPTZ '2026-01-01 00:00:00+00', 'A'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00', 'B')) AS t(code, since, other)
+
+# A row that was found has a name. It can be looked up from again, and an input can be there several times.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+input names
+  series code : text
+  time since : instant
+  other : text
+
+table result: each row of trades
+  let name  = last(names of sym through ts)
+  let quote = last(quotes of name.other through ts)
+  let own   = last(quotes of sym through ts)
+  other = name.other
+  gap   = price - quote.mid
+  above = price - own.mid
+----
+sym utf8  ts timestamp(ns, UTC)   other utf8?  gap float64?  above float64?
+A         2026-01-05 14:30:00+00  NULL         NULL          0.5
+A         2026-01-05 14:30:02+00  B            NULL          0.5
+A         2026-01-05 14:30:02+00  B            NULL          0.25
+B         2026-01-05 14:30:03+00  A            9.5           NULL
+C         2026-01-05 14:30:01+00  A            -3.0          NULL
+
+# Texts that are missing are the same series in a table, but a lookup from there has to say what it means.
+program error NotImplemented
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text?
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of sym through ts).mid
+----
+line 12, column 24: a lookup where both sides can be missing is not supported yet

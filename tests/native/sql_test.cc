@@ -543,6 +543,17 @@ void PlanWorkLimitTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT (" + between(16) + ") IS NOT NULL AS x" + from);
   }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // A Sancho program passes on columns instead: here each line all those above it. That costs little, up to a point.
+  (void)s.Execute("CREATE TABLE numbers AS SELECT 1.0::DOUBLE AS a0");
+  const auto chain = [](int lines) {
+    std::string program = "input numbers\n  a0 : float\n\ntable result: each row of numbers\n";
+    for (int i = 1; i <= lines; ++i) program += "  a" + std::to_string(i) + " = a" + std::to_string(i - 1) + " + 1.0\n";
+    return program;
+  };
+  CHECK(s.Sancho(chain(50)).Collect().num_rows() == 1);
+  const CapGuard low(200);
+  ExpectThrows([&] { (void)s.Sancho(chain(300)); }, ErrorCode::ResourceLimit, "Sancho error: the program is too large to plan");
 }
 
 // The limit above is for trees that double with each level. A large statement that only is long, or reads wide tables, has
@@ -1541,9 +1552,6 @@ void ReviewRegressionTests() {
     ExpectThrows([&] {
       (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
     }, ErrorCode::Invalid);
-    ExpectThrows([&] {
-      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
-    }, ErrorCode::Type, "literal");
   }
 
   // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)

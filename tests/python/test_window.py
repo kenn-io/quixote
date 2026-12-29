@@ -54,6 +54,11 @@ def test_frames(rows):
     days = qe.from_arrow(pa.table({"id": range(3), "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 31)]}))
     for distance, want in [(timedelta(days=-30), [1, 2, 1]), ((-1, "month"), [1, 2, 2])]:
         assert run(days.window(count, order_by="d", frame=qe.range_between(distance, 0)), "n") == {"n": want}
+    # A nanosecond less than the distance leaves out what lies exactly that far back, in any unit.
+    for unit, second in [("ms", 1000), ("us", 10**6), ("ns", 10**9)]:
+        ticks = qe.from_arrow(pa.table({"id": range(6), "t": pa.array([0, 1, second, second, second + 1, 2 * second], pa.timestamp(unit))}))
+        for distance, want in [((-10**9, "nanosecond"), [1, 2, 3, 4, 4, 4]), ((1 - 10**9, "nanosecond"), [1, 2, 2, 3, 3, 2])]:
+            assert run(ticks.window(count, order_by="t", frame=qe.range_between(distance, 0, exclude="following")), "n") == {"n": want}, unit
     with pytest.raises(ValueError, match="exclude"):
         qe.rows_between(0, 0, exclude="nothing")
     with pytest.raises(TypeError, match="interval"):

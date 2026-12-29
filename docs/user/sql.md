@@ -433,7 +433,7 @@ is special about some of them.
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
-| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime` |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
@@ -568,6 +568,21 @@ is special about some of them.
 - `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
   and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
   `millisecond` is 12345.
+- `ts AT TIME ZONE 'Europe/Berlin'`, or `timezone('Europe/Berlin', ts)`, turns a
+  `TIMESTAMPTZ` into the local time there, as a `TIMESTAMP`, and a `TIMESTAMP` or
+  `DATE` that means local time into a `TIMESTAMPTZ`. So
+  `extract(hour FROM ts AT TIME ZONE 'Europe/Berlin')` is the hour in Berlin, and
+  `(ts AT TIME ZONE 'Europe/Berlin')::DATE` the day there.
+  - A local time that comes twice because clocks go back is the later one. One that is
+    skipped because they go forward counts with the offset before: 02:30 is then
+    03:30. DuckDB and PostgreSQL do the same.
+  - The zone is a constant with a name of the IANA database, in any case. An offset such
+    as `'+02:00'` is an error, and so is a zone from a column. `'Etc/GMT-2'` is always
+    two hours *ahead* of UTC.
+  - The rules are those of the IANA database 2026f. They are part of Quixote, so the
+    answer is the same on each computer, and a new rule comes with a new release. For
+    times before 1970 each city has its own history, while DuckDB gives many the one of
+    a larger city nearby.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#date-formats) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
@@ -932,8 +947,8 @@ all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
-- **Large constants.** An argument of `range` or `generate_series` and the
-  default of `lag` or `lead` are computed while SQL plans the statement. That can
+- **Large constants.** An argument of `range` or `generate_series` and a
+  constant default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million
   characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The

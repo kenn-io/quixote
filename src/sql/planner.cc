@@ -932,6 +932,12 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
 
 }  // namespace
 
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos) {
+  const bool given = std::ranges::any_of(st.per_call_tables, [&](const auto& table) { return detail::FoldAscii(table.first) == detail::FoldAscii(name); });
+  if (!given && !st.catalog.FindTemp(name) && !st.catalog.FindMain("", name)) return {};
+  return ResolveNamedTable(st, {.pos = pos, .name = name});
+}
+
 // Determine which leaf indices (0..leaves.size()-1) an expression references.
 void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps) {
   if (ast.kind == ExprKind::Column) {
@@ -1598,7 +1604,7 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
     case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
     case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
     case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
-    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::DateAddDays: case Op::DateDiffDays:
+    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::AtTimeZone: case Op::DateAddDays: case Op::DateDiffDays:
       return is_null(left) || is_null(right) ? kNull : Outcomes{};
     default: return {};
   }

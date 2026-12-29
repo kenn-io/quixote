@@ -149,7 +149,7 @@ std::pair<uintptr_t, std::size_t> PageHeap::Extents::TakeUpTo(std::size_t most) 
 }
 
 uint64_t PageHeap::DefaultCap(uint64_t memory_limit) noexcept {
-  if (kSanitized || memory_limit < kLargestDefault || !GivesBackSinglePages()) return 0;
+  if (kSanitized || !GivesBackSinglePages()) return 0;
   return std::min(memory_limit / 4, kLargestDefault);
 }
 
