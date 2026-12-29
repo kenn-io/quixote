@@ -1116,7 +1116,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // With a table for each context in the memory, they can merge at the same time.
     if (spill.parallel_flush)
       files = std::max(files, std::min<uint64_t>({GroupSpill::most_files, frame / 4096, FilesNeeded(groups * static_cast<double>(groups_.size()))}));
-    if (files > spill.partitions.size()) spill.partitions.resize(files);
+    if (files <= spill.partitions.size()) return;
+    try {
+      spill.partitions.resize(files);
+    } catch (const EngineError& error) {
+      // The memory is short already. The query does not need more files.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
   }
 
   // Select once per invocation so the in-memory loop has no per-batch spill
@@ -4231,11 +4237,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  // The size of one frame of partials where context zero writes them all.
+  size_t SerialFlushFrameBytes() const { return std::clamp<uint64_t>(budget_->state()->limit / 64, 1, 1 << 20); }
+
   // The size of one frame of partials where every context writes frames at
   // once: large, since each frame is a round trip to an I/O thread, within
   // what the contexts can hold together.
-  size_t SerialFlushFrameBytes() const { return std::clamp<uint64_t>(budget_->state()->limit / 64, 1, 1 << 20); }
-
   size_t ParallelFlushFrameBytes() const {
     const auto free_bytes = GroupHeadroom();
     const auto per_context = budget_->state()->limit / groups_.size();
