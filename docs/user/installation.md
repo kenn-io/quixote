@@ -11,13 +11,6 @@ Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
 `quixote-engine` in its own virtual environment and import it as `quixote`. An
 unrelated web framework uses the same import name.
 
-!!! note "This guide describes the `main` branch"
-
-    The latest release, 0.6.0, cannot do all of it: columns with lists of a fixed
-    size, for example, need a [build from source](#python-from-source).
-    See also the
-    [guide of 0.6.0](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
-
 ## Python wheel
 
 Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
