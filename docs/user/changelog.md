@@ -21,6 +21,9 @@ most if you use `regexp_replace` with options, or run Quixote in a small contain
 
 - **Run queries again that use `regexp_replace` with `i`, `s` or `l` among its options,** as in
   `regexp_replace(s, 'a', '-', 'gi')`. Earlier releases ignored these letters. A pattern that begins with `(?i)` was always right.
+- **Look at each `right` and `full` join with `on` in Python.** Rows that only the right table has were null in the key, and now have
+  its value there. A program that finds these rows with `qe.col("k").is_null()` finds none any more, without an error. See
+  [what to write](#changes-070).
 - **`upper`, `lower` and `initcap` change all letters now,** and no longer only those of ASCII. `upper('café')` is `CAFÉ` and was
   `CAFé`. If you stored such texts as keys, compute them again. A `GROUP BY lower(name)` can give fewer groups, because
   `Zoë` and `ZOË` now fall into one.
@@ -75,6 +78,35 @@ most if you use `regexp_replace` with options, or run Quixote in a small contain
   packages now (#1154, #1160).
 
 ### What changes for your code { #changes-070 }
+
+**In Python and C++** (#1209). SQL and Sancho do not change.
+
+- **A key in `on` is one column of the result,** as with `USING` in SQL. It has its value in every row. The second column, such as
+  `k_right`, is gone.
+    - To find the rows that only the right table has, ask for another column of the left table that is never null there.
+    - To keep both keys, name them twice: `left.join(right, left_on="k", right_on="k", how="full")`. That gives what `on="k"` gave.
+    - If you read columns by their place, count again, because there is one less for each key.
+    - `asof_join` does the same with `by`. `left_by` and `right_by` keep both keys. The two times stay.
+- **Positions count as in Python,** from 0 and without the end, and with brackets.
+- **`first()` needs an order.** Without one it gave any row of the group, also one with a null. `any_value()` gives any one of the values
+  that are not null.
+
+In C++, `Join` and `AsofJoin` stay as they are, with both keys. New are `left.JoinUsing(right, {"k"}, JoinType::Full)` and
+`trades.AsofJoinUsing(quotes, {"sym"}, "ts", "ts")`, which give the key once.
+
+These old forms are an error that says what to write, in C++ from the compiler:
+
+| | 0.6.0 | 0.7.0 |
+| --- | --- | --- |
+| Python | `joined.select("k", "k_right")` | `joined.select("k")` |
+| | `items.list_element(0)`, `items.list_element(-1)` | `items[0]`, `items[-1]` |
+| | `items.slice(1, 2)` | `items[0:2]` |
+| | `name.slice(2, -2)`, `name.slice(-3)` | `name[1:-1]`, `name[-3:]` |
+| | `price.first()` | `price.first(order_by="time")` or `price.any_value()` |
+| C++ | `Col("name").Slice(Lit(int64_t{2}), Lit(int64_t{-2}))` | `Col("name").SliceRange(1, -1)` |
+| | `Col("price").First()` | `Col("price").First({{"time"}})` or `Col("price").AnyValue()` |
+
+**Everywhere:**
 
 - `upper`, `lower` and `initcap` know all letters of Unicode 15, in SQL, Python and C++. Each letter becomes exactly one other, so
   `upper('ß')` stays `ß` (#1128, #1171).
