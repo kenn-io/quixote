@@ -492,6 +492,16 @@ void PlanWorkLimitTests() {
     (void)s.Sql("SELECT " + nest(14, "CAST('x' AS INT)") + " AS x");
   }, ErrorCode::ResourceLimit, "too complex to plan");
 
+  // Binding is charged as well, and would end the statement above too, but only after a look that doubles with each level.
+  // So this limit lies between what binding alone needs here, 388,000 units, and what both need, 501,000.
+  {
+    const CapGuard between_both(440'000);
+    const std::string constant = "SELECT " + nest(11, "CAST('x' AS INT)") + " AS x";
+    ExpectThrows([&] { (void)s.Sql(constant); }, ErrorCode::ResourceLimit, "too complex to plan");
+    detail::max_plan_work = 520'000;
+    (void)s.Sql(constant);  // planned, and an error only when it runs
+  }
+
   // The budget is for the whole planning pass, not reset per expression. One shallow nesting is under it,
   // but many of them in one SELECT add up and cross it, although their text adds to it as well.
   CHECK(s.Sql("SELECT " + nest(7) + " AS x" + from).Collect().num_rows() == 2);
