@@ -40,6 +40,7 @@ class SqlText final : public detail::SourceText {
   const std::string view_;  // its name, or empty
   mutable std::mutex mutex_;
   mutable std::string read_as_;
+  mutable bool several_names_ = false;  // Then an error cannot tell which reader runs.
 };
 
 struct Position {

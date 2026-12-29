@@ -906,6 +906,7 @@ For an operator such as `+` it is the operator itself, and for `x::INTEGER` the 
 view the error says `of view 'v'` and counts from the start of the view's query. If a
 statement reads a query that another `session.sql()` made, and the value fails in there,
 the error says `of the statement behind 'a'`, with the name that the statement reads it by.
+If statements read it by several names, it says `of another statement`.
 
 A column is the number of a character in its line. Of a long line, the error shows about 80
 characters around the place. The first line of the message is complete without the others.
