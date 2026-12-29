@@ -482,6 +482,10 @@ void SanchoTest() {
       {"sums in brackets", [&](size_t n) { return row(Repeat("x - (", n) + "x" + Repeat(")", n)); }, 60},
       {"minus signs", [&](size_t n) { return row(Repeat("- ", n) + "x"); }, 60},
       {"calls", [&](size_t n) { return row(Repeat("float(", n) + "x" + Repeat(")", n)); }, 60},
+      {"calls of two values", [&](size_t n) { return row(Repeat("greatest(", n) + "x" + Repeat(", x)", n)); }, 60},
+      {"calls in the second value", [&](size_t n) { return row(Repeat("least(x, ", n) + "x" + Repeat(")", n)); }, 60},
+      {"texts in texts", [&](size_t n) { return row(Repeat("concat(text(", n) + "x" + Repeat("), s)", n)); }, 20, 200},
+      {"powers", [&](size_t n) { return row(Repeat("(", n) + "x" + Repeat(" ^ 2)", n)); }, 60},
       {"conditions", [&](size_t n) { return row("1 if x > 0" + Repeat(" and x > 1 or x > 2", n / 2) + " else 2"); }, 100},
       {"conditions in brackets", [&](size_t n) { return row(Repeat("(x > 0) == (", n) + "x > 1" + Repeat(")", n)); }, 40},
       {"negations", [&](size_t n) { return row(Repeat("not ", n) + "x > 1"); }, 60},
@@ -502,7 +506,9 @@ void SanchoTest() {
   refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
   refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
-  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < "})
+  refused("power of powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ ", n) + "nope"); });
+  refused("power of negative powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ -", n) + "nope"); });
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round("})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 

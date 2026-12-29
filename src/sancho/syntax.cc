@@ -493,8 +493,10 @@ class Parser {
       return Finish(std::move(node));
     }
     auto value = Postfix();
+    if (!Sees("^")) return value;
     // Stronger than a minus before it, and from the right: 2 ^ 3 ^ 2 is 2 ^ 9.
-    return Sees("^") ? Operator(std::move(value), &Parser::Unary) : std::move(value);
+    const Inside inside(*this);
+    return Operator(std::move(value), &Parser::Unary);
   }
 
   NodePtr Postfix() {
