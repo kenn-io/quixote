@@ -71,11 +71,11 @@ Most functions mean what they do everywhere. These are the ones where one could 
 | Function | Result |
 | --- | --- |
 | `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/` |
-| `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0` |
+| `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0`. Two decimals are first written with the same number of digits after the point, as for a sum, and one that has no room for them is an error |
 | `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
 | `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
-| `int(t)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999` |
+| `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
 | `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
 | `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
