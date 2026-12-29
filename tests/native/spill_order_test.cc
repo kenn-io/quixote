@@ -57,6 +57,33 @@ void CountsNeedRoomToo() {
   CHECK(std::filesystem::remove(path));
 }
 
+// Later keys lie outside of the range of the first ones, so the arrays of the grouping become wider and take up to half of
+// the memory. What is left must do for the groups that they hand on, and for a sort of these. With less memory the groups
+// go to disk.
+void ArraysLeaveRoomForTheirGroups() {
+  const auto path = MakeTestDirectory("quixote-arrays-room");
+  Session main(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
+  const auto table = main.Sql("SELECT CASE WHEN i < 40000 THEN i * 7919 % 40000 ELSE 40000 + i * 101 % 40000 END AS k "
+                              "FROM range(80000) AS r(i)").Collect();
+  for (const std::string order_by : {"", " ORDER BY k"}) {
+    size_t in_memory = 0, on_disk = 0;
+    for (uint64_t kib = 480; kib <= 1440; kib += 40) {
+      auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20, path});
+      Session session(runtime, kib << 10);
+      session.RegisterTable("t", table);
+      try {
+        auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k" + order_by).Stream();
+        CHECK(order->TakeAll(stream) == 80000);
+      } catch (const EngineError& error) {
+        throw std::runtime_error(std::to_string(kib) + " KiB" + order_by + ": " + error.what());
+      }
+      ++(runtime->stats().total_spilled_bytes ? on_disk : in_memory);
+    }
+    CHECK(on_disk && (in_memory || !order_by.empty()));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 // A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
 // merge its runs with what is left, and then it must not write the same rows again and again.
 void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
@@ -99,6 +126,7 @@ void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& lim
 int main() {
   try {
     CountsNeedRoomToo();
+    ArraysLeaveRoomForTheirGroups();
     ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
     ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);

@@ -36,6 +36,7 @@ def test_join_suffix_and_a_named_limit():
         left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
         joined = left.join(right, on="k", suffix="_new").sort("k")
         assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(left.join(right, on="k", suffix="_new", filter=qe.col("v_new") > 200).collect())["v"].to_pylist() == [30]
         assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
         with pytest.raises(TypeError):
             left.join(right, on="k", suffix=1)
@@ -58,6 +59,8 @@ def test_parquet_columns_by_name(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(tmp_path / "t.parquet", columns=["c", "a"])
         assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
+        pq.write_table(pa.table({"b": [b"x"]}), tmp_path / "bytes.parquet")
+        assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
 
 
 def test_statistics_of_pairs():
@@ -73,6 +76,21 @@ def test_the_remainder_has_the_sign_of_the_number():
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"v": [-7, 7, None]}))
         assert pa.table(query.select(v.modulo(3).alias("a"), v.modulo(-3).alias("b")).collect()).to_pydict() == {"a": [-1, 1, None], "b": [-1, 1, None]}
+
+
+def test_rows_without_their_equals_and_in_time():
+    v = qe.col("v")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"t": pa.array([10, 11, 13], pa.timestamp("s", "UTC")), "v": [1, 1, 2]}))
+        assert query.schema.fields[0].type.tz == "UTC"
+        assert sorted(pa.table(query.select("v").distinct().collect())["v"].to_pylist()) == [1, 2]
+        one = query.filter(v == 1).select("v").limit(1)
+        assert pa.table(query.select("v").except_(one, all=True).collect())["v"].to_pylist() == [1, 2]
+        assert pa.table(query.select(v.last(order_by="t").alias("x")).collect())["x"].to_pylist() == [2]
+        # One and a half units reach one unit.
+        for direction, found in (("backward", [None, 1, None]), ("forward", [1, 1, None])):
+            joined = query.select("t").asof_join(query.limit(1, offset=1), "t", within=(1500, "millisecond"), direction=direction)
+            assert pa.table(joined.collect())["v"].to_pylist() == found
 
 
 def test_an_element_of_a_list():

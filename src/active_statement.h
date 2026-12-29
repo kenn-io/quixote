@@ -6,6 +6,7 @@
 
 #include "cancel_token.h"
 #include "quixote/bind_context.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::detail {
@@ -61,6 +62,7 @@ class ActiveStatement {
   auto AskHost(F ask) const {
     Check();
     const Asking asking(this);
+    const TextScope none(nullptr);
     return WithCleanup([&] {
       auto answer = [&] {
         try { return ask(context_); }

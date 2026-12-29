@@ -75,8 +75,9 @@ class RowStore {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     ProfileScope scope(part_->output->op);
     const auto budget = query.budget();
-    if (!resource_) {
-      resource_ = std::make_shared<BudgetResource>(budget);
+    // This can fail for want of memory. Then another context can still come here before the query has ended.
+    if (!batches_) {
+      if (!resource_) resource_ = std::make_shared<BudgetResource>(budget);
       batches_.emplace(resource_.get());
       Reserve(budget);
     }

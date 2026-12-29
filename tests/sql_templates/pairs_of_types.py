@@ -17,7 +17,7 @@ COMPARISONS = ["a = b", "a <> b", "a < b", "a <= b", "a > b", "a >= b", "a IS DI
 CHOICES = ["coalesce(a, b)", "ifnull(a, b)", "greatest(a, b)", "least(a, b)", "CASE WHEN a IS NULL THEN b ELSE a END"]
 ARITHMETIC = ["a + b", "a - b", "a * b", "a // nullif(b, 0)", "a % nullif(b, 0)"]
 OF_ALL = ["a IS NULL", "a::VARCHAR", "a BETWEEN a AND a", "list(a ORDER BY a)", "min(a)", "max(a)", "count(DISTINCT a)", "first(a ORDER BY a DESC)"]
-OF_NUMBERS = ["abs(a)", "sign(a)", "sqrt(abs(a))", "isnan(a)", "NOT a", "a IS TRUE", "round(avg(a), 6)", "round(stddev(a), 6)"]
+OF_NUMBERS = ["abs(a)", "sign(a)", "sqrt(abs(a))", "isnan(a)", "NOT a", "a IS TRUE", "round(avg(a), 6)", "stddev(a)::REAL"]
 OF_FRACTIONS = ["-a", "floor(a)", "ceil(a)", "round(a)", "sum(a)", "median(a)"]
 OF_TIMES = [f"{part}(a)::BIGINT" for part in ("hour", "minute", "second", "millisecond", "microsecond")] + ["date_part('hour', a)::BIGINT", "epoch(a)"]
 OF_DAYS = [f"{part}(a)::BIGINT" for part in ("year", "quarter", "month", "week", "day", "dayofweek", "isodow", "dayofyear")] + ["last_day(a)"] + [
@@ -58,7 +58,7 @@ def one_type(file):
                *(OF_TIMES if kind[0] in MOMENTS | TIME else []),
                *(OF_FRACTIONS if kind[0] in NUMBERS and kind[0] not in WHOLE else [])]
         for group in (True, False):
-            some = [e for e in ask if e.startswith(("list(", "min(", "max(", "count(", "first(", "round(avg(", "round(stddev(", "sum(", "median(")) == group]
+            some = [e for e in ask if e.startswith(("list(", "min(", "max(", "count(", "first(", "round(avg(", "stddev(", "sum(", "median(")) == group]
             file.query(f"SELECT {', '.join(f'{e} AS x{k}' for k, e in enumerate(some))} FROM {values(kind)}")
 
 

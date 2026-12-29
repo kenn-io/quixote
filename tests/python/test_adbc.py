@@ -520,6 +520,7 @@ def test_insert_parameters_take_destination_types(conn):
         assert cur.adbc_prepare("SELECT LAG(?, 1, ?) OVER ()").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT LAG(DATE '2024-01-01', 1, ?) OVER ()").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT LAG(?, 1, DATE '2024-01-01') OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT COALESCE(ARG_MAX(?, 1) OVER (), DATE '2024-01-01')").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT x FROM (SELECT ? AS x)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT MIN(?)").field(0).type == pa.int32()
         # Ordinary query parameter inference still falls back to generic defaults,
@@ -582,6 +583,16 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             with pytest.raises(adbc_dbapi.ProgrammingError):
                 cur.execute(throwing_sql)
                 cur.fetchall()
+
+
+def test_parameters_of_operators_and_functions(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT ? & 6, 1 << ?, ? ^ 2, sin(?), ~?", (5, 3, 3.0, 0.0, 0))
+        assert cur.fetchall() == [(4, 8, 9.0, 0.0, -1)]
+        # Without values yet, a parameter takes the type of the column beside it, or the one that a function computes in.
+        cur.execute("CREATE TABLE b (u UBIGINT, s TINYINT, m DECIMAL(9, 2))")
+        assert cur.adbc_prepare("SELECT xor(?, u), s & ?, ? + u, s * ?, m - ? FROM b").types == [pa.uint64(), pa.int8(), pa.uint64(), pa.int8(), pa.decimal128(9, 2)]
+        assert cur.adbc_prepare("SELECT ? | ?, ~?, sin(?), power(2, ?)").types == [pa.int64()] * 3 + [pa.float64()] * 2
 
 
 def test_adbc_try_cast_parameters(conn):

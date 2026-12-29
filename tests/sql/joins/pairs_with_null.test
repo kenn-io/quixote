@@ -1,0 +1,76 @@
+# A NULL in one of two keys has no partner, also where the number that a column stores in its place has one.
+statement ok
+CREATE TABLE pairs (a INTEGER, b INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO pairs VALUES (0, 0, 1), (0, 1, 2), (1, 0, 3), (2, 0, 4), (2, 1, 5), (2, 1, 6), (4, 0, 7), (5, 3, 8)
+
+statement ok
+CREATE TABLE asks (id INTEGER, a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO asks VALUES (1, 0, 0), (2, NULL, 0), (3, 0, NULL), (4, NULL, NULL), (5, 2, 1), (6, 2, NULL), (7, 3, 0), (8, 4, 0), (9, 4, 1), (10, 9, 0), (11, -1, 0), (12, 5, 3)
+
+query
+SELECT id, v FROM asks JOIN pairs ON asks.a = pairs.a AND asks.b = pairs.b ORDER BY id, v
+----
+id int32  v int32
+1         1
+5         5
+5         6
+8         7
+12        8
+
+query
+SELECT id, v FROM asks LEFT JOIN pairs ON asks.a = pairs.a AND asks.b = pairs.b ORDER BY id, v
+----
+id int32  v int32
+1         1
+2         NULL
+3         NULL
+4         NULL
+5         5
+5         6
+6         NULL
+7         NULL
+8         7
+9         NULL
+10        NULL
+11        NULL
+12        8
+
+query
+SELECT id FROM asks WHERE EXISTS (SELECT 1 FROM pairs WHERE pairs.a = asks.a AND pairs.b = asks.b) ORDER BY id
+----
+id int32
+1
+5
+8
+12
+
+query
+SELECT id FROM asks WHERE NOT EXISTS (SELECT 1 FROM pairs WHERE pairs.a = asks.a AND pairs.b = asks.b) ORDER BY id
+----
+id int32
+2
+3
+4
+6
+7
+9
+10
+11
+
+# The same with the NULLs on the side with fewer rows.
+statement ok
+CREATE TABLE more AS SELECT CAST(range % 7 AS INTEGER) AS a, CAST(range % 3 AS INTEGER) AS b, range AS w FROM range(300)
+
+query
+SELECT id, count(*) AS n, sum(w)::BIGINT AS w FROM more JOIN asks ON asks.a = more.a AND asks.b = more.b GROUP BY id ORDER BY id
+----
+id int32  n int64  w int64
+1         15       2205
+5         14       2135
+7         15       2250
+8         14       2163
+9         15       2265

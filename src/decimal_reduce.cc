@@ -19,13 +19,13 @@ std::optional<DecimalProduct> BindDecimalProduct(const BoundExpr& sum) {
   if (product.op != Op::Multiply || product.left->op != Op::Column) return {};
   const auto& factor = *product.right;
   if (factor.op == Op::Column)
-    return DecimalProduct{product.left->column, factor.column, product.type, factor.type, {}};
+    return DecimalProduct{product.left->column, factor.column, product.type, factor.type, {}, &product};
   if (factor.op != Op::Subtract || factor.left->op != Op::Literal || factor.right->op != Op::Column ||
       factor.type.scale() != factor.right->type.scale()) return {};
   Int128 constant;
   if (__builtin_mul_overflow(factor.left->decimal,
       DecimalPower(factor.type.scale() - factor.left->type.scale()), &constant)) return {};
-  return DecimalProduct{product.left->column, factor.right->column, product.type, factor.type, constant};
+  return DecimalProduct{product.left->column, factor.right->column, product.type, factor.type, constant, &product};
 }
 
 template<bool count_matches>
@@ -76,10 +76,10 @@ uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a,
       if (!present(a, a.offset + i) || !present(b, b.offset + i)) continue;
       auto right = load(b, b.offset + i);
       if (subtract && (__builtin_sub_overflow(constant, right, &right) || !FitsDecimal(right, factor_type)))
-        throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+        ThrowAt(product->right->place, ErrorCode::Invalid, FailureMessage(*product->right));
       Int128 result;
       if (!MultiplyDecimal(load(a, a.offset + i), right, product_type, result))
-        throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+        ThrowAt(product->place, ErrorCode::Invalid, FailureMessage(*product));
       sum.Add(result);
       ++valid;
     }
@@ -154,8 +154,11 @@ bool AccumulateDecimalChain(const BoundExpr& product, std::span<const Column> in
     if (!IsValid(a->values, row) || !IsValid(b->values, row) || !IsValid(c->values, row)) continue;
     Int128 x, y, z, partial, result;
     if (!a->Read(row, x) || !b->Read(row, y) || !c->Read(row, z) ||
-        !MultiplyDecimal(x, y, pair->type, partial) || !MultiplyDecimal(partial, z, product.type, result))
-      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+        !MultiplyDecimal(x, y, pair->type, partial) || !MultiplyDecimal(partial, z, product.type, result)) {
+      const auto& failed = !a->Read(row, x) ? *pair->left : !b->Read(row, y) ? *pair->right : !c->Read(row, z) ? *factor :
+                           !MultiplyDecimal(x, y, pair->type, partial) ? *pair : product;
+      ThrowAt(failed.place, ErrorCode::Invalid, FailureMessage(failed));
+    }
     sum.Add(result);
     ++valid;
   }

@@ -484,7 +484,7 @@ def is_non_engine_only(filenames: list[str]) -> bool:
         normalized = name.removeprefix("./")
         if normalized.startswith(_NON_ENGINE_PREFIXES):
             continue
-        # Scripts and programs of their own. Not so below experiments/, from where the engine's build can include a file.
+        # Scripts and programs of their own.
         if normalized.rpartition("/")[0] == "benchmarks":
             continue
         if normalized.lower().endswith(".md"):
@@ -2042,6 +2042,56 @@ def _other_cpus(cpus: list[int], busy_before: float | None, own: float, wall: fl
     return max(0.0, busy_after - busy_before - own) / wall
 
 
+def _run_benchmark(cmd: list[str], name: str, worktree_dir: Path, out_path: Path, watched: list[int], timeout: float,
+                   validate) -> tuple[dict[str, Any], float | None]:
+    """Run a trusted benchmark script in the worktree. Returns its report and how many other CPUs were busy."""
+    started = time.monotonic()
+    busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    machine_before = tpch_cpus.busy_cpu_seconds([])
+    own_before = tpch_cpus.children_cpu_seconds()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=worktree_dir,
+        env=_sandboxed_env({"VIRTUAL_ENV": str((worktree_dir / ".venv").resolve())}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raise BuildPhaseError("eval_timeout", f"{name} timed out after {timeout:g}s") from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+
+    wall = max(time.monotonic() - started, 1e-6)
+    own = tpch_cpus.children_cpu_seconds() - own_before
+    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
+    machine_other_cpus = _other_cpus([], machine_before, own, wall)
+
+    report: dict[str, Any] | None = None
+    if out_path.exists():
+        try:
+            report = json.loads(out_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            report = None
+
+    if proc.returncode != 0:
+        if report is not None:
+            detail = validate(report)
+            if detail:
+                raise RuntimeError(f"{detail} (exit {proc.returncode})")
+        tail = "\n".join((out or "").splitlines()[-40:])
+        raise RuntimeError(f"{name} exited with status {proc.returncode}\n{tail}".strip())
+
+    if report is None:
+        raise RuntimeError(f"{name} exited 0 without writing valid JSON to {out_path}")
+    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+
+
 def _run_eval_once(
     worktree_dir: Path,
     build_dir: Path,
@@ -2061,7 +2111,6 @@ def _run_eval_once(
     no_warmup: bool = False,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    venv_dir = (worktree_dir / ".venv").resolve()
     cmd = [
         "uv",
         "run",
@@ -2100,51 +2149,8 @@ def _run_eval_once(
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
 
-    started = time.monotonic()
-    busy_before = tpch_cpus.busy_cpu_seconds(watched)
-    machine_before = tpch_cpus.busy_cpu_seconds([])
-    own_before = tpch_cpus.children_cpu_seconds()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=worktree_dir,
-        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=eval_timeout)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_group(proc)
-        raise BuildPhaseError("eval_timeout", f"eval.py timed out after {eval_timeout:g}s") from exc
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
-
-    wall = max(time.monotonic() - started, 1e-6)
-    own = tpch_cpus.children_cpu_seconds() - own_before
-    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
-    machine_other_cpus = _other_cpus([], machine_before, own, wall)
-
-    report: dict[str, Any] | None = None
-    if out_path.exists():
-        try:
-            report = json.loads(out_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-
-    if proc.returncode != 0:
-        if report is not None:
-            detail = _validate_eval_report(report, "eval", expected_queries=None)
-            if detail:
-                raise RuntimeError(f"{detail} (exit {proc.returncode})")
-        tail = "\n".join((out or "").splitlines()[-40:])
-        raise RuntimeError(f"eval.py exited with status {proc.returncode}\n{tail}".strip())
-
-    if report is None:
-        raise RuntimeError(f"eval.py exited 0 without writing valid JSON to {out_path}")
-    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+    return _run_benchmark(cmd, "eval.py", worktree_dir, out_path, watched, eval_timeout,
+                          lambda report: _validate_eval_report(report, "eval", expected_queries=None))
 
 
 def _run_clickbench_once(
@@ -2166,7 +2172,6 @@ def _run_clickbench_once(
     no_warmup: bool = True,
 ) -> tuple[dict[str, Any], float | None]:
     watched = tpch_cpus.monitored_cpus(pinned_cpus)
-    venv_dir = (worktree_dir / ".venv").resolve()
     cmd = [
         "uv",
         "run",
@@ -2201,52 +2206,9 @@ def _run_clickbench_once(
         cpu_str = ",".join(str(c) for c in pinned_cpus)
         cmd = ["numactl", f"--physcpubind={cpu_str}", f"--membind={numa_node}", *cmd]
 
-    started = time.monotonic()
-    busy_before = tpch_cpus.busy_cpu_seconds(watched)
-    machine_before = tpch_cpus.busy_cpu_seconds([])
-    own_before = tpch_cpus.children_cpu_seconds()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=worktree_dir,
-        env=_sandboxed_env({"VIRTUAL_ENV": str(venv_dir)}),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=eval_timeout)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_group(proc)
-        raise BuildPhaseError("eval_timeout", f"bench_quixote.py timed out after {eval_timeout:g}s") from exc
-    except BaseException:
-        _terminate_process_group(proc)
-        raise
-    wall = max(time.monotonic() - started, 1e-6)
-    own = tpch_cpus.children_cpu_seconds() - own_before
-    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
-    machine_other_cpus = _other_cpus([], machine_before, own, wall)
-
-    report: dict[str, Any] | None = None
-    if out_path.exists():
-        try:
-            report = json.loads(out_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            report = None
-
-    if proc.returncode != 0:
-        if report is not None:
-            detail = _validate_eval_report(
-                report, "clickbench", expected_queries=None, check_simd=False, allow_spill=True
-            )
-            if detail:
-                raise RuntimeError(f"{detail} (exit {proc.returncode})")
-        tail = "\n".join((out or "").splitlines()[-40:])
-        raise RuntimeError(f"bench_quixote.py exited with status {proc.returncode}\n{tail}".strip())
-
-    if report is None:
-        raise RuntimeError(f"bench_quixote.py exited 0 without writing valid JSON to {out_path}")
-    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
+    return _run_benchmark(cmd, "bench_quixote.py", worktree_dir, out_path, watched, eval_timeout,
+                          lambda report: _validate_eval_report(report, "clickbench", expected_queries=None, check_simd=False,
+                                                               allow_spill=True))
 
 
 def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
@@ -2564,42 +2526,30 @@ def run_paired_comparison(
     bld_head = work_dir / "builds" / "head"
     trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
 
+    def failure(side: str, exc: Exception, default_phase: str) -> SmokeResult:
+        return _tag(
+            _failed_result(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                scale=scale,
+                host=host,
+                threads=threads,
+                rounds=rounds,
+                pinned=bool(pinned_cpus),
+                side=side,
+                phase=exc.phase if isinstance(exc, BuildPhaseError) else default_phase,
+                detail=str(exc),
+            )
+        )
+
     for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_checkout_sha)):
         before_step()
         try:
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
-        except BuildPhaseError as exc:
-            return _tag(
-                _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side=side_name,
-                    phase=exc.phase,
-                    detail=str(exc),
-                )
-            )
         except Exception as exc:
-            return _tag(
-                _failed_result(
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    scale=scale,
-                    host=host,
-                    threads=threads,
-                    rounds=rounds,
-                    pinned=bool(pinned_cpus),
-                    side=side_name,
-                    phase="infra",
-                    detail=str(exc),
-                )
-            )
+            return failure(side_name, exc, "infra")
 
     small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
     before_step()
@@ -2662,36 +2612,8 @@ def run_paired_comparison(
                     eval_timeout=600.0,
                     queries=preheat_queries,
                 )
-            except BuildPhaseError as exc:
-                return _tag(
-                    _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side="base",
-                        phase=exc.phase,
-                        detail=str(exc),
-                    )
-                )
             except Exception as exc:
-                return _tag(
-                    _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=scale,
-                        host=host,
-                        threads=threads,
-                        rounds=rounds,
-                        pinned=bool(pinned_cpus),
-                        side="base",
-                        phase="eval",
-                        detail=str(exc),
-                    )
-                )
+                return failure("base", exc, "eval")
         for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
@@ -2717,36 +2639,8 @@ def run_paired_comparison(
                         eval_timeout=1800.0,
                         no_warmup=not per_round_warmup,
                     )
-                except BuildPhaseError as exc:
-                    return _tag(
-                        _failed_result(
-                            base_sha=base_sha,
-                            head_sha=head_sha,
-                            scale=scale,
-                            host=host,
-                            threads=threads,
-                            rounds=rounds,
-                            pinned=bool(pinned_cpus),
-                            side=side_name,
-                            phase=exc.phase,
-                            detail=str(exc),
-                        )
-                    )
                 except Exception as exc:
-                    return _tag(
-                        _failed_result(
-                            base_sha=base_sha,
-                            head_sha=head_sha,
-                            scale=scale,
-                            host=host,
-                            threads=threads,
-                            rounds=rounds,
-                            pinned=bool(pinned_cpus),
-                            side=side_name,
-                            phase="eval",
-                            detail=str(exc),
-                        )
-                    )
+                    return failure(side_name, exc, "eval")
                 if other_avg is not None:
                     other_samples.append(other_avg)
                     if max_other_cpus is not None and other_avg > max_other_cpus:
@@ -2889,21 +2783,6 @@ def run_paired_comparison(
                         queries=normalized_cb_queries,
                         no_warmup=preheat or not per_round_warmup,
                     )
-                except BuildPhaseError as exc:
-                    cb_fail = _failed_result(
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        scale=cb_dataset,
-                        host=host,
-                        threads=threads,
-                        rounds=cb_rounds,
-                        pinned=bool(pinned_cpus),
-                        side=side_name,
-                        phase=exc.phase,
-                        detail=str(exc),
-                        max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
-                    )
-                    return _tag(_combine_suite_results(tpch_result, cb_fail))
                 except Exception as exc:
                     cb_fail = _failed_result(
                         base_sha=base_sha,
@@ -2914,7 +2793,7 @@ def run_paired_comparison(
                         rounds=cb_rounds,
                         pinned=bool(pinned_cpus),
                         side=side_name,
-                        phase="eval",
+                        phase=exc.phase if isinstance(exc, BuildPhaseError) else "eval",
                         detail=str(exc),
                         max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
                     )

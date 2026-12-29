@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/executor.h" = "2371e24137fbc969fdfedc62e128db90d75b29724e99403151b3435e10e04b7d"
-"$source/src/runtime.cc" = "544edff1d28cc5d3a4876f835d5ecadb7a880000a23a1be6dd2726d0c034dc3d"
-"$source/src/tbb/executor.cc" = "161f07e4abb8e3ab06b6ed7cfec499c522d3e8a1654607d548eb3f8feab206f2"
-
-[[build]]
-name = "configure-cpu-arena-native"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$native_build", "-DQUIXOTE_TASK_TRACE=ON"]

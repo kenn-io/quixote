@@ -63,6 +63,17 @@ void PicksOneRow() {
   CHECK(Matches(trades, quotes, {.forward = true, .within = 1}) == (V{100, 100, 101, 103, {}, 200, 200, {}}));
 }
 
+// One and a half units reach one unit.
+void DistancesFinerThanTheUnit() {
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  for (const auto& [type, within] : {std::pair{Type::Timestamp(TimeUnit::Second, "UTC"), FrameBound{1500, "millisecond"}}, {Type::Timestamp(TimeUnit::Milli), FrameBound{1500, "microsecond"}}, {Type::TimestampUs(), FrameBound{1500, "nanosecond"}}, {Type::Date32, FrameBound{36, "hour"}}}) {
+    const Schema schema{{{"ts", type, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+    const auto rows = [&](const std::vector<Cell>& times) { return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {times, times})})); };
+    for (const bool forward : {false, true})
+      CHECK(Values(rows({10, 11, 12, 13}).AsofJoin(rows({11}), {}, {}, "ts", "ts", {.forward = forward, .within = within}).Collect(), 3) == (forward ? std::vector<Cell>{11, 11, {}, {}} : std::vector<Cell>{{}, 11, 11, {}}));
+  }
+}
+
 void NullsMatchNothing() {
   // The null time and the null key on the right must hide neither the row before nor the one after them.
   const Rows quotes{{1, 1, {}, 1, 1}, {10, {}, 11, 12, 13}, {100, 101, 102, {}, 104}};
@@ -283,6 +294,7 @@ void Rejects() {
 
 int main() {
   RUN(PicksOneRow());
+  RUN(DistancesFinerThanTheUnit());
   RUN(NullsMatchNothing());
   RUN(ExtremeTimes());
   RUN(NoKeysAndEmptyInputs());

@@ -6,6 +6,7 @@
 #include "quixote/expression.h"
 #include "quixote/query.h"
 #include "decimal.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::detail {
@@ -83,6 +84,7 @@ enum class Op {
   Repeat,
   Reverse,
   Strpos,
+  FindText,  // whether a text contains, begins or ends with that in `right`, by the TextPlace in `value`
   LikeExpr,
   InitCap,
   Ascii,
@@ -128,6 +130,9 @@ enum class Op {
   Week,
   Quarter,
   Epoch,
+  // An instant as the local time in the zone `name`, or a timestamp without a zone as the instant with that local time, by the
+  // InstantRule in `value`.
+  AtTimeZone,
   DateAddInterval,
   DateDiff,
   Strftime,
@@ -214,6 +219,7 @@ constexpr int64_t kCastTries = 2;      // gives null in place of an error
 constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
 constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
+inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -277,6 +283,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateTrunc:
     case Op::TimeBucket:
     case Op::LastDay:
+    case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strptime:
@@ -300,6 +307,8 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
+// The `value` of a FindText node.
+enum class TextPlace { Anywhere, Begin, End };
 // The `value` of a MathFunction node.
 enum class MathFunction {
   Sin, Cos, Tan, Cot, Asin, Acos, Atan, Sinh, Cosh,
@@ -339,9 +348,14 @@ struct ExprNode {
   int64_t length = 0;
   std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
   std::shared_ptr<const HostAggregate> host;
+  Place place{};
 };
+enum class InstantRule : int64_t;
 struct ExprAccess {
-  static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static Expr Make(ExprNode node) {
+    if (!IsLeaf(node.op) && node.op != Op::Alias && !node.place.text) node.place = current_place;
+    return Expr(std::make_shared<ExprNode>(std::move(node)));
+  }
   static Expr Share(const TreePtr<const ExprNode>& node) { return Expr(node); }
   static void AddField(ExprNode& node, std::string name, Expr value) {
     node.fields.emplace_back(std::move(name), std::move(value.node_));
@@ -361,6 +375,10 @@ struct ExprAccess {
   // Notes a type at a node that needs none, for the SQL planner: that of the values that greatest() and the like compare,
   // or of the struct that a field is taken from.
   static Expr WithType(const Expr& expr, Type type);
+  // Whether the other text is at this place in `text`. For a constant it is Expr::Contains, StartsWith or EndsWith.
+  static Expr FindText(Expr text, Expr other, TextPlace place);
+  // Expr::Replace, with texts of each row.
+  static Expr Replace(Expr text, Expr from, Expr to);
   // The list of the parts between the separators. An empty separator gives the characters, and a null one the whole string.
   static Expr Split(Expr text, Expr separator);
   // The list of the values from `start` to `stop`, both integers or both timestamps, or without `stop` itself. Each is
@@ -382,6 +400,8 @@ struct ExprAccess {
   static Expr Assert(Expr condition, std::string message);
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
+  // One of the operators that take any number of values, as a balanced tree of two each.
+  static Expr Fold(Op op, const char* name, std::vector<Expr> expressions);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   // IntDivide() for whole numbers in decimals of one type without a scale. SQL has them where 64 bits do not hold a
   // number, or both of a UBIGINT and a BIGINT. Other decimals divide as Float64.
@@ -392,6 +412,8 @@ struct ExprAccess {
   // A CAST of SQL. It also reads and writes text and BLOBs in the way of SQL.
   static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
+  static Expr AtTimeZone(Expr timestamp, std::string zone);  // See Op::AtTimeZone.
+  static Expr InstantOf(Expr local_time, std::string zone, InstantRule rule);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
@@ -430,6 +452,7 @@ struct ExprAccess {
 };
 struct RegexProgram;
 class TimeFormat;
+class TimeZone;
 struct BoundExpr {
   Op op;
   Type type;
@@ -443,6 +466,7 @@ struct BoundExpr {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::shared_ptr<const TimeFormat> time_format;  // what `text` says
+  std::shared_ptr<const TimeZone> time_zone;  // the one with the name `text`
   std::shared_ptr<const RegexProgram> regex;
   std::vector<TreePtr<const BoundExpr>> fields;
   // A cast to a nested type: how to convert the elements of a list, the keys and values
@@ -453,6 +477,7 @@ struct BoundExpr {
   bool exact_sum = false;
   // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
   bool can_overflow = false;
+  Place place{};  // Without one, that of the nearest operator above which has one.
 };
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
@@ -519,6 +544,7 @@ struct BoundPlan {
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
   bool single_row = false;
+  Place single_row_place{};  // for the error if there is a second one
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;

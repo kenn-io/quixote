@@ -1,8 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/context_collect/context_collect.cc" = "bced1c6906961a448b5eac93749f5da411741e92178e03f0f3771907d1eaed80"
-
-[[build]]
-name = "compose-existing-mask-kernels"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/context_collect_masked/stage.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

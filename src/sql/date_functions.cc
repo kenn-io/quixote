@@ -4,6 +4,7 @@
 #include "sql/interval.h"
 #include "sql/planner_internal.h"
 #include "temporal.h"
+#include "time_zone.h"
 
 namespace quixote::sql {
 namespace {
@@ -42,6 +43,7 @@ class DateFunctionBinder {
     if (fn_ == "epoch_ms") return EpochMs();
     if (fn_ == "millisecond" || fn_ == "microsecond") return PartsOfMinute(fn_ == "millisecond" ? 1000 : 1'000'000);
     if (fn_ == "time_bucket") return TimeBucket();
+    if (fn_ == "timezone") return AtTimeZone();
     if (fn_ == "datepart") {
       auto call = ast_;
       call.text = "date_part";
@@ -193,21 +195,57 @@ class DateFunctionBinder {
     return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);
   }
 
+  // Also `value AT TIME ZONE zone`.
+  BoundVal AtTimeZone() {
+    Arguments(2, "a time zone and a timestamp");
+    auto v = Argument(1, Type::TimestampUs());
+    if (v.literal_ast && v.literal_ast->kind == ExprKind::String)
+      Fail(ast_.args[1].pos, "a string does not say whether its time is local; write TIMESTAMP '...' or TIMESTAMPTZ '...' before AT TIME ZONE", ErrorCode::Type);
+    if (!IsTemporal(v.type)) Fail(ast_.args[1].pos, "AT TIME ZONE requires a DATE or TIMESTAMP, got " + v.type.ToString(), ErrorCode::Type);
+    if (v.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
+    const auto type = Type::Timestamp(v.type.unit(), v.type.timezone().empty() ? "UTC" : "");
+    const auto zone = ZoneName(0, "AT TIME ZONE");
+    return Value(zone ? detail::ExprAccess::AtTimeZone(std::move(v.expr), *zone) : LitNull(type), type);
+  }
+  // Null if it is NULL.
+  std::optional<std::string> ZoneName(size_t i, const std::string& function) {
+    const auto pos = ast_.args[i].pos;
+    const auto zone = Argument(i, Type::Utf8);
+    if (!zone.type.is_text()) Fail(pos, function + " requires the name of a time zone, such as 'Europe/Paris'", ErrorCode::Type);
+    const auto& node = detail::ExprAccess::Get(zone.expr);
+    // While the types of parameters are inferred, a name that depends on one is not known.
+    if (node.op == detail::Op::TypedNull || zone.has_param) return std::nullopt;
+    if (node.op != detail::Op::Literal)
+      Fail(pos, function + " requires a constant name; a time zone from a column is not supported", ErrorCode::NotImplemented);
+    if (!detail::TimeZone::Exists(node.name)) {
+      const auto similar = detail::TimeZone::Similar(node.name);
+      Fail(pos, "unknown time zone '" + node.name + "'; " +
+           (similar.empty() ? "write a name of the IANA database, such as 'Europe/Paris'" : "did you mean '" + std::string(similar) + "'?"));
+    }
+    return node.name;
+  }
+
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
   // as in DuckDB, so that weeks start on a Monday.
   BoundVal TimeBucket() {
-    Arguments(2, "an interval and a date; an origin or offset is not supported");
+    if (ast_.args.size() == 3) return TimeBucketInZone();
+    Arguments(2, "an interval and a date, and at most the name of a time zone");
     auto v = Temporal(1, Type::TimestampUs());
     const auto& width = ast_.args[0];
     if (width.kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
     const auto interval = ReadInterval(width, fn_);
     const __int128 months = interval.months, micros = interval.days * kDay + interval.micros;
     if (months && micros) Fail(width.pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
+    return Bucket(std::move(v), months, micros);
+  }
+
+  // The width is one of months or one of microseconds, and the other is zero.
+  BoundVal Bucket(BoundVal v, __int128 months, __int128 micros) {
     const auto steps = [&] {
       try {
         return detail::StepsToBucket(v.type, months, micros);
       } catch (const EngineError& e) {
-        Fail(width.pos, e.what(), e.code());
+        Fail(ast_.args[0].pos, e.what(), e.code());
       }
     }();
     Expr start = v.type.is_date() ? AsDate(v) : v.expr;
@@ -216,6 +254,37 @@ class DateFunctionBinder {
     if (steps.unit) start = start.DateTrunc(units[static_cast<int>(*steps.unit)]);
     else if (steps.width) start = detail::ExprAccess::TimeBucket(std::move(start), steps.width);
     return Value(steps.from == steps.type ? std::move(start) : SqlCast(std::move(start), steps.from, steps.type, ast_.pos), steps.type);
+  }
+
+  // With a zone, buckets of days or months begin at midnight there, and the shorter ones count from midnight of
+  // 3 January 2000.
+  BoundVal TimeBucketInZone() {
+    const auto& width = ast_.args[0];
+    auto v = Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
+    if (ast_.args[2].kind == ExprKind::Interval || Argument(2, Type::Utf8).type.id() == TypeId::Timestamp)
+      Fail(ast_.args[2].pos, "time_bucket with an origin or offset is not supported", ErrorCode::NotImplemented);
+    if (v.type.id() != TypeId::Timestamp || v.type.timezone().empty())
+      Fail(ast_.args[1].pos, "time_bucket with a time zone requires a TIMESTAMPTZ, got " + v.type.ToString(), ErrorCode::Type);
+    const auto zone = ZoneName(2, "time_bucket");
+    if (width.kind == ExprKind::Null || !zone) return Value(LitNull(v.type), v.type);
+    const auto interval = ReadInterval(width, fn_);
+    if ((interval.months != 0) + (interval.days != 0) + (interval.micros != 0) > 1)
+      Fail(width.pos, "time_bucket with a time zone cannot mix months, days and time", ErrorCode::NotImplemented);
+    if (!interval.months && !interval.days) {
+      const auto offset = detail::TimeZone::Find(*zone)->at_local_times().At(detail::DaysFromCivil(int64_t{2000}, 1, 3) * 86'400);
+      if (interval.micros <= 0 || offset * 1'000'000 % interval.micros == 0) return Bucket(std::move(v), 0, interval.micros);
+      v.expr = v.expr.DateAddInterval("second", Lit(offset));
+      auto start = Bucket(std::move(v), 0, interval.micros);
+      start.expr = start.expr.DateAddInterval("second", Lit(-offset));
+      return start;
+    }
+    const auto local = Type::Timestamp(v.type.unit());
+    auto start = Bucket(Value(detail::ExprAccess::AtTimeZone(v.expr, *zone), local), interval.months, __int128{interval.days} * kDay);
+    // Where midnight comes twice, a bucket begins with the first one, so every time is in the bucket of its local date.
+    auto instant = detail::ExprAccess::InstantOf(std::move(start.expr), *zone, detail::InstantRule::First);
+    // A column of Arrow can name another zone in its type. The bucket keeps it.
+    if (v.type.timezone() != "UTC") instant = instant.Cast(v.type);
+    return Value(std::move(instant), v.type);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;

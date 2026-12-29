@@ -1,8 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "6c6365a040779bf20db50c2412707d551a426f329c5a0de38588d5e921802a8e"
-
-[[build]]
-name = "release-query-before-retirement"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/io_retirement/capture-release.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

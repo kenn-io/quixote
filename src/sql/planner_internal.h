@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "active_statement.h"
+#include "plan_work.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/host_write.h"
@@ -261,9 +262,14 @@ struct PlannedSelect;
 struct ParsedText {
   ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
       : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
+  // The query of a view.
+  ParsedText(std::string text, HostAggregateNames host_aggregates, std::string name)
+      : sql(std::move(text)), view(std::make_shared<const ViewText>(std::move(name))),
+        statement(ParseStatement(sql, std::move(host_aggregates), nullptr, view.get())) {}
   ParsedText(const ParsedText&) = delete;
   ParsedText& operator=(const ParsedText&) = delete;
   const std::string sql;
+  const std::shared_ptr<const ViewText> view;
   const StatementAst statement;
 };
 
@@ -271,16 +277,20 @@ struct ParsedText {
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
-  // `time_us` is the time of the statement, or now.
-  explicit StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us = {});
-  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog)
-      : StatementState(active, std::move(catalog), {}) {}
+  // `text_size` is that of the statement, for the limit on the work of planning. `time_us` is its time, or now.
+  StatementState(const detail::ActiveStatement& active, size_t text_size, std::optional<int64_t> time_us = {});
+  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog)
+      : StatementState(active, text_size, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
+  const size_t text_size;
+  // What the places of errors point to. The queries hold it, so it can outlive the planning.
+  const std::shared_ptr<detail::SourceTexts> texts = std::make_shared<detail::SourceTexts>();
+  const StatementText& text;
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
@@ -303,10 +313,13 @@ struct StatementState {
   // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
   // also parses its footer, so all references share the immutable scan.
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
-  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
+                 std::optional<int64_t> time_us);
+  static const StatementText& AddText(detail::SourceTexts& texts);
+  const detail::TextScope text_scope_{&texts};
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
@@ -318,6 +331,13 @@ struct PlannerState {
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
   detail::CatalogSnapshot catalog = statement.catalog;
+  // A budget for the work of planning this pass, installed while this state lives (see plan_work.h). Every
+  // expression walk the pass makes is charged against it, so a tiny statement cannot build an enormous
+  // expression tree, and a long pass still answers a cancel. Nested passes (type inference) save and
+  // restore the budget around their own. These come after every member that a construction can set by
+  // position, so positional initialization still reaches `catalog`.
+  detail::PlanWork plan_work{detail::PlanWorkFor(statement.text_size), [this] { statement.Check(); }};
+  detail::PlanWorkScope plan_work_scope{plan_work};
   const TableResolver* table_resolver = nullptr;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
@@ -690,6 +710,8 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+// The table or view that a query of the session reads by this name, if there is one.
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos);
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);
@@ -926,6 +948,10 @@ void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows,
 // LIMIT and OFFSET that count the rows of one domain row.
 Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                      std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
+// LIMIT 1 for each domain row, with these columns of the row that is first in the order. It keeps one row for each of them
+// in memory, where LimitForDomain keeps all rows. That one is faster if there are few. Nothing if an aggregate cannot do it.
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order);
 
 // A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
 // them by equality with columns added to the outer relation, a form that every kind of subquery

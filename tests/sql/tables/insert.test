@@ -83,3 +83,49 @@ SELECT t FROM tz
 ----
 t timestamp(ms, UTC)
 2023-05-15 13:45:30+00
+
+# A query ends its own work before its values become those of the column. So UNION compares 1.1 with 1.2, and the texts as they are.
+statement ok
+CREATE TABLE whole (n INTEGER, d DATE)
+
+statement count 2
+INSERT INTO whole (n) SELECT 1.1 UNION SELECT 1.2
+
+statement count 2
+INSERT INTO whole (d) SELECT '2024-01-05' UNION SELECT ' 2024-01-05 '
+
+statement count 1
+INSERT INTO whole (d) ((SELECT '2024-01-04'))
+
+statement count 1
+INSERT INTO whole (d) VALUES ('2024-01-03'), (NULL) LIMIT 1
+
+query rowsort
+SELECT * FROM whole
+----
+n int32  d date32
+1        NULL
+1        NULL
+NULL     2024-01-03
+NULL     2024-01-04
+NULL     2024-01-05
+NULL     2024-01-05
+
+# VALUES take the type of the column, unless an order comes first: as numbers, 2 is less than 10.
+statement ok
+CREATE TABLE words (s VARCHAR)
+
+statement count 1
+INSERT INTO words VALUES (2), (10) ORDER BY 1 LIMIT 1
+
+statement count 1
+INSERT INTO words (VALUES (2), (10) ORDER BY 1 LIMIT 1)
+
+# For DuckDB they are texts there too, and '10' comes before '2'.
+skipif duckdb
+query nosort
+SELECT s FROM words
+----
+s utf8
+2
+2

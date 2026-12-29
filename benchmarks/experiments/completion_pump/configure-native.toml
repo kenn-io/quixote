@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/executor.h" = "2371e24137fbc969fdfedc62e128db90d75b29724e99403151b3435e10e04b7d"
-"$source/src/runtime.cc" = "d735a38901937c0c499d6d7fc3d18d4e33669f3d3813b4ec33ea3617f99b043e"
-"$source/src/tbb/executor.cc" = "161f07e4abb8e3ab06b6ed7cfec499c522d3e8a1654607d548eb3f8feab206f2"
-
-[[build]]
-name = "configure-completion-pump-native"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$native_build", "-DQUIXOTE_TASK_TRACE=ON"]
