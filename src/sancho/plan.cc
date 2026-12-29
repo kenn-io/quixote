@@ -120,8 +120,15 @@ std::vector<Needs> FindNeeds(const Core& core) {
       for (const auto& key : lookup.keys) read(key);
       for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
         if (bound) read(bound);
-      needs[lookup.table].rows = needs[lookup.table].order = true;
-      for (const auto column : OrderOf(core[lookup.table])) needs[lookup.table].columns[column] = true;
+      auto& other = needs[lookup.table];
+      other.rows = true;
+      if (lookup.by_key) {
+        for (const auto column : core[lookup.table].keys) other.columns[column] = true;
+        if (lookup.lower || lookup.upper || lookup.known) other.columns[*core[lookup.table].time] = true;
+        continue;
+      }
+      other.order = true;
+      for (const auto column : OrderOf(core[lookup.table])) other.columns[column] = true;
     }
     if (own.along || own.order)
       for (const auto column : OrderOf(table)) read(table.columns[column].value);
@@ -297,11 +304,58 @@ class Planner {
     std::vector<Pass> passes = {};      // what is asked of other rows, which can read what is pending, and then
     std::vector<Expr> after = {};       // values that read both.
     std::vector<Waits> waits = {};      // Of each step.
+    bool only_found = false;            // Whether nobody needs the rows for which the next lookup by a key finds nothing.
     std::map<const Value*, std::string> aggregates = {};  // Of a group, or along rows of this table.
     std::set<const Value*> asked = {};  // Those of the passes.
     std::string number = {};            // Of a row in its series, if something asked for it.
     Names keys = {};                    // Of a group.
   };
+
+  // The rows for which all conditions are true. One after the other: rows that a condition drops compute nothing for the next one, and
+  // look up nothing.
+  void Where(Work& work) {
+    for (const auto& condition : work.table.where) {
+      for (const auto s : StepsFor(*condition, work)) {
+        work.only_found = Rejects(work.table, *condition, s);
+        Take(work, s);
+        work.only_found = false;
+      }
+      Settle(work, *condition);
+      Flush(work);
+      work.query = work.query.Filter(Compile(work, *condition));
+    }
+  }
+
+  // Whether a value is missing in each row for which the lookup in this step has found nothing.
+  static bool MissingWithout(const TableCore& table, const Value& value, std::size_t lookup) {
+    detail::CheckStack();
+    const auto any = [&] { return std::ranges::any_of(value.parts, [&](const auto& part) { return MissingWithout(table, *part, lookup); }); };
+    switch (value.op) {
+      case Op::Found: return value.step == lookup;
+      case Op::Own: {
+        const auto& step = std::get<ValuePtr>(table.steps[value.step]);
+        return step->nodes < kMostKeys && MissingWithout(table, *step, lookup);
+      }
+      case Op::ToFloat: case Op::ToDecimal: case Op::Minus: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide:
+      case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::Greater: case Op::GreaterEqual: case Op::Like: case Op::Not: return any();
+      case Op::In: return MissingWithout(table, *value.parts[0], lookup);
+      default: return false;
+    }
+  }
+  // Whether a condition is true in none of these rows. So a join can leave them out at once, and a filter can go below it.
+  static bool Rejects(const TableCore& table, const Value& condition, std::size_t lookup) {
+    detail::CheckStack();
+    const auto part = [&](std::size_t i) { return Rejects(table, *condition.parts[i], lookup); };
+    if (condition.op == Op::And) return part(0) || part(1);
+    if (condition.op == Op::Or) return part(0) && part(1);
+    if (condition.op == Op::Not && condition.parts[0]->op == Op::IsMissing) return MissingWithout(table, *condition.parts[0]->parts[0], lookup);
+    return MissingWithout(table, condition, lookup);
+  }
+
+  static bool OfMember(const TableCore& table, std::size_t step) {
+    const auto* lookup = std::get_if<Lookup>(&table.steps[step]);
+    return lookup && lookup->of_member;
+  }
 
   Rows Compute(const TableCore& table, const Needs& needs) {
     const auto& source = *done_[table.source];
@@ -315,16 +369,10 @@ class Planner {
         for (const auto column : OrderOf(of)) before.push_back({source.names[column]});
         work.place.insert(work.place.begin(), before.begin(), before.end());
       }
-      // One after the other: rows that a condition drops compute nothing for the next one, and look up nothing.
-      for (const auto& condition : table.where) {
-        for (const auto s : StepsFor(*condition, work)) Take(work, s);
-        Settle(work, *condition);
-        Flush(work);
-        work.query = work.query.Filter(Compile(work, *condition));
-      }
+      Where(work);
     }
     for (std::size_t s = 0; s < table.steps.size(); ++s)
-      if (needs.steps[s] && work.steps[s].empty()) Take(work, s);
+      if (needs.steps[s] && work.steps[s].empty() && !OfMember(table, s)) Take(work, s);
     Flush(work);
     End(work);
     Rows out{std::move(work.query), Names(table.columns.size())};
@@ -426,17 +474,11 @@ class Planner {
     return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, of, std::move(order), last ? "last" : "first", 1, {}, last);
   }
 
-  static Expr Conditions(const Work& work, const TableCore& table) {
-    std::vector<Expr> all;
-    for (const auto& condition : table.where) all.push_back(Compile(work, *condition));
-    return sql::FoldBalanced(std::move(all), &Expr::And);
-  }
-
   // Makes one step a column, or leaves it to the next query.
   void Take(Work& work, std::size_t s) {
     const auto& step = work.table.steps[s];
     if (const auto* lookup = std::get_if<Lookup>(&step)) {
-      Join(work, *lookup, work.steps[s]);
+      (this->*(lookup->by_key ? &Planner::JoinByKey : &Planner::Join))(work, *lookup, work.steps[s]);
       return;
     }
     const auto& value = *std::get<ValuePtr>(step);
@@ -553,8 +595,10 @@ class Planner {
     if (work.pending.empty() && work.passes.empty()) return;
     Compute(work, work.pending);
     Names order, inside;  // Inside of a series the first columns are the same.
-    for (const auto column : OrderOf(work.table)) order.push_back(OfTable(work, column));
-    inside.assign(order.begin() + static_cast<std::ptrdiff_t>(work.table.series.size()), order.end());
+    if (!work.passes.empty()) {  // The members of a group have none, and not the columns of the table either.
+      for (const auto column : OrderOf(work.table)) order.push_back(OfTable(work, column));
+      inside.assign(order.begin() + static_cast<std::ptrdiff_t>(work.table.series.size()), order.end());
+    }
     // A pass gives the rows out sorted by its columns.
     std::ranges::stable_partition(work.passes, std::not_fn(&Pass::series));
     for (auto& pass : work.passes) {
@@ -621,34 +665,147 @@ class Planner {
     }
   }
 
-  void Join(Work& work, const Lookup& lookup, Names& found) {
-    const auto& other = core_[lookup.table];
-    const auto& rows = *done_[lookup.table];
+  // Computes what the values of a lookup read.
+  void SettleLookup(Work& work, const Lookup& lookup) {
     auto reads = lookup.keys;
     for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
       if (bound) reads.push_back(bound);
     for (const auto& value : reads) AskAlong(work, *value);
     for (const auto& value : reads) Settle(work, *value);
+  }
+
+  // Gives the columns of a found row new names, as the same table can be there several times.
+  std::vector<Expr> Found(const Names& names, Names& found) {
+    std::vector<Expr> columns;
+    detail::ChargePlanWork(names.size());
+    for (const auto& name : names) {
+      found.push_back(name.empty() ? "" : Fresh());
+      if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));
+    }
+    return columns;
+  }
+
+  // Makes a found row missing where `there` is not true.
+  static void Unless(Work& work, const Names& found, const Expr& there) {
+    const std::set<std::string_view> own(found.begin(), found.end());
+    std::vector<Expr> all;
+    detail::ChargePlanWork(work.query.schema().fields.size());
+    for (const auto& field : work.query.schema().fields)
+      all.push_back(own.contains(field.name) ? IfElse(there, Col(field.name), LitNull(field.type)).Alias(field.name) : Col(field.name));
+    work.query = work.query.Select(std::move(all));
+  }
+
+  // Whether nobody has to look for a second row with the same key.
+  bool OneForEachKey(const TableCore& table) const {
+    const auto* at = &table;
+    while (at->kind == TableCore::Kind::Rows) at = &core_[at->source];  // They have the key of their source.
+    return at->kind != TableCore::Kind::Input;
+  }
+
+  // One more key for a join, whose sides somebody has to calculate first.
+  void Pair(Work& work, const Expr& mine, const Expr& theirs, std::vector<Expr>& columns, Names& left, Names& right) {
+    left.push_back(Fresh()), right.push_back(Fresh());
+    work.pending.push_back(mine.Alias(left.back()));
+    columns.push_back(theirs.Alias(right.back()));
+  }
+
+  // The names of the values of a lookup, and of the columns `to` of the other table that have to be the same. `columns` are what the join
+  // reads there.
+  void KeysOf(Work& work, const Lookup& lookup, const std::vector<std::size_t>& to, const Names& found, std::vector<Expr>& columns, Names& left, Names& right) {
+    const auto& other = core_[lookup.table];
+    for (std::size_t k = 0; k < lookup.keys.size(); ++k) {
+      const auto& key = *lookup.keys[k];
+      const auto& type = other.columns[to[k]].type;
+      // The as-of join takes no decimals. Those of one type are the same if their texts are.
+      const bool written = !lookup.by_key && type.kind == Kind::Decimal;
+      const auto whole = [&](const Expr& side) { return written ? side.Cast(quixote::Type::Utf8) : side; };
+      if (!written && (!key.type.optional || !type.optional)) {
+        left.push_back(Named(work, key));
+        right.push_back(found[to[k]]);
+        continue;
+      }
+      // A join finds nothing for a missing key, but missing is the same as missing here. So such a key goes in two parts.
+      const auto mine = Compile(work, key), theirs = Col(done_[lookup.table]->names[to[k]]);
+      if (!key.type.optional || !type.optional) {
+        Pair(work, whole(mine), whole(theirs), columns, left, right);
+        continue;
+      }
+      const auto nothing = Constant({.op = Op::Literal, .type = type, .text = type.kind == Kind::Bool ? "false" : type.kind == Kind::Text ? "" : "0"});
+      Pair(work, whole(Coalesce({mine, nothing})), whole(Coalesce({theirs, nothing})), columns, left, right);
+      Pair(work, mine.IsNull(), theirs.IsNull(), columns, left, right);
+    }
+  }
+
+  void JoinByKey(Work& work, const Lookup& lookup, Names& found) {
+    const auto& other = core_[lookup.table];
+    const auto& rows = *done_[lookup.table];
+    SettleLookup(work, lookup);
+    detail::ChargePlanWork(4 * work.query.schema().fields.size());
+    Names left, right;
+    auto columns = Found(rows.names, found);
+    KeysOf(work, lookup, other.keys, found, columns, left, right);
+    if (lookup.keys.empty()) Pair(work, Lit(true), Lit(true), columns, left, right);
+    const Names bounds{lookup.lower ? Named(work, *lookup.lower) : "", lookup.upper ? Named(work, *lookup.upper) : "", lookup.known ? Named(work, *lookup.known) : ""};
+    Flush(work);
+    const auto join = [&](const Query& with, const Names& keys, JoinType type) {
+      auto out = work.query.Join(with, left, keys, type);
+      work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
+    };
+    const auto right_rows = rows.query.Select(std::move(columns));
+    if (!OneForEachKey(other)) {
+      detail::ChargePlanWork(4 * work.query.schema().fields.size());
+      // Most tables have no such keys, and then this is a join with nothing.
+      std::vector<Expr> keys;
+      Names twice;
+      for (const auto& name : right) keys.push_back(Col(name).Alias(twice.emplace_back(Fresh())));
+      const auto count = Fresh();
+      join(right_rows.GroupBy(std::move(keys), {CountRows().Alias(count)}).Filter(Col(count).Greater(Lit(int64_t{1}))), twice, JoinType::Left);
+      std::string names;
+      for (const auto key : other.keys) names += (names.empty() ? "" : ", ") + other.columns[key].name;
+      work.query = work.query.Filter(detail::ExprAccess::Assert(Col(count).IsNull(), Message(lookup.place, "'" + other.name + "' has several rows with this key", "`key " + names + "` in the input says that there is only one")));
+    }
+    join(right_rows, right, work.only_found ? JoinType::Inner : JoinType::Left);
+    std::vector<Expr> cut;
+    if (lookup.lower || lookup.upper || lookup.known) {
+      const auto time = Col(found[*other.time]);
+      if (lookup.lower) cut.push_back(lookup.from ? time.GreaterEqual(Col(bounds[0])) : time.Greater(Col(bounds[0])));
+      if (lookup.upper) cut.push_back(lookup.through ? time.LessEqual(Col(bounds[1])) : time.Less(Col(bounds[1])));
+      if (lookup.known) cut.push_back(time.LessEqual(Earlier(Col(bounds[2]), other.delay)));
+      Unless(work, found, sql::FoldBalanced(std::move(cut), &Expr::And));
+    }
+  }
+
+  // The name of a column with this value. The next query computes it, if there is none.
+  std::string Named(Work& work, const Value& value) {
+    if (auto name = Plain(work, value)) return *name;
+    auto name = Fresh();
+    work.pending.push_back(Compile(work, value).Alias(name));
+    return name;
+  }
+
+  static Expr Earlier(const Expr& time, int64_t by) {
+    return by ? time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(quixote::Type::Timestamp(TimeUnit::Nano, "UTC")) : time;
+  }
+
+  void Join(Work& work, const Lookup& lookup, Names& found) {
+    const auto& other = core_[lookup.table];
+    const auto& rows = *done_[lookup.table];
+    SettleLookup(work, lookup);
     // The name of a column with this value, which the join needs. The next query computes it.
     const auto column = [&](const Expr& value) {
       const auto name = Fresh();
       work.pending.push_back(value.Alias(name));
       return name;
     };
-    const auto named = [&](const Value& value) {
-      auto name = Plain(work, value);
-      return name ? *name : column(Compile(work, value));
-    };
+    const auto named = [&](const Value& value) { return Named(work, value); };
     Names left, right;
-    for (const auto& key : lookup.keys) left.push_back(named(*key));
+    auto columns = Found(rows.names, found);
+    KeysOf(work, lookup, other.series, found, columns, left, right);
     const auto lower = lookup.lower ? named(*lookup.lower) : "";
     bool through = lookup.through;
     const auto upper = [&] {
       const auto moment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
-      const auto earlier = [&](const Value& value, int64_t by) {
-        const auto time = Compile(work, value);
-        return by ? time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(moment) : time;
-      };
+      const auto earlier = [&](const Value& value, int64_t by) { return Earlier(Compile(work, value), by); };
       if (!lookup.known) {
         if (lookup.upper) return named(*lookup.upper);
         through = true;  // The last one of all.
@@ -666,47 +823,47 @@ class Planner {
       return column(IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last)));
     }();
     Flush(work);
-    // The same input can be there several times.
-    std::vector<Expr> columns;
-    detail::ChargePlanWork(work.query.schema().fields.size() + rows.names.size());
-    for (const auto& name : rows.names) {
-      found.push_back(name.empty() ? "" : Fresh());
-      if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));
-    }
-    for (const auto s : other.series) right.push_back(found[s]);
+    detail::ChargePlanWork(4 * work.query.schema().fields.size());
     const auto right_rows = rows.place.empty() ? rows.query : rows.query.Sort(rows.place);  // Of several with one time the last one counts.
     work.query = work.query.AsofJoin(right_rows.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
     if (!lookup.lower) return;
     // The last row up to a time is no row of the cut if it is too early.
     const auto time = Col(found[*other.time]);
-    const auto late = lookup.from ? time.GreaterEqual(Col(lower)) : time.Greater(Col(lower));
-    const std::set<std::string_view> own(found.begin(), found.end());
-    std::vector<Expr> all;
-    detail::ChargePlanWork(work.query.schema().fields.size());
-    for (const auto& field : work.query.schema().fields)
-      all.push_back(own.contains(field.name) ? IfElse(late, Col(field.name), LitNull(field.type)).Alias(field.name) : Col(field.name));
-    work.query = work.query.Select(std::move(all));
+    Unless(work, found, lookup.from ? time.GreaterEqual(Col(lower)) : time.Greater(Col(lower)));
   }
 
   void Group(Work& work, const Needs& needs) {
     std::vector<Expr> keys, aggregates;
-    const Work inside{work.table, work.text, work.query, work.needs, std::exchange(work.place, {}), std::exchange(work.numbered, false), std::exchange(work.source, {}), {}};
+    Work inside{work.table, work.text, work.query, work.needs, std::exchange(work.place, {}), std::exchange(work.numbered, false), std::exchange(work.source, {}), std::vector<Names>(work.table.steps.size())};
+    inside.waits.resize(work.table.steps.size());
+    Where(inside);
+    for (std::size_t s = 0; s < work.table.steps.size(); ++s)
+      if (needs.steps[s] && inside.steps[s].empty() && OfMember(work.table, s)) Take(inside, s);
+    Flush(inside);
     for (const auto key : work.table.keys) {
       work.keys.push_back(Fresh());
       keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
     }
-    if (!work.table.where.empty()) work.query = work.query.Filter(Conditions(inside, work.table));
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
-      Walk(*std::get<ValuePtr>(work.table.steps[s]), [&](const Value& value) {
+      const auto collect = [&](const Value& value) {
         if (!Aggregates(value) || LooksAlong(value)) return;
         const auto name = work.aggregates[&value] = Fresh();
         const detail::PlaceScope here(PlaceOf(work.text, value.place));
         aggregates.push_back((Orders(value) ? InOrder(inside, value) : AggregateOf(inside, value)).Alias(name));
-      });
+      };
+      if (const auto* value = std::get_if<ValuePtr>(&work.table.steps[s])) {
+        Walk(**value, collect);
+        continue;
+      }
+      const auto& lookup = std::get<Lookup>(work.table.steps[s]);
+      if (lookup.of_member) continue;
+      for (const auto& key : lookup.keys) Walk(*key, collect);
+      for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known})
+        if (*bound) Walk(**bound, collect);
     }
     if (aggregates.empty()) aggregates.push_back(CountRows().Alias(Fresh()));
-    work.query = work.query.GroupBy(std::move(keys), std::move(aggregates));
+    work.query = inside.query.GroupBy(std::move(keys), std::move(aggregates));
   }
 
   static bool Known(const Value& value) { return value.op == Op::Literal || value.op == Op::Given; }

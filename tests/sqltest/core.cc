@@ -112,7 +112,7 @@ std::string Show(const Step& step) {
   bound(lookup.lower, lookup.from ? "from" : "after");
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
-  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
+  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
          ", \"cut\": [" + cut + "]}}";
 }
 

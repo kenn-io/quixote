@@ -467,6 +467,7 @@ void LongChainTest() {
 void SanchoTest() {
   Session session(Runtime::Make({.cpu_threads = 1}));
   (void)session.Execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x");
+  (void)session.Execute("CREATE TABLE c AS SELECT 'a' AS s, 'a' AS x");
   const auto run = [&](const std::string& program) -> std::string {
     try { (void)session.Sancho(program).Collect(); }
     catch (const EngineError& e) { return e.what(); }
@@ -495,6 +496,7 @@ void SanchoTest() {
       {"windows in windows", [&](size_t n) { return row(Repeat("max(last up to 2 rows of ", n) + "x" + Repeat(")", n)); }, 40, 200},
       {"conditions of windows in one another", [&](size_t n) { return row(Repeat("count(history of this where 0 < ", n) + "x" + Repeat(")", n)); }, 40, 200},
       {"rows before rows", [&](size_t n) { return row(Repeat("prior(", n) + "x" + Repeat(")", n)); }, 40, 200},
+      {"keys in keys", [&](size_t n) { return "input c\n  key s : text\n  x : text\n\ntable r: each row of c\n  y = " + Repeat("c[", n) + "s" + Repeat("].x", n) + "\n"; }, 40, 200},
       {"times that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "ts") + " - 1 s"; }) + "\n  z = last(t of s through a" + std::to_string(n - 1) + ").x"); }, 300, 700},
   }, run);
   // These are refused at every size, and only a stack that is too small for them would end the program.
@@ -507,7 +509,7 @@ void SanchoTest() {
   refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
   refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
-  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within ("})
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t["})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 

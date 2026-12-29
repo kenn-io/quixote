@@ -75,7 +75,8 @@ A table has
 A table with `keep only` stands there twice under the same name. The second one has the rows of the first one with fewer columns, in the same order.
 
 A step is `{"value": EXPRESSION}` or `{"lookup": …}`. A lookup finds one row or none: the last one of `table`, in the order of that table, whose series are the same as `keys` and which every bound in `cut` lets
-through. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
+through. With `"by": "key"` it is the row whose keys are the same, and none if the cut does not let it through. Two rows with that key are an error. A table
+with one row needs no keys. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
 
 An expression has `op`, `type` and `optional`, and most have `parts`, which are expressions:
 

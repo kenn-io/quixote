@@ -60,6 +60,7 @@ class Table:
     """A table that the program can use. `columns` has the type of each column, with a `?` if it can be missing."""
     def __init__(self, name, columns, series=(), time=None, keys=(), exact=()):
         self.name, self.columns = name, columns
+        self.single = None  # "exactly" or "most" if it has only one row, or at most one.
         self.marked = set()  # Columns with `hindsight`, which no other can use without a mark.
         self.exact = exact  # Numbers of which a sum is exact, so it does not depend on the order in which the engine adds them.
         self.series, self.time, self.keys = list(series), time, list(keys)
@@ -150,7 +151,10 @@ class Lines:
         self.scope = {**visible, **{f"{source.name}.{column}": kind for column, kind in visible.items()}}
         self.made, self.text, self.fresh, self.marked = {}, [], 0, set()
         self.time = source.time  # That of the table that is made.
+        self.members = False  # Whether the names stand for a member of a group.
+        self.busy = True  # Whether a line is being made that a `let` cannot stand above.
         self.looking = False  # Whether a value can look at other rows of this table.
+        self.now = source.time  # The time of a row that the names stand for.
         self.asked = {}  # The types of names that are known to be there in the row of an `if`, but not in the rows around it.
 
     def names(self, *kinds):
@@ -162,6 +166,8 @@ class Lines:
             return self.random.choice(WIDTHS), "width"
         pick, chance = self.random.choice, self.random.random()
         if self.looking and depth < 4 and self.random.random() < 0.25 and (made := self.along(kind, depth + 1)):
+            return made
+        if depth < 4 and self.random.random() < 0.06 and (made := self.found(kind)):
             return made
         there = self.names(kind)
         if depth > 2 or chance < 0.4 or kind in ("text", "instant") and there and chance < 0.8:
@@ -199,6 +205,32 @@ class Lines:
         sides = [a, b]
         self.random.shuffle(sides)
         return f"({sides[0][0]} {pick('+-*')} {sides[1][0]})", kind + missing(a, b)
+
+    def found(self, kind):
+        """A column of a row of another table, which is found by its key, or is the only one, or is the last of a series."""
+        pick, chance = self.random.choice, self.random.random
+        table = pick(self.inputs)
+        columns = [(name, own) for name, own in table.columns.items() if bare(own) == kind and name not in table.marked]
+        if not columns:
+            return None
+        name, own = pick(columns)
+        if table.single:
+            return f"{table.name}.{name}", own if table.single == "exactly" else kind + "?"
+        last = table.series and table.time and chance() < 0.5
+        keys = [self.names(bare(table.columns[key])) for key in (table.series if last else table.keys)]
+        if not keys or not all(keys) or any(bare(table.columns[key]) == "float" for key in (table.series if last else table.keys)):
+            return None
+        keys = [pick(there)[0] for there in keys]
+        cut = pick([" through ", " before ", " known by ", " at "]) + self.now if self.now and table.time else ""
+        of = f"last({table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{cut})" if last else f"{table.name}[{', '.join(keys)}]"
+        if last or not cut:
+            return f"{of}.{name}", kind + "?"
+        # A cut behind a key belongs to the row, so the row has to have a name.
+        self.fresh += 1
+        if self.members or self.busy:
+            return None
+        self.text.append(f"  let row_{self.fresh} = {of}{cut}")
+        return f"row_{self.fresh}.{name}", kind + "?"
 
     def along(self, kind, depth, early=True):
         """A value of other rows of this table. If it is `early`, it is known when the row is."""
@@ -289,14 +321,14 @@ class Lines:
             return "true", "bool"
         if chance < 0.5:
             return f"({a[0]} is {pick(['present', 'missing'])})", "bool"
-        b = self.value(kind, 2)
+        b = self.value(kind, 2) or a
         if chance < 0.6:
             return f"({a[0]} same as {pick([b[0], 'missing'])})", "bool"
         if chance < 0.7:
-            c = pick([self.value(kind, 2), ("missing", "?")])
+            c = pick([self.value(kind, 2) or a, ("missing", "?")])
             return f"({a[0]} {pick(['in', 'not in'])} ({b[0]}, {c[0]}))", "bool" + missing(a, b, c)
         if chance < 0.8:
-            c = self.value(kind, 2)
+            c = self.value(kind, 2) or a
             return f"({a[0]} {pick(['from', 'after'])} {b[0]} {pick(['before', 'through'])} {c[0]})", "bool" + missing(a, b, c)
         if kind == "text" and chance < 0.9:
             return f"({a[0]} like {pick(['"_"', '"%A%"', b[0]])})", "bool" + missing(a, b)
@@ -376,6 +408,7 @@ class Lines:
         return f"where {self.condition()[0]}"
 
     def rows(self):
+        self.busy = False
         self.made = {column: self.source.columns[column] for column in self.source.fixed()}
         free = [column for column in self.source.columns if column not in self.made and column not in self.source.marked]
         self.random.shuffle(free)
@@ -428,7 +461,8 @@ class Lines:
         return self.source.series, self.source.time
 
     def groups(self, keys, calculated, time):
-        members, self.time = self.scope, time
+        members, self.time, self.busy = self.scope, time, False
+        self.members = True
         own = {key: self.source.columns[key] for key in keys} | calculated
         self.made = dict(own)
         for _ in range(self.random.choice([1, 2, 4])):
@@ -448,10 +482,13 @@ class Lines:
                 condition = self.condition(2)[0]
                 value, kind = f"{value[:-1]}{' ' * (value != 'count()')}where {condition})", kind if value[:3] in ("cou", "sum") else bare(kind) + "?"
             self.scope = own = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
+            self.members, before, self.now = False, self.now, self.time
             if self.random.random() < 0.3 and bare(kind) in ("int", "decimal", "float"):
                 other = self.value(bare(kind), 2)
                 value, kind = f"{value} {self.random.choice('+-*')} {other[0]}", bare(kind) + missing(("", kind), other)
             self.equation(self.name(), value, kind)
+            self.members, self.now = True, before
+        self.members, self.now = False, self.time
         self.looking = bool(keys)
         for _ in range(self.random.choice([0, 0, 1, 2]) if keys else 0):
             self.scope = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
@@ -461,6 +498,7 @@ class Lines:
     def ends(self, series, time, keys):
         """The lines at the end of a table. Gives the series, the time and the key that are left."""
         pick, chance = self.random.choice, self.random.random
+        self.busy = True
         self.looking = bool(keys or self.time or self.source.keys)
         if chance() < 0.3:
             self.text.append(f"  having {self.condition()[0]}")
@@ -561,6 +599,9 @@ def make_program(random, inputs, input_lines):
         text += [f"table {name}: {header}{where}", *lines.text, ""]
         tables.append(Table(name, lines.made, series, time, keys))
         tables[-1].marked = lines.marked
+        if header.startswith("one group") or header.startswith("each row") and source.single:
+            whole = header.startswith("one group") or source.single == "exactly" and not where and not any(line.startswith("  where") for line in lines.text)
+            tables[-1].single = "exactly" if whole and not any(line.startswith(("  having", "  first ")) and " = " not in line for line in lines.text) else "most"
     return "\n".join(text).rstrip()
 
 

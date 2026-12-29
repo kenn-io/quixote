@@ -226,6 +226,8 @@ class Making:
         return None if other is None else self.value(e.parts[0], other, walked)
 
     def picked(self, pick: Pick, row: Row, walked: dict) -> Row | None:
+        if pick.way == "key" and len(self.program.rows_with(pick.line.table, [name for name, _ in pick.line.keys], [self.value(e, row, walked) for _, e in pick.line.keys])) > 1:
+            raise ProgramFails(f"{pick.line.table.name} has several rows with one key")
         found, _ = self.line(pick.line, row, walked)
         found = [r for r in found if pick.condition is None or self.holds(pick.condition, row, {**walked, pick.line.row: r})]
         if pick.way == "single" and len(found) > 1:

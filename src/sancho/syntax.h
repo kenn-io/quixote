@@ -79,7 +79,8 @@ struct Node {
     If,          // parts[0] is the condition, then come both values.
     Otherwise,   // parts[0], or parts[1] if that is missing.
     Call,        // `text` is the function, and the parts are its arguments. Without any, an `along` is about its rows themselves.
-    Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
+    Rows,        // The rows of the table `text` whose series are the parts, within a cut.
+    ByKey,       // The row of the table `text` whose key are the parts, if it is within the cut.
   };
   Kind kind;
   Place place;
@@ -87,7 +88,7 @@ struct Node {
   std::vector<NodePtr> parts = {};
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
-  NodePtr lower = {}, known = {};  // Of Rows: the other bounds of a cut.
+  NodePtr lower = {}, known = {};  // Of Rows and ByKey: the other bounds of a cut.
   bool from = false;               // Whether `lower` itself belongs to it.
   bool at = false;                 // `upper` is the only time that belongs to it.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.

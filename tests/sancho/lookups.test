@@ -114,20 +114,3 @@ A         2026-01-05 14:30:02+00  B            NULL          0.5
 A         2026-01-05 14:30:02+00  B            NULL          0.25
 B         2026-01-05 14:30:03+00  A            9.5           NULL
 C         2026-01-05 14:30:01+00  A            -3.0          NULL
-
-# Texts that are missing are the same series in a table, but a lookup from there has to say what it means.
-program error NotImplemented
-input trades
-  series sym : text?
-  time ts : instant
-  price : float
-
-input quotes
-  series sym : text?
-  time ts : instant
-  mid : float?
-
-table result: each row of trades
-  mid = last(quotes of sym through ts).mid
-----
-line 12, column 24: a lookup where both sides can be missing is not supported yet

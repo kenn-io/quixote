@@ -65,7 +65,7 @@ class Aggregate:
 
 @dataclass(eq=False)
 class Pick:
-    way: str  # first, last or single
+    way: str  # first, last or single, or key for the only one with the values of a key, whatever the cut lets through
     line: Members | Own | Rows
     condition: Expr | None = None
 

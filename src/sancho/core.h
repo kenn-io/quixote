@@ -100,10 +100,13 @@ inline bool LooksAlong(const Value& value) {
 // How many parts of an aggregate are its arguments.
 inline std::size_t Arguments(const Value& value) { return value.parts.size() - value.window.peers - value.filtered; }
 
-// The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Each part of the cut can be null.
-// One that is missing for a row lets nothing through.
+// The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Or the one row whose key they are,
+// if it is within the cut. A second row with that key is an error. Each part of the cut can be null. One that is missing for a row lets
+// nothing through.
 struct Lookup {
   std::size_t table;
+  bool by_key = false;
+  bool of_member = false;  // Whether each member of a group looks for a row, before there are groups.
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
@@ -134,6 +137,8 @@ struct TableCore {
   // Places in `columns`. No two rows have the same `keys`; of an input nobody has checked that. Rows of one series stand in
   // one line, in the order of `time`. Those of one time are in the order of `ties`, and else as in the source.
   std::vector<std::size_t> keys = {}, series = {}, ties = {};
+  // Whether there can be only one row, so that a lookup needs no key, and whether that one is always there.
+  bool at_most_one = false, exactly_one = false;
   std::optional<std::size_t> time = {};
   bool clock = false;  // Whether a row is known `delay` nanoseconds after its `time`. Without it, `time` is only an order.
   int64_t delay = 0;

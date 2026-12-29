@@ -162,10 +162,12 @@ class Reader:
         if op == "found":
             lookup = self.printed["steps"][e["step"]]["lookup"]
             row, table = f"row of step {e['step']}", lookup["table"]
-            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]]
+            by_key = lookup["by"] == "key"
+            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["keys" if by_key else "series"]]
+            self.needed.setdefault(table, set()).update(self.core[table]["keys"] if by_key else [])
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
                         [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]])
-            return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
+            return Expr("pick", kind, [self.column(e, table, row)], Pick("key" if by_key else "last", rows))
         if op == "floor" and kind.name == "instant":
             return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):

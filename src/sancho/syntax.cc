@@ -626,13 +626,14 @@ class Parser {
   QUIXOTE_OWN_FRAME NodePtr RowsOf() {
     auto node = Make(Node::Kind::Rows, place(), token().text);
     ++at_;
-    if (Sees("[")) NotYet(place(), "a lookup by key, `" + node.text + "[…]`,");
     if (Sees("as")) NotYet(place(), "`" + node.text + " as …`");
-    Need("of");
-    if (Take("(")) {
+    const bool key = Take("[");
+    if (key) node.kind = Node::Kind::ByKey;
+    else Need("of");
+    if (key || Take("(")) {
       do node.parts.push_back(Expression());
       while (Take(","));
-      Need(")");
+      Need(key ? words::Word("]") : words::Word(")"));
     } else {
       node.parts.push_back(Postfix());
     }
@@ -654,7 +655,7 @@ class Parser {
       at_ += 2;
       node.known = Sum();
     }
-    if (Sees("last")) NotYet(place(), "`last` after rows");
+    if (!key && Sees("last")) NotYet(place(), "`last` after rows");
     return Finish(std::move(node));
   }
 

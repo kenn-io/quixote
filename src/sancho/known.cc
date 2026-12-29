@@ -85,7 +85,10 @@ class Known {
     detail::CheckStack();
     if (value.type.kind != Kind::Instant) return {};
     switch (value.op) {
-      case Op::Source: return value.index == source_.time && (mode == kSource || table_.kind == TableCore::Kind::Rows) ? Range{0, 0} : Range{};
+      case Op::Source:
+        if (value.index != source_.time) return {};
+        if (mode == kSource || table_.kind == TableCore::Kind::Rows) return {0, 0};
+        return table_.time ? Range{0, table_.delay - source_.delay} : Range{};  // A member of a group comes so much later at most.
       case Op::Key: return value.index == table_.time ? Range{0, 0} : Range{};
       case Op::Own: return ranges_[mode][value.step];
       case Op::Found: {
@@ -222,6 +225,9 @@ class Known {
     const auto& other = above_[lookup.table];
     auto out = kAlways;
     if (lookup.known) out = Of(*lookup.known, mode).high;
+    // A time in the key is a cut, too.
+    for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
+      if (other.keys[k] == other.time) out = std::min(out, Plus(Of(*lookup.keys[k], mode).high, other.delay));
     if (!lookup.upper) return out;
     // On a grid the row before a point is a whole step before it.
     const auto multiple = lookup.through || !other.multiple ? 0 : Multiple(*lookup.upper);

@@ -200,7 +200,7 @@ class TableChecker {
     for (const auto& line : table_.lines) {
       if (line.kind == Line::Kind::Where) {
         if (line.hindsight) Refuse(line.place, "a `where` that looks ahead makes a whole table that does", "write `hindsight table " + table_.name + "`");
-        if (Grouped() && !out_.steps.empty())
+        if (Grouped() && !equations_.empty())
           Refuse(line.place, "`where` chooses the rows of the groups, so it stands above the lines that calculate", "for a condition on the finished groups write `having`");
         Where(*line.value);
         continue;
@@ -251,6 +251,8 @@ class TableChecker {
     }
     if (out_.columns.empty())
       Refuse(table_.place, "the table '" + table_.name + "' has no columns", "write a line for each column, such as `paid = price * size`, or `keep price`");
+    out_.at_most_one = out_.kind == TableCore::Kind::OneGroup || (!Grouped() && source_.at_most_one);
+    out_.exactly_one = (out_.kind == TableCore::Kind::OneGroup || (!Grouped() && source_.exactly_one && out_.where.empty())) && out_.having.empty() && !out_.first;
     // A `where` below a column says something about that one, too.
     for (auto& column : out_.columns) column.type.optional = column.type.optional && !known_.contains(FactOf(*column.value));
     return std::move(out_);
@@ -259,7 +261,7 @@ class TableChecker {
   // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
   // the same order.
   static TableCore Only(const TableCore& of, std::size_t source, const Line& line) {
-    TableCore out{.kind = TableCore::Kind::Rows, .name = of.name, .place = of.place, .source = source, .sorted = of.sorted};
+    TableCore out{.kind = TableCore::Kind::Rows, .name = of.name, .place = of.place, .at_most_one = of.at_most_one, .exactly_one = of.exactly_one, .source = source, .sorted = of.sorted};
     const auto kept = [&](const std::vector<std::size_t>& columns) { return std::ranges::all_of(columns, [&](auto c) { return out.Find(of.columns[c].name).has_value(); }); };
     const auto places = [&](const std::vector<std::size_t>& columns) {
       std::vector<std::size_t> in;
@@ -378,6 +380,7 @@ class TableChecker {
   // A column of the row that a lookup has found.
   ValuePtr OfFound(std::size_t lookup, std::size_t column) const {
     const auto type = Seen(lookup).columns[column].type;
+    if (Seen(lookup).exactly_one) return Make({.op = Op::Found, .type = type, .index = column, .step = lookup});
     return Known({.op = Op::Found, .type = type.With(type.optional || !known_.contains(RowThere(lookup))), .index = column, .step = lookup});
   }
 
@@ -407,8 +410,7 @@ class TableChecker {
       case Node::Kind::IsMissing: case Node::Kind::IsPresent: {
         const auto& of = *node.parts[0];
         const auto row = Row(of);
-        // The time of a row that is there is there, too.
-        const auto value = row ? OfFound(*row, *Seen(*row).time) : Finished(Bind(of), of.place);
+        const auto value = row ? OfFound(*row, Always(Seen(*row))) : Finished(Bind(of), of.place);
         (node.kind == Node::Kind::IsPresent ? asked.yes : asked.no) = row ? Facts{RowThere(*row)} : There(value);
         auto missing = Make({.op = Op::IsMissing, .type = {Kind::Bool, false}, .parts = {value}});
         return node.kind == Node::Kind::IsMissing ? missing : Make({.op = Op::Not, .type = {Kind::Bool, false}, .parts = {std::move(missing)}});
@@ -594,13 +596,15 @@ class TableChecker {
   std::string Example(const TableCore& other, const Node* rows = nullptr) const {
     std::vector<std::string> keys;
     if (rows) for (const auto& part : rows->parts) keys.push_back(Written(*part));
-    if (keys.size() != other.series.size() || std::ranges::find(keys, "") != keys.end()) {
+    const bool by_key = rows && rows->kind == Node::Kind::ByKey;
+    if ((!by_key && keys.size() != other.series.size()) || std::ranges::find(keys, "") != keys.end()) {
       keys.clear();
-      for (const auto s : other.series) keys.push_back(other.columns[s].name);
+      for (const auto s : by_key ? other.keys : other.series) keys.push_back(other.columns[s].name);
     }
     std::string of;
     for (const auto& key : keys) of += (of.empty() ? "" : ", ") + key;
     const auto time = source_.time ? source_.columns[*source_.time].name : other.time ? other.columns[*other.time].name : "ts";
+    if (by_key) return other.name + "[" + of + "] through " + time;
     return "last(" + other.name + " of " + (keys.size() == 1 ? of : keys.empty() ? "…" : "(" + of + ")") + " through " + time + ")";
   }
 
@@ -610,12 +614,11 @@ class TableChecker {
       const auto row = rows_.find(node.text);
       return row == rows_.end() ? std::nullopt : std::optional(row->second);
     }
+    if (node.kind == Node::Kind::ByKey) return ByKey(node, Above(node), node.parts);
     if (node.kind != Node::Kind::Call || node.parts.size() != 1 || node.parts[0]->kind != Node::Kind::Rows) return {};
     if (node.text != "last") NotYet(node.place, "`" + node.text + "` of rows of another table");
     if (node.condition) NotYet(node.condition->place, "`where` for rows of another table");
     if (node.along) Refuse(node.place, "these are rows of another table, and a window goes along this one");
-    if (scope_ == Scope::Member) NotYet(node.place, "a lookup inside of an aggregate");
-    if (Grouped()) NotYet(node.place, "a lookup in a table of groups");
     const auto& rows = *node.parts[0];
     const auto place = Above(rows);
     const auto& other = above_[place];
@@ -626,17 +629,75 @@ class TableChecker {
       for (const auto s : other.series) all += (all.empty() ? "" : ", ") + other.columns[s].name;
       Refuse(rows.place, "the series of '" + other.name + "' are " + all + ", and here are " + std::to_string(rows.parts.size()) + " values");
     }
-    Lookup out{.table = place, .from = rows.from || rows.at, .through = rows.through || rows.at, .place = node.place};
+    Lookup out{.table = place, .of_member = scope_ != Scope::Line, .place = node.place};
+    LookupKeys(out, rows, other.series);
+    LookupCut(out, rows);
+    return LookUp(std::move(out));
+  }
+
+  // A column that has a value in each row of a table, if there is one: then a row was found if this is there.
+  static std::size_t Always(const TableCore& table) {
+    const auto column = std::ranges::find_if(table.columns, [](const auto& c) { return !c.type.optional; });
+    return column == table.columns.end() ? 0 : static_cast<std::size_t>(column - table.columns.begin());
+  }
+
+  // The row of a table by its key: `customers[id]`, or `total` for the only row that a table has.
+  std::size_t ByKey(const Node& node, std::size_t place, const std::vector<NodePtr>& keys) {
+    const auto& other = above_[place];
+    if (other.keys.empty() && !other.at_most_one)
+      Refuse(node.place, "'" + other.name + "' has no key", other.kind == TableCore::Kind::Input ? "a line such as `key id : int` in the input says what there is only once" : "a table of groups has one, as in `each group of " + other.name + " by …`");
+    std::string names;
+    for (const auto key : other.keys) names += (names.empty() ? "" : ", ") + other.columns[key].name;
+    if (keys.size() != other.keys.size()) Refuse(node.place, "the key of '" + other.name + "' has " + std::to_string(other.keys.size()) + " parts, and here are " + std::to_string(keys.size()), "write `" + other.name + "[" + names + "]`");
+    if (!other.exactly_one && std::ranges::all_of(other.columns, [](const auto& c) { return c.type.optional; })) NotYet(node.place, "a lookup into a table where every column can be missing");
+    Lookup out{.table = place, .by_key = true, .of_member = scope_ != Scope::Line, .place = node.place};
+    if (!keys.empty()) LookupKeys(out, node, other.keys);
+    if (node.kind == Node::Kind::ByKey) LookupCut(out, node);
+    return LookUp(std::move(out));
+  }
+
+  // The step of a lookup. Two that are the same are one: `customers[id].name` and `customers[id].region` are of one row.
+  std::size_t LookUp(Lookup lookup) {
+    std::string text;
+    constexpr std::size_t kMostNodes = 100;  // Nobody writes a longer one twice.
+    std::size_t nodes = 0;
+    const auto add = [&](const ValuePtr& value) {
+      if (value) nodes += value->nodes;
+      if (value && nodes <= kMostNodes) Describe(*value, text);
+      text += ';';
+    };
+    for (const auto n : {lookup.table, std::size_t{lookup.by_key}, std::size_t{lookup.of_member}, std::size_t{lookup.from}, std::size_t{lookup.through}}) text += std::to_string(n) + ',';
+    for (const auto& key : lookup.keys) add(key);
+    for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known}) add(*bound);
+    const auto step = out_.steps.size();
+    if (nodes <= kMostNodes)
+      if (const auto [same, added] = lookups_.emplace(std::move(text), step); !added) return same->second;
+    out_.steps.emplace_back(std::move(lookup));
+    return step;
+  }
+  // A text that is the same for values that are the same.
+  static void Describe(const Value& value, std::string& out) {
+    detail::CheckStack();
+    const auto& window = value.window;
+    for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
+                         value.text.size(), std::size_t{static_cast<uint8_t>(window.kind)}, static_cast<std::size_t>(window.length), std::size_t{window.full}, window.peers, std::size_t{value.filtered}})
+      out += std::to_string(n) + ',';
+    out += value.text + '(';
+    for (const auto& part : value.parts) Describe(*part, out);
+    out += ')';
+  }
+
+  // The values that have to be the same as the columns `to` of the other table.
+  void LookupKeys(Lookup& out, const Node& rows, const std::vector<std::size_t>& to) {
+    const auto& other = above_[out.table];
     for (std::size_t i = 0; i < rows.parts.size(); ++i) {
       const auto key = Finished(Bind(*rows.parts[i]), rows.parts[i]->place);
-      const auto& column = other.columns[other.series[i]];
+      const auto& column = other.columns[to[i]];
       if (key->type.kind != column.type.kind && !(column.type.kind == Kind::Decimal && key->type.kind == Kind::Int))
         Refuse(rows.parts[i]->place, "'" + other.name + "." + column.name + "' is " + Name(column.type) + ", and this is " + Name(key->type));
-      if (column.type.kind == Kind::Float) NotYet(rows.place, "a lookup by a series of the type float");
-      // Missing is the same as missing here, which no join of the engine finds.
-      if (key->type.optional && column.type.optional) NotYet(rows.parts[i]->place, "a lookup where both sides can be missing");
+      if (column.type.kind == Kind::Float) NotYet(rows.place, "a lookup by a float");
       if (column.type.kind == Kind::Decimal && (key->type.kind != Kind::Decimal || key->type.precision != column.type.precision || key->type.scale != column.type.scale)) {
-        const auto exact = Exact(key->type);
+        const auto exact = Exact(*key);
         if (exact.scale > column.type.scale || exact.precision - exact.scale > column.type.precision - column.type.scale)
           NotYet(rows.parts[i]->place, "a lookup in " + Name(column.type) + " for a value of the type " + Name(key->type) + ", which has more digits,");
         out.keys.push_back(ToDecimal(key, column.type, rows.parts[i]->place));
@@ -644,6 +705,16 @@ class TableChecker {
       }
       out.keys.push_back(key);
     }
+  }
+
+  void LookupCut(Lookup& out, const Node& rows) {
+    const auto& other = above_[out.table];
+    if (!rows.lower && !rows.upper && !rows.known) {
+      out.example = Example(other, &rows);
+      return;
+    }
+    if (!other.time) Refuse(rows.place, "the rows of '" + other.name + "' have no order that could be cut", "a line `time ts : instant` in the input says when a row was");
+    out.from = rows.from || rows.at, out.through = rows.through || rows.at;
     const auto moment = [&](const NodePtr& bound) -> ValuePtr {
       if (!bound) return {};
       auto value = Finished(Bind(*bound), bound->place);
@@ -657,8 +728,6 @@ class TableChecker {
     if (rows.known && !other.clock) Refuse(rows.known->place, "nothing says when a row of '" + other.name + "' is known", "it needs a time that is one, and not only an order");
     out.known = moment(rows.known);
     out.example = Example(other, &rows);
-    out_.steps.emplace_back(std::move(out));
-    return out_.steps.size() - 1;
   }
 
   static ValuePtr Finished(ValuePtr value, Place place) {
@@ -745,6 +814,9 @@ class TableChecker {
       }();
       case Node::Kind::Otherwise: return Otherwise(node);
       case Node::Kind::Call: return Call(node);
+      case Node::Kind::ByKey: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
+        Refuse(node.place, "this is a row, and one value is needed", "write one of its columns: `" + node.text + "[…]." + above_[Above(node)].columns.front().name + "`");
+      }();
       case Node::Kind::Rows: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         Refuse(node.place, "these are many rows, and one value is needed",
                "write one of its columns, such as `" + Example(above_[Above(node)], &node) + "." + above_[Above(node)].columns.front().name + "`");
@@ -827,6 +899,12 @@ class TableChecker {
       for (std::size_t k = 0; k < out_.keys.size(); ++k)
         if (const auto& value = *out_.columns[k].value; value.op == Op::Source && value.index == *column) return OfKey(k);
       Unknown(node.text, node.place);
+    }
+    if (const auto table = of.kind == Node::Kind::Name ? places_.find(of.text) : places_.end(); table != places_.end() && above_[table->second].at_most_one) {
+      const auto& other = above_[table->second];
+      const auto column = other.Find(node.text);
+      if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + List(other.columns));
+      return OfFound(ByKey(of, table->second, {}), *column);
     }
     if (of.kind == Node::Kind::Name && places_.contains(of.text))
       Refuse(of.place, "'" + of.text + "' is a table with many rows", "write for example `" + Example(above_[places_.at(of.text)]) + "." + node.text + "`");
@@ -976,6 +1054,7 @@ class TableChecker {
   TableCore out_{};
   std::map<std::string_view, const Line*> defined_;  // The lines of the whole table that give a name a value, and
   std::set<std::string_view> kept_;                  // the names that it keeps one by one.
+  std::map<std::string, std::size_t> lookups_;           // Their steps.
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   Scope scope_ = Scope::Line;
