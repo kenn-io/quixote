@@ -522,6 +522,7 @@ struct GroupSpill {
   // For Pipeline::ChooseSpillFiles, which is called once: the rows that each context has grouped, and what one of them had
   // when the partitions were made.
   bool files_chosen = false;
+  size_t usual_files = 0;  // If there are more now.
   struct Sample {
     uint64_t groups = 0, rows = 0, key_text = 0;
   } sample;
@@ -1087,8 +1088,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // little less memory can be the difference between none of them and all.
   void ChooseSpillFiles() {
     auto& spill = *spill_;
-    // The numeric partitions have divided their groups already.
-    if (!spill.numeric.empty()) return;
+    // Without keys only the sets of distinct values go to disk. The numeric partitions have divided their groups already.
+    if (groups_.empty() || !spill.numeric.empty()) return;
     auto& sample = spill.sample;
     if (!sample.rows) {
       // The context that has grouped the most rows shows best how often keys repeat.
@@ -1117,6 +1118,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (spill.parallel_flush)
       files = std::max(files, std::min<uint64_t>({GroupSpill::most_files, frame / 4096, FilesNeeded(groups * static_cast<double>(groups_.size()))}));
     if (files <= spill.partitions.size()) return;
+    spill.usual_files = spill.partitions.size();
     try {
       spill.partitions.resize(files);
     } catch (const EngineError& error) {
@@ -4836,9 +4838,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             spill.frames.clear();
             spill.one_frame = true;
             spill.splitting = !read_ahead || short_alone;
-            // Into as many as it takes. None is in use: the runs have all files that were written.
-            if (spill.splitting)
-              spill.partitions.resize(std::clamp<uint64_t>(FilesNeeded(static_cast<double>(spill.runs.back().file->rows())), 2, GroupSpill::fanout));
+            // One file has far fewer groups than all that ChooseSpillFiles expected.
+            if (spill.splitting && spill.usual_files) spill.partitions.resize(spill.usual_files);
           }
         }
         if (spill.frames.empty()) spill.phase = Phase::Read;
