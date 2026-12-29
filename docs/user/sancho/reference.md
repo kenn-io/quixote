@@ -39,7 +39,8 @@ A complete program, and its result on the tables of the introduction:
 
 ## Inputs
 
-The name behind `input` is that of a table or view of the session. List the columns that the program
+The name behind `input` is that of a table or view of the session. Roles are not needed for
+a program that only counts or calculates. List the columns that the program
 needs, in any order. The table can have more, and those are not read.
 
 ### Types
@@ -93,7 +94,8 @@ several columns, and a column can have several roles:
 series and the time of `s`, and they keep their roles. A table with `each group of s by a, b`
 has `a` and `b`, which are its key. If one of them is the time of `s`, it is the time here
 too, and the others are the series. These columns stand first. Do not define a column with
-one of their names.
+one of their names. **Every other column of the source is left out**, unless you `keep` it or
+define a column from it.
 
 **The order of the rows** is by series, then by time. A table without both is ordered by the
 keys behind `by`, or stays in the order of its source. Rows that are equal in this stay in the
@@ -154,7 +156,7 @@ A table can look into its own source:
 | | Examples |
 | --- | --- |
 | `int` | `100`, `10_000`, `-3` |
-| `float` | `1.5e0`, `2e-3`. A number such as `0.5` or `100` beside a float is a float too. Alone, `0.5` is refused: write `0.5e0`. |
+| `float` | `1.5e0`, `2e-3`. A number such as `0.5` or `100` beside a float is a float too. Without a float beside it, `0.5` is refused: write `0.5e0`. |
 | `text` | `"AAPL"`. Inside, write `\"`, `\\` and `\n`. |
 | `bool` | `true`, `false` |
 
@@ -164,6 +166,8 @@ brackets for another order.
 - `+`, `-` and `*` need a `float` on one side, and give a `float`. An `int` on the other side
   becomes the nearest float. For two ints write `float(a) * b`. No calculation gives an `int`
   yet. A minus sign is for floats, and for numbers that are written out.
+- Two numbers that are written out need this too: `price * (1 - 0.25)` is refused, because
+  nothing in the brackets is a float yet. Write `price * 0.75`, or `price * (1 - 0.25e0)`.
 - If a side is missing, the result is missing. So the result has a `?` if a side has one.
 - There is no error for a result that is too large. It is infinite, as in IEEE 754.
 
@@ -186,6 +190,16 @@ brackets for another order.
 - In a table of groups, a column of the source needs one of these functions, unless it stands
   behind `by`. Results can be combined: `range = max(price) - min(price)`.
 - To count the rows in which `x` is missing, write `float(count()) - float(count(x))`.
+- To count different values, make a table with a row for each, and count its rows. A table of
+  groups needs no lines, because it has its keys:
+
+  ```sancho
+  --8<-- "examples/sancho/different.sancho"
+  ```
+
+  ```text
+  --8<-- "examples/sancho/different.txt"
+  ```
 
 ## Run a program
 
@@ -232,7 +246,7 @@ the repair.
 | `wide.e is a uint64 in the data, which is no float` | Declare it as `int`, and write `float(e)` where you calculate. |
 | `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `CAST(local AS TIMESTAMP WITH TIME ZONE)`, which reads the time as UTC. |
 | `a value of numbers.y is missing, and its type allows none` | Write a `?` behind the type in the `input`. |
-| `arithmetic without a float is not supported yet` | Write `float(size) * 2`. |
+| `arithmetic without a float is not supported yet` | Write `float(size) * 2`. Between two numbers, write one with an exponent: `1 - 0.25e0`. |
 | `a tab` | Indent with spaces. |
 
 ## Not supported yet
@@ -253,9 +267,15 @@ These belong to the language, and the message for them ends with `is not support
   than that of the current table
 - **Windows:** `prior`, `next`, `last 20 rows of`, `within`
 
-If you need one of them today, do that part in SQL: a view can filter, convert or calculate
-before the program reads it, and `session.register("result", session.sancho(program))` lets SQL
-read the result, for instance to sort it.
+**Until then, do that part in SQL.** A view can filter, divide, round a time down to the hour,
+or convert a type before the program reads it:
+
+```python
+session.execute("CREATE VIEW large AS SELECT * FROM trades WHERE size >= 200")
+```
+
+The program then has `input large`. For the other direction, such as sorting,
+`session.register("result", session.sancho(program))` lets SQL read the result.
 
 ## Grammar
 
