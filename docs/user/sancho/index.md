@@ -135,9 +135,10 @@ reads: it never changes a table, and never opens a file.
 - `+`, `-` and `*` where one side is a `float`
 - `count`, `min` and `max`
 
-Bars of five minutes, windows such as the last 20 rows, sums and means, comparisons,
-filters and sorting belong to the language and come next. Until then the message for
-them ends with `is not supported yet`.
+Sums and means, filters, bars of five minutes, windows such as the last 20 rows, lookups
+by key, totals over the rows of another table, and sorting come next. Functions of your
+own, sessions, unions and pairs of rows come later. Until then the message for them ends
+with `is not supported yet`.
 
 The [reference](reference.md) has every rule on one page, also for an agent that
 writes programs.
