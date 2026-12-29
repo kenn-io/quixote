@@ -168,6 +168,9 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
 Expr detail::ExprAccess::AtTimeZone(Expr timestamp, std::string zone) {
   return Make({Op::AtTimeZone, std::move(zone), 0, Type::TimestampUs(), timestamp.node_});
 }
+Expr detail::ExprAccess::InstantOf(Expr local_time, std::string zone, InstantRule rule) {
+  return Make({Op::AtTimeZone, std::move(zone), static_cast<int64_t>(rule), Type::TimestampUs(), local_time.node_});
+}
 Expr detail::ExprAccess::LastDay(Expr date) { return Make({Op::LastDay, {}, 0, Type::Date32, date.node_}); }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
@@ -1660,6 +1663,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::AtTimeZone:
         name = "timezone";
         if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, "a time zone requires Timestamp");
+        if (node.value && !type.timezone().empty()) throw EngineError(ErrorCode::Type, "the instant of a local time requires a Timestamp without a time zone");
         result->time_zone = TimeZone::Find(node.name);
         if (!result->time_zone) throw EngineError(ErrorCode::Invalid, "unknown time zone '" + node.name + "'");
         result->type = Type::Timestamp(type.unit(), type.timezone().empty() ? "UTC" : "");
