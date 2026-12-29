@@ -21,39 +21,6 @@
 
 namespace quixote::sql {
 
-namespace {
-uint64_t Packed(Position pos) { return uint64_t{pos.line} << 32 | pos.column; }
-
-std::string ErrorAt(uint64_t at, const std::string& where, const std::string& message) {
-  return "SQL error at line " + std::to_string(at >> 32) + ", column " + std::to_string(static_cast<uint32_t>(at)) + where + ": " + message;
-}
-}  // namespace
-
-std::string StatementText::Describe(uint64_t at, const std::string& message) const {
-  const std::lock_guard lock(mutex_);
-  return ErrorAt(at, name_.empty() ? "" : " of the statement behind '" + name_ + "'", message);
-}
-
-void StatementText::ReadAs(const std::string& name) const {
-  const std::lock_guard lock(mutex_);
-  name_ = name;
-}
-
-std::string ViewText::Describe(uint64_t at, const std::string& message) const {
-  return ErrorAt(at, " of view '" + name_ + "'", message);
-}
-
-detail::Place PlaceOf(const StatementText& statement, Position pos) {
-  if (pos.line == 1 && pos.column == 1) return {};
-  return {pos.view ? static_cast<const detail::SourceText*>(pos.view) : &statement, Packed(pos)};
-}
-
-bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }
-
-[[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
-  throw EngineError(code, pos.view ? pos.view->Describe(Packed(pos), message) : ErrorAt(Packed(pos), "", message));
-}
-
 int64_t ParseSqlInt64(std::string_view text, Position pos) {
   int64_t value = 0;
   auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -573,6 +540,7 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 }
 
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
   } catch (const EngineError&) {
@@ -581,6 +549,7 @@ std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type targ
 }
 
 std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, {}, true);
   } catch (const EngineError&) {

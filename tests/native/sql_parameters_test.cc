@@ -116,7 +116,8 @@ void LimitsStandForTheirNumbers(Session& session) {
   CHECK(session.Execute("EXPLAIN SELECT x FROM few LIMIT ?", {Value::Int64(3)}).table->num_rows() == 1);
 
   const auto fails = [&](ErrorCode code, const std::string& statement, std::vector<Value> values) {
-    return Error(code, [&] { return session.Sql(statement, values); });
+    const auto error = Error(code, [&] { return session.Sql(statement, values); });
+    return error.substr(0, error.find('\n'));  // without the line that follows
   };
   CHECK(fails(ErrorCode::Invalid, "SELECT 1\n  LIMIT ?", {Value::Int64(-1)}) ==
         "SQL error at line 2, column 9: parameter $1 after LIMIT must be a whole number from 0 on, not -1");

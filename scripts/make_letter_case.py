@@ -1,4 +1,4 @@
-"""Writes src/letter_case.inc, the letters that upper() and lower() change, from UnicodeData.txt.
+"""Writes src/letter_case.inc, the letters that upper(), lower() and initcap() change, from UnicodeData.txt.
 
     python scripts/make_letter_case.py UnicodeData.txt
 
@@ -32,9 +32,9 @@ def main() -> None:
         sys.exit(f"this is not {SOURCE}")
     fields = [line.split(";") for line in data.decode().splitlines()]
     text = "// SPDX-License-Identifier: Unicode-3.0\n// The simple mappings of Unicode %s, written by scripts/make_letter_case.py.\n// %s\n" % (VERSION, SOURCE)
-    for name, column in (("kUpperCase", 12), ("kLowerCase", 13)):
+    for name, column in (("kUpperCase", 12), ("kLowerCase", 13), ("kTitleCase", 14)):
         text += f"static constexpr CaseRange {name}[]{{\n"
-        for first, last, step, delta in ranges({int(f[0], 16): int(f[column], 16) for f in fields if f[column]}):
+        for first, last, step, delta in ranges({int(f[0], 16): int(f[column], 16) for f in fields if f[column] not in ("", f[0])}):
             text += f"  {{0x{first:04x}, 0x{last:04x}, {step or 1}, {delta}}},\n"
         text += "};\n"
     (pathlib.Path(__file__).parent.parent / "src" / "letter_case.inc").write_text(text)

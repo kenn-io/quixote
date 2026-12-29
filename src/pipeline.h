@@ -235,6 +235,8 @@ struct ReadAheadLimits {
   // How many rows of a batch in memory a step takes at most. Spillable
   // queries and steps that only copy fixed-width values have their own limits.
   std::atomic<uint64_t> step_rows{32768};
+  // If a test sets this, it counts the batches of tables that steps bind themselves, so without the lock of the stage.
+  std::atomic<std::atomic<uint64_t>*> bound_by_steps{nullptr};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.

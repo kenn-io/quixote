@@ -20,7 +20,7 @@ def stager():
     return module
 
 
-def test_stages_exact_sdist_and_fifteen_wheels(artifacts, bundle_tool, stager, tmp_path):
+def test_stages_the_sdist_and_the_wheels_of_every_platform(artifacts, bundle_tool, stager, tmp_path):
     candidate = tmp_path / "candidate"
     revision = "a" * 40
     bundle_tool.build_bundle(
@@ -31,10 +31,11 @@ def test_stages_exact_sdist_and_fifteen_wheels(artifacts, bundle_tool, stager, t
     )
     dist = tmp_path / "dist"
     staged = stager.stage_pypi_dist(candidate, dist, revision=revision, tag="v0.1.0a1")
-    assert len(staged) == 16
+    assert len(staged) == 21
     assert len(list(dist.glob("*.tar.gz"))) == 1
-    assert len(list(dist.glob("*.whl"))) == 15
+    assert len(list(dist.glob("*.whl"))) == 20
     assert len(list(dist.glob("*win_amd64.whl"))) == 5
+    assert len(list(dist.glob("*manylinux_2_28_aarch64.whl"))) == 5
     assert {p.name for p in dist.iterdir()} == {p.name for p in staged}
 
 

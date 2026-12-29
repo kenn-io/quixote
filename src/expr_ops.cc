@@ -67,37 +67,45 @@ template <class Word>
   std::memcpy(to, &word, sizeof(word));
 }
 
+// The same for sixteen bytes. `seen` stays in a register of its own, so that a long loop does not wait for it.
+using AsciiBlock = unsigned char __attribute__((vector_size(16)));
+[[gnu::always_inline]] inline void ChangeAsciiBlock(const char* from, char* to, unsigned char first, AsciiBlock& seen) {
+  AsciiBlock block;
+  std::memcpy(&block, from, sizeof(block));
+  seen |= block;
+  block ^= reinterpret_cast<AsciiBlock>(block - first < 26) & 32;
+  std::memcpy(to, &block, sizeof(block));
+}
+
 // Returns whether the text is ASCII. If not, the result is of no use. EvaluateExprOp is so large that any change to it
 // could make this loop a call for each row.
 [[gnu::always_inline]] inline bool ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   const unsigned char first = lower ? 'A' : 'a';
-  auto change = [first](unsigned char c) {
-    return static_cast<unsigned char>(c ^ (static_cast<unsigned char>(c - first) < 26 ? 32 : 0));
-  };
+  const auto* const from = text.data();
+  const auto size = text.size();
   uint64_t all = 0;
-  // Fixed-size blocks let the compiler vectorize without assuming alignment.
   size_t i = 0;
-  for (; text.size() - i >= 16; i += 16) {
-    unsigned char bytes[16];
-    std::memcpy(bytes, text.data() + i, sizeof(bytes));
-    for (auto& byte : bytes) byte = change(byte);
-    std::memcpy(dst + i, bytes, sizeof(bytes));
-    uint64_t words[2];
-    std::memcpy(words, text.data() + i, sizeof(words));
-    all |= words[0] | words[1];
+  if (size >= 16) {
+    AsciiBlock seen{};
+    for (size_t block = 0; block + 16 < size; block += 16) ChangeAsciiBlock(from + block, dst + block, first, seen);
+    // The last block overlaps the one before it.
+    ChangeAsciiBlock(from + size - 16, dst + size - 16, first, seen);
+    i = size;
+    const auto words = std::bit_cast<std::array<uint64_t, 2>>(seen);
+    all = words[0] | words[1];
   }
   // The last word overlaps the one before it.
   const auto rest = [&]<class Word>(Word) {
-    const auto last = text.size() - sizeof(Word);
-    ChangeAsciiWord<Word>(text.data() + i, dst + i, first, all);
-    ChangeAsciiWord<Word>(text.data() + last, dst + last, first, all);
+    const auto last = size - sizeof(Word);
+    ChangeAsciiWord<Word>(from + i, dst + i, first, all);
+    ChangeAsciiWord<Word>(from + last, dst + last, first, all);
   };
-  if (text.size() - i >= 8) {
+  if (size - i >= 8) {
     rest(uint64_t{});
-  } else if (text.size() - i >= 4) {
+  } else if (size - i >= 4) {
     rest(uint32_t{});
   } else {
-    for (; i < text.size(); ++i) ChangeAsciiWord<uint8_t>(text.data() + i, dst + i, first, all);
+    for (; i < size; ++i) ChangeAsciiWord<uint8_t>(from + i, dst + i, first, all);
   }
   return !(all & 0x8080808080808080);
 }
@@ -1002,9 +1010,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (text.empty()) {
             out.strings[row] = {};
           } else {
-            char* dst = out.built.Allocate(text.size());
-            InitCapString(text, dst);
-            out.strings[row] = {dst, text.size()};
+            const auto room = LetterCaseRoom(text.size());
+            char* dst = out.built.Allocate(room);
+            const auto size = InitCapString(text, dst);
+            out.built.Return(room - size);
+            out.strings[row] = {dst, size};
           }
           break;
         }

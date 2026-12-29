@@ -83,7 +83,9 @@ const std::vector<Case> kCases = {
     {"SELECT * FROM (SELECT DISTINCT day, shop FROM sales) WHERE day = 5 AND shop = 1", {{5, 1}}, {2}},
     {"SELECT * FROM (SELECT day, max(n) FROM (SELECT day, shop, count(*) AS n FROM sales GROUP BY day, shop) GROUP BY day) WHERE day = 5",
      {{5, 2}}, {4, 8}},
-    {"SELECT * FROM (SELECT day, count(DISTINCT shop) FROM sales GROUP BY day) WHERE day = 5", {{5, 4}}, {8}},
+    {"SELECT * FROM (SELECT day, count(DISTINCT shop), count(*) FROM sales GROUP BY day) WHERE day = 5", {{5, 4, 8}}, {8}},
+    // This takes two steps, and how many rows the second one says it has read depends on the threads.
+    {"SELECT * FROM (SELECT day, count(DISTINCT shop) FROM sales GROUP BY day) WHERE day = 5", {{5, 4}}},
     {"SELECT * FROM (SELECT week, count(*) FROM sales JOIN days USING (day) GROUP BY week) WHERE week = 0", {{0, 56}}, {56}},
     {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day FROM days) GROUP BY day) WHERE day = 5",
      {{5, 9}}, {9}},

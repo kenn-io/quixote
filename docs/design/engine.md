@@ -300,6 +300,13 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+A join on disk finishes one partition after the other, so its rows come out in
+another order. A plan can ask for the order of the left rows
+(`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
+gets its place as a number before it goes to disk, and `RestoredOrder` merges the
+partitions by it. The result then goes to disk once more, unless it fits into a
+small part of the memory. A grouping looks at the order too if it takes the first or
+last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later

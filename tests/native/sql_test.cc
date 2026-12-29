@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -2330,6 +2331,63 @@ void ParquetSqlTests() {
 
   // Unmatched glob reports ErrorCode::IO
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
+
+  // Repeated ** and alternating **/*/** patterns deduplicate visited (dir, segment) states instead of
+  // revisiting directories combinatorially.
+  {
+    constexpr int depth = 12;
+    auto deep = root / "chain";
+    for (int i = 0; i < depth; ++i) deep /= "d";
+    std::filesystem::create_directories(deep);
+    s.Execute("COPY (SELECT id, v FROM p0) TO '" + (deep / "leaf.parquet").string() + "' (FORMAT PARQUET)");
+
+    // Adjacent ** segments collapse, so each of the depth + 1 directories is opened once.
+    size_t collapsed_visits = 0;
+    const auto collapsed = detail::CatalogAccess::ExpandFilePath(
+        (root / "chain" / "**" / "**" / "**" / "leaf.parquet").string(), "parquet", {}, &collapsed_visits);
+    CHECK(collapsed.size() == 1);
+    CHECK(collapsed_visits == depth + 1);
+
+    // Alternating **/*/** would revisit directories combinatorially without (dir, segment) memoization;
+    // with deduplication, each directory is opened at most once per glob segment.
+    auto pattern = root / "chain";
+    for (int i = 0; i < 6; ++i) pattern = pattern / "**" / "*";
+    pattern = pattern / "**" / "leaf.parquet";
+    size_t alternating_visits = 0;
+    const auto matched = detail::CatalogAccess::ExpandFilePath(pattern.string(), "parquet", {}, &alternating_visits);
+    CHECK(matched.size() == 1);
+    CHECK(alternating_visits <= static_cast<size_t>((depth + 1) * 13));
+    auto g_chain = s.Sql("SELECT SUM(v) FROM '" + pattern.string() + "'").Collect();
+    CHECK(IntValues(g_chain, 0) == (std::vector<std::optional<int64_t>>{10}));
+  }
+
+  // Stateful cancellation callbacks verify polling after discovery starts: once while opening queued
+  // empty subdirectories in a recursive glob, and once inside plain-directory expansion.
+  {
+    const auto empty_tree = root / "empty_tree";
+    for (int i = 0; i < 300; ++i) std::filesystem::create_directories(empty_tree / ("d" + std::to_string(i)));
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)detail::CatalogAccess::ExpandFilePath(
+          (empty_tree / "**").string(), "parquet", [&] {
+            if (++calls >= 4) throw EngineError(ErrorCode::Cancelled, "cancelled");
+          });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 4);
+  }
+  {
+    const auto plain_dir = root / "plain_dir";
+    std::filesystem::create_directories(plain_dir);
+    for (int i = 0; i < 260; ++i) std::ofstream(plain_dir / ("f" + std::to_string(i) + ".parquet"));
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)detail::CatalogAccess::ExpandFilePath(
+          plain_dir.string(), "parquet", [&] {
+            if (++calls >= 2) throw EngineError(ErrorCode::Cancelled, "cancelled");
+          });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 2);
+  }
 
   std::filesystem::remove_all(root);
 
