@@ -260,8 +260,7 @@ class DateFunctionBinder {
   // 3 January 2000.
   BoundVal TimeBucketInZone() {
     const auto& width = ast_.args[0];
-    const auto instant = Type::Timestamp(TimeUnit::Micro, "UTC");
-    auto v = Argument(1, instant);
+    auto v = Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
     if (ast_.args[2].kind == ExprKind::Interval || Argument(2, Type::Utf8).type.id() == TypeId::Timestamp)
       Fail(ast_.args[2].pos, "time_bucket with an origin or offset is not supported", ErrorCode::NotImplemented);
     if (v.type.id() != TypeId::Timestamp || v.type.timezone().empty())
@@ -282,7 +281,10 @@ class DateFunctionBinder {
     const auto local = Type::Timestamp(v.type.unit());
     auto start = Bucket(Value(detail::ExprAccess::AtTimeZone(v.expr, *zone), local), interval.months, __int128{interval.days} * kDay);
     // Where midnight comes twice, a bucket begins with the first one, so every time is in the bucket of its local date.
-    return Value(detail::ExprAccess::InstantOf(std::move(start.expr), *zone, detail::InstantRule::First), v.type);
+    auto instant = detail::ExprAccess::InstantOf(std::move(start.expr), *zone, detail::InstantRule::First);
+    // A column of Arrow can name another zone in its type. The bucket keeps it.
+    if (v.type.timezone() != "UTC") instant = instant.Cast(v.type);
+    return Value(std::move(instant), v.type);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;
