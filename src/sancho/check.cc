@@ -750,11 +750,12 @@ class TableChecker {
     out_.steps.emplace_back(std::move(lookup));
     return step;
   }
-  // A text that is the same for values that are the same.
+  // A text that is the same for values that are the same. In a branch behind `x is present`, `x` is another value than outside of it: there
+  // a key that is missing plays no part, and here it finds the rows without one.
   static void Describe(const Value& value, std::string& out) {
     detail::CheckStack();
     const auto& window = value.window;
-    for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
+    for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, std::size_t{value.type.optional}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
                          value.text.size(), std::size_t{static_cast<uint8_t>(window.kind)}, static_cast<std::size_t>(window.length), std::size_t{window.full}, window.peers, std::size_t{value.filtered}})
       out += std::to_string(n) + ',';
     out += value.text + '(';
