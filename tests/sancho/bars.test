@@ -192,3 +192,43 @@ table result: each row of trades
 ----
 line 2, column 10: a table has no lengths of time, but numbers
     write `size : int`, and for example `size * 1 s` where the length is needed
+
+# A length of time has all its digits, and is a whole number of nanoseconds.
+program
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades where sym == "B"
+  a = 0.00000000005 min / 1 ns
+  b = 1.50 us / 1 ns
+----
+sym utf8  ts timestamp(ns, UTC)   a float64  b float64
+B         2026-01-05 14:36:00+00  3.0        1500.0
+
+program error Invalid
+input trades
+  sym : text
+
+table result: each row of trades
+  x = 1.05 ns / 1 ns
+----
+line 5, column 7: a length of time is a whole number of nanoseconds
+
+# Bars of bars: each length fits, and their sum does not. Without this a row would see the bar that it stands in.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table long: each group of trades by sym, start = floor(ts, 1_400_000 h)
+  volume = sum(size)
+
+table longer: each group of long by sym, begin = floor(start, 1_400_000 h)
+  volume = sum(volume)
+
+table result: each row of trades
+  volume = last(longer of sym known by ts).volume
+----
+line 9, column 42: a group would be known more than 292 years after its beginning

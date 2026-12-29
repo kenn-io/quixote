@@ -177,13 +177,27 @@ table marked: each row of trades
 
 table result: each row of marked
   former = prior(price)
+  hindsight others = same_side - 1
 ----
-sym utf8  ts timestamp(ns, UTC)   former float64?
-A         2026-01-05 14:30:00+00  NULL
-A         2026-01-05 14:30:10+00  10.0
-A         2026-01-05 14:30:10+00  12.0
-A         2026-01-05 14:31:00+00  11.0
-B         2026-01-05 14:30:10+00  NULL
+sym utf8  ts timestamp(ns, UTC)   former float64?  others int64
+A         2026-01-05 14:30:00+00  NULL             2
+A         2026-01-05 14:30:10+00  10.0             1
+A         2026-01-05 14:30:10+00  12.0             2
+A         2026-01-05 14:31:00+00  11.0             1
+B         2026-01-05 14:30:10+00  NULL             2
+
+# Which rows belong together is asked for every row. So the condition of an aggregate says nothing about it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  flag : bool?
+
+table result: each row of trades
+  hindsight n = count(this within (1 if flag else 2) where flag is present)
+----
+line 7, column 41: this condition can be missing, and then neither side is right
+    write `(…) otherwise false`, or ask `is missing` first
 
 # Along the rows of a table of groups, and with a condition for the members of a group.
 program

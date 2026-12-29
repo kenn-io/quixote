@@ -1,0 +1,564 @@
+---
+type: Explanation
+title: "Sancho: what a program means"
+description: "Define the values, tables and times of the query language Sancho, and prove that an accepted program does not look ahead."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T10:30:00Z" }
+---
+
+# Sancho: what a program means
+
+**Experimental, and ahead of the program.** The language can still change in ways that break
+programs. This page has all of it that is decided. What runs today is in the
+[reference](../user/sancho/reference.md), and the checker refuses the rest with "is not supported
+yet".
+
+The reference is for people who write programs. It has every word, the grammar and the messages.
+This page is for those who change the language or the engine under it. It says what a program
+means where one could read it in two ways, which programs are refused because they look ahead, and
+why the others cannot. The [last section](#decisions) has the choices that one could have made
+otherwise.
+
+| | |
+| --- | --- |
+| Names, types, and the writing out into a small core | `src/sancho/check.cc`, `core.h` |
+| The [rule against looking ahead](#the-rule) | `src/sancho/known.cc`, from the step on in which a lookup can have other bounds than the time of its row |
+| From the core to a query of the engine | `src/sancho/plan.cc` |
+| The core as JSON, and a second implementation that computes from it | `tests/sancho_slow/` |
+| Programs that settle a question, with their answers or messages | `tests/sancho/` |
+
+## Values
+
+**Every type has a total order**, and `NaN` is a value like others: it equals itself and is the
+largest number. `-0.0` and `0.0` are one value, and it is open which of the two a result shows.
+Texts compare by code points, and `false` is less than `true`. Numbers are compared by their exact
+value, so an int beside a decimal is not rounded.
+
+**A type with `?` has one more value, *missing*.** A type without `?` never holds it, and the
+checker proves that before it reads data ([below](#where-missing-values-come-from)). An operation
+is missing if one of its operands is, but for these:
+
+- `and`, `or` and `not` have three values, as in SQL. `false and missing` is false.
+- `x in (a, b)` is true if `x` equals a member. Else it is missing if `x` or a member is.
+- `least` and `greatest` skip what is missing.
+- `is missing`, `is present` and `same as` are always true or false.
+
+**There are two kinds of equality.** `==` asks about values, and is missing if a side is. *Same
+as* asks who somebody is: missing is the same as missing, and different from every value. The
+language uses *same as* wherever it matches rows by who they are: for groups, keys, series,
+`within`, and `for each`. So a group of the rows without a department is found again by a row
+without a department.
+
+**Every sort puts missing last,** upward and downward, and is stable: rows that are equal in what
+is sorted by keep the order that they had.
+
+### Arithmetic
+
+- `+ - *` on ints and decimals are exact. The result is an int, or a decimal with 38 digits of
+  which `s` stand after the point: the larger number of the two sides, or their sum for a product.
+  A product with more than 38 digits after the point is refused.
+- A result that does not fit its type is an **error of its row**, and never a wrong number.
+- If one side is a float, an int beside it is rounded to a float, and IEEE 754 holds. A decimal
+  *column* beside a float column is refused: `float(x)` says which of the two is meant. What is
+  written out in the program takes the type of the other side.
+- `/` gives a float. Two ints or decimals are taken as whole numbers of one unit, such as 0.01 for
+  two digits after the point, rounded to floats, and divided. So `0.3 / 0.1` is 3. That is the
+  float nearest to the exact quotient, unless a side has 2^51 units or more. Where the divisor is
+  0 the result is missing.
+- A moment minus a moment is a length of time. A length can be added to a moment or a length,
+  multiplied by an int, and divided by a length. A length can be used inside of a table and not be
+  a column of the result, because the engine has no such type: `gap / 1 s` is a number.
+
+### Functions
+
+Most functions mean what they do everywhere. These are the ones where one could expect something
+else.
+
+| Function | Result |
+| --- | --- |
+| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/` |
+| `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0`. Two decimals are first written with the same number of digits after the point, as for a sum, and one that has no room for them is an error |
+| `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
+| `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
+| `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
+| `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
+| `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
+| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
+| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
+| `corr(x, y)` | missing if one side does not vary |
+| `left`, `right`, `substring` | count characters from 1. What lies outside of the text is left out |
+| `replace(x, a, b)` | leaves the text as it is if `a` is empty |
+| `length`, `lower`, `upper` | go by code points, one for one: `ß` stays `ß` |
+| `floor(at, D)` | the last whole multiple of `D` since 1970 in UTC. For bars that begin at midnight elsewhere see [days](#days-and-time-zones) |
+
+### Where missing values come from
+
+An expression has no `?` only if a rule shows that it is never missing. It has one
+
+- if an operand has one, but for the operations above;
+- as a column of a row that need not be there: of every lookup, and of a table with one row that a
+  condition can drop;
+- as `prior(…)` and `next(…)`, and as every aggregate along a window that can be too short;
+- if the operation can be missing for operands that are there, such as `/`, unless the divisor is
+  a number other than 0 that is written out;
+- as an aggregate that is missing for no values. Over all members of a group of `each group of`
+  there is at least one, so with an argument without `?` and without `where` the result has none.
+  The same holds for a window that always has the current row in it. `count` and `sum` are never
+  missing for no values.
+
+**Whoever has asked knows.** Where `x is present` is known to be true, `x` has no `?`: in the
+branch of an `if`, to the right of an `and` or `or`, and below a `where`. Such a fact is about one
+row. Where `prior`, a window or an aggregate goes on to another row, `x` has its `?` back, unless
+a `where` has asked it of every row that is left.
+
+### Common types
+
+Both results of an `if`, the two sides of `otherwise`, and all arguments of `least` and `greatest`
+get one common type. It is found from all of them at once, so their order plays no part. Numbers
+become a float if one is a float, else a decimal if one is a decimal, else an int. The decimal has
+the most digits after the point and the most digits before it that one of them has, at most 38
+together. An int column counts with 19 digits, and one that is written out with its own.
+
+### Days and time zones
+
+**A date is a day, not a moment.** It has a beginning and an end only in some time zone, so a date
+that says when something happened carries one: `date in "America/New_York"`. Dates of two zones
+cannot be compared, because they are days in different places. `date(d)` drops the zone.
+
+For a date `d` and a zone:
+
+- The **beginning** is the first moment that has the local date `d`.
+- The **end** is the first moment from which on every local date is later than `d`.
+
+Mostly the end of a day is the beginning of the next one, 24 hours later. But there are days of 23
+and 25 hours. There are zones in which a clock went back over midnight, so that a date came again
+after it had seemed over. And there are dates that a place never had: Samoa went from 29 to 31
+December 2011. Such a date begins and ends where the day before it ends.
+
+- `midnight(d, Z)` is the beginning. `instant(d, 09:30, Z)` is the first moment of the date with a
+  local time of 09:30 or later. So of a time that comes twice it is the first, and a time that the
+  clock skips becomes the next one there is.
+- `date(at, Z)` is the local date, and `floor(at, 1 day, Z)` its beginning. `floor(d, 1 week)` is
+  a Monday.
+- **Days, weeks, months, quarters and years are no lengths of time.** They are added to dates:
+  `d + 1 month` keeps the day, or takes the last one of a shorter month. `ts + 1 day` is refused,
+  because it does not say of which place. `ts + 24 h` is a length.
+- A date minus a date of the same zone is an int, the number of days.
+
+The rules of the zones are part of the engine, so they do not depend on the machine. They are used
+for the years 1970 to 2199, and a moment or a date outside of these is an error.
+
+## Tables
+
+A table is a finite *sequence* of rows. Besides its columns it has
+
+- a **key**: columns that say who a row is;
+- **series**: columns that say which rows stand in one line, such as the trades of one symbol;
+- a **time**, which puts the rows of a line in order. It is a **clock** if it also says when a row
+  happened, as every `time` of an input does.
+
+**Nobody checks a key of an input.** Two rows with the same key are an error only for a lookup
+that asks for this key, because there it matters which of the two is meant.
+
+The rows of an input stand by its series and then by its time, a missing value last. Rows of one
+series and one time stay in the order of the source. For an input that is the order of the data:
+of the files as they are given, and in each file as its rows stand, however many threads read
+them.
+
+### How a table is made
+
+Each step takes the finished result of the one before.
+
+1. **Rows of the source.** A `where` keeps those for which its condition is true. False and
+   missing both drop a row. A dropped row computes nothing, also in lines above the `where`.
+2. **Groups.** `each group of T by a, b` makes a group of all rows with the same `a` and `b`. The
+   members keep their order. Every such group has a member. `one group of T` makes one group, also
+   of no rows. From here on a group is one row.
+3. **Roles and order.** `each row of T` has the key, the series, the time and the order of `T`. A
+   table of groups has the group keys as its key. If one of them is made from the time of `T`, it
+   is the time here, and the others are the series; if several are, the program says which one
+   with the word `time`. The rows stand by series and time, or by the keys if there is no time.
+4. **Columns.** Each line gives every row one value. A line can use only lines above it, so there
+   is always an order in which they can be computed.
+5. **`having`** keeps the rows for which a condition on the finished columns is true. It never
+   changes a value in a row that stays, so a window in step 4 still sees the rows that go.
+6. **`sort by`, then `first n rows`,** or the first n rows for each value of some columns.
+7. **`keep only`** leaves the named columns, in this order. The rows and their order stay, also if
+   the columns that they were sorted by go. Without a column of the key the table has no key any
+   more. Without one of the series or the time it has neither series nor time, so a timed table is
+   then [open](#known-at).
+
+`sort by` changes the sequence in which the rows are given out. It does not change series and
+time: a window or lookup goes by those.
+
+**The text can be read from top to bottom.** A `where` must stand above every line that looks at
+other rows of the table, because the filter is carried out first.
+
+### What a name means
+
+In a table of rows: a line above, then a column of the source, then a value of the program. In its
+own line, a name means the column of the source. `trades.price` is that column anywhere.
+
+An aggregate in a table of groups goes over the members, so in it a name is a column of the
+member. **If the same name also stands for another value above, the program is refused.** After
+`volume = sum(volume)` nobody could be sure what `sum(volume)` adds up.
+
+## Looking at other rows
+
+### Rows of another table
+
+- `last(T of k from a through b)` is one row or none: the last one, in the order of `T`, whose
+  series are the *same as* `k` and whose time lies in the cut. `from` and `through` count the
+  bound itself, `after` and `before` do not, and `at b` is both. A bound that is missing lets
+  nothing through.
+- `known by c` keeps the rows that are [known](#known-at) by `c`.
+- `T[k]` is the row with this key, or none. A cut can stand behind it. If two rows have the key,
+  that is an error, whatever the cut lets through: it is no key then.
+- `total.x` is a column of the only row of a table that has one row, such as one made with
+  `one group of`.
+- A cut goes by time and takes **all rows of that time**. If several quotes have the time of the
+  trade, `through ts` finds the last of them in the order of the data.
+- A lookup never changes the number of rows.
+
+**Many rows** of another table have no value by themselves. An aggregate goes over them, and a
+`let` can give them a name:
+
+- `trades of sym from ts - 5 min before ts` are all rows of a series in the cut. They are the rows
+  from which `last(…)` takes one.
+- `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names
+  the row that is asked about. Everything else is the current row. The condition can be of any
+  kind. Without an equality each row is compared with all rows of the other table, which takes
+  long for two large ones.
+- In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
+  over one such name. `count(many)` counts the rows, and `exists(…)` is true if there is one.
+- They stand in the order of their table, so by series first and then by time, and `first` and
+  `last` go by that.
+
+### Rows of this table
+
+- `prior(e, n)` is `e` in the row `n` places before, in the same series. `next(e, n)` goes the
+  other way. Both are missing if there is no such row.
+- `history of`, `last n rows of` and `last D of` go over the current row and those before it in
+  its series. `last D of` takes those with a time after `t - D`.
+- `within k` goes over all rows of the table with the same `k`.
+- `next n rows of` and `next D of` go over the rows after the current one.
+
+**`history of` and `last … of` never go past the current row,** also not to a row of the same time
+that comes later in the table. Rows of one table have a place, and the row does not know those
+behind it. That differs from a cut into another table, where no place says which of two rows was
+first.
+
+**`last n rows of` is full or missing.** `mean(last 20 rows of price)` is missing in the first 19
+rows, and so is every other aggregate over it, `count` too. A missing `price` in one of the 20
+rows is skipped. `last up to 20 rows of` takes what is there, and so does `next 20 rows of` at the
+end of a series.
+
+A table with `one group of` has a single row, so a window over it would be that row. It is
+refused, because whoever writes `last 20 rows of price` there means the rows of the source.
+
+In an aggregate along a window the row that is walked is the current one. So in
+`mean(last 20 rows of price - prior(price))` each of the 20 steps has its own `prior`.
+
+### Aggregates
+
+An aggregate goes over one sequence of rows. A row takes part if the `where` of the aggregate is
+true for it and all arguments are there.
+
+- The `count` and the `sum` of nothing are 0, all others are missing.
+- `first` and `last` are the first and the last value that is there, in the order of the rows.
+- `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
+  the first one.
+- A sum of ints or decimals is exact, and an error only if the final sum does not fit.
+- **A sum of floats depends on the order in which it is added up,** and threads add up in another
+  order each time. Mostly only the last digits differ from run to run. Where large numbers cancel
+  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean.
+  This is the one place where the same data do not always give the same result.
+
+### Errors
+
+A number that does not fit, a second row for a key, a value that the type of an input does not
+allow: such an error ends the program, **if the result needs the value**. So these cause no error:
+
+- a row that a `where` has dropped;
+- a line that nothing uses, and a column that neither the result nor a table on the way to it
+  reads;
+- the branch of an `if` that is not taken, the right side of an `and` that is settled, and the
+  second value of an `otherwise` that is not needed.
+
+Some values are computed for every row, whether this row needs them or not, because they are about
+other rows, too:
+
+- the condition of a `having`, and the values of `sort by`;
+- **all that a window goes along**, also if the window is still too short. So `prior(x * y, 7)` is
+  an error if `x * y` does not fit in one row of the table, even in one of the last 7;
+- **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So
+  `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit.
+
+But if nobody reads the column at all, none of this counts.
+
+**In one case it is open whether the program ends:** if a row has an error and only a later step
+leaves it out. That step can be a second `where`, `having`, `first n rows`, a condition of a table
+further down, or a lookup that asks for other rows. An implementation can make each table whole
+that the last one needs, and then the error counts. Or it can leave out what nobody asks for, as
+the engine often does. So a program must not rely on either. A `where` above the calculation is
+the way to keep such a row out.
+
+If there are several errors, it is open which one is reported.
+
+## What a row may know
+
+A table with a clock promises that a row uses only what was known at that time. Breaking this
+promise is the easiest way to fool oneself in a test on old data, and nothing in the result shows
+it. So the checker proves it before it reads any data, and refuses a program for which it finds no
+proof.
+
+### Known at
+
+Each table has one of three states.
+
+- **Constant:** an input without a time, and every table without a clock that is made only from
+  constant ones. It counts as known from the beginning. That is an *assumption*: a list of today's
+  companies was not known ten years ago.
+- **Timed,** with a delay `d`: a row is known at its time plus `d`, and at the
+  [end](#days-and-time-zones) of its time if that is a date. An input has the delay that its line
+  `known ts + 2 h` states, or 0. That is an assumption too: no row comes later than that.
+- **Open:** everything else, such as a total of all trades. It is complete only when the data end.
+
+**Nothing leads back from an open table.** If a table has a clock, it can use an open one only
+with the mark that comes next. A report without a time can use everything, because it has no
+moment at which it could know too much.
+
+**`hindsight`** marks a column that may use later data. Whoever uses it needs the mark too, so it
+cannot get lost. A mark that is not needed is refused. `hindsight table` marks a whole table,
+which is then open.
+
+### The theorem
+
+Take two sets of data that are the same up to a moment `m`: the constant inputs are equal, and so
+are, for each timed input, the rows that are known by `m`. After that they can differ in any way.
+
+> If the checker accepts a program and it runs on both without an error, then every timed table
+> has the same rows that are known by `m`, in the same order, with the same values in all columns
+> without the mark `hindsight`.
+
+So nothing that happens after `m` can change a row that was known by then.
+
+**The proof takes each aggregate as a function of its rows, and a sum of floats is none yet**
+([see above](#aggregates)). So today the theorem holds for programs in which only the result shows
+sums and means of floats, and for these columns up to the order of adding up. If a `where`, a
+`having`, a `sort by`, a lookup or a function such as `round` reads such a sum, the order can
+change which rows there are. That is no look into the future: two runs on the same data can differ
+in the same way. With sums that always have the same bits, this restriction would go away.
+
+What it does not say: that the stated delays are true, that constant inputs were known, or that
+the engine does what this page says. The last point is what tests are for. One of them changes all
+data after a random moment, and compares (`tests/sancho_slow/`).
+
+### The rule
+
+For each expression `e` the checker finds three numbers, all measured from the time of the row:
+
+- **until(e)**: how long after that time the value can still depend on new data. *Never* if it
+  cannot, *always* if no bound is known.
+- **low(e)** and **high(e)**, if `e` is a moment: the least and the most that it lies after that
+  time.
+
+**What no line below covers has the bounds *always* and no low and high.** So a rule that somebody
+forgets refuses a program, and never lets one look ahead.
+
+| `e` | until(e) |
+| --- | --- |
+| a literal, a value of the program, a column of a constant table | never |
+| a column of a row of the source, or of a member of the group | the delay of this table. For the `where` and the keys of a table of groups that of the source |
+| a column with the mark, a column of an open table | always |
+| a name above | that of its line |
+| any operation or function, and an aggregate over the members of a group | the largest one of its operands, and of the condition behind `where` |
+| `prior(e)`, and an aggregate along `last … of` or `history of` | the largest one of its arguments, the condition behind its `where`, and the delay of this table |
+| an aggregate along `within k` | the same with all `k`, if the time of the table is among them. Else always |
+| `next(e)` | always |
+| a row of a constant table, and every column of it | the largest one of its keys and bounds |
+| a row of a timed table `U`, and every column of it | the same, and at least the **end of its cut** |
+| an aggregate over many rows of `U` | the same, its arguments, the condition that chooses the rows, and that behind its own `where` |
+
+The end of a cut into `U`, whose delay is `d`, is the smallest number that applies:
+
+| Cut | End |
+| --- | --- |
+| `through b`, `at b`, `before b` | high(b) + `d` |
+| `T[k]` with the time of `T` among the values of the key | as for `at` that value |
+| `known by c` | high(c) |
+| `before b`, if all times of `U` and `b` lie on one grid of the width `w` | high(b) - `w` + `d` |
+| none of these | always |
+
+The last but one is there for bars. A bar of five minutes from 14:30 is known at 14:35. The bar
+*before* `floor(ts, 5 min)` ends at that moment or earlier, so it is known, and
+`last(bars of sym before floor(ts, 5 min))` is accepted. A time lies on a grid if it is
+`floor(…, w)`, a group key made so, or one of these plus a multiple of `w`.
+
+A program is checked with the values that are given for its parameters. What is calculated from
+them and from literals is one value, as if it stood there. So whether `through ts + wait * 1 s`
+looks ahead depends on the value of `wait`, and the program can be accepted with one value and
+refused with another.
+
+| `e` | low(e) | high(e) |
+| --- | --- | --- |
+| the time of the row | 0 | 0 |
+| the time of a member of the group | 0 | the delay of this table minus that of the source |
+| `e + D`, `e - D`, for a length `D` that is known before the data are read | low(e) ± `D` | high(e) ± `D` |
+| `floor(e, D)` | low(e) - `D` | high(e) |
+| `prior` of the time | none | 0 |
+| the time of a row found with `through b`, `at b` or `before b` | none | high(b) |
+| `greatest(…)`, `… if … else …`, `… otherwise …` | the smallest | the largest |
+| `least(…)` | the smallest | the smallest one of the operands without a `?`. If there is none, the largest one of all |
+
+A member of a bar has its own time, which lies up to the width of the bar after the beginning. So
+`mean(price - last(quotes of sym through ts).mid)` in a bar needs no mark: every quote that it
+finds is known when the bar is.
+
+The last line needs care. `least(q.ts, ts + 1 s)` is at most `q.ts`, but only if there is a `q`.
+If not, it is `ts + 1 s`, and a lookup with this bound sees one second into the future.
+
+### Days in the rule
+
+A date counts from its end. So the closing price of 3 March is known at the end of 3 March, and a
+trade of that day cannot use it. **A time that is a date always has its zone.** Without one it has
+no end, so nobody could say when its row is known. `date(d)` takes the zone away: a group key that
+is made with it is no time, and a bound that is one is refused. How much later or earlier a day
+ends than the moments in it depends on the zone, so the checker takes three lengths from its
+rules:
+
+- **longest**: from the beginning to the end of its longest day. That is 25 h in most zones with
+  summer time, and more where a place has changed its zone.
+- **step**: the most that lies between the ends of two days that follow each other, mostly the
+  same number.
+- **return**: the longest time for which a date can come back that seemed over. It is 0 in all but
+  a few zones. In St. John's, Goose Bay and Moncton it is not: for years their clocks went back at
+  00:01, to 23:01 of the day before.
+
+For a date in a zone, low and high say where its end lies.
+
+| `e` | low(e) | high(e) |
+| --- | --- | --- |
+| `date(at, Z)` | low(at) | high(at) + longest |
+| `date(at, Z)` minus one or more days or months | none | high(at) + return |
+| any other date `d` minus one or more days or months | none | high(d) |
+| a date plus `n` days, if `n` is at least 0. Else the line for minus holds | its low | its high + `n` times step |
+| `floor(d, 1 month)` and others of a date | none | high(d) |
+| `midnight(d, Z)` | none | high(d - 1 day) |
+| `instant(d, c, Z)` | none | high(d) |
+| `floor(at, 1 day, Z)` and others of a moment | none | high(at) |
+
+The end of the cut `before b` into a table whose time is a date is high(b - 1 day) plus its delay,
+and if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is
+accepted for New York, and `through date(ts, Z)` is not.
+
+These lines need two facts about the zones. **A date that is skipped does not come later,** and
+**no date comes back after a whole other day.** They are true for all zones in the years 1970 to
+2199, and a test has to keep them true when the rules of the zones are updated.
+
+### The delay of a table
+
+- `each row of T` has the delay of `T`.
+- `each group of T` by the time of `T` itself has it, too.
+- `each group of T by start = floor(ts, w)` has the delay of `T` plus `w`: the last member can
+  come `w` after the start.
+- `each group of T` by `day = date(ts, Z)` has the delay of `T`, because a date counts from its
+  end. By the first day of a period of at most `n` days it has that plus `n - 1` times step, and
+  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too.
+- Without such a key a table of groups has no clock, and is constant or open.
+
+**A table with a clock is accepted** if its source is not open, and until(e) is at most
+
+- the delay of the source, for each `where` and each group key of a table of groups. It is
+  measured from the time of the source row, because there is no group yet;
+- the delay of this table, for each `where` of a table of rows, each `having`, each value of
+  `sort by` and `for each`, and each column without the mark.
+
+And `first n rows` needs the time of the table behind `for each`: which rows are the first ones of
+all is settled only at the end.
+
+### Why it holds
+
+By induction over the tables of a program. Inputs fulfil the theorem by assumption, and constant
+tables are equal in both runs. Fix a timed table `T` with the delay `d`. Its time is a moment or a
+date with its zone, so it has an end. Call a row *due* if this end plus `d` is at most `m`. Rows
+of the two runs *match* if they stand in the same place among the due rows of their table.
+
+**A value is the same for matching rows,** if the time of the row plus until(e) is at most `m`. By
+induction over `e`:
+
+- *Columns, literals, operations.* Columns are equal because the rows match, and until of an
+  operand is at most that of the operation.
+- *A row of a constant table.* The table, the keys and the bounds are the same.
+- *A row of a timed table `U`.* The keys and bounds are the same. A row `u` that passes the cut is
+  known by `m`. For `through b`: its time is at most `b`, so it is known at most at `b` plus the
+  delay of `U`, and that is at most the time of our row plus the end of the cut. For `before b` on
+  a grid the time is at most `b - w`. For `known by c` it is known by `c`, by definition. So all
+  rows that could be found are due in their run. The due rows of `U` match, by induction over the
+  tables, and stand in the same order. So the same row is found, or the same rows: the condition
+  behind `where` reads only the current row and theirs. An aggregate is a function of the rows
+  that it gets, in their order.
+- *Rows before the current one.* They have no later time, so they are due as well. Their matching
+  rows are those before the other current row, because one more would be due and would match.
+  Along `within k` with the time among the `k`, all rows have the time of the current one. Which
+  of these rows take part is settled, too: the condition behind `where` and the values of `k` are
+  values of rows that are due, and until counts them.
+- *Bounds that are days.* From the end of a day on every date is later, also than each earlier
+  day. So an earlier day never ends later. A moment lies between the beginning and the end of its
+  local date, so that end comes at most *longest* after it. The day before ends at most *return*
+  after any moment of the day, by the meaning of these words. The first day of a period is no
+  later than any day in it. A day that is not skipped has begun when the day before ends for good,
+  so `midnight(d, Z)` is no later than that, and `instant(d, c, Z)` no later than the end of `d`.
+  The beginning of a period is the beginning of the date of `at` or of an earlier one, which has
+  begun by `at` because of the two facts.
+
+**The same rows are there.** The due rows of the source match. In a table of rows a due row has a
+due source row with the same time and the same delay, and `where` has the same value. In a table
+of groups, `where` and the keys have the same value for each due row of the source. A member comes
+after the time of its group by at most the delay of this table minus that of the source, because
+that is how the delay was made. So if the group is due, all its members are. The group in the
+other run has the same members: one more would have the same key, so it would be due and would
+match.
+
+**In the same order.** The rows stand by series, time and the order before, which are the same for
+due rows. `having` and `sort by` read only values that are the same. `first n rows` for each time
+counts only among rows of one time, and those are all due or none is.
+
+## What is guaranteed
+
+For every program that is accepted, on all data on which it runs without an error:
+
+1. **It ends.** There is no recursion.
+2. **The same data in the same order give the same result,** with any number of threads, in memory
+   and on disk, but for sums and means of floats, the sign of a zero, and what depends on them.
+3. **Types hold.** No value is missing in a column without `?`.
+4. **No table has more rows than its source,** but for the single row of `one group of`. A lookup
+   never adds a row, and never picks one of two rows with the same key.
+5. **No row knows the future,** in the sense of the theorem.
+
+## Decisions
+
+| Decision | One could have | Why not |
+| --- | --- | --- |
+| `if` refuses a condition that can be missing | taken the second branch, as `CASE` in SQL does | `"low" if salary < 40 else "mid"` would call somebody without a salary "mid", and nobody would notice |
+| A lookup finds a missing key by a missing key | never matched it, as a join in SQL does | Groups put missing keys together. A lookup in the table of groups would not find this group |
+| `NaN` equals itself | followed IEEE 754 | Sorting and grouping need an order |
+| `x / 0` is missing | given infinity, or an error | One row with an infinity makes a mean over all rows infinite, and one row without volume should not end a program |
+| A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
+| A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
+| An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |
+| A decimal column and a float column do not mix | converted one of them | The program says which digits it is ready to lose |
+| `otherwise` beside a sum needs brackets | had a strength of its own | `price - fee otherwise 0` has two readings. Both fit by their types, and they differ where a fee is missing |
+| `20 rows` means 20 rows, or missing | taken what is there | A mean of three values looks like one of 20 |
+| A date is known at its end | known at its beginning | A trade in the morning could use the closing price of the same day |
+| A window does not see later rows of the same time, a cut into another table does | been the same for both | Rows of one table have places, and rows of two tables have only their times |
+| A name with two meanings in an aggregate is refused | let the source win | The reader cannot see which one is meant |
+| A table with a clock but without a proof needs the word `hindsight` | run, with a warning | A result that looks good is no reason to go back and read a warning |
+| A mark that is not needed is refused | been ignored | Whoever marks everything to be safe learns nothing from the marks |
+
+**Open.** Exact sums of floats would make every result the same in each run, and the theorem hold
+for every program. They cost more time. Comparing an int column with a float column is refused
+today. It could be allowed later, by the exact value, and would break no program.
+
+**Later.** These parts have a design and are not on this page: functions, definitions and measures
+of a program, and files that share them; tables with parameters; sessions; a table made from
+several tables or from pairs of rows; and a row for each point in time.

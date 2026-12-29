@@ -57,12 +57,6 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   return rows;
 }
 
-// Whether an argument is INTERVAL ..., which has no value of its own.
-bool IsInterval(const ExprAst& arg) {
-  return arg.kind == ExprKind::Interval ||
-         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
-}
-
 // The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a
 // parameter can hold.
 std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& fn, const ExprAst& arg) {

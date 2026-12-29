@@ -3,6 +3,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "host_defaults.h"
 #include "pipeline.h"
 #include "query.h"
@@ -13,6 +14,7 @@
 #include "scan.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iostream>
 
 using namespace quixote;
@@ -250,6 +252,58 @@ void RowsThatAScanDropsDoNotCount() {
   constexpr uint64_t enough = 2 * 16 * GroupCensus::kFewestContextRows;
   CHECK(!partitions(enough / 2) && partitions(enough * 2));
 }
+
+// Four contexts read it. Three have nothing to read, and the last one has all rows, each with a key of its own.
+struct LastReader : ScanPlan {
+  static constexpr uint64_t kSlices = 16, kSliceRows = 128;
+  Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return kSlices * kSliceRows; }
+  struct State : ScanState {
+    const LastReader& plan;
+    uint64_t slice = 0, done = 0;
+    std::optional<Batch> output;
+    explicit State(const LastReader& plan) : plan(plan) {}
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork&) override {
+      if (context != 3) return ++done, ScanResult{ScanStatus::Finished, {}, 0, 0};
+      if (done < 3) return {ScanStatus::Yield, {}, 0, 0};  // The others come first.
+      if (slice == kSlices) return {ScanStatus::Finished, {}, 0, 0};
+      const auto first = slice++ * kSliceRows;
+      std::vector<Cell> keys;
+      for (uint64_t row = first; row < first + kSliceRows; ++row) keys.push_back(int64_t(row) * 1'000'003);
+      output = FixtureBatch(plan.fields, {keys});
+      return {ScanStatus::Ready, Columns(*output), kSliceRows, first};
+    }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { throw std::logic_error("no filter"); }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
+};
+
+// The last reader does not group what it queues once the others are done. All contexts do that after the input. The order
+// of their steps comes from the seed. A partition that still has groups of the reader from before is grouped at once, and
+// that takes less than half of the rows. If nothing waits, an eighth of them is left for the end.
+void AllContextsGroupTheRowsOfTheLastReader() {
+  constexpr uint64_t rows = LastReader::kSlices * LastReader::kSliceRows;
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 64;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;  // About 40 rows.
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    hooks.rows_at_end = hooks.contexts_at_end = 0;
+    auto [runtime, order] = ChosenOrder::Make({4, 1, 512 << 20});
+    Session session(runtime, 384 << 20);
+    order->Seed(seed);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LastReader>())));
+    auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k").Stream();
+    CHECK(order->TakeAll(stream) == rows);
+    CHECK(hooks.rows_at_end > rows / 2);
+    CHECK(std::popcount(hooks.contexts_at_end.load()) > 1);
+  }
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
 }  // namespace
 
 int main() try {
@@ -261,6 +315,7 @@ int main() try {
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   RowsThatAScanDropsDoNotCount();
+  AllContextsGroupTheRowsOfTheLastReader();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

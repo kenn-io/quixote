@@ -251,6 +251,14 @@ def test_sql_date_functions_take_parameters():
         assert cur.fetchall() == [(dt.datetime(2024, 5, 6), dt.datetime(1970, 1, 1, 0, 0, 1, 500000, tzinfo=dt.UTC))]
         cur.execute("SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE ?", ("Asia/Tokyo",))
         assert cur.fetchall() == [(dt.datetime(2024, 7, 1, 3, tzinfo=dt.UTC),)]
+        # An origin that is not known yet has the type of the value. Only a TIMESTAMPTZ can have the name of a zone there.
+        for value, kind in (("DATE '2024-01-31'", pa.date32()), ("TIMESTAMP '2024-01-31'", pa.timestamp("us")), ("TIMESTAMPTZ '2024-01-31 00:00Z'", pa.string())):
+            assert cur.adbc_prepare(f"SELECT time_bucket(INTERVAL 7 DAY, {value}, ?)").types == [kind], value
+        # A Date64 can hold a time of day, which does not count.
+        for time in (0, 21_600_000, 86_399_999):
+            origin = pa.Array.from_buffers(pa.date64(), 1, pa.array([86_400_000 + time], pa.int64()).buffers())
+            cur.execute("SELECT time_bucket(INTERVAL 7 DAY, TIMESTAMP '1970-01-20 05:00', ?)", pa.record_batch([origin], ["origin"]))
+            assert cur.fetchall() == [(dt.datetime(1970, 1, 16),)], time
         # The format can come first, and either part can be the parameter.
         for sql, value in (("SELECT strftime(?, DATE '2024-01-31')", "%Y-%m"), ("SELECT strftime('2024-01-31', ?)", "%Y-%m"),
                            ("SELECT strftime('%Y-%m', ?)", dt.date(2024, 1, 31))):

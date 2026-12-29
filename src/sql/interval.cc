@@ -204,6 +204,11 @@ std::optional<std::string> TryNormalizeIntervalUnit(std::string_view raw) {
 
 std::vector<ExprAst> ParseIntervalText(std::string_view text, Position pos) { return Reader(text, pos).Read(); }
 
+bool IsInterval(const ExprAst& arg) {
+  return arg.kind == ExprKind::Interval ||
+         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
+}
+
 IntervalValue ReadInterval(const ExprAst& ast, const std::string& what) {
   if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args[0].kind == ExprKind::Interval) {
     const auto value = ReadInterval(ast.args[0], what);

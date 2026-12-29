@@ -102,7 +102,7 @@ invalid modulo
 foreach expression "100 % (n - 2)" "CAST(s AS TINYINT)"
 
 query
-SELECT count(*) AS n FROM (SELECT k, ${expression} AS x FROM (SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY k) g LIMIT 5) h
+SELECT count(x) AS n FROM (SELECT k, ${expression} AS x FROM (SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY k) g LIMIT 5) h
 ----
 n int64
 5

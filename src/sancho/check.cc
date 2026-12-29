@@ -485,7 +485,8 @@ class TableChecker {
     const auto& [time, later] = moments[chosen.value_or(0)];
     out_.time = time;
     out_.clock = source_.clock;
-    out_.delay = source_.clock ? source_.delay + later : 0;
+    if (source_.clock && __builtin_add_overflow(source_.delay, later, &out_.delay))
+      Refuse(table_.keys[time].place, "a group would be known more than 292 years after its beginning");
     for (const auto k : out_.keys)
       if (k != time) out_.series.push_back(k);
   }
@@ -1154,6 +1155,10 @@ class TableChecker {
   // `some` says whether there is a row for sure. Without `values` the arguments are the rows themselves.
   ValuePtr Aggregated(const Node& node, Op op, Window window, std::size_t step, bool some, bool values) {
     const auto& name = node.text;
+    // Every row belongs to some others, also one for which the condition is not true.
+    std::vector<ValuePtr> peers;
+    if (node.along)
+      for (const auto& peer : node.along->peers) peers.push_back(Finished(Bind(*peer), peer->place));
     Asked asked;
     auto condition = node.condition ? Condition(*node.condition, asked) : nullptr;
     const Knowing knowing(known_, asked.yes);
@@ -1172,8 +1177,7 @@ class TableChecker {
     // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
     type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional;
-    if (node.along)
-      for (const auto& peer : node.along->peers) parts.push_back(Finished(Bind(*peer), peer->place));
+    std::ranges::move(peers, std::back_inserter(parts));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));
     return Make({.op = op, .type = type, .step = step, .parts = std::move(parts), .window = window, .filtered = filtered, .place = node.place});

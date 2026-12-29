@@ -228,8 +228,18 @@ class DateFunctionBinder {
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
   // as in DuckDB, so that weeks start on a Monday.
   BoundVal TimeBucket() {
-    if (ast_.args.size() == 3) return TimeBucketInZone();
-    Arguments(2, "an interval and a date, and at most the name of a time zone");
+    if (ast_.args.size() == 3) {
+      const auto& third = ast_.args[2];
+      if (IsInterval(third)) return TimeBucketWithOffset();
+      auto v = BindExpr(st_, third, cols_, group_env_, windows_);
+      if (!v.is_untyped_null) return v.type.is_text() ? TimeBucketInZone() : TimeBucketFromOrigin(DateOrTime(), v);
+      // A NULL, or a parameter without a value yet. Only a TIMESTAMPTZ can have a zone.
+      auto value = DateOrTime();
+      if (value.type.id() == TypeId::Timestamp && !value.type.timezone().empty()) return TimeBucketInZone(std::move(value));
+      const auto type = value.type;
+      return TimeBucketFromOrigin(std::move(value), Typed(2, std::move(v), type));
+    }
+    Arguments(2, "an interval and a date, and at most an origin, an offset or the name of a time zone");
     auto v = Temporal(1, Type::TimestampUs());
     const auto& width = ast_.args[0];
     if (width.kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
@@ -258,11 +268,9 @@ class DateFunctionBinder {
 
   // With a zone, buckets of days or months begin at midnight there, and the shorter ones count from midnight of
   // 3 January 2000.
-  BoundVal TimeBucketInZone() {
+  BoundVal TimeBucketInZone(std::optional<BoundVal> value = {}) {
     const auto& width = ast_.args[0];
-    auto v = Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
-    if (ast_.args[2].kind == ExprKind::Interval || Argument(2, Type::Utf8).type.id() == TypeId::Timestamp)
-      Fail(ast_.args[2].pos, "time_bucket with an origin or offset is not supported", ErrorCode::NotImplemented);
+    auto v = value ? std::move(*value) : Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
     if (v.type.id() != TypeId::Timestamp || v.type.timezone().empty())
       Fail(ast_.args[1].pos, "time_bucket with a time zone requires a TIMESTAMPTZ, got " + v.type.ToString(), ErrorCode::Type);
     const auto zone = ZoneName(2, "time_bucket");
@@ -287,6 +295,93 @@ class DateFunctionBinder {
     return Value(std::move(instant), v.type);
   }
 
+  // The value of time_bucket. A Date64 can hold a time of day, which does not count.
+  BoundVal DateOrTime() {
+    auto v = Temporal(1, Type::TimestampUs());
+    return v.type.is_date() ? Value(AsDate(std::move(v)), Type::Date32) : v;
+  }
+
+  // The buckets of `value - offset`, put back by the offset. A date is a timestamp in between if it has to be, and a date again.
+  // `nanos` are a part of the offset that only values in nanoseconds can have.
+  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, IntervalValue offset, int64_t nanos = 0) {
+    const __int128 months = width.months, micros = width.days * kDay + width.micros;
+    if (months && micros) Fail(ast_.args[0].pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
+    if (micros > 0 && !offset.months) {  // Whole buckets change nothing, and could lead out of the range.
+      const auto shift = Modulo(offset.days * kDay + offset.micros, micros);
+      offset = shift % kDay ? IntervalValue{0, 0, shift} : IntervalValue{0, shift / kDay, 0};
+    }
+    const auto type = v.type;
+    const bool of_day = type.is_date() && (offset.micros || micros % kDay);
+    if (of_day) v = Value(SqlCast(std::move(v.expr), type, Type::TimestampUs(), ast_.pos), Type::TimestampUs());
+    const auto add = [&](BoundVal& value, const char* unit, __int128 count) {
+      if (!count) return;
+      if (count > INT64_MAX || count < INT64_MIN) Fail(ast_.args[2].pos, "the origin or offset of time_bucket is out of range");
+      value.expr = value.expr.DateAddInterval(unit, Lit(static_cast<int64_t>(count)));
+    };
+    const auto move = [&](BoundVal& value, int sign) {
+      add(value, "month", sign * offset.months);
+      add(value, "day", sign * offset.days);
+      // The largest unit, so that a timestamp in seconds stays one.
+      const auto part = offset.micros % 1'000'000 == 0 ? 1'000'000 : offset.micros % 1000 == 0 ? 1000 : 1;
+      add(value, part == 1'000'000 ? "second" : part == 1000 ? "millisecond" : "microsecond", sign * offset.micros / part);
+      if (!value.type.is_date() && offset.micros) value.type = TypeAfter(value.type, part);
+    };
+    const auto move_nanos = [&](BoundVal& value, int sign) {
+      if (nanos) value.expr = value.expr.Cast(Type::Int64).Add(Lit(sign * nanos)).Cast(value.type);
+    };
+    move(v, -1);
+    move_nanos(v, -1);
+    auto start = Bucket(std::move(v), months, micros);
+    move_nanos(start, 1);
+    move(start, 1);
+    return of_day ? Value(SqlCast(std::move(start.expr), start.type, type, ast_.pos), type) : start;
+  }
+  // The type of a timestamp after whole seconds, milliseconds or microseconds have been added.
+  static Type TypeAfter(const Type& type, int64_t part) {
+    if (part == 1000 && type.unit() == TimeUnit::Second) return Type::Timestamp(TimeUnit::Milli, type.timezone());
+    if (part == 1 && (type.unit() == TimeUnit::Second || type.unit() == TimeUnit::Milli)) return Type::Timestamp(TimeUnit::Micro, type.timezone());
+    return type;
+  }
+
+  BoundVal TimeBucketWithOffset() {
+    auto v = DateOrTime();
+    if (ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
+    return BucketWithOffset(std::move(v), ReadInterval(ast_.args[0], fn_), ReadInterval(ast_.args[2], fn_));
+  }
+
+  // One bucket begins at the origin, or for months with its month.
+  BoundVal TimeBucketFromOrigin(BoundVal v, const BoundVal& origin) {
+    const auto pos = ast_.args[2].pos;
+    if (!IsTemporal(origin.type)) Fail(pos, "time_bucket takes an origin, an offset or the name of a time zone, not " + origin.type.ToString(), ErrorCode::Type);
+    // A date with a timestamp as the origin gives timestamps, as in DuckDB.
+    if (v.type.is_date() && !origin.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
+    if (origin.has_param && st_.inferred_params && st_.params.empty()) return Value(LitNull(v.type), v.type);
+    if (!IsStandaloneExpr(ast_.args[2], true)) Fail(pos, "time_bucket requires a constant origin", ErrorCode::NotImplemented);
+    // In its own unit, so that nothing is cut off, and from there in 128 bits.
+    const bool day = origin.type.is_date();
+    const auto constant = FoldConstant(st_.session, day ? AsDate(origin) : origin.expr, day ? Type(Type::Date32) : origin.type);
+    if (!constant || ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
+    constexpr __int128 kNanos = 1'000'000'000, kDayNanos = 86'400 * kNanos;
+    const auto at = detail::ExprAccess::Get(*constant).value * (day ? kDayNanos : kNanos / detail::TicksPerSecond(origin.type.unit()));
+    const auto width = ReadInterval(ast_.args[0], fn_);
+    const __int128 length = (width.days * kDay + width.micros) * 1000;
+    IntervalValue offset;
+    int64_t nanos = 0;
+    if (width.months > 0) {
+      const auto date = detail::GregorianDate(static_cast<int64_t>((at - Modulo(at, kDayNanos)) / kDayNanos));
+      offset.months = Modulo(__int128{date.year} * 12 + date.month - 1 - 24000, width.months);
+      v.expr = v.expr.DateTrunc("month");  // So that no day is cut off where a month is shorter.
+    } else if (length > 0) {
+      const auto shift = Modulo(at - detail::DaysFromCivil(int64_t{2000}, 1, 3) * kDayNanos, length);
+      offset.micros = shift / 1000;
+      nanos = static_cast<int64_t>(shift % 1000);
+      if (nanos && (v.type.is_date() || v.type.unit() != TimeUnit::Nano))
+        Fail(pos, "time_bucket with an origin in nanoseconds requires a timestamp in nanoseconds, got " + v.type.ToString(), ErrorCode::NotImplemented);
+    }
+    return BucketWithOffset(std::move(v), width, offset, nanos);
+  }
+
+  static __int128 Modulo(__int128 value, __int128 by) { return (value % by + by) % by; }
   static constexpr int64_t kDay = 86'400'000'000;
 
   PlannerState& st_;
