@@ -233,24 +233,10 @@ void LocalFlushChecksRowTextLimit() {
   const auto wide_batch = utf8_batch({"aaaaaaaaaa"}, {"bbbbbbbbbb"});
   const auto promote_batch = utf8_batch({"k0", "k1", "k2"}, {"v", "v", "v"});
 
-  struct LimitGuard {
-    uint32_t saved_text = DistinctState::max_row_text;
-    size_t saved_threshold = DistinctState::partition_threshold;
-    LimitGuard(uint32_t limit, size_t threshold) {
-      DistinctState::max_row_text = limit;
-      DistinctState::partition_threshold = threshold;
-    }
-    ~LimitGuard() {
-      DistinctState::max_row_text = saved_text;
-      DistinctState::partition_threshold = saved_threshold;
-    }
-  };
-
   const auto run_flush = [&](uint32_t limit) {
-    LimitGuard guard(limit, 2);
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
-    DistinctState state(&resource, budget, *plan, operands, 2, 4);
+    DistinctState state(&resource, budget, *plan, operands, 2, 4, ThreadCacheBytes(), limit, 2);
     KernelScratch scratch(&resource);
     state.CountInput(0, wide_batch.num_rows());
     state.IngestBatch(0, scratch, Columns(wide_batch), 0, wide_batch.num_rows(), {});

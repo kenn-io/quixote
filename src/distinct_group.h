@@ -179,7 +179,6 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  inline static thread_local size_t partition_threshold = kPartitionThreshold;
   // A context adds the rows of a partition to its table once so many wait there. With more partitions than usual, that is
   // as many as the table has values, up to the most. The smaller the tables, the more often one is loaded again, and a
   // pass has to be worth that. But if a table stays small because values repeat, more waiting rows only fill the cache.
@@ -198,9 +197,7 @@ class DistinctState {
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   // Maximum total text bytes per distinct row in a staged chunk (StrRef uses uint32_t offsets).
-  // Tests lower max_row_text on the calling thread to exercise the limit without 4 GiB inputs.
   static constexpr uint32_t kMaxRowText = UINT32_MAX;
-  inline static thread_local uint32_t max_row_text = kMaxRowText;
 
   enum class LaneKind : uint8_t { Fixed64, Text, WideDecimal128 };
 
@@ -219,7 +216,8 @@ class DistinctState {
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
-                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes());
+                size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes(),
+                uint32_t max_row_text = kMaxRowText, size_t partition_threshold = kPartitionThreshold);
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;
@@ -445,6 +443,8 @@ class DistinctState {
   size_t contexts_;
   uint64_t input_rows_;
   size_t cache_bytes_;
+  uint32_t max_row_text_;
+  size_t partition_threshold_;
   size_t key_count_;
   std::vector<LaneKind> key_kinds_;
   size_t key_text_count_ = 0;
