@@ -3304,6 +3304,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   };
   std::vector<GroupingCallBinding> grouping_calls;
   if (has_agg) {
+    // A column that is written twice is one key. A subquery that reads it could not tell two of one name apart.
+    if (!has_grouping_sets) {
+      std::set<std::string> seen;
+      std::erase_if(resolved_group_by, [&](const ExprAst& key) {
+        const auto* column = GroupKeyColumn(rel, key);
+        return column && !seen.insert(column->physical).second;
+      });
+    }
     // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
     // with the rewritten key so post-aggregate matching still finds them.

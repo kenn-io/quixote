@@ -1,0 +1,61 @@
+# A column that stands twice in GROUP BY is one key, also for a subquery that reads it. DuckDB agrees with all of them.
+statement ok
+CREATE TABLE t (d INTEGER, x INTEGER)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (1, 20), (2, 30), (NULL, 40)
+
+statement ok
+CREATE TABLE s (k INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO s VALUES (1, 100), (2, 200), (2, 300)
+
+query
+SELECT (SELECT max(v) FROM s WHERE s.k = q.d) AS m, sum(x)::BIGINT AS total FROM t q GROUP BY q.d, q.d ORDER BY total, m
+----
+m int32  total int64
+100      30
+300      30
+NULL     40
+
+query
+SELECT q.d, (SELECT max(v) FROM s WHERE s.k = q.d) AS m, count(*) AS n FROM t q GROUP BY 1, d, q.d ORDER BY n, m
+----
+d int32  m int32  n int64
+2        300      1
+NULL     NULL     1
+1        100      2
+
+query
+SELECT d FROM t q GROUP BY d, q.d HAVING EXISTS (SELECT 1 FROM s WHERE s.k = q.d) ORDER BY (SELECT min(v) FROM s WHERE s.k = q.d) DESC
+----
+d int32
+2
+1
+
+# Beside other keys, computed ones, and the same column of another table.
+query
+SELECT a.d, b.d AS other, (SELECT count(*) FROM s WHERE s.k = a.d OR s.k = b.d) AS n FROM t a JOIN t b ON a.x + 20 = b.x GROUP BY a.d, b.d, a.d, a.d + 1, a.d + 1, b.d ORDER BY ALL
+----
+d int32  other int32  n int64
+1        2            3
+1        NULL         1
+
+query
+SELECT d, d AS again, (x % 20)::BIGINT AS r, count(*) AS n FROM t GROUP BY d, x % 20, d, x % 20 ORDER BY ALL
+----
+d int32  again int32  r int64  n int64
+1        1            0        1
+1        1            10       1
+2        2            10       1
+NULL     NULL         0        1
+
+query
+SELECT (SELECT max(v) FROM s WHERE s.k = q.d) AS m, count(*) AS n, grouping(q.d) AS g FROM t q GROUP BY GROUPING SETS ((q.d, q.d), ()) ORDER BY ALL
+----
+m int32  n int64  g int64
+100      2        0
+300      1        0
+NULL     1        0
+NULL     4        1
