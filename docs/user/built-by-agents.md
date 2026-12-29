@@ -15,8 +15,8 @@ pass every check and an automated review.
 The repository supplies the rules and the verification harness:
 
 - `AGENTS.md` (and `CLAUDE.md`) requires a failing test before each fix, a
-  DuckDB reference check for every benchmark query, and a quiet-machine
-  measurement for every speed claim.
+  DuckDB reference check for every benchmark query, and a quiet
+  machine for every comparison with other engines.
 - `cmake --preset dev` builds fast incremental C++20 binaries with `ccache` and
   `mold`, and `ctest` plus `pytest` verify native, sanitizer, and Python paths.
 - `benchmarks/tpch/profile.py` exports Perfetto timelines and diffs operator

@@ -26,7 +26,7 @@ and time series that catches their mistakes before it reads a row.
 </p>
 
 <p class="qx-speed-line" markdown>
-On TPC-H, Quixote has the lowest total of the engines we measured, on all three machines. DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on our 64-core server, in warm sessions. [How we measure](benchmarks.md)
+On TPC-H, Quixote has the lowest total of the engines we measured, on all three machines. With 64 threads on our server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on ordinary (V1) Parquet files, in warm sessions. [How we measure](benchmarks.md)
 </p>
 
 <div class="qx-hero-controls" markdown>
@@ -206,8 +206,8 @@ See runnable examples for SQL, Python, ADBC, and C++ in the [Quickstart](quickst
 
 Sancho is a query language for agents that handles relational queries and time
 series on the same sessions and tables as SQL. Before reading a row, Quixote
-checks column names, types, missing values, and time rules so no row can use
-data that was not known yet.
+checks column names, types, missing values, and time rules. No row can use data
+that was not known yet, unless the program marks the column with `hindsight`.
 
 <div class="qx-loop" markdown>
 
@@ -359,8 +359,9 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 
 ### Not yet
 
-- Unions
+- Unions, and sessions
 - Joins that return several matches for one row
+- `median`, quantiles, and distinct counts inside a function
 - User-defined functions
 
 </div>
@@ -380,12 +381,13 @@ and [Sancho reference](sancho/reference.md).
 ## Speed
 
 Warm-session totals for the 22 queries of TPC-H SF 100 and the 43 queries of
-ClickBench on 64 threads of an AMD EPYC 7763, reading Parquet V1 and V2 files
-from memory with every answer checked. On TPC-H, Quixote SQL has the lowest
-total on all three machines we measured. On ClickBench, who is ahead depends on
-the machine and the number of threads: ClickHouse leads on this server at 16
-threads and fewer and on a laptop, and in first runs on the server the two are
-about even.
+ClickBench, measured with Quixote 0.6.0 on 64 threads of an AMD EPYC 7763. All
+engines read the same Parquet V1 and V2 files from memory, and every answer is
+checked. On TPC-H, Quixote SQL has the lowest total on all three machines we
+measured. On ClickBench, who is ahead depends on the machine and the number of
+threads: Quixote on this server with 64 threads, as the chart shows, and
+ClickHouse on the same server at 16 threads and fewer and on a laptop. In first
+runs on the server the two are about even.
 
 <div class="qx-chart" markdown>
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
@@ -412,7 +414,9 @@ By default, Python and ADBC use 80% of the machine's or container's memory,
 with a quarter per query, and you can set explicit bounds per runtime, session,
 or query. With a [spill directory](python.md#disk-spilling), sorts, Grace hash
 joins, grouped aggregates, and set operations write temporary runs to disk when
-the budget is used up.
+the budget is used up. Without one, such a query fails. The budget does not
+cover Arrow data that you pass in or results that you hold
+([details](semantics.md#memory-budgets)).
 
 </div>
 
@@ -432,8 +436,8 @@ libraries without linking `libarrow` or `libparquet`.
 
 Reads Parquet V1 and V2 files with row-group statistics, page indexes,
 dictionary filtering, and runtime join filters. Writes Zstd, Snappy, LZ4, and
-Gzip, and also reads Brotli. Optional [Vortex support](vortex.md) is available
-in Python and C++.
+Gzip, and also reads Brotli. If you build Quixote from source with the Vortex
+component, it also reads and writes [Vortex files](vortex.md).
 
 </div>
 
@@ -441,9 +445,11 @@ in Python and C++.
 
 ### Platforms
 
-Release `0.7.0` ships Python wheels for CPython 3.11 through 3.15 on Linux
-(x86-64 and ARM), Apple Silicon macOS 15+, and Windows x86-64, standalone C++20
-SDKs for Linux and macOS, and a standalone ADBC driver through `dbc`.
+Release `0.7.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
+installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
+release later than PyPI. The C++20 SDK for Linux and macOS is
+[built from source](installation.md#c20-sdk).
 
 </div>
 
