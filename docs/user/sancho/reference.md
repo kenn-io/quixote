@@ -61,7 +61,8 @@ is rounded or converted from text.
 | `text` | VARCHAR | `string` |
 | `instant` | TIMESTAMP with a time zone, of any unit and in any zone | `timestamp[ns, tz=UTC]` |
 
-- **A BIGINT is an `int`.** For arithmetic write `float(size)`.
+- **A BIGINT is an `int`.** Beside a `float` it can be used as it is, as in `price * size`. Between
+  two ints, write `float(size)`.
 - **A DECIMAL, a DATE or a TIMESTAMP without a zone fits no type yet.** Make a view first:
   `CAST(price AS DOUBLE)`, and
   `CAST(ts AS TIMESTAMP WITH TIME ZONE)`, which reads the time as UTC.
@@ -152,7 +153,8 @@ A table can look into its own source:
   one minute earlier, is not supported yet.
 - **`T`** is an input with a `series` and a `time`. The current table needs a time as well.
 - **`k`** is a value with the type of the series, often the column of the same name. If `T` has
-  several series, write all of them in their order: `last(quotes of (sym, venue) through ts)`.
+  several series, write all of them in their order: `last(quotes of (sym, venue) through ts)`. A
+  fixed value is fine too: `last(quotes of (sym, "NYSE") through ts)`.
 - **A column of the row** always has a type with `?`, because there may be no such row.
 - If `k` is missing, nothing is found. `k` and the series of `T` cannot both have a `?` yet.
 
@@ -282,7 +284,9 @@ session.execute("CREATE VIEW hourly AS SELECT sym, date_trunc('hour', ts) AS hou
 session.execute("CREATE VIEW means AS SELECT sym, avg(price) AS mean_price FROM trades GROUP BY sym")
 ```
 
-The program then has `input large`, and so on. For the other direction, such as sorting,
+The program then has `input large`, and so on. Two other questions need a view today: the last
+row of each series, and a value of the whole group beside each row, such as the largest price of
+the symbol. For the other direction, such as sorting,
 `session.register("result", session.sancho(program))` lets SQL read the result.
 
 ## Grammar
