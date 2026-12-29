@@ -1,0 +1,183 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:03+00', 20.0::DOUBLE, 5::BIGINT, 'x'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.5, 1, 'y'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 11.0, NULL, 'x')) AS t(sym, ts, price, size, venue)
+
+# `keep all` keeps every column that the table does not define itself, and stands for them where it is written.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  first = price
+  keep all
+  half = price * 0.5
+----
+sym utf8  ts timestamp(ns, UTC)   first float64  price float64  size int64?  venue utf8  half float64
+A         2026-01-05 14:30:00+00  10.5           10.5           1            y           5.25
+A         2026-01-05 14:30:02+00  11.0           11.0           NULL         x           5.5
+B         2026-01-05 14:30:03+00  20.0           20.0           5            x           10.0
+
+# Whether the new price stands above or below, there is one price. In its own equation the name means the old one.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  keep all
+  price = price * 2.0
+  more  = price + 1.0
+----
+sym utf8  ts timestamp(ns, UTC)   size int64?  venue utf8  price float64  more float64
+A         2026-01-05 14:30:00+00  1            y           21.0           22.0
+A         2026-01-05 14:30:02+00  NULL         x           22.0           23.0
+B         2026-01-05 14:30:03+00  5            x           40.0           41.0
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  price = price * 2.0
+  keep all
+----
+sym utf8  ts timestamp(ns, UTC)   price float64  size int64?  venue utf8
+A         2026-01-05 14:30:00+00  21.0           1            y
+A         2026-01-05 14:30:02+00  22.0           NULL         x
+B         2026-01-05 14:30:03+00  40.0           5            x
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  keep all except size, venue
+----
+sym utf8  ts timestamp(ns, UTC)   price float64
+A         2026-01-05 14:30:00+00  10.5
+A         2026-01-05 14:30:02+00  11.0
+B         2026-01-05 14:30:03+00  20.0
+
+# A column that is left out can be used, and its name is free.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  let price = price * 2.0
+  keep all except price, venue
+  venue = price
+----
+sym utf8  ts timestamp(ns, UTC)   size int64?  venue float64
+A         2026-01-05 14:30:00+00  1            21.0
+A         2026-01-05 14:30:02+00  NULL         22.0
+B         2026-01-05 14:30:03+00  5            40.0
+
+# A key of the source stays, and so do the columns of a table of groups.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table venues: each group of trades by venue
+  trades = count()
+  high   = max(price)
+
+table result: each row of venues
+  keep all except high
+----
+venue utf8  trades int64
+x           2
+y           1
+
+# With a `let` of the same name, a column would be missing in the result, and nobody would see it.
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  keep all
+  let price = price * 2.0
+----
+line 7, column 7: `keep all` would leave out the column 'price' of 'trades', because this `let` has its name
+    choose another name, or write `keep all except price`
+
+# A column that is named and defined is there twice.
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  keep price
+  price = price * 2.0
+----
+line 7, column 3: 'price' is already a column of this table
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  price = price * 2.0
+  keep price
+----
+line 7, column 8: 'price' is already defined in this table
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  keep all except prise
+----
+line 6, column 19: there is no 'prise' here
+    trades has sym, price
+
+program error Invalid
+input trades
+  series sym : text
+  price : float
+
+table result: each row of trades
+  keep all except sym
+----
+line 6, column 19: 'sym' has a role in 'trades', so it is always kept
+    a table has the key, the series and the time of its source
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each group of trades by sym
+  keep all
+----
+line 6, column 3: `keep` is for a table of rows

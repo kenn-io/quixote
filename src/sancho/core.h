@@ -65,8 +65,9 @@ struct TableCore {
   std::string name;
   Place place;
   std::vector<Column> columns = {};
-  // Places in `columns`. Rows of one series stand in one line, in the order of `time`. The key of a group table is `keys`.
-  std::vector<std::size_t> series = {}, keys = {};
+  // Places in `columns`. No two rows have the same `keys`; of an input nobody has checked that. Rows of one series stand in
+  // one line, in the order of `time`. Those of one time are in the order of `ties`, and else as in the source.
+  std::vector<std::size_t> keys = {}, series = {}, ties = {};
   std::optional<std::size_t> time = {};
   bool clock = false;  // Whether a row is known at its `time`. Without it, `time` is only an order.
   std::size_t source = 0;  // The place of a table above.

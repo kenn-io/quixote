@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -45,8 +46,8 @@ void Walk(const Value& value, const F& visit) {
 std::vector<std::size_t> OrderOf(const TableCore& table) {
   auto order = table.series;
   if (table.time) order.push_back(*table.time);
-  for (const auto key : table.keys)
-    if (std::ranges::find(order, key) == order.end()) order.push_back(key);
+  for (const auto column : table.ties)
+    if (std::ranges::find(order, column) == order.end()) order.push_back(column);
   return order;
 }
 
@@ -134,14 +135,20 @@ class Planner {
     return columns;
   }
 
-  // Whether each value of the type has one in the type of the input.
+  // What to write for a column of the type `type`, which does not fit.
+  static std::string OtherType(const quixote::Type& type, const Column& column) {
+    if (column.type.kind == Kind::Float && type.integer_bits())
+      return "not every number of 64 bits is a float: write `" + column.name + " : int`, and `float(" + column.name + ")` where a float is needed";
+    if (column.type.kind == Kind::Float && type.id() == TypeId::Decimal128) return "not every decimal is a float; in SQL, a view with `CAST(" + column.name + " AS DOUBLE)` rounds it";
+    return {};
+  }
+
+  // Whether each value of the type has the same value in the type of the input. Nothing is rounded.
   static bool Fits(const quixote::Type& type, const Column& column, const std::string& shown) {
     switch (column.type.kind) {
       case Kind::Bool: return type == quixote::Type::Boolean;
-      case Kind::Int:
-        if (type == quixote::Type::UInt64) NotYet(column.place, "an int from the " + type.ToString() + " " + shown);
-        return type.integer_bits() != 0;
-      case Kind::Float: return type.is_floating() || type.integer_bits();
+      case Kind::Int: return type.integer_bits() != 0;
+      case Kind::Float: return type.is_floating() || (type.integer_bits() && type.integer_bits() <= 32);
       case Kind::Text: return type.is_text();
       case Kind::Instant:
         if (type.id() != TypeId::Timestamp) return false;
@@ -175,12 +182,15 @@ class Planner {
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       if (at->unreadable) Refuse(column.place, *at->unreadable, {}, ErrorCode::NotImplemented);
       if (!Fits(at->type, column, shown))
-        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), {}, ErrorCode::Type);
+        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;
       auto value = Col(at->physical);
       if (at->nullable && !column.type.optional)
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
                                                                              column.name == TimeName(input) ? "" : "write `" + Name(column.type.kind) + "?`")));
+      if (column.type.kind == Kind::Int && at->type == quixote::Type::UInt64)
+        checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
+                                                    Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
       if (at->type != TypeOf(column.type.kind)) value = value.Cast(TypeOf(column.type.kind));
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));

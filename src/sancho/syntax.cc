@@ -408,19 +408,36 @@ TypeName ParseType(Parser& in) {
 
 void ParseInputLine(Parser& in, Input& input) {
   const auto start = in.place();
-  auto role = Role::None;
+  constexpr std::array<std::pair<std::string_view, Role>, 3> roles{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
+  const auto role = std::ranges::find_if(roles, [&](const auto& r) { return in.Sees(r.first); });
+  const auto find = [&](const std::string& name) { return std::ranges::find(input.columns, name, &InputColumn::name); };
   // A word of the language is a name here if a colon follows.
-  if (!in.Sees(":", 1)) {
-    if (in.Take("series")) role = Role::Series;
-    else if (in.Take("time")) role = Role::Time;
-    else if (in.Sees("key") || in.Sees("order") || in.Sees("known") || in.Sees("define") || in.Sees("measure"))
-      NotYet(start, "`" + std::string(in.token().text) + "` in an input");
+  const bool has_role = role != roles.end() && !in.Sees(":", 1);
+  if (has_role) {
+    const std::string word(role->first);
+    in.Take(word);
+    if (in.SeesName(1) && (in.Sees("order") || std::ranges::any_of(roles, [&](const auto& r) { return in.Sees(r.first); })))
+      Refuse(in.place(), "a line gives one role", "write the second one on a line of its own below, such as `" + std::string(in.token().text) + " " +
+                                                       std::string(in.token(1).text) + "`");
+    // Without a type it is about columns above.
+    if (!in.Sees(":", 1)) {
+      for (const auto& [name, place] : in.Names("a column")) {
+        const auto column = find(name);
+        if (in.Sees(":")) Refuse(in.place(), "a line with a type is about one column", "give the columns their types first, and then write `" + word + " " + name + ", …`");
+        if (column == input.columns.end())
+          Refuse(place, "there is no column '" + name + "' above", "write its type, as in `" + word + " " + name + " : text`, or the line below the column");
+        input.roles.push_back({role->second, static_cast<std::size_t>(column - input.columns.begin()), place});
+      }
+      return;
+    }
+  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("known") || in.Sees("define") || in.Sees("measure"))) {
+    NotYet(start, "`" + std::string(in.token().text) + "` in an input");
   }
   auto [name, place] = in.Name("a column");
-  if (std::ranges::any_of(input.columns, [&](const auto& c) { return c.name == name; }))
-    Refuse(place, "the column '" + name + "' is defined twice");
+  if (find(name) != input.columns.end()) Refuse(place, "the column '" + name + "' is defined twice");
   in.Need(":", "a column of an input has a type, such as `price : float`");
-  input.columns.push_back({name, place, ParseType(in), role});
+  if (has_role) input.roles.push_back({role->second, input.columns.size(), place});
+  input.columns.push_back({name, place, ParseType(in)});
   if (in.Sees("down")) NotYet(in.place(), "`down`");
 }
 
@@ -436,8 +453,9 @@ void ParseTableLine(Parser& in, Table& table) {
     line.value = in.Expression();
   } else if (plain && in.Take("keep")) {
     line.kind = Line::Kind::Keep;
-    if (in.Sees("all") || in.Sees("only")) NotYet(start, "`keep " + std::string(in.token().text) + "`");
-    line.kept = in.Names("a column");
+    if (in.Sees("only")) NotYet(start, "`keep only`");
+    line.all = in.Take("all");
+    if (!line.all || in.Take("except")) line.names = in.Names("a column");
   } else {
     constexpr std::array<std::string_view, 12> later{"where", "having", "sort", "first", "known", "expect", "hindsight", "define", "measure", "key", "series", "order"};
     if (plain && (OneOf(in.token().text, later) || (in.Sees("time") && in.SeesName(1)))) NotYet(start, "a line with `" + std::string(in.token().text) + "`");

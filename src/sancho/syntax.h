@@ -47,7 +47,7 @@ struct Node {
   uint32_t depth = 1;
 };
 
-enum class Role : uint8_t { None, Series, Time };
+enum class Role : uint8_t { Key, Series, Time };
 
 struct TypeName {
   std::string name;
@@ -59,13 +59,20 @@ struct InputColumn {
   std::string name;
   Place place;
   TypeName type;
-  Role role = Role::None;
+};
+
+// Of the column in this place. A column can have several.
+struct ColumnRole {
+  Role role;
+  std::size_t column;
+  Place place;
 };
 
 struct Input {
   std::string name;
   Place place;
   std::vector<InputColumn> columns = {};
+  std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
 };
 
 struct Line {
@@ -73,8 +80,9 @@ struct Line {
   Kind kind;
   Place place;
   std::string name = {};
-  NodePtr value = {};                                   // Not for Keep.
-  std::vector<std::pair<std::string, Place>> kept = {};  // For Keep.
+  NodePtr value = {};  // Not for Keep.
+  bool all = false;    // For Keep: all but `names`, and not just these.
+  std::vector<std::pair<std::string, Place>> names = {};
 };
 
 struct Table {

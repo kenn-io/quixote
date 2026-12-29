@@ -73,11 +73,183 @@ table result: each row of data
 line 2, column 3: data.local is a timestamp(us), which names no moment without its time zone
     give it one in the data; in SQL, `ts AT TIME ZONE 'UTC'`
 
-program error NotImplemented
-input data
-  huge : int
+# A whole number has the same value as an int, whatever its size and sign. Above the largest one it is an error of its row.
+statement ok
+CREATE TABLE wide AS SELECT 255::UTINYINT AS a, (-128)::TINYINT AS b, 65535::USMALLINT AS c, 4294967295::UINTEGER AS d, 9223372036854775807::UBIGINT AS e, 1.5::DECIMAL(5, 2) AS f, NULL::UBIGINT AS g
 
-table result: each row of data
-  keep huge
+program
+input wide
+  a : int
+  b : int
+  c : int
+  d : int
+  e : int
+  g : int?
+
+table result: each row of wide
+  keep all
 ----
-line 2, column 3: an int from the uint64 data.huge is not supported yet
+a int64  b int64  c int64  d int64     e int64              g int64?
+255      -128     65535    4294967295  9223372036854775807  NULL
+
+statement ok
+CREATE TABLE larger AS SELECT * FROM (VALUES (1::UBIGINT, 'a'), (9223372036854775808::UBIGINT, 'b')) AS t(x, s)
+
+program error Invalid
+input larger
+  x : int
+  s : text
+
+table result: each row of larger
+  keep x
+----
+line 2, column 3: a value of larger.x does not fit an int
+    the largest one is 9223372036854775807
+
+# Nobody asks for that column here, so it is not read.
+program
+input larger
+  x : int
+  s : text
+
+table result: each row of larger
+  keep s
+----
+s utf8
+a
+b
+
+# Every number of 32 bits is a float. One of 64 bits can be none, and the way to round it stands in the program.
+program
+input wide
+  a : float
+  b : float
+  c : float
+  d : float
+
+table result: each row of wide
+  keep all
+----
+a float64  b float64  c float64  d float64
+255.0      -128.0     65535.0    4294967295.0
+
+program error Type
+input wide
+  e : float
+
+table result: each row of wide
+  keep e
+----
+line 2, column 3: wide.e is a uint64 in the data, which is no float
+    not every number of 64 bits is a float: write `e : int`, and `float(e)` where a float is needed
+
+program error Type
+input wide
+  f : float
+
+table result: each row of wide
+  keep f
+----
+line 2, column 3: wide.f is a decimal128(5, 2) in the data, which is no float
+    not every decimal is a float; in SQL, a view with `CAST(f AS DOUBLE)` rounds it
+
+# A moment that does not fit into nanoseconds, before 1678 or after 2262.
+statement ok
+CREATE TABLE late AS SELECT TIMESTAMPTZ '2300-01-01 00:00:00+00' AS ts
+
+program error Invalid
+input late
+  ts : instant
+
+table result: each row of late
+  keep ts
+----
+does not fit
+
+# A role can stand on a line of its own, below the types. A column can be a series and a part of the key.
+statement ok
+CREATE TABLE daily AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-06 21:00:00+00', 20.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-06 21:00:00+00', 11.0), ('A', TIMESTAMPTZ '2026-01-05 21:00:00+00', 10.0)) AS t(sym, day, close)
+
+program
+input daily
+  close : float
+  sym : text
+  day : instant
+  series sym
+  time day
+  key sym, day
+
+table result: each row of daily
+  twice = close * 2.0
+----
+sym utf8  day timestamp(ns, UTC)   twice float64
+A         2026-01-05 21:00:00+00  20.0
+A         2026-01-06 21:00:00+00  22.0
+B         2026-01-06 21:00:00+00  40.0
+
+# A key alone puts nothing in order: the rows stay as they stand in the table.
+program
+input daily
+  key day : instant
+  key sym : text
+  close : float
+
+table result: each row of daily
+  keep close
+----
+day timestamp(ns, UTC)   sym utf8  close float64
+2026-01-06 21:00:00+00  B         20.0
+2026-01-06 21:00:00+00  A         11.0
+2026-01-05 21:00:00+00  A         10.0
+
+program error Invalid
+input daily
+  series key sym : text
+----
+line 2, column 10: a line gives one role
+    write the second one on a line of its own below, such as `key sym`
+
+program error Invalid
+input daily
+  key sym, day : instant
+----
+line 2, column 16: a line with a type is about one column
+    give the columns their types first, and then write `key sym, …`
+
+program error Invalid
+input daily
+  sym : text
+  key sym, date
+----
+line 3, column 12: there is no column 'date' above
+    write its type, as in `key date : text`, or the line below the column
+
+program error Invalid
+input daily
+  sym : text?
+  key sym
+
+table result: each row of daily
+----
+line 2, column 9: a part of a key cannot be missing
+    write the type without `?`
+
+program error Invalid
+input daily
+  key sym : text
+  key sym
+
+table result: each row of daily
+----
+line 3, column 7: 'sym' is already a part of the key
+
+program error Invalid
+input daily
+  day : instant
+  series day
+  time day
+
+table result: each row of daily
+----
+line 4, column 8: 'day' is both a series and the time

@@ -319,7 +319,7 @@ def difference(engine, test):
         if "program" in test:
             table = engine.program(test["sql"])
             names, rows = rows_of(table)
-            names = [name + "?" * field.nullable for name, field in zip(names, table.schema)]
+            names = [(name, type_ + "?" * field.nullable) for (name, type_), field in zip(names, table.schema)]
         elif "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
         else:

@@ -113,3 +113,62 @@ table result: each row of numbers
   y = i + 1
 ----
 line 5, column 9: arithmetic without a float is not supported yet
+
+# `float` rounds an int to the nearest one. What is missing stays missing.
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740993::BIGINT, 1.5::DOUBLE), (NULL, 2.5), (-3, -0.5)) AS t(i, x)
+
+program
+input large
+  i : int?
+  x : float
+
+table result: each row of large
+  f    = float(i)
+  same = float(x)
+  sum  = float(i) + float(2) + float(0.5)
+----
+f float64?          same float64  sum float64?
+9007199254740992.0  1.5           9007199254740994.0
+NULL                2.5           NULL
+-3.0                -0.5          -0.5
+
+program
+input large
+  i : int?
+  x : float
+
+table result: one group of large
+  most = max(float(i))
+  same = float(max(i))
+  rows = float(count())
+----
+most float64?       same float64?       rows float64
+9007199254740992.0  9007199254740992.0  3.0
+
+program error Invalid
+input large
+  x : float
+
+table result: each row of large
+  y = float(x, x)
+----
+line 5, column 7: `float` takes one value
+
+program error Invalid
+input large
+  x : float
+
+table result: each row of large
+  y = float(true)
+----
+line 5, column 7: `float` is for numbers, and this is bool
+
+program error NotImplemented
+input large
+  x : float
+
+table result: each row of large
+  y = float("1.5")
+----
+line 5, column 7: `float` of a text is not supported yet
