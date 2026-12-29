@@ -644,6 +644,8 @@ class TableChecker {
       if (!Number(kind))
         Refuse(node.place, "`" + node.text + "` is for numbers, and one side is " + Name(kind), kind == Kind::Text ? "texts are joined by `concat(a, b)`" : "");
     }
+    if (node.text == "^")
+      return Make({.op = Op::Power, .type = {Kind::Float, true}, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});
     const bool divides = node.text == "/";
     const auto any = [&](Kind kind) { return left->type.kind == kind || right->type.kind == kind; };
     const bool nonzero = right->op == Op::Literal && NearestFloat(right->text) != 0;

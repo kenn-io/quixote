@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <string>
@@ -81,30 +82,46 @@ Expr PlanInt(const Value& value, std::vector<Expr> x) {
 
 ValuePtr CheckDecimal(Called call) {
   auto& value = call.arguments[0];
-  if (value->type.kind == Kind::Text) NotYet(call.place, "`decimal` of a text");
-  NeedNumber(call, 0);
+  const bool of_text = value->type.kind == Kind::Text;
+  if (!of_text) NeedNumber(call, 0);
   const auto precision = Constant(call, 1, "how many digits a decimal has"), scale = Constant(call, 2, "how many digits stand after the point");
   if (precision < 1 || precision > 38) Refuse(call.places[1], "a decimal has 1 to 38 digits");
   if (scale < 0 || scale > precision) Refuse(call.places[2], "a decimal of " + std::to_string(precision) + " digits has 0 to " + std::to_string(precision) + " of them after the point");
-  const Type type{Kind::Decimal, false, static_cast<int>(precision), static_cast<int>(scale)};
-  if (value->type.kind != Kind::Float && value->type.scale <= scale && !Written(*value)) return ToDecimal(std::move(value), type);
+  const Type type{Kind::Decimal, of_text, static_cast<int>(precision), static_cast<int>(scale)};
+  if (!of_text && value->type.kind != Kind::Float && value->type.scale <= scale && !Written(*value)) return ToDecimal(std::move(value), type);
   call.arguments.resize(1);
   return Strict(std::move(call), type);
 }
 Expr PlanDecimal(const Value& value, std::vector<Expr> x) {
   const auto type = DecimalType(value.type);
+  const auto digits = std::to_string(value.type.scale);
+  // As a program writes one, and with no more digits after the point than the type has, but for zeros.
+  if (value.parts[0]->type.kind == Kind::Text) {
+    const std::string behind = value.type.scale ? "[0-9]{1," + digits + "}0*" : "0+";
+    return x[0].RegexpExtract("^-?[0-9][0-9_]*(\\." + behind + ")?$").Replace("_", "").TryCast(type);
+  }
   // A tie is one if the float is just in the middle, and not if the text of the float is.
   if (value.parts[0]->type.kind == Kind::Float) return x[0].Round(value.type.scale).Cast(type);
   if (value.parts[0]->type.scale <= value.type.scale) return x[0].Cast(type);
-  const auto digits = std::to_string(value.type.scale);
   return Checked(Same(x[0], x[0].Trunc(value.type.scale)), "`decimal` would lose digits after the point. Write `round(x, " + digits + ")` first if that is meant", x[0].Cast(type), type);
 }
+
+// A time with nanoseconds, without the zeros at its end, and without the seconds if they are 0.
+Expr Shortest(Expr time) { return time.RegexpReplace("(:00)?\\.0+$|0+$", ""); }
 
 ValuePtr CheckText(Called call) {
   const auto kind = call.arguments[0]->type.kind;
   if (kind == Kind::Text) return std::move(call.arguments[0]);
-  if (kind != Kind::Int && kind != Kind::Decimal && kind != Kind::Bool) NotYet(call.place, "`text` of " + Name(kind));
+  if (kind == Kind::Missing) Refuse(call.places[0], "nothing here says of which type this is", "write a value");
   return Strict(std::move(call), {Kind::Text});
+}
+// Each value as a program writes it.
+Expr PlanText(const Value& value, std::vector<Expr> x) {
+  switch (value.parts[0]->type.kind) {
+    case Kind::Float: return x[0].Add(Lit(0.0)).Cast(quixote::Type::Utf8);  // There is one zero, and it has no minus.
+    case Kind::Instant: return Shortest(x[0].Strftime("%Y-%m-%dT%H:%M:%S.%n")).Concat(LitUtf8("Z"));
+    default: return x[0].Cast(quixote::Type::Utf8);
+  }
 }
 
 // Whole numbers of a number: `floor`, `ceil` and `round`.
@@ -252,13 +269,25 @@ constexpr std::array kTable{
     Function{"sqrt", 1, 1, "sqrt(x)", CheckRoot, [](const Value&, std::vector<Expr> x) { return NotNegative(x[0]).Sqrt(); }},
     Function{"starts_with", 2, 2, "starts_with(name, \"a\")", CheckTexts<Kind::Bool>, [](const Value&, std::vector<Expr> x) { return detail::ExprAccess::FindText(x[0], x[1], detail::TextPlace::Begin); }},
     Function{"substring", 3, 3, "substring(name, 2, 3)", CheckTexts<Kind::Text, 1>, PlanSubstring},
-    Function{"text", 1, 1, "text(x)", CheckText, [](const Value&, std::vector<Expr> x) { return x[0].Cast(quixote::Type::Utf8); }},
+    Function{"text", 1, 1, "text(x)", CheckText, PlanText},
     Function{"trim", 1, 1, "trim(name)", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return x[0].Trim(LitUtf8(std::string(kWhite))); }},
     Function{"upper", 1, 1, "upper(name)", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return x[0].Upper(); }},
 };
 static_assert(std::ranges::is_sorted(kTable, {}, &Function::name));
 static_assert(std::ranges::all_of(kTable, [](const auto& f) { return words::Has(words::kFunctions, f.name); }), "a function is missing in words.h");
 }  // namespace
+
+Expr PlanPower(const Value& value, const Expr& base, const Expr& exponent) {
+  const auto zero = Lit(0.0);
+  if (Written(*value.parts[1])) {
+    const auto number = NearestFloat(value.parts[1]->text);
+    const bool whole = number == std::trunc(number);
+    const auto known = whole ? (number < 0 ? NullIf(base, zero) : base) : number < 0 ? AboveZero(base) : NotNegative(base);
+    return known.Power(exponent);
+  }
+  const auto none = base.Less(zero).And(exponent.NotEqual(exponent.Trunc())).Or(base.Equal(zero).And(exponent.Less(zero)));
+  return IfElse(none, LitNull(quixote::Type::Float64), base.Power(exponent));
+}
 
 const Function* FindFunction(std::string_view name) {
   const auto at = std::ranges::lower_bound(kTable, name, {}, &Function::name);

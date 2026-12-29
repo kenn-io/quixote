@@ -56,7 +56,7 @@ FUNCTIONS = {
     "float": [("abs", ["float"], any), ("least", ["float", "float"], all), ("greatest", ["int", "float"], all), ("sqrt", ["float"], always), ("sqrt", ["int"], always),
               ("mod", ["float", "divisor"], any), ("round", ["float", "digits"], any)],
     "text": [("least", ["text", "text"], all), ("greatest", ["text", "text"], all), ("lower", ["text"], any), ("upper", ["text"], any), ("concat", ["text", "text"], any),
-             ("left", ["text", "int"], any), ("substring", ["text", "int", "int"], any), ("replace", ["text", "text", "text"], any), ("text", ["int"], any), ("text", ["decimal"], any)],
+             ("left", ["text", "int"], any), ("substring", ["text", "int", "int"], any), ("replace", ["text", "text", "text"], any), ("text", ["int"], any), ("text", ["decimal"], any), ("text", ["float"], any), ("text", ["bool"], any), ("text", ["instant"], any)],
     "instant": [("least", ["instant", "instant"], all)],
 }
 WRITTEN_OUT = {"divisor": ["3", "-7", "10"], "digits": ["0", "1", "2"]}

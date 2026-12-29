@@ -493,8 +493,8 @@ class Parser {
       return Finish(std::move(node));
     }
     auto value = Postfix();
-    if (Sees("^")) NotYet(place(), "a power");
-    return value;
+    // Stronger than a minus before it, and from the right: 2 ^ 3 ^ 2 is 2 ^ 9.
+    return Sees("^") ? Operator(std::move(value), &Parser::Unary) : std::move(value);
   }
 
   NodePtr Postfix() {

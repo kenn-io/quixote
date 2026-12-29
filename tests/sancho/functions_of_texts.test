@@ -73,7 +73,7 @@ id int64  greeting utf8?  other utf8?  nothing utf8?  percent boolean?  from_a b
 
 # A number in a text is written as in a program, with a minus or without. Else there is none.
 statement ok
-CREATE TABLE texts AS SELECT * FROM (VALUES (1::BIGINT, '12'), (2, '-1_000'), (3, '2.5'), (4, '1e3'), (5, ' 7'), (6, '+7'), (7, 'nan'), (8, ''), (9, '9223372036854775808')) AS t(id, word)
+CREATE TABLE texts AS SELECT * FROM (VALUES (1::BIGINT, '12'), (2, '-1_000'), (3, '2.5'), (4, '1e3'), (5, ' 7'), (6, '+7'), (7, 'nan'), (8, ''), (9, '9223372036854775808'), (10, '1e999'), (11, '-0.500'), (12, '12.25'), (13, '20.0'), (14, '3.')) AS t(id, word)
 
 program
 input texts
@@ -84,18 +84,24 @@ table result: each row of texts
   keep id
   whole = int(word)
   number = float(word)
-  again = text(word)
+  price = decimal(word, 5, 1)
+  round = decimal(word, 5, 0)
 ----
-id int64  whole int64?  number float64?        again utf8
-1         12            12.0                   12
-2         -1000         -1000.0                -1_000
-3         NULL          2.5                    2.5
-4         NULL          1000.0                 1e3
-5         NULL          NULL                   " 7"
-6         NULL          NULL                   +7
-7         NULL          NULL                   nan
-8         NULL          NULL                   ""
-9         NULL          9.223372036854776e+18  9223372036854775808
+id int64  whole int64?  number float64?        price decimal128(5, 1)?  round decimal128(5, 0)?
+1         12            12.0                   12.0                     12
+2         -1000         -1000.0                -1000.0                  -1000
+3         NULL          2.5                    2.5                      NULL
+4         NULL          1000.0                 NULL                     NULL
+5         NULL          NULL                   NULL                     NULL
+6         NULL          NULL                   NULL                     NULL
+7         NULL          NULL                   NULL                     NULL
+8         NULL          NULL                   NULL                     NULL
+9         NULL          9.223372036854776e+18  NULL                     NULL
+10        NULL          NULL                   NULL                     NULL
+11        NULL          -0.5                   -0.5                     NULL
+12        NULL          12.25                  NULL                     NULL
+13        NULL          20.0                   20.0                     20
+14        NULL          NULL                   NULL                     NULL
 
 program error Invalid
 input people
@@ -125,11 +131,11 @@ table result: each row of people
 line 5, column 7: `substring` takes 3 values
     write for example `substring(name, 2, 3)`
 
-program error NotImplemented
+program error Invalid
 input people
   name : text?
 
 table result: each row of people
-  x = decimal(name, 9, 2)
+  x = decimal(name, 9, "2")
 ----
-`decimal` of a text
+line 5, column 24: `decimal` takes int here, and this is text

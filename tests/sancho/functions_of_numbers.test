@@ -94,6 +94,59 @@ id int64  whole int64?  exact decimal128(19, 2)?  cut decimal128(4, 1)?  words u
 4         123456789     9007199254740993.00       NULL                   9007199254740993 and 1234567.89
 5         NULL          NULL                      1.0                    NULL
 
+# A power is stronger than a minus before it, and counts from the right. It is missing where there is none.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  square = x ^ 2
+  minus  = -2 ^ 2
+  tower  = 2 ^ 3 ^ 2
+  root   = cost ^ 0.5
+  under  = x ^ -1
+  both   = x ^ n
+  less   = 2 ^ -x
+----
+id int64  square float64?  minus float64?  tower float64?  root float64?       under float64?  both float64?  less float64?
+1         6.25             -4.0            512.0           3.5                 0.4             610.3515625    0.1767766952966369
+2         6.25             -4.0            512.0           NULL                -0.4            -0.0016384     5.656854249492381
+3         0.0              -4.0            512.0           0.0                 NULL            1.0            1.0
+4         nan              -4.0            512.0           1111.1111060555554  nan             nan            nan
+5         NULL             -4.0            512.0           NULL                NULL            NULL           NULL
+
+# Each value as a program writes it.
+statement ok
+CREATE TABLE values_of_all AS SELECT * FROM (VALUES
+  (1::BIGINT, 1.5::DOUBLE, true, TIMESTAMPTZ '2026-01-05 14:30:00Z'), (2, 100, false, TIMESTAMPTZ '2026-01-05 14:30:30Z'), (3, 1e300, NULL, TIMESTAMPTZ '2026-01-05 14:30:00.5Z'),
+  (4, -0.00001, true, TIMESTAMPTZ '2026-01-05 00:00:00Z'), (5, '-0.0', true, TIMESTAMPTZ '1969-12-31 23:59:59.000001Z'), (6, 'nan', true, NULL), (7, '-inf', true, NULL)) AS t(id, x, yes, moment)
+
+program
+input values_of_all
+  key id : int
+  x : float
+  yes : bool?
+  moment : instant?
+
+table result: each row of values_of_all
+  keep id
+  a = text(x)
+  b = text(yes)
+  c = text(moment)
+----
+id int64  a utf8  b utf8?  c utf8?
+1         1.5     true     2026-01-05T14:30Z
+2         100.0   false    2026-01-05T14:30:30Z
+3         1e+300  NULL     2026-01-05T14:30:00.5Z
+4         -1e-05  true     2026-01-05T00:00Z
+5         0.0     true     1969-12-31T23:59:59.000001Z
+6         nan     true     NULL
+7         -inf    true     NULL
+
 # A result that can be missing is one whose arguments can, or that has no value for some of them.
 program
 input numbers

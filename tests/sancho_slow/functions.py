@@ -70,7 +70,7 @@ def to_int(x, kind: Type):
 
 def to_decimal(x, kind: Type, want: Type):
     if kind.name == "text":
-        n = number_in(x)
+        n = None if "e" in x.lower() else number_in(x)  # With an exponent it is a float.
         return n if n is not None and (n * 10**want.scale).denominator == 1 and abs(n) * 10**want.scale < 10**want.precision else None
     if isinstance(x, float):
         if not math.isfinite(x):
@@ -86,7 +86,7 @@ def number_in(x: str) -> Fraction | None:
 
 def float_in(x: str) -> float | None:
     n = number_in(x)
-    return None if n is None else to_float(n)
+    return None if n is None or math.isinf(to_float(n)) else to_float(n)  # `1e999` is no number of a program either.
 
 
 def written(x, kind: Type) -> str:
@@ -110,21 +110,13 @@ def written(x, kind: Type) -> str:
     if kind.name == "duration":
         for unit, size in (("h", 3600 * 10**9), ("min", 60 * 10**9), ("s", 10**9), ("ms", 10**6), ("us", 10**3), ("ns", 1)):
             if x % size == 0:
-                return f"{x // size} {unit}"
+                return f"{x // size} {unit}" if x else "0 s"
     raise ProgramFails(f"a {kind} has no text")
 
 
 def shortest(x: float) -> str:
-    """A float literal has an exponent (10.1), with the fewest digits that give the value back."""
-    digits, _, exponent = f"{x!r}".partition("e")
-    whole_, _, rest = digits.lstrip("-").partition(".")
-    number = (whole_ + rest).lstrip("0") or "0"
-    power = int(exponent or 0) - len(rest)
-    while len(number) > 1 and number.endswith("0"):
-        number, power = number[:-1], power + 1
-    if number == "0":
-        return "0e0"
-    return "-" * (x < 0) + number[0] + ("." + number[1:] if number[1:] else "") + f"e{power + len(number) - 1}"
+    """The fewest digits that give the value back, as Python and the engine write them: `1.5`, `100.0`, `1e+300`. There is one zero."""
+    return repr(x + 0.0)
 
 
 def clock(time: int) -> str:

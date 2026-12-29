@@ -63,6 +63,7 @@ std::string Show(const ValuePtr& value) {
     case Op::Max: op = "max"; break;
     case Op::Missing: op = "missing"; break;
     case Op::Divide: op = "/"; break;
+    case Op::Power: op = "^"; break;
     case Op::Equal: op = "=="; break;
     case Op::NotEqual: op = "!="; break;
     case Op::Less: op = "<"; break;

@@ -71,7 +71,7 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `step` | `step` | what this step has computed |
 | `found` | `step`, `column` | a column of the row that the lookup has found, and missing without one |
 | `float`, `convert` | `parts` | the number as a float, and an int or a decimal as a decimal with more digits |
-| `minus`, `+`, `-`, `*`, `/` | `parts` | arithmetic on floats, or on ints and decimals. `/` is missing if the divisor is 0 |
+| `minus`, `+`, `-`, `*`, `/`, `^` | `parts` | arithmetic on floats, or on ints and decimals. `/` is missing if the divisor is 0 |
 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `like` | `parts` | of two values of one type |
 | `in` | `parts` | whether the first one equals one of the others |
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
