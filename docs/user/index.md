@@ -22,7 +22,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T16:35:00Z" }
 <p class="qx-lead">
 Quixote runs SQL over Parquet files and Arrow data on one machine, from Python,
 ADBC, or C++. Your agents can also use Sancho, a language for relational queries
-and time series that catches their mistakes before it reads a row.
+and time series that catches many of their mistakes before it reads a row.
 </p>
 
 <p class="qx-speed-line" markdown>
