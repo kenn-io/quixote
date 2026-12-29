@@ -1,19 +1,32 @@
 ---
 type: Guide
 title: "Quixote"
-description: "Query Parquet files and Arrow data on one machine with SQL, or let coding agents query tables and time series with Sancho."
+description: "Query Parquet files and Arrow data on one machine with SQL, or with Sancho, a query language for agents."
 generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T16:35:00Z" }
 ---
 
 <div class="qx-home" markdown>
 
+<nav class="qx-subnav" aria-label="Site sections" markdown>
+[Documentation](quickstart.md)
+[SQL](sql.md)
+[Sancho](sancho/index.md)
+[Benchmarks](benchmarks.md)
+[Changelog](changelog.md)
+</nav>
+
 <section class="qx-hero" markdown>
 
-# SQL for Parquet and Arrow. Sancho for coding agents.
+# SQL for Parquet and Arrow. Sancho for agents.
 
 <p class="qx-lead">
 Quixote queries Parquet files and Arrow data on one machine from Python, ADBC,
-or C++, with SQL and with Sancho, a query language built for coding agents.
+or C++, with SQL or with Sancho, a query language for agents that handles
+relational queries and time series.
+</p>
+
+<p class="qx-speed-line" markdown>
+On TPC-H, Quixote SQL has the lowest total on all three machines we measured; on 64 threads of an AMD EPYC 7763 in a warm session, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on Parquet V1 files ([benchmarks](benchmarks.md)).
 </p>
 
 <div class="qx-hero-controls" markdown>
@@ -37,21 +50,18 @@ or C++, with SQL and with Sancho, a query language built for coding agents.
 <div class="qx-actions" markdown>
 [Quickstart](quickstart.md){ .md-button .md-button--primary }
 [Install](installation.md){ .md-button }
-[SQL guide](sql.md){ .md-button }
-[Sancho guide](sancho/index.md){ .md-button }
+[GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
 </div>
 
-<div class="qx-compare" markdown>
+<div class="qx-grid" markdown>
 
 <div class="qx-pane" markdown>
 
 <div class="qx-pane-head" markdown>
 
 ## SQL
-
-<span class="qx-pane-file">examples/front_page/bars.sql</span>
 
 </div>
 
@@ -71,13 +81,11 @@ or C++, with SQL and with Sancho, a query language built for coding agents.
 
 </div>
 
-<div class="qx-pane qx-pane--sancho" markdown>
+<div class="qx-pane" markdown>
 
 <div class="qx-pane-head" markdown>
 
 ## Sancho
-
-<span class="qx-pane-file">examples/sancho/bars.sancho</span>
 
 </div>
 
@@ -114,15 +122,13 @@ including window functions, CTEs, `MERGE`, and direct Parquet glob scans. The
 optimizer reorders joins from Parquet metadata, prunes columns top-down, and
 pushes predicates into row groups and pages.
 
-<div class="qx-sql-showcase" markdown>
+<div class="qx-grid qx-grid--sql" markdown>
 
 <div class="qx-pane" markdown>
 
 <div class="qx-pane-head" markdown>
 
 ### Parquet SQL
-
-<span class="qx-pane-file">examples/front_page/parquet_orders.sql</span>
 
 </div>
 
@@ -138,8 +144,6 @@ pushes predicates into row groups and pages.
 
 ### Output
 
-<span class="qx-pane-file">examples/front_page/parquet_orders.txt</span>
-
 </div>
 
 <div class="qx-output qx-output--standalone" markdown>
@@ -154,19 +158,20 @@ pushes predicates into row groups and pages.
 
 </div>
 
-<div class="qx-entry-grid" markdown>
+<div class="qx-cols qx-cols--3" markdown>
 
-<div class="qx-entry" markdown>
+<div class="qx-col" markdown>
 
 ### Python
 
-Call `qe.sql(...)` or chain lazy DataFrame methods over PyArrow tables, Polars
-DataFrames, and Parquet files without copying Arrow buffers.
+Call `qe.sql(...)` or chain lazy DataFrame methods over Parquet files, PyArrow
+tables, and Polars DataFrames. Quixote exchanges data through the Arrow C Data
+Interface, sharing memory with PyArrow; Polars converts and copies a few types.
 [Python guide](python.md) · [SQL guide](sql.md)
 
 </div>
 
-<div class="qx-entry" markdown>
+<div class="qx-col" markdown>
 
 ### ADBC
 
@@ -177,7 +182,7 @@ JavaScript/TypeScript, Kotlin, R, Ruby, Rust, and Scala.
 
 </div>
 
-<div class="qx-entry" markdown>
+<div class="qx-col" markdown>
 
 ### C++20
 
@@ -197,37 +202,59 @@ See runnable examples for SQL, Python, ADBC, and C++ in the [Quickstart](quickst
 
 <section class="qx-section" markdown>
 
-## Sancho for coding agents
+## Sancho for agents
 
-Sancho is a query language for tables and time series that runs alongside SQL
-on the same sessions and tables. Before reading a row, Quixote checks column
-names, types, missing values, and time rules so no row can use data that was
-not known yet.
+Sancho is a query language for agents that handles relational queries and time
+series on the same sessions and tables as SQL. Before reading a row, Quixote
+checks column names, types, missing values, and time rules so no row can use
+data that was not known yet.
 
 <div class="qx-loop" markdown>
 
-<div class="qx-step" markdown>
+<div class="qx-step qx-step--leak" markdown>
 
-### 1. An agent writes a query that reads from the future
+### 1. In SQL, the mistake runs and leaks future prices
 
-A five-minute bar starts at `14:30`, but its highest price is known only when
-the bar ends at `14:35`. Looking up bars with `through ts` gives the trade at
-`14:31:40` prices from the next three minutes. In SQL the same mistake runs,
-and the result only looks too good.
+A five-minute bar starts at `14:30`, but its high (`182.45`) happens at
+`14:34:20`. Joining on `b.start <= t.ts` gives the `14:31:00` trade at
+`180.25` a high from three minutes in the future, and gives the `14:35:15`
+trade the `14:36:05` high (`183.15`). SQL gets the right answer if you check
+the end of the bar (`b.start + INTERVAL 5 MINUTE <= t.ts`); it just does not
+tell you when you forget.
 
-<div class="qx-pane qx-pane--narrow" markdown>
+<div class="qx-grid" markdown>
+
+<div class="qx-pane" markdown>
 
 <div class="qx-pane-head" markdown>
 
-#### Program
-
-<span class="qx-pane-file">examples/sancho/early_bar.sancho</span>
+#### SQL
 
 </div>
 
-```sancho
---8<-- "examples/sancho/early_bar.sancho"
+```sql hl_lines="13"
+--8<-- "examples/front_page/lookahead.sql"
 ```
+
+</div>
+
+<div class="qx-pane qx-pane--leak" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Result (highlighted rows read future prices)
+
+</div>
+
+<div class="qx-output qx-output--standalone" markdown>
+
+```text hl_lines="3 4 6"
+--8<-- "examples/front_page/lookahead_sql.txt"
+```
+
+</div>
+
+</div>
 
 </div>
 
@@ -235,16 +262,30 @@ and the result only looks too good.
 
 <div class="qx-step qx-step--error" markdown>
 
-### 2. Quixote refuses it before reading a row
+### 2. In Sancho, Quixote refuses it before reading a row
 
-Quixote rejects the program at check time and states the repair. Calling
-`session.check_sancho(program)` returns the mistake as data with its line,
-columns, message, and hint, even against empty table schemas.
+Writing the same lookup in Sancho fails at check time with the exact repair.
+Calling `session.check_sancho(program)` returns the mistake as data with its
+line, columns, message, and hint, even against empty table schemas.
+
+<div class="qx-pane qx-pane--narrow" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Sancho
+
+</div>
+
+```sancho hl_lines="12"
+--8<-- "examples/front_page/lookahead_broken.sancho"
+```
+
+</div>
 
 <div class="qx-diagnostic" markdown>
 
 ```text
---8<-- "examples/sancho/early_bar.txt"
+--8<-- "examples/front_page/lookahead_broken.txt"
 ```
 
 </div>
@@ -253,25 +294,23 @@ columns, message, and hint, even against empty table schemas.
 
 <div class="qx-step qx-step--repaired" markdown>
 
-### 3. The repaired program runs
+### 3. Change only `through ts` to `known by ts` and it runs
 
-Changing `through ts` to `known by ts` gives each trade the last bar that has
-ended. Trades before `14:35` get `missing` and never read future prices.
+Every other line stays the same. Trades before `14:35` now get `missing`, and
+trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 
-<div class="qx-pair" markdown>
+<div class="qx-grid" markdown>
 
-<div class="qx-pane qx-pane--sancho" markdown>
+<div class="qx-pane qx-pane--repaired" markdown>
 
 <div class="qx-pane-head" markdown>
 
-#### Repaired program
-
-<span class="qx-pane-file">examples/sancho/complete_bar.sancho</span>
+#### Repaired Sancho
 
 </div>
 
-```sancho
---8<-- "examples/sancho/complete_bar.sancho"
+```sancho hl_lines="12"
+--8<-- "examples/front_page/lookahead_fixed.sancho"
 ```
 
 </div>
@@ -280,16 +319,14 @@ ended. Trades before `14:35` get `missing` and never read future prices.
 
 <div class="qx-pane-head" markdown>
 
-#### Output
-
-<span class="qx-pane-file">examples/sancho/complete_bar.txt</span>
+#### Result
 
 </div>
 
 <div class="qx-output qx-output--standalone" markdown>
 
 ```text
---8<-- "examples/sancho/complete_bar.txt"
+--8<-- "examples/front_page/lookahead_fixed.txt"
 ```
 
 </div>
@@ -302,11 +339,29 @@ ended. Trades before `14:35` get `missing` and never read future prices.
 
 </div>
 
-Today Sancho runs filters, projections, lookups by key (a left join, and an
-inner join with `where c is present`), semi and anti joins with `exists`,
-grouping, `having`, sorting, `first n rows`, distinct as a group, last row up
-to a time, bars, windows, and days across time zones. Unions, joins that return
-several matches for one row, and user-defined functions are not supported yet.
+<div class="qx-cols qx-cols--2 qx-caps" markdown>
+
+<div class="qx-col" markdown>
+
+### Runs today
+
+- Filters, projections, grouping, `having`, sorting, `first n rows`, and distinct as a group
+- Lookups by key (a left join, or an inner join with `where c is present`), plus semi and anti joins with `exists`
+- Last row up to a time, bars, windows, and days across time zones
+
+</div>
+
+<div class="qx-col" markdown>
+
+### Not yet
+
+- Unions
+- Joins that return several matches for one row
+- User-defined functions
+
+</div>
+
+</div>
 
 In a small check of 32 programs ([PR #1205](https://github.com/kenn-io/quixote/pull/1205)),
 three fresh agents running a small model received only the Sancho documentation
@@ -341,11 +396,11 @@ about even.
 
 <section class="qx-section" markdown>
 
-## What else matters
+## Engine and platforms
 
-<div class="qx-specs" markdown>
+<div class="qx-cols qx-cols--2" markdown>
 
-<div class="qx-spec" markdown>
+<div class="qx-col" markdown>
 
 ### Memory budgets and disk spilling
 
@@ -357,7 +412,7 @@ the budget is used up.
 
 </div>
 
-<div class="qx-spec" markdown>
+<div class="qx-col" markdown>
 
 ### No Arrow C++ dependency
 
@@ -367,7 +422,7 @@ libraries without linking `libarrow` or `libparquet`.
 
 </div>
 
-<div class="qx-spec" markdown>
+<div class="qx-col" markdown>
 
 ### Standalone Parquet reader and writer
 
@@ -378,7 +433,7 @@ in Python and C++.
 
 </div>
 
-<div class="qx-spec" markdown>
+<div class="qx-col" markdown>
 
 ### Platforms
 
@@ -412,7 +467,7 @@ Quixote `0.7.0` is alpha software and runs on a single machine. The Python,
 C++, and SQL APIs will change as development continues. Sancho is experimental,
 and its language and calls can change in every release.
 
-For coding agents, the full site is published as [llms.txt](llms.txt) and
+For agents, the full site is published as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).
 
 </section>

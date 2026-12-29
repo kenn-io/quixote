@@ -1,4 +1,4 @@
-"""Run the SQL queries shown on the front page and format their results."""
+"""Run the examples shown on the front page and format their results."""
 from __future__ import annotations
 
 import os
@@ -11,6 +11,18 @@ import quixote as qe
 
 HERE = Path(__file__).resolve().parent
 SANCHO_TABLES = HERE.parent / "sancho" / "tables.sql"
+LOOKAHEAD_TABLES = HERE / "lookahead_trades.sql"
+
+SANCHO_TYPES = {
+    "string": "text",
+    "timestamp[ns, tz=UTC]": "instant",
+    "double": "float",
+    "int64": "int",
+    "bool": "bool",
+    "date32[day]": "date",
+    "time64[ns]": "time_of_day",
+}
+SANCHO_WORDS = {"None": "missing", "True": "true", "False": "false"}
 
 
 def format_table(table: pa.Table) -> str:
@@ -34,6 +46,21 @@ def format_table(table: pa.Table) -> str:
         if row_index == 0:
             lines.append("  ".join("-" * width for width in widths))
     return "\n".join(lines)
+
+
+def format_sancho_table(table: pa.Table) -> str:
+    """Format a Sancho result table with column names and inferred types."""
+    rows = [
+        table.column_names,
+        [SANCHO_TYPES.get(str(field.type), str(field.type)) + "?" * field.nullable for field in table.schema],
+    ]
+    for row in table.to_pylist():
+        rows.append([
+            SANCHO_WORDS.get(str(value), str(value).removesuffix("+00:00"))
+            for value in row.values()
+        ])
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    return "\n".join("  ".join(map(str.ljust, row, widths)).rstrip() for row in rows)
 
 
 def run_bars(sql: str | None = None) -> tuple[pa.Table, str]:
@@ -77,9 +104,42 @@ def run_parquet_orders(sql: str | None = None) -> tuple[pa.Table, str]:
     return table, format_table(table)
 
 
+def run_lookahead_sql(sql: str | None = None) -> tuple[pa.Table, str]:
+    """Run the look-ahead SQL join that reads prices from the future of the bar."""
+    query = sql if sql is not None else (HERE / "lookahead.sql").read_text(encoding="utf-8")
+    with qe.Session() as session:
+        session.execute(LOOKAHEAD_TABLES.read_text(encoding="utf-8"))
+        table = session.sql(query).to_arrow()
+    return table, format_table(table)
+
+
+def run_lookahead_broken(program: str | None = None) -> tuple[None, str]:
+    """Run the broken Sancho program and return the check-time rejection message."""
+    source = program if program is not None else (HERE / "lookahead_broken.sancho").read_text(encoding="utf-8")
+    with qe.Session() as session:
+        session.execute(LOOKAHEAD_TABLES.read_text(encoding="utf-8"))
+        try:
+            session.sancho(source).to_arrow()
+        except (ValueError, TypeError, NotImplementedError) as refused:
+            return None, str(refused)
+    raise AssertionError("expected lookahead_broken.sancho to be refused")
+
+
+def run_lookahead_fixed(program: str | None = None) -> tuple[pa.Table, str]:
+    """Run the repaired Sancho program with `known by ts`."""
+    source = program if program is not None else (HERE / "lookahead_fixed.sancho").read_text(encoding="utf-8")
+    with qe.Session() as session:
+        session.execute(LOOKAHEAD_TABLES.read_text(encoding="utf-8"))
+        table = session.sancho(source).to_arrow()
+    return table, format_sancho_table(table)
+
+
 RUNNERS = {
     "bars": run_bars,
     "parquet_orders": run_parquet_orders,
+    "lookahead_sql": run_lookahead_sql,
+    "lookahead_broken": run_lookahead_broken,
+    "lookahead_fixed": run_lookahead_fixed,
 }
 
 
