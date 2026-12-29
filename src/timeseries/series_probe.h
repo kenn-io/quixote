@@ -53,6 +53,8 @@ class SeriesProbe {
     size_t count = 0;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
+  // What a context keeps takes at most so much memory, apart from its results.
+  virtual uint64_t LocalBytes() const { return 0; }
   // Null if this kind of join has to have its index in memory.
   virtual bool CanSpill() const { return false; }
   virtual std::unique_ptr<SeriesSpill> MakeSpill(bool /*ordered*/) { return {}; }

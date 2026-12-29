@@ -370,6 +370,18 @@ void StopsEarlyOnDisk() {
   CHECK(!runtime->stats().spilled_bytes && !runtime->stats().working_live_bytes && std::filesystem::is_empty(directory.path));
 }
 
+// Each thread needs memory of its own to look for matches. If that is not there for all of them at once, the join goes to disk
+// before it begins. Otherwise it would fail if they happen to work at the same time.
+void MemoryForAllThreads() {
+  for (const size_t threads : {1, 8}) {
+    const Directory directory;
+    const auto runtime = MakeTestRuntime({threads, 2, 1 << 30, directory.path});
+    const Tables tables(runtime, 8000, 200);
+    const auto got = Run(tables.Join({"sym", "k"}, {}), 3400 << 10, *runtime);
+    CHECK(got && got->rows.rows == 8000 && got->grows && (got->spilled > 0) == (threads == 8));
+  }
+}
+
 // The right rows lie in a table that the query only borrows, so all that needs memory is the index.
 void NoMemoryForTheIndex() {
   const Directory directory;
@@ -473,6 +485,7 @@ int main() {
   RUN(MemoryLimit());
   for (const size_t threads : {1, 3, 8}) RUN(SameRowsWithLessMemory(threads));
   RUN(StopsEarlyOnDisk());
+  RUN(MemoryForAllThreads());
   RUN(NoMemoryForTheIndex());
   RUN(OneLongMatch());
   RUN(NamesOfTheUser());

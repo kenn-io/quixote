@@ -35,6 +35,12 @@ class AsofJoin final : public SeriesProbe {
     return std::allocate_shared<Hints>(ResourceAllocator<Hints>(resource_), resource_.get());
   }
 
+  // The workspace of a look-up, for each key its values and texts, and the hints. This is a little more than it takes.
+  uint64_t LocalBytes() const override {
+    const auto keys = sizeof(uint64_t) + sizeof(std::string_view);
+    return (128 << 10) + plan_.left_keys.size() * SeriesIndex::Lookup::rows * (keys + 8) +
+           (index_->series() <= max_hints_ ? index_->series() * sizeof(uint32_t) : 0);
+  }
   bool CanSpill() const override { return resource_->ledger()->spill != nullptr; }
   std::unique_ptr<SeriesSpill> MakeSpill(bool ordered) override {
     if (!CanSpill()) return {};
@@ -44,7 +50,8 @@ class AsofJoin final : public SeriesProbe {
   const Type& RightType(size_t column) const { return plan_.right.plan->schema.fields[column].type; }
 
   // Contexts can hold two results each, and each result has a share of the memory. So together they take an eighth of it. The
-  // left rows are not copied. For the right ones this goes by the average, unless some of them are far longer.
+  // left rows are not copied. For the right ones this goes by the average, unless some of them are far longer. While a context
+  // makes a result, it also has the number, the time and the match of each row.
   size_t PrepareTasks() override { return right_out_.empty() ? 0 : index_->batches().size(); }
   void Prepare(size_t task) override {
     const auto& batch = index_->batches()[task];
@@ -64,7 +71,7 @@ class AsofJoin final : public SeriesProbe {
     for (auto before = longest_.load(); before < longest && !longest_.compare_exchange_weak(before, longest);) {}
   }
   void Prepared() override {
-    if (rows_) probe_rows_ = std::clamp<uint64_t>(share_ / (bytes_ / rows_ + 1), 1, probe_rows_);
+    if (rows_) probe_rows_ = std::clamp<uint64_t>(share_ / (bytes_ / rows_ + kRowScratch), 1, probe_rows_);
     weigh_ = longest_ > 2 * share_ / probe_rows_;
   }
   // How many of these right rows fit into the share of a result.
@@ -153,6 +160,7 @@ class AsofJoin final : public SeriesProbe {
     });
   }
 
+  static constexpr uint64_t kRowScratch = 40;
   const AsofMatch match_;
   const size_t max_hints_, contexts_;
   std::atomic<size_t>* const looked_up_;

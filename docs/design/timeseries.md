@@ -53,8 +53,9 @@ of a row can lie far from it.
 
 Imported Arrow data does not count towards the memory limit, as in other joins.
 
-If less than a quarter of the memory is left for the rest of the query, or if there
-is none for the index, `AsofSpill` takes over. It puts the rows of both inputs into
+If less than a quarter of the memory is left for the rest of the query, if the threads
+could not all look for matches at once, or if there is no memory for the index,
+`AsofSpill` takes over. It puts the rows of both inputs into
 one sort by series and time. After that sort the match of a left row is the last
 right row above it, so one pass finds all matches, and it holds a single right row at
 a time. A second sort by the number of the left row restores their order. Both sorts

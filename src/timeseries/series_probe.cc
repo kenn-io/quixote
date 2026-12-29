@@ -37,8 +37,10 @@ InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputSta
 
 bool SeriesProbe::ShortOfMemory() const {
   auto& state = *budget_->state();
-  // The results that wait take up to an eighth of the memory, see AsofJoin::Prepared, and each context looks up series.
-  return spill_early_ || state.Available() < std::max(state.limit / 4, state.limit / 8 + locals_.size() * (128 << 10));
+  // The results take up to an eighth of the memory, see AsofJoin::Prepared. All contexts can be at work at once, and the steps
+  // around this one need something too.
+  const auto eighth = state.limit / 8;
+  return spill_early_ || state.Available() < eighth + std::max(eighth, std::min<uint64_t>(eighth, 1 << 20) + locals_.size() * LocalBytes());
 }
 
 template <class Work>
