@@ -19,6 +19,13 @@ rules, and a maintainer decides what is built and released.
 
 </div>
 
+!!! note "This guide describes the `main` branch"
+
+    The latest release, 0.6.0, cannot do all of it: columns with lists of a fixed
+    size, for example, need a [build from source](installation.md#python-from-source).
+    See also the
+    [guide of 0.6.0](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
+
 ## Benchmarks
 
 The total time of the 22 queries of TPC-H SF 100, and of the 43 queries of ClickBench, on 64 cores of an
