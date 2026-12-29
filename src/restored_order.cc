@@ -2,6 +2,7 @@
 #include "restored_order.h"
 
 #include <algorithm>
+#include <cassert>
 #include <string>
 #include <utility>
 
@@ -24,6 +25,11 @@ Schema WithNumber(Schema schema) {
 int64_t NumberOf(const Batch& batch, uint64_t row) {
   const auto& numbers = Columns(batch).back();
   return reinterpret_cast<const int64_t*>(numbers.values.data())[numbers.offset + row];
+}
+[[maybe_unused]] bool Grows(const Batch& batch) {
+  for (uint64_t row = 1; row < batch.num_rows(); ++row)
+    if (NumberOf(batch, row) < NumberOf(batch, row - 1)) return false;
+  return true;
 }
 }  // namespace
 
@@ -87,6 +93,9 @@ void RestoredOrder::Keep(const Batch& batch, uint64_t number) {
   if (run.rows >= wanted_ || NumberOf(batch, 0) > last_number()) return;
   const auto rows = std::min(batch.num_rows(), wanted_ - run.rows);
   run.rows += rows;
+  // The merge relies on this.
+  assert(run.last <= NumberOf(batch, 0) && Grows(batch));
+  run.last = NumberOf(batch, rows - 1);
   if (!on_disk_) {
     held_ += Bytes(batch);
     // The step before needs its memory for the next partitions.
@@ -99,7 +108,7 @@ void RestoredOrder::Keep(const Batch& batch, uint64_t number) {
     }
   }
   if (on_disk_) Write(run, batch, rows);
-  if (run.rows == wanted_) last_number_ = std::min(last_number(), NumberOf(batch, rows - 1));
+  if (run.rows == wanted_) last_number_ = std::min(last_number(), run.last);
 }
 
 bool RestoredOrder::Advance(Run& run) {

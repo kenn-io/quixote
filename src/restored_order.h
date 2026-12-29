@@ -36,6 +36,7 @@ class RestoredOrder {
   struct Run {
     explicit Run(uint64_t number, std::pmr::memory_resource* resource) : number(number), batches(resource) {}
     uint64_t number, rows = 0;
+    int64_t last = INT64_MIN;  // the number of the last row so far
     std::pmr::vector<Batch> batches;
     // Or a part of a file, which other runs can share.
     std::shared_ptr<SpillFile> file;

@@ -2,6 +2,7 @@
 // The order of the left rows through joins, also of those that go to disk. The right rows are those of the same join in memory, which
 // join_rows_test compares with a model.
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -33,13 +34,17 @@ struct Directory {
 };
 
 // The left rows have a number that grows, and keys in no order. Some of them match several right rows, some none, and some are NULL.
-const char* const kLeft = "SELECT i AS n, CASE WHEN i % 97 > 0 THEN i * 7919 % 3600 END AS k, 'left ' || i AS a FROM generate_series(0, 7999) AS g(i)";
-const char* const kRight = "SELECT i AS m, i * 104729 % 2800 AS k, repeat('r', 200 + i % 100) || i AS b FROM generate_series(0, 3999) AS g(i)";
-const char* const kOther = "SELECT i AS o, i * 31 % 3800 AS j, repeat('o', 300) || i AS c FROM generate_series(0, 3199) AS g(i)";
-
 struct Tables {
-  explicit Tables(const std::shared_ptr<Runtime>& runtime) : session(runtime, 256 << 20) {
-    left = session.Sql(kLeft).Collect(), right = session.Sql(kRight).Collect(), other = session.Sql(kOther).Collect();
+  // Many right rows fill the memory. So there can be enough of it for several threads and still too little for the join.
+  Tables(const std::shared_ptr<Runtime>& runtime, bool many) : session(runtime, 256 << 20) {
+    const int64_t rights = many ? 60000 : 4000;
+    const auto make = [&](const std::string& columns, int64_t rows) {
+      return session.Sql("SELECT i AS " + columns + " FROM generate_series(0, " + std::to_string(rows - 1) + ") AS g(i)").Collect();
+    };
+    const auto of = [&](int64_t tenths) { return std::to_string(rights * tenths / 10); };
+    left = make("n, CASE WHEN i % 97 > 0 THEN i * 7919 % " + of(9) + " END AS k, i * 3 % " + of(9) + " AS j, 'left ' || i AS a", 8000);
+    right = make("m, i * 104729 % " + of(7) + " AS k, " + (many ? "'r' || i" : "repeat('r', 200 + i % 100) || i") + " AS b", rights);
+    other = make("o, i * 31 % " + of(9) + " AS j, repeat('o', " + (many ? "20" : "300") + ") || i AS c", rights * 4 / 5);
   }
   Query Of(const std::optional<Table>& table) const { return session.FromTable(*table); }
   Session session;
@@ -85,55 +90,74 @@ std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime)
 
 using Make = std::function<Query(const Tables&, bool keeps_order)>;
 
-// With less and less memory, until the query says that it needs more: the same rows in the same order as with much. Returns how often
-// it wrote to disk.
-size_t SameOrder(const std::string& name, const Make& make, size_t threads, uint64_t most = 576 << 10) {
+// Lets several threads match rows although there are few of them, and counts how often they do.
+std::atomic<size_t> together{0};
+struct ManyThreads {
+  explicit ManyThreads(bool small) {
+    if (small) detail::join_replay_steps = {.context_bytes = 0, .rows = 32};
+    detail::join_replay_steps.together = &together;
+    together = 0;
+  }
+  ~ManyThreads() { detail::join_replay_steps = {}; }
+};
+
+// Every combination, for the nightly run. Otherwise each case has one of its limits.
+bool all = false;
+
+// With the memory of one of these limits: the same rows in the same order as with much, and through the disk.
+void SameOrder(const std::string& name, const Make& make, size_t threads, bool many, std::vector<uint64_t> limits) {
+  static size_t next = 0;
   const Directory directory;
   const auto runtime = MakeTestRuntime({threads, 2, 1 << 30, directory.path});
-  const Tables tables(runtime);
+  const Tables tables(runtime, many);
   const auto query = make(tables, true);
   const auto want = Run(query, 256 << 20, *runtime);
   CHECK(want && want->rows.rows && want->grows && !want->spilled);
-  size_t written = 0;
-  for (uint64_t limit = most; limit >= 240 << 10; limit = limit * 3 / 4) {
-    const auto got = Run(query, limit, *runtime);
-    if (!got) continue;  // A smaller limit makes other pieces, which can fit again.
-    written += got->spilled > 0;
-    if (got->rows.rows != want->rows.rows || got->rows.sum != want->rows.sum || got->rows.ordered != want->rows.ordered)
-      throw std::runtime_error(name + ", " + std::to_string(threads) + " threads, " + std::to_string(limit >> 10) + " KiB: " +
-                               (got->rows.sum == want->rows.sum ? "another order" : "other rows"));
+  if (!all) limits = {limits[next++ % limits.size()]};
+  for (const auto kib : limits) {
+    const auto got = Run(query, kib << 10, *runtime);
+    if (!got || !got->spilled || got->rows.rows != want->rows.rows || got->rows.sum != want->rows.sum || got->rows.ordered != want->rows.ordered)
+      throw std::runtime_error(name + ", " + std::to_string(threads) + " threads, " + std::to_string(kib) + " KiB: " +
+                               (!got ? "no memory" : !got->spilled ? "in memory" : got->rows.sum == want->rows.sum ? "another order" : "other rows"));
   }
-  return written;
 }
 
-void LeftRowsKeepTheirOrder(size_t threads) {
+// In KiB. Many threads need memory for each of them.
+std::vector<uint64_t> Limits(size_t threads, bool many) {
+  if (!many) return {576, 432, 324};
+  if (threads > 3) return {4000, 2500, 1500};
+  return {2000, 1500};
+}
+
+void LeftRowsKeepTheirOrder(size_t threads, bool many = false) {
   for (const auto& [name, type] : {std::pair{"inner", JoinType::Inner}, {"left", JoinType::Left}, {"semi", JoinType::LeftSemi}, {"anti", JoinType::LeftAnti}})
     for (const bool condition : {false, true})
-      CHECK(SameOrder(std::string(name) + (condition ? " with a condition" : ""), [&](const Tables& t, bool keep) {
+      SameOrder(std::string(name) + (condition ? " with a condition" : ""), [&](const Tables& t, bool keep) {
         return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep,
-                    condition ? std::optional(Col("n").Add(Col("m")).Greater(Lit(int64_t{3600}))) : std::nullopt);
-      }, threads) >= 2);
+                    condition ? std::optional(Col("n").Add(Col("m")).Modulo(Lit(int64_t{3})).NotEqual(Lit(int64_t{1}))) : std::nullopt);
+      }, threads, many, Limits(threads, many));
 }
 
 // The order goes through a second join, whose left side is the first one, and through the steps in between.
-void OrderGoesThroughTwoJoins(size_t threads) {
-  CHECK(SameOrder("two joins", [](const Tables& t, bool keep) {
+void OrderGoesThroughTwoJoins(size_t threads, bool many = false) {
+  SameOrder("two joins", [](const Tables& t, bool keep) {
     const auto first = Join(t.Of(t.left), t.Of(t.right), "k", "k", JoinType::Left, keep).Filter(Col("n").Modulo(Lit(int64_t{5})).NotEqual(Lit(int64_t{2})))
-                           .Select({Col("n"), Col("a"), Col("m"), Col("b"), Col("n").Multiply(Lit(int64_t{3})).Modulo(Lit(int64_t{3800})).Alias("j")});
+                           .Select({Col("n"), Col("a"), Col("m"), Col("b"), Col("j")});
     return Join(first, t.Of(t.other), "j", "j", JoinType::Inner, keep);
-  }, threads, 768 << 10) >= 1);
+  }, threads, many, many ? std::vector<uint64_t>{4000, 2500} : std::vector<uint64_t>{600, 540});
 }
 
 // A limit gives the first rows, whichever partition they are in.
-void LimitsTakeTheFirstRows(size_t threads) {
-  for (const auto& [rows, offset] : {std::pair<uint64_t, uint64_t>{10, 0}, {50, 1100}})
-    for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftAnti})
-      CHECK(SameOrder("limit " + std::to_string(rows), [=](const Tables& t, bool keep) {
-        return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep).Limit(rows, offset); }, threads) >= 2);
+void LimitsTakeTheFirstRows(size_t threads, bool many = false) {
+  for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftAnti})
+    for (const auto& [rows, offset] : {std::pair<uint64_t, uint64_t>{10, 0}, {50, 1100}})
+      if (all || (type == JoinType::Left) == (offset > 0)) SameOrder("limit " + std::to_string(rows), [=](const Tables& t, bool keep) {
+        return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep).Limit(rows, offset); }, threads, many, Limits(threads, many));
+  if (many) return;
   // Only one or two partitions have rows, so what one of them leaves out no other has.
-  CHECK(SameOrder("limit with two keys", [](const Tables& t, bool keep) {
+  SameOrder("limit with two keys", [](const Tables& t, bool keep) {
     const auto left = t.Of(t.left).Select({Col("n"), Col("a"), Col("n").Modulo(Lit(int64_t{2})).Alias("k")});
-    return Join(left, t.Of(t.right), "k", "k", JoinType::Inner, keep).Limit(3000); }, threads) >= 2);
+    return Join(left, t.Of(t.right), "k", "k", JoinType::Inner, keep).Limit(3000); }, threads, many, Limits(threads, many));
 }
 
 // With 2 MiB for each thread, several of them match rows at once, and the next ones are read meanwhile. That takes more than 1,024
@@ -175,7 +199,7 @@ void LongRowsStandTogether() {
 void ManyPartsNeedFewFiles() {
   const Directory directory;
   const auto runtime = MakeTestRuntime({1, 1, 1 << 30, directory.path});
-  const Tables tables(runtime);
+  const Tables tables(runtime, false);
   const auto wide = tables.session.Sql("SELECT i AS m, i * 104729 % 2800 AS k, repeat('r', 2000) || i AS b FROM generate_series(0, 3999) AS g(i)").Collect();
   rlimit before;
   CHECK(::getrlimit(RLIMIT_NOFILE, &before) == 0);
@@ -197,7 +221,7 @@ void ManyPartsNeedFewFiles() {
 void NobodyPaysWithoutNeed() {
   const Directory directory;
   const auto runtime = MakeTestRuntime({1, 1, 1 << 30, directory.path});
-  const Tables tables(runtime);
+  const Tables tables(runtime, false);
   const auto written = [&](bool keep, const std::function<Query(const Query&)>& next) {
     const auto outcome = Run(next(Join(tables.Of(tables.left), tables.Of(tables.right), "k", "k", JoinType::Inner, keep)), 576 << 10, *runtime);
     CHECK(outcome && outcome->spilled);
@@ -212,13 +236,26 @@ void NobodyPaysWithoutNeed() {
 }
 }  // namespace
 
-int main() {
-  for (const size_t threads : {1, 3, 8}) {
-    RUN(LeftRowsKeepTheirOrder(threads));
-    RUN(OrderGoesThroughTwoJoins(threads));
-    RUN(LimitsTakeTheFirstRows(threads));
+int main(int argc, char** argv) {
+  all = argc > 1 && std::string(argv[1]) == "all";
+  RUN(LeftRowsKeepTheirOrder(1));
+  RUN(OrderGoesThroughTwoJoins(1));
+  RUN(LimitsTakeTheFirstRows(1));
+  // With 8 threads, but so little memory that only one matches rows.
+  if (all) RUN(LeftRowsKeepTheirOrder(8));
+  RUN(LimitsTakeTheFirstRows(8));
+  for (const size_t threads : {3, 8}) {
+    const ManyThreads many(true);
+    RUN(LeftRowsKeepTheirOrder(threads, true));
+    RUN(OrderGoesThroughTwoJoins(threads, true));
+    RUN(LimitsTakeTheFirstRows(threads, true));
+    CHECK(together > 0);
   }
-  RUN(SeveralThreadsMatchAtOnce());
+  {
+    const ManyThreads many(false);
+    RUN(SeveralThreadsMatchAtOnce());
+    CHECK(together > 0);
+  }
   RUN(LongRowsStandTogether());
 #if !defined(_WIN32)
   RUN(ManyPartsNeedFewFiles());

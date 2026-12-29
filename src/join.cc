@@ -2571,9 +2571,9 @@ class GraceJoin {
   // With `order` the rows come out with the number of their left row in one more column. The left rows get it when they are
   // read, and take it with them to disk.
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts,
-            const RestoredOrder* order)
+            const RestoredOrder* order, JoinReplaySteps steps)
       : plan_(plan), budget_(budget), r_(r), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
-        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
+        contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
@@ -3306,9 +3306,9 @@ class GraceJoin {
   // batch costs a handoff for few rows. Aim for one batch per range, going by
   // the matches of the ranges already published from this build chunk.
   uint32_t ProbeRows() const {
-    if (!probed_rows_) return kLookup;
+    if (!probed_rows_) return steps_.rows;
     const auto rows = matches_.pairs * probed_rows_ / std::max(probed_pairs_, probed_rows_);
-    return std::max<uint64_t>(rows / kLookup, 1) * kLookup;
+    return std::max<uint64_t>(rows / steps_.rows, 1) * steps_.rows;
   }
 
   InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
@@ -3338,6 +3338,7 @@ class GraceJoin {
       if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
       p.left = probe_frame_;
       p.begin = position_;
+      if (steps_.together && position_ != published_) ++*steps_.together;
       p.count = std::min<uint64_t>(ProbeRows(), probe_frame_->num_rows() - position_);
       position_ += p.count;
       p.lane = p.probed = 0;
@@ -3458,6 +3459,7 @@ class GraceJoin {
   // should not depend on the number of threads.
   const uint64_t probe_bytes_;
   const size_t contexts_;
+  const JoinReplaySteps steps_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
   const size_t holders_, all_contexts_;
@@ -4540,11 +4542,11 @@ class JoinState {
 class SpillableJoinState final : public JoinState {
  public:
   SpillableJoinState(const std::shared_ptr<BudgetResource>& r, const std::shared_ptr<QueryBudget>& budget,
-                     const JoinPlan& plan, size_t contexts, const OutputState& output)
+                     const JoinPlan& plan, size_t contexts, const OutputState& output, JoinReplaySteps steps)
       : JoinState(r, budget, plan, contexts),
         order_(plan.keeps_order && output.ordered_output && !KeepUnmatchedRight(plan.type) && !RightOnly(plan.type)
                    ? std::make_unique<RestoredOrder>(r, budget, plan.schema, output.wanted_rows, contexts) : nullptr),
-        grace_(plan, budget, r.get(), contexts, order_.get()) {
+        grace_(plan, budget, r.get(), contexts, order_.get(), steps) {
     if (order_) order_->rows().op = output.op;
   }
 
@@ -4657,7 +4659,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
     std::shared_ptr<JoinState> state;
     std::shared_ptr<SpillableJoinState> spill;
   };
-  return [=, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
+  return [=, steps = join_replay_steps, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
       if (r->ledger()->spill && !plan->right_keys.empty()) {
@@ -4669,7 +4671,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
           right->max_buffered_rows = std::max(right->max_buffered_rows, left->max_buffered_rows);
         }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
-            r, query.budget(), *plan, contexts, *output);
+            r, query.budget(), *plan, contexts, *output, steps);
         lazy->spill->SetBounds(bounds);
         return;
       }
