@@ -18,8 +18,9 @@ This product includes software developed at The Apache Software Foundation
 third_party/licenses/arrow-NOTICE.txt (installed under licenses/).
 The hash of texts in src/text_hash.h follows wyhash by Wang Yi, which is in the
 public domain.
-The regular expression case-fold table uses Unicode 15.0 data. Its license is
-included in third_party/licenses/unicode-LICENSE.txt (installed under licenses/).
+The regular expression case-fold table and the table of upper and lower case
+letters use Unicode 15.0 data. Its license is included in
+third_party/licenses/unicode-LICENSE.txt (installed under licenses/).
 The Parquet component includes Apache Thrift's compact protocol and memory
 transport and generated Apache Parquet format types. The Thrift license and
 notice are in third_party/licenses/thrift-{LICENSE,NOTICE}.txt.

@@ -53,12 +53,28 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
   return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
 }
 
-// EvaluateExprOp is so large that any change to it could make this loop a call for each row.
-[[gnu::always_inline]] inline void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
+// Changes the letters of eight, four or one bytes at once, and collects the bits of all bytes in `all`. The high bit of
+// a byte in `letters` says whether it reaches `first`, and is not past the last letter.
+template <class Word>
+[[gnu::always_inline]] inline void ChangeAsciiWord(const char* from, char* to, uint64_t first, uint64_t& all) {
+  constexpr auto kOnes = static_cast<Word>(0x0101010101010101);
+  Word word;
+  std::memcpy(&word, from, sizeof(word));
+  all |= word;
+  const auto low = static_cast<Word>(word & static_cast<Word>(kOnes * 0x7f));
+  const auto letters = static_cast<Word>((low + kOnes * (0x80 - first)) ^ (low + kOnes * (0x80 - 26 - first)));
+  word ^= static_cast<Word>((letters & static_cast<Word>(kOnes * 0x80)) >> 2);
+  std::memcpy(to, &word, sizeof(word));
+}
+
+// Returns whether the text is ASCII. If not, the result is of no use. EvaluateExprOp is so large that any change to it
+// could make this loop a call for each row.
+[[gnu::always_inline]] inline bool ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   const unsigned char first = lower ? 'A' : 'a';
   auto change = [first](unsigned char c) {
     return static_cast<unsigned char>(c ^ (static_cast<unsigned char>(c - first) < 26 ? 32 : 0));
   };
+  uint64_t all = 0;
   // Fixed-size blocks let the compiler vectorize without assuming alignment.
   size_t i = 0;
   for (; text.size() - i >= 16; i += 16) {
@@ -66,8 +82,32 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
     std::memcpy(bytes, text.data() + i, sizeof(bytes));
     for (auto& byte : bytes) byte = change(byte);
     std::memcpy(dst + i, bytes, sizeof(bytes));
+    uint64_t words[2];
+    std::memcpy(words, text.data() + i, sizeof(words));
+    all |= words[0] | words[1];
   }
-  for (; i < text.size(); ++i) dst[i] = static_cast<char>(change(text[i]));
+  // The last word overlaps the one before it.
+  const auto rest = [&]<class Word>(Word) {
+    const auto last = text.size() - sizeof(Word);
+    ChangeAsciiWord<Word>(text.data() + i, dst + i, first, all);
+    ChangeAsciiWord<Word>(text.data() + last, dst + last, first, all);
+  };
+  if (text.size() - i >= 8) {
+    rest(uint64_t{});
+  } else if (text.size() - i >= 4) {
+    rest(uint32_t{});
+  } else {
+    for (; i < text.size(); ++i) ChangeAsciiWord<uint8_t>(text.data() + i, dst + i, first, all);
+  }
+  return !(all & 0x8080808080808080);
+}
+
+[[gnu::noinline]] std::string_view OtherCase(std::string_view text, bool lower, BuiltText& built) {
+  const auto room = LetterCaseRoom(text.size());
+  auto* const value = built.Allocate(room);
+  const auto size = ChangeLetterCase(text, value, lower);
+  built.Return(room - size);
+  return {value, size};
 }
 
 // ReplaceText points here if the result would be longer than `max_bytes`. An optional would not fit into registers.
@@ -774,9 +814,13 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::Lower: case Op::Upper: {
           const auto text = text_at(row);
+          const bool lower = expr.op == Op::Lower;
           auto* value = out.built.Allocate(text.size());
-          ChangeAsciiCase(text, value, expr.op == Op::Lower);
           out.strings[row] = {value, text.size()};
+          if (!ChangeAsciiCase(text, value, lower)) {
+            out.built.Return(text.size());
+            out.strings[row] = OtherCase(text, lower, out.built);
+          }
           break;
         }
         case Op::IsIn: {

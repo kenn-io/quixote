@@ -465,8 +465,11 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
-`lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
+`lower()` and `upper()` change the letters of all scripts, as Unicode 15.0 lists
+them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
+whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
+nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
+that stands inside a word. `initcap()` capitalizes the first ASCII letter of each
 word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
 lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
