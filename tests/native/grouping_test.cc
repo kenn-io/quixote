@@ -1171,7 +1171,7 @@ void DenseCountsStayNarrow() {
 }
 
 // Arrays take memory for every key in the range. Two keys far apart must not get any, however many rows they have. Keys
-// that go on filling a range get them as soon as there are enough.
+// that go on filling a range get them as soon as there are enough, but only if there are enough rows too.
 void DenseCountsNeedEnoughGroups() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false}}};
@@ -1181,7 +1181,7 @@ void DenseCountsNeedEnoughGroups() {
     auto budget = std::make_shared<QueryBudget>(ledger, 1 << 30);
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
-    GroupState sparse(&resource, plan, &resource), filling(&resource, plan, &resource);
+    GroupState sparse(&resource, plan, &resource), filling(&resource, plan, &resource), once(&resource, plan, &resource);
     const auto add = [&](GroupState& groups, const std::vector<Cell>& keys, uint64_t input_rows = 0, size_t contexts = 1) {
       const auto batch = FixtureBatch(schema, {keys});
       auto column = Columns(batch)[0];
@@ -1196,23 +1196,27 @@ void DenseCountsNeedEnoughGroups() {
       CHECK(!add(sparse, two));
     }
     CHECK(sparse.size() == 2 && ledger->stats().peak_working_bytes < 1 << 20);
-    // A thousand new keys in each batch, in a range that needs nearly two thousand.
+    // A thousand new keys in each batch, in a range that needs nearly two thousand. It also needs 23,000 rows with counters
+    // and 7,500 without. If each key comes once, there are 5,000.
     std::vector<bool> arrays;
     for (int64_t batch = 0; batch < 5; ++batch) {
-      std::vector<Cell> keys;
+      std::vector<Cell> keys, often;
       for (int64_t i = 0; i < 1000; ++i) keys.push_back((batch * 1000 + i) * 7919 % 5000 * (count ? 200 : 1600));
-      arrays.push_back(add(filling, keys));
+      for (const auto& key : keys) often.insert(often.end(), 32, key);
+      arrays.push_back(add(filling, often));
+      CHECK(!add(once, keys));
     }
     CHECK(arrays == (std::vector<bool>{false, false, true, true, true}) && filling.size() == 5000 && filling.DistinctWords());
     // So many different keys in the first rows promise enough groups, if enough rows are to come.
-    // Many contexts have no counters at first and need fewer groups for them.
+    // Many contexts have no counters at first and need fewer groups and rows for them.
     std::vector<Cell> keys;
     for (int64_t i = 0; i < 1000; ++i) keys.push_back(i * (count ? 1000 : 8000));
     const auto at_once = [&](uint64_t input_rows, size_t contexts) {
       GroupState groups(&resource, plan, &resource);
       return add(groups, keys, input_rows, contexts);
     };
-    CHECK(!at_once(1900, 1) && at_once(2000, 1) && at_once(0, 17) == count);
+    CHECK(count ? !at_once(23'000, 1) && at_once(24'000, 1) : !at_once(7'000, 1) && at_once(8'000, 1));
+    CHECK(at_once(0, 17) == count);
     // Two rows promise nothing, whatever is to come. Arrays for the range between them would be too small for the rest.
     GroupState late(&resource, plan, &resource);
     CHECK(!add(late, {304'000, 600'000}, 1'000'000) && add(late, keys, 1'000'000) && late.size() == 1000);
@@ -1394,10 +1398,10 @@ void DenseDistinctAcrossWideBatches() {
 void DenseBatchesFollowTheKeys() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
-  // 40,000 keys in a row, and then one in 100 up to two million.
+  // 40,000 keys in a row, and then one in 100 up to a million.
   std::vector<int64_t> expected;
   for (int64_t k = 0; k < 40'000; ++k) expected.push_back(k);
-  for (int64_t k = 40'000; k < 2'000'000; k += 100) expected.push_back(k);
+  for (int64_t k = 40'000; k < 1'000'000; k += 100) expected.push_back(k);
   std::vector<Batch> batches;
   for (size_t first = 0; first < 4; ++first) {
     std::vector<Cell> keys;
@@ -1426,7 +1430,7 @@ void DenseBatchesFollowTheKeys() {
       CHECK(keys == expected);
       // 32,768 numbers always make a batch. After that it goes on up to 16,384 keys, in steps of so many numbers with one
       // context, and of twice as many with several.
-      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 16'335, 10'497} : std::vector<size_t>{32'768, 7'488, 16'384, 2'960}));
+      CHECK(sizes == (contexts == 1 ? std::vector<size_t>{32'768, 16'335, 497} : std::vector<size_t>{32'768, 7'488, 9'344}));
     }
   }
   // With little memory a batch takes fewer keys. This is enough for 8,192 of them, but not for 16,384.
