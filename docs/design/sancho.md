@@ -338,6 +338,9 @@ The last but one is there for bars. A bar of five minutes from 14:30 is known at
 that moment or earlier, so it is known, and `last(bars of sym before floor(ts, 5 min))` is accepted. A time lies on a grid if it is
 `floor(…, w)`, a group key made so, or one of these plus a multiple of `w`.
 
+A program is checked with the values that are given for its parameters. So whether `through ts + w` looks ahead depends on the value of `w`, and the
+program can be accepted with one value and refused with another.
+
 | `e` | low(e) | high(e) |
 | --- | --- | --- |
 | the time of the row | 0 | 0 |
