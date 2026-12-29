@@ -39,8 +39,8 @@ engine has to give both answers too.
 Its last line counts how often the mark `hindsight` or the delay of a table hides a difference. If one of these numbers is 0 in a large run,
 the programs no longer reach the rule.
 
-A right rule and a wrong one look the same as long as nobody writes a program between them. So one file of six, `early_or_late_*.test`, has
-values that are known in time, just in time, or not at all, and the checker refuses about two of three. Another one, `days_*.test`, has days in
+A right rule and a wrong one look the same as long as nobody writes a program between them. So some of the files, `early_or_late_*.test`, have
+values that are known in time, just in time, or not at all, and the checker refuses about two of three. Others, `days_*.test`, have days in
 some place as the time of a table, on data around the nights in which clocks change, a date comes back or never comes (`random_days.py`). **Whoever adds a rule breaks it once in a
 local build,** runs these programs in the size of the nightly job (`--files 300`), and adds the form that is missing if they do not notice.
 
@@ -53,6 +53,14 @@ Most mistakes in a program are values in a place where they mean nothing, and th
 programs (`random_anywhere.py`): right but for one to four values, which can be anything. A refusal is fine, and so is an answer that is the same on
 both sides. The second command stops if the test program ends or something in it goes wrong, and says for which program. It asks that of twenty times
 as many programs as stand in the files.
+
+`every_place.py` has a list of all places where a value can stand, and one of all that a value can read. `places_*.test` puts some of them together. The
+script itself tries each value in each place that stands inside of each other place, which are 1.7 million programs. **Whoever adds a place or something new to read adds
+a line there,** and runs it once. With `--part 0/8` to `--part 7/8` that takes about ten minutes on 8 cores.
+
+```console
+$ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/sqltest build/every-place
+```
 
 `chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 

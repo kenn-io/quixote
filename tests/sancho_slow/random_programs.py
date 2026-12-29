@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import later_data, random_anywhere, random_chains, random_days, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -825,7 +825,7 @@ def ends_the_process(sqltest, path, programs, head):
     """The programs that the test program does not refuse, answer or fail with an error of the engine, because it ends or something in it goes wrong."""
     path.write_text("\n".join([*head, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
     runs = (subprocess.run([sqltest, *more, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for more in (["--list"], []))
-    if not any(run.returncode not in (0, 1) or b"the test program failed" in run.stdout for run in runs):
+    if not any(run.returncode not in (0, 1) or b"the test program failed" in run.stdout or b"This is a fault of Quixote" in run.stdout for run in runs):
         return []
     half = len(programs) // 2
     return programs if not half else [program for part in (programs[:half], programs[half:]) for program in ends_the_process(sqltest, path, part, head)]
@@ -867,9 +867,13 @@ def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
     inputs, lines = [], []
-    late, days, anywhere, chains = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains"))
-    if days:
-        place, inputs, programs = random_days.day_programs(random, count)
+    late, days, anywhere, chains, places = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places"))
+    many = 21 * count if anywhere or places else count
+    if days or places:
+        if days:
+            place, inputs, programs = random_days.day_programs(random, many)
+        else:
+            inputs, programs = every_place.place_programs(random, many)
         for table in inputs:
             file.statement(f"CREATE {table.create}")
             file.insert(table.name, zip(*table.values.values()))
@@ -879,11 +883,11 @@ def write_file(sqltest, path, seed, count, counts):
             inputs.append(table)
             lines += [*text, ""]
         make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
-        programs = [make(random, inputs, lines) for _ in range(count)]
-        # Whether the process ends is known soon, so that is asked of many more.
-        more = [make(random, inputs, lines) for _ in range(20 * count)] if anywhere else []
-        programs[:0] = ends_the_process(sqltest, path, more, file.parts)
-        del programs[count:]
+        programs = [make(random, inputs, lines) for _ in range(many)]
+    if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
+        bad = ends_the_process(sqltest, path, programs, file.parts)
+        good = [program for program, core in zip(programs, cores(sqltest, path), strict=True) if core] if not bad else []
+        programs = [*bad, *good, *programs][:count]
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
@@ -912,7 +916,7 @@ def write_file(sqltest, path, seed, count, counts):
     before = answers()
     write_answers(file, programs, before)
     counts["answers"] += (answered := sum(result is not None for result in before[:count]))
-    counts["ordinary"] += answered if not (late or days or anywhere or chains) else 0
+    counts["ordinary"] += answered if path.stem.startswith("programs") else 0
     for chosen, all_columns in zip(whole, range(count, len(programs)), strict=True):
         a, b = before[chosen], before[all_columns]
         counts["with and without `keep only`"] += a is not None and b is not None
@@ -941,7 +945,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places"]  # Of the files.
 
 
 def main():
