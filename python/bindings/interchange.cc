@@ -273,14 +273,23 @@ std::shared_ptr<PythonSource> OpenStream(nb::handle input) {
   return source;
 }
 
-// The same for a thread of the engine.
-std::shared_ptr<PythonSource> OpenAgain(const PythonOwner& table) {
+// The same for a thread of the engine. With `columns`, `table` is a PyArrow table, and the stream has only these. To hand
+// over a batch, PyArrow makes several objects for each of its columns.
+std::shared_ptr<PythonSource> OpenAgain(const PythonOwner& table, const std::vector<std::size_t>* columns = nullptr) {
   CallbackError error;
   std::shared_ptr<PythonSource> source;
   {
     WithGil lock;
     if (!lock) throw EngineError(ErrorCode::Cancelled, "Python is shutting down");
-    try { source = OpenStream(table.object); }
+    try {
+      auto input = nb::borrow(table.object);
+      if (columns) {
+        nb::list wanted;
+        for (const auto column : *columns) wanted.append(column);
+        input = input.attr("select")(wanted);
+      }
+      source = OpenStream(input);
+    }
     catch (...) {
       if (!std::current_exception()) StopThread();
       error.Capture();
@@ -366,9 +375,11 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     // A Series can be a stream of one column that is not in a record batch.
     const bool selects = detail::interop::HasColumns(*first->inner);
     if (!selects && !again.is_valid()) return std::make_unique<PyQuery>(session.value->FromSource(first), session.value);
+    const bool selectable = selects && again.is_valid() && IsInstanceOf(again, "pyarrow", "Table");
     // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.
-    auto open = [first, selects, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
+    auto open = [first, selects, selectable, table = again.is_valid() ? std::make_shared<PythonOwner>(again) : nullptr,
                  opened = std::make_shared<std::atomic<bool>>(false)](const ScanRequest& request) -> std::shared_ptr<BatchSource> {
+      if (selectable && request.columns.size() < first->schema().fields.size()) return OpenAgain(*table, &request.columns);
       auto stream = first;
       if (opened->exchange(true)) {
         if (!table) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");

@@ -146,6 +146,7 @@ std::string List(const std::string& path, const std::vector<Record>& records) {
     out += "{\"file\": " + Json(path) + ", \"line\": " + std::to_string(record.line) + ", \"loop\": " + Json(record.loop) + ", \"sql\": " + Json(record.sql) +
            ", \"duckdb_differs\": " + Json(record.duckdb_differs);
     if (!record.error_kind.empty()) out += ", \"kind\": " + Json(record.error_kind) + ", \"error\": " + Json(record.error_text);
+    if (record.program) out += ", \"program\": true";
     if (record.count) out += ", \"count\": " + std::to_string(*record.count);
     if (record.query) {
       if (record.same) out += ", \"same\": true";

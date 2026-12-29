@@ -68,7 +68,7 @@ jobs:
           repeat() {
             local rounds=0 end=$((SECONDS + 60 * $2))
             while ((SECONDS < end)); do
-              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql > round.txt 2>&1; then
+              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql tests/sancho > round.txt 2>&1; then
                 tail -n 200 round.txt
                 echo "After $rounds good rounds with $1, one failed."
                 return 1
@@ -102,7 +102,7 @@ jobs:
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
-        run: build/tsan/sqltest --stress tests/sql build/generated-sql
+        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql
 
   oldest-compiler:
     # Installs from source, as the guide says it. All other jobs have a newer compiler.

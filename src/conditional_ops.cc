@@ -551,7 +551,7 @@ bool RunsInBlocks(Op op) {
     case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::And: case Op::Or: case Op::Not: case Op::IsNull:
     case Op::IsNotNull: case Op::IsDistinctFrom: case Op::Between: case Op::InExprs: case Op::IsIn: case Op::IfElse:
     case Op::SimpleCase: case Op::Coalesce: case Op::NullIf: case Op::Greatest: case Op::Least: case Op::Year: case Op::Month:
-    case Op::Day: case Op::Hour: case Op::Minute: case Op::Second: case Op::TimeBucket: case Op::DateAddDays:
+    case Op::Day: case Op::Hour: case Op::Minute: case Op::Second: case Op::TimeBucket: case Op::AtTimeZone: case Op::DateAddDays:
     case Op::DateDiffDays: case Op::ByteLength: case Op::Abs: case Op::Sign: case Op::IsNan: case Op::IsInfinite:
     case Op::IsFinite: case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot:
     case Op::ShiftLeft: case Op::ShiftRight: case Op::StructField: case Op::ListLength:

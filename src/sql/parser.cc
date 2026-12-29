@@ -2133,7 +2133,7 @@ class Parser {
     return NestedType(pos, [&] { return map ? Type::Map(std::move(fields[0]), std::move(fields[1])) : Type::Struct(std::move(fields)); });
   }
 
-  ExprAst ParsePostfix() {
+  ExprAst ParsePostfix(bool time_zone = false) {
     auto expr = ParsePrimary();
     size_t links = 0;
     for (;;) {
@@ -2144,11 +2144,27 @@ class Parser {
         expr = ParseSubscript(std::move(expr));
       } else if (MatchSym(".")) {
         expr = ParseFieldAccess(std::move(expr));
+      } else if (!time_zone && AtKw("at") && AtKw("time", 1) && AtKw("zone", 2)) {
+        expr = ParseAtTimeZone(std::move(expr));
       } else {
         break;
       }
     }
     return expr;
+  }
+
+  // AT TIME ZONE binds stronger than the operators, so its zone is a value with its own postfixes. A second one takes the
+  // whole result of the first.
+  QUIXOTE_OWN_FRAME ExprAst ParseAtTimeZone(ExprAst timestamp) {
+    const Position p = Peek().pos;
+    for (int words = 0; words < 3; ++words) Advance();
+    DepthGuard guard(depth_, p);
+    auto call = Node(ExprKind::Call, p, "timezone");
+    auto zone = ParsePostfix(true);
+    call.args.push_back(std::move(zone));
+    call.args.push_back(std::move(timestamp));
+    FinalizeExpr(call);
+    return call;
   }
 
   // [a, b], after the bracket.

@@ -219,6 +219,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
+  if (expr.op == Op::AtTimeZone) return "a timestamp in the time zone '" + expr.text + "' is out of range";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
   if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
