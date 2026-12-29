@@ -357,6 +357,19 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   return result;
 }
 
+Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
+  const auto bitmap = (count + 7) / 8;
+  auto zeros = [&](size_t bytes) {
+    auto buffer = MutableBuffer::Allocate(budget, bytes);
+    std::memset(buffer.data(), 0, bytes);
+    return std::move(buffer).Freeze();
+  };
+  if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });
+  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros(CheckedSize(count + 1, type.offset_width())), type.offset_width()};
+  const auto width = ValueBitWidth(type) / 8;
+  return {zeros(width ? width * count : bitmap), zeros(bitmap)};
+}
+
 uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, uint64_t count) {
   if (!count) return 0;
   start += col.offset;

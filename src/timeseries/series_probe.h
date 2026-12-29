@@ -9,8 +9,21 @@ struct SeriesStepRows {
   size_t probe = 32768, build = 65536;
   // With more series than this, a context remembers only where the last match of the current one was.
   size_t hints = 65536;
+  // Whether to act as if there were no memory for the index.
+  bool spill = false;
+  std::atomic<size_t>* looked_up = nullptr;  // Counts the left rows for which an as-of join looks for a match.
 };
 inline thread_local SeriesStepRows series_step_rows;
+
+// What takes over from a SeriesProbe if there is no memory for its index.
+class SeriesSpill {
+ public:
+  virtual ~SeriesSpill() = default;
+  // The right rows so far, before the first Invoke. A place counts if the rows do not come in their order.
+  virtual void Add(uint64_t place, Batch batch) = 0;
+  virtual InvokeResult Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right, OutputState& output,
+                              std::atomic<bool>& built) = 0;
+};
 
 // A stage that indexes all rows of its right input by series and time and then computes one row for each
 // row of its left input. That one streams past in any order, and the output keeps its order.
@@ -34,15 +47,24 @@ class SeriesProbe {
     explicit Local(std::pmr::memory_resource* resource) : lookup(resource) {}
     virtual ~Local() = default;
     SeriesIndex::Lookup lookup;
+    // The range at hand, or what is left of it.
+    std::optional<Batch> left;
+    uint64_t begin = 0, ordinal = 0;
+    size_t count = 0;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
+  // What a context keeps takes at most so much memory, apart from its results.
+  virtual uint64_t LocalBytes() const { return 0; }
+  // Null if this kind of join has to have its index in memory.
+  virtual bool CanSpill() const { return false; }
+  virtual std::unique_ptr<SeriesSpill> MakeSpill(bool /*ordered*/) { return {}; }
   // More work on the finished index, in one phase of tasks. Prepared() runs once, after all of them.
   virtual size_t PrepareTasks() { return 0; }
   virtual void Prepare(size_t /*task*/) {}
   virtual void Prepared() {}
   // Frees what Prepare() made, once every result is out.
   virtual void Release() {}
-  // The output rows of a range. Runs on several contexts at the same time.
+  // The output rows of a range, or of its first rows. Runs on several contexts at the same time.
   virtual Batch Compute(const Range& range, Local& local, const QueryState& query) const = 0;
 
   // Calls visit(first, count, series) for each stretch of rows with equal keys. The series is
@@ -67,6 +89,7 @@ class SeriesProbe {
   const std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
   std::optional<SeriesIndex> index_;
+  size_t probe_rows_;  // of a Range, at most
 
  private:
   InvokeResult Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
@@ -75,8 +98,17 @@ class SeriesProbe {
   InvokeResult Probe(QueryState& query, size_t context, OutputState& left, OutputState& output);
   bool Publish(OutputState& output);
   InvokeResult Finish(OutputState& output);
+  // Whether too little memory is left for the index and for the rest of the query.
+  bool ShortOfMemory() const;
+  // Builds a part of the index. If there is no memory for it, and the join can do without, it takes note of that.
+  template <class Work>
+  void TryIndex(Work&& work);
+  bool Spill(QueryState& query, bool ordered);
 
-  const size_t probe_rows_;
+  const bool spill_early_;
+  std::unique_ptr<SeriesSpill> spill_;  // Set before the flag.
+  std::atomic<bool> spilled_{false};
+  std::atomic<bool> failed_{false};  // A task of the index had no memory.
   // Whether a context may take rows of the right input.
   std::atomic<bool> collecting_{true};
   // Batches of the right input that came out of order, with their place in it.
@@ -92,7 +124,11 @@ class SeriesProbe {
   uint64_t position_ = 0;
   uint64_t assigned_ = 0, published_ = 0;
   std::pmr::vector<std::shared_ptr<Local>> locals_;
-  std::pmr::vector<std::optional<Batch>> window_;  // Results by the number of their range.
+  struct Result {
+    std::optional<Batch> batch;
+    bool last = false;  // Whether nothing of the range is left.
+  };
+  std::pmr::vector<Result> window_;  // Results by the number of their range.
   bool waiting_ = false;
 };
 

@@ -2790,11 +2790,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
       const auto& e = *plan.values[c];
       if (e.exact_sum)
         for (size_t i = begin; i < end; ++i)
-          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow();
+          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
       if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
-        if (!Decimal(i, c).Get(e.type, checked)) throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+        if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");
     }
     auto before = [&](size_t i, size_t j) {
       return better(i, j) || (!top.keep_ties && i < j && !better(j, i));
@@ -2943,7 +2943,7 @@ std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budge
     if (compact) value = group.OrderedSum(id);
     else
     if (!group.Decimal(id, 0).Get(type, value))
-      throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+      ThrowAt(group.plan.values[0]->place, ErrorCode::Invalid, "decimal sum overflow");
     if (!Accepts(value)) continue;
     if (matches == selected.size()) {
       if (!compact) return ReduceGroups(budget, resource, group.plan, group, begin, count);

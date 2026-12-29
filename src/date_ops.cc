@@ -470,6 +470,17 @@ static void EvaluateTimeZone(const BoundExpr& expr, const Vector& left, const Ve
   const Reciprocal seconds(static_cast<uint64_t>(std::max<int64_t>(second, 2)));
   const auto second_of = [&](int64_t ticks) { return second == 1 ? ticks : seconds.Floor(ticks); };
   const auto ticks_of = [&](int64_t offset) { return (from_instant ? offset : -offset) * second; };
+  const auto rule = static_cast<InstantRule>(expr.value);
+  const auto limit = [&](int64_t time) { return time <= INT64_MIN / second ? INT64_MIN : time >= INT64_MAX / second ? INT64_MAX : time * second; };
+  // False if the result is out of range.
+  const auto convert = [&](int64_t ticks, int64_t& to) {
+    const auto time = second_of(ticks);
+    if (rule == InstantRule::Sql) return !__builtin_add_overflow(ticks, ticks_of(offsets.At(time)), &to);
+    const auto limits = expr.time_zone->LimitsAt(time, static_cast<uint64_t>(time) * static_cast<uint64_t>(second) == static_cast<uint64_t>(ticks), rule);
+    const bool fits = !__builtin_add_overflow(ticks, ticks_of(limits.offset), &to);
+    to = std::min(std::max(to, limit(limits.earliest)), limit(limits.latest));
+    return fits;
+  };
   LaneStatus status(left, right, count, true, out, result);
   LaneBlock values, space;
   const auto total = selection ? selection->size() : count;
@@ -478,16 +489,16 @@ static void EvaluateTimeZone(const BoundExpr& expr, const Vector& left, const Ve
     status.Begin(rows);
     auto* const to = rows.selected ? values.data() : out.values.data() + at;
     const auto* const from = LanesOf(left, rows, space);
-    const auto span = offsets.SpanAt(second_of(from[0]));
-    const auto begin = span.begin <= INT64_MIN / second ? INT64_MIN : span.begin * second;
-    const auto end = span.end >= INT64_MAX / second ? INT64_MAX : span.end * second;
+    const auto first = second_of(from[0]);
+    const auto span = rule == InstantRule::Sql ? offsets.SpanAt(first) : expr.time_zone->PlainSpanAt(first);
+    const auto begin = limit(span.begin), end = limit(span.end);
     const auto width = static_cast<uint64_t>(end) - static_cast<uint64_t>(begin);
     bool other = false;
     ForAll(rows.count, [&, add = ticks_of(span.offset)](uint64_t i) {
       other |= (static_cast<uint64_t>(from[i]) - static_cast<uint64_t>(begin) >= width) | __builtin_add_overflow(from[i], add, &to[i]);
     });
     if (other) ForAll(rows.count, [&](uint64_t i) {
-      if (__builtin_add_overflow(from[i], ticks_of(offsets.At(second_of(from[i]))), &to[i]) && status.Needs(rows[i])) status.Fail(rows[i]);
+      if (!convert(from[i], to[i]) && status.Needs(rows[i])) status.Fail(rows[i]);
     });
     if (rows.selected) ForAll(rows.count, [&](uint64_t i) { out.values[rows.selected[i]] = to[i]; });
   }

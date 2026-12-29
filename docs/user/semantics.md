@@ -484,9 +484,9 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
 whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
 nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
-that stands inside a word. `initcap()` capitalizes the first ASCII letter of each
-word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
-lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+that stands inside a word. `initcap()` capitalizes the first letter of each word and
+lowercases the others. A word is made of ASCII letters and digits, and of all characters
+outside of ASCII that are no spaces. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
 Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
 one-character Utf8 string and raises an error for any other value.
@@ -719,8 +719,11 @@ a timestamp, date, time of day or integer of the same type on both sides. Keys c
 be integers, strings, bytes, booleans, dates, timestamps and times, but not
 floating-point numbers or decimals.
 
-The right input is held in memory and cannot spill to disk. It is fastest if the
-rows of each series lie together in the order of time, because it is then not sorted.
+The right input is held in memory. That is fastest if the rows of each series lie
+together in the order of time, because they are then not sorted. If the right input
+does not fit, the join uses the disk when the runtime has a [spill directory](#disk-spilling).
+The rows and their order stay the same, but it takes several times as long, because the
+join then sorts both inputs and the result.
 
 ### Aggregates around a time
 
@@ -741,7 +744,8 @@ takes the five minutes before the news and leaves out trades at its own time.
 It takes the aggregates of [window functions](#window-functions) that read one column, and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types. Without rows a sum is null and a count zero.
-Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
+into memory. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
 For windows with many rows, sort the left rows by time first:
@@ -882,6 +886,26 @@ to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCod
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
 
+An error of a SQL statement names a place in it, and shows the line with a mark below the
+place. If a value fails while the query runs, such as a text that is not a number, that is
+the expression that failed:
+
+```text
+SQL error at line 3, column 8: invalid cast: a string cannot be converted to int32
+LINE 3:        CAST(quantity AS INTEGER) AS total
+               ^
+```
+
+For an operator such as `+` it is the operator itself, and for `x::INTEGER` the type. In a
+view the error says `of view 'v'` and counts from the start of the view's query. If a
+statement reads a query that another `session.sql()` made, and the value fails in there,
+the error says `of the statement behind 'a'`, with the name that the statement reads it by.
+
+A column is the number of a character in its line. Of a long line, the error shows about 80
+characters around the place. The first line of the message is complete without the others.
+So an error, and a log that has it, can contain what you write into a statement, also a
+password.
+
 An error about a file is the one that Python's own `open` raises, such as
 `FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.
 `errno` says what is wrong, and `filename` is the path that you passed. If a file goes away
@@ -905,6 +929,6 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 ## Disk spilling
 
-Sorts, the sorts of [windows](#window-functions), hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

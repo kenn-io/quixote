@@ -20,7 +20,8 @@ and platform; `--no-index` installs only the supplied package.
 ```sh
 uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python --no-index \
-  --find-links wheels/linux --find-links wheels/macos --find-links wheels/windows quixote-engine
+  --find-links wheels/linux --find-links wheels/linux-aarch64 \
+  --find-links wheels/macos --find-links wheels/windows quixote-engine
 uv run --no-project --python .venv/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
 
@@ -42,7 +43,7 @@ unrelated Quixote web framework in the same environment.
 
 ## C++
 
-Choose `sdk/linux` or `sdk/macos`. For example, on Linux:
+Choose `sdk/linux` for x86-64, `sdk/linux-aarch64` for ARM, or `sdk/macos`. For example, on Linux:
 
 ```sh
 cmake -S examples/cpp -B build/cpp -G Ninja \

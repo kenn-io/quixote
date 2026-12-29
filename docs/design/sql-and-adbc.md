@@ -488,6 +488,8 @@ correlated subquery is not checked for the rows they remove.
     - The domain joins the subquery's `FROM` as one more table. `PlanSelectQuery`
       adds the domain's keys (`DomainRows`) to `GROUP BY` and `DISTINCT`. `LIMIT`
       and `OFFSET` become a filter on `row_number()` for each domain row.
+      `LIMIT 1` becomes a grouping with `first()` if the planner expects at least 100
+      rows for each domain row. That keeps one row for each of them and not all pairs.
     - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
       domain again, so a combination without input still has its row and `COUNT` is
       0 there. `HAVING` and the `SELECT` list come after that join.

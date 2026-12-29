@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <functional>
 
@@ -29,7 +31,8 @@ inline void OnSmallStack(std::function<void()> body, size_t size = kSmallStack) 
 #else
   pthread_attr_t attributes;
   pthread_t thread;
-  CHECK(pthread_attr_init(&attributes) == 0 && pthread_attr_setstacksize(&attributes, size) == 0);
+  // Linux on ARM gives a thread at least 128 KiB.
+  CHECK(pthread_attr_init(&attributes) == 0 && pthread_attr_setstacksize(&attributes, std::max<size_t>(size, PTHREAD_STACK_MIN)) == 0);
   const auto run = [](void* f) -> void* { (*static_cast<std::function<void()>*>(f))(); return nullptr; };
   CHECK(pthread_create(&thread, &attributes, run, &body) == 0);
   CHECK(pthread_join(thread, nullptr) == 0 && pthread_attr_destroy(&attributes) == 0);

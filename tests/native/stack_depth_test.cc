@@ -439,6 +439,19 @@ void NestedExpressionTest() {
   }
 }
 
+// A program can join the queries of statements in a loop. A statement that reads the result by a name tells it to the text of
+// each of them, before anything looks at the stack. That took few bytes for each step, so there are many.
+void LongUnionTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  auto query = session.Sql("SELECT 1 AS x");
+  const auto other = session.Sql("SELECT 2 AS x");
+  for (int i = 0; i < 300'000; ++i) query = query.UnionAll(other);
+  std::string error;
+  try { (void)session.Sql("SELECT count(*) AS n FROM many", {}, {{"many", query}}); }
+  catch (const EngineError& e) { error = e.what(); }
+  CHECK(error.empty() || IsDepthError(error));
+}
+
 // Once a query has read a file of the application, each query looks through its plan for more of them. Steps that become
 // one, such as these, can be there in any number.
 void LongChainTest() {
@@ -688,6 +701,7 @@ int main() {
   OnSmallStack(LateralChainTest, kLargeFrames ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);
+  OnSmallStack(LongUnionTest);
   OnSmallStack(LongChainTest);
   OnSmallStack(SanchoTest);
   OnSmallStack(AdbcTest);

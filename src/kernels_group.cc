@@ -7,6 +7,7 @@
 #include "grouping.h"
 #include "string_ops_view.h"
 #include <cassert>
+#include <numeric>
 
 namespace quixote::detail {
 namespace {
@@ -602,6 +603,105 @@ std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, 
 }
 }  // namespace
 
+// Only keep the workers alive if their values need several batches and
+// each key fits in one. Each worker contributes at most one piece per key.
+size_t GroupNumberMerge::BatchBytes(std::span<const GroupContext> groups, size_t limit) {
+  size_t total = 0, largest_group_bound = 0;
+  for (const auto& group : groups) {
+    size_t largest = 0;
+    for (const auto& bytes : group.state->aggregate_storage.strings) {
+      total += bytes.size();
+      largest = std::max(largest, bytes.size());
+    }
+    largest_group_bound += largest;
+    if (largest_group_bound > limit) return 0;
+  }
+  // Keep the output small even just above the limit. At that point a
+  // full batch could double the live value bytes before any are released.
+  if (total <= limit) return 0;
+  const auto bytes = std::min(limit, total / 16);
+  return largest_group_bound <= bytes ? bytes : 0;
+}
+
+GroupNumberMerge::GroupNumberMerge(BudgetResource* resource, std::span<const GroupContext> groups,
+                                   GroupState& target, size_t batch_bytes, const QueryState* query)
+    : batch_bytes_(batch_bytes), offsets_(resource), pieces_(resource) {
+  const auto initial = target.size();
+  size_t partials = 0;
+  for (const auto& group : groups) partials += group.state->size();
+  std::pmr::vector<uint32_t> ids(partials, resource);
+  // The target is the largest table, so the identity mapping of its original
+  // groups doubles as the list of rows to read from each smaller table.
+  const auto rows = std::span(ids).first(initial);
+  std::iota(rows.begin(), rows.end(), 0);
+  auto remaining = std::span(ids).subspan(initial);
+  CancelCheck check(query);
+  for (const auto& group : groups) {
+    const auto& from = *group.state;
+    if (&from == &target || !from.size()) continue;
+    check.Now();
+    target.MapGroups(from, rows.first(from.size()), remaining.first(from.size()));
+    remaining = remaining.subspan(from.size());
+  }
+  target.DropLookup();
+
+  // Count the pieces of each group. Each cursor starts at the first piece
+  // of its group and finishes at the first piece of the next one.
+  offsets_.resize(target.size() + 1);
+  for (auto id : ids) ++offsets_[id + 1];
+  std::exclusive_scan(offsets_.begin(), offsets_.end(), offsets_.begin(), 0u);
+  pieces_.resize(partials);
+  size_t next = 0;
+  const auto put = [&](const GroupState& from, size_t count) {
+    for (const auto& state : from.accumulators().first(count)) {
+      auto& cursor = offsets_[ids[next++] + 1];
+      if (state.count) pieces_[cursor] = from.aggregate_storage.strings[state.sum];
+      ++cursor;
+    }
+  };
+  put(target, initial);
+  for (const auto& group : groups) {
+    if (&*group.state != &target) put(*group.state, group.state->size());
+  }
+}
+
+Batch GroupNumberMerge::Output(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                               const GroupState& target, size_t begin, const QueryState* query) const {
+  // Keep all of a group's numbers in the same batch.
+  size_t total = 0, count = 0;
+  while (begin + count < target.size()) {
+    size_t bytes = 0;
+    for (auto piece : Pieces(begin + count)) bytes += piece.size();
+    if (count && total + bytes > batch_bytes_) break;
+    total += bytes;
+    ++count;
+  }
+  auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count + 1, sizeof(int64_t)));
+  auto* ends = reinterpret_cast<int64_t*>(offsets.data());
+  ends[0] = 0;
+  auto validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::memset(validity.data(), 0, validity.size());
+  auto values = MutableBuffer::Allocate(budget, total);
+  CancelCheck check(query);
+  int64_t cursor = 0;
+  for (size_t i = 0; i < count; ++i) {
+    for (auto bytes : Pieces(begin + i)) {
+      while (!bytes.empty()) {
+        check.Now();
+        const auto size = std::min<size_t>(bytes.size(), 1 << 20);
+        std::memcpy(values.data() + cursor, bytes.data(), size);
+        cursor += size;
+        bytes.remove_prefix(size);
+      }
+    }
+    ends[i + 1] = cursor;
+    if (cursor != ends[i]) validity.data()[i / 8] |= std::byte(1u << (i % 8));
+  }
+  auto columns = ReduceKeys(budget, resource, target.plan, target, begin, count);
+  columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), 8});
+  return MakeBatch(budget, target.plan.schema, count, columns);
+}
+
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
                    const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
   auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
@@ -624,7 +724,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
     if (expr.exact_sum)
-      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow();
+      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow(expr.place);
     if (field.type.is_nested() && KeepsKey(expr.op)) {
       columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
         const auto& a = state[r*aggregates];
@@ -661,7 +761,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
             failed |= !groups.Decimal(begin + r, c).Get(field.type, value);
             return value;
           }, [=](auto r) { return state[r * aggregates].count != 0; });
-      if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+      if (failed) ThrowAt(expr.place, ErrorCode::Invalid, "decimal sum overflow");
     } else {
       Write(output, field.type, count, [](auto r) { return r; },
           [=](auto r) { return std::bit_cast<int64_t>(sum ? state[r * aggregates].sum : state[r * aggregates].count); },

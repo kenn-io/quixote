@@ -93,6 +93,7 @@ uint64_t ExportTableBuffers(const Table& table);
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
 // that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
 // are, go without. So do those that a query hands on as they are, because it checks its output.
+// With `needed`, one for each column, those with a zero stay empty: nothing may read them.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check = true);
+                  const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
 }  // namespace quixote::detail

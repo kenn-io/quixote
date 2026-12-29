@@ -1,0 +1,7 @@
+input trades
+  sym : text
+
+table symbols: each group of trades by sym
+
+table result: one group of symbols
+  symbols = count()

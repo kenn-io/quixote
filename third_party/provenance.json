@@ -876,10 +876,11 @@
     "source_sha256": "806e9aed65037197f1ec85e12be6e8cd870fc5608b4de0fffd990f689f376a73",
     "generator": "scripts/make_letter_case.py",
     "copy": "src/letter_case.inc",
-    "sha256": "5ca29d63e7fb1b5e5177faa091674b0ba4ff723aaa214f0e3fd3e8b5a7a34e4e",
+    "sha256": "5dad79a036b929154b7a811450931d0afa8b926bc3603aa43112c911a5710dc6",
     "selected": [
       "Simple_Uppercase_Mapping",
-      "Simple_Lowercase_Mapping"
+      "Simple_Lowercase_Mapping",
+      "Simple_Titlecase_Mapping"
     ],
     "edits": [
       "Written as ranges of letters with the distance to the other case."

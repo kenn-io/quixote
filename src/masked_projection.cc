@@ -168,7 +168,7 @@ void CheckMaskedSums(const BoundExpr& sum, const std::byte* left, const std::byt
       int64_t a, b, result;
       std::memcpy(&a, left + (base + std::countr_zero(mask)) * 8, 8);
       std::memcpy(&b, right + (base + std::countr_zero(mask)) * 8, 8);
-      if (__builtin_add_overflow(a, b, &result)) throw EngineError(ErrorCode::Invalid, FailureMessage(sum));
+      if (__builtin_add_overflow(a, b, &result)) ThrowAt(sum.place, ErrorCode::Invalid, FailureMessage(sum));
     }
   }
 }

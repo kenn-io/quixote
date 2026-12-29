@@ -8,6 +8,11 @@
 #include <vector>
 
 namespace quixote::detail {
+// Which instant a local time means where the clocks skip it or show it twice: the one of SQL, the first one whose local time
+// is not earlier, or the first one from which on no local time is earlier. With midnight, the last two are the beginning of
+// a day and the end of the day before.
+enum class InstantRule : int64_t { Sql, First, Over };
+
 // A time zone knows every time that 64 bits can hold: before the first law the mean time of the place counts, and after the
 // last one what it says for each year. All numbers are seconds, for a local time those since 1970-01-01 00:00 in local time.
 class TimeZone {
@@ -30,8 +35,13 @@ class TimeZone {
 
    private:
     friend class TimeZone;
+    // How long to go back from a time to one in the arrays.
+    int64_t CyclesTo(int64_t time) const { return time >= repeats_from_ + kCycle ? (time - repeats_from_) / kCycle * kCycle : 0; }
+    static int64_t Later(int64_t start, int64_t cycles) {
+      return start == INT64_MIN ? start : start < INT64_MAX - cycles ? start + cycles : INT64_MAX;
+    }
     size_t PlaceOf(int64_t time) const {
-      if (time >= repeats_from_ + kCycle) [[unlikely]] time -= (time - repeats_from_) / kCycle * kCycle;
+      if (time >= repeats_from_ + kCycle) [[unlikely]] time -= CyclesTo(time);
       size_t i = time < origin_ ? 0 : near_[static_cast<uint64_t>(time - origin_) >> kNear];
       while (time >= starts_[i + 1]) ++i;
       return i;
@@ -51,6 +61,13 @@ class TimeZone {
   // By the local time, as DuckDB and PostgreSQL have it: a time that comes twice is the later one, and one that is skipped
   // counts with the offset before.
   const Offsets& at_local_times() const { return local_times_; }
+
+  // The local time minus `offset`, but not before `earliest` and not after `latest`.
+  struct Limits { int64_t offset, earliest, latest; };
+  // For the local time `second`, or if it is not a whole one, that and a part of the next.
+  Limits LimitsAt(int64_t second, bool whole, InstantRule rule) const;
+  // Near `local`, where all rules give the same. It may lie outside.
+  Span PlainSpanAt(int64_t local) const;
 
  private:
   void Add(int64_t instant, int32_t offset);
