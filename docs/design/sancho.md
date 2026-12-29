@@ -243,9 +243,10 @@ that comes later in the table. Rows of one table have a place, and the row does 
 behind it. That differs from a cut into another table, where no place says which of two rows was
 first.
 
-**A window of `n` rows is full or missing.** `mean(last 20 rows of price)` is missing in the first
-19 rows, and so is every other aggregate over it, `count` too. A missing `price` in one of the 20
-rows is skipped. `last up to 20 rows of` takes what is there.
+**`last n rows of` is full or missing.** `mean(last 20 rows of price)` is missing in the first 19 rows,
+and so is every other aggregate over it, `count` too. A missing `price` in one of the 20 rows is
+skipped. `last up to 20 rows of` takes what is there, and so does `next 20 rows of` at the end of a
+series.
 
 A table with `one group of` has a single row, so a window over it would be that row. It is
 refused, because whoever writes `last 20 rows of price` there means the rows of the source.
@@ -382,9 +383,10 @@ The last but one is there for bars. A bar of five minutes from 14:30 is known at
 `last(bars of sym before floor(ts, 5 min))` is accepted. A time lies on a grid if it is
 `floor(…, w)`, a group key made so, or one of these plus a multiple of `w`.
 
-A program is checked with the values that are given for its parameters. So whether
-`through ts + w` looks ahead depends on the value of `w`, and the program can be accepted with one
-value and refused with another.
+A program is checked with the values that are given for its parameters. What is calculated from them
+and from literals is one value, as if it stood there. So whether `through ts + wait * 1 s` looks ahead
+depends on the value of `wait`, and the program can be accepted with one value and refused with
+another.
 
 | `e` | low(e) | high(e) |
 | --- | --- | --- |
