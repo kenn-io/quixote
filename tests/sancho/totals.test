@@ -296,3 +296,56 @@ table result: each row of trades
 ----
 line 9, column 27: these are different rows, and an aggregate goes along one of them
     calculate each by itself
+
+# A look along the rows of this table has no row of another one beside it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  n = count(trades as o through ts where prior(o.size) > 1)
+----
+line 7, column 50: 'o' is a row of another table, and `prior`, `next` and windows go along the rows of this one
+    calculate this in the other table first, as a column of its own, and read that one here
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  n = count(trades as o through ts where o.size > max(last 3 rows of o.size))
+----
+line 7, column 72: 'o' is a row of another table, and `prior`, `next` and windows go along the rows of this one
+    calculate this in the other table first, as a column of its own, and read that one here
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let seen = trades as o through ts
+  n = sum(prior(seen.size))
+----
+line 8, column 22: these are many rows, and one value is needed
+    write for example `max(seen.size)`, with a name for the rows by `let`
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades where sym == "A"
+  larger = count(trades as o through ts where o.size > prior(size))
+----
+sym utf8  ts timestamp(ns, UTC)   larger int64
+A         2026-01-05 14:30:00+00  0
+A         2026-01-05 14:30:10+00  3
+A         2026-01-05 14:30:10+00  2
+A         2026-01-05 14:31:00+00  2

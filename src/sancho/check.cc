@@ -341,8 +341,13 @@ class TableChecker {
   class Inside {
    public:
     Inside(TableChecker& checker, Scope scope)
-        : checker_(checker), scope_(std::exchange(checker.scope_, scope)), known_(std::exchange(checker.known_, checker.asked_by_where_)) {}
+        : checker_(checker), scope_(std::exchange(checker.scope_, scope)), known_(std::exchange(checker.known_, checker.asked_by_where_)),
+          alias_(std::exchange(checker.alias_, {})), walking_(std::exchange(checker.walking_, {})),
+          beyond_(std::exchange(checker.beyond_, alias_ ? std::optional(alias_->first) : checker.beyond_)) {}
     ~Inside() {
+      checker_.alias_ = std::move(alias_);
+      checker_.walking_ = walking_;
+      checker_.beyond_ = std::move(beyond_);
       checker_.scope_ = scope_;
       checker_.known_ = std::move(known_);
     }
@@ -353,6 +358,10 @@ class TableChecker {
     TableChecker& checker_;
     const Scope scope_;
     std::map<Fact, std::size_t> known_;
+    // The row of another table that stands beside the current one. A look along this table makes other rows the current one, and has none beside it.
+    std::optional<std::pair<std::string, std::size_t>> alias_;
+    const std::optional<std::size_t> walking_;
+    std::optional<std::string> beyond_;
   };
 
   void Where(const Node& node) {
@@ -1036,6 +1045,8 @@ class TableChecker {
       return *column;
     };
     if (of.kind == Node::Kind::Name && alias_ && of.text == alias_->first) return OfWalked(alias_->second, in(alias_->second));
+    if (of.kind == Node::Kind::Name && beyond_ && of.text == *beyond_ && !(alias_ && of.text == alias_->first))
+      Refuse(node.place, "'" + of.text + "' is a row of another table, and `prior`, `next` and windows go along the rows of this one", "calculate this in the other table first, as a column of its own, and read that one here");
     if (const auto many = Many(of)) {
       if (walking_ != many) Refuse(node.place, "these are many rows, and one value is needed", "write for example `max(" + (of.kind == Node::Kind::Name ? of.text : "rows") + "." + node.text + ")`, with a name for the rows by `let`");
       return OfWalked(*many, in(*many));
@@ -1269,6 +1280,7 @@ class TableChecker {
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
   std::optional<std::pair<std::string, std::size_t>> alias_;  // The row that a condition is about.
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
+  std::optional<std::string> beyond_;                         // Its name, where a look along this table hides it.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   Scope scope_ = Scope::Line;
   bool choosing_ = false;       // Whether this is the `where` of a table of rows.
