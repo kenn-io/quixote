@@ -178,6 +178,7 @@ BINDING_TESTS = (
     "test_regex",
     "test_retention",
     "test_runtime_bindings_perf",
+    "test_sancho",
     "test_shutdown",
     "test_sql",
     "test_sql_create_table_as",

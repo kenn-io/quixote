@@ -520,6 +520,7 @@ def test_insert_parameters_take_destination_types(conn):
         assert cur.adbc_prepare("SELECT LAG(?, 1, ?) OVER ()").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT LAG(DATE '2024-01-01', 1, ?) OVER ()").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT LAG(?, 1, DATE '2024-01-01') OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT COALESCE(ARG_MAX(?, 1) OVER (), DATE '2024-01-01')").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT x FROM (SELECT ? AS x)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT MIN(?)").field(0).type == pa.int32()
         # Ordinary query parameter inference still falls back to generic defaults,

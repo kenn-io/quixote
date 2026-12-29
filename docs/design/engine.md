@@ -589,8 +589,7 @@ memory is kept. Instead K yields: before a thread uses the memory that it takes,
 enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
-K is also at most a quarter of R and at most 8 GiB by default. It is off where R
-is below 8 GiB, because keeping less than 2 GiB cost more than it saved.
+K is also at most a quarter of R and at most 8 GiB by default, however small R is.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory

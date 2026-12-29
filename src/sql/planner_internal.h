@@ -305,7 +305,7 @@ struct StatementState {
   // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
   // also parses its footer, so all references share the immutable scan.
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
   StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
@@ -700,6 +700,8 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+// The table or view that a query of the session reads by this name, if there is one.
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos);
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);
@@ -936,6 +938,10 @@ void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows,
 // LIMIT and OFFSET that count the rows of one domain row.
 Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                      std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
+// LIMIT 1 for each domain row, with these columns of the row that is first in the order. It keeps one row for each of them
+// in memory, where LimitForDomain keeps all rows. That one is faster if there are few. Nothing if an aggregate cannot do it.
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order);
 
 // A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
 // them by equality with columns added to the outer relation, a form that every kind of subquery

@@ -41,6 +41,11 @@ struct PlanWork {
   std::function<void()> check_cancel;
   std::size_t since_check = 0;
   std::size_t free = 0;  // see PlanWorkAllowance
+  // Of the error when nothing remains.
+  const char* message =
+      "the statement is too complex to plan: its expressions repeat their parts more often than its length "
+      "allows. Write fewer nested expressions (for example IN lists of tuples inside each other), or store "
+      "an inner result in a temporary table";
   void AllowText(std::size_t bytes) {
     if (remaining) remaining += kPlanWorkPerByte * bytes;
   }
@@ -81,10 +86,7 @@ inline void ChargePlanWork(std::size_t n = 1) {
     const std::size_t over = n - std::exchange(work->free, 0);
     if (over > work->remaining) {
       work->remaining = 0;
-      throw EngineError(ErrorCode::ResourceLimit,
-                        "the statement is too complex to plan: its expressions repeat their parts more often than its length "
-                        "allows. Write fewer nested expressions (for example IN lists of tuples inside each other), or store "
-                        "an inner result in a temporary table");
+      throw EngineError(ErrorCode::ResourceLimit, work->message);
     }
     work->remaining -= over;
   }

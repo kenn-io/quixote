@@ -328,6 +328,7 @@ double EstimateSingleExprSelectivity(
     }
     case Op::Like:
     case Op::LikeExpr:
+    case Op::FindText:
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
