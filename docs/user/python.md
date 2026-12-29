@@ -191,7 +191,7 @@ On Linux with memory pages of 4 KiB, the usual size, a runtime keeps some memory
 that its queries have freed, so that the next query need not ask the system for
 it. Queries that follow each other closely then run faster, above all with many
 threads. By default the runtime keeps up to a quarter of its `memory_limit` and
-at most 8 GiB. With a `memory_limit` below 8 GiB it keeps none.
+at most 8 GiB.
 
 The memory goes back to the system when a query or its result needs the room,
 after about two seconds without use, and when the runtime closes. The runtime
