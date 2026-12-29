@@ -1728,7 +1728,7 @@ struct BatchPerContext : quixote::detail::ScanPlan {
         : input(input), positions(input.batches.size()), columns(input.batches.size()) {}
     std::optional<std::span<const quixote::detail::Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
     quixote::detail::ScanResult Take(std::size_t index, uint64_t rows) {
-      const auto all = Columns(input.batches[index]);
+      const auto all = quixote::detail::Columns(input.batches[index]);
       columns[index].assign(all.begin(), all.end());
       for (auto& column : columns[index]) column.offset += positions[index];
       const auto first = std::exchange(positions[index], positions[index] + rows);
