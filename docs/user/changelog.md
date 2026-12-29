@@ -187,7 +187,8 @@ machine if nothing else is said, and percentages also come from others.
   do not have this. `cpu_threads=64` avoids it (#1194).
 - With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).
 - `count(DISTINCT x)` over a small table with many groups can take up to 15 ms longer (#1142).
-- The package for each platform grows by about 150 kB for the time zones.
+- **The packages are about a tenth larger:** 15.7 instead of 14.4 MB for Linux with x86-64, 10.6 instead of 9.6 MB for macOS, and 11.7
+  to 12.1 instead of 10.6 to 11.0 MB for Windows. The new one for Linux on ARM has 14.2 MB.
 
 ## 0.6.0
 
