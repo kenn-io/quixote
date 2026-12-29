@@ -206,7 +206,7 @@ runtime = qe.Runtime(kept_memory_limit=0)
 
 Two values cost more than they seem to:
 
-- **A small limit makes queries slower than none.** Keep at least 16 MiB for each
+- **A small limit makes queries slower than none.** Keep at least 32 MiB for each
   thread. With 1 MiB for all of them, queries take more than half as long again.
 - **Zero can end the process in a small container.** The C library then holds back
   some of what queries have freed, no limit counts that, and the system stops a
