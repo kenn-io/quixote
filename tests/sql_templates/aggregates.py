@@ -3,6 +3,7 @@ the examples to read are in tests/sql/aggregates."""
 import datetime as dt
 from decimal import Context, Decimal
 from fractions import Fraction
+import itertools
 import math
 
 WHOLE = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64, "UTINYINT": 8, "USMALLINT": 16, "UINTEGER": 32, "UBIGINT": 64}
@@ -79,6 +80,32 @@ def constants(file):
                 shown = some if count else None
                 row = [shown, shown, 0 if shown is None else count, shown and float(shown)] if "avg" in calls else [shown, shown, 0 if shown is None else count]
                 file.query(f"SELECT {asked} FROM range({ROWS}) AS r(i){rest}", names, [row] * groups)
+
+
+# Constants, expressions of constants and NULL, and the kinds of aggregates that take them. Some aggregates have no DISTINCT, or no OVER.
+WORDS = {"any": ["count", "min", "max", "any_value"], "number": ["sum", "avg", "median", "stddev_samp"], "whole": ["bit_and", "bit_xor"], "boolean": ["bool_and", "bool_or"], "text": ["string_agg"]}
+UNREAD = {"1": "number whole", "-2 + 5": "number whole", "2.5": "number", "NULL::BIGINT": "number whole", "CASE WHEN 1 > 2 THEN 7 END": "number whole", "true": "boolean", "NOT NULL::BOOLEAN": "boolean",
+          "'x'": "text", "upper('ab')": "text", "NULL::VARCHAR": "text", "DATE '2024-02-29'": "", "NULL": ""}
+NO_DISTINCT, NO_WINDOW = {"min", "max", "any_value", "stddev_samp", "bit_and", "bit_xor"}, {"median", "bit_and", "bit_xor", "string_agg"}
+FORMS = ["{}({})", "{}(DISTINCT {})", "{}({}) FILTER (WHERE k > 1)", "{}(DISTINCT {}) FILTER (WHERE k < 0)", "{}({}) OVER ()", "{}(DISTINCT {}) OVER (PARTITION BY k)",
+         "{}({}) OVER (ORDER BY nr ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", "{}({}) FILTER (WHERE s = 'a') OVER (PARTITION BY k ORDER BY nr)"]
+
+
+def unread(file):
+    """Calls that read no column, alone and beside one that does. The planner can answer some from the number of rows."""
+    file.table("t", {"nr": "BIGINT", "k": "BIGINT", "s": "VARCHAR"}, [(nr, file.random.choice([None, 1, 2, 3]), file.random.choice([None, "a", "b"])) for nr in range(40)])
+    calls = [(call, constant) for constant, kinds in UNREAD.items() for kind in ["any", *kinds.split()] for call in WORDS[kind]]
+    for (call, constant), form in itertools.product(calls, FORMS):
+        over = "OVER" in form
+        # The smallest of NULLs without a type is a DOUBLE in a window, and an INTEGER elsewhere.
+        if "DISTINCT" in form and call in NO_DISTINCT or over and (call in NO_WINDOW or constant == "NULL" and call != "count"):
+            continue
+        one = form.format(call, f"{constant}, '-'" if call == "string_agg" else constant)
+        beside = file.random.choice(["", ", count(DISTINCT s) OVER () AS y" if over else ", count(DISTINCT s) AS y"])
+        rows = file.random.choice(["", " WHERE k > 1", " WHERE k > 9"])
+        shapes = [("nr, ", " ORDER BY nr")] if over else [("", ""), ("k, ", " GROUP BY k ORDER BY k")]
+        for first, last in shapes:
+            file.query(f"SELECT {first}{one} AS x{beside} FROM t{rows}{last}", whole="int64")
 
 
 def nearest(values):
@@ -326,4 +353,4 @@ def quantiles(file):
         file.query(query)
 
 
-FILES = {"extremes": extremes, "constants": constants, "computed": computed, "spread": spread, "collected": collected, "pairs": pairs, "bits": bits, "quantiles": quantiles, "exact_quantiles": exact_quantiles}
+FILES = {"extremes": extremes, "constants": constants, "unread": unread, "computed": computed, "spread": spread, "collected": collected, "pairs": pairs, "bits": bits, "quantiles": quantiles, "exact_quantiles": exact_quantiles}
