@@ -90,6 +90,24 @@ SELECT count(*) AS n, count(*) FILTER (WHERE below <= 50 AND above <= 50) AS mid
 n int64  middle int64  many boolean
 724      724           false
 
+statement ok
+CREATE TABLE far AS SELECT k, DATE '1970-01-01' + n AS d FROM (VALUES (1, 200000000), (2, 200000000), (3, -200000000)) AS v(k, n)
+
+# Dates give timestamps, which end earlier. A point between two dates can be one although a date is not.
+# DuckDB needs both dates to be one.
+skipif duckdb
+query
+SELECT k, median(d) OVER () AS m FROM far WHERE k > 1 ORDER BY k
+----
+k int64  m timestamp(us)
+2        1970-01-01 00:00:00
+3        1970-01-01 00:00:00
+
+statement error Invalid
+SELECT median(d) OVER (ORDER BY k ROWS 1 PRECEDING) FROM far
+----
+date out of range for a timestamp
+
 # DuckDB takes the different values.
 skipif duckdb
 statement error NotImplemented

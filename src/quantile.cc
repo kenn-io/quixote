@@ -125,7 +125,13 @@ Int128 Interpolate(const BoundExpr& quantile, const Type& input, const QuantileP
     lower *= micros;
     upper *= micros;
   }
-  if (!position.part) return lower;
+  // A date can lie outside of the timestamps.
+  const auto checked = [&](Int128 value) {
+    if (input.is_date() && (value < INT64_MIN || value > INT64_MAX))
+      throw EngineError(ErrorCode::Invalid, "date out of range for a timestamp");
+    return value;
+  };
+  if (!position.part) return checked(lower);
   // Exact, then rounded toward zero to a value of the type. The distance fits 128 bits without its sign.
   const bool up = upper > lower;
   const auto distance = up ? static_cast<UInt128>(upper) - static_cast<UInt128>(lower)
@@ -135,7 +141,7 @@ Int128 Interpolate(const BoundExpr& quantile, const Type& input, const QuantileP
   const bool between = rest != 0;
   const auto start = static_cast<UInt128>(lower);
   const auto floor = static_cast<Int128>(up ? start + steps : start - steps - between);
-  return floor + (between && floor < 0);
+  return checked(floor + (between && floor < 0));
 }
 
 namespace {
@@ -285,10 +291,7 @@ template <class T>
 Int128 Answer(const BoundExpr& quantile, const QuantilePosition& position, const std::pmr::vector<T>& values) {
   const auto lower = CollectedLane(values[position.lower]);
   if (quantile.op == Op::QuantileDisc) return lower;
-  const auto value = Interpolate(quantile, quantile.fields.front()->type, position, lower, CollectedLane(values[position.upper]));
-  if (quantile.fields.front()->type.is_date() && (value < INT64_MIN || value > INT64_MAX))
-    throw EngineError(ErrorCode::Invalid, "date out of range for a timestamp");
-  return value;
+  return Interpolate(quantile, quantile.fields.front()->type, position, lower, CollectedLane(values[position.upper]));
 }
 
 // Split at the middle of the sorted, unique ranks. Neither half will move
