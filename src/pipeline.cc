@@ -1745,7 +1745,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
                 : static_cast<std::pmr::memory_resource*>(resource_.get());
-            const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+            const size_t set = PartitionHooks().queue_bytes.load(std::memory_order_relaxed);
+            const size_t max_q = set ? set : std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
@@ -3425,7 +3426,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
     lock.unlock();
     auto& pruning = locals_[index].pruning;
-    if (!pruning && !radix->DrainPartitionFinal(p, step_rows)) return InvokeResult::Ready;
+    if (!pruning) {
+      const auto queued = radix->QueuedRows(p);
+      const bool done = radix->DrainPartitionFinal(p, step_rows);
+      if (queued) {
+        PartitionHooks().rows_at_end.fetch_add(queued - radix->QueuedRows(p), std::memory_order_relaxed);
+        PartitionHooks().contexts_at_end.fetch_or(uint64_t{1} << (index % 64), std::memory_order_relaxed);
+      }
+      if (!done) return InvokeResult::Ready;
+    }
     auto& target = radix->targets()[p].state;
     if (target && ((GroupLimit() && !target->KeepTopK(*GroupLimit())) ||
                    (prefix_ && !radix->CountPrefixes(p, *prefix_)))) {

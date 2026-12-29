@@ -228,6 +228,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   return layout;
 }
 
+PartitionTestHooks& PartitionHooks() {
+  static PartitionTestHooks hooks;
+  return hooks;
+}
+
 std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   static std::atomic<size_t> groups{0};
   return groups;

@@ -87,6 +87,14 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// For tests with few rows: the bytes that may wait in all queues, if not zero. And what the step after the input has
+// grouped: how many rows, and a bit for each context that had some of them.
+struct PartitionTestHooks {
+  std::atomic<size_t> queue_bytes{0};
+  std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
+};
+PartitionTestHooks& PartitionHooks();
+
 // Counts the groups that all contexts of a grouping have met so far, while each
 // still has a table of its own. If there are many, the partitions can start long
 // before one context holds kActivateGroups of them.
@@ -358,6 +366,7 @@ class RadixGroupState {
   // chunks and what the workers hold for the partitions. Each of these rows
   // can become a group at end of input. Call only while no context runs a batch.
   size_t PendingRows() const;
+  size_t QueuedRows(size_t p) const { return partitions_[p].queued_rows.load(std::memory_order_relaxed); }
   size_t PendingBytes() const;
   // Set under the pipeline's lock by the first context at end of input.
   bool finalize_started = false;
