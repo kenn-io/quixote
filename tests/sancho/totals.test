@@ -1,0 +1,298 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0::DOUBLE, 1::BIGINT, 1::BIGINT), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 12.0, 2, 2),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:10+00', 5.0, 7, 1), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 11.0, 3, NULL),
+  ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 15.0, 4, 1)) AS t(sym, ts, price, size, cust)
+
+statement ok
+CREATE TABLE customers AS SELECT * FROM (VALUES (1::BIGINT, 'Ann'), (2, 'Bo'), (3, 'Cy')) AS t(id, name)
+
+# Rows of another table that have something in common with this one. Without any, a count and a sum are 0. They come in the order of their time.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  cust : int?
+
+input customers
+  key id : int
+  name : text
+
+table result: each row of customers
+  keep name
+  let own = trades as t where t.cust == id
+  trades = count(own)
+  volume = sum(own.size)
+  top    = max(own.price)
+  latest = last(own.price)
+  where_ = arg_max(own.sym, own.price)
+  large  = count(own where own.size > 3)
+  active = exists(own)
+----
+id int64  name utf8  trades int64  volume int64  top float64?  latest float64?  where_ utf8?  large int64  active boolean
+1         Ann        3             12            15.0          15.0             A             2            true
+2         Bo         1             2             12.0          12.0             A             0            true
+3         Cy         0             0             NULL          NULL             NULL          0            false
+
+query
+SELECT c.id, count(t.size) AS trades, coalesce(sum(t.size), 0)::BIGINT AS volume, max(t.price) AS top, last(t.price ORDER BY t.ts) AS latest
+FROM customers c LEFT JOIN trades t ON t.cust = c.id GROUP BY c.id ORDER BY c.id
+----
+id int64  trades int64  volume int64  top float64  latest float64
+1         3             12            15.0         15.0
+2         1             2             12.0         12.0
+3         0             0             NULL         NULL
+
+# The rows of a series in a range of time. Of two trades at one time each finds the same rows, as a cut goes by time.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  let before_it = trades of sym from ts - 10 s before ts
+  let until     = trades of sym from ts - 10 s through ts
+  rows   = count(before_it)
+  volume = sum(until.size)
+  start  = first(before_it.price)
+  higher = count(until where until.price > price)
+----
+sym utf8  ts timestamp(ns, UTC)   rows int64  volume int64  start float64?  higher int64
+A         2026-01-05 14:30:00+00  0           1             NULL            0
+A         2026-01-05 14:30:10+00  1           6             10.0            0
+A         2026-01-05 14:30:10+00  1           6             10.0            1
+A         2026-01-05 14:31:00+00  0           4             NULL            0
+B         2026-01-05 14:30:10+00  0           7             NULL            0
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  volume = sum((trades of sym).size)
+----
+line 7, column 17: 'volume' is not known yet when its row is (at ts): the rows of 'trades' have no end in time that can be compared with this row
+    write `trades of sym through ts`, or write `hindsight volume = …` if that is meant
+
+# Rows of several series at one time stand by their series, and only then as in the data. So the row of B is the last one at 14:30:10.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by time ts
+  let until = trades as t through ts
+  latest = last(until.price)
+  recent = first((trades as t after ts - 10 s through ts).price)
+----
+ts timestamp(ns, UTC)   latest float64?  recent float64?
+2026-01-05 14:30:00+00  10.0             10.0
+2026-01-05 14:30:10+00  5.0              12.0
+2026-01-05 14:31:00+00  15.0             15.0
+
+# Bounds that have nothing to do with each other, and conditions that compare both rows.
+statement ok
+CREATE TABLE sessions AS SELECT * FROM (VALUES ('early', TIMESTAMPTZ '2026-01-05 14:30:00+00', TIMESTAMPTZ '2026-01-05 14:30:10+00'), ('late', TIMESTAMPTZ '2026-01-05 14:30:10+00', TIMESTAMPTZ '2026-01-05 15:00:00+00'))
+  AS t(name, opens, closes)
+
+program
+input sessions
+  key name : text
+  opens : instant
+  closes : instant
+
+input trades
+  sym : text
+  ts : instant
+  size : int
+
+table result: each row of sessions
+  volume = sum((trades as t where t.ts >= opens and t.ts < closes).size)
+  in_a   = count(trades as t where t.ts from opens before closes and t.sym == "A")
+----
+name utf8  volume int64  in_a int64
+early      1             1
+late       16            3
+
+query
+SELECT s.name, sum(t.size)::BIGINT AS volume, count(*) FILTER (WHERE t.sym = 'A') AS in_a FROM sessions s JOIN trades t ON t.ts >= s.opens AND t.ts < s.closes GROUP BY s.name ORDER BY s.name
+----
+name utf8  volume int64  in_a int64
+early      1             1
+late       16            3
+
+program
+input customers
+  key id : int
+  name : text
+
+input trades
+  sym : text
+  cust : int?
+
+table result: each row of customers where not exists(trades as t where t.cust == id)
+  keep name
+----
+id int64  name utf8
+3         Cy
+
+# A length of time from a number that the caller gives. It is one value, so the checker knows how far the program looks.
+program
+parameter minutes : int = 1
+let back = minutes * 1 min
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades where sym == "A"
+  older  = last(trades of sym through ts - minutes * 1 min).size
+  recent = sum((trades of sym from ts - back through ts).size)
+  along  = sum(last back of size)
+----
+sym utf8  ts timestamp(ns, UTC)   older int64?  recent int64  along int64
+A         2026-01-05 14:30:00+00  NULL          1             1
+A         2026-01-05 14:30:10+00  NULL          6             3
+A         2026-01-05 14:30:10+00  NULL          6             6
+A         2026-01-05 14:31:00+00  1             10            9
+
+program error Invalid
+parameter minutes : int = -1
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  later = last(trades of sym through ts - minutes * 1 min).size
+----
+line 9, column 11: 'later' is not known yet when its row is (at ts): it uses rows of 'trades' that can become known up to 1 min after this row
+    write `last(trades of sym through ts)`, or write `hindsight later = …` if that is meant
+
+program error Invalid
+input trades
+  sym : text
+  time ts : instant
+
+input market
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  price = last(market through ts)
+----
+line 10, column 16: 'market' is a table with many rows
+    write for example `last((market as o through ts).price)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+input customers
+  key id : int
+  name : text
+
+table result: each row of customers
+  volume = sum(trades.size)
+----
+line 11, column 16: 'trades' is a table with many rows
+    write for example `sum((trades of sym through ts).size)`
+
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+
+input market
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  price = last(market as m through ts).price
+----
+line 10, column 16: a row of a whole table is not supported yet
+    take a value of its rows: `last((market as m through ts).price)`
+
+# A sum that does not fit is an error for a row that asks for it, and for no other.
+statement ok
+CREATE TABLE huge AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT), (9, 9223372036854775807), (9, 9223372036854775807)) AS t(cust, size)
+
+program
+input customers
+  key id : int
+
+input huge
+  cust : int
+  size : int
+
+table result: each row of customers
+  volume = sum((huge as h where h.cust == id).size)
+----
+id int64  volume int64
+1         1
+2         0
+3         0
+
+program error Invalid
+input customers
+  key id : int
+
+input huge
+  cust : int
+  size : int
+
+table result: each row of customers
+  volume = sum((huge as h where h.cust == id * 9).size)
+----
+line 9, column 12: cast overflow: a value does not fit an int
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let past = trades of sym before ts
+  volume = past.size
+----
+line 8, column 17: these are many rows, and one value is needed
+    write for example `max(past.size)`, with a name for the rows by `let`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let past = trades of sym before ts
+  volume = sum(past)
+----
+line 8, column 12: `sum` takes values
+    name a column of the rows, such as `sum(past.sym)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let past = trades of sym before ts
+  let now  = trades of sym through ts
+  x = sum(past.size * now.size)
+----
+line 9, column 27: these are different rows, and an aggregate goes along one of them
+    calculate each by itself

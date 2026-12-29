@@ -4,6 +4,20 @@ CREATE TABLE bills AS SELECT id, amount, rate, pieces::SMALLINT AS pieces FROM (
   (2, 0.30, 0.3, 1),
   (3, NULL, 0.0, 2)) AS t(id, amount, rate, pieces)
 
+# What is written out is calculated with all its digits. So a decimal with 38 of them is a number beside a float, and not a value of its own type.
+program
+let tiny = 0.00000000000000000000000000000000000001
+
+input bills
+  key id : int
+
+table result: each row of bills where id == 1
+  float   = float(id) * (1 - tiny)
+  decimal = 1 - tiny
+----
+id int64  float float64  decimal decimal128(38, 38)
+1         1.0            0.99999999999999999999999999999999999999
+
 # Decimals are exact: a sum or product has all its digits. A number with a point is a decimal, and beside a float it is a float.
 program
 input bills

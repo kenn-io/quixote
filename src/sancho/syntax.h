@@ -79,7 +79,7 @@ struct Node {
     If,          // parts[0] is the condition, then come both values.
     Otherwise,   // parts[0], or parts[1] if that is missing.
     Call,        // `text` is the function, and the parts are its arguments. Without any, an `along` is about its rows themselves.
-    Rows,        // The rows of the table `text` whose series are the parts, within a cut.
+    Rows,        // The rows of the table `text` whose series are the parts, if there are any, within a cut, for which `condition` is true.
     ByKey,       // The row of the table `text` whose key are the parts, if it is within the cut.
   };
   Kind kind;
@@ -93,7 +93,8 @@ struct Node {
   bool at = false;                 // `upper` is the only time that belongs to it.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
-  NodePtr condition = {};             // Of a Call: what stands behind `where`.
+  NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
+  std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;

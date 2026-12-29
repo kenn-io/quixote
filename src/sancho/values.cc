@@ -76,38 +76,38 @@ ValuePtr ToFloat(ValuePtr value, Place place) {
 }
 
 namespace {
-// A number without an exponent as so many units of 10^-scale. It has at most 38 digits.
-detail::Int128 Units(const Value& literal, int scale) {
+// A number without an exponent as so many units of 10^-scale. Nothing if they are too many.
+std::optional<detail::Int128> Units(const Value& literal, int scale) {
   detail::Int128 units = 0;
   for (const char c : literal.text)
-    if (c >= '0' && c <= '9') units = units * 10 + (c - '0');
-  for (int more = scale - literal.type.scale; more > 0; --more) units *= 10;
+    if (c >= '0' && c <= '9') units = units * 10 + (c - '0');  // At most 38 digits.
+  const auto point = literal.text.find('.');  // A whole number that became a decimal has none.
+  const auto after = point == std::string::npos ? 0 : static_cast<int>(literal.text.size() - point - 1);
+  for (int more = scale - after; more > 0; --more)
+    if (__builtin_mul_overflow(units, detail::Int128{10}, &units)) return {};
   return literal.text[0] == '-' ? -units : units;
-}
-
-std::optional<std::string> Digits(detail::Int128 units, int scale) {
-  const auto most = detail::DecimalPower(38);
-  return units > -most && units < most ? std::optional(detail::DecimalString(units, scale)) : std::nullopt;
 }
 
 // Exact arithmetic on decimals, or on a decimal and a whole number, that are written out. Nothing if the result has too many digits.
 std::optional<std::string> OfDecimals(const Value& value) {
-  const auto digits = [](const Value& literal) { return static_cast<int>(std::ranges::count_if(literal.text, [](char c) { return c >= '0' && c <= '9'; })); };
   const auto& a = *value.parts[0];
-  if (value.op == Op::Minus) return Digits(-Units(a, a.type.scale), a.type.scale);
-  const auto& b = *value.parts[1];
-  if (value.op == Op::Multiply) return digits(a) + digits(b) > 38 ? std::nullopt : Digits(Units(a, a.type.scale) * Units(b, b.type.scale), a.type.scale + b.type.scale);
-  const auto scale = std::max(a.type.scale, b.type.scale);
-  if (std::max(digits(a) - a.type.scale, digits(b) - b.type.scale) + scale > 37) return {};
-  const auto left = Units(a, scale), right = Units(b, scale);
-  return Digits(value.op == Op::Add ? left + right : left - right, scale);
+  const auto& b = *value.parts.back();
+  const bool product = value.op == Op::Multiply;
+  const int scale = product ? a.type.scale + b.type.scale : std::max(a.type.scale, b.type.scale);
+  const auto left = value.op == Op::Minus ? 0 : Units(a, product ? a.type.scale : scale), right = Units(b, product ? b.type.scale : scale);
+  detail::Int128 units = 0;
+  if (scale > 38 || !left || !right || (product ? __builtin_mul_overflow(*left, *right, &units) : value.op == Op::Add ? __builtin_add_overflow(*left, *right, &units) : __builtin_sub_overflow(*left, *right, &units))) return {};
+  const auto most = detail::DecimalPower(38);
+  return units > -most && units < most ? std::optional(detail::DecimalString(units, scale)) : std::nullopt;
 }
 }  // namespace
 
 // Arithmetic on numbers that are written out is a number that is written out, such as the 3600 in `seconds / (60 * 60)`, which is
-// not 0. One without a result stays as it is, and is an error for the rows that ask for it.
+// not 0. One without a result stays as it is, and is an error for the rows that ask for it. A whole number or a length of time that is
+// made from a parameter is like one that is given, as in `ts - minutes * 1 min`.
 ValuePtr Calculated(Value value) {
-  if (!std::ranges::all_of(value.parts, [](const auto& part) { return part->op == Op::Literal; })) return Make(std::move(value));
+  const bool given = (value.type.kind == Kind::Int || value.type.kind == Kind::Duration) && std::ranges::any_of(value.parts, [](const auto& part) { return part->op == Op::Given; });
+  if (!std::ranges::all_of(value.parts, [&](const auto& part) { return part->op == Op::Literal || (given && part->op == Op::Given); })) return Make(std::move(value));
   if (value.type.kind == Kind::Instant) return Make(std::move(value));
   if (value.type.kind == Kind::Decimal) {
     auto text = OfDecimals(value);
@@ -125,7 +125,8 @@ ValuePtr Calculated(Value value) {
     const bool wrong = value.op == Op::Minus ? __builtin_sub_overflow(int64_t{0}, number(0), &result) :
                        value.op == Op::Add ? __builtin_add_overflow(number(0), number(1), &result) :
                        value.op == Op::Subtract ? __builtin_sub_overflow(number(0), number(1), &result) : __builtin_mul_overflow(number(0), number(1), &result);
-    return wrong ? Make(std::move(value)) : Literal(value.type.kind, std::to_string(result));
+    if (wrong) return Make(std::move(value));
+    return given ? Make({.op = Op::Given, .type = value.type, .text = std::to_string(result)}) : Literal(value.type.kind, std::to_string(result));
   }
   const auto number = [&](std::size_t i) { return NearestFloat(value.parts[i]->text); };
   const double result = value.op == Op::Minus ? -number(0) : value.op == Op::Add ? number(0) + number(1) : value.op == Op::Subtract ? number(0) - number(1) :

@@ -139,6 +139,8 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     with pytest.raises(error, match="line 2, column 11: ") as raised:
         session.sancho(GIVEN.format(kind), params={"value": value})
     assert message in str(raised.value)
+    with pytest.raises(TypeError, match="declare a number, such as `parameter minutes : int`, and write `minutes \\* 1 min`"):
+        session.sancho(GIVEN.format("duration"), params={"value": datetime.timedelta(minutes=5)})
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
 

@@ -92,8 +92,9 @@ std::string Show(const ValuePtr& value) {
   using Rows = Window::Kind;
   if (window.kind != Rows::Members) {
     const auto* way = window.kind == Rows::LastRows ? (window.full ? "last rows" : "last up to rows") : window.kind == Rows::LastTime ? "last time" : window.kind == Rows::History ? "history" :
-                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : "within";
+                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : window.kind == Rows::Other ? "rows of step" : "within";
     more += ", \"along\": " + Json(way);
+    if (window.kind == Rows::Other) more += ", \"step\": " + std::to_string(value->step);
     if (window.length) more += ", \"length\": " + std::to_string(window.length);
     if (window.kind == Rows::Within) more += ", \"within\": " + List<ValuePtr>({peers, end}, Show);
   }
@@ -112,7 +113,7 @@ std::string Show(const Step& step) {
   bound(lookup.lower, lookup.from ? "from" : "after");
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
-  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
+  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + (lookup.many ? ", \"many\": true" : "") + (lookup.where ? ", \"where\": " + Show(lookup.where) : "") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
          ", \"cut\": [" + cut + "]}}";
 }
 

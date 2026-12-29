@@ -169,6 +169,8 @@ class Lines:
             return made
         if depth < 4 and self.random.random() < 0.06 and (made := self.found(kind)):
             return made
+        if depth < 4 and self.random.random() < 0.06 and (made := self.over(kind)):
+            return made
         there = self.names(kind)
         if depth > 2 or chance < 0.4 or kind in ("text", "instant") and there and chance < 0.8:
             written = {"float": ["2.5e0", "float(3)"], "int": ["3", "-7"], "decimal": ["0.25", "-7.5", "10.0"], "bool": ["true"], "text": ['"A"', '"é"']}.get(kind, [])
@@ -231,6 +233,57 @@ class Lines:
             return None
         self.text.append(f"  let row_{self.fresh} = {of}{cut}")
         return f"row_{self.fresh}.{name}", kind + "?"
+
+    def over(self, kind):
+        """An aggregate over rows of another table: of a series, or those that have something in common with this row."""
+        pick, chance = self.random.choice, self.random.random
+        table = pick(self.inputs)
+        columns = {name: own for name, own in table.columns.items() if name not in table.marked}
+        if self.members or kind == "instant" or not columns:
+            return None
+        cut = ""
+        if self.now and table.time:
+            until = pick([f" through {self.now}", f" before {self.now}", f" known by {self.now}", f" through {self.now} - {pick(WIDTHS)}", f" before {self.now} + {pick(WIDTHS)} known by {self.now}"])
+            cut = pick(["", "", f" from {self.now} - {pick(WIDTHS)}", f" after {self.now} - {pick(WIDTHS)}", f" from floor({self.now}, {pick(WIDTHS)})"]) + until
+        elif table.time and chance() < 0.3 and (times := self.names("instant")):
+            cut = f" {pick(['from', 'after', 'before', 'through'])} {pick(times)[0]}"
+        keys = [self.names(bare(columns.get(key, "none"))) for key in table.series]
+        if keys and all(keys) and chance() < 0.6:
+            keys = [pick(there)[0] for there in keys]
+            rows = f"{table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{cut}"
+        else:
+            same = [(name, there) for name, own in columns.items() if bare(own) in ("int", "text", "decimal", "bool") and (there := self.names(bare(own)))]
+            conditions = [f"o.{name} == {pick(there)[0]}" for name, there in self.random.sample(same, min(len(same), pick([0, 1, 1, 2])))]
+            for _ in range(pick([0, 0, 1, 2])):
+                name, own = pick(sorted(columns.items()))
+                others = [text for text, _ in self.names(bare(own))] + {"int": ["3"], "text": ['"A"'], "float": ["2.5e0"], "decimal": ["0.25"]}.get(bare(own), [])
+                conditions.append(pick([f"o.{name} is present", *(f"o.{name} {pick(['<', '>=', '!='])} {other}" for other in others)]))
+            self.random.shuffle(conditions)
+            if not conditions and self.now:
+                return None
+            rows = f"{table.name} as o{cut}{' where ' * bool(conditions)}{pick([' and ', ' and ', ' and ', ' or ']).join(conditions)}"
+        if kind == "bool":
+            return f"exists({rows})", "bool"
+        if kind == "int" and chance() < 0.4:
+            return f"count({rows})", "int"
+        exact = [name for name in columns if bare(columns[name]) == kind and (kind in ("int", "decimal") or name in table.exact)]
+        own = [name for name in columns if bare(columns[name]) == kind]
+        if self.busy or not own:
+            return None
+        self.fresh += 1
+        many = f"rows_{self.fresh}"
+        self.text.append(f"  let {many} = {rows}")
+        where = ""
+        if chance() < 0.3:
+            name, of = pick(sorted(columns.items()))
+            others = [text for text, _ in self.names(bare(of))]
+            where = f" where {many}.{name} {pick(['==', '<=', '>'])} {pick(others)}" if others else f" where {many}.{name} is present"
+        if exact and chance() < 0.5:
+            return pick([(f"sum({many}.{pick(exact)}{where})", kind), (f"mean({many}.{pick(exact)}{where})", "float?")]) if kind == "float" else (f"sum({many}.{pick(exact)}{where})", kind)
+        if chance() < 0.3:
+            by = pick(sorted(columns))
+            return f"{pick(['arg_min', 'arg_max'])}({many}.{pick(own)}, {many}.{by}{where})", kind + "?"
+        return f"{pick(['first', 'last', 'min', 'max'])}({many}.{pick(own)}{where})", kind + "?"
 
     def along(self, kind, depth, early=True):
         """A value of other rows of this table. If it is `early`, it is known when the row is."""

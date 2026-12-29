@@ -35,10 +35,10 @@ inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one",
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
     "pair", "every", "split", "when", "distinct"});
 
-inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "abs", "float", "floor", "greatest", "least"});
+inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "exists", "abs", "float", "floor", "greatest", "least"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
     "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place",
-    "decayed_mean", "exists", "sign", "mod", "ceil", "round", "sqrt", "exp", "ln", "log10",
+    "decayed_mean", "sign", "mod", "ceil", "round", "sqrt", "exp", "ln", "log10",
     "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
     "starts_with", "ends_with", "contains", "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 

@@ -463,7 +463,7 @@ class Parser {
         auto node = Behind(std::move(value), Node::Kind::In);
         ++at_;
         if (!Sees("("))
-          Fail("`in` compares with a list of values, such as `(1, 2)`", "whether another table has it will be written `exists(…)`");
+          Fail("`in` compares with a list of values, such as `(1, 2)`", "`exists(quotes as q where q.size == size)` asks whether another table has it");
         const Inside inside(*this);
         ++at_;
         do node.parts.push_back(Expression());
@@ -626,18 +626,20 @@ class Parser {
   QUIXOTE_OWN_FRAME NodePtr RowsOf() {
     auto node = Make(Node::Kind::Rows, place(), token().text);
     ++at_;
-    if (Sees("as")) NotYet(place(), "`" + node.text + " as …`");
     const bool key = Take("[");
     if (key) node.kind = Node::Kind::ByKey;
-    else Need("of");
-    if (key || Take("(")) {
+    else if (!Sees("as")) Need("of");
+    if (!key && Sees("as")) {
+      // All rows of the table.
+    } else if (key || Take("(")) {
       do node.parts.push_back(Expression());
       while (Take(","));
       Need(key ? words::Word("]") : words::Word(")"));
     } else {
       node.parts.push_back(Postfix());
     }
-    if (Sees("as")) NotYet(place(), "a name for the row");
+    if (key && Sees("as")) Refuse(place(), "this is one row", "give it a name with `let`");
+    if (Take("as")) node.alias = Name("a name for the row").first;
     if (Sees("from") || Sees("after")) {
       node.from = Sees("from");
       ++at_;
@@ -655,6 +657,7 @@ class Parser {
       at_ += 2;
       node.known = Sum();
     }
+    if (!node.alias.empty() && Take("where")) node.condition = Either();
     if (!key && Sees("last")) NotYet(place(), "`last` after rows");
     return Finish(std::move(node));
   }

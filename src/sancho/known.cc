@@ -57,6 +57,7 @@ class Known {
       for (const auto mode : {kRow, kSource}) {
         ranges_[mode].push_back(value ? Of(**value, mode) : Range{});
         until_[mode].push_back(value ? Until(**value, mode) : OfLookup(std::get<Lookup>(step), mode));
+        if (const auto* lookup = std::get_if<Lookup>(&step); lookup && lookup->where) until_[mode].back() = std::max(until_[mode].back(), Until(*lookup->where, mode));
       }
     }
   }
@@ -73,7 +74,7 @@ class Known {
       case Op::Own: return until_[mode][value.step];
       case Op::Found: return std::max(until_[mode][value.step], Foreign(above_[std::get<Lookup>(table_.steps[value.step]).table], value.index));
       default: {
-        Span out = LooksAlong(value) ? Rows(value) : kNever;
+        Span out = LooksAlong(value) ? Rows(value) : OfOther(value) ? until_[mode][value.step] : kNever;
         for (const auto& part : value.parts) out = std::max(out, Until(*part, mode));
         return out;
       }
@@ -148,29 +149,39 @@ class Known {
       }
       if (LooksAlong(*at) && Rows(*at) > limit) return Forward(*at);
       if (at->op != Op::Found) {
-        at = late(at->parts);
-        if (!at) return {{0, 0}, "it depends on later data", ""};
-        continue;
+        if (const auto* part = late(at->parts)) {
+          at = part;
+          continue;
+        }
+        if (!OfOther(*at)) return {{0, 0}, "it depends on later data", ""};
       }
       const auto& lookup = std::get<Lookup>(table_.steps[at->step]);
       const auto& other = above_[lookup.table];
-      if (Foreign(other, at->index) > limit) return Late(other, at->index);
+      if (at->op == Op::Found && Foreign(other, at->index) > limit) return Late(other, at->index);
       if (const auto* part = late(Parts(lookup))) {
         at = part;
         continue;
       }
-      const auto end = Cut(lookup, mode);
-      if (end >= kAlways)
-        return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
-      const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
-      if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
-      return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+      if (Cut(lookup, mode) <= limit && other.status != Status::Open) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
+      return Beyond(lookup, mode, limit);
     }
   }
 
   std::string TimeName() const { return table_.columns[*table_.time].name; }
 
  private:
+  // Why the cut of a lookup lets through what is not known yet.
+  Reason Beyond(const Lookup& lookup, Mode mode, Span limit) const {
+    const auto& other = above_[lookup.table];
+    if (other.status == Status::Open) return {lookup.place, "'" + other.name + "' is complete only at the end of the data", ""};
+    const auto end = Cut(lookup, mode);
+    if (end >= kAlways)
+      return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
+    const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
+    if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
+    return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+  }
+
   // Whether it is the time of the row itself.
   bool IsTime(const Value& value) const {
     const auto* at = &value;

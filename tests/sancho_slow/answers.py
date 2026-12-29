@@ -162,6 +162,8 @@ class Reader:
         if op == "found":
             lookup = self.printed["steps"][e["step"]]["lookup"]
             row, table = f"row of step {e['step']}", lookup["table"]
+            if "many" in lookup:
+                return self.column(e, table, row)  # An aggregate goes along them.
             by_key = lookup["by"] == "key"
             series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["keys" if by_key else "series"]]
             self.needed.setdefault(table, set()).update(self.core[table]["keys"] if by_key else [])
@@ -174,13 +176,19 @@ class Reader:
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
         if op in ("count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"):
             line = self.along(e, whose) if "along" in e else Members("member")
-            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one.
+            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one. Beside others it stays.
             condition = self.expr(e["where"], inside) if "where" in e else None
-            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, "along" in e))
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own)))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
 
 
-    def along(self, e: dict, whose) -> Own:
+    def along(self, e: dict, whose) -> Own | Rows:
+        if e["along"] == "rows of step":
+            lookup = self.printed["steps"][e["step"]]["lookup"]
+            table = lookup["table"]
+            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]] if lookup["keys"] else []
+            return Rows(f"row of step {e['step']}", self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
+                        [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]], self.expr(lookup["where"], whose) if "where" in lookup else None)
         way, *of = e["along"].split(" ", 1)
         if way == "within":
             return Own("walked", way, within=[self.expr(peer, whose) for peer in e["within"]])

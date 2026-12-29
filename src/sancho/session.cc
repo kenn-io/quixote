@@ -24,23 +24,31 @@ std::string sancho::ProgramText::Describe(uint64_t at, const std::string& messag
   return error;
 }
 
+namespace {
+Query PlanProgram(const Session& session, const detail::ActiveStatement& active, std::string_view program, const std::map<std::string, Value>& params, const std::map<std::string, Query>& tables) {
+  const auto text = std::make_shared<const sancho::ProgramText>(program);
+  sql::StatementState statement(active, text);
+  const std::vector<sql::BoundParam> none;
+  sql::PlannerState catalog{session, statement, tables, none};
+  return sancho::Plan(catalog, *text, sancho::Read(program, params, catalog.plan_work));
+}
+}  // namespace
+
 Query Session::Sancho(std::string_view program, const std::map<std::string, Value>& params, const std::map<std::string, Query>& tables) const {
-  return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement& active) {
-    const auto text = std::make_shared<const sancho::ProgramText>(program);
-    sql::StatementState statement(active, text);
-    const std::vector<sql::BoundParam> none;
-    sql::PlannerState catalog{*this, statement, tables, none};
-    return sancho::Plan(catalog, *text, sancho::Read(program, params, catalog.plan_work));
-  });
+  return detail::ActiveStatement::Plan(*this, [&](const auto& active) { return PlanProgram(*this, active, program, params, tables); });
 }
 
 std::vector<SanchoMistake> Session::CheckSancho(std::string_view program, const std::map<std::string, Value>& params,
                                                 const std::map<std::string, Query>& tables) const {
-  try {
-    (void)Sancho(program, params, tables);
-  } catch (const sancho::Mistake& mistake) {
-    return {mistake.parts()};
-  }
-  return {};
+  return detail::ActiveStatement::Plan(*this, [&](const auto& active) {
+    std::vector<SanchoMistake> mistakes;
+    try {
+      (void)PlanProgram(*this, active, program, params, tables);
+    } catch (const sancho::Mistake& mistake) {
+      active.CheckHost();  // It can be the one of another program, which a catalog of the application has read for its answer.
+      mistakes.push_back(mistake.parts());
+    }
+    return mistakes;
+  });
 }
 }  // namespace quixote

@@ -45,6 +45,7 @@ struct Window {
     NextRows,  // The `length` rows behind it.
     NextTime,  // Those behind it whose time is at most `length` nanoseconds later.
     Within,    // All rows with the same peers, or all if there are none.
+    Other,     // Rows of another table, which a step says. The current row stays the same, and the parts read the others as Found.
   };
   Kind kind = Kind::Members;
   int64_t length = 0;
@@ -95,8 +96,10 @@ struct Value {
 inline bool Aggregates(const Value& value) { return value.op >= Value::Op::Count && value.op <= Value::Op::ArgMax; }
 // Whether it depends on other rows of its own table.
 inline bool LooksAlong(const Value& value) {
-  return value.op == Value::Op::Prior || value.op == Value::Op::Next || (Aggregates(value) && value.window.kind != Window::Kind::Members);
+  return value.op == Value::Op::Prior || value.op == Value::Op::Next ||
+         (Aggregates(value) && value.window.kind != Window::Kind::Members && value.window.kind != Window::Kind::Other);
 }
+inline bool OfOther(const Value& value) { return Aggregates(value) && value.window.kind == Window::Kind::Other; }
 // How many parts of an aggregate are its arguments.
 inline std::size_t Arguments(const Value& value) { return value.parts.size() - value.window.peers - value.filtered; }
 
@@ -107,6 +110,8 @@ struct Lookup {
   std::size_t table;
   bool by_key = false;
   bool of_member = false;  // Whether each member of a group looks for a row, before there are groups.
+  bool many = false;       // All such rows for which `where` is true, for aggregates. Without `keys` those of all series.
+  ValuePtr where = {};     // Reads the row as Found of this step. Can be null.
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
