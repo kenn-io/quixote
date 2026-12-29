@@ -1,31 +1,31 @@
-# A column that nobody reads is not computed, wherever it stands. So it cannot fail. Here `v` fails for one row.
+# A column that nobody reads is not computed, wherever it stands. So it cannot fail. Here `v` fails for one row. It is no view,
+# because some runs of these files copy each view into a table.
 statement ok
 CREATE TABLE t AS SELECT * FROM (VALUES (1, '1'), (2, 'two'), (3, '3')) AS v(id, s)
 
-statement ok
-CREATE VIEW q AS SELECT id, CAST(s AS INTEGER) AS v FROM t
+foreach q "(SELECT id, CAST(s AS INTEGER) AS v FROM t)" "(SELECT id, 6 // (id - 2) AS v FROM t)"
 
 # Whoever reads it gets the error.
 statement error Invalid
-SELECT id, v FROM q
+SELECT id, v FROM ${q} AS q
 ----
-invalid cast
+invalid
 
 query
-SELECT count(*) AS n FROM q
+SELECT count(*) AS n FROM ${q} AS q
 ----
 n int64
 3
 
 query
-SELECT id FROM q ORDER BY id LIMIT 2
+SELECT id FROM ${q} AS q ORDER BY id LIMIT 2
 ----
 id int64
 1
 2
 
 query rowsort
-SELECT id, row_number() OVER (ORDER BY id) AS r FROM q
+SELECT id, row_number() OVER (ORDER BY id) AS r FROM ${q} AS q
 ----
 id int64  r int64
 1         1
@@ -34,7 +34,7 @@ id int64  r int64
 
 # Joins of every kind, and subqueries that become joins.
 query rowsort
-SELECT t.id FROM t JOIN q ON q.id = t.id
+SELECT t.id FROM t JOIN ${q} AS q ON q.id = t.id
 ----
 id int64
 1
@@ -42,7 +42,7 @@ id int64
 3
 
 query rowsort
-SELECT t.id, q.id AS other FROM t LEFT JOIN q ON q.id = t.id AND q.id > 1
+SELECT t.id, q.id AS other FROM t LEFT JOIN ${q} AS q ON q.id = t.id AND q.id > 1
 ----
 id int64  other int64
 1         NULL
@@ -50,7 +50,7 @@ id int64  other int64
 3         3
 
 query rowsort
-SELECT t.id, q.id AS other FROM t FULL JOIN q ON q.id = t.id + 1
+SELECT t.id, q.id AS other FROM t FULL JOIN ${q} AS q ON q.id = t.id + 1
 ----
 id int64  other int64
 1         2
@@ -59,14 +59,14 @@ id int64  other int64
 NULL      1
 
 query rowsort
-SELECT id FROM t WHERE EXISTS (SELECT 1 FROM q WHERE q.id = t.id AND q.id < 3)
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM ${q} AS q WHERE q.id = t.id AND q.id < 3)
 ----
 id int64
 1
 2
 
 query rowsort
-SELECT t.id, l.id AS other FROM t, LATERAL (SELECT id, v FROM q WHERE q.id < t.id) AS l
+SELECT t.id, l.id AS other FROM t, LATERAL (SELECT id, v FROM ${q} AS q WHERE q.id < t.id) AS l
 ----
 id int64  other int64
 2         1
@@ -74,7 +74,7 @@ id int64  other int64
 3         2
 
 query rowsort
-SELECT id, x FROM q, unnest([1, 2]) AS u(x) WHERE id > 1
+SELECT id, x FROM ${q} AS q, unnest([1, 2]) AS u(x) WHERE id > 1
 ----
 id int64  x int64
 2         1
@@ -93,38 +93,38 @@ id int64  d int64
 
 # UNION ALL needs no other column. UNION compares all of them, and so does DISTINCT.
 query rowsort
-SELECT id FROM (SELECT * FROM q UNION ALL SELECT * FROM q) AS u WHERE id > 2
+SELECT id FROM (SELECT * FROM ${q} AS q UNION ALL SELECT * FROM ${q} AS q) AS u WHERE id > 2
 ----
 id int64
 3
 3
 
 statement error Invalid
-SELECT id FROM (SELECT * FROM q UNION SELECT * FROM q) AS u
+SELECT id FROM (SELECT * FROM ${q} AS q UNION SELECT * FROM ${q} AS q) AS u
 ----
-invalid cast
+invalid
 
 statement error Invalid
-SELECT id FROM (SELECT DISTINCT * FROM q) AS d
+SELECT id FROM (SELECT DISTINCT * FROM ${q} AS q) AS d
 ----
-invalid cast
+invalid
 
 # Aggregates and windows. What they read is not computed either.
 query rowsort
-SELECT k FROM (SELECT id % 2 AS k, sum(v) AS total, max(v) AS most FROM q GROUP BY id % 2) AS g
+SELECT k FROM (SELECT id % 2 AS k, sum(v) AS total, max(v) AS most FROM ${q} AS q GROUP BY id % 2) AS g
 ----
 k int64
 0
 1
 
 query
-SELECT n FROM (SELECT count(*) AS n, sum(v) AS total FROM q) AS g
+SELECT n FROM (SELECT count(*) AS n, sum(v) AS total FROM ${q} AS q) AS g
 ----
 n int64
 3
 
 query rowsort
-SELECT id FROM (SELECT id, sum(v) OVER (ORDER BY id) AS total FROM q) AS w
+SELECT id FROM (SELECT id, sum(v) OVER (ORDER BY id) AS total FROM ${q} AS q) AS w
 ----
 id int64
 1
@@ -132,7 +132,7 @@ id int64
 3
 
 query rowsort
-SELECT id FROM (SELECT id, row_number() OVER (ORDER BY v DESC) AS r FROM q) AS w
+SELECT id FROM (SELECT id, row_number() OVER (ORDER BY v DESC) AS r FROM ${q} AS q) AS w
 ----
 id int64
 1
@@ -140,7 +140,7 @@ id int64
 3
 
 query rowsort
-SELECT id, r FROM (SELECT id, sum(v) OVER (ORDER BY id) AS total, row_number() OVER (ORDER BY id) AS r FROM q) AS w
+SELECT id, r FROM (SELECT id, sum(v) OVER (ORDER BY id) AS total, row_number() OVER (ORDER BY id) AS r FROM ${q} AS q) AS w
 ----
 id int64  r int64
 1         1
@@ -148,10 +148,12 @@ id int64  r int64
 3         3
 
 query
-SELECT count(*) AS n FROM (SELECT sum(v) OVER (ORDER BY id) AS total FROM q) AS w
+SELECT count(*) AS n FROM (SELECT sum(v) OVER (ORDER BY id) AS total FROM ${q} AS q) AS w
 ----
 n int64
 3
+
+endloop
 
 # A sum that is too large, and the same where somebody reads it.
 query
