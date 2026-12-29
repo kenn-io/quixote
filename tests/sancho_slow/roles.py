@@ -8,12 +8,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 import functools
+import math
 import re
+import zoneinfo
 
 from . import zones
 from .values import DAY
 
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\d_]*(?:\.[\d_]+)?(?:[eE][-+]?\d+)?|\w+|[=!<>]=|\S')
+WORDS = {"and", "or", "not", "if", "else", "in", "otherwise"}  # Behind one of these, `down` is a name.
 UNITS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9, "h": 3600 * 10**9}
 MOST_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}  # Of a period.
 
@@ -40,6 +43,7 @@ class Shape:
     sorted: bool = False  # Whether a `sort by` here or above says in which order the rows are given out.
     sort: list[bool] = field(default_factory=list)  # For each value of `sort by` whether it goes down.
     first: int | None = None
+    counted: bool = True  # Whether `first` could be read.
     for_each: list[str] = field(default_factory=list)
 
 
@@ -72,6 +76,16 @@ def in_lines(program: str) -> list[tuple[bool, list[str]]]:
         elif tokens:
             lines.append((indent > 0, tokens))
     return lines
+
+
+@functools.lru_cache(maxsize=None)
+def zones_by_letters() -> dict[str, str]:
+    return {name.lower(): name for name in zoneinfo.available_timezones()}
+
+
+def zone_of(text: str) -> str:
+    """The zone that a text names. The case of its letters does not matter."""
+    return zones_by_letters()[text[1:-1].lower()]
 
 
 @functools.lru_cache(maxsize=None)
@@ -116,6 +130,15 @@ class Reader:
             out += ["(", *self.plain(self.values[token], None), ")"] if named else [token]
         return without_brackets(out)
 
+    def number(self, tokens: list[str], source: Shape) -> int | None:
+        """A whole number, which can have a name or be calculated from others. Nothing if it is written in another way."""
+        tokens = self.plain(tokens, source)
+        for sign, join in (("+", sum), ("-", lambda values: values[0] - sum(values[1:])), ("*", math.prod)):
+            if len(parts := split(tokens, sign)) > 1:
+                values = [self.number(part, source) for part in parts]
+                return None if None in values else join(values)
+        return int(tokens[0].replace("_", "")) if len(tokens) == 1 and tokens[0][0].isdigit() else None
+
     def duration(self, tokens: list[str], source: Shape) -> int | None:
         tokens = self.plain(tokens, source)
         if len(tokens) == 2 and tokens[1] in UNITS:
@@ -139,7 +162,7 @@ class Reader:
         if roles["time"]:
             made.time, made.clock = roles["time"][0], True
             of = types[made.time]
-            made.zone = of[2][1:-1] if of[:2] == ["date", "in"] else None
+            made.zone = zone_of(of[2]) if of[:2] == ["date", "in"] else None
         return made
 
     def delay(self, tokens: list[str]) -> int | None:
@@ -165,7 +188,7 @@ class Reader:
         self.shapes[name] = [made]
         if only:
             stays = {column for column in made.columns if column in only}
-            picked = replace(made, kind="rows", source=name, columns=only, sort=[], first=None, for_each=[])
+            picked = replace(made, kind="rows", source=name, columns=only, sort=[], first=None, counted=True, for_each=[])
             if not stays.issuperset(made.keys):
                 picked.keys = []
             if not stays.issuperset([*made.series, *([made.time] if made.time else []), *made.ties]):
@@ -208,13 +231,13 @@ class Reader:
         function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
         of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
         if function == "date" and len(arguments) == 2 and of_time and not source.zone:
-            return arguments[1][0][1:-1], 0  # A day counts from its end, so all of it is there.
+            return zone_of(arguments[1][0]), 0  # A day counts from its end, so all of it is there.
         if function != "floor" or len(arguments) < 2:
             return None
         if len(arguments[1]) == 2 and arguments[1][1].rstrip("s") in MOST_DAYS and arguments[1][1] != "s":
             most = MOST_DAYS[arguments[1][1].rstrip("s")] if arguments[1][0] == "1" else None
             if len(arguments) == 3 and of_time and not source.zone:
-                longest, step = lengths(zone := arguments[2][0][1:-1])
+                longest, step = lengths(zone_of(arguments[2][0]))
                 return None, None if most is None else longest + (most - 1) * step
             day = self.moment(arguments[0], source) if len(arguments) == 2 else None
             zone = day[0] if day and arguments[0][0] != "floor" else None
@@ -230,7 +253,7 @@ class Reader:
             word, *rest = line
             if rest[0] == "=":
                 self.add(made, word)
-            elif word == "keep" and rest[0] == "only" and len(rest) > 1:
+            elif word == "keep" and rest[0] == "only" and rest[1:2] not in ([], [","]):
                 return [names[0] for names in split(rest[1:])]
             elif word == "keep" and rest[0] == "all":
                 left_out = {names[0] for names in split(rest[2:])} if rest[1:2] == ["except"] else set()
@@ -241,10 +264,12 @@ class Reader:
                 for names in split(rest):
                     self.add(made, names[0])
             elif word == "sort":
-                made.sort, made.sorted = [part[-1] == "down" and len(part) > 1 for part in split(rest[1:])], True
+                made.sort, made.sorted = [part[-1] == "down" and len(part) > 1 and (part[-2][0] in '")]' or part[-2][0].isalnum() and part[-2] not in WORDS) for part in split(rest[1:])], True
             elif word == "first":
-                made.first = int(rest[0].replace("_", ""))
-                made.for_each = [names[0] for names in split(rest[4:])] if rest[2:4] == ["for", "each"] else []
+                rows = next(at for at, token in enumerate(rest) if at and token in ("row", "rows"))
+                made.first = self.number(rest[:rows], source)
+                made.counted = made.first is not None
+                made.for_each = [names[0] for names in split(rest[rows + 3:])] if rest[rows + 1:rows + 3] == ["for", "each"] else []
         return None
 
 
@@ -268,7 +293,7 @@ def compare(program: str, core: list[dict]) -> None:
                 "clock": printed["clock"], "delay": printed.get("delay", 0), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
                 "sort": [down for _, down in printed.get("sort", [])], "first": printed.get("first"), "for each": named(printed.get("for_each", [])), "source": printed.get("source")}
         want = {"kind": shape.kind, "columns": shape.columns, "keys": shape.keys, "series": shape.series, "time": [shape.time] if shape.time else [], "clock": shape.clock,
-                "delay": have["delay"] if shape.delay is None else shape.delay, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first, "for each": shape.for_each,
+                "delay": have["delay"] if shape.delay is None else shape.delay, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first if shape.counted else have["first"], "for each": shape.for_each,
                 "source": places[shape.source][-1] if shape.source else None}
         for what, should in want.items():
             if have[what] != should:

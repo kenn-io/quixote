@@ -670,6 +670,30 @@ table result: each row of trades
 line 12, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'weeks' that can become known up to 175 h after this row
     a row of 'weeks' is known 175 h after its time: write `known by ts` at the end of the cut, or write `hindsight n = …` if that is meant
 
+# The case of the letters in the name of a zone does not matter: these are the same weeks, and they are known at the same time.
+program
+input daily
+  series sym : text
+  time day : date in "america/new_york"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table by_day: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table result: each group of trades by sym, week = floor(ts, 1 week, "AMERICA/New_York")
+  trades = count()
+  days  = by_day[sym, date(week, "America/New_York")].days
+  known = last(by_day of sym known by week + 175 h).days
+----
+sym utf8  week timestamp(ns, UTC)  trades int64  days int64?  known int64?
+A         2024-10-28 04:00:00+00   4             3            3
+A         2024-11-04 05:00:00+00   1             1            1
+B         2024-10-28 04:00:00+00   1             1            1
+B         2024-12-23 05:00:00+00   1             NULL         1
+
 # One row by its key. The day before is over.
 program
 input trades

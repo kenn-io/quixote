@@ -173,6 +173,31 @@ sym utf8  twice int64
 B         14
 A         12
 
+# The number of rows can have a name, and be made of others.
+program
+let one = 1
+let both = 2 * one
+parameter most : int = 1_0
+
+input trades
+  sym : text
+  size : int
+
+table largest: each row of trades
+  keep sym, size
+  sort by size down
+  first most rows
+
+table result: each row of largest
+  keep sym, size
+  first both rows for each sym
+----
+sym utf8  size int64
+B         7
+A         3
+A         2
+C         2
+
 # So do rows that are the same for a new `sort by`, and the first ones for each value.
 program
 input trades

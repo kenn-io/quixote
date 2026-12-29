@@ -205,6 +205,8 @@ class Making:
 
     def grouped(self, rows: list[Row]) -> list[Row]:
         table = self.table
+        for _, e in table.keys if table.kind == "group" else ():
+            self.look_along_all(e)
         if table.kind in ("one", "group") and not table.split:
             rows = stably_sorted(rows, [(lambda row, value=value: value(row.sources[0]), down) for value, down in by_time(table.sources[0])])
         if table.kind == "one":

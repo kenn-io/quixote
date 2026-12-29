@@ -786,7 +786,7 @@ def make_program(random, inputs, input_lines):
     return "\n".join(text).rstrip()
 
 
-LENGTH = re.compile(r"(?:(?<= [+-] )|(?<=last )|(?<=up to ))(\d+(?:\.\d+)?) (ms|s|min|h|rows?)\b")
+LENGTH = re.compile(r"(?:(?<= [+-] )|(?<=last )|(?<=up to )|(?<=^  first ))(\d+(?:\.\d+)?) (ms|s|min|h|rows?)\b")
 
 
 def with_long_lengths(random, program):
@@ -819,6 +819,11 @@ def with_parameters(random, program):
 
     lines = [line if line.startswith("  known") else LENGTH.sub(one, line) for line in program.split("\n")]
     return "\n".join([*given, *([""] if given else []), *lines])
+
+
+def with_other_letters(random, program):
+    """The same program with the names of some time zones in other letters. Their case does not matter."""
+    return re.sub(r'"[A-Z]\w+/\w+"', lambda zone: random.choice([zone[0], zone[0].lower(), zone[0].upper()]), program)
 
 
 def ends_the_process(sqltest, path, programs, head):
@@ -890,6 +895,7 @@ def write_file(sqltest, path, seed, count, counts):
         programs = [*bad, *good, *programs][:count]
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
+    programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()
@@ -900,8 +906,8 @@ def write_file(sqltest, path, seed, count, counts):
         try:
             if core:
                 roles.compare(program, core)
-        except roles.Differs as error:
-            wrong[program] = str(error)
+        except Exception as error:  # Also if it cannot read a program that the checker accepts.
+            wrong[program] = f"{type(error).__name__}: {error}"
 
     def answers(asked=lambda core: core):
         found = []
