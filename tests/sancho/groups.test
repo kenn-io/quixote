@@ -1,0 +1,160 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:03+00', 20.0::DOUBLE, 5::BIGINT, true),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.5, 1, false),
+  (NULL, TIMESTAMPTZ '2026-01-05 14:30:02+00', 1.0, NULL, NULL),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 11.0, 2, true),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:02+00', 'nan', 3, NULL),
+  (NULL, TIMESTAMPTZ '2026-01-05 14:30:02+00', 2.0, 7, false)) AS t(sym, ts, price, size, buy)
+
+# A group whose key is missing is a group too, and comes last. NaN is the largest number.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: each group of trades by sym
+  rows  = count()
+  sizes = count(size)
+  low   = min(price)
+  high  = max(price)
+  small = min(size)
+  any   = max(buy)
+  last  = max(ts)
+----
+sym utf8?  rows int64  sizes int64  low float64  high float64  small int64?  any boolean?  last timestamp(ns, UTC)
+A          2           2            10.5         11.0          1             true          2026-01-05 14:30:02+00
+B          2           2            20.0         nan           3             true          2026-01-05 14:30:03+00
+NULL       2           1            1.0          2.0           7             false         2026-01-05 14:30:02+00
+
+query
+SELECT sym, count(*) AS rows, count(size) AS sizes, min(price) AS low, max(price) AS high, min(size) AS small, bool_or(buy) AS any, max(ts) AS last
+FROM trades GROUP BY sym ORDER BY sym NULLS LAST
+----
+sym utf8  rows int64  sizes int64  low float64  high float64  small int64  any boolean  last timestamp(us, UTC)
+A         2           2            10.5         11.0          1            true         2026-01-05 14:30:02+00
+B         2           2            20.0         nan           3            true         2026-01-05 14:30:03+00
+NULL      2           1            1.0          2.0           7            false        2026-01-05 14:30:02+00
+
+# The time is a key: the groups of one symbol then come in the order of their time, whatever the order of the keys is.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: each group of trades by ts, sym
+  most = max(size)
+----
+ts timestamp(ns, UTC)   sym utf8?  most int64?
+2026-01-05 14:30:00+00  A          1
+2026-01-05 14:30:02+00  A          2
+2026-01-05 14:30:02+00  B          3
+2026-01-05 14:30:03+00  B          5
+2026-01-05 14:30:02+00  NULL       7
+
+# One group for the whole table. The values of an equation above can be used, and a `let` is no column.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: one group of trades
+  trades = count()
+  let low = min(price * 2.0)
+  spread = max(price * 2.0) - low
+  first  = min(ts)
+  twice  = low + low
+----
+trades int64  spread float64?  first timestamp(ns, UTC)?  twice float64?
+6             nan              2026-01-05 14:30:00+00     4.0
+
+# Without rows there is one group of the whole table, and none of a symbol.
+statement ok
+CREATE TABLE nothing AS SELECT * FROM trades WHERE size > 100
+
+program
+input nothing
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: one group of nothing
+  trades = count()
+  low    = min(price)
+----
+trades int64  low float64?
+0             NULL
+
+program
+input nothing
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: each group of nothing by sym
+  trades = count()
+  low    = min(price)
+----
+sym utf8?  trades int64  low float64
+
+# Groups of groups, and rows of groups.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table seconds: each group of trades by sym, ts
+  trades = count()
+  high   = max(price)
+
+table high: each row of seconds
+  keep trades
+  twice = high * 2.0
+
+table result: each group of high by trades
+  groups = count()
+  most   = max(twice)
+----
+trades int64  groups int64  most float64
+1             4             nan
+2             1             4.0
+
+query
+SELECT trades, count(*) AS groups, max(high * 2) AS most
+FROM (SELECT count(*) AS trades, max(price) AS high FROM trades GROUP BY sym, ts) s GROUP BY trades ORDER BY trades
+----
+trades int64  groups int64  most float64
+1             4             nan
+2             1             4.0
+
+# A table of groups needs no columns but its keys.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float
+  size : int?
+  buy : bool?
+
+table result: each group of trades by buy
+----
+buy boolean?
+false
+true
+NULL

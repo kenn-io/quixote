@@ -936,6 +936,12 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
 
 }  // namespace
 
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos) {
+  const bool given = std::ranges::any_of(st.per_call_tables, [&](const auto& table) { return detail::FoldAscii(table.first) == detail::FoldAscii(name); });
+  if (!given && !st.catalog.FindTemp(name) && !st.catalog.FindMain("", name)) return {};
+  return ResolveNamedTable(st, {.pos = pos, .name = name});
+}
+
 // Determine which leaf indices (0..leaves.size()-1) an expression references.
 void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps) {
   if (ast.kind == ExprKind::Column) {

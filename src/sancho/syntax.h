@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+// The text of a Sancho program as a tree.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "quixote/error.h"
+
+namespace quixote::sancho {
+// Counted from 1, the column in characters.
+struct Place {
+  std::size_t line = 1, column = 1;
+};
+
+// What is wrong, where, and what to write instead.
+std::string Message(Place place, const std::string& message, const std::string& hint = {});
+[[noreturn]] void Refuse(Place place, const std::string& message, const std::string& hint = {},
+                         ErrorCode code = ErrorCode::Invalid);
+// For what the language has and this implementation does not.
+[[noreturn]] void NotYet(Place place, const std::string& what, const std::string& hint = {});
+
+struct Node;
+using NodePtr = std::unique_ptr<const Node>;
+
+// The part of a program that is one value, or one row.
+struct Node {
+  enum class Kind : uint8_t {
+    Int, Decimal, Float, Text, Bool,  // `text` is the value, for a Text without its quotes.
+    Name,        // `text`
+    Column,      // `text` of parts[0], which is a row or the name of a table.
+    Minus,       // of parts[0]
+    Arithmetic,  // `text` is the operator between parts[0] and parts[1].
+    Call,        // `text` is the function, and the parts are its arguments.
+    Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
+  };
+  Kind kind;
+  Place place;
+  std::string text = {};
+  std::vector<NodePtr> parts = {};
+  NodePtr upper = {};
+  bool through = false;  // Whether `upper` itself belongs to it.
+  // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
+  uint32_t depth = 1;
+};
+
+enum class Role : uint8_t { None, Series, Time };
+
+struct TypeName {
+  std::string name;
+  Place place;
+  bool optional = false;
+};
+
+struct InputColumn {
+  std::string name;
+  Place place;
+  TypeName type;
+  Role role = Role::None;
+};
+
+struct Input {
+  std::string name;
+  Place place;
+  std::vector<InputColumn> columns = {};
+};
+
+struct Line {
+  enum class Kind : uint8_t { Let, Equation, Keep };
+  Kind kind;
+  Place place;
+  std::string name = {};
+  NodePtr value = {};                                   // Not for Keep.
+  std::vector<std::pair<std::string, Place>> kept = {};  // For Keep.
+};
+
+struct Table {
+  enum class Kind : uint8_t { Rows, Groups, OneGroup };
+  std::string name;
+  Place place;
+  Kind kind = Kind::Rows;
+  std::string source = {};
+  Place source_place = {};
+  std::vector<std::pair<std::string, Place>> keys = {};  // For Groups.
+  std::vector<Line> lines = {};
+};
+
+struct Program {
+  std::vector<Input> inputs;
+  std::vector<Table> tables;
+};
+
+Program Parse(std::string_view text);
+}  // namespace quixote::sancho

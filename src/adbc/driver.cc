@@ -18,6 +18,7 @@
 #include "interchange/internal.h"
 #include "nanoarrow/nanoarrow.h"
 #include "query.h"
+#include "sancho/core.h"
 #include "quixote/adbc.h"
 #include "quixote/interchange.h"
 #include "quixote/sql.h"
@@ -171,6 +172,8 @@ constexpr std::string_view kCpuThreads = "quixote.cpu_threads";
 constexpr std::string_view kIoThreads = "quixote.io_threads";
 constexpr std::string_view kMemoryLimit = "quixote.memory_limit";
 constexpr std::string_view kQueryMemoryLimit = "quixote.query_memory_limit";
+// EXPERIMENTAL: this can still change. An option of a statement: sql or sancho.
+constexpr std::string_view kStatementLanguage = "quixote.statement.language";
 constexpr std::string_view kKeptMemoryLimit = "quixote.kept_memory_limit";
 
 struct DatabaseState {
@@ -281,7 +284,8 @@ struct BoundData {
 struct StatementState {
   ConnectionState* connection = nullptr;
   std::optional<std::string> sql;
-  std::optional<std::vector<sql::StatementAst>> prepared;
+  bool sancho = false;  // `sql` is a program in Sancho.
+  std::optional<std::vector<sql::StatementAst>> prepared;  // Not for Sancho.
   std::unique_ptr<BoundData> bound;
   std::optional<std::string> target_table, target_catalog, target_schema;
   // The query that the statement had when it got the target of an ingest that has not been executed yet.
@@ -1043,6 +1047,12 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
   return *st.prepared;
 }
 
+const std::string& SanchoProgram(const StatementState& st) {
+  if (!st.sql) Fail(ADBC_STATUS_INVALID_STATE, "statement has no Sancho program");
+  if (st.bound) Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a Sancho program takes no parameters");
+  return *st.sql;
+}
+
 // Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
 // and a function can give something else each time.
 bool IsPlainValue(const sql::ExprAst& value) {
@@ -1173,6 +1183,24 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     Operation execution_op(st, st.executing);
     auto cancelled = [&] { return execution_op.Cancelled(); };
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    // As this statement's own stream, so that StatementCancel stops only this one.
+    const auto start = [&](const Query& planned, const ExecutionOptions& options = {}) {
+      if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      auto execution = StartStream(planned, *st.connection, options);
+      st.SetActive(execution);
+      if (cancelled()) {
+        st.InvalidateActive();
+        execution->CloseStream();
+        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      }
+      return execution;
+    };
+    if (st.sancho) {
+      const auto execution = start(session.Sancho(SanchoProgram(st)));
+      if (out) ExportExecution(execution, out);
+      else Drain(*execution);
+      return;
+    }
     const auto& statements = Parsed(st);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     const auto param_rows = BoundParamRows(st, statements.back(), cancelled);
@@ -1198,13 +1226,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(OneAfterTheOther(std::move(parts)), *st.connection);
-      st.SetActive(execution);
-      if (cancelled()) {
-        st.InvalidateActive();
-        execution->CloseStream();
-        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      }
+      start(OneAfterTheOther(std::move(parts)));
     } else {
       std::optional<int64_t> batch_time_us;
       if (statements.size() == 1 && param_rows.size() > 1) {
@@ -1271,32 +1293,13 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           const auto& stmt = statements[i];
           const bool last = i + 1 == statements.size();
           if (ProducesRows(stmt)) {
-            // Queries run as this statement's own stream, so StatementCancel stops only them.
-            const Query planned = sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us);
-            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            auto execution = StartStream(planned, *st.connection);
-            st.SetActive(execution);
-            if (cancelled()) {
-              st.InvalidateActive();
-              execution->CloseStream();
-              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            }
+            const auto execution = start(sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us));
             if (!(last && out)) Drain(*execution);
             continue;
           }
           if (const auto* explain = std::get_if<sql::ExplainAst>(&stmt.body); explain && explain->analyze) {
-            // The profiled query is this statement's own stream too.
             const Query planned = sql::PlanExplained(session, stmt, no_tables, params);
-            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            ExecutionOptions options;
-            options.profile = true;
-            auto execution = StartStream(planned, *st.connection, options);
-            st.SetActive(execution);
-            if (cancelled()) {
-              st.InvalidateActive();
-              execution->CloseStream();
-              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            }
+            const auto execution = start(planned, {.profile = true});
             Drain(*execution);
             if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
             continue;
@@ -1328,6 +1331,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
 }
 
 Schema ExecuteSchema(StatementState& st) {
+  if (st.sancho) return st.connection->session->Sancho(SanchoProgram(st)).schema();
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
@@ -1691,7 +1695,8 @@ AdbcStatusCode QxStatementPrepare(AdbcStatement* statement, AdbcError* error) {
     st->InvalidateActive();
     if (st->target_table) return;
     st->prepared.reset();
-    (void)Parsed(*st);
+    if (st->sancho) (void)sancho::Check(sancho::Parse(SanchoProgram(*st)));
+    else (void)Parsed(*st);
   });
 }
 
@@ -1719,9 +1724,9 @@ AdbcStatusCode QxStatementGetParameterSchema(AdbcStatement* statement, ArrowSche
     auto* st = LiveStatement(statement);
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     std::lock_guard lock(st->connection->mutex);
-    const auto& statements = Parsed(*st);
-    const auto& stmt = statements.back();
-    auto types = sql::InferParameterTypes(*st->connection->session, stmt);
+    std::vector<std::optional<Type>> types;
+    if (st->sancho) (void)SanchoProgram(*st);
+    else types = sql::InferParameterTypes(*st->connection->session, Parsed(*st).back());
     ArrowSchemaInit(schema);
     if (ArrowSchemaSetTypeStruct(schema, static_cast<int64_t>(types.size())) != NANOARROW_OK) {
       schema->release(schema);
@@ -1886,6 +1891,11 @@ AdbcStatusCode QxStatementSetOption(AdbcStatement* statement, const char* key, c
       else if (v == ADBC_INGEST_OPTION_MODE_REPLACE) st->mode = IngestMode::Replace;
       else if (v == ADBC_INGEST_OPTION_MODE_CREATE_APPEND) st->mode = IngestMode::CreateAppend;
       else Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid ingest mode: " + std::string(v));
+    } else if (k == kStatementLanguage) {
+      const std::string_view v = Required(value, "language");
+      if (v != "sql" && v != "sancho") Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid language: " + std::string(v) + "; it is sql or sancho");
+      st->sancho = v == "sancho";
+      st->prepared.reset();
     } else {
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown statement option: " + std::string(k));
     }

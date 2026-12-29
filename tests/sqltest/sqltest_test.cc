@@ -149,13 +149,33 @@ void TestStatements() {
   Expect(Contains(rest.out, "1 query and 3 statements in 1 file: 4 failed") && Contains(rest.out, "it did not. 1 test after it did not run"), "four failures in one file", rest);
 }
 
+// Programs in Sancho have empty lines, and rows in an order. A `?` stands behind the type of a column that can have missing values.
+void TestPrograms() {
+  const std::string table = "statement ok\nCREATE TABLE t AS SELECT * FROM (VALUES (2.5::DOUBLE, 'b'), (1.5, 'a')) AS v(x, s)\n\n";
+  const std::string program = "program\ninput t\n  x : float?\n  s : text\n\n\ntable r: each row of t\n  keep x, s\n\n----\n";
+  Passes(table + program + "x float64?  s utf8\n2.5  b\n1.5  a\n\nquery\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n");
+  Fails(table + program + "x float64?  s utf8\n1.5  a\n2.5  b\n", 4, "the rows differ");
+  Fails(table + program + "x float64  s utf8\n2.5  b\n1.5  a\n", 4, "the names or types of the columns differ");
+  Fails(table + program + "x float64?  s utf8?\n2.5  b\n1.5  a\n", 4, "the names or types of the columns differ");
+  Fails(table + program, 4, "the answer is missing");
+  Fails(program + "x float64?  s utf8\n", 1, "this failed");
+  Passes("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 22: there is no table 's' above\n");
+  Fails("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 2:\n", 1, "the error message does not contain");
+  Fails(table + "program error Invalid\ninput t\n  s : text\n\ntable r: each row of t\n  keep s\n----\nline\n", 4, "this has to fail, and it did not");
+  Fails("program rowsort\ninput t\n----\n", 1, "`program` stands alone");
+  Fails("program error\ninput t\n----\nx\n", 1, "`program error` needs one kind of error");
+  Fails("program\ninput t\n  x : float\n\nquery\nSELECT 1\n", 1, "a line ---- is missing");
+  Fails("program\n----\nx\n", 1, "the program is missing");
+  Fails("# Why.\nskipif duckdb\nprogram\ninput t\n----\nx\n", 3, "DuckDB never runs a program");
+}
+
 // A mistake in a file is a failure, also where the rest of the file is right.
 void TestMistakes() {
   const std::string good = "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n\n", sql = "\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n";
   Passes(good);
   for (const std::string word : {"spils", "spills", "tolerance", "sort", "Rowsort"}) Fails(good + "query " + word + sql, 7, "`query` can have one more word");
   Fails(good + "query rowsort nosort" + sql, 7, "`query` can have one more word");
-  Fails(good + "querry" + sql, 7, "a test begins with `statement` or `query`, and not with `querry`");
+  Fails(good + "querry" + sql, 7, "a test begins with `statement`, `query` or `program`, and not with `querry`");
   Fails(good + "query\nSELECT 1::BIGINT AS x\n\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\nSELECT\n\n  1::BIGINT AS x\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\n", 7, "the SQL is missing");
@@ -168,7 +188,7 @@ void TestMistakes() {
     Fails(good + "statement count" + count + "\nCREATE TABLE t (x BIGINT)\n", 7, count == "" || count == " 1 2" ? "`statement` needs one of these" : "needs the number of rows");
   for (const std::string kind : {"", " invalid", " Internal", " Cancelled", " Invalid Type"})
     Fails(good + "statement error" + kind + "\nSELECT 1\n----\nx\n", 7, "`statement error` needs one kind of error: Invalid, Type, NotImplemented, ResourceLimit, IO");
-  Fails(good + "set threads 1\n", 7, "a test begins with `statement` or `query`");
+  Fails(good + "set threads 1\n", 7, "a test begins with `statement`, `query` or `program`");
   Fails("# Only a comment.\n", 1, "the file has no tests");
   Fails("", 1, "the file has no tests");
 
@@ -610,6 +630,7 @@ int main() {
   TestOrder();
   TestSame();
   TestStatements();
+  TestPrograms();
   TestMistakes();
   TestLoops();
 #ifndef _WIN32

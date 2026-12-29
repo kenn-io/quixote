@@ -1,0 +1,83 @@
+# An input is a table or view of the session. Its types only have to hold the values of the declared ones.
+statement ok
+CREATE TABLE data AS SELECT 7::SMALLINT AS small, 8::UINTEGER AS wide, 1.5::FLOAT AS single, 3::INTEGER AS whole, 'a' AS word, true AS yes,
+  TIMESTAMPTZ '2026-01-05 14:30:00.123456+00' AS moment, TIMESTAMP '2026-01-05 14:30:00' AS local, 1.25::DECIMAL(5, 2) AS exact, 9::UBIGINT AS huge,
+  DATE '2026-01-05' AS day
+
+statement ok
+CREATE VIEW seen AS SELECT small + 1 AS small, moment FROM data
+
+program
+input data
+  small : int
+  wide : int
+  single : float
+  whole : float
+  word : text
+  yes : bool
+  moment : instant
+
+table result: each row of data
+  keep small, wide, single, whole, word, yes, moment
+----
+small int64  wide int64  single float64  whole float64  word utf8  yes boolean  moment timestamp(ns, UTC)
+7            8           1.5             3.0            a          true         2026-01-05 14:30:00.123456+00
+
+program
+input seen
+  time moment : instant
+  small : int
+
+table result: each row of seen
+  keep small
+----
+moment timestamp(ns, UTC)      small int64
+2026-01-05 14:30:00.123456+00  8
+
+program error Invalid
+input typo
+  x : int
+
+table result: each row of typo
+  keep x
+----
+line 1, column 7: there is no table 'typo'
+    register it in the session, or give it with the call
+
+program error Invalid
+input data
+  Small : int
+
+table result: each row of data
+  keep Small
+----
+line 2, column 3: the table 'data' has no column 'Small'
+    it has small, wide, single, whole, word, yes, moment, local, exact, huge, day
+
+program error Type
+input data
+  word : int
+
+table result: each row of data
+  keep word
+----
+line 2, column 3: data.word is a utf8 in the data, which is no int
+
+program error Type
+input data
+  local : instant
+
+table result: each row of data
+  keep local
+----
+line 2, column 3: data.local is a timestamp(us), which names no moment without its time zone
+    give it one in the data; in SQL, `ts AT TIME ZONE 'UTC'`
+
+program error NotImplemented
+input data
+  huge : int
+
+table result: each row of data
+  keep huge
+----
+line 2, column 3: an int from the uint64 data.huge is not supported yet

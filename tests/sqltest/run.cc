@@ -70,7 +70,7 @@ std::unique_ptr<quixote::Session> MakeSession(std::shared_ptr<quixote::Runtime> 
 
 // Whether a record only reads: a query, or one that has to fail.
 bool Reads(const Record& record) {
-  if (record.query) return true;
+  if (record.query || record.program) return true;
   std::string word;
   for (const char c : record.sql.substr(0, 8))
     if (c != '(' && c != ' ' && c != '\n') word += static_cast<char>(c | 0x20);
@@ -84,8 +84,9 @@ struct Answer {
 };
 
 // Makes the folder for the first statement that names it. The name stands in a text, where an apostrophe is written twice.
-Answer Execute(quixote::Session& session, std::string sql, std::optional<Directory>& folder, std::size_t memory) {
+Answer Execute(quixote::Session& session, const Record& record, std::optional<Directory>& folder, std::size_t memory) {
   Answer answer;
+  std::string sql = record.sql;
   for (std::size_t at = 0; (at = sql.find(kRunFolder, at)) != sql.npos;) {
     if (!folder) folder.emplace();
     std::string path;
@@ -96,6 +97,14 @@ Answer Execute(quixote::Session& session, std::string sql, std::optional<Directo
   try {
     quixote::ExecutionOptions options;
     if (memory) options.memory_limit = uint64_t{memory} << 10;
+    if (record.program) {
+      const auto table = session.Sancho(sql).Collect(options);
+      answer.rows = TableRows(table);
+      const auto& fields = table.schema().fields;
+      for (std::size_t i = 0; i < fields.size(); ++i)
+        if (fields[i].nullable) answer.rows[0][i] += '?';
+      return answer;
+    }
     const auto result = session.Execute(sql, {}, options);
     answer.rows_affected = result.rows_affected;
     if (result.table) answer.rows = TableRows(*result.table);
@@ -136,7 +145,7 @@ std::string Check(Record& record, Answer& answer) {
     for (auto* rows : {&record.expected, &answer.rows})
       if (!rows->empty()) std::sort(rows->begin() + 1, rows->end());
   if (record.expected.empty())
-    return answer.rows.size() > 2 && !record.rowsort && !record.nosort && !OrdersRows(record.sql) ? kNoOrder : "the answer is missing. If this one is right, --complete adds it";
+    return answer.rows.size() > 2 && !record.program && !record.rowsort && !record.nosort && !OrdersRows(record.sql) ? kNoOrder : "the answer is missing. If this one is right, --complete adds it";
   if (record.expected[0] != answer.rows[0]) {
     record.expected = Columns(record.expected), answer.rows = Columns(answer.rows);
     return "the names or types of the columns differ";
@@ -166,7 +175,7 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
   for (auto& record : records) {
     if (record.query && !record.same) continue;
     at(record.line);
-    auto answer = Execute(*session, record.sql, folder, 0);
+    auto answer = Execute(*session, record, folder, 0);
     if (!record.same) continue;  // If a statement goes wrong, the next run says so.
     if (answer.rows.empty())
       failures.push_back({.line = record.line, .message = answer.error_kind.empty() ? "this has no rows. Use `statement` for it" : "this failed in a plain run",
@@ -187,7 +196,7 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
     at(record.line);
     const auto written = runtime->stats().total_spilled_bytes;
     const std::size_t memory = Reads(record) ? settings.memory : 0;
-    auto answer = Execute(*session, record.sql, folder, memory);
+    auto answer = Execute(*session, record, folder, memory);
     ++(record.query ? result.queries : result.statements);
     result.spilled += runtime->stats().total_spilled_bytes > written;
     if (memory && answer.error_kind == "ResourceLimit") {

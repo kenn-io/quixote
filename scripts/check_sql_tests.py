@@ -1,5 +1,6 @@
 #!/usr/bin/env -S uv run --no-sync python
-"""Run the tests in tests/sql with DuckDB, or with the installed quixote package, and compare the answers with those in the files.
+"""Run the tests in tests/sql and tests/sancho with DuckDB, or with the installed quixote package, and compare the answers with
+those in the files.
 
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
@@ -9,7 +10,7 @@
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
 Such a mark that is not needed is an error. One difference needs no mark: a number such as 1 is a BIGINT in Quixote and an
-INTEGER in DuckDB.
+INTEGER in DuckDB. DuckDB leaves out the programs in Sancho.
 """
 import argparse
 from decimal import Decimal
@@ -164,8 +165,14 @@ class Quixote:
     def query(self, sql):
         return self.collect(self.session, sql)
 
+    def program(self, text):
+        return self.valid(self.session.sancho(text))
+
     def collect(self, session, sql):
-        table = pa.table(session.sql(sql).collect())
+        return self.valid(session.sql(sql))
+
+    def valid(self, query):
+        table = pa.table(query.collect())
         table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
         return table
 
@@ -204,6 +211,9 @@ class QuixoteCopies(Quixote):
 
     def query(self, sql):
         return self.collect(self.copy(), sql)
+
+    def program(self, text):
+        return self.valid(self.copy().sancho(text))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
@@ -306,7 +316,11 @@ def difference(engine, test):
     if "same" in test:
         return "`query same` is for generated tests, which only the test program runs. Give this query an answer"
     try:
-        if "answer" in test:
+        if "program" in test:
+            table = engine.program(test["sql"])
+            names, rows = rows_of(table)
+            names = [name + "?" * field.nullable for name, field in zip(names, table.schema)]
+        elif "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
         else:
             count = engine.execute(test["sql"])
@@ -341,6 +355,8 @@ def compare(make, files):
     for path, tests in files.items():
         engine = make()
         for test in tests:
+            if "program" in test and make is DuckDB:
+                continue
             found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
             if bool(found) == bool(reason):
                 same, explained = same + (not found), explained + bool(found)

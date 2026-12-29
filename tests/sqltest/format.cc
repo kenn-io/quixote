@@ -180,7 +180,8 @@ class Parser {
       record.first = std::exchange(comment, 0), record.line = line_, record.duckdb_differs = std::exchange(differs, {});
       if (word == "statement") Statement(words, record);
       else if (word == "query") Query(words, record);
-      else Fail("a test begins with `statement` or `query`, and not with `" + word + "`. An empty line ends a test, so SQL cannot have one");
+      else if (word == "program") Program(words, record);
+      else Fail("a test begins with `statement`, `query` or `program`, and not with `" + word + "`. An empty line ends a test, so SQL cannot have one");
       std::string names;
       for (const auto& [name, value] : variables_) names += (names.empty() ? "" : ", ") + name + " = " + value;
       record.loop = names;
@@ -217,8 +218,8 @@ class Parser {
   // The SQL, and behind ---- the lines of the answer.
   Lines Body(Record& record, bool has_answer) {
     Lines sql, answer;
-    for (; at_ < lines_.size() && !lines_[at_].empty() && lines_[at_] != "----"; ++at_) sql.push_back(Fill(at_));
-    if (sql.empty()) Fail("the SQL is missing. It begins on the next line");
+    for (; at_ < lines_.size() && (record.program || !lines_[at_].empty()) && lines_[at_] != "----"; ++at_) sql.push_back(Fill(at_));
+    if (sql.empty()) Fail((record.program ? "the program" : "the SQL") + std::string(" is missing. It begins on the next line"));
     record.sql = Join(sql, "\n");
     if (at_ < lines_.size() && lines_[at_] == "----") {
       if (!has_answer)
@@ -231,13 +232,18 @@ class Parser {
     return answer;
   }
 
+  // After `statement error` or `program error`.
+  void Error(const Lines& words, Record& record) {
+    if (words.size() != 3 || std::ranges::find(kErrorKinds, words[2]) == kErrorKinds.end())
+      Fail("`" + words[0] + " error` needs one kind of error: " + Join({kErrorKinds.begin(), kErrorKinds.end()}, ", "));
+    record.error_kind = words[2];
+    record.error_text = Join(Body(record, true), "\n");
+  }
+
   void Statement(const Lines& words, Record& record) {
     const auto what = words.size() > 1 ? words[1] : "";
-    if (what == "error" && words.size() == 3 && std::ranges::find(kErrorKinds, words[2]) != kErrorKinds.end()) {
-      record.error_kind = words[2];
-      record.error_text = Join(Body(record, true), "\n");
-    } else if (what == "error") {
-      Fail("`statement error` needs one kind of error: " + Join({kErrorKinds.begin(), kErrorKinds.end()}, ", "));
+    if (what == "error") {
+      Error(words, record);
     } else if (what == "count" && words.size() == 3) {
       int64_t count = 0;
       const auto* const end = words[2].data() + words[2].size();
@@ -248,6 +254,27 @@ class Parser {
     } else if (what == "ok" && words.size() == 2) {
       Body(record, false);
     } else Fail("`statement` needs one of these: ok, count NUMBER, error KIND");
+  }
+
+  void Answer(Record& record) {
+    for (const auto& line : Body(record, true)) record.expected.push_back(SplitRow(line));
+    for (std::size_t i = 1; i < record.expected.size(); ++i)
+      if (const auto values = record.expected[i].size(), columns = record.expected[0].size(); values != columns)
+        throw FormatError(record.answer + i + 1, "a row with " + std::to_string(values) + (values == 1 ? " value" : " values") + " under " +
+                                                     std::to_string(columns) + (columns == 1 ? " column" : " columns") + ". Two spaces separate them");
+  }
+
+  // A program always says in which order its rows come.
+  void Program(const Lines& words, Record& record) {
+    record.program = true;
+    if (!record.duckdb_differs.empty()) Fail("DuckDB never runs a program, so leave out `skipif duckdb`");
+    if (words.size() > 1 && words[1] == "error") {
+      Error(words, record);
+      return;
+    }
+    if (words.size() != 1) Fail("`program` stands alone, or before `error KIND`");
+    record.query = true;
+    Answer(record);
   }
 
   void Query(const Lines& words, Record& record) {
@@ -261,11 +288,7 @@ class Parser {
       return;
     }
     if (words.size() == 2) (words[1] == "rowsort" ? record.rowsort : record.nosort) = true;
-    for (const auto& line : Body(record, true)) record.expected.push_back(SplitRow(line));
-    for (std::size_t i = 1; i < record.expected.size(); ++i)
-      if (const auto values = record.expected[i].size(), columns = record.expected[0].size(); values != columns)
-        throw FormatError(record.answer + i + 1, "a row with " + std::to_string(values) + (values == 1 ? " value" : " values") + " under " +
-                                                     std::to_string(columns) + (columns == 1 ? " column" : " columns") + ". Two spaces separate them");
+    Answer(record);
     const bool ordered = OrdersRows(record.sql);
     if (ordered && (record.rowsort || record.nosort)) Fail("the query has an ORDER BY, so its rows are compared in order. Leave `" + words[1] + "` out");
     if (!ordered && !record.rowsort && !record.nosort && record.expected.size() > 2) Fail(kNoOrder);
