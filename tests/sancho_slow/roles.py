@@ -250,7 +250,8 @@ class Reader:
 
 def compare(program: str, core: list[dict]) -> None:
     """Whether the core has the same tables with the same roles in the same order, or `Differs`. It is asked only for the types of group keys."""
-    moments = {table["name"]: [column["name"] for column in table["columns"] if column["type"] == "instant" and not column["optional"]] for table in reversed(core)}
+    # A key is what the header says. A `where` in a line below can still find that it is there, and then only the type of the column has no `?`.
+    moments = {table["name"]: [column["name"] for column in table["columns"] if column["type"] == "instant" and not column.get("value", column)["optional"]] for table in reversed(core)}
     shapes = Reader(program, moments).shapes
     places: dict[str, list[int]] = {}
     single: list[bool] = []

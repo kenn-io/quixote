@@ -179,7 +179,8 @@ Each step takes the finished result of the one before.
    is the time here, and the others are the series; if several are, the program says which one
    with the word `time`. If `T` has no clock, a key that is a moment and never missing takes this
    place, or a date for which the program says `time`. It only puts the groups in order, and is no
-   clock. The groups stand by series and time, or by the keys if there is no time.
+   clock. The header settles that: a `where` in it can say that a key is there, and one in a line
+   below comes too late. The groups stand by series and time, or by the keys if there is no time.
 4. **Columns.** Each line gives every row one value. A line can use only lines above it, so there
    is always an order in which they can be computed.
 5. **`having`** keeps the rows for which a condition on the finished columns is true. It never
