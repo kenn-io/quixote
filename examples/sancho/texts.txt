@@ -1,0 +1,5 @@
+sym   label      length  soft   plain
+text  text       int     bool   text
+AAPL  TECH-AAPL  5       false  apple
+KO    DRIN-KO    9       false  coca cola
+MSFT  TECH-MSFT  9       true   microsoft

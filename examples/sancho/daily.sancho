@@ -1,0 +1,17 @@
+let NY = "America/New_York"
+
+input readings
+  series place : text
+  time   ts : instant
+  celsius : float
+
+table daily: each group of readings by place, day = date(ts, NY)
+  lowest = min(celsius)
+  change = lowest - prior(lowest)
+
+table result: each row of readings
+  let before_today = last(daily of place before date(ts, NY))
+  keep celsius
+  day    = before_today.day
+  lowest = before_today.lowest
+  change = before_today.change

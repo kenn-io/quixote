@@ -23,6 +23,16 @@ def test_a_program_gives_the_output_that_stands_beside_it(program: Path):
     assert output(program) == program.with_suffix(".txt").read_text(encoding="utf-8")
 
 
+def test_a_mistake_is_found_without_any_rows(capsys):
+    runpy.run_path(str(EXAMPLES / "check.py"))
+    assert capsys.readouterr().out == (EXAMPLES / "check.txt").read_text(encoding="utf-8")
+
+
+def test_python_and_adbc_give_the_same_rows():
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    runpy.run_path(str(EXAMPLES / "connect.py"))
+
+
 if __name__ == "__main__":
     for path in PROGRAMS:
         path.with_suffix(".txt").write_text(output(path), encoding="utf-8")

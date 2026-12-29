@@ -1,0 +1,10 @@
+input stocks
+  key sym : text
+  name : text
+  sector : text
+
+table result: each row of stocks
+  label  = concat(upper(left(sector, 4)), "-", sym)
+  length = length(name)
+  soft   = ends_with(name, "soft")
+  plain  = replace(lower(name), "-", " ")

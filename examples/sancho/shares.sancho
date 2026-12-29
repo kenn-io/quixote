@@ -1,0 +1,7 @@
+input trades
+  sym : text
+  size : int
+
+table result: each row of trades
+  keep all
+  share = round(size / sum(size within sym), 3)

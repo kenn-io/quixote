@@ -25,7 +25,9 @@ nav = [
   ]},
   { "Sancho (experimental)" = [
     { "Introduction" = "sancho/index.md" },
+    { "Time and look-ahead" = "sancho/time.md" },
     { "Sancho reference" = "sancho/reference.md" },
+    { "Functions of Sancho" = "sancho/functions.md" },
   ]},
   { "Reference" = [
     { "Benchmarks" = "benchmarks.md" },
@@ -100,5 +102,5 @@ full_output = "llms-full.txt"
 [project.plugins.llmstxt.sections]
 Start = ["index.md", "installation.md", "contribute.md"]
 Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "vortex.md", "profiling.md"]
-"Sancho, an experimental language for time series" = ["sancho/index.md", "sancho/reference.md"]
+"Sancho, an experimental language for time series" = ["sancho/index.md", "sancho/time.md", "sancho/reference.md", "sancho/functions.md"]
 Reference = ["benchmarks.md", "benchmarks-details.md", "semantics.md", "changelog.md"]

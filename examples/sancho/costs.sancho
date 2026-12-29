@@ -13,9 +13,10 @@ input quotes
 table fills: each row of trades
   let quote = last(quotes of sym through ts)
   keep price, size
-  over = price - (quote.bid + quote.ask) * 0.5
+  over = price - (quote.bid + quote.ask) / 2
 
 table costs: each group of fills by sym
-  trades = count()
-  quoted = count(over)
-  most   = max(over)
+  trades  = count()
+  quoted  = count(over)
+  average = mean(over)
+  paid    = sum(over * size)

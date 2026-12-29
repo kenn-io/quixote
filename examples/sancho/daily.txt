@@ -1,0 +1,10 @@
+place   ts                   celsius  day         lowest   change
+text    instant              float    date?       float?   float?
+cellar  2026-03-07 15:00:00  11.5     missing     missing  missing
+cellar  2026-03-08 04:30:00  10.5     missing     missing  missing
+cellar  2026-03-08 15:00:00  12.0     2026-03-07  10.5     missing
+cellar  2026-03-09 15:00:00  12.5     2026-03-08  12.0     1.5
+roof    2026-03-07 15:00:00  4.0      missing     missing  missing
+roof    2026-03-08 04:30:00  -1.5     missing     missing  missing
+roof    2026-03-08 15:00:00  6.5      2026-03-07  -1.5     missing
+roof    2026-03-09 15:00:00  8.0      2026-03-08  6.5      8.0

@@ -1,0 +1,206 @@
+---
+type: Guide
+title: "Time and look-ahead"
+description: "How Sancho knows when a row was known, how to look back without using later data, and how to work with days and time zones."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T13:00:00Z" }
+---
+
+# Time and look-ahead
+
+Whoever tests an idea on old data can fool themselves with a value that nobody had at that time.
+Sancho refuses such a program before it reads a row. This page says how it decides that, and what to
+write in the usual cases.
+
+!!! note "Not in the latest release yet"
+
+    Release 0.6.0 has no `session.sancho`. To use Sancho today,
+    [build Quixote from source](../installation.md#python-from-source).
+
+## When a row is known
+
+| Row | Known |
+| --- | --- |
+| of an input with a `time` | at that time, or later if the input [says so](#data-that-arrive-late) |
+| of `each row of t` | when the row of `t` is |
+| of a bar, such as `start = floor(ts, 5 min)` | when the bar is over, so 5 minutes after `start` |
+| of a day, such as `day = date(ts, "America/New_York")` | when that day has ended there |
+| of an input without a `time` | always. Sancho takes a list of stocks as known from the beginning. |
+| of a group without a time, such as a total for each symbol | when the data end |
+
+**The rule:** in a table with a time, each row can use only what was known at its own time. A table without
+a time is a report, and can use everything.
+
+## Look back
+
+The cut stands at the end of a lookup and says which rows count:
+
+| Cut | Rows of the other table |
+| --- | --- |
+| `through ts` | up to this time, also those with exactly this time |
+| `before ts` | before this time |
+| `known by ts` | that are known at this time |
+| `at ts` | with exactly this time |
+| `from ts - 5 min before ts` | in the five minutes before. `after` in place of `from` leaves the beginning out. |
+| `from ts - 1 h known by ts` | both conditions together |
+
+A bound can be calculated: `through ts - 1 min` asks what was known a minute ago. For a table whose rows
+are known at their time, `known by ts` and `through ts` are the same.
+
+### Let the caller set how far to look back
+
+In a study you want to try several lengths. Take a number as a parameter and make the length from it:
+
+```sancho
+--8<-- "examples/sancho/parameter.sancho"
+```
+
+```text
+--8<-- "examples/sancho/parameter.txt"
+```
+
+`session.sancho(program, params={"minutes": 1})` runs it for one minute. The program is checked with that value, so a caller cannot
+make it look ahead either: Sancho refuses -1.
+
+## A bar is known when it is over
+
+This gives each trade the last bar that was over:
+
+```sancho
+--8<-- "examples/sancho/complete_bar.sancho"
+```
+
+```text
+--8<-- "examples/sancho/complete_bar.txt"
+```
+
+The trade at 14:31:40 finds nothing, because the bar of 14:30 still runs. With `through ts`, Sancho refuses
+the program.
+
+`last(bars of sym before floor(ts, 5 min))` works too: the bar before the present one is over. In a table made from
+the bars themselves, `prior(high)` is the bar before.
+
+The same holds for days. The lowest temperature of a day is known when that day is over, so each reading looks at an
+earlier day:
+
+```sancho
+--8<-- "examples/sancho/daily.sancho"
+```
+
+```text
+--8<-- "examples/sancho/daily.txt"
+```
+
+`before date(ts, NY)` is the last day before today that has readings. With `through date(ts, NY)` a reading would find
+its own day, and Sancho refuses that. `known by ts` gives the same answer here, and it is right also for values that are
+published later.
+
+Daily data that you have as a table work in the same way, with `time day : date in "America/New_York"` in the input. If they
+come out two hours after the end of the day, add the line `known day + 2 h`.
+
+### Weeks and months
+
+A table of weeks, months, quarters or years is known late with `known by`: a week 5 to 7 hours after its end, a month one to
+four days, a quarter four to six days, and a year about 16 days. That is never too early. If you need the period as soon as it has
+ended, add up its days instead:
+
+```sancho
+--8<-- "examples/sancho/months.sancho"
+```
+
+```text
+--8<-- "examples/sancho/months.txt"
+```
+
+`daily` has 100 shares for each day of January and 200 for each day of February. On 2 March, `late` is still the total of
+January, and `exact` is that of February. For a year, write `1 year` in the three places with `1 month`.
+
+## Data that arrive late
+
+Some data get their time from the event, but reach you later. Say in the input how much later. Here the quotes come
+within ten seconds:
+
+```sancho
+--8<-- "examples/sancho/late.sancho"
+```
+
+```text
+--8<-- "examples/sancho/late.txt"
+```
+
+The trade at 14:36:10 finds the quote of 14:35:15. The trade at 14:35:20 does not, although that quote is five seconds
+older, because it was still on its way. A table made from these quotes is known later as well.
+
+## Look at what came later
+
+To judge a signal, you want to know what happened after it. Mark such a column with **`hindsight`**:
+
+```sancho
+--8<-- "examples/sancho/hindsight.sancho"
+```
+
+```text
+--8<-- "examples/sancho/hindsight.txt"
+```
+
+- **The mark goes on.** A column that uses `moved` needs the mark too, so later data cannot slip into a signal
+  through a second table.
+- **A mark that is not needed is an error.** So each one tells the reader something.
+- `hindsight table name: …` marks a whole table. Use it if a `where`, a `having`, `sort by` or
+  `first n rows` looks ahead.
+- **Mind the end of the data.** `through ts + 5 min` finds the last quote there is, also if the data end after one minute. In the
+  output above, this is the case for the trade at 14:36:10.
+
+`next(price)`, `next 5 rows of price` and `next 5 min of price` look ahead and always need the mark.
+
+## Totals
+
+A total over the whole table is known when the data end. So a trade cannot use the volume of the whole day without a mark:
+
+- **The total so far** is `sum(history of size)`, and that of the last hour `sum(last 1 h of size)`.
+- **The share of the whole** is `hindsight share = size / sum(size within sym)`.
+- **A report** has no time and needs no mark. Leave the line `time` out of the input, or make a table of groups
+  without a time.
+
+## Days and time zones
+
+An `instant` is a moment, and it has a day and an hour only in some place. So everything about days takes the name of a
+time zone:
+
+```sancho
+--8<-- "examples/sancho/days.sancho"
+```
+
+```text
+--8<-- "examples/sancho/days.txt"
+```
+
+The reading of 04:30 UTC on 8 March belongs to 7 March in New York, where it was 23:30. The clocks changed on 8 March, so that
+day has 23 hours.
+
+| You want | Write |
+| --- | --- |
+| the day in a place | `date(ts, "America/New_York")` |
+| the time on the clock there | `time_of_day(ts, "America/New_York")` |
+| the moment at which a day, week or month begins there | `floor(ts, 1 week, "America/New_York")` |
+| the moment of the opening | `instant(day, 09:30, "America/New_York")` |
+| the beginning of a day | `midnight(day, "America/New_York")` |
+| only the trades between 09:30 and 16:00 | `where time_of_day(ts, "America/New_York") from 09:30 before 16:00` |
+| the next month, or the Monday of a week | `day + 1 month`, `floor(day, 1 week)` |
+
+- **A day is no length of time.** `ts + 24 h` is a length, and `day + 1 day` the next day. `ts + 1 day` is refused, because it does
+  not say in which place.
+- **A clock that is set back** shows some times twice. `instant` takes the first one. A time that a clock skips
+  becomes the next one there is.
+- The rules of all zones come with Quixote, for the years 1970 to 2199. A name such as `"New York"` is refused, and
+  the message suggests similar ones.
+
+## What Sancho cannot know
+
+It trusts what the program says about the inputs:
+
+- **The `time` of an input is up to you.** If a file has the time of the event but came an hour later, only a line `known`
+  tells Sancho.
+- **An input without a time counts as known.** A list of the companies of today, used for trades of ten years ago, leaves out
+  those that have failed since.
+- **It cannot look into a view in SQL.** A rounded time in a view is a mistake that Sancho cannot see:
+  with `date_trunc('hour', ts)` as the `time`, a trade at 14:30 could find one of 14:36. Make the bars in Sancho.
