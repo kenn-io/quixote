@@ -1867,6 +1867,70 @@ void SlicesOfListsConvertTheirItems() {
   normalized_schema.release(&normalized_schema);
 }
 
+// Where a row starts whose bytes, counted in bits, do not fit into 64 bits. Nothing may be read there, and the caller keeps
+// the array.
+void ImpossibleOffsetsAreRejected() {
+  const uint8_t valid[1] = {0xff};
+  const int64_t offsets[2] = {0, 0};
+  const uint8_t views[16] = {};
+  const int64_t no_sizes[1] = {0};
+  const auto rejects = [&](const char* format, bool pair, int64_t offset, int64_t length, int64_t child_length, bool nested) {
+    ArrowSchema key{"vu", "key", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema value{"vu", "value", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* pair_fields[2] = {&key, &value};
+    ArrowSchema entries{"+s", "entries", nullptr, 0, 2, pair_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* items[1] = {pair ? &entries : &value};
+    ArrowSchema column{format, "v", nullptr, ARROW_FLAG_NULLABLE, 1, items, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* inner[1] = {&column};
+    ArrowSchema outer{"+s", "r", nullptr, ARROW_FLAG_NULLABLE, 1, inner, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* columns[1] = {nested ? &outer : &column};
+    ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+    const void* view_buffers[3] = {nullptr, views, no_sizes};
+    ArrowArray keys{child_length, 0, 0, 3, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    ArrowArray values = keys;
+    ArrowArray* pair_arrays[2] = {&keys, &values};
+    const void* bitmap[1] = {valid};
+    ArrowArray entry_array{child_length, 0, 0, 1, 2, bitmap, pair_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray* item_arrays[1] = {pair ? &entry_array : &values};
+    const void* list_buffers[2] = {valid, offsets};
+    const bool has_offsets = format[1] == 'l' || format[1] == 'L' || format[1] == 'm';
+    ArrowArray array{length, -1, offset, has_offsets ? 2 : 1, 1, list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray* inner_arrays[1] = {&array};
+    // The rows of the outer record start at the same place.
+    ArrowArray outer_array{length, -1, offset, 1, 1, bitmap, inner_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    if (nested) {
+      array.offset = 0;
+      array.length = offset + length;
+    }
+    ArrowArray* column_arrays[1] = {nested ? &outer_array : &array};
+    const void* no_nulls[1] = {nullptr};
+    ArrowArray root{length, 0, 0, 1, 1, no_nulls, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    bool invalid = false;
+    try {
+      (void)ImportArray(&schema, &root);
+    } catch (const EngineError& error) {
+      invalid = error.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid && root.release && array.release && values.release && schema.release);
+  };
+  // The second and the third are just too large for offsets of 32 and of 64 bits.
+  for (const int64_t offset : {int64_t{1} << 61, INT64_MAX / 32 + 1, INT64_MAX / 64 + 1, INT64_MAX / 4, INT64_MAX - 1}) {
+    for (const int64_t length : {0, 1}) {
+      if (offset != INT64_MAX / 64 + 1) {
+        rejects("+l", false, offset, length, 0, false);
+        rejects("+m", true, offset, length, 0, false);
+      }
+      rejects("+L", false, offset, length, 0, false);
+    }
+    // These have no offsets. Their values do not fit.
+    for (const bool nested : {false, true}) {
+      rejects("+s", false, offset, 1, INT64_MAX, nested);
+      rejects("+w:1", false, offset, 1, INT64_MAX, nested);
+    }
+  }
+}
+
 // A cancel is seen before each array, and while the offsets of a long one are written.
 void FixedSizeListsStopOnACancel() {
   FixedSizeLists in;
@@ -2007,6 +2071,7 @@ int main() {
   converted::SlicesOfRecordsConvertTheirValues();
   converted::SlicesOfListsConvertTheirItems<int32_t>();
   converted::SlicesOfListsConvertTheirItems<int64_t>();
+  converted::ImpossibleOffsetsAreRejected();
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();

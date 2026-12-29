@@ -469,6 +469,28 @@ const void* SliceValidity(const ArrowArray& array) {
   return validity ? validity + array.offset / 8 : nullptr;
 }
 
+// Whether `width` bits for each row, and for one more, can be counted with 64 bits. The import rejects an array for which
+// that is not so, and nothing may be read from it before.
+bool RowsFit(const ArrowArray& array, int64_t width) {
+  return array.length >= 0 && array.offset >= 0 && array.length <= std::numeric_limits<int64_t>::max() - array.offset &&
+         array.offset + array.length < (std::numeric_limits<int64_t>::max() - 7) / width;
+}
+
+// The same for a column, and for the columns whose rows depend on those of a record or a fixed-size list. Those two have
+// only a bitmap, for which nearly any number is possible.
+bool RowsFit(const ArrowSchema* schema, const ArrowArray* array) {
+  if (!array) return false;
+  ArrowSchemaView view{};
+  ArrowError error{};
+  if (ArrowSchemaViewInit(&view, schema, &error) != NANOARROW_OK) return false;
+  if (!RowsFit(*array, std::max<int64_t>(view.layout.element_size_bits[1], 1))) return false;
+  if (view.type != NANOARROW_TYPE_STRUCT && view.type != NANOARROW_TYPE_FIXED_SIZE_LIST) return true;
+  if (array->n_children != schema->n_children || (array->n_children && !array->children)) return false;
+  for (int64_t i = 0; i < array->n_children; ++i)
+    if (!RowsFit(schema->children[i], array->children[i])) return false;
+  return true;
+}
+
 // Whether one of the rows is null. Without a null, the import does not need the bitmap.
 bool HasNulls(const ArrowArray& array) {
   const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
@@ -487,7 +509,7 @@ bool IsSliceOfRecords(const ArrowSchema* schema, const ArrowArray* array) {
       return false;
     more |= child->length > end;
   }
-  return more;
+  return more && RowsFit(schema, array);
 }
 
 // Writes offsets for the rows of `array`, which get the values that `offset` has for 0 to `length`. The rows then start at
@@ -562,7 +584,7 @@ template <class Offset>
 std::optional<Items> ItemsOfRows(const ArrowArray* array, ArrowArray& out, Wrapper& wrapper, NormalizeLimits& remaining,
                                  uint64_t& total_converted) {
   if (array->n_buffers != 2 || !array->buffers || array->n_children != 1 || !array->children[0]) return {};
-  if (array->length < 0 || array->offset < 0 || array->length >= std::numeric_limits<int64_t>::max() - array->offset) return {};
+  if (!RowsFit(*array, sizeof(Offset) * 8)) return {};
   const ArrowArray& items = *array->children[0];
   if (items.length < 0 || items.offset < 0 || items.length > std::numeric_limits<int64_t>::max() - items.offset) return {};
   if (!array->length) {
