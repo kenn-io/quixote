@@ -266,8 +266,12 @@ Some values are computed for every row, whether this row needs them or not, beca
 
 But if nobody reads the column at all, none of this counts.
 
-If there are several errors, it is open which one is reported. If a row causes an error in one `where` and is dropped
-by a later one, it is open whether the program ends.
+**In one case it is open whether the program ends:** if a row has an error and only a later step leaves it out. That step can be a second
+`where`, `having`, `first n rows`, a condition of a table further down, or a lookup that asks for other rows. An implementation can make each
+table whole that the last one needs, and then the error counts. Or it can leave out what nobody asks for, as the engine often does.
+So a program must not rely on either. A `where` above the calculation is the way to keep such a row out.
+
+If there are several errors, it is open which one is reported.
 
 ## What a row may know
 
