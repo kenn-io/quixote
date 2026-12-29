@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -32,18 +33,20 @@ using Names = std::vector<std::string>;
 struct Rows {
   Query query;
   Names names;
+  std::string place = {};  // The column that puts rows in order which are the same in OrderOf(). Without one they stand in that order.
 };
 
 // What something reads of a table.
 struct Needs {
   bool rows = false;
   std::vector<bool> columns, steps;
-  bool ordered = false;  // Whether some step reads the members of a group in their order.
+  bool ordered = false;  // Whether some step reads the members of a group in their order, or
+  bool along = false;    // other rows of the table itself.
+  bool order = false;    // Whether the order matters of rows that are the same in OrderOf().
 };
 
-bool Aggregates(const Value& value) { return value.op >= Op::Count && value.op <= Op::ArgMax; }
-// Whether it depends on the order of the members.
-bool Orders(const Value& value) { return value.op >= Op::First && value.op <= Op::ArgMax; }
+// Whether it depends on the order of the members of a group.
+bool Orders(const Value& value) { return value.op >= Op::First && value.op <= Op::ArgMax && value.window.kind == Window::Kind::Members; }
 
 template <class F>
 void Walk(const Value& value, const F& visit) {
@@ -51,6 +54,9 @@ void Walk(const Value& value, const F& visit) {
   visit(value);
   for (const auto& part : value.parts) Walk(*part, visit);
 }
+
+// Whether an aggregate along rows of the table itself is the same for any order of them.
+bool AnyOrder(const Value& value) { return value.window.kind == Window::Kind::Within && value.op <= Op::Max; }
 
 // The columns that put the rows of a table in order. Rows that are the same in them, or all if there are none, come in the
 // order of the source.
@@ -68,8 +74,8 @@ std::vector<std::size_t> OrderOf(const TableCore& table) {
 // What the last table needs of each one. All that a table or a step reads stands above it.
 std::vector<Needs> FindNeeds(const Core& core) {
   std::vector<Needs> needs;
-  for (const auto& table : core) needs.push_back({false, std::vector<bool>(table.columns.size()), std::vector<bool>(table.steps.size()), false});
-  needs.back().rows = true;
+  for (const auto& table : core) needs.push_back({false, std::vector<bool>(table.columns.size()), std::vector<bool>(table.steps.size())});
+  needs.back().rows = needs.back().order = true;
   needs.back().columns.assign(core.back().columns.size(), true);
   for (auto t = core.size(); t-- > 0;) {
     const auto& table = core[t];
@@ -81,8 +87,10 @@ std::vector<Needs> FindNeeds(const Core& core) {
         if (value.op == Op::Source) needs[table.source].columns[value.index] = true;
         if (value.op == Op::Own || value.op == Op::Found) own.steps[value.step] = true;
         if (value.op == Op::Found) needs[std::get<Lookup>(table.steps[value.step]).table].columns[value.index] = true;
+        own.along = own.along || LooksAlong(value);
+        own.order = own.order || (LooksAlong(value) && !AnyOrder(value));
         if (!Orders(value) || own.ordered) return;
-        own.ordered = true;
+        own.ordered = needs[table.source].order = true;
         for (const auto column : OrderOf(core[table.source])) needs[table.source].columns[column] = true;
       });
     };
@@ -101,9 +109,12 @@ std::vector<Needs> FindNeeds(const Core& core) {
       for (const auto& key : lookup.keys) read(key);
       for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
         if (bound) read(bound);
-      needs[lookup.table].rows = true;
+      needs[lookup.table].rows = needs[lookup.table].order = true;
       for (const auto column : OrderOf(core[lookup.table])) needs[lookup.table].columns[column] = true;
     }
+    if (own.along)
+      for (const auto column : OrderOf(table)) read(table.columns[column].value);
+    if (own.order && table.kind == TableCore::Kind::Rows) needs[table.source].order = true;
   }
   return needs;
 }
@@ -120,9 +131,10 @@ class Planner {
       done_[t] = core_[t].kind == TableCore::Kind::Input ? ReadInput(core_[t], needs_[t]) : Compute(core_[t], needs_[t]);
     }
     const auto& table = core_.back();
-    auto [query, names] = *done_.back();
+    auto [query, names, place] = *done_.back();
     std::vector<SortKey> order;
     for (const auto column : OrderOf(table)) order.push_back({names[column]});
+    if (!place.empty()) order.push_back({place});
     if (!order.empty()) query = query.Sort(std::move(order));
     std::vector<Expr> columns;
     Schema schema;
@@ -239,21 +251,37 @@ class Planner {
     return out;
   }
 
+  // Whether a column is there, or comes with the next query, behind a pass that follows it, or with a query that follows the passes.
+  enum class Waits : uint8_t { No, Query, Pass, After };
+  // Aggregates along rows of a table. The first columns say which rows belong together. In them the rows stand in the order of the table.
+  struct Pass {
+    Names together;
+    bool series;           // Whether that is the series.
+    bool ordered = false;  // Whether something in it depends on the order of the rows.
+    std::vector<detail::FramedExpressions> calls = {};
+  };
+
   // The rows of one table while its steps are computed.
   struct Work {
     const TableCore& table;
     Query query;
+    const Needs& needs;
+    std::string place;                  // As in Rows.
     Names source;                       // The names of the columns of the source. In a group nobody reads them but its aggregates.
     std::vector<Names> steps;           // The name of each value, and of each column that a lookup has found.
-    std::vector<Expr> pending = {};     // Values that no query computes yet.
-    std::vector<bool> waits = {};       // The steps they belong to.
-    std::map<const Value*, std::string> aggregates = {};
+    std::vector<Expr> pending = {};     // Values that no query computes yet, and then
+    std::vector<Pass> passes = {};      // what is asked of other rows, which can read what is pending, and then
+    std::vector<Expr> after = {};       // values that read both.
+    std::vector<Waits> waits = {};      // Of each step.
+    std::map<const Value*, std::string> aggregates = {};  // Of a group, or along rows of this table.
+    std::set<const Value*> asked = {};  // Those of the passes.
+    std::string number = {};            // Of a row in its series, if something asked for it.
     Names keys = {};                    // Of a group.
   };
 
   Rows Compute(const TableCore& table, const Needs& needs) {
     const auto& source = *done_[table.source];
-    Work work{table, source.query, source.names, std::vector<Names>(table.steps.size())};
+    Work work{table, source.query, needs, source.place, source.names, std::vector<Names>(table.steps.size())};
     work.waits.resize(table.steps.size());
     if (table.kind != TableCore::Kind::Rows) {
       Group(work, needs);
@@ -277,6 +305,7 @@ class Planner {
       out.names[c] = Fresh();
       columns.push_back((c < work.keys.size() ? Col(work.keys[c]) : Compile(work, *table.columns[c].value)).Alias(out.names[c]));
     }
+    if (needs.order && !work.place.empty()) columns.push_back(Col(work.place).Alias(out.place = Fresh()));
     out.query = out.query.Select(OrOne(std::move(columns), Fresh()));
     return out;
   }
@@ -304,13 +333,15 @@ class Planner {
   }
 
   // An aggregate that depends on the order of the members. Those that are the same in all of this stand in the order of the input.
-  Expr InOrder(const Work& inside, const Value& value, const Expr& of) const {
+  Expr InOrder(const Work& inside, const Value& value) const {
     const bool last = value.op == Op::Last;
+    const auto of = Argument(inside, value, 0);
     std::vector<detail::ExprAccess::OrderKey> order;
     for (const auto column : OrderOf(core_[inside.table.source])) order.push_back({Col(inside.source[column]), last, last});
+    if (!inside.place.empty()) order.push_back({Col(inside.place), last, last});
     if (order.empty()) order.push_back({Lit(int64_t{0})});  // Without a key the engine takes any row.
     if (value.op == Op::ArgMin || value.op == Op::ArgMax)
-      return detail::ExprAccess::ArgExtreme(of, Compile(inside, *value.parts[1]), value.op == Op::ArgMax, {}, std::move(order));
+      return detail::ExprAccess::ArgExtreme(of, Argument(inside, value, 1), value.op == Op::ArgMax, {}, std::move(order));
     return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, of, std::move(order), last ? "last" : "first", 1, {}, last);
   }
 
@@ -328,37 +359,165 @@ class Planner {
       return;
     }
     const auto& value = *std::get<ValuePtr>(step);
-    Settle(work, value);
+    AskAlong(work, value);
     if (auto name = Plain(work, value)) {
       work.steps[s] = {std::move(*name)};
+      work.waits[s] = WaitsFor(work, value);
       return;
     }
+    Settle(work, value, Waits::After);
+    auto waits = Waits::No;
+    Walk(value, [&](const Value& part) { waits = std::max(waits, WaitsFor(work, part)); });
     work.steps[s] = {Fresh()};
-    work.pending.push_back(Compile(work, value).Alias(work.steps[s][0]));
-    work.waits[s] = true;
+    (waits == Waits::No ? work.pending : work.after).push_back(Compile(work, value).Alias(work.steps[s][0]));
+    work.waits[s] = waits == Waits::No ? Waits::Query : Waits::After;
+  }
+
+  static Waits WaitsFor(const Work& work, const Value& value) {
+    return value.op == Op::Own ? work.waits[value.step] : work.asked.contains(&value) ? Waits::Pass : Waits::No;
+  }
+
+  // Asks for all that `value` reads of other rows of this table.
+  void AskAlong(Work& work, const Value& value) {
+    detail::CheckStack();
+    for (const auto& part : value.parts) AskAlong(work, *part);
+    if (!LooksAlong(value) || work.aggregates.contains(&value)) return;
+    using Rows = Window::Kind;
+    const auto& window = value.window;
+    // A pass can read what the query before it computes, but not what it computes itself.
+    Settle(work, value, Waits::Pass);
+    const auto part = [&](std::size_t i) { return Compile(work, *value.parts[i]); };
+    bool series = window.kind != Rows::Within;
+    Names together;
+    if (!series) {
+      const auto first = Arguments(value);
+      for (auto i = first; i < first + window.peers; ++i) {
+        auto name = Plain(work, *value.parts[i]);
+        if (!name) {
+          Settle(work, *value.parts[i]);
+          name = Fresh();
+          work.pending.push_back(part(i).Alias(*name));
+        }
+        together.push_back(std::move(*name));
+      }
+    }
+    Names line;
+    for (const auto s : work.table.series) line.push_back(OfTable(work, s));
+    if (series) together = line;
+    else if (together == line && work.needs.order) series = true;  // One pass for both.
+    const auto ask = [&](const Expr& what, std::string name, WindowFrame frame) {
+      auto pass = std::ranges::find_if(work.passes, [&](const Pass& p) { return p.series == series && p.together == together; });
+      if (pass == work.passes.end()) pass = work.passes.insert(pass, {together, series});
+      pass->ordered = pass->ordered || series || !AnyOrder(value);
+      pass->calls.push_back({{what.Alias(std::move(name))}, std::move(frame)});
+    };
+    if (window.full && work.number.empty()) ask(RowNumber(), work.number = Fresh(), {});
+    const auto name = work.aggregates[&value] = Fresh();
+    work.asked.insert(&value);
+    if (value.op == Op::Prior || value.op == Op::Next) {
+      const auto distance = static_cast<int64_t>(value.index);
+      ask(value.op == Op::Prior ? part(0).Lag(distance) : part(0).Lead(distance), name, {});
+      return;
+    }
+    using Unit = WindowFrame::Unit;
+    WindowFrame frame{Unit::Rows, {}, 0};
+    switch (window.kind) {
+      case Rows::LastRows: frame.start = 1 - window.length; break;
+      case Rows::NextRows: frame.start = 1, frame.end = window.length; break;
+      // A frame takes in what lies exactly at its beginning. It stops at the current row, also among others of the same time.
+      case Rows::LastTime: frame = {Unit::Range, {1 - window.length, "nanosecond"}, 0, WindowFrame::Exclude::Following}; break;
+      case Rows::NextTime: frame = {Unit::Range, 0, {window.length, "nanosecond"}, WindowFrame::Exclude::Preceding}; break;
+      case Rows::Within: frame.end = {}; break;
+      case Rows::History: case Rows::Members: break;
+    }
+    ask(AggregateOf(work, value), name, std::move(frame));
+  }
+
+  // An argument of an aggregate, which is missing where its condition is not true. So such a row does not count, and an error in it neither.
+  static Expr Argument(const Work& work, const Value& value, std::size_t i) {
+    auto of = Compile(work, *value.parts[i]);
+    return value.filtered ? Where(work, *value.parts.back(), std::move(of), TypeOf(value.parts[i]->type)) : of;
+  }
+
+  // `of` where the condition is true, or nothing. The first part of an `and` that is not true settles it, also if it is missing.
+  static Expr Where(const Work& work, const Value& condition, Expr of, const quixote::Type& type) {
+    detail::CheckStack();
+    if (condition.op == Op::And) return Where(work, *condition.parts[0], Where(work, *condition.parts[1], std::move(of), type), type);
+    return IfElse(Compile(work, condition), std::move(of), LitNull(type));
+  }
+
+  static Expr AggregateOf(const Work& work, const Value& value) {
+    if (!Arguments(value)) return value.filtered ? Where(work, *value.parts.back(), Lit(true), quixote::Type::Boolean).Count() : CountRows();
+    const auto of = Argument(work, value, 0);
+    switch (value.op) {
+      case Op::Count: return of.Count();
+      case Op::Sum: return of.Sum();
+      case Op::Mean: return of.Avg();
+      case Op::Min: return of.Min();
+      case Op::Max: return of.Max();
+      case Op::First: return of.FirstValue(true);
+      case Op::Last: return of.LastValue(true);
+      default: return detail::ExprAccess::ArgExtreme(of, Argument(work, value, 1), value.op == Op::ArgMax, {}, {});
+    }
+  }
+
+  // The name of a column of this table that has a role. Its value is a column of the source, or a group key.
+  static std::string OfTable(const Work& work, std::size_t column) {
+    return column < work.keys.size() ? work.keys[column] : *Plain(work, *work.table.columns[column].value);
   }
 
   // Computes what waits, beside the columns that are there.
-  static void Flush(Work& work) {
-    if (work.pending.empty()) return;
+  void Flush(Work& work) {
+    if (work.pending.empty() && work.passes.empty()) return;
+    Compute(work, work.pending);
+    Names order, inside;  // Inside of a series the first columns are the same.
+    for (const auto column : OrderOf(work.table)) order.push_back(OfTable(work, column));
+    inside.assign(order.begin() + static_cast<std::ptrdiff_t>(work.table.series.size()), order.end());
+    // A pass gives the rows out sorted by its columns. For rows that are the same in all that puts them in order, somebody has to
+    // remember how they stood. They have the same series, but not always the same peers.
+    std::ranges::stable_partition(work.passes, std::not_fn(&Pass::series));
+    for (auto& pass : work.passes) {
+      // The engine makes several steps of a window, each with all columns.
+      detail::ChargePlanWork(4 * (work.query.schema().fields.size() + pass.calls.size()));
+      const bool stays = std::ranges::all_of(pass.together, [&](const auto& name) { return std::ranges::find(order, name) != order.end(); });
+      if (!stays && work.needs.order && work.place.empty()) work.query = work.query.Window({}, {}, {RowNumber().Alias(work.place = Fresh())});
+      // A length of time goes by the time alone.
+      if (pass.series && !work.place.empty() && std::ranges::any_of(pass.calls, [](const auto& call) { return call.frame.exclude != WindowFrame::Exclude::None; }))
+        work.query = work.query.Sort({{std::exchange(work.place, "")}});
+      std::vector<SortKey> keys;
+      if (pass.ordered) {
+        for (const auto& name : pass.series ? inside : order) keys.push_back({name});
+        if (!work.place.empty()) keys.push_back({work.place});
+      }
+      work.query = detail::QueryAccess::Window(work.query, std::move(pass.together), std::move(keys), std::move(pass.calls));
+      if (pass.series) work.place.clear();
+    }
+    Compute(work, work.after);
+    work.passes.clear();
+    work.asked.clear();
+    work.waits.assign(work.waits.size(), Waits::No);
+  }
+
+  static void Compute(Work& work, std::vector<Expr>& values) {
+    if (values.empty()) return;
     std::vector<Expr> columns;
     detail::ChargePlanWork(work.query.schema().fields.size());
     for (const auto& field : work.query.schema().fields) columns.push_back(Col(field.name));
-    std::ranges::move(work.pending, std::back_inserter(columns));
-    work.pending.clear();
-    work.waits.assign(work.waits.size(), false);
+    std::ranges::move(values, std::back_inserter(columns));
+    values.clear();
     work.query = work.query.Select(std::move(columns));
   }
 
-  // Before `value` reads a step that waits. So each step is computed once, however many others read it.
-  static void Settle(Work& work, const Value& value) {
+  // Before `value` reads a step that waits so long or longer. So each step is computed once, however many others read it.
+  void Settle(Work& work, const Value& value, Waits longest = Waits::Query) {
     Walk(value, [&](const Value& part) {
-      if (part.op == Op::Own && work.waits[part.step]) Flush(work);
+      if (WaitsFor(work, part) >= longest) Flush(work);
     });
   }
 
   // The name of the column that has `value`, if there is one.
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
+    if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
     switch (value.op) {
       case Op::Source: return work.source[value.index];
       case Op::Key: return work.keys[value.index];
@@ -366,9 +525,10 @@ class Planner {
       case Op::Found: return work.steps[value.step][value.index];
       case Op::Sum:
         // The engine has no sum of nothing, and here that is 0.
-        if (value.parts[0]->type.optional || work.table.kind == TableCore::Kind::OneGroup) return {};
+        if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
       case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax:
+      case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
         return {};
       default: return {};
@@ -378,9 +538,11 @@ class Planner {
   void Join(Work& work, const Lookup& lookup, Names& found) {
     const auto& other = core_[lookup.table];
     const auto& rows = *done_[lookup.table];
-    for (const auto& key : lookup.keys) Settle(work, *key);
-    for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known})
-      if (*bound) Settle(work, **bound);
+    auto reads = lookup.keys;
+    for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
+      if (bound) reads.push_back(bound);
+    for (const auto& value : reads) AskAlong(work, *value);
+    for (const auto& value : reads) Settle(work, *value);
     // The name of a column with this value, which the join needs. The next query computes it.
     const auto column = [&](const Expr& value) {
       const auto name = Fresh();
@@ -426,7 +588,8 @@ class Planner {
       if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));
     }
     for (const auto s : other.series) right.push_back(found[s]);
-    work.query = work.query.AsofJoin(rows.query.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
+    const auto right_rows = rows.place.empty() ? rows.query : rows.query.Sort({{rows.place}});  // Of several with one time the last one counts.
+    work.query = work.query.AsofJoin(right_rows.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
     if (!lookup.lower) return;
     // The last row up to a time is no row of the cut if it is too early.
     const auto time = Col(found[*other.time]);
@@ -441,7 +604,7 @@ class Planner {
 
   void Group(Work& work, const Needs& needs) {
     std::vector<Expr> keys, aggregates;
-    const Work inside{work.table, work.query, std::exchange(work.source, {}), {}};
+    const Work inside{work.table, work.query, work.needs, std::exchange(work.place, ""), std::exchange(work.source, {}), {}};
     for (const auto key : work.table.keys) {
       work.keys.push_back(Fresh());
       keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
@@ -450,19 +613,9 @@ class Planner {
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
       Walk(*std::get<ValuePtr>(work.table.steps[s]), [&](const Value& value) {
-        if (!Aggregates(value)) return;
+        if (!Aggregates(value) || LooksAlong(value)) return;
         const auto name = work.aggregates[&value] = Fresh();
-        if (value.parts.empty()) {
-          aggregates.push_back(CountRows().Alias(name));
-          return;
-        }
-        const auto of = Compile(inside, *value.parts[0]);
-        if (Orders(value)) {
-          aggregates.push_back(InOrder(inside, value, of).Alias(name));
-          return;
-        }
-        aggregates.push_back((value.op == Op::Count ? of.Count() : value.op == Op::Sum ? of.Sum() : value.op == Op::Mean ? of.Avg() :
-                              value.op == Op::Min ? of.Min() : of.Max()).Alias(name));
+        aggregates.push_back((Orders(value) ? InOrder(inside, value) : AggregateOf(inside, value)).Alias(name));
       });
     }
     if (aggregates.empty()) aggregates.push_back(CountRows().Alias(Fresh()));
@@ -529,7 +682,11 @@ class Planner {
         for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
-      case Op::Sum: return Coalesce({Col(work.aggregates.at(&value)), Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax: {
+        auto out = Col(work.aggregates.at(&value));
+        if (value.op == Op::Sum) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+        return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;
+      }
       case Op::Missing: return LitNull(TypeOf(value.type));
       default: throw EngineError(ErrorCode::Internal, "Sancho has planned a value before what it reads");
     }

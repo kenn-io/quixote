@@ -49,6 +49,16 @@ struct Reading {
   std::string text;
 };
 
+// The rows of the table itself that an aggregate goes along.
+struct Along {
+  enum class Way : uint8_t { Last, LastUpTo, Next, History, Within };
+  Way way;
+  Place place;
+  NodePtr size;  // Of Last and Next: a number of rows, or a length of time.
+  bool rows;     // Whether `size` counts rows.
+  std::vector<NodePtr> peers;  // Of Within: what the rows have in common. Nothing for `all`.
+};
+
 // The part of a program that is one value, or one row.
 struct Node {
   enum class Kind : uint8_t {
@@ -68,7 +78,7 @@ struct Node {
     And, Or,     // of parts[0] and parts[1]
     If,          // parts[0] is the condition, then come both values.
     Otherwise,   // parts[0], or parts[1] if that is missing.
-    Call,        // `text` is the function, and the parts are its arguments.
+    Call,        // `text` is the function, and the parts are its arguments. Without any, an `along` is about its rows themselves.
     Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
   };
   Kind kind;
@@ -81,6 +91,8 @@ struct Node {
   bool from = false;               // Whether `lower` itself belongs to it.
   bool at = false;                 // `upper` is the only time that belongs to it.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
+  std::unique_ptr<Along> along = {};  // Of a Call, or null.
+  NodePtr condition = {};             // Of a Call: what stands behind `where`.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;

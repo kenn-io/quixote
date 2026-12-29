@@ -34,6 +34,24 @@ std::string Name(const Type& type);  // With the digits of a decimal.
 struct Value;
 using ValuePtr = detail::TreePtr<const Value>;
 
+// The rows that an aggregate goes along. Members are those of its group. All others are rows of its own table, in the order of that table:
+// each of them takes the place of the current row in the parts of the aggregate.
+struct Window {
+  enum class Kind : uint8_t {
+    Members,
+    LastRows,  // The current row and those before it in its series, `length` in all.
+    LastTime,  // The current row and those before it whose time is less than `length` nanoseconds earlier.
+    History,   // The current row and all before it.
+    NextRows,  // The `length` rows behind it.
+    NextTime,  // Those behind it whose time is at most `length` nanoseconds later.
+    Within,    // All rows with the same peers, or all if there are none.
+  };
+  Kind kind = Kind::Members;
+  int64_t length = 0;
+  bool full = false;      // Of LastRows: without that many rows there is no value.
+  std::size_t peers = 0;  // How many parts say what the rows of a Within have in common. They stand behind the arguments.
+};
+
 struct Value {
   enum class Op : uint8_t {
     Literal,  // `text`
@@ -61,14 +79,25 @@ struct Value {
     // are 0, and the others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
     // for the least and the greatest parts[1], and of several the first one. Both parts have to be there.
     Count, Sum, Mean, Min, Max, First, Last, ArgMin, ArgMax,
+    Prior, Next,  // The part, for the row that stands `index` places before or behind this one in its series.
   };
   Op op;
   Type type;
   std::size_t index = 0, step = 0;
   std::string text = {};
   std::vector<ValuePtr> parts = {};
+  Window window = {};     // Of an aggregate.
+  bool filtered = false;  // Whether the last part of an aggregate is a condition: only rows count for which it is true.
   std::size_t nodes = 1;  // Of this and all below it. A part can stand in several places, and counts in each.
 };
+
+inline bool Aggregates(const Value& value) { return value.op >= Value::Op::Count && value.op <= Value::Op::ArgMax; }
+// Whether it depends on other rows of its own table.
+inline bool LooksAlong(const Value& value) {
+  return value.op == Value::Op::Prior || value.op == Value::Op::Next || (Aggregates(value) && value.window.kind != Window::Kind::Members);
+}
+// How many parts of an aggregate are its arguments.
+inline std::size_t Arguments(const Value& value) { return value.parts.size() - value.window.peers - value.filtered; }
 
 // The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Each part of the cut can be null.
 // One that is missing for a row lets nothing through.

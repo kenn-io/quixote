@@ -7,7 +7,7 @@ import re
 
 import pyarrow as pa
 
-from .core import Aggregate, Expr, Lines, Members, Pick, Rows, Table
+from .core import Aggregate, Expr, Lines, Members, Own, Pick, Rows, Table
 from .tables import Program
 from .values import ProgramFails, Type, Unsettled, fits, to_float
 
@@ -118,12 +118,15 @@ class Reader:
         self.before_rows = True
         made.where = [self.expr(e, 0) for e in printed.get("where", [])]
         self.before_rows = False
+        # The rows are sorted by the roles first. Everything else can look at other rows.
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
         steps = []
         for i in reversed(range(len(printed["steps"]))):
             if i in self.steps and "value" in printed["steps"][i]:
                 steps.append((f"step {i}", self.expr(printed["steps"][i]["value"], whose)))
-        made.roles = [*reversed(steps), *values]
+        roles = {name[i] for i in [*printed["series"], *order]}
+        made.roles = [value for value in values if value[0] in roles]
+        made.equations = [*reversed(steps), *(value for value in values if value[0] not in roles)]
 
     def reads(self, table: int, column: int | None = None) -> Table:
         self.needed.setdefault(table, set())
@@ -160,9 +163,23 @@ class Reader:
             return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
         if op == "floor" and kind.name == "instant":
             return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
+        if op in ("prior", "next"):
+            return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
         if op in ("count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"):
-            return Expr("aggregate", kind, [self.expr(part, "member") for part in e.get("parts", [])], Aggregate(op, Members("member")))
+            line = self.along(e, whose) if "along" in e else Members("member")
+            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one.
+            condition = self.expr(e["where"], inside) if "where" in e else None
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, "along" in e))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
+
+
+    def along(self, e: dict, whose) -> Own:
+        way, *of = e["along"].split(" ", 1)
+        if way == "within":
+            return Own("walked", way, within=[self.expr(peer, whose) for peer in e["within"]])
+        if of == ["time"]:
+            return Own("walked", way, span=e["length"])
+        return Own("walked", way, count=e.get("length"), full=of == ["rows"] and way == "last")
 
 
 def type_of(printed: dict) -> Type:

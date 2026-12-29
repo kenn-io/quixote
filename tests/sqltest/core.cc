@@ -66,6 +66,8 @@ std::string Show(const ValuePtr& value) {
     case Op::Last: op = "last"; break;
     case Op::ArgMin: op = "arg_min"; break;
     case Op::ArgMax: op = "arg_max"; break;
+    case Op::Prior: op = "prior", more = ", \"distance\": " + std::to_string(value->index); break;
+    case Op::Next: op = "next", more = ", \"distance\": " + std::to_string(value->index); break;
     case Op::Missing: op = "missing"; break;
     case Op::Divide: op = "/"; break;
     case Op::Equal: op = "=="; break;
@@ -85,7 +87,18 @@ std::string Show(const ValuePtr& value) {
     case Op::Otherwise: op = "otherwise"; break;
     case Op::Function: op = value->text; break;
   }
-  if (!value->parts.empty()) more += ", \"parts\": " + List<ValuePtr>(value->parts, Show);
+  const auto& window = value->window;
+  const auto first = value->parts.begin(), peers = first + static_cast<std::ptrdiff_t>(Arguments(*value)), end = peers + static_cast<std::ptrdiff_t>(window.peers);
+  using Rows = Window::Kind;
+  if (window.kind != Rows::Members) {
+    const auto* way = window.kind == Rows::LastRows ? (window.full ? "last rows" : "last up to rows") : window.kind == Rows::LastTime ? "last time" : window.kind == Rows::History ? "history" :
+                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : "within";
+    more += ", \"along\": " + Json(way);
+    if (window.length) more += ", \"length\": " + std::to_string(window.length);
+    if (window.kind == Rows::Within) more += ", \"within\": " + List<ValuePtr>({peers, end}, Show);
+  }
+  if (value->filtered) more += ", \"where\": " + Show(value->parts.back());
+  if (peers != first) more += ", \"parts\": " + List<ValuePtr>({first, peers}, Show);
   return "{\"op\": " + Json(op) + ", " + OfType(value->type) + more + "}";
 }
 

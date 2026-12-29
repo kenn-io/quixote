@@ -314,8 +314,10 @@ class Parser {
 
   NodePtr Finish(Node node) const {
     for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
-    for (const auto* bound : {&node.lower, &node.upper, &node.known})
+    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition})
       if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
+    if (node.along)
+      for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
     if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
     return std::make_unique<Node>(std::move(node));
   }
@@ -556,8 +558,7 @@ class Parser {
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
     if (Sees("missing")) return literal(Node::Kind::Missing, word);
     if (SeesName()) {
-      const bool picks = Sees("last") || Sees("next") || Sees("history");
-      if (picks && (token(1).kind == Token::Kind::Int || Sees("of", 1) || Sees("up", 1))) NotYet(t.place, "a window such as `" + word + " … of`");
+      if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
       if (Sees("(", 1)) return Call();
       if (Sees("[", 1) || Sees("of", 1))
@@ -645,25 +646,79 @@ class Parser {
     return Finish(std::move(node));
   }
 
+  // A number, or a name before `rows` or `of`.
+  bool SeesSize(std::size_t ahead) const {
+    const auto kind = token(ahead).kind;
+    return kind == Token::Kind::Int || kind == Token::Kind::Decimal || (SeesName(ahead) && (Sees("rows", ahead + 1) || Sees("row", ahead + 1) || Sees("of", ahead + 1)));
+  }
+  // Whether these words are a window here, and not names.
+  bool SeesWindow() const {
+    if (Sees("history")) return Sees("of", 1);
+    return ((Sees("last") || Sees("next")) && SeesSize(1)) || (Sees("last") && Sees("up", 1));
+  }
+
+  // `last 20 rows of`, `last 5 min of`, `next 3 rows of` or `history of`, or null if something else stands here.
+  QUIXOTE_OWN_FRAME std::unique_ptr<Along> Window() {
+    if (!SeesWindow()) return {};
+    using Way = Along::Way;
+    const auto start = place();
+    auto way = Take("history") ? Way::History : Take("next") ? Way::Next : Way::Last;
+    NodePtr size;
+    bool rows = false;
+    if (way != Way::History) {
+      if (way == Way::Last) ++at_;
+      const std::string example = way == Way::Next ? "`next 20 rows of price` or `next 10 min of price`" : "`last 20 rows of price` or `last 10 min of price`";
+      if (Take("up")) {
+        Need("to");
+        way = Way::LastUpTo;
+      }
+      if (!SeesSize(0) || ((Sees("rows") || Sees("row")) && Sees("of", 1))) Fail("expected a number of rows or a length of time, found " + Found(), "write for example " + example);
+      const bool number = token().kind != Token::Kind::Name;
+      if (number) {
+        size = Primary();
+      } else {
+        auto node = Make(Node::Kind::Name, place(), token().text);
+        ++at_;
+        size = Finish(std::move(node));
+      }
+      rows = Take("rows") || Take("row");
+      if (!rows && number && size->kind != Node::Kind::Duration) Fail("expected 'rows', found " + Found(), "write for example " + example);
+      if (!rows && way == Way::LastUpTo) Refuse(size->place, "`up to` is for a number of rows", "a length of time takes what is there: leave out `up to`");
+    }
+    Need("of");
+    return std::make_unique<Along>(Along{way, start, std::move(size), rows, {}});
+  }
+
   QUIXOTE_OWN_FRAME NodePtr Call() {
     auto node = Make(Node::Kind::Call, place(), token().text);
     at_ += 2;
-    const auto option = [&] {
-      if (Sees("where") || Sees("within") || (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)))
-        NotYet(place(), "`" + std::string(token().text) + "` in a function");
-      if (SeesName() && Sees(":", 1)) NotYet(place(), "the option `" + std::string(token().text) + ":`");
-    };
-    option();
-    if (!Sees(")")) {
-      do {
-        option();
-        node.parts.push_back(Expression());
-        option();
-        if (Sees("down")) NotYet(place(), "`down` in a function");
-        if (Sees(",") && node.parts[0]->kind == Node::Kind::Rows)
-          Fail("expected ')', found ','", "several series stand in parentheses, as in `quotes of (sym, venue) through ts`");
-      } while (Take(","));
+    if (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)) NotYet(place(), "`distinct` in a function");
+    if (!Sees(")") && !Sees("where")) {
+      node.along = Window();
+      // `this` is the rows themselves.
+      if (!Sees("this") || !(node.along || Sees("within", 1)) || !Take("this")) {
+        do {
+          if (SeesName() && Sees(":", 1)) NotYet(place(), "the option `" + std::string(token().text) + ":`");
+          node.parts.push_back(Expression());
+          if (Sees("down")) NotYet(place(), "`down` in a function");
+          if (Sees(",") && node.parts[0]->kind == Node::Kind::Rows)
+            Fail("expected ')', found ','", "several series stand in parentheses, as in `quotes of (sym, venue) through ts`");
+        } while (Take(","));
+      }
+      if (Sees("within")) {
+        if (node.along) Refuse(place(), "a function has a window or `within`, and not both");
+        node.along = std::make_unique<Along>(Along{Along::Way::Within, place(), {}, false, {}});
+        ++at_;
+        if (Take("(")) {
+          do node.along->peers.push_back(Expression());
+          while (Take(","));
+          Need(")");
+        } else if (!Take("all")) {
+          node.along->peers.push_back(Postfix());
+        }
+      }
     }
+    if (Take("where")) node.condition = Expression();
     Need(")");
     return Finish(std::move(node));
   }

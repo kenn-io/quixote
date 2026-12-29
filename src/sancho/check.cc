@@ -279,10 +279,13 @@ class TableChecker {
   };
 
   void Where(const Node& node) {
+    if (along_) Refuse(node.place, "`where` chooses the rows, and a line above it already looks at other rows (line " + std::to_string(along_->line) + ")", "put `where` first, or choose in a table below: `table t: each row of " + table_.name + " where …`");
     Asked asked;
     {
+      choosing_ = !Grouped();
       const Inside rows(*this, Grouped() ? Scope::Filter : Scope::Line);
       out_.where.push_back(Condition(node, asked));
+      choosing_ = false;
     }
     for (const auto& fact : asked.yes) known_[fact] = asked_by_where_[fact] = 1;
   }
@@ -551,6 +554,8 @@ class TableChecker {
     }
     if (node.kind != Node::Kind::Call || node.parts.size() != 1 || node.parts[0]->kind != Node::Kind::Rows) return {};
     if (node.text != "last") NotYet(node.place, "`" + node.text + "` of rows of another table");
+    if (node.condition) NotYet(node.condition->place, "`where` for rows of another table");
+    if (node.along) Refuse(node.place, "these are rows of another table, and a window goes along this one");
     if (scope_ == Scope::Member) NotYet(node.place, "a lookup inside of an aggregate");
     if (Grouped()) NotYet(node.place, "a lookup in a table of groups");
     const auto& rows = *node.parts[0];
@@ -774,7 +779,9 @@ class TableChecker {
   QUIXOTE_OWN_FRAME ValuePtr Call(const Node& node) {
     if (node.parts.size() == 1 && node.parts[0]->kind == Node::Kind::Rows && Row(node))
       Refuse(node.place, "this is a row, and one value is needed", "write one of its columns: `" + node.text + "(…)." + above_[places_.at(node.parts[0]->text)].columns.front().name + "`");
+    if (node.text == "prior" || node.text == "next") return Neighbor(node);
     if (const auto* function = FindFunction(node.text)) {
+      if (node.along || node.condition) Refuse(node.place, "`" + node.text + "` takes values of one row, and not many rows");
       const auto count = node.parts.size();
       if (count < function->least || count > function->most)
         Refuse(node.place, "`" + node.text + "` takes " + (function->most == 1 ? "one value" : function->least == function->most ? std::to_string(function->least) + " values" : "other values"),
@@ -792,45 +799,115 @@ class TableChecker {
     if (aggregate == aggregates.end()) {
       static const std::map<std::string, std::string, std::less<>> others{
           {"avg", "mean(x)"}, {"average", "mean(x)"}, {"stddev", "std(x)"}, {"len", "length(x)"}, {"coalesce", "x otherwise y"}, {"ifnull", "x otherwise y"},
-          {"lag", "prior(x)"}, {"lead", "next(x)"}, {"date_trunc", "floor(ts, 5 min)"}, {"time_bucket", "floor(ts, 5 min)"}, {"row_number", "place(x)"}};
+          {"lag", "prior(x)"}, {"shift", "prior(x)"}, {"lead", "next(x)"}, {"date_trunc", "floor(ts, 5 min)"}, {"time_bucket", "floor(ts, 5 min)"},
+          {"row_number", "count(history of this)"}, {"cumsum", "sum(history of x)"}, {"cummax", "max(history of x)"}, {"cummin", "min(history of x)"}};
       if (const auto other = others.find(node.text); other != others.end()) Refuse(node.place, "there is no function '" + node.text + "'", "write `" + other->second + "`");
       if (words::Has(words::kFunctionsLater, node.text) ) NotYet(node.place, "the function `" + node.text + "`");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
-    if (!Grouped()) {
-      if (node.parts.empty()) Refuse(node.place, "`" + node.text + "` needs many rows", "a table of groups has them: `table t: each group of " + source_.name + " by …`");
-      NotYet(node.place, "`" + node.text + "` in a table of rows");
-    }
-    if (scope_ == Scope::Member) Refuse(node.place, "an aggregate inside of another one", "give the inner one a name in a table of its own");
-    if (scope_ == Scope::Key) Refuse(node.place, "a group key is calculated for each row, and `" + node.text + "` is about a whole group");
-    if (scope_ == Scope::Filter) Refuse(node.place, "`where` chooses the rows of the groups, and `" + node.text + "` is about a whole group", "a condition on the finished groups will be written `having`");
-    const auto op = aggregate->second;
+    return Aggregate(node, aggregate->second);
+  }
+
+  // Refuses to look at other rows of this table where nobody knows yet which ones there are.
+  void NeedOtherRows(const Node& node) {
+    if (source_.name.empty()) Refuse(node.place, "`" + node.text + "` needs rows, and this is a value for the whole program");
+    if (choosing_) Refuse(node.place, "`where` chooses the rows, so it cannot look at other rows yet", "calculate this in a column, and choose in a table below: `table t: each row of " + table_.name + " where …`");
+    if (scope_ == Scope::Member) Refuse(node.place, "this looks along the rows of the table, and the aggregate around it goes along the members of a group", "make two tables of it");
+    if (scope_ == Scope::Key) Refuse(node.place, "a group key is calculated for each row by itself", "calculate this in a table of its own first");
+    if (scope_ == Scope::Filter) Refuse(node.place, "`where` chooses the rows of the groups, so it cannot look at other rows yet", "calculate this in a table of its own first");
+    if (out_.kind == TableCore::Kind::OneGroup) Refuse(node.place, "this table has only one row");
+    if (!along_) along_ = node.place;
+  }
+  void NeedOrder(const Node& node, Place place) const {
+    if (!out_.time) Refuse(place, "the rows of '" + table_.name + "' have no order", "`" + node.text + "` needs one: a line `time ts : instant` in the input says when a row was");
+  }
+
+  // A number of rows or a length of time that is the same everywhere.
+  int64_t Size(const Node& node, Kind kind) {
+    const auto value = Bind(node);
+    if (kind == Kind::Duration && value->type.kind == Kind::Int && node.kind == Node::Kind::Name) Refuse(node.place, "'" + node.text + "' is a number", "write `" + node.text + " rows of`");
+    if ((value->op != Op::Literal && value->op != Op::Given) || value->type.kind != kind)
+      Refuse(node.place, kind == Kind::Int ? "the number of rows is a whole number that is the same for all rows" : "the length of time is the same for all rows",
+             "write it out, or use a `let` or a parameter of the program");
+    const auto size = std::stoll(value->text);
+    if (size < 1) Refuse(node.place, kind == Kind::Int ? "a number of rows is at least 1" : "a length of time is more than 0 here");
+    return size;
+  }
+
+  // `prior(x)` and `next(x)`, which can be some rows away.
+  QUIXOTE_OWN_FRAME ValuePtr Neighbor(const Node& node) {
+    if (node.parts.empty() || node.parts.size() > 2 || node.along || node.condition)
+      Refuse(node.place, "`" + node.text + "` takes a value and a number of rows", "write for example `" + node.text + "(price)` or `" + node.text + "(price, 5)`");
+    NeedOtherRows(node);
+    NeedOrder(node, node.place);
+    const auto distance = node.parts.size() == 2 ? Size(*node.parts[1], Kind::Int) : 1;
+    auto of = [&] {
+      const Inside other(*this, Scope::Line);
+      return Finished(Bind(*node.parts[0]), node.parts[0]->place);
+    }();
+    const auto type = of->type.With(true);
+    return Make({.op = node.text == "prior" ? Op::Prior : Op::Next, .type = type, .index = static_cast<std::size_t>(distance), .parts = {std::move(of)}});
+  }
+
+  Window Rows(const Node& node, const Along& along) {
+    using Way = Along::Way;
+    using Rows = Window::Kind;
+    if (along.way == Way::Within) return {.kind = Rows::Within, .peers = along.peers.size()};
+    NeedOrder(node, along.place);
+    if (along.way == Way::History) return {.kind = Rows::History};
+    const bool last = along.way != Way::Next;
+    const auto length = Size(*along.size, along.rows ? Kind::Int : Kind::Duration);
+    return {.kind = along.rows ? (last ? Rows::LastRows : Rows::NextRows) : last ? Rows::LastTime : Rows::NextTime, .length = length, .full = along.way == Way::Last && along.rows};
+  }
+
+  // One value of many rows: the members of a group, or rows of this table.
+  QUIXOTE_OWN_FRAME ValuePtr Aggregate(const Node& node, Op op) {
+    const auto& name = node.text;
     const bool pair = op == Op::ArgMin || op == Op::ArgMax;
+    if (!node.along && !Grouped()) {
+      if ((op == Op::Min || op == Op::Max) && node.parts.size() > 1) Refuse(node.place, "`" + name + "` is for many rows", std::string("write `") + (op == Op::Min ? "least" : "greatest") + "(a, b)` for values of one row");
+      const std::string x = pair ? "price, size" : "price";
+      Refuse(node.place, "`" + name + "` needs many rows", "write for example `" + name + "(last 20 rows of " + x + ")` or `" + name + "(history of " + x + ")`; a table of groups has the rows of each group");
+    }
+    Window window;
+    if (node.along) {
+      NeedOtherRows(node);
+      window = Rows(node, *node.along);
+    } else {
+      if (scope_ == Scope::Member) Refuse(node.place, "an aggregate inside of another one", "give the inner one a name in a table of its own");
+      if (scope_ == Scope::Key) Refuse(node.place, "a group key is calculated for each row, and `" + name + "` is about a whole group");
+      if (scope_ == Scope::Filter) Refuse(node.place, "`where` chooses the rows of the groups, and `" + name + "` is about a whole group", "a condition on the finished groups will be written `having`");
+    }
     if (node.parts.size() > (pair ? 2 : 1) || (node.parts.size() < (pair ? 2 : 1) && op != Op::Count))
-      Refuse(node.place, "`" + node.text + "` takes " + (pair ? "two values" : "one value"), pair ? "`" + node.text + "(price, size)` is the price where the size is " + (op == Op::ArgMin ? "smallest" : "largest") : "");
-    if (node.parts.empty()) return Make({.op = Op::Count, .type = {Kind::Int, false}});
-    const auto bind = [&](std::size_t i) {
-      const Inside members(*this, Scope::Member);
-      return Finished(Bind(*node.parts[i]), node.parts[i]->place);
-    };
-    auto of = bind(0);
-    if (pair) {
-      auto by = bind(1);
-      const auto type = of->type.With(of->type.optional || by->type.optional || out_.kind == TableCore::Kind::OneGroup);
-      return Make({.op = op, .type = type, .parts = {std::move(of), std::move(by)}});
+      Refuse(node.place, "`" + name + "` takes " + (pair ? "two values" : "one value"), pair ? "`" + name + "(price, size)` is the price where the size is " + (op == Op::ArgMin ? "smallest" : "largest") : "");
+    // The current row stands in every window that does not look forward, and each group has a row. A single one for the whole table can be
+    // without any.
+    using Rows = Window::Kind;
+    const bool some = !window.full && !node.condition && window.kind != Rows::NextRows && window.kind != Rows::NextTime && (node.along || out_.kind != TableCore::Kind::OneGroup);
+    // Each row in turn is the current one. What the program has asked about this row says nothing about the others.
+    const Inside others(*this, node.along ? Scope::Line : Scope::Member);
+    Asked asked;
+    auto condition = node.condition ? Condition(*node.condition, asked) : nullptr;
+    const Knowing knowing(known_, asked.yes);
+    std::vector<ValuePtr> parts;
+    for (const auto& part : node.parts) parts.push_back(Finished(Bind(*part), part->place));
+    Type type{Kind::Int};
+    if (op != Op::Count) {
+      const auto of = parts[0]->type;
+      const auto place = node.parts[0]->place;
+      if (op == Op::Mean && of.kind == Kind::Duration) NotYet(node.place, "a mean of lengths of time", "a mean of numbers is there: `mean(gap / 1 s)`");
+      if ((op == Op::Sum || op == Op::Mean) && !Number(of.kind) && of.kind != Kind::Duration)
+        Refuse(place, "`" + name + "` is for numbers, and this is " + Name(of.kind), of.kind == Kind::Bool ? "`count(where …)` counts the rows for which it is true" : "");
+      type = op == Op::Mean ? Type{Kind::Float} : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
     }
-    if (op == Op::Mean && of->type.kind == Kind::Duration) NotYet(node.place, "a mean of lengths of time", "a mean of numbers is there: `mean(gap / 1 s)`");
-    if ((op == Op::Sum || op == Op::Mean) && !Number(of->type.kind) && of->type.kind != Kind::Duration)
-      Refuse(node.parts[0]->place, "`" + node.text + "` is for numbers, and this is " + Name(of->type.kind), of->type.kind == Kind::Bool ? "`count()` in a table with `where` counts those that are true" : "");
-    if (op == Op::Count) return Make({.op = op, .type = {Kind::Int, false}, .parts = {std::move(of)}});
-    if (op == Op::Sum) {
-      const Type type{of->type.kind, false, of->type.kind == Kind::Decimal ? 38 : 0, of->type.scale};
-      return Make({.op = op, .type = type, .parts = {std::move(of)}});
-    }
-    // A group has a row. A single one for the whole table can be without any.
-    auto type = of->type.With(of->type.optional || out_.kind == TableCore::Kind::OneGroup);
-    if (op == Op::Mean) type = {Kind::Float, type.optional};
-    return Make({.op = op, .type = type, .parts = {std::move(of)}});
+    // A Count and a Sum of nothing are 0.
+    const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
+    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional;
+    if (node.along)
+      for (const auto& peer : node.along->peers) parts.push_back(Finished(Bind(*peer), peer->place));
+    const bool filtered = condition != nullptr;
+    if (filtered) parts.push_back(std::move(condition));
+    return Make({.op = op, .type = type, .parts = std::move(parts), .window = window, .filtered = filtered});
   }
 
   const Table& table_;
@@ -844,6 +921,8 @@ class TableChecker {
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   Scope scope_ = Scope::Line;
+  bool choosing_ = false;       // Whether this is the `where` of a table of rows.
+  std::optional<Place> along_;  // The first place that looks at other rows of this table.
   std::map<Fact, std::size_t> known_, asked_by_where_;  // What is there, and how many say so. The second holds for every row that is left.
 };
 

@@ -1,6 +1,7 @@
 """The meaning of a program: section 4 for tables, section 6 and appendix A for expressions. Row by row, and every row anew."""
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime
 import math
 
@@ -71,6 +72,7 @@ class Making:
     def __init__(self, program: Program, table: Table):
         self.program, self.table = program, table
         self.rows: list[Row] = []
+        self.along: dict[tuple[int, int], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
 
     # Section 4
 
@@ -86,6 +88,7 @@ class Making:
         put_in_lines(series_of(rows, self.series_values) if table.lines.series or table.lines.order else [rows])
         self.rows = rows
         for name, e in table.equations:
+            self.look_along(e)
             for row, value in [(row, self.value(e, row, {})) for row in rows]:
                 row.values[name] = value
         if not all(self.holds(e, row, {}) for e in table.expects for row in rows):
@@ -97,6 +100,30 @@ class Making:
             count, names = table.first
             rows = first_for_each(rows, count, lambda row: [row.values[name] for name in names])
         return [Row({name: row.values[name] for name in table.columns}) for row in rows]
+
+    def look_along(self, e: Expr) -> None:
+        """Computes every aggregate for every row or group, and what windows look along. So an error in it counts, also where no row looks at it,
+        or in the branch of an `if` that is not taken (6.6)."""
+        line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
+        if isinstance(line, Members):  # Whatever stands inside is about them.
+            for row in self.rows:
+                self.value(e, row, {})
+            return
+        inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
+        inner += line.within if isinstance(line, Own) else [part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else []
+        for part in inner:
+            self.look_along(part)
+        for row in self.rows if e.op in ("shift", "aggregate") else ():
+            if e.op == "shift":
+                self.value(e.parts[0], row, {})
+            elif e.info.walks:
+                if e.info.condition is None or self.holds(e.info.condition, row, {}):
+                    for part in e.parts:
+                        self.value(part, row, {})
+                # Also where a full window is still too short, and nobody sees the value.
+                self.aggregated(replace(e.info, line=replace(line, full=False)), e.parts, e.type, row, {})
+            else:
+                self.value(e, row, {})
 
     def series_values(self, row: Row) -> list:
         return [row.values[name] for name in self.table.lines.series]
@@ -166,13 +193,14 @@ class Making:
         if e.op == "column":
             whose, name = e.info
             return (row if whose == "own" else row.sources[whose] if isinstance(whose, int) else walked[whose]).values[name]
-        if e.op == "shift":
-            other = shifted(row.line, row.at, e.info)
-            return None if other is None else self.value(e.parts[0], other, walked)
+        if (e.op == "shift" or e.op == "aggregate" and e.info.walks) and not walked:
+            if (id(e), id(row)) not in self.along:
+                self.along[id(e), id(row)] = self.looked(e, row, walked)
+            return self.along[id(e), id(row)]
+        if e.op in ("shift", "aggregate"):
+            return self.looked(e, row, walked)
         if e.op == "at":
             return self.value(e.parts[0], walked[e.info], walked)
-        if e.op == "aggregate":
-            return self.aggregated(e.info, e.parts, e.type, row, walked)
         if e.op in ("pick", "there"):
             picked = self.picked(e.info, row, walked)
             if e.op == "there":
@@ -189,6 +217,12 @@ class Making:
             first = self.value(e.parts[0], row, walked)
             return first if first is not None else self.value(e.parts[1], row, walked)
         return operation(e, [self.value(part, row, walked) for part in e.parts])
+
+    def looked(self, e: Expr, row: Row, walked: dict):
+        if e.op == "aggregate":
+            return self.aggregated(e.info, e.parts, e.type, row, walked)
+        other = shifted(row.line, row.at, e.info)
+        return None if other is None else self.value(e.parts[0], other, walked)
 
     def picked(self, pick: Pick, row: Row, walked: dict) -> Row | None:
         found, _ = self.line(pick.line, row, walked)

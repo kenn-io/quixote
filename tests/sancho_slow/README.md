@@ -89,10 +89,25 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
-| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all. A `sum` of nothing is 0 |
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |
 | `arg_min`, `arg_max` | `parts` | the first part, of the member where the second is least or greatest, the first such member in the order of the source. Members without the second play no part |
+| `prior`, `next` | `distance`, `parts` | the part, for the row that stands so many places before or behind this one in its series |
 | `abs`, `floor`, `greatest`, `least` | `parts` | the functions of these names. `floor` takes a moment and a length, and counts from 1970 |
+
+An aggregate can have a condition, `where`: a row or member for which it is not true does not count, and its parts are not computed. And it can go along rows of the
+table itself, which are then no members of a group. Each of them takes the place of the current row in the parts and the condition. `along` says which ones:
+
+| `along` | Also | Rows |
+|---|---|---|
+| `last rows`, `last up to rows` | `length` | the current row and those before it in its series, so many in all. Without that many, `last rows` gives no value |
+| `last time` | `length` | the current row and those before it that are less than so many nanoseconds older |
+| `history` | | the current row and all before it |
+| `next rows`, `next time` | `length` | the rows behind it: so many, or those at most so many nanoseconds later |
+| `within` | `within` | all rows for which these expressions have the same values |
+
+An aggregate is computed for every row or group, and what a window looks along for every row. So an error in it counts, also if no row looks at it, if a full window
+is still too short, or in the branch of an `if` that is not taken.
 
 A type is `bool`, `int`, `decimal(9, 2)` with other numbers, `float`, `text`, `instant` or `duration`, whose text is a number of nanoseconds. If the table does not say otherwise, an operation is missing if a part is. An aggregate leaves out what is missing.
 A whole number that does not fit its type is an error, but only if the result needs the value.

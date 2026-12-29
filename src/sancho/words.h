@@ -31,14 +31,14 @@ inline constexpr auto kLinesLater = std::to_array<std::string_view>({
     "having", "sort", "first", "expect", "define", "measure"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
-inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known"});
+inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for"});
+    "pair", "every", "split", "when", "only", "down", "distinct", "for"});
 
-inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "abs", "float", "floor", "greatest", "least"});
+inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "abs", "float", "floor", "greatest", "least"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
     "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place",
-    "decayed_mean", "exists", "prior", "next", "sign", "mod", "ceil", "round", "sqrt", "exp", "ln", "log10",
+    "decayed_mean", "exists", "sign", "mod", "ceil", "round", "sqrt", "exp", "ln", "log10",
     "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
     "starts_with", "ends_with", "contains", "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 

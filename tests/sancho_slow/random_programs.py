@@ -149,6 +149,9 @@ class Lines:
         visible = {column: kind for column, kind in source.columns.items() if column not in source.marked}
         self.scope = {**visible, **{f"{source.name}.{column}": kind for column, kind in visible.items()}}
         self.made, self.text, self.fresh, self.marked = {}, [], 0, set()
+        self.time = source.time  # That of the table that is made.
+        self.looking = False  # Whether a value can look at other rows of this table.
+        self.asked = {}  # The types of names that are known to be there in the row of an `if`, but not in the rows around it.
 
     def names(self, *kinds):
         return [(name, kind) for name, kind in self.scope.items() if bare(kind) in kinds]
@@ -158,6 +161,8 @@ class Lines:
         if kind == "width":
             return self.random.choice(WIDTHS), "width"
         pick, chance = self.random.choice, self.random.random()
+        if self.looking and depth < 4 and self.random.random() < 0.25 and (made := self.along(kind, depth + 1)):
+            return made
         there = self.names(kind)
         if depth > 2 or chance < 0.4 or kind in ("text", "instant") and there and chance < 0.8:
             written = {"float": ["2.5e0", "float(3)"], "int": ["3", "-7"], "decimal": ["0.25", "-7.5", "10.0"], "bool": ["true"], "text": ['"A"', '"é"']}.get(kind, [])
@@ -195,6 +200,48 @@ class Lines:
         self.random.shuffle(sides)
         return f"({sides[0][0]} {pick('+-*')} {sides[1][0]})", kind + missing(a, b)
 
+    def along(self, kind, depth, early=True):
+        """A value of other rows of this table. If it is `early`, it is known when the row is."""
+        if early and not self.time and self.source.time:
+            return None
+        pick, chance = self.random.choice, self.random.random
+        here, self.scope = self.scope, {**self.scope, **self.asked}
+        try:
+            of = self.value(kind, depth) if kind != "width" else None
+            if not of:
+                return None
+            if self.time and chance() < 0.4:
+                away = pick(["", "", ", 1", ", 2", ", 7"])
+                return f"{'prior' if early or chance() < 0.3 else 'next'}({of[0]}{away})", bare(kind) + "?"
+            peers = [name for name, own in self.scope.items() if bare(own) != "instant"]
+            within = ", ".join([*([self.time] if early and self.time else []), *self.random.sample(peers, min(len(peers), pick([0, 1, 1, 2])))])
+            if not self.time or chance() < 0.3:
+                window, behind = "", f" within {'all' if not within else f'({within})' if ',' in within else within}"
+            else:
+                size = pick(["1 rows", "2 rows", "3 rows", "20 rows", "up to 2 rows", "up to 5 rows", pick(WIDTHS), pick(WIDTHS)])
+                window, behind = "history of " if chance() < 0.25 else f"last {size} of ", ""
+                if not early and "up" not in window and chance() < 0.7:
+                    window = f"next {size.removeprefix('up to ')} of "
+            full = window.startswith("last") and "rows" in window and "up" not in window
+            where = f" where {condition[0]}" if chance() < 0.25 and (condition := self.condition(2)) else ""
+            optional = "?" if full or where or window.startswith("next") else ""
+            if kind == "int" and chance() < 0.5:
+                rows = window + "this" if window else "this"
+                return f"count({pick([window + of[0], rows])}{behind}{where})", "int" + "?" * full
+            exact = [f"{self.source.name}.{column}" for column in self.source.exact if f"{self.source.name}.{column}" in self.scope and bare(self.source.columns[column]) == kind]
+            if kind in ("int", "decimal") and chance() < 0.4:
+                return f"sum({window}{of[0]}{behind}{where})", kind + "?" * full
+            if kind == "float" and exact and chance() < 0.6:
+                argument = pick(exact)
+                if chance() < 0.5:
+                    return f"sum({window}{argument}{behind}{where})", kind + "?" * full
+                return f"mean({window}{argument}{behind}{where})", "float" + (optional or missing(("", self.scope[argument])))
+            if chance() < 0.3 and (by := self.value(pick(["int", "float", "text"]), 2)):
+                return f"{pick(['arg_min', 'arg_max'])}({window}{of[0]}, {by[0]}{behind}{where})", bare(kind) + (optional or missing(of, by))
+            return f"{pick(['first', 'last', 'min', 'max'])}({window}{of[0]}{behind}{where})", bare(kind) + (optional or missing(of))
+        finally:
+            self.scope = here
+
     def called(self, kind, depth):
         """A function of one row."""
         if kind not in FUNCTIONS:
@@ -216,9 +263,10 @@ class Lines:
         if chance < 0.6 and (optional := [name for name, own in self.scope.items() if own == f"{kind}?"]):
             # In one of the branches it is known to be there.
             name = pick(optional)
-            before, self.scope[name] = self.scope[name], kind
+            before, asked = self.scope[name], self.asked
+            self.scope[name], self.asked = kind, {**asked, name: before}
             a = self.value(kind, depth)
-            self.scope[name] = before
+            self.scope[name], self.asked = before, asked
             return (f"({a[0]} if {name} is present else {b[0]})", kind + missing(a, b)) if pick([True, False]) else (f"({b[0]} if {name} is missing else {a[0]})", kind + missing(a, b))
         condition = self.condition(depth)
         if condition[1] == "bool?":
@@ -309,6 +357,8 @@ class Lines:
         else:
             cut = pick([f" through {time}", f" before {time}", f" known by {time}", f" known by {time}", f" through {time} - {pick(WIDTHS)}", f" at {time} - {pick(WIDTHS)}",
                         f" before floor({time}, {pick(WIDTHS)})", f" before {time} + {pick(WIDTHS)} known by {time}", f" known by {time} - {pick(WIDTHS)}"])
+            if self.looking and chance() < 0.3:
+                cut = pick([f" through prior({time})", f" before floor(prior({time}, 2), {pick(WIDTHS)})", f" known by prior({time}) + {pick(WIDTHS)} through {time}"])
             if self.widths is SHORT:
                 cut = f" {pick(['through', 'before', 'at', 'known by'])} {self.moment()[0]}"
                 if chance() < 0.3:
@@ -330,7 +380,15 @@ class Lines:
         free = [column for column in self.source.columns if column not in self.made and column not in self.source.marked]
         self.random.shuffle(free)
         for _ in range(self.random.choice([1, 2, 3, 5])):
+            # From here on no `where` can follow.
+            self.looking = self.looking or self.random.random() < 0.3
             chance = self.random.random()
+            if self.looking and chance < 0.06 and self.time and (made := self.along(self.random.choice(["int", "float", "text"]), 1, early=False)):
+                self.fresh += 1
+                self.text.append(f"  hindsight later_{self.fresh} = {made[0]}")
+                self.made[f"later_{self.fresh}"] = made[1]
+                self.marked.add(f"later_{self.fresh}")
+                continue
             if chance < 0.04 and self.source.time and (found := self.lookup(early=False)):
                 table, text = found
                 self.fresh += 1
@@ -355,7 +413,7 @@ class Lines:
                 value, kind = self.any()
                 self.text.append(f"  let v{self.fresh} = {value}")
                 self.scope[f"v{self.fresh}"] = kind
-            elif chance < 0.45:
+            elif chance < 0.45 and not self.looking:
                 self.text.append(f"  {self.where()}")
             elif chance < 0.55 and free and (column := free.pop()) not in self.made:
                 self.text.append(f"  keep {column}")
@@ -369,8 +427,8 @@ class Lines:
             self.made = {**self.source.columns, **self.made}
         return self.source.series, self.source.time
 
-    def groups(self, keys, calculated):
-        members = self.scope
+    def groups(self, keys, calculated, time):
+        members, self.time = self.scope, time
         own = {key: self.source.columns[key] for key in keys} | calculated
         self.made = dict(own)
         for _ in range(self.random.choice([1, 2, 4])):
@@ -386,11 +444,18 @@ class Lines:
                 forms = [(f"first({argument})", kind), (f"last({argument})", kind), (f"arg_min({argument}, {by[0]})", bare(kind) + missing(("", kind), by)),
                          (f"arg_max({argument}, {by[0]})", bare(kind) + missing(("", kind), by)), ("count()", "int"), (f"count({argument})", "int"), (f"min({argument})", kind), (f"max({argument})", kind)]
             value, kind = self.random.choice(forms)
+            if self.random.random() < 0.2:
+                condition = self.condition(2)[0]
+                value, kind = f"{value[:-1]}{' ' * (value != 'count()')}where {condition})", kind if value[:3] in ("cou", "sum") else bare(kind) + "?"
             self.scope = own = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
             if self.random.random() < 0.3 and bare(kind) in ("int", "decimal", "float"):
                 other = self.value(bare(kind), 2)
                 value, kind = f"{value} {self.random.choice('+-*')} {other[0]}", bare(kind) + missing(("", kind), other)
             self.equation(self.name(), value, kind)
+        self.looking = bool(keys)
+        for _ in range(self.random.choice([0, 0, 1, 2]) if keys else 0):
+            self.scope = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
+            self.equation(self.name(), *self.any())
 
 
 def make_early_or_late(random, inputs, input_lines):
@@ -464,7 +529,7 @@ def make_program(random, inputs, input_lines):
                 own["which"] = value[1]
                 written.append(f"which = {value[0]}")
             header = f"each group of {source.name} by {', '.join(written)}" if keys else f"one group of {source.name}"
-            lines.groups(keys, own)
+            lines.groups(keys, own, time)
             keys = [text.split(" = ")[0] for text in written]
             series = [key for key in keys if key != time] if time else []
         text += [f"table {name}: {header}{where}", *lines.text, ""]

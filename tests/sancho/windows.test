@@ -1,0 +1,374 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0::DOUBLE, 1::BIGINT, 'buy'), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 12.0, 2, 'sell'),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:10+00', 5.0, 7, 'buy'), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 11.0, 3, 'buy'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 15.0, 4, 'sell')) AS t(sym, ts, price, size, side)
+
+# `prior` is missing where there is no such row. `last 3 rows` is one value for each row that has them all, and `up to` takes what is there.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  keep price
+  change = price - prior(price)
+  two    = prior(price, 2)
+  full   = mean(last 3 rows of price)
+  part   = mean(last up to 3 rows of price)
+  high   = max(history of price)
+  number = count(history of this)
+----
+sym utf8  ts timestamp(ns, UTC)   price float64  change float64?  two float64?  full float64?  part float64  high float64  number int64
+A         2026-01-05 14:30:00+00  10.0           NULL             NULL          NULL           10.0          10.0          1
+A         2026-01-05 14:30:10+00  12.0           2.0              NULL          NULL           11.0          12.0          2
+A         2026-01-05 14:30:10+00  11.0           -1.0             10.0          11.0           11.0          12.0          3
+A         2026-01-05 14:31:00+00  15.0           4.0              12.0          12.666666666666666  12.666666666666666  15.0  4
+B         2026-01-05 14:30:10+00  5.0            NULL             NULL          NULL           5.0           5.0           1
+
+# A window of 10 s does not take in what is 10 s old, and never a later row of the same time.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  ten    = sum(last 10 s of size)
+  longer = sum(last 10.000000001 s of size)
+  low    = min(last 1 min of price)
+  latest = last(last 1 min of price)
+  oldest = first(last 1 min of price)
+----
+sym utf8  ts timestamp(ns, UTC)   ten int64  longer int64  low float64  latest float64  oldest float64
+A         2026-01-05 14:30:00+00  1          1             10.0         10.0            10.0
+A         2026-01-05 14:30:10+00  2          3             10.0         12.0            10.0
+A         2026-01-05 14:30:10+00  5          6             10.0         11.0            10.0
+A         2026-01-05 14:31:00+00  4          4             11.0         15.0            12.0
+B         2026-01-05 14:30:10+00  7          7             5.0          5.0             5.0
+
+query
+SELECT sym, ts, sum(size) OVER (PARTITION BY sym ORDER BY ts, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)::BIGINT AS three, count(*) OVER (PARTITION BY ts) AS together
+FROM (SELECT *, row_number() OVER () AS id FROM trades) ORDER BY sym, ts, id
+----
+sym utf8  ts timestamp(us, UTC)   three int64  together int64
+A         2026-01-05 14:30:00+00  1            1
+A         2026-01-05 14:30:10+00  3            3
+A         2026-01-05 14:30:10+00  6            3
+A         2026-01-05 14:31:00+00  9            1
+B         2026-01-05 14:30:10+00  7            3
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  three    = sum(last up to 3 rows of size)
+  together = count(this within ts)
+----
+sym utf8  ts timestamp(ns, UTC)   three int64  together int64
+A         2026-01-05 14:30:00+00  1            1
+A         2026-01-05 14:30:10+00  3            3
+A         2026-01-05 14:30:10+00  6            3
+A         2026-01-05 14:31:00+00  9            1
+B         2026-01-05 14:30:10+00  7            3
+
+# In a window each row in its turn is the current one. So the mean goes over two changes, each against the row before it.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  side : text
+
+table result: each row of trades
+  smooth  = mean(last 2 rows of price - prior(price))
+  rising  = sum(history of size where price > prior(price))
+  bought  = count(last up to 2 rows of this where side == "buy")
+  at_high = arg_max(history of size, price)
+  sold    = last(history of price where side == "sell")
+----
+sym utf8  ts timestamp(ns, UTC)   smooth float64?  rising int64  bought int64  at_high int64  sold float64?
+A         2026-01-05 14:30:00+00  NULL             0             1             1              NULL
+A         2026-01-05 14:30:10+00  2.0              2             1             2              12.0
+A         2026-01-05 14:30:10+00  0.5              2             1             2              12.0
+A         2026-01-05 14:31:00+00  1.5              6             1             4              15.0
+B         2026-01-05 14:30:10+00  NULL             0             1             7              NULL
+
+# What was known when the trade before this one happened.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  known_then = last(trades of sym before prior(ts)).price
+----
+sym utf8  ts timestamp(ns, UTC)   known_then float64?
+A         2026-01-05 14:30:00+00  NULL
+A         2026-01-05 14:30:10+00  NULL
+A         2026-01-05 14:30:10+00  10.0
+A         2026-01-05 14:31:00+00  10.0
+B         2026-01-05 14:30:10+00  NULL
+
+# The rows that came later, and the whole day, are not known yet.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  hindsight then   = next(price)
+  hindsight highest = max(next 2 rows of price)
+  hindsight soon   = count(next 50 s of this)
+  hindsight share  = size / sum(size within sym)
+----
+sym utf8  ts timestamp(ns, UTC)   then float64?  highest float64?  soon int64  share float64?
+A         2026-01-05 14:30:00+00  12.0           12.0              2           0.1
+A         2026-01-05 14:30:10+00  11.0           15.0              2           0.2
+A         2026-01-05 14:30:10+00  15.0           15.0              1           0.3
+A         2026-01-05 14:31:00+00  NULL           NULL              0           0.4
+B         2026-01-05 14:30:10+00  NULL           NULL              0           1.0
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  share = size / sum(size within sym)
+----
+line 7, column 3: 'share' is not known yet when its row is (at ts): `within` takes rows of all times
+    write `history of` for the rows up to this one, or put `ts` among the values of `within` for those of the same time, or write `hindsight share = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  gain = next(price) / price
+----
+line 7, column 3: 'gain' is not known yet when its row is (at ts): `next` looks at rows that come after this one
+    write `hindsight gain = …` if that is meant
+
+# Rows of one time keep their order, also behind a window that puts rows with the same side together.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  side : text
+
+table marked: each row of trades
+  keep price
+  hindsight same_side = count(this within side)
+
+table result: each row of marked
+  former = prior(price)
+----
+sym utf8  ts timestamp(ns, UTC)   former float64?
+A         2026-01-05 14:30:00+00  NULL
+A         2026-01-05 14:30:10+00  10.0
+A         2026-01-05 14:30:10+00  12.0
+A         2026-01-05 14:31:00+00  11.0
+B         2026-01-05 14:30:10+00  NULL
+
+# Along the rows of a table of groups, and with a condition for the members of a group.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  side : text
+
+table bars: each group of trades by sym, start = floor(ts, 10 s)
+  close  = last(price)
+  change = close - prior(close)
+  bought = sum(size where side == "buy")
+  sold   = max(price where side == "sell")
+  trades = sum(history of count())
+
+table result: each row of bars where change is present
+  keep all
+----
+sym utf8  start timestamp(ns, UTC)  close float64  change float64  bought int64  sold float64?  trades int64
+A         2026-01-05 14:30:10+00    11.0           1.0             3             12.0           3
+A         2026-01-05 14:31:00+00    15.0           4.0             0             15.0           4
+
+# How long a window is can stand in one place for the whole program, also as a parameter.
+program
+parameter rows : int = 2
+parameter back : int = 3
+
+let short = 11 s
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  middle = mean(last rows rows of price)
+  old    = prior(price, back)
+  low    = min(last short of price)
+----
+sym utf8  ts timestamp(ns, UTC)   middle float64?  old float64?  low float64
+A         2026-01-05 14:30:00+00  NULL             NULL          10.0
+A         2026-01-05 14:30:10+00  11.0             NULL          10.0
+A         2026-01-05 14:30:10+00  11.5             NULL          10.0
+A         2026-01-05 14:31:00+00  13.0             10.0          15.0
+B         2026-01-05 14:30:10+00  NULL             NULL          5.0
+
+# Without a time there is no order, but rows with something in common there are.
+program
+input trades
+  sym : text
+  price : float
+  size : int
+
+table shares: each row of trades
+  keep sym
+  share = size / sum(size within sym)
+  every = count(this within all)
+
+table result: each group of shares by sym
+  total = sum(share)
+  rows  = max(every)
+----
+sym utf8  total float64  rows int64
+A         1.0             5
+B         1.0             5
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  former = prior(price)
+----
+line 6, column 12: the rows of 'result' have no order
+    `prior` needs one: a line `time ts : instant` in the input says when a row was
+
+# Which rows there are is settled before anything looks along them.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades where price > prior(price)
+  keep price
+----
+line 6, column 48: `where` chooses the rows, so it cannot look at other rows yet
+    calculate this in a column, and choose in a table below: `table t: each row of result where …`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  change = price - prior(price)
+  where price > 10
+----
+line 8, column 15: `where` chooses the rows, and a line above it already looks at other rows (line 7)
+    put `where` first, or choose in a table below: `table t: each row of result where …`
+
+# What has been asked about a row says nothing about the one before it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float?
+
+table result: each row of trades
+  x = (1 if prior(price > 11) else 2) if price is present else 3
+----
+line 7, column 13: this condition can be missing, and then neither side is right
+    write `(…) otherwise false`, or ask `is missing` first
+
+# What a window looks along is calculated for every row, also for the last one, which nobody looks back to.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  x = prior(size * 2_500_000_000_000_000_000)
+----
+integer overflow
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = mean(last 20 of price)
+----
+line 7, column 20: expected 'rows', found 'of'
+    write for example `last 20 rows of price` or `last 10 min of price`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = mean(last up to 5 min of price)
+----
+line 7, column 23: `up to` is for a number of rows
+    a length of time takes what is there: leave out `up to`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = mean(last 0 rows of price)
+----
+line 7, column 17: a number of rows is at least 1
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = mean(price)
+----
+line 7, column 7: `mean` needs many rows
+    write for example `mean(last 20 rows of price)` or `mean(history of price)`; a table of groups has the rows of each group
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = max(price, 5)
+----
+line 7, column 7: `max` is for many rows
+    write `greatest(a, b)` for values of one row

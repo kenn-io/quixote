@@ -73,7 +73,7 @@ class Known {
       case Op::Own: return until_[mode][value.step];
       case Op::Found: return std::max(until_[mode][value.step], Foreign(above_[std::get<Lookup>(table_.steps[value.step]).table], value.index));
       default: {
-        Span out = kNever;
+        Span out = LooksAlong(value) ? Rows(value) : kNever;
         for (const auto& part : value.parts) out = std::max(out, Until(*part, mode));
         return out;
       }
@@ -107,6 +107,7 @@ class Known {
         return OfSome(value.parts, mode, value.text == "least");
       }
       case Op::If: return OfSome({value.parts[1], value.parts[2]}, mode, false);
+      case Op::Prior: return IsTime(*value.parts[0]) ? Range{kNever, 0} : Range{};
       case Op::Otherwise: return OfSome(value.parts, mode, false);
       default: return {};
     }
@@ -142,6 +143,7 @@ class Known {
         at = std::get<ValuePtr>(table_.steps[at->step]).get();
         continue;
       }
+      if (LooksAlong(*at) && Rows(*at) > limit) return Forward(*at);
       if (at->op != Op::Found) {
         at = late(at->parts);
         if (!at) return {{0, 0}, "it depends on later data", ""};
@@ -166,6 +168,33 @@ class Known {
   std::string TimeName() const { return table_.columns[*table_.time].name; }
 
  private:
+  // Whether it is the time of the row itself.
+  bool IsTime(const Value& value) const {
+    const auto* at = &value;
+    while (at->op == Op::Own) at = std::get<ValuePtr>(table_.steps[at->step]).get();
+    return at->op == Op::Source ? table_.kind == TableCore::Kind::Rows && at->index == source_.time : at->op == Op::Key && at->index == table_.time;
+  }
+
+  // When the rows that a value looks along are known. In a series no row before another one has a later time.
+  Span Rows(const Value& value) const {
+    using Rows = Window::Kind;
+    if (value.op == Op::Prior) return table_.delay;
+    if (value.op == Op::Next) return kAlways;
+    switch (value.window.kind) {
+      case Rows::LastRows: case Rows::LastTime: case Rows::History: return table_.delay;
+      case Rows::Within: {
+        const auto peers = value.parts.begin() + static_cast<std::ptrdiff_t>(Arguments(value));
+        return std::any_of(peers, peers + static_cast<std::ptrdiff_t>(value.window.peers), [&](const auto& peer) { return IsTime(*peer); }) ? table_.delay : kAlways;
+      }
+      default: return kAlways;
+    }
+  }
+  Reason Forward(const Value& value) const {
+    if (value.op != Op::Next && value.window.kind == Window::Kind::Within)
+      return {{0, 0}, "`within` takes rows of all times", "write `history of` for the rows up to this one, or put `" + TimeName() + "` among the values of `within` for those of the same time"};
+    return {{0, 0}, "`next` looks at rows that come after this one", ""};
+  }
+
   // A column of a row of another table, apart from when that row is known.
   static Span Foreign(const TableCore& table, std::size_t column) { return table.status == Status::Open || table.columns[column].hindsight ? kAlways : kNever; }
 
