@@ -1782,7 +1782,8 @@ class Parser {
       }
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
-        if (MatchKw("null")) {
+        // A condition that is neither true nor false is null.
+        if (MatchKw("null") || MatchKw("unknown")) {
           auto e = Node(ExprKind::IsNull, p);
           e.flag = neg;
           Finish(e, std::move(left));
@@ -1806,7 +1807,7 @@ class Parser {
           left = std::move(e);
           continue;
         }
-        Fail(Peek().pos, "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS");
+        Fail(Peek().pos, "expected NULL, UNKNOWN, TRUE, FALSE, or DISTINCT FROM after IS");
       }
 
       const bool negated = AtKw("not") &&
