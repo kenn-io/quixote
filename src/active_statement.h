@@ -32,7 +32,8 @@ class ActiveStatements {
 // were planned meanwhile.
 class CancelledWith {
  public:
-  explicit CancelledWith(const CancelToken& token) noexcept;
+  // With null, nothing outside cancels it.
+  explicit CancelledWith(const CancelToken* token) noexcept;
   ~CancelledWith();
   CancelledWith(const CancelledWith&) = delete;
   CancelledWith& operator=(const CancelledWith&) = delete;
@@ -92,6 +93,7 @@ class ActiveStatement {
   template <class F>
   static void OnItsOwn(F call) {
     const Asking asking(nullptr);
+    const CancelledWith alone(nullptr);
     call();
   }
   // Throws what the host has thrown when it was asked, if it did. The planner can try something else after an error,

@@ -72,24 +72,54 @@ def test_cancel_ends_the_planning_of_its_own_statement(conn):
         cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
         for i in range(1, 11):
             cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
-    with conn.cursor() as other, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
-        other.execute("SELECT x FROM range(100000) t(x)")
-        first = other.fetchone()
+    with unread_stream(conn) as rows, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
         statement = cur.adbc_statement
         statement.set_sql_query("SELECT x FROM v10")
         # A cancel can come before the planning begins or after it has ended. Then another one follows.
         for _ in range(200):
             planning = pool.submit(statement.execute_schema)
-            while not planning.done():
-                with contextlib.suppress(adbc_driver_manager.ProgrammingError):  # There is no operation to cancel.
-                    statement.cancel()
+            cancel_until_done(statement, planning)
             if error := planning.exception():
                 assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error)
                 break
         else:
             pytest.fail("no planning was cancelled")
-        # The stream of the other statement goes on.
-        assert first == (0,) and len(other.fetchall()) == 99_999
+        assert sum(batch.num_rows for batch in rows) == UNREAD
+
+
+def test_cancel_ends_only_the_statement_that_writes(conn):
+    with unread_stream(conn) as rows, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
+        statement = cur.adbc_statement
+        # Without a cancel it would run for years.
+        statement.set_sql_query("CREATE TABLE big AS SELECT sum(a.x * b.x * c.x) AS x FROM range(100000) a(x), range(100000) b(x), range(100000) c(x)")
+        writing = pool.submit(statement.execute_update)
+        try:
+            with qadbc.connect() as elsewhere, elsewhere.cursor() as queries:
+                for _ in range(20):  # Meanwhile it has got to its rows. If it has not, the cancel ends it earlier.
+                    queries.execute("SELECT 1")
+        finally:
+            cancel_until_done(statement, writing)
+        error = writing.exception()
+        assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error)
+        assert sum(batch.num_rows for batch in rows) == UNREAD
+
+
+UNREAD = 1_000_000  # Far more rows than a stream makes before somebody reads them. As Arrow batches they cost next to nothing.
+
+
+@contextlib.contextmanager
+def unread_stream(conn):
+    """The result of another statement, which has not ended yet, because nobody has read anything."""
+    with contextlib.closing(adbc_driver_manager.AdbcStatement(conn.adbc_connection)) as statement:
+        statement.set_sql_query(f"SELECT x FROM range({UNREAD}) t(x)")
+        handle, _ = statement.execute_query()
+        yield pa.RecordBatchReader._import_from_c(handle.address)
+
+
+def cancel_until_done(statement, running):
+    while not running.done():
+        with contextlib.suppress(adbc_driver_manager.ProgrammingError):  # There is no operation to cancel.
+            statement.cancel()
 
 
 def test_ingest_and_metadata(conn):

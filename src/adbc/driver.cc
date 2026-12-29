@@ -298,7 +298,6 @@ struct StatementState {
   mutable std::mutex active_mutex;
   std::shared_ptr<Execution> active;
   std::atomic<bool> executing{false};         // StatementExecuteQuery loop in progress
-  std::atomic<bool> ddl_running{false};       // cancelled through the session
   std::atomic<bool> binding{false};           // BindStream or ingest in progress
   std::atomic<bool> cancel_requested{false};  // checked by binding, ingest, and script execution
   detail::CancelSource* planning = nullptr;  // Of the operation in progress. Needs active_mutex.
@@ -360,7 +359,7 @@ struct Busy {
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
 struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
-  // operation also advances the epoch past it.
+  // operation also advances the epoch past it. A statement has one operation at a time.
   Operation(StatementState& st, std::atomic<bool>& flag)
       : st(st), flag(flag), epoch(st.connection->cancel_epoch->load()) {
     {
@@ -381,19 +380,14 @@ struct Operation {
   Operation& operator=(const Operation&) = delete;
   // StatementCancel, or ConnectionCancel since this operation started.
   bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch->load() != epoch; }
+  void Check() const { if (Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled"); }
   StatementState& st;
   std::atomic<bool>& flag;
   uint64_t epoch;
   // What is planned meanwhile, on this thread, ends as soon as StatementCancel is called, and not only when somebody asks
   // Cancelled(). Other statements of the connection go on.
   detail::CancelSource planning;
-  const detail::CancelledWith cancelled_with{planning.token()};
-};
-
-struct ScopedFlag {
-  explicit ScopedFlag(std::atomic<bool>& flag) : flag(flag) { flag = true; }
-  ~ScopedFlag() { flag = false; }
-  std::atomic<bool>& flag;
+  const detail::CancelledWith cancelled_with{&planning.token()};
 };
 
 template <class T>
@@ -1261,10 +1255,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       const auto execute = [&](const sql::StatementAst& stmt, const std::vector<sql::BoundParam>& params) {
         SqlExecutionResult result;
         {
-          // DDL collects inside the SQL layer; StatementCancel reaches it via both the
-          // session and the operation cancellation token checked during planning,
-          // collection startup, and publication.
-          ScopedFlag ddl(st.ddl_running);
+          // What a statement writes is collected inside the SQL layer. The operation cancels it there.
           result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
         }
         if (result.rows_affected >= 0) {
@@ -1356,7 +1347,6 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
 }
 
 Schema ExecuteSchema(StatementState& st) {
-  const Operation operation(st, st.executing);
   if (st.sancho) return st.connection->session->Sancho(SanchoProgram(st)).schema();
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
@@ -1741,7 +1731,10 @@ AdbcStatusCode QxStatementExecuteSchema(AdbcStatement* statement, ArrowSchema* s
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     std::lock_guard lock(st->connection->mutex);
     st->InvalidateActive();
-    detail::interop::WriteSchema(ExecuteSchema(*st), schema);
+    const Operation operation(*st, st->executing);
+    const auto result = ExecuteSchema(*st);
+    operation.Check();  // A cancel can come while the text is parsed, or between two passes of planning.
+    detail::interop::WriteSchema(result, schema);
   });
 }
 
@@ -1754,6 +1747,7 @@ AdbcStatusCode QxStatementGetParameterSchema(AdbcStatement* statement, ArrowSche
     const Operation operation(*st, st->executing);
     if (st->sancho) (void)SanchoProgram(*st);
     else types = sql::InferParameterTypes(*st->connection->session, Parsed(*st).back());
+    operation.Check();
     ArrowSchemaInit(schema);
     if (ArrowSchemaSetTypeStruct(schema, static_cast<int64_t>(types.size())) != NANOARROW_OK) {
       schema->release(schema);
@@ -1944,8 +1938,8 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     bool cancelled = false;
-    // Set cancel_requested before inspecting active/ddl_running so ExecuteQuery
-    // cannot publish a new stream or start a DDL collection without seeing it.
+    // Set cancel_requested before inspecting active, so ExecuteQuery cannot publish a
+    // new stream without seeing it.
     if (st->executing) {
       st->cancel_requested = true;
       cancelled = true;
@@ -1965,12 +1959,6 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
     }
     if (st->binding) {
       st->cancel_requested = true;  // checked before bound data or ingest is published
-      cancelled = true;
-    }
-    if (st->ddl_running) {
-      // DDL collects inside the SQL layer, which has no per-statement handle.
-      st->cancel_requested = true;
-      st->connection->session->Cancel();
       cancelled = true;
     }
     if (!cancelled) Fail(ADBC_STATUS_INVALID_STATE, "statement has no operation to cancel");

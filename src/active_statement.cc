@@ -28,7 +28,7 @@ const EngineError& StatementCancelled() {
 
 void ThrowCancelled() { throw EngineError(StatementCancelled()); }
 
-CancelledWith::CancelledWith(const CancelToken& token) noexcept : previous_(std::exchange(cancelled_with, &token)) {}
+CancelledWith::CancelledWith(const CancelToken* token) noexcept : previous_(std::exchange(cancelled_with, token)) {}
 CancelledWith::~CancelledWith() { cancelled_with = previous_; }
 
 void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept {
