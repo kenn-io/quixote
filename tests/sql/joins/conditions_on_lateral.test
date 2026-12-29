@@ -158,6 +158,19 @@ id int32  a int32  b int32
 2         2        2
 2         2        2
 
+# Two outputs are called n, and so is a column of the table behind the subquery. WHERE means that column.
+query
+SELECT count(*) AS n, CAST(sum(found) AS BIGINT) AS found FROM (SELECT t.id AS n, l.a AS n, s.n AS found FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l JOIN (VALUES (1, 7), (2, 8)) AS s(a, n) ON s.a = l.a WHERE n = 7) q
+----
+n int64  found int64
+2        14
+
+query
+SELECT count(*) AS n, CAST(sum(own) AS BIGINT) AS own FROM (SELECT t.id AS n, l.a AS n, l.a AS own FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l LEFT JOIN (VALUES (1, 7), (2, 8)) AS s(a, n) ON s.a = l.a WHERE n IS NULL AND l.b = 2) q
+----
+n int64  own int64
+2        7
+
 # In a UNION with a DECIMAL column, // keeps the fraction also for the whole numbers of the other part: 3 // 2 is 1.5. By
 # itself, a whole number that comes from more than 64 bits gives 1.
 query

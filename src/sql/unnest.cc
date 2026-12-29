@@ -1300,7 +1300,11 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
         if (push) {
           auto [subquery, conditions] = MoveConditionsInto(st, lateral, left_names, [&](const std::vector<ColumnRef>& cols) {
             auto all = join.on ? Conjuncts(*join.on) : std::vector<ExprAst>();
-            if (type != JoinType::Left) std::ranges::move(where(cols), std::back_inserter(all));
+            // As in ConditionsOn, a name that is ambiguous now can be the column of a table that comes later.
+            try {
+              if (type != JoinType::Left) std::ranges::move(where(cols), std::back_inserter(all));
+            } catch (const EngineError&) {
+            }
             return all;
           });
           inside.subquery = std::move(subquery);
