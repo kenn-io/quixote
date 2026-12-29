@@ -479,14 +479,12 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
 void JoinByKeysWithNulls(std::vector<MultiLeafPred>& conditions, const std::vector<Relation>& leaves) {
   const auto compares = [](const MultiLeafPred& c, std::string_view op) { return c.ast.kind == ExprKind::Binary && c.ast.text == op; };
   if (std::ranges::none_of(conditions, [&](const auto& c) { return compares(c, "is_not_distinct_from"); })) return;
-  // The inputs that equalities connect have the same number.
+  // The inputs that equalities connect have the same number. One that reads several inputs on a side gives no key between those.
   std::vector<size_t> group(leaves.size());
   std::iota(group.begin(), group.end(), size_t{0});
-  for (const auto& c : conditions) {
-    if (!compares(c, "=") || c.lhs_deps.empty() || c.rhs_deps.empty()) continue;
-    const auto into = group[*c.deps.begin()];
-    for (const auto leaf : c.deps) std::ranges::replace(group, size_t{group[leaf]}, into);
-  }
+  for (const auto& c : conditions)
+    if (compares(c, "=") && c.lhs_deps.size() == 1 && c.rhs_deps.size() == 1)
+      std::ranges::replace(group, size_t{group[*c.rhs_deps.begin()]}, size_t{group[*c.lhs_deps.begin()]});
   const auto column = [&](const ExprAst& ast) {
     const auto at = ResolveUniqueLeafColumn(ast, leaves);
     return at ? &leaves[at->leaf].columns[at->col_idx] : nullptr;

@@ -318,6 +318,9 @@ void JoinsWhereNullsMatch(const std::shared_ptr<Runtime>& runtime) {
   // An equality counts between the inputs that it connects, also through another one.
   Check(session, {{"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND " + same + " AND b.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 4}}},
                   {"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND b.m = c.m AND a.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 0}}}});
+  // One that reads both inputs on one side is no key between them.
+  Check(session, {{all + "JOIN b ON a.m + b.m = a.id + b.id AND " + same, {{"cross join", 0}, {"__jk", 4}}},
+                  {"SELECT count(*) FROM a, b, c WHERE a.m + b.m = c.m AND " + same, {{"cross join", 0}}}});
   for (const std::string condition : {"EXISTS (SELECT 1 FROM b WHERE {same})", "NOT EXISTS (SELECT 1 FROM b WHERE {same} AND b.id > a.id)", "EXISTS (SELECT 1 FROM b WHERE {same}) OR id = 5",
                                       "id IN (SELECT id FROM b WHERE {same})", "id NOT IN (SELECT id FROM b WHERE {same})", "id > (SELECT max(id) FROM b WHERE {same})"})
     Check(session, {{all + "WHERE " + Fill(condition, {{"same", same}}), {{"cross join", 0}}}});

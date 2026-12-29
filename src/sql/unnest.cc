@@ -289,7 +289,7 @@ std::vector<std::pair<ExprAst, ExprAst>> KeysWithNulls(const ExprAst& a, const C
   const Type &type_a = column_a->type, &type_b = column_b->type;
   // The value that stands for NULL has to be the same one after a conversion to the type of both.
   const auto number = [](const Type& type) { return type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128; };
-  if (!(type_a == type_b || (number(type_a) && number(type_b))) || !NullPlaceholder(type_a)) return {};
+  if (!(type_a == type_b || (number(type_a) && number(type_b))) || !DecimalCommonFits(type_a, type_b) || !NullPlaceholder(type_a)) return {};
   if (!column_a->nullable || !column_b->nullable) return {{a, b}};
   const auto value = [](const ExprAst& column) {
     auto out = Node(ExprKind::Call, column.pos, std::string(kNullAsValue));

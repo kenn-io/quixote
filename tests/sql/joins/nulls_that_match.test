@@ -159,6 +159,25 @@ i int64  j int64
 
 endloop
 
+# There is no DECIMAL for the values of both, but they can be compared.
+statement ok
+CREATE TABLE wide AS SELECT i AS id, CAST(nullif(i, 2) AS DECIMAL(38, 0)) AS a, CAST(nullif(i, 2) AS DECIMAL(38, 1)) AS b FROM range(1, 4) AS t(i)
+
+query
+SELECT x.id, y.id AS other FROM wide AS x JOIN wide AS y ON x.a IS NOT DISTINCT FROM y.b ORDER BY ALL
+----
+id int64  other int64
+1         1
+2         2
+3         3
+
+query
+SELECT id FROM wide AS x WHERE EXISTS (SELECT 1 FROM wide AS y WHERE y.b IS NOT DISTINCT FROM x.a AND y.id > 1) ORDER BY ALL
+----
+id int64
+2
+3
+
 # The numbers of range() are never NULL.
 query
 SELECT id, i FROM asks LEFT JOIN range(9) AS n(i) ON n.i IS NOT DISTINCT FROM asks.a ORDER BY ALL
