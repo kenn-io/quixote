@@ -94,6 +94,25 @@ A         2026-01-05 14:30:00+00  1            21.0
 A         2026-01-05 14:30:02+00  NULL         22.0
 B         2026-01-05 14:30:03+00  5            40.0
 
+# A column that a line names stands where that line is.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text
+
+table result: each row of trades
+  keep all
+  half = price * 0.5
+  keep price
+----
+sym utf8  ts timestamp(ns, UTC)   size int64?  venue utf8  half float64  price float64
+A         2026-01-05 14:30:00+00  1            y           5.25          10.5
+A         2026-01-05 14:30:02+00  NULL         x           5.5           11.0
+B         2026-01-05 14:30:03+00  5            x           10.0          20.0
+
 # A key of the source stays, and so do the columns of a table of groups.
 program
 input trades
@@ -126,6 +145,17 @@ table result: each row of trades
 ----
 line 7, column 7: `keep all` would leave out the column 'price' of 'trades', because this `let` has its name
     choose another name, or write `keep all except price`
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each row of trades
+  keep price, sym
+  keep price
+----
+line 7, column 8: 'price' is already a column of this table
 
 # A column that is named and defined is there twice.
 program error Invalid

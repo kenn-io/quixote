@@ -30,6 +30,22 @@ A          2           2            10.5         11.0          1             tru
 B          2           2            20.0         nan           3             true          2026-01-05 14:30:03+00
 NULL       2           1            1.0          2.0           7             false         2026-01-05 14:30:02+00
 
+# A value that is the same for all rows can be counted and compared, too.
+program
+input trades
+  sym : text?
+  price : float
+
+table result: each group of trades by sym
+  rows  = count(1)
+  one   = max(float(1))
+  minus = min(-1.5e0) * count()
+----
+sym utf8?  rows int64  one float64  minus float64
+A          2           1.0          -3.0
+B          2           1.0          -3.0
+NULL       2           1.0          -3.0
+
 query
 SELECT sym, count(*) AS rows, count(size) AS sizes, min(price) AS low, max(price) AS high, min(size) AS small, bool_or(buy) AS any, max(ts) AS last
 FROM trades GROUP BY sym ORDER BY sym NULLS LAST

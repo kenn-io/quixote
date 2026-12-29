@@ -6,10 +6,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
 #include "sancho/syntax.h"
+#include "stack_guard.h"
 
 namespace quixote::sancho {
 struct Type {
@@ -23,7 +25,7 @@ struct Type {
 std::string Name(Type::Kind kind);
 
 struct Value;
-using ValuePtr = std::shared_ptr<const Value>;
+using ValuePtr = detail::TreePtr<const Value>;
 
 struct Value {
   enum class Op : uint8_t {
@@ -65,6 +67,7 @@ struct TableCore {
   std::string name;
   Place place;
   std::vector<Column> columns = {};
+  Places places = {};  // Of the columns.
   // Places in `columns`. No two rows have the same `keys`; of an input nobody has checked that. Rows of one series stand in
   // one line, in the order of `time`. Those of one time are in the order of `ties`, and else as in the source.
   std::vector<std::size_t> keys = {}, series = {}, ties = {};
@@ -72,6 +75,9 @@ struct TableCore {
   bool clock = false;  // Whether a row is known at its `time`. Without it, `time` is only an order.
   std::size_t source = 0;  // The place of a table above.
   std::vector<Step> steps = {};  // Each reads only steps above it. One that nothing reads is not computed.
+
+  void Add(Column column);  // Its name is new here.
+  std::optional<std::size_t> Find(std::string_view name) const;
 };
 
 // The tables stand below all that they read. The last one is the result.

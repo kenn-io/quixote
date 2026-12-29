@@ -2,10 +2,13 @@
 // The text of a Sancho program as a tree.
 #pragma once
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "quixote/error.h"
@@ -22,6 +25,9 @@ std::string Message(Place place, const std::string& message, const std::string& 
                          ErrorCode code = ErrorCode::Invalid);
 // For what the language has and this implementation does not.
 [[noreturn]] void NotYet(Place place, const std::string& what, const std::string& hint = {});
+
+// The places of the names of a list.
+using Places = std::map<std::string, std::size_t, std::less<>>;
 
 struct Node;
 using NodePtr = std::unique_ptr<const Node>;
@@ -44,7 +50,7 @@ struct Node {
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
-  uint32_t depth = 1;
+  std::size_t depth = 1;
 };
 
 enum class Role : uint8_t { Key, Series, Time };
@@ -72,6 +78,7 @@ struct Input {
   std::string name;
   Place place;
   std::vector<InputColumn> columns = {};
+  Places places = {};  // Of the columns.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
 };
 

@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <iterator>
 #include <set>
+#include <tuple>
 #include <utility>
 
+#include "plan_work.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
 #include "utf8_check.h"
@@ -23,7 +27,7 @@ void NotYet(Place place, const std::string& what, const std::string& hint) {
 }
 
 namespace {
-constexpr uint32_t kMostLevels = 1000, kMostBrackets = 500;
+constexpr std::size_t kMostLevels = 1000, kMostNested = 500;
 
 struct Token {
   enum class Kind : uint8_t { Name, Int, Decimal, Float, Text, Moment, Sign, End };
@@ -160,7 +164,9 @@ std::vector<LogicalLine> SplitLines(std::string_view text) {
 // One logical line.
 class Parser {
  public:
-  Parser(Tokens tokens, const std::set<std::string, std::less<>>& tables) : tokens_(std::move(tokens)), tables_(tables) {
+  // `most_levels` is how deep a tree can be on this thread.
+  Parser(Tokens tokens, const std::set<std::string, std::less<>>& tables, std::size_t most_levels)
+      : tokens_(std::move(tokens)), tables_(tables), most_levels_(most_levels) {
     const auto last = tokens_.back();
     tokens_.push_back({Token::Kind::End, {}, {last.place.line, last.place.column + last.text.size()}});
   }
@@ -224,7 +230,6 @@ class Parser {
 
   // An expression, from the weakest binding to the strongest.
   NodePtr Expression() {
-    detail::CheckStack();
     auto value = Sum();
     constexpr std::array<std::string_view, 7> later{"if", "or", "and", "is", "in", "like", "same"};
     constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
@@ -241,11 +246,30 @@ class Parser {
   }
 
  private:
+  // The parser calls itself for each value inside of another one, also for those that are no level of the tree, such as a
+  // pair of brackets. Every way back to itself goes through one of these.
+  class Inside {
+   public:
+    explicit Inside(Parser& parser) : parser_(parser) {
+      detail::CheckStack();
+      if (++parser.nested_ > kMostNested) TooDeep(parser.place(), kMostNested);
+    }
+    ~Inside() { --parser_.nested_; }
+    Inside(const Inside&) = delete;
+    Inside& operator=(const Inside&) = delete;
+
+   private:
+    Parser& parser_;
+  };
+  [[noreturn]] static void TooDeep(Place place, std::size_t most) {
+    Refuse(place, "an expression is more than " + std::to_string(most) + " levels deep", "give a part of it a name with `let`");
+  }
+
   static Node Make(Node::Kind kind, Place place, std::string_view text = {}) { return Node{.kind = kind, .place = place, .text = std::string(text)}; }
   NodePtr Finish(Node node) const {
     for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
     if (node.upper) node.depth = std::max(node.depth, node.upper->depth + 1);
-    if (node.depth > kMostLevels) Refuse(node.place, "an expression has more than " + std::to_string(kMostLevels) + " levels", "give a part of it a name with `let`");
+    if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
     return std::make_unique<const Node>(std::move(node));
   }
 
@@ -265,8 +289,8 @@ class Parser {
   }
 
   NodePtr Unary() {
-    detail::CheckStack();
     if (Sees("-")) {
+      const Inside inside(*this);
       auto node = Make(Node::Kind::Minus, place());
       ++at_;
       node.parts.push_back(Unary());
@@ -290,6 +314,7 @@ class Parser {
   }
 
   NodePtr Primary() {
+    const Inside inside(*this);
     const auto& t = token();
     const auto literal = [&](Node::Kind kind, std::string text) {
       if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
@@ -311,10 +336,7 @@ class Parser {
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
     if (Sees("missing") || Sees("not")) NotYet(t.place, "`" + word + "`");
     if (Take("(")) {
-      // They are no levels of the tree, but the parser calls itself for each.
-      if (++brackets_ > kMostBrackets) Refuse(t.place, "more than " + std::to_string(kMostBrackets) + " brackets inside of one another", "give a part of it a name with `let`");
       auto value = Expression();
-      --brackets_;
       Need(")");
       return value;
     }
@@ -387,8 +409,8 @@ class Parser {
 
   Tokens tokens_;
   const std::set<std::string, std::less<>>& tables_;
-  std::size_t at_ = 0;
-  uint32_t brackets_ = 0;
+  const std::size_t most_levels_;
+  std::size_t at_ = 0, nested_ = 0;
 };
 
 TypeName ParseType(Parser& in) {
@@ -397,27 +419,32 @@ TypeName ParseType(Parser& in) {
   return {name, place, in.Take("?")};
 }
 
+struct RoleWord {
+  words::Word word;
+  Role role;
+};
+constexpr std::array<RoleWord, 3> kRoleWords{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
+
 void ParseInputLine(Parser& in, Input& input) {
   const auto start = in.place();
-  constexpr std::array<std::pair<words::Word, Role>, 3> roles{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
-  const auto role = std::ranges::find_if(roles, [&](const auto& r) { return in.Sees(r.first); });
-  const auto find = [&](const std::string& name) { return std::ranges::find(input.columns, name, &InputColumn::name); };
+  const auto sees = [&](const RoleWord& r) { return in.Sees(r.word); };
+  const auto role = std::ranges::find_if(kRoleWords, sees);
   // A word of the language is a name here if a colon follows.
-  const bool has_role = role != roles.end() && !in.Sees(":", 1);
+  const bool has_role = role != kRoleWords.end() && !in.Sees(":", 1);
   if (has_role) {
-    const std::string word(role->first.text);
-    in.Take(role->first);
-    if (in.SeesName(1) && (in.Sees("order") || std::ranges::any_of(roles, [&](const auto& r) { return in.Sees(r.first); })))
+    const std::string word(role->word.text);
+    in.Take(role->word);
+    if (in.SeesName(1) && (in.Sees("order") || std::ranges::any_of(kRoleWords, sees)))
       Refuse(in.place(), "a line gives one role", "write the second one on a line of its own below, such as `" + std::string(in.token().text) + " " +
                                                        std::string(in.token(1).text) + "`");
     // Without a type it is about columns above.
     if (!in.Sees(":", 1)) {
       for (const auto& [name, place] : in.Names("a column")) {
-        const auto column = find(name);
+        const auto column = input.places.find(name);
         if (in.Sees(":")) Refuse(in.place(), "a line with a type is about one column", "give the columns their types first, and then write `" + word + " " + name + ", …`");
-        if (column == input.columns.end())
+        if (column == input.places.end())
           Refuse(place, "there is no column '" + name + "' above", "write its type, as in `" + word + " " + name + " : text`, or the line below the column");
-        input.roles.push_back({role->second, static_cast<std::size_t>(column - input.columns.begin()), place});
+        input.roles.push_back({role->role, column->second, place});
       }
       return;
     }
@@ -425,9 +452,9 @@ void ParseInputLine(Parser& in, Input& input) {
     NotYet(start, "`" + std::string(in.token().text) + "` in an input");
   }
   auto [name, place] = in.Name("a column");
-  if (find(name) != input.columns.end()) Refuse(place, "the column '" + name + "' is defined twice");
+  if (!input.places.emplace(name, input.columns.size()).second) Refuse(place, "the column '" + name + "' is defined twice");
   in.Need(":", "a column of an input has a type, such as `price : float`");
-  if (has_role) input.roles.push_back({role->second, input.columns.size(), place});
+  if (has_role) input.roles.push_back({role->role, input.columns.size(), place});
   input.columns.push_back({name, place, ParseType(in)});
   if (in.Sees("down")) NotYet(in.place(), "`down`");
 }
@@ -494,9 +521,11 @@ Program Parse(std::string_view text) {
     throw EngineError(ErrorCode::Invalid, "Sancho error: the program is not UTF-8 text");
   Program program;
   std::set<std::string, std::less<>> tables;
+  const auto most_levels = detail::DepthLimit(kMostLevels);
   enum class In : uint8_t { Nothing, Input, Table } inside = In::Nothing;
   for (auto& [belongs, tokens] : SplitLines(text)) {
-    Parser in(std::move(tokens), tables);
+    detail::ChargePlanWork();
+    Parser in(std::move(tokens), tables, most_levels);
     const auto start = in.place();
     if (belongs) {
       if (inside == In::Nothing) Refuse(start, "this line belongs to no table", "the first line of a declaration is not indented");

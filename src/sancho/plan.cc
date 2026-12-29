@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "expression.h"
+#include "plan_work.h"
 #include "query.h"
 #include "stack_guard.h"
 
@@ -47,8 +49,11 @@ void Walk(const Value& value, const F& visit) {
 std::vector<std::size_t> OrderOf(const TableCore& table) {
   auto order = table.series;
   if (table.time) order.push_back(*table.time);
+  std::vector<bool> there(table.columns.size());
+  for (const auto column : order) there[column] = true;
   for (const auto column : table.ties)
-    if (std::ranges::find(order, column) == order.end()) order.push_back(column);
+    if (!there[column]) order.push_back(column);
+  detail::ChargePlanWork(there.size());
   return order;
 }
 
@@ -170,6 +175,9 @@ class Planner {
     std::map<std::string_view, std::vector<const sql::ColumnRef*>> by_name;
     for (const auto& column : found->columns)
       if (visible(column)) by_name[column.name].push_back(&column);
+    std::vector<bool> needed(input.columns.size());  // Then the type cannot say otherwise.
+    for (const auto key : input.keys) needed[key] = true;
+    if (input.time) needed[*input.time] = true;
     Rows out{found->query, Names(input.columns.size())};
     for (std::size_t c = 0; c < input.columns.size(); ++c) {
       const auto& column = input.columns[c];
@@ -189,10 +197,9 @@ class Planner {
         Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;
       auto value = Col(at->physical);
-      const bool needed = input.time == c || std::ranges::find(input.keys, c) != input.keys.end();  // Then the type cannot say otherwise.
       if (at->nullable && !column.type.optional)
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
-                                                                             needed ? "" : "write `" + Name(column.type.kind) + "?`")));
+                                                                             needed[c] ? "" : "write `" + Name(column.type.kind) + "?`")));
       if (column.type.kind == Kind::Int && at->type == quixote::Type::UInt64)
         checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
@@ -239,6 +246,7 @@ class Planner {
     Flush(work);
     Rows out{std::move(work.query), Names(table.columns.size())};
     std::vector<Expr> columns;
+    detail::ChargePlanWork(table.columns.size());
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
       if (!needs.columns[c]) continue;
       out.names[c] = Fresh();
@@ -252,6 +260,7 @@ class Planner {
   static void Flush(Work& work) {
     if (work.pending.empty()) return;
     std::vector<Expr> columns;
+    detail::ChargePlanWork(work.query.schema().fields.size());
     for (const auto& field : work.query.schema().fields) columns.push_back(Col(field.name));
     std::ranges::move(work.pending, std::back_inserter(columns));
     work.pending.clear();
@@ -296,6 +305,7 @@ class Planner {
     Flush(work);
     // The same input can be there several times.
     std::vector<Expr> columns;
+    detail::ChargePlanWork(work.query.schema().fields.size() + rows.names.size());
     for (const auto& name : rows.names) {
       found.push_back(name.empty() ? "" : Fresh());
       if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));

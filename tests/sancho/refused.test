@@ -283,18 +283,6 @@ table result: each group of trades by sym
 ----
 line 7, column 11: an aggregate inside of another one
 
-program error Invalid
-input trades
-  series sym : text
-  time ts : instant
-  price : float
-
-table result: each group of trades by sym
-  x = max(1.0)
-----
-line 7, column 11: this is the same for all rows of a group
-    `count()` counts the rows
-
 # A name that could mean two things means neither.
 program error Invalid
 input trades

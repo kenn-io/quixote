@@ -3,10 +3,15 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <functional>
 #include <map>
+#include <memory>
+#include <set>
+#include <system_error>
 #include <utility>
 
 #include "c_locale.h"
+#include "plan_work.h"
 #include "sancho/core.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
@@ -31,6 +36,17 @@ std::string List(const std::vector<std::string>& names) {
   return names.size() > kShown ? out + ", and " + std::to_string(names.size() - kShown) + " more" : out;
 }
 
+void TableCore::Add(Column column) {
+  detail::ChargePlanWork();
+  places.emplace(column.name, columns.size());
+  columns.push_back(std::move(column));
+}
+
+std::optional<std::size_t> TableCore::Find(std::string_view name) const {
+  const auto at = places.find(name);
+  return at == places.end() ? std::nullopt : std::optional(at->second);
+}
+
 double NearestFloat(const std::string& text) { return detail::CNumericLocale::Get().ToDouble(text.c_str(), nullptr); }
 
 namespace {
@@ -47,31 +63,27 @@ std::string List(const std::vector<Column>& columns) {
   return sancho::List(names);
 }
 
-std::optional<std::size_t> Find(const std::vector<Column>& columns, std::string_view name) {
-  const auto at = std::ranges::find(columns, name, &Column::name);
-  return at == columns.end() ? std::nullopt : std::optional<std::size_t>(at - columns.begin());
-}
-
-// One role of a column of an input, which has its type.
-void CheckRole(const ColumnRole& role, const InputColumn& of, TableCore& out) {
+// One role of a column of an input, which has its type. `key` and `series` tell which columns have these roles.
+void CheckRole(const ColumnRole& role, const InputColumn& of, std::vector<bool>& key, std::vector<bool>& series, TableCore& out) {
   const auto column = role.column;
   const auto& c = out.columns[column];
-  const auto has = [&](const std::vector<std::size_t>& columns) { return std::ranges::find(columns, column) != columns.end(); };
   const auto same = [&] { Refuse(role.place, "'" + c.name + "' is both a series and the time", "a series says which rows stand in one line, and the time puts them in order"); };
   switch (role.role) {
     case Role::Key:
-      if (has(out.keys)) Refuse(role.place, "'" + c.name + "' is already a part of the key");
+      if (key[column]) Refuse(role.place, "'" + c.name + "' is already a part of the key");
       if (c.type.optional) Refuse(of.type.place, "a part of a key cannot be missing", "write the type without `?`");
+      key[column] = true;
       out.keys.push_back(column);
       return;
     case Role::Series:
-      if (has(out.series)) Refuse(role.place, "'" + c.name + "' is already a series");
+      if (series[column]) Refuse(role.place, "'" + c.name + "' is already a series");
       if (out.time == column) same();
+      series[column] = true;
       out.series.push_back(column);
       return;
     case Role::Time:
       if (out.time) Refuse(role.place, "an input has one time", "it is '" + out.columns[*out.time].name + "'");
-      if (has(out.series)) same();
+      if (series[column]) same();
       if (c.type.kind != Kind::Instant) Refuse(of.type.place, "a time is an instant, and not " + Name(c.type.kind));
       if (c.type.optional) Refuse(of.type.place, "a time cannot be missing", "write the type without `?`");
       out.time = column;
@@ -89,9 +101,10 @@ TableCore CheckInput(const Input& input) {
       if (words::Has(words::kTypesLater, c.type.name)) NotYet(c.type.place, "the type " + c.type.name);
       Refuse(c.type.place, "there is no type '" + c.type.name + "'", "the types are bool, int, float, text, instant");
     }
-    out.columns.push_back({c.name, {*kind, c.type.optional}, c.place, {}});
+    out.Add({c.name, {*kind, c.type.optional}, c.place, {}});
   }
-  for (const auto& role : input.roles) CheckRole(role, input.columns[role.column], out);
+  std::vector<bool> key(input.columns.size()), series(input.columns.size());
+  for (const auto& role : input.roles) CheckRole(role, input.columns[role.column], key, series, out);
   return out;
 }
 
@@ -104,6 +117,11 @@ class TableChecker {
     out_.name = table.name;
     out_.place = table.place;
     out_.source = places.at(table.source);
+    for (const auto& line : table.lines) {
+      if (line.kind != Line::Kind::Keep) defined_.emplace(line.name, &line);
+      else if (!line.all)
+        for (const auto& [name, place] : line.names) kept_.insert(name);
+    }
   }
 
   TableCore Run() {
@@ -126,7 +144,7 @@ class TableChecker {
       const auto value = Finished(Bind(*line.value), line.value->place);
       Define(line);
       equations_[line.name] = out_.steps.size();
-      if (line.kind == Line::Kind::Equation) out_.columns.push_back({line.name, value->type, line.place, Own(out_.steps.size(), value->type)});
+      if (line.kind == Line::Kind::Equation) out_.Add({line.name, value->type, line.place, Own(out_.steps.size(), value->type)});
       out_.steps.emplace_back(value);
     }
     if (out_.columns.empty())
@@ -144,8 +162,8 @@ class TableChecker {
   // The column of this table that holds a column of the source. A second one of the same name is refused by Define().
   std::size_t Take(std::size_t column) {
     const auto& c = source_.columns[column];
-    if (const auto at = Find(out_.columns, c.name)) return *at;
-    out_.columns.push_back({c.name, c.type, c.place, OfSource(column)});
+    if (const auto at = out_.Find(c.name)) return *at;
+    out_.Add({c.name, c.type, c.place, OfSource(column)});
     return out_.columns.size() - 1;
   }
 
@@ -161,9 +179,9 @@ class TableChecker {
   void GroupKeys() {
     std::vector<std::size_t> moments;
     for (const auto& [name, place] : table_.keys) {
-      const auto column = Find(source_.columns, name);
+      const auto column = source_.Find(name);
       if (!column) Unknown(name, place);
-      if (Find(out_.columns, name)) Refuse(place, "the group key '" + name + "' is there twice");
+      if (out_.Find(name)) Refuse(place, "the group key '" + name + "' is there twice");
       out_.keys.push_back(Take(*column));
       if (source_.clock ? column == source_.time : source_.columns[*column].type.kind == Kind::Instant) moments.push_back(out_.keys.back());
     }
@@ -180,31 +198,35 @@ class TableChecker {
   void Define(const Line& line) {
     const auto again = [&](const std::string& what) { Refuse(line.place, "'" + line.name + "' is already " + what, "choose another name"); };
     if (equations_.contains(line.name) || rows_.contains(line.name)) again("defined in this table");
-    if (Find(out_.columns, line.name)) again("a column of this table");
+    if (out_.Find(line.name)) again("a column of this table");
   }
 
   void Keep(const std::string& name, Place place) {
-    const auto column = Find(source_.columns, name);
+    const auto column = source_.Find(name);
     if (!column) Unknown(name, place);
     if (equations_.contains(name) || rows_.contains(name)) Refuse(place, "'" + name + "' is already defined in this table");
+    if (const auto at = out_.Find(name); at && *at >= inherited_) Refuse(place, "'" + name + "' is already a column of this table");
     Take(*column);
   }
 
-  // Every column of the source that this table does not define itself, also below.
+  // Every column of the source that no other line names, above or below.
   void KeepAll(const Line& line) {
     for (const auto& [name, place] : line.names) {
-      const auto column = Find(source_.columns, name);
+      const auto column = source_.Find(name);
       if (!column) Unknown(name, place);
-      if (const auto at = Find(out_.columns, name); at && *at < inherited_)
+      if (const auto at = out_.Find(name); at && *at < inherited_)
         Refuse(place, "'" + name + "' has a role in '" + source_.name + "', so it is always kept", "a table has the key, the series and the time of its source");
     }
+    std::set<std::string_view> except;
+    for (const auto& [name, place] : line.names) except.insert(name);
+    detail::ChargePlanWork(source_.columns.size());
     for (std::size_t c = 0; c < source_.columns.size(); ++c) {
       const auto& name = source_.columns[c].name;
-      if (std::ranges::any_of(line.names, [&](const auto& except) { return except.first == name; })) continue;
-      const auto own = std::ranges::find_if(table_.lines, [&](const Line& other) { return other.kind != Line::Kind::Keep && other.name == name; });
-      if (own == table_.lines.end()) Take(c);
-      else if (own->kind == Line::Kind::Let)
-        Refuse(own->place, "`keep all` would leave out the column '" + name + "' of '" + source_.name + "', because this `let` has its name",
+      if (except.contains(name) || kept_.contains(name)) continue;
+      const auto own = defined_.find(name);
+      if (own == defined_.end()) Take(c);
+      else if (own->second->kind == Line::Kind::Let)
+        Refuse(own->second->place, "`keep all` would leave out the column '" + name + "' of '" + source_.name + "', because this `let` has its name",
                "choose another name, or write `keep all except " + name + "`");
     }
   }
@@ -212,14 +234,14 @@ class TableChecker {
   [[noreturn]] void Unknown(const std::string& name, Place place) const {
     if (rows_.contains(name)) Refuse(place, "'" + name + "' is a row", "write one of its columns, such as `" + name + "." +
                                      Seen(rows_.at(name)).columns.front().name + "`");
-    if (Grouped() && !in_aggregate_ && Find(source_.columns, name))
+    if (Grouped() && !in_aggregate_ && source_.Find(name))
       Refuse(place, "'" + name + "' has many values in a group", "write for example `max(" + name + ")`, or put it behind `by`");
     const bool null = name == "null" || name == "NULL" || name == "None";
     Refuse(place, "there is no '" + name + "' here", null ? "write `missing`" : source_.name + " has " + List(source_.columns));
   }
 
   ValuePtr Named(const std::string& name, Place place) {
-    const auto column = Find(source_.columns, name);
+    const auto column = source_.Find(name);
     const auto equation = equations_.find(name);
     if (in_aggregate_) {
       // Whoever reads the program could take it for either.
@@ -231,7 +253,7 @@ class TableChecker {
     }
     if (equation != equations_.end()) return Own(equation->second, std::get<ValuePtr>(out_.steps[equation->second])->type);
     if (rows_.contains(name)) Unknown(name, place);
-    if (column && (!Grouped() || Find(out_.columns, name))) return OfSource(*column);
+    if (column && (!Grouped() || out_.Find(name))) return OfSource(*column);
     Unknown(name, place);
   }
 
@@ -385,14 +407,14 @@ class TableChecker {
     const auto& of = *node.parts[0];
     if (const auto row = Row(of)) {
       const auto& other = Seen(*row);
-      const auto column = Find(other.columns, node.text);
+      const auto column = other.Find(node.text);
       if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + List(other.columns));
       return Make({.op = Op::Found, .type = {other.columns[*column].type.kind, true}, .index = *column, .step = *row});
     }
     if (of.kind == Node::Kind::Name && of.text == source_.name && !equations_.contains(of.text)) {
-      const auto column = Find(source_.columns, node.text);
+      const auto column = source_.Find(node.text);
       if (!column) Refuse(node.place, "'" + source_.name + "' has no column '" + node.text + "'", "it has " + List(source_.columns));
-      if (Grouped() && !in_aggregate_ && !(Find(out_.columns, node.text) && !equations_.contains(node.text))) Unknown(node.text, node.place);
+      if (Grouped() && !in_aggregate_ && !(out_.Find(node.text) && !equations_.contains(node.text))) Unknown(node.text, node.place);
       return OfSource(*column);
     }
     if (of.kind == Node::Kind::Name && places_.contains(of.text))
@@ -430,15 +452,10 @@ class TableChecker {
     in_aggregate_ = true;
     auto of = Bind(*node.parts[0]);
     in_aggregate_ = false;
-    if (!ReadsMember(*of)) Refuse(node.parts[0]->place, "this is the same for all rows of a group", "`count()` counts the rows");
     of = Finished(std::move(of), node.parts[0]->place);
     // A group has a row. A single one for the whole table can be without any.
     const Type type = count ? Type{Kind::Int, false} : Type{of->type.kind, of->type.optional || out_.kind == TableCore::Kind::OneGroup};
     return Make({.op = count ? Op::Count : node.text == "min" ? Op::Min : Op::Max, .type = type, .parts = {std::move(of)}});
-  }
-
-  static bool ReadsMember(const Value& value) {
-    return value.op == Op::Source || std::ranges::any_of(value.parts, [](const auto& part) { return ReadsMember(*part); });
   }
 
   const Table& table_;
@@ -446,6 +463,8 @@ class TableChecker {
   const std::map<std::string, std::size_t>& places_;
   const TableCore& source_;
   TableCore out_{};
+  std::map<std::string_view, const Line*> defined_;  // The lines of the whole table that give a name a value, and
+  std::set<std::string_view> kept_;                  // the names that it keeps one by one.
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   bool in_aggregate_ = false;

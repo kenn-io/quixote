@@ -80,7 +80,7 @@ def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
         session.sancho(PROGRAM.replace("count()", "mean(above)"), tables={"trades": TRADES, "quotes": QUOTES})
     with pytest.raises(TypeError, match="which is no float"):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
-    with pytest.raises(ValueError, match="line 18, column 512: more than 500 brackets inside of one another"):
+    with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
         session.sancho(PROGRAM.replace("count()", "(" * 600 + "1" + ")" * 600), tables={"trades": TRADES, "quotes": QUOTES})
     # A missing value where the program allows none is found when the rows are read.
     query = session.sancho(PROGRAM, tables={"trades": TRADES, "quotes": QUOTES.set_column(2, "mid", pa.array([10.0, None]))})
