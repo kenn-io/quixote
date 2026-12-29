@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "memory.h"
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include "quixote/batch.h"
@@ -58,6 +59,11 @@ struct TextEntries : NestedColumns {
   // it looks once at each entry that it meets. Both ways took the same time where it met each entry twice. A few entries
   // cost nothing, and so small tables take the same way as large ones.
   static bool Pays(uint64_t entries, uint64_t rows) { return entries <= 64 || 2 * entries <= rows; }
+  // Whether a table may keep a dictionary for so many rows. It must take no more than their numbers, or a kilobyte, which
+  // is about what a batch takes without any values. `bytes` are those of the entries.
+  static bool WorthKeeping(uint64_t entries, uint64_t bytes, uint64_t rows) {
+    return Pays(entries, rows) && bytes <= std::max<uint64_t>(1024, WidthFor(entries) * rows);
+  }
   // For at least one row.
   static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
                                                  uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary);

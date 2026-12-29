@@ -20,6 +20,7 @@
 #include "runtime_factory.h"
 #include "shared_subplan.h"
 #include "sql/catalog.h"
+#include "sql/rewrite.h"
 #include "test_platform.h"
 #include "utf8.h"
 
@@ -176,6 +177,44 @@ void NumbersForAGrouping(const std::string& file) {
   REQUIRE(Dictionary(Columns(one)[kMany]) && !Dictionary(Columns(many)[kMany]));
 }
 
+// A dictionary goes when the rows that are left are too few for its size, also if their batch has not changed: or a table
+// would keep the texts that a DELETE was to remove.
+void DeletedTextsGo(const std::string& file) {
+  const auto runtime = MakeTestRuntime({4, 2, uint64_t{1} << 30});
+  Session session(runtime, 256 << 20);
+  (void)WriteParquet(session.Sql("SELECT i, CASE WHEN i % 40 < 5 THEN repeat('long ', 100) || i % 40 ELSE 'short' END AS t FROM range(8000) t(i)"), file,
+                     {.row_group_rows = 4000, .page_rows = 500});
+  session.RegisterQuery("file", ScanParquet(session, file));
+  const auto stored = [&] { return std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", "t")->payload).table; };
+  const auto left = [&](const std::string& where, const std::string& other) {
+    (void)session.Execute("CREATE OR REPLACE TABLE t AS SELECT * FROM file");
+    std::vector<std::weak_ptr<const NestedColumns>> dictionaries;
+    {
+      const auto table = stored();
+      REQUIRE(Numbered(table, 1) == table.batches().size() && table.batches().front().num_rows() <= 1000);
+      for (const auto& batch : table.batches()) dictionaries.push_back(TextEntriesOf(Columns(batch)[1])->dictionary);
+    }
+    (void)session.Execute("DELETE FROM t WHERE " + where);
+    if (!other.empty()) (void)session.Execute(other);
+    const auto same = session.Sql("SELECT (SELECT count(*) FROM (SELECT t, count(*) AS n FROM t GROUP BY t EXCEPT ALL "
+                                  "SELECT t, count(*) FROM (SELECT * FROM file WHERE NOT (" + where + ")) GROUP BY t)) AS n").Collect();
+    REQUIRE(!other.empty() || Values(same).front() == 0);
+    const auto alive = std::ranges::count_if(dictionaries, [](const auto& d) { return !d.expired(); });
+    REQUIRE(!alive == !Numbered(stored(), 1));
+    return alive > 0;
+  };
+  (void)session.Execute("CREATE TABLE t AS SELECT * FROM file");
+  const auto fresh = stored();
+  REQUIRE(left("i % 4000 >= 3500", ""));
+  REQUIRE(!left("t <> 'short' OR i % 4000 >= 1000", ""));
+  // One batch is left, as it was. It is too large for its pieces to be joined with the empty ones behind it.
+  const auto usual = std::exchange(sql::rewrite_piece_rows, 500);
+  REQUIRE(!left("i >= " + std::to_string(fresh.batches().front().num_rows()), ""));
+  sql::rewrite_piece_rows = usual;
+  // Other texts take the place of most.
+  REQUIRE(!left("i % 4000 = 1", "UPDATE t SET t = 'other ' || i WHERE i % 4000 >= 1000"));
+}
+
 // Threads read a row group in parts, and each decodes the dictionary. The table keeps one of them for each row group.
 void PartsOfARowGroup(const std::string& file) {
   const auto runtime = MakeTestRuntime({8, 2, uint64_t{1} << 30});
@@ -226,6 +265,7 @@ int main() {
     NumbersForAGrouping(file);
     Memory(file);
     PartsOfARowGroup(file);
+    DeletedTextsGo((folder.path / "long.parquet").string());
     joined_batch_bytes = 10000;
     SameAnswersAfterEachStatement(file, {8, 2, uint64_t{1} << 30}, 256 << 20);
     SameAnswersAfterEachStatement(file, {4, 2, uint64_t{1} << 30, folder.path}, 64 << 20);

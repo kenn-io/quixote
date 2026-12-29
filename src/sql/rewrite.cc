@@ -8,6 +8,7 @@
 #include <numeric>
 #include <ranges>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -137,14 +138,17 @@ const detail::NestedColumns* DictionaryOf(const Batch& batch, size_t column) {
   return entries ? entries->dictionary.get() : nullptr;
 }
 
+bool WorthKeeping(const detail::NestedColumns& dictionary, uint64_t rows) {
+  const auto& texts = dictionary.columns.front();
+  return detail::TextEntries::WorthKeeping(dictionary.length, texts.values.capacity() + texts.offsets.capacity(), rows);
+}
+
 // The entries of rows that become one batch, if all batches with these rows share a dictionary, as neighbors from one file do.
-// But a few rows that are left must not keep a large dictionary alive.
 std::shared_ptr<const detail::TextEntries> JoinedEntries(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Batch> sources,
                                                          size_t column, const std::pmr::vector<detail::SortRow>& rows) {
   if (rows.empty() || !DictionaryOf(sources.front(), column)) return {};
   for (const auto& batch : sources) if (DictionaryOf(batch, column) != DictionaryOf(sources.front(), column)) return {};
   const auto& entries = *detail::TextEntriesOf(detail::Columns(sources.front())[column]);
-  if (rows.size() < entries.dictionary->length) return {};
   std::pmr::vector<uint32_t> numbers(rows.size(), rows.get_allocator());
   const auto gather = [&]<class Number>(Number) {
     std::pmr::vector<const Number*> from(rows.get_allocator());
@@ -327,6 +331,35 @@ Table WithPlaces(const Table& table, StatementRunner& run) {
 }
 
 namespace {
+// How many rows of the new version share each of these dictionaries.
+using SharedBy = std::unordered_map<const detail::NestedColumns*, uint64_t>;
+
+// A table keeps a dictionary only for as many rows as it does after loading. Otherwise it would hold long texts that a
+// DELETE was to remove, as long as one row is left from the same row group. So all batches with such a dictionary go on
+// without the numbers, also those that the statement has not changed. `shrunk` are the ones that have lost rows.
+std::vector<Batch> WithoutLargeDictionaries(std::vector<Batch> batches, SharedBy shrunk, StatementRunner& run) {
+  if (shrunk.empty()) return batches;
+  const auto columns = batches.empty() ? 0 : batches.front().schema().fields.size();
+  for (const auto& batch : batches)
+    for (size_t c = 0; c < columns; ++c)
+      if (const auto* dictionary = DictionaryOf(batch, c))
+        if (const auto found = shrunk.find(dictionary); found != shrunk.end()) found->second += batch.num_rows();
+  std::erase_if(shrunk, [](const auto& entry) { return !entry.second || WorthKeeping(*entry.first, entry.second); });
+  if (shrunk.empty()) return batches;
+  const auto too_large = [&](const Batch& batch, size_t c) { return shrunk.contains(DictionaryOf(batch, c)); };
+  std::vector<size_t> to_make;
+  for (size_t b = 0; b < batches.size(); ++b)
+    if (std::ranges::any_of(std::views::iota(size_t{0}, columns), [&](size_t c) { return too_large(batches[b], c); })) to_make.push_back(b);
+  auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
+    const auto& batch = batches[to_make[i]];
+    auto kept = SliceColumns(batch, 0);
+    for (size_t c = 0; c < columns; ++c) if (too_large(batch, c)) kept[c].children.reset();
+    return detail::MakeBatch(budget, batch.schema(), batch.num_rows(), kept);
+  });
+  for (size_t i = 0; i < to_make.size(); ++i) batches[to_make[i]] = std::move(made[i]);
+  return batches;
+}
+
 // Calls `f` with the old rows in order: pieces with changes, and between them those without, which can be longer.
 template <class F>
 ChangeCursor ForEachPiece(const Table& table, const TableChanges& changes, const F& f) {
@@ -368,8 +401,19 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     uint64_t rows, bytes;
   };
   std::optional<Room> room;  // in the last part, if more pieces can join it
+  SharedBy shrunk;
   const auto put = [&](Piece& piece) {
     const Batch& batch = old[piece.batch];
+    if (piece.changes) {
+      uint64_t changed = 0;
+      for (auto change = piece.changes->first; !(change == piece.changes->second); change.Next()) ++changed;
+      // Most statements leave enough rows in the same place, and need not look at the rest of the table.
+      for (size_t c = 0; c < fields.size(); ++c) {
+        const auto lost = std::min(piece.rows, changes.updated[c] ? changed : piece.removed);
+        if (const auto* dictionary = lost ? DictionaryOf(batch, c) : nullptr; dictionary && !WorthKeeping(*dictionary, piece.rows - lost))
+          shrunk.try_emplace(dictionary, 0);
+      }
+    }
     const bool whole = piece.rows == batch.num_rows();
     // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
     // into one batch.
@@ -439,7 +483,7 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
   out.reserve(parts.size());
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
-  return Table::FromBatches(table.schema(), std::move(out));
+  return Table::FromBatches(table.schema(), WithoutLargeDictionaries(std::move(out), std::move(shrunk), run));
 }
 }  // namespace
 
