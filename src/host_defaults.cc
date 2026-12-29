@@ -516,6 +516,11 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
   return *value;
 }
 
+uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept {
+  constexpr uint64_t kUncounted = 128 << 20;
+  return std::max(std::min(bytes / 10 * 8, bytes - std::min(bytes, kUncounted)), bytes / 2);
+}
+
 }  // namespace quixote::detail
 
 namespace quixote {
@@ -552,17 +557,14 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
 #endif
   options.io_threads = DefaultIoThreads(options.cpu_threads);
 
-  uint64_t total_memory = detail::DetectHostPhysicalMemory();
+  const uint64_t host_memory = detail::DetectHostPhysicalMemory();
+  uint64_t limit = host_memory / 10 * 8;
 #ifdef __linux__
-  if (auto cgroup_mem = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, total_memory)) {
-    total_memory = total_memory ? std::min(total_memory, *cgroup_mem) : *cgroup_mem;
-  }
+  // It is less than the memory of the host.
+  if (const auto container = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, host_memory))
+    limit = detail::DefaultLimitInContainer(*container);
 #endif
-  if (total_memory > 0) {
-    options.memory_limit = std::max<uint64_t>(1, (total_memory / 10) * 8);
-  } else {
-    options.memory_limit = kFallbackMemoryLimit;
-  }
+  options.memory_limit = limit ? limit : kFallbackMemoryLimit;
   return options;
 }
 

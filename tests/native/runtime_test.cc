@@ -1876,6 +1876,9 @@ void HostDefaultsAndCgroupParsing() {
   CHECK(!ParseCgroupMemoryMax("0\n", host_16g).has_value());
   CHECK(!ParseCgroupMemoryMax("9223372036854771712\n", host_16g).has_value());
   CHECK(ParseCgroupMemoryMax("1073741824\n", host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+  // 80% from 640 MiB on. Below, 128 MiB stay free, but at least half is for queries.
+  for (const auto& [container, limit] : {std::pair{4000, 3200}, {1000, 800}, {640, 512}, {512, 384}, {384, 256}, {256, 128}, {128, 64}, {10, 5}})
+    CHECK(DefaultLimitInContainer(container * MiB) == limit * MiB);
 
   const auto mounts = ParseProcSelfMountinfo(
       "29 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"

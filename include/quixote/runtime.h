@@ -57,7 +57,8 @@ struct RuntimeOptions {
 
   // Host-aware defaults: all available process CPUs (respecting affinity and
   // cgroup limits), min(cpu_threads, 8) I/O threads, and 80% of physical/cgroup
-  // memory (falling back to 512 MiB if host memory cannot be detected).
+  // memory (falling back to 512 MiB if host memory cannot be detected). In a
+  // cgroup, it leaves at least 128 MiB, or half of it if that is less.
   QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
   QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
   QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
