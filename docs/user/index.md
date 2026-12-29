@@ -26,7 +26,7 @@ and time series that catches their mistakes before it reads a row.
 </p>
 
 <p class="qx-speed-line" markdown>
-On TPC-H, it has the lowest total of the engines we measured, on all three machines. DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on our 64-core server, in warm sessions. [How we measure](benchmarks.md)
+On TPC-H, Quixote has the lowest total of the engines we measured, on all three machines. DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on our 64-core server, in warm sessions. [How we measure](benchmarks.md)
 </p>
 
 <div class="qx-hero-controls" markdown>
