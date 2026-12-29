@@ -204,6 +204,12 @@ use and results hold, and no query fails or spills to disk because of it.
 runtime = qe.Runtime(kept_memory_limit=0)
 ```
 
+In a container with little memory, do not set it to zero. The C library then holds
+back some of what queries have freed, no limit counts that, and the system can end
+the process. A few MiB are enough to prevent this. If the system reads your files
+from disk again and again because kept memory leaves no room to cache them, a
+smaller `kept_memory_limit` helps.
+
 The runtime reserves addresses for this memory, far more than it can ever use:
 16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
