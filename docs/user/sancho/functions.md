@@ -29,12 +29,10 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
 | `sum(x)` | `int`, `decimal(38, s)` or `float`, as `x`. Of a `duration` it is one. | 0 |
 | `mean(x)` | `float` | missing |
 | `min(x)`, `max(x)` | the type of `x` | missing |
-| `first(x)`, `last(x)` | the type of `x`. The first and the last value in the order of the rows, which is that of their time. | missing |
-| `arg_min(x, y)`, `arg_max(x, y)` | the type of `x`. It is the `x` of the row with the least or the largest `y`, and the first one if several have it. | missing |
+| `first(x)`, `last(x)` | the type of `x`. The first and the last value [by the time of the rows](#first-and-last). | missing |
+| `arg_min(x, y)`, `arg_max(x, y)` | the type of `x`. It is the `x` of the row with the least or the largest `y`, and the [first one](#first-and-last) if several have it. | missing |
 | `exists(rows)` | `bool`. Only for rows of another table. | `false` |
 
-- **In a group of a table with `sort by`,** `first` and `last` follow that order and not the time. So take the opening price from a table
-  that is not sorted.
 - **`where` inside** chooses among the rows: `sum(size where side == "buy")`, `count(where side == "buy")`.
 - `x` can be calculated: `max(price * size)`. In a table of groups it cannot use a line above in the same table.
 - Results can be combined: `range = max(price) - min(price)`, and `vwap = sum(price * size) / sum(size)` is a weighted mean.
@@ -54,6 +52,22 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
   ```text
   --8<-- "examples/sancho/different.txt"
   ```
+
+### First and last
+
+**In a table with a time, `first` and `last` go by the time,** also over several series and after a `sort by`. Here each bar has the trades
+of all symbols, and `last(sym)` is the symbol of the latest one:
+
+```sancho
+--8<-- "examples/sancho/market.sancho"
+```
+
+```text
+--8<-- "examples/sancho/market.txt"
+```
+
+Rows of the same time go as the table gives them. In a table without a time, all rows do: in the order of the data, or as `sort by` has
+left them. `arg_min` and `arg_max` choose in the same way if several rows have the same `y`.
 
 `prior(x)`, `prior(x, n)`, `next(x)` and `next(x, n)` give the value of [another row](reference.md#look-along-the-rows).
 

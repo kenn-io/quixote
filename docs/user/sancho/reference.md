@@ -120,7 +120,8 @@ keys behind `by`, or stays in the order of its source. Rows that are equal in th
 order of the source. Missing values come last.
 
 **A table made row by row from a sorted one keeps that order,** also through several tables. So `sort by` in one table and
-`first 10 rows` in the next give the first ten of the sorted rows. `prior`, windows and lookups go by series and time all the same.
+`first 10 rows` in the next give the first ten of the sorted rows. If the table has a time, `prior`, windows, lookups and the
+functions [`first` and `last`](functions.md#first-and-last) go by the time all the same.
 
 ### Lines of a table
 
