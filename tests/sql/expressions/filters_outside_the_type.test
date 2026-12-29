@@ -1,0 +1,87 @@
+# Filters compare whole numbers in the few bytes that a column has for them. A number that does not fit there equals none of
+# the column. Without its upper bytes it would be one: 206 is -50 in a TINYINT.
+statement ok
+CREATE TABLE numbers AS SELECT CAST(range - 50 AS TINYINT) AS t, CAST(range AS UTINYINT) AS u, CAST(range - 50 AS SMALLINT) AS s, CAST(range - 50 AS INTEGER) AS i FROM range(100)
+
+query
+SELECT count(*) AS n, min(t) AS least FROM numbers WHERE t <> 206
+----
+n int64  least int8
+100      -50
+
+query
+SELECT count(*) AS n, min(t) AS least FROM numbers WHERE t <> -50
+----
+n int64  least int8
+99       -49
+
+query
+SELECT count(*) AS n, min(u) AS least FROM numbers WHERE u <> 256
+----
+n int64  least uint8
+100      0
+
+query
+SELECT count(*) AS n, min(s) AS least FROM numbers WHERE NOT s = 65486
+----
+n int64  least int16
+100      -50
+
+query
+SELECT count(*) AS n, min(i) AS least FROM numbers WHERE i <> 4294967246
+----
+n int64  least int32
+100      -50
+
+query
+SELECT count(*) AS n FROM numbers WHERE t = 206 OR u = 256 OR s = 65486 OR i = 4294967246
+----
+n int64
+0
+
+query
+SELECT count(*) AS n, min(t) AS least FROM numbers WHERE t IN (-251, 7, 262)
+----
+n int64  least int8
+1        7
+
+query
+SELECT count(*) AS n, min(t) AS least FROM numbers WHERE t NOT IN (-251, 7, 262)
+----
+n int64  least int8
+99       -50
+
+query
+SELECT count(*) AS n, min(u) AS least FROM numbers WHERE u IN (-251, 7, 262)
+----
+n int64  least uint8
+1        7
+
+query
+SELECT count(*) AS n, min(s) AS least FROM numbers WHERE s NOT IN (-65531, 7, 65542)
+----
+n int64  least int16
+99       -50
+
+query
+SELECT count(*) AS n, min(t) AS least, max(t) AS greatest FROM numbers WHERE t BETWEEN -300 AND 206
+----
+n int64  least int8  greatest int8
+100      -50         49
+
+# A negative number has no unsigned one, and that is an error, not a row less.
+statement error Invalid
+SELECT count(*) AS n FROM numbers WHERE CAST(t AS UINTEGER) < 5
+----
+a value does not fit uint32
+
+statement error Invalid
+SELECT count(*) AS n FROM numbers WHERE CAST(s AS UBIGINT) IN (1, 5)
+----
+a value does not fit uint64
+
+query
+SELECT count(*) AS n, min(t) AS least FROM numbers WHERE t >= 0 AND CAST(t AS UINTEGER) < 5
+----
+n int64  least int8
+5        0

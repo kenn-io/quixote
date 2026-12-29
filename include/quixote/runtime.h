@@ -49,15 +49,16 @@ struct RuntimeOptions {
   uint64_t max_spill_bytes = 0;
   // The most memory to keep between queries, instead of giving it back to the
   // system at once. Zero keeps none. By default a quarter of memory_limit and
-  // at most 8 GiB, or none if memory_limit is below 8 GiB. It goes back when a
-  // query or its result needs the room, and after about two seconds without use.
+  // at most 8 GiB. It goes back when a query or its result needs the room, and
+  // after about two seconds without use.
   // Only what fits within memory_limit beside used and held memory is kept.
   // Linux with 4 KiB pages only so far. Elsewhere nothing is kept.
   std::optional<uint64_t> kept_memory_limit{};
 
   // Host-aware defaults: all available process CPUs (respecting affinity and
   // cgroup limits), min(cpu_threads, 8) I/O threads, and 80% of physical/cgroup
-  // memory (falling back to 512 MiB if host memory cannot be detected).
+  // memory (falling back to 512 MiB if host memory cannot be detected). In a
+  // cgroup, it leaves at least 96 MiB, or half of it if that is less.
   QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
   QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
   QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
@@ -176,6 +177,9 @@ class QUIXOTE_EXPORT Session {
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
+  // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
+  // series and tables. Its inputs are tables that SQL finds by the same names.
+  Query Sancho(std::string_view program, const std::map<std::string, Query>& tables = {}) const;
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
                              ExecutionOptions options);

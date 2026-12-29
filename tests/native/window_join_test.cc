@@ -292,6 +292,8 @@ void Rejects() {
   CHECK(code({Col("v").AnyValue().Alias("x"), Col("v").NthValue(2).Alias("y")}, {-1, 0}) == std::nullopt);
   for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").EwmMean(0.5), Col("v").Add(Col("v")), Col("v")})
     CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
+  for (const auto& other : {Col("v").ArgMin(Col("ts")), Col("v").Corr(Col("ts")), Col("v").Median()})
+    CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
 }
 }  // namespace

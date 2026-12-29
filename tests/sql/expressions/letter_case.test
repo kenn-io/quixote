@@ -1,0 +1,96 @@
+# upper() and lower() change the letters of all scripts, one character for one. The other case of some letters has more or
+# fewer bytes.
+query
+SELECT upper('café') AS a, lower('CAFÉ') AS b, upper('Ñandú жизнь λόγος') AS c, lower('ÅNGSTRÖM ЖИЗНЬ ΛΌΓΟΣ ԱԲ') AS d
+----
+a utf8  b utf8  c utf8             d utf8
+CAFÉ    café    ÑANDÚ ЖИЗНЬ ΛΌΓΟΣ  ångström жизнь λόγοσ աբ
+
+query
+SELECT s, upper(s) AS up, strlen(upper(s)) AS up_bytes, lower(s) AS low, strlen(lower(s)) AS low_bytes
+FROM (VALUES (1, 'ɐ'), (2, 'ı'), (3, 'ſ'), (4, 'İ'), (5, 'K'), (6, 'Ⱥ'), (7, 'ⱥ'), (8, 'Ω'), (9, 'ÿ'), (10, 'µ'), (11, 'ǆ'), (12, 'ǅ'), (13, 'Ꭰ'), (14, 'ა'), (15, '𐐨'), (16, '𞤀')) AS v(i, s) ORDER BY i
+----
+s utf8  up utf8  up_bytes int64  low utf8  low_bytes int64
+ɐ       Ɐ        3               ɐ         2
+ı       I        1               ı         2
+ſ       S        1               ſ         2
+İ       İ        2               i         1
+K       K        1               k         1
+Ⱥ       Ⱥ        2               ⱥ         3
+ⱥ       Ⱥ        2               ⱥ         3
+Ω       Ω        2               ω         2
+ÿ       Ÿ        2               ÿ         2
+µ       Μ        2               µ         2
+ǆ       Ǆ        2               ǆ         2
+ǅ       Ǆ        2               ǆ         2
+Ꭰ       Ꭰ        3               ꭰ         3
+ა       Ა        3               ა         3
+𐐨       𐐀        4               𐐨         4
+𞤀       𞤀        4               𞤢         4
+
+# Neither a letter without another case, nor one that has it only as two characters or by its place in a word, nor what is
+# no letter. DuckDB has a capital letter for ß.
+skipif duckdb
+query
+SELECT upper(s) = s AS a, lower(s) = s AS b, s FROM (VALUES (1, 'ß'), (2, 'ŉ'), (3, 'ﬁ'), (4, 'ΐ'), (5, 'שלום'), (6, '日本語'), (7, '1 + ½ €'), (8, '👩‍💻'), (9, '')) AS v(i, s) ORDER BY i
+----
+a boolean  b boolean  s utf8
+true       true       ß
+true       true       ŉ
+true       true       ﬁ
+true       true       ΐ
+true       true       שלום
+true       true       日本語
+true       true       1 + ½ €
+true       true       👩‍💻
+true       true       ""
+
+query
+SELECT lower('ΟΔΟΣ') AS last_sigma, upper('ς σ') AS both, upper(NULL::VARCHAR) AS none
+----
+last_sigma utf8  both utf8  none utf8
+οδοσ             Σ Σ        NULL
+
+# At the ends of the ranges that the table of letters has, and beside them.
+query
+SELECT upper('z{àöøþ÷ÿāĀƿǝ') AS a, lower('Z[ÀÖØÞ×ŸĀāǷƎ') AS b, upper('аяѐџѠѡҁ҂') AS c, lower('АЯЀЏѠѡҀ҂') AS d
+----
+a utf8        b utf8        c utf8    d utf8
+Z{ÀÖØÞ÷ŸĀĀǷƎ  z[àöøþ×ÿāāƿǝ  АЯЀЏѠѠҀ҂  аяѐџѡѡҁ҂
+
+# Every piece of up to 40 of the ASCII characters.
+query
+WITH characters AS (SELECT string_agg(chr(i::INTEGER), '' ORDER BY i) AS s FROM range(1, 128) AS r(i)),
+  texts AS (SELECT start, size, substr(s, start, size) AS t FROM characters, range(1, 128) AS a(start), range(1, 41) AS b(size))
+SELECT count(*) AS texts, count(DISTINCT t) AS pieces, count(*) FILTER (WHERE upper(t) = translate(t, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')) AS upper,
+  count(*) FILTER (WHERE lower(t) = translate(t, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) AS lower FROM texts
+----
+texts int64  pieces int64  upper int64  lower int64
+5080         4300          5080         5080
+
+# One other letter at every place of texts of up to 40 characters.
+query
+SELECT count(*) AS texts, count(*) FILTER (WHERE upper(repeat('a', n) || 'é' || repeat('b', m)) = repeat('A', n) || 'É' || repeat('B', m)) AS upper,
+  count(*) FILTER (WHERE lower(repeat('A', n) || 'É' || repeat('B', m)) = repeat('a', n) || 'é' || repeat('b', m)) AS lower
+FROM range(40) AS a(n), range(40) AS b(m) WHERE n + m < 40
+----
+texts int64  upper int64  lower int64
+820          820          820
+
+# Long texts, of which only the last or the first letter is not ASCII, and beside others that are.
+query
+SELECT i, length(upper(s)) AS characters, strlen(upper(s)) AS bytes, left(upper(s), 3) AS first, right(upper(s), 3) AS last, lower(upper(s)) = s AS same
+FROM (SELECT i, CASE i % 4 WHEN 0 THEN repeat('ab', 20) WHEN 1 THEN repeat('ab', 20) || 'é' WHEN 2 THEN 'ɐ' || repeat('xy', 9) ELSE repeat('ɐ', 40) END AS s FROM range(4) AS r(i)) t ORDER BY i
+----
+i int64  characters int64  bytes int64  first utf8  last utf8  same boolean
+0        40                40           ABA         BAB        true
+1        41                42           ABA         ABÉ        true
+2        19                21           ⱯXY         YXY        true
+3        40                120          ⱯⱯⱯ         ⱯⱯⱯ        true
+
+query
+SELECT upper(name) AS name, count(*) AS n FROM (VALUES ('Émile'), ('émile'), ('ÉMILE'), ('Emile')) AS v(name) GROUP BY upper(name) ORDER BY n
+----
+name utf8  n int64
+EMILE      1
+ÉMILE      3
