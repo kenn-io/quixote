@@ -530,6 +530,13 @@ Query detail::QueryAccess::ReadWhole(const Query& query) {
   data->read_whole = true;
   return Query(std::move(data));
 }
+Query detail::QueryAccess::WithUnread(const Query& query, std::shared_ptr<const UnreadColumns> unread) {
+  if (!unread) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->unread = std::move(unread);
+  return Query(std::move(data));
+}
+std::shared_ptr<const detail::UnreadColumns> detail::QueryAccess::UnreadOf(const Query& query) { return query.data_->unread; }
 
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
   return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;

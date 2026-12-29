@@ -431,6 +431,53 @@ void SelectedColumns() {
   }
 }
 
+// The column in the middle has a type that the engine does not have, and the others can be read.
+void AColumnThatCannotBeRead() {
+  using namespace quixote::detail::interop;
+  const Schema schema{{{"a", Type::Int64, false}, {"b", Type::Int64, true}, {"c", Type::Int64, false}}, {}};
+  const auto batch = FixtureBatch(schema, {{1, 2}, {{}, 4}, {5, 6}});
+  const auto table = Table::FromBatches(schema, {batch, FixtureBatch(schema, {{7}, {8}, {9}})});
+  const auto change = [](ArrowSchema* column) { CHECK(ArrowSchemaSetFormat(column, "tDs") == 0); };
+  ArrowArrayStream stream{};
+  ExportTable(table, &stream);
+  static int (*get_schema)(ArrowArrayStream*, ArrowSchema*);
+  get_schema = std::exchange(stream.get_schema, [](ArrowArrayStream* from, ArrowSchema* out) {
+    const auto status = get_schema(from, out);
+    CHECK(ArrowSchemaSetFormat(out->children[1], "tDs") == 0);
+    return status;
+  });
+  const std::string why = "cannot read the Arrow column 'b': the type duration('s') is not supported";
+  const auto refused = [&](const auto& import) {
+    try { import(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::NotImplemented && e.what() == why; }
+    return false;
+  };
+  CHECK(refused([&] { (void)ImportStream(&stream); }) && stream.release);
+
+  detail::UnreadColumns unread;
+  const auto source = ImportReadable(&stream, unread);
+  const detail::UnreadColumns expected{{1, "b", why, false}};
+  CHECK(unread == expected && source->schema() == (Schema{{schema.fields[0], schema.fields[2]}, {}}));
+  // Places in the schema of the source mean the right columns of the stream.
+  const auto turned = SelectColumns(source, std::array<size_t, 2>{1, 0});
+  const auto rows = Table::FromBatches(turned->schema(), {*turned->Next(), *turned->Next()});
+  CHECK(!turned->Next() && Values(rows) == (std::vector<Cell>{5, 6, 9}) && Values(rows, 1) == (std::vector<Cell>{1, 2, 7}));
+
+  Owned<ArrowSchema> types;
+  Owned<ArrowArray> values;
+  ExportArray(batch, &types.value, &values.value);
+  change(types.value.children[1]);
+  CHECK(refused([&] { (void)ImportArray(&types.value, &values.value); }) && types.value.release && values.value.release);
+  const auto read = ImportReadable(&types.value, values, unread);
+  CHECK(unread == expected && Values(Table::FromBatches(read.schema(), {read}), 1) == (std::vector<Cell>{5, 6}));
+
+  // Without any other column there is nothing to wait for.
+  Owned<ArrowSchema> alone;
+  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4}}), &alone.value, &values.value);
+  change(alone.value.children[0]);
+  CHECK(refused([&] { (void)ImportReadable(&alone.value, values, unread); }));
+}
+
 // A producer of batches with three texts that counts the release of each part. The second batch can have a wrong offset
 // in its last column.
 struct CountedParts {
@@ -2075,7 +2122,7 @@ int main() {
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
-  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
+  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
         RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }

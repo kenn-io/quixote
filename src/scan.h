@@ -184,6 +184,16 @@ struct UnreadColumn {
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
+// Where the `count` columns that can be read stand among all of them. Null if there are no others.
+inline std::vector<size_t> PlacesOfOthers(const UnreadColumns* unread, size_t count) {
+  std::vector<size_t> places;
+  places.reserve(count);
+  for (size_t place = 0, next = 0; places.size() < count; ++place) {
+    if (unread && next < unread->size() && (*unread)[next].place == place) ++next;
+    else places.push_back(place);
+  }
+  return places;
+}
 
 class ScanPlan {
  public:

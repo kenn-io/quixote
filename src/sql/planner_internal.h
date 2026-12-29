@@ -531,11 +531,10 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
                       size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
-// `unread` are columns that the files behind `q` have besides. They get their places among the others.
+// The columns of UnreadOf(q) get their places among the others.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names = nullptr,
-                    const std::vector<detail::UnreadColumn>* unread = nullptr);
+                    const std::vector<std::string>* override_names = nullptr);
 // Whoever computes a column without BindExpr has to ask this first. Otherwise the query fails only when it runs.
 void RequireReadable(const ColumnRef& column, Position pos);
 

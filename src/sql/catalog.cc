@@ -193,6 +193,7 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
+  if (existing->unread) return IngestStatus::SchemaMismatch;
   if (appended && appended->version == it->second.version) return publish(appended->table);
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;

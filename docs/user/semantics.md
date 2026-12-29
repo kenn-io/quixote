@@ -800,9 +800,12 @@ single-consumer cursor, so choose iteration or an Arrow consumer for that cursor
 
 A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
 takes and checks only the data of the columns that it needs. So damaged data in another
-column, like offsets that descend, is not an error then. The types of all columns are
-checked, and one that Quixote cannot read is an error even if no query needs that column.
-Registering a table checks all of its data.
+column, like offsets that descend, is not an error then. Registering a table checks all of
+its data.
+
+Arrow data can have a column of a type that Quixote does not have, such as a duration. In SQL,
+only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`
+leaves it out. `from_arrow()` fails at once: leave the column out of the data first.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`

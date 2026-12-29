@@ -214,9 +214,15 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
 
 namespace quixote {
 Batch ImportArray(ArrowSchema* schema, ArrowArray* array) {
-  auto batch = detail::interop::ReadArray(schema, array);
-  detail::interop::Release(schema);
-  return batch;
+  using namespace detail::interop;
+  try {
+    auto batch = ReadArray(schema, array);
+    Release(schema);
+    return batch;
+  } catch (const EngineError& error) {
+    if (error.code() == ErrorCode::NotImplemented) (void)ReadSchema(schema);  // Its error names the column.
+    throw;
+  }
 }
 void ExportArray(const Batch& batch, ArrowSchema* schema, ArrowArray* array) {
   using namespace detail::interop;

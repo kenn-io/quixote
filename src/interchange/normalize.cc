@@ -83,11 +83,9 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 // Writes `field` with the converted format into `out`, keeping its name, nullability and metadata.
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out,
                   bool preserve_non_null = false) {
-  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
-    throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
+  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary))) RefuseType(field);
   if (const auto* values = field->dictionary) {
-    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n")
-      throw EngineError(ErrorCode::NotImplemented, "nested, null or dictionary-encoded dictionary values are unsupported");
+    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n") RefuseType(field);
   }
   ArrowSchemaInit(out);
   try {

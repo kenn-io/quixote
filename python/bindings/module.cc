@@ -393,7 +393,7 @@ Query SqlSource(PySession& session, nb::handle source) {
     throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
   }
-  return *FromArrow(session, source)->value;
+  return *FromArrowForSql(session, source)->value;
 }
 std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   std::map<std::string, Query> out;
@@ -505,7 +505,7 @@ std::optional<Query> ResolveCallerTable(PySession& session, const CallerScope& s
     return session.value->FromTable(Table::FromBatches(batch.schema(), {batch}));
   }
   if (nb::hasattr(obj, "__arrow_c_array__") || nb::hasattr(obj, "__arrow_c_stream__")) {
-    return *FromArrow(session, obj)->value;
+    return *FromArrowForSql(session, obj)->value;
   }
   if (IsPolarsLazyFrame(obj)) {
     throw nb::type_error(
@@ -561,12 +561,13 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
     Busy busy(stream);
     check_key(stream.value->schema());
   }
-  auto imported = FromArrow(session, source);
+  auto imported = FromArrowForSql(session, source);
   check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
+  auto unread = detail::QueryAccess::UnreadOf(*imported->value);
   imported.reset();
   WithoutGil unlock;
-  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
+  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key, std::move(unread));
 }
 // The runtimes that Python has made, for the end of the program. Only used with the GIL.
 std::vector<std::weak_ptr<Runtime>>& Runtimes() {
