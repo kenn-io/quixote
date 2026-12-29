@@ -355,15 +355,14 @@ data after a random moment, and compares (`tests/sancho_slow/`).
 
 ### The rule
 
-For each expression `e` the checker finds three numbers, all measured from the time of the row:
+For each expression `e` the checker finds two numbers, both measured from the time of the row:
 
 - **until(e)**: how long after that time the value can still depend on new data. *Never* if it
   cannot, *always* if no bound is known.
-- **low(e)** and **high(e)**, if `e` is a moment: the least and the most that it lies after that
-  time.
+- **high(e)**, if `e` is a moment: the most that it lies after that time.
 
-**What no line below covers has the bounds *always* and no low and high.** So a rule that somebody
-forgets refuses a program, and never lets one look ahead.
+**What no line below covers has the bound *always* and no high.** So a rule that somebody forgets
+refuses a program, and never lets one look ahead.
 
 | `e` | until(e) |
 | --- | --- |
@@ -399,16 +398,16 @@ them and from literals is one value, as if it stood there. So whether `through t
 looks ahead depends on the value of `wait`, and the program can be accepted with one value and
 refused with another.
 
-| `e` | low(e) | high(e) |
-| --- | --- | --- |
-| the time of the row | 0 | 0 |
-| the time of a member of the group | 0 | the delay of this table minus that of the source |
-| `e + D`, `e - D`, for a length `D` that is known before the data are read | low(e) ± `D` | high(e) ± `D` |
-| `floor(e, D)` | low(e) - `D` | high(e) |
-| `prior` of the time | none | 0 |
-| the time of a row found with `through b`, `at b` or `before b` | none | high(b) |
-| `greatest(…)`, `… if … else …`, `… otherwise …` | the smallest | the largest |
-| `least(…)` | the smallest | the smallest one of the operands without a `?`. If there is none, the largest one of all |
+| `e` | high(e) |
+| --- | --- |
+| the time of the row | 0 |
+| the time of a member of the group | the delay of this table minus that of the source |
+| `e + D`, `e - D`, for a length `D` that is known before the data are read | high(e) + `D`, high(e) - `D` |
+| `floor(e, D)` | high(e) |
+| `prior` of the time | 0 |
+| the time of a row found with `through b`, `at b` or `before b` | high(b) |
+| `greatest(…)`, `… if … else …`, `… otherwise …` | the largest |
+| `least(…)` | the smallest one of the operands without a `?`. If there is none, the largest one of all |
 
 A member of a bar has its own time, which lies up to the width of the bar after the beginning. So
 `mean(price - last(quotes of sym through ts).mid)` in a bar needs no mark: every quote that it
@@ -434,18 +433,18 @@ rules:
   a few zones. In St. John's, Goose Bay and Moncton it is not: for years their clocks went back at
   00:01, to 23:01 of the day before.
 
-For a date in a zone, low and high say where its end lies.
+For a date in a zone, high is about its end.
 
-| `e` | low(e) | high(e) |
-| --- | --- | --- |
-| `date(at, Z)` | low(at) | high(at) + longest |
-| `date(at, Z)` minus one or more days or months | none | high(at) + return |
-| any other date `d` minus one or more days or months | none | high(d) |
-| a date plus `n` days, if `n` is at least 0. Else the line for minus holds | its low | its high + `n` times step |
-| `floor(d, 1 month)` and others of a date | none | high(d) |
-| `midnight(d, Z)` | none | high(d - 1 day) |
-| `instant(d, c, Z)` | none | high(d) |
-| `floor(at, 1 day, Z)` and others of a moment | none | high(at) |
+| `e` | high(e) |
+| --- | --- |
+| `date(at, Z)` | high(at) + longest |
+| `date(at, Z)` minus one or more days or months | high(at) + return |
+| any other date `d` minus one or more days or months | high(d) |
+| a date plus `n` days. `n` is at least 0, because there is no other way to write it | its high + `n` times step |
+| `floor(d, 1 month)` and others of a date | high(d) |
+| `midnight(d, Z)` | high(d - 1 day) |
+| `instant(d, c, Z)` | high(d) |
+| `floor(at, 1 day, Z)` and others of a moment | high(at) |
 
 The end of the cut `before b` into a table whose time is a date is high(b - 1 day) plus its delay,
 and if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is
