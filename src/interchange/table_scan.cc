@@ -252,6 +252,8 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  // As for a registered table: the rows are memory of the application.
+  std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
   std::optional<Table> SomeRows(const std::vector<bool>& wanted, uint64_t pieces, uint64_t rows) const override {
     std::vector<size_t> columns;
     for (size_t c = 0; c < wanted.size() && c < table_->schema.fields.size(); ++c)

@@ -14,7 +14,16 @@ struct ForeignBatches {
   ForeignBatches() = default;
   ForeignBatches(const ForeignBatches&) = delete;
   ForeignBatches& operator=(const ForeignBatches&) = delete;
-  ~ForeignBatches() { for (auto& array : arrays) Release(&array); }
+  ~ForeignBatches() {
+    if (free) free(*this);
+    else Free();
+  }
+  void Free() noexcept {
+    for (auto& array : arrays) Release(&array);
+    Release(&schema.value);
+  }
+  // What the producer needs around the release of its memory, if anything. It calls Free().
+  std::function<void(ForeignBatches&)> free;
   Owned<ArrowSchema> schema;
   std::vector<ArrowArray> arrays;
   std::vector<std::size_t> places;  // Where the columns that somebody asked for are among those of the batches.

@@ -326,6 +326,7 @@ nb::object InMemory(nb::handle input) {
 
 // Takes all batches that `table` gives now. Needs the GIL.
 void TakeBatches(nb::handle table, detail::interop::ForeignBatches& out) {
+  using detail::interop::ForeignBatches;
   nb::object capsule = table.attr("__arrow_c_stream__")();
   auto* stream = CapsulePointer<ArrowArrayStream>(capsule, "arrow_array_stream");
   if (!stream->get_schema || !stream->get_next) throw nb::value_error("incomplete Arrow stream");
@@ -336,15 +337,20 @@ void TakeBatches(nb::handle table, detail::interop::ForeignBatches& out) {
     throw EngineError(code == ENOMEM ? ErrorCode::ResourceLimit : ErrorCode::IO, message ? message : "Arrow stream callback failed");
   };
   if (!out.schema.value.release) check(stream->get_schema(stream, &out.schema.value));
-  const auto owner = std::make_shared<PythonOwner>(table);
+  // There can be very many batches, so all of them are released together and not each with the GIL of its own.
+  out.free = [owner = std::make_shared<PythonOwner>(table)](ForeignBatches& batches) mutable {
+    if (ReleaseScope scope; scope) {
+      batches.Free();
+      owner.reset();
+    } else {
+      batches.schema.value.release = nullptr;  // Python is shutting down, and everything stays where it is.
+    }
+  };
   for (;;) {
     Owned<ArrowArray> next;
     check(stream->get_next(stream, &next.value));
     if (!next.value.release) return;
-    out.arrays.reserve(out.arrays.size() + 1);
-    WrapForeign(&next.value, owner);
-    out.arrays.push_back(next.value);
-    next.value.release = nullptr;
+    next.MoveTo(&out.arrays.emplace_back());
   }
 }
 
