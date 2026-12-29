@@ -56,6 +56,19 @@ void ConditionsOnTables(const std::shared_ptr<Runtime>& runtime) {
   }
 }
 
+// A query over the same table has the same plan each time, so the planner has to look at the same rows.
+void TheSameRowsEachTime(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  MakeTables(session);
+  for (const std::string sql : {"SELECT * FROM sales WHERE receipt % 1000 < 777", "SELECT * FROM sales WHERE receipt % 97 IN (3, 14, 15, 92)",
+                                "SELECT * FROM buyers WHERE name LIKE '%7%'"}) {
+    const auto query = session.Sql(sql);
+    const auto rows = sql::EstimateQueryStats(query, {}, true).rows;
+    CHECK(rows != sql::EstimateQueryStats(query).rows);  // It comes from the rows.
+    for (int i = 0; i < 20; ++i) CHECK(sql::EstimateQueryStats(session.Sql(sql), {}, true).rows == rows);
+  }
+}
+
 // The least and the greatest value that the planner has seen are not those of the whole table. A few rows can be outside.
 void ValuesThatNobodySaw(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -117,6 +130,7 @@ int main() {
   sql::RowsWorthALook() = 1;
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(ConditionsOnTables(runtime));
+  RUN(TheSameRowsEachTime(runtime));
   RUN(ValuesThatNobodySaw(runtime));
   RUN(ConsecutiveKeys(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
