@@ -86,6 +86,23 @@ WITH s AS (SELECT count(*) AS n, max(9000000000000000000 * id) AS m FROM t) SELE
 ----
 integer overflow
 
+# Nor with a group that its own filter leaves out, or with a column that nobody reads. DuckDB computes all groups.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(4000000000000000000 * id) AS m FROM t WHERE id < 4 GROUP BY g) SELECT n FROM s UNION ALL SELECT m FROM s WHERE g = 'b' ORDER BY n
+----
+n int64
+1
+2
+8000000000000000000
+
+query
+WITH s AS (SELECT count(*) AS n, CAST(max(g) AS BIGINT) AS m FROM t) SELECT n FROM s UNION ALL SELECT n + 1 FROM s ORDER BY n
+----
+n int64
+6
+7
+
 # The rows that a list in a group becomes are not kept.
 answers with 96 KiB
 query

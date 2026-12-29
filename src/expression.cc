@@ -3092,6 +3092,24 @@ bool GroupingCanFail(const BoundPlan& plan) {
   return false;
 }
 
+bool PlanCanFail(const BoundPlan& plan) {
+  const auto fails = [](const auto& e) { return e && CanFailOnAnyRow(*e); };
+  const auto any = [&](const auto& all) { return std::ranges::any_of(all, fails); };
+  const auto sum_overflows = [](const BoundExpr& e) {
+    if (BaseAggregateOp(e.op) != Op::Sum || e.type.is_floating()) return false;
+    // Of decimals, 12 digits more are enough for a trillion rows.
+    return e.type.id() != TypeId::Decimal128 ? !SumAlwaysFits(*e.left)
+                                             : e.left->type.id() != TypeId::Decimal128 || e.left->type.precision() + 12 > e.type.precision();
+  };
+  const auto aggregate_fails = [&](const auto& e) {
+    return fails(e->left) || fails(e->right) || fails(e->otherwise) || any(e->fields) || any(e->part_casts) || sum_overflows(*e);
+  };
+  for (auto stage = &plan; stage; stage = stage->upstream.get())
+    if (stage->ExtendsRows() || stage->single_row || any(stage->keys) || any(stage->predicates) ||
+        (stage->aggregate ? std::ranges::any_of(stage->values, aggregate_fails) : any(stage->values))) return true;
+  return false;
+}
+
 // A struct that the query makes of simple values does not need a key of its own as other nested values do: their encoding
 // takes each value of each row one by one. The grouping has the fields as keys, and a stage above it makes the struct again.
 static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std::vector<Expr>& keys,

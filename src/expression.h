@@ -615,6 +615,8 @@ bool CanMakeLongText(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
+// Whether any value that the plan computes can fail it, also with an overflow of a sum or of the integers in an expression.
+bool PlanCanFail(const BoundPlan& plan);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
 bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
