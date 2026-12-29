@@ -87,10 +87,10 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
-// For tests with few rows: the bytes that may wait in all queues, if not zero. And what the step after the input has
-// grouped: how many rows, and a bit for each context that had some of them.
+// For tests with few rows: the rows of a buffer, and the bytes that may wait in all queues, if not zero. And what the step
+// after the input has grouped: how many rows, and a bit for each context that had some of them.
 struct PartitionTestHooks {
-  std::atomic<size_t> queue_bytes{0};
+  std::atomic<size_t> chunk_rows{0}, queue_bytes{0};
   std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
 };
 PartitionTestHooks& PartitionHooks();

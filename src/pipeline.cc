@@ -1787,11 +1787,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
                 : static_cast<std::pmr::memory_resource*>(resource_.get());
-            const size_t set = PartitionHooks().queue_bytes.load(std::memory_order_relaxed);
-            const size_t max_q = set ? set : std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+            const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+            const size_t test_q = PartitionHooks().queue_bytes, test_rows = PartitionHooks().chunk_rows;
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
-                groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
+                groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (rows_wait) radix_->Defer();
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);

@@ -255,7 +255,7 @@ void RowsThatAScanDropsDoNotCount() {
 
 // Four contexts read it. Three have nothing to read, and the last one has all rows, each with a key of its own.
 struct LastReader : ScanPlan {
-  static constexpr uint64_t kSlices = 16, kSliceRows = 2048;
+  static constexpr uint64_t kSlices = 16, kSliceRows = 128;
   Schema fields{{{"k", Type::Int64, false, {}}}, {}};
   const Schema& schema() const override { return fields; }
   std::optional<uint64_t> EstimatedRows() const override { return kSlices * kSliceRows; }
@@ -283,12 +283,13 @@ struct LastReader : ScanPlan {
 
 // The last reader does not group what it queues once the others are done. All contexts do that after the input. The order
 // of their steps comes from the seed. A partition that still has groups of the reader from before is grouped at once, and
-// that takes a third of the rows. If nothing waits, a fifth of them is left for the end.
+// that takes less than half of the rows. If nothing waits, an eighth of them is left for the end.
 void AllContextsGroupTheRowsOfTheLastReader() {
   constexpr uint64_t rows = LastReader::kSlices * LastReader::kSliceRows;
   auto& hooks = PartitionHooks();
   PartitionedGroupingActivationGroups() = 64;
-  hooks.queue_bytes = 16 << 10;  // About 700 rows.
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;  // About 40 rows.
   for (uint64_t seed = 0; seed < 5; ++seed) {
     hooks.rows_at_end = hooks.contexts_at_end = 0;
     auto [runtime, order] = ChosenOrder::Make({4, 1, 512 << 20});
@@ -300,7 +301,7 @@ void AllContextsGroupTheRowsOfTheLastReader() {
     CHECK(hooks.rows_at_end > rows / 2);
     CHECK(std::popcount(hooks.contexts_at_end.load()) > 1);
   }
-  hooks.queue_bytes = 0;
+  hooks.chunk_rows = hooks.queue_bytes = 0;
   PartitionedGroupingActivationGroups() = 0;
 }
 }  // namespace
