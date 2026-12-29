@@ -468,8 +468,10 @@ std::optional<Type> TypeForBoth(const Type& a, const Type& b) {
   }
   if (a.id() != b.id()) return {};
   if (a.id() == TypeId::kMap) {
-    auto key = both(a.key_field(), b.key_field(), "key"), item = both(a.item_field(), b.item_field(), "value");
+    auto key = both(a.key_field(), b.key_field(), ""), item = both(a.item_field(), b.item_field(), "");
     if (!key || !item) return {};
+    // Together, so that they stay two different names.
+    if (key->name.empty() || item->name.empty()) key->name = "key", item->name = "value";
     return Type::Map(std::move(*key), std::move(*item), a.keys_sorted() && b.keys_sorted());
   }
   if (a.id() != TypeId::kStruct || a.fields().size() != b.fields().size()) return {};

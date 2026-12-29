@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "batch.h"
 #include "parquet_field_ids.h"
 #include "parquet_pages.h"
 #include "quixote/sql.h"
@@ -264,6 +265,15 @@ void AnotherWidthOfOffsets() {
   CHECK(Scan(session, {small, small}).schema().fields[1].type == Type::Utf8);
 }
 
+// Both names of a map change together if one of them differs. One alone could become the same as the other.
+void NamesOfAMapStayDifferent() {
+  const auto map = [](std::string key, std::string item) { return Type::Map({std::move(key), Type::Utf8, false, {}}, {std::move(item), Type::Int64, true, {}}); };
+  const auto usual = map("key", "value");
+  for (const auto& [one, other] : {std::pair{map("left", "key"), map("right", "key")}, {map("value", "a"), map("value", "b")}, {map("a", "b"), map("b", "a")}, {map("keys", "values"), usual}})
+    CHECK(detail::TypeForBoth(one, other) == usual && detail::TypeForBoth(other, one) == usual);
+  CHECK(detail::TypeForBoth(map("left", "key"), map("left", "key")) == map("left", "key"));
+}
+
 // Two files without rows, one of them with an empty row group, and two with a row in each group.
 void AQueryRunsAgainAfterACancelAndALowLimit() {
   const auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2});
@@ -291,6 +301,7 @@ int main() {
   RUN(StatisticsAndPagesOfEachFile());
   RUN(LaterFootersThatAreWrong());
   RUN(AnotherWidthOfOffsets());
+  RUN(NamesOfAMapStayDifferent());
   RUN(AQueryRunsAgainAfterACancelAndALowLimit());
   RUN(TheFirstBadFileIsReported());
   RUN(AFileThatCannotBeReadComesBeforeOneThatDoesNotFit());
