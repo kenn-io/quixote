@@ -133,7 +133,7 @@ void SameOrder(const std::string& name, const Make& make, std::vector<uint64_t> 
 
 // In KiB. Many threads need memory for each of them.
 std::vector<uint64_t> Limits() {
-  if (!setup->many) return all ? std::vector<uint64_t>{520, 432, 324} : std::vector<uint64_t>{520, 432};
+  if (!setup->many) return !all ? std::vector<uint64_t>{520, 432} : setup->threads > 1 ? std::vector<uint64_t>{520, 432, 324} : std::vector<uint64_t>{520, 432, 324, 250};
   if (setup->threads > 3) return {4000, 2500, 1500};
   return {2000, 1500};
 }
@@ -153,7 +153,7 @@ void OrderGoesThroughTwoJoins() {
     const auto first = Join(t.Of(t.left), t.Of(t.right), "k", "k", JoinType::Left, keep).Filter(Col("n").Modulo(Lit(int64_t{5})).NotEqual(Lit(int64_t{2})))
                            .Select({Col("n"), Col("a"), Col("m"), Col("b"), Col("j")});
     return Join(first, t.Of(t.other), "j", "j", JoinType::Inner, keep);
-  }, setup->many ? std::vector<uint64_t>{4000, 2500} : std::vector<uint64_t>{650});
+  }, setup->many ? std::vector<uint64_t>{4000, 2500} : all ? std::vector<uint64_t>{650, 500, 400, 340} : std::vector<uint64_t>{400});
 }
 
 // A limit gives the first rows, whichever partition they are in.
@@ -268,8 +268,7 @@ int main(int argc, char** argv) {
   const auto group = [](size_t threads, bool many) {
     setup = std::make_unique<Setup>(threads, many);
     RUN(LeftRowsKeepTheirOrder());
-    // Whether two joins get by with little memory depends on the moment if they have many threads.
-    if (many || threads == 1) RUN(OrderGoesThroughTwoJoins());
+    RUN(OrderGoesThroughTwoJoins());
     RUN(LimitsTakeTheFirstRows());
     RUN(TiedRowsGoByTheirPlace());
     setup.reset();
@@ -278,12 +277,13 @@ int main(int argc, char** argv) {
   if (all) RUN(group(8, false));
   for (const size_t threads : {3, 8}) {
     const ManyThreads many(true);
-    RUN(group(threads, true));
+    // On a machine with far more work than cores the threads can miss each other.
+    for (int again = 0; again < 10 && !together; ++again) RUN(group(threads, true));
     CHECK(together > 0);
   }
   {
     const ManyThreads many(false);
-    RUN(SeveralThreadsMatchAtOnce());
+    for (int again = 0; again < 10 && !together; ++again) RUN(SeveralThreadsMatchAtOnce());
     CHECK(together > 0);
   }
   RUN(LongRowsStandTogether());
