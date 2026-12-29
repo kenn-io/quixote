@@ -1,0 +1,83 @@
+# The third argument of time_bucket can be an origin, where one of the buckets begins, or an offset to shift them by.
+query
+SELECT time_bucket(INTERVAL 7 DAY, t, TIMESTAMP '2024-01-02') AS days, time_bucket(INTERVAL 7 MINUTE, t, TIMESTAMP '2024-07-03 00:01') AS minutes, time_bucket(INTERVAL 7 DAY, t, TIMESTAMP '2030-01-01') AS later,
+  time_bucket(INTERVAL 1 DAY, t, TIMESTAMP '1970-01-01 09:30') AS session, time_bucket(INTERVAL 2 WEEK, t, DATE '2024-01-01') AS of_date
+FROM (SELECT TIMESTAMP '2024-07-03 10:20:30' AS t)
+----
+days timestamp(us)   minutes timestamp(us)  later timestamp(us)  session timestamp(us)  of_date timestamp(us)
+2024-07-02 00:00:00  2024-07-03 10:17:00    2024-07-02 00:00:00  2024-07-03 09:30:00    2024-07-01 00:00:00
+
+# For months it is the month of the origin that counts.
+query
+SELECT time_bucket(INTERVAL 1 MONTH, t, TIMESTAMP '2024-01-15 12:00') AS month, time_bucket(INTERVAL 5 MONTH, t, TIMESTAMP '2024-02-29') AS five, time_bucket(INTERVAL 1 YEAR, t, DATE '1999-07-01') AS fiscal_year,
+  time_bucket(INTERVAL 1 YEAR, d, DATE '1999-07-01') AS of_a_date
+FROM (VALUES (TIMESTAMP '2024-03-31 10:00', DATE '2024-06-30'), (TIMESTAMP '1999-06-30 23:59', DATE '2024-07-01'), (NULL, NULL)) AS v(t, d) ORDER BY t
+----
+month timestamp(us)  five timestamp(us)   fiscal_year timestamp(us)  of_a_date date32
+1999-06-01 00:00:00  1999-02-01 00:00:00  1998-07-01 00:00:00        2024-07-01
+2024-03-01 00:00:00  2024-02-01 00:00:00  2023-07-01 00:00:00        2023-07-01
+NULL                 NULL                 NULL                       NULL
+
+query
+SELECT time_bucket(INTERVAL 7 MINUTE, t, INTERVAL 2 MINUTE) AS minutes, time_bucket(INTERVAL 1 DAY, t, INTERVAL 9 HOUR) AS from_nine, time_bucket(INTERVAL 1 DAY, t, INTERVAL '-3 hours') AS earlier,
+  time_bucket(INTERVAL 1 MONTH, t, INTERVAL 5 DAY) AS from_the_sixth, time_bucket(INTERVAL 1 WEEK, t, INTERVAL '-1 day') AS sunday, time_bucket(INTERVAL 1 WEEK, t, -INTERVAL 1 DAY) AS negated
+FROM (SELECT TIMESTAMP '2024-07-03 08:20:30' AS t)
+----
+minutes timestamp(us)  from_nine timestamp(us)  earlier timestamp(us)  from_the_sixth timestamp(us)  sunday timestamp(us)  negated timestamp(us)
+2024-07-03 08:16:00    2024-07-02 09:00:00      2024-07-02 21:00:00    2024-06-06 00:00:00           2024-06-30 00:00:00   2024-06-30 00:00:00
+
+# Dates stay dates, but not with a timestamp as the origin.
+query
+SELECT time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02') AS days, time_bucket(INTERVAL 7 HOUR, d, DATE '2024-01-02') AS hours, time_bucket(INTERVAL 7 DAY, d, TIMESTAMP '2024-01-02 06:00') AS from_a_timestamp,
+  time_bucket(INTERVAL 7 HOUR, d, INTERVAL 1 HOUR) AS shifted, time_bucket(INTERVAL 1 WEEK, d, INTERVAL '-1 day') AS sunday
+FROM (VALUES (DATE '2024-07-03'), (DATE '1969-12-28'), (DATE '2024-01-02')) AS v(d) ORDER BY d
+----
+days date32  hours date32  from_a_timestamp timestamp(us)  shifted date32  sunday date32
+1969-12-23   1969-12-27    1969-12-23 06:00:00             1969-12-27      1969-12-28
+2024-01-02   2024-01-02    2023-12-26 06:00:00             2024-01-01      2023-12-31
+2024-07-02   2024-07-02    2024-07-02 06:00:00             2024-07-02      2024-06-30
+
+query
+SELECT time_bucket(INTERVAL 7 DAY, TIMESTAMPTZ '2024-07-03 10:20Z', TIMESTAMPTZ '2024-01-02 05:00Z') AS zoned, time_bucket(INTERVAL 7 DAY, t, NULL::TIMESTAMP) AS no_origin, time_bucket(INTERVAL 7 DAY, t, NULL) AS nothing, time_bucket(NULL, t, DATE '2024-01-02') AS no_width
+FROM (SELECT TIMESTAMP '2024-07-03' AS t)
+----
+zoned timestamp(us, UTC)  no_origin timestamp(us)  nothing timestamp(us)  no_width timestamp(us)
+2024-07-02 05:00:00+00    NULL                     NULL                   NULL
+
+# Each bucket begins a whole number of widths from the origin, and holds its times.
+query
+SELECT count(*) AS n, count(*) FILTER (WHERE b <= t AND t < b + INTERVAL 100 MINUTE AND date_diff('minute', TIMESTAMP '2021-05-05 00:07', b) % 100 = 0) AS good, count(DISTINCT b) AS buckets
+FROM (SELECT t, time_bucket(INTERVAL 100 MINUTE, t, TIMESTAMP '2021-05-05 00:07') AS b FROM generate_series(TIMESTAMP '2021-04-01 00:00', TIMESTAMP '2021-06-10', INTERVAL 13 MINUTE) AS s(t))
+----
+n int64  good int64  buckets int64
+7754     7754        1009
+
+# Nothing is cut off an origin in nanoseconds. DuckDB counts it in microseconds, and needs a timestamp for a DATE.
+skipif duckdb
+query
+SELECT time_bucket(INTERVAL 1 MICROSECOND, t, TIMESTAMP_NS '2024-01-01 00:00:00.000000007') AS micro, time_bucket(INTERVAL 1 DAY, t, TIMESTAMP_NS '2030-01-01 00:00:00.000000007') AS day, time_bucket(INTERVAL 1 MONTH, t, TIMESTAMP_NS '2030-01-01 00:00:00.000000007') AS month,
+  time_bucket(INTERVAL 7 DAY, DATE '2024-07-03', DATE '400000-01-01') AS far
+FROM (VALUES (TIMESTAMP_NS '2024-07-03 00:00:00.000000006'), (TIMESTAMP_NS '2024-07-03 00:00:00.000000007')) AS v(t) ORDER BY t
+----
+micro timestamp(ns)            day timestamp(ns)              month timestamp(ns)  far date32
+2024-07-02 23:59:59.999999007  2024-07-02 00:00:00.000000007  2024-07-01 00:00:00  2024-06-29
+2024-07-03 00:00:00.000000007  2024-07-03 00:00:00.000000007  2024-07-01 00:00:00  2024-06-29
+
+# DuckDB counts it in microseconds.
+skipif duckdb
+statement error NotImplemented
+SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMP '2024-07-03', TIMESTAMP_NS '2024-01-01 00:00:00.000000007')
+----
+time_bucket with an origin in nanoseconds requires a timestamp in nanoseconds, got timestamp(us)
+
+# DuckDB takes it from a column.
+skipif duckdb
+statement error NotImplemented
+SELECT time_bucket(INTERVAL 1 DAY, t, t) FROM (SELECT TIMESTAMP '2024-07-03' AS t)
+----
+time_bucket requires a constant origin
+
+statement error Type
+SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMP '2024-07-03', 5)
+----
+time_bucket takes an origin, an offset or the name of a time zone, not int

@@ -92,10 +92,3 @@ statement error Invalid
 SELECT time_bucket(INTERVAL 0 DAY, t, 'UTC') FROM x
 ----
 time_bucket requires a positive interval
-
-# DuckDB has this.
-skipif duckdb
-statement error NotImplemented
-SELECT time_bucket(INTERVAL 1 DAY, t, INTERVAL 5 HOUR) FROM x
-----
-time_bucket with an origin or offset is not supported
