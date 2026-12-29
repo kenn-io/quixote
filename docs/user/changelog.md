@@ -141,19 +141,17 @@ see in the result.
 
 ### Faster { #faster-070 }
 
-Whole suites over Parquet files take about as long as with 0.6.0. We compared the packages of both versions on a dual 64-core EPYC 7763.
-These are the seconds for all queries of a suite together, first with 0.6.0 and then with 0.7.0:
+Whole suites over Parquet files take only a little less time than with 0.6.0. These are the seconds for all queries of a suite together,
+in later runs of one process, first with the package of 0.6.0 and then with that of 0.7.0:
 
-| | | 8 threads | 64 threads | 128 threads |
-| --- | --- | ---: | ---: | ---: |
-| TPC-H, scale factor 100 | later runs in a process | 49.1 → 46.4 | 8.88 → 8.56 | 8.03 → 8.01 |
-| | first run, in a new process | 49.8 → 47.7 | 10.6 → 10.4 | 12.1 → 12.1 |
-| ClickBench | later runs in a process | 20.5 → 20.0 | 5.10 → 5.01 | 5.31 → 5.08 |
-| | first run, in a new process | 22.8 → 22.4 | 8.02 → 7.85 | 12.9 → 12.7 |
+| | 8 threads | 64 threads |
+| --- | ---: | ---: |
+| TPC-H, scale factor 100 | 49.1 → 46.4 | 8.88 → 8.56 |
+| ClickBench | 20.5 → 20.0 | 5.10 → 5.01 |
 
-Each query counts with the median of two or three rounds, in which the versions took turns. Other programs ran on the machine meanwhile.
-They used about 11 of its 128 cores during the later runs and 15 during the first runs. So the differences hold, but do not compare these
-times with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
+With 128 threads or more, the rounds of our measurement did not agree well enough to give a difference. We measured on a dual 64-core
+EPYC 7763 on which other work kept 5 to 21 of the 128 cores busy. Both versions took turns in every round, so the differences hold, but do
+not compare the seconds with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
 
 The larger gains are in particular cases. Their seconds and milliseconds come from our own builds, on the same machine if nothing else is
 said. Percentages also come from other machines.
