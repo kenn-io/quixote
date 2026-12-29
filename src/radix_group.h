@@ -128,6 +128,10 @@ class GroupCensus {
   std::atomic<uint64_t> rows_{0}, read_rows_{0};
 };
 
+// How many groups `rows` rows have, if `seen` of them have `groups`. Of n keys that are all as likely, k rows meet about
+// n * (1 - exp(-k / n)). In another order of the keys the number can be far off, so it may only decide about speed.
+double ExpectedGroups(double groups, double seen, double rows);
+
 // High-cardinality hash-partitioned grouping state.
 //
 // Contexts start in ordinary local GroupStates; once any context exceeds

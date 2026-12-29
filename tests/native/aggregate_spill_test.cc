@@ -106,6 +106,25 @@ void KeptValues() {
            " | 4607182418800017408 | 'm0' | 3";  // The bits of 1.0.
   });
 }
+// 20 aggregates of 17 bytes make 340 bytes for each group, and its key a few more. If the groups of a file do not fit into
+// a table, all of them are read, divided and written a second time.
+void EachGroupIsWrittenOnce() {
+  constexpr uint64_t groups = 20000;
+  std::string values;
+  for (int i = 0; i < 20; ++i) values += ", max(k + " + std::to_string(i) + ") AS m" + std::to_string(i);
+  const Directory directory;
+  for (const size_t threads : {1, 3}) {
+    const auto runtime = MakeTestRuntime({threads, 1, 64 << 20, directory.path});
+    Session session(runtime, 2 << 20);
+    const auto rows = std::to_string(groups);
+    auto stream = session.Sql("SELECT k" + values + " FROM (SELECT range * 7919 % " + rows + " AS k FROM range(" + rows + ")) t GROUP BY k").Stream();
+    uint64_t seen = 0;
+    while (const auto batch = stream.Next()) seen += batch->num_rows();
+    if (seen != groups) throw std::runtime_error(std::to_string(seen) + " groups");
+    const auto written = runtime->stats().total_spilled_bytes / groups;
+    if (written < 340 || written > 400) throw std::runtime_error(std::to_string(written) + " bytes are written for each group");
+  }
+}
 }  // namespace
 
 int main() {
@@ -113,6 +132,7 @@ int main() {
     RUN(Spreads());
     RUN(AnyValues());
     RUN(KeptValues());
+    RUN(EachGroupIsWrittenOnce());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
