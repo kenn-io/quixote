@@ -6475,9 +6475,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   auto stops = output->may_stop;
   std::vector<bool> stage_order;
   std::vector<uint8_t> stage_stops;
-  // Only the rows of a scan, a table or a stream have places that mean something. Others come in any order. What
-  // several parts of the query share is kept in the order of its own input.
-  const bool has_places = input->scan || input->table || input->source || input->shared;
+  // Only the rows of a scan, a table or a stream have places that mean something, and those of a join that keeps an order.
+  // Others come in any order. What several parts of the query share is kept in the order of its own input.
+  const bool has_places = input->scan || input->table || input->source || input->shared || (input->join && input->join->KeepsLeftOrder());
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& stage = plans[p];
     stage_order.push_back(ordered);

@@ -4544,7 +4544,7 @@ class SpillableJoinState final : public JoinState {
   SpillableJoinState(const std::shared_ptr<BudgetResource>& r, const std::shared_ptr<QueryBudget>& budget,
                      const JoinPlan& plan, size_t contexts, const OutputState& output, JoinReplaySteps steps)
       : JoinState(r, budget, plan, contexts),
-        order_(plan.keeps_order && output.ordered_output && !KeepUnmatchedRight(plan.type) && !RightOnly(plan.type)
+        order_(plan.KeepsLeftOrder() && output.ordered_output
                    ? std::make_unique<RestoredOrder>(r, budget, plan.schema, output.wanted_rows, contexts) : nullptr),
         grace_(plan, budget, r.get(), contexts, order_.get(), steps) {
     if (order_) order_->rows().op = output.op;

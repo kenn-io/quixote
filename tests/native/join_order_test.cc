@@ -169,6 +169,21 @@ void LimitsTakeTheFirstRows() {
     return Join(left, t.Of(t.right), "k", "k", JoinType::Inner, keep).Limit(3000); }, Limits());
 }
 
+// The first and the last of rows that tie go by their place, which is that of the left rows here.
+void TiedRowsGoByTheirPlace() {
+  const std::vector<SortKey> tie{SortKey{"tie"}};
+  const auto query = [&](bool keep) {
+    return Join(setup->tables.Of(setup->tables.left), setup->tables.Of(setup->tables.right), "k", "k", JoinType::Left, keep)
+        .Select({Col("n"), Col("n").Modulo(Lit(int64_t{40})).Alias("g"), Lit(int64_t{1}).Alias("tie"), Col("b")})
+        .GroupBy({Col("g")}, {Col("n").First(tie).Alias("first"), Col("n").Last(tie).Alias("last"), Col("n").Min().Alias("least"), Col("n").Max().Alias("greatest"), Col("b").Max().Alias("b")});
+  };
+  for (const uint64_t limit : {uint64_t{256} << 20, (setup->many ? 4000 : 432) * uint64_t{1024}}) {
+    const auto before = setup->runtime->stats().total_spilled_bytes;
+    const auto groups = query(true).Filter(Col("first").Equal(Col("least")).And(Col("last").Equal(Col("greatest")))).Collect({.memory_limit = limit});
+    CHECK(groups.num_rows() == 40 && (limit == uint64_t{256} << 20) == (setup->runtime->stats().total_spilled_bytes == before));
+  }
+}
+
 // With 2 MiB for each thread, several of them match rows at once, and the next ones are read meanwhile. That takes more than 1,024
 // rows of a partition that went to disk together, so most left rows have the same key. Its partner is short, for the size of the
 // result. Of the other left rows, some have two partners and some none.
@@ -254,6 +269,7 @@ int main(int argc, char** argv) {
     // Whether two joins get by with little memory depends on the moment if they have many threads.
     if (many || threads == 1) RUN(OrderGoesThroughTwoJoins());
     RUN(LimitsTakeTheFirstRows());
+    RUN(TiedRowsGoByTheirPlace());
     setup.reset();
   };
   RUN(group(1, false));
