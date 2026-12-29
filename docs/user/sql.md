@@ -932,8 +932,8 @@ all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
-- **Large constants.** An argument of `range` or `generate_series` and the
-  default of `lag` or `lead` are computed while SQL plans the statement. That can
+- **Large constants.** An argument of `range` or `generate_series` and a
+  constant default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million
   characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
