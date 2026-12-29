@@ -357,7 +357,9 @@ struct CatalogAccess {
                               std::shared_ptr<const std::vector<UnreadColumn>> unread = {});
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
-  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail

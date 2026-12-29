@@ -198,8 +198,9 @@ std::vector<Case> Cases() {
       {.name = "many keys, one of them twice", .left = all + "row ", .right = "SELECT k FROM thirds UNION ALL SELECT 15 AS k", .types = {Inner, Semi}, .columns = {"u", "g"}, .limit = 512 << 20, .workers = {8}, .scan = Scan::Exact},
       {.name = "a small filter, and groups in no order", .left = all + "row WHERE g < 5", .right = all + "thirds WHERE v < 80000", .types = {Inner, Semi}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
       {.name = "NULLs among many keys, and groups in no order", .left = all + "row WHERE g < 5", .right = "SELECT CASE WHEN k <> 3000 AND k <> 120000 THEN k END AS k, v FROM thirds ", .types = {Inner}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
-      {.name = "a join on disk filters its left side", .left = all + "row ", .right = all + "texts ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {1, 8}},
-      {.name = "a join on disk with 32 keys", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 12 << 20, .workers = {4}, .scan = Scan::Some},
+      {.name = "a join on disk filters its left side", .left = all + "row ", .right = all + "texts ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {1, 8}, .scan = Scan::Exact},
+      {.name = "a join on disk with 32 keys", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 12 << 20, .workers = {4}, .scan = Scan::Exact},
+      {.name = "a join on disk with 32 keys, and no room for the whole range", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 4 << 20, .workers = {4}, .scan = Scan::Some},
       // The keys on the right side are sorted and far apart. The join looks them up from the place of the last one on.
       {.name = "sorted keys", .left = all + "steps ", .right = Series("i * 1000 AS k, i AS v", 2500), .types = {Inner}, .columns = {"u", "v"}},
       {.name = "sorted keys, all of them twice", .left = all + "steps ", .right = Series("i // 2 * 1000 AS k, i AS v", 5000), .types = {Inner}, .columns = {"u", "v"}},

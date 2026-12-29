@@ -1072,6 +1072,27 @@ std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);
+// date_trunc(), year() or a cast to DATE of a column, compared with constants: the same as a range of the column.
+class StepComparison {
+ public:
+  // Nothing if `value` is none of these, or if a constant is NULL, of another kind or too far away.
+  static std::optional<StepComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants,
+                                            const std::vector<ColumnRef>& cols, Position pos);
+  Expr Compare(std::string_view op) const;  // with the first constant
+  Expr Between() const;                     // the first constant and the second
+  Expr In() const;                          // equal to one of the constants
+
+ private:
+  using Wide = __int128;
+  StepComparison(Expr column, Type type);
+  void Add(Wide first, Wide after);
+  Expr Range(std::optional<Wide> first, std::optional<Wide> after) const;
+
+  Expr column_;
+  Type type_;
+  // For each constant, the first tick of the column for which the value is not below it, and the first for which it is above.
+  std::vector<std::pair<Wide, Wide>> steps_;
+};
 Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).

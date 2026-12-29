@@ -42,7 +42,7 @@ void ConditionsThatAlwaysHold() {
            "substr(clerk, 7, 3) = '000'", "substr(clerk, 1, 5) = 'Clerk'", "substr(clerk, 1, 6) IN ('x', 'Clerk#')", "left(clerk, 5) = 'Clerk'", "left(clerk, 5) <> 'clerk'", "clerk LIKE 'Clerk#%'",
            "starts_with(clerk, 'Clerk')", "clerk >= 'Clerk'", "clerk BETWEEN 'A' AND 'D'", "substr(clerk, 3, 2) BETWEEN 'aa' AND 'zz'", "substr(city, 1, 2) = 'é😀'", "substr(city, 2, 1) = '😀'",
            "substring(clerk FROM 1 FOR 1) = 'C'", "clerk IS NOT NULL", "id >= 0", "id < 2000", "-1 < id", "id <> 5000", "NOT id = 5000", "id >= 0 AND clerk > 'A'", "id < 100 OR id >= 100 OR id < 9999",
-           "one IN ('c0', 'c1', 'c2')", "day >= DATE '2020-01-01'", "day BETWEEN DATE '2020-01-01' AND DATE '2020-12-31'", "price > 99.5", "price <> 1000", "NOT (id < 0)", "clerk NOT LIKE 'D%'",
+           "one IN ('c0', 'c1', 'c2')", "day >= DATE '2020-01-01'", "day BETWEEN DATE '2020-01-01' AND DATE '2020-12-31'", "year(day) = 2020", "date_trunc('quarter', day) <= DATE '2020-07-01'", "price > 99.5", "price <> 1000", "NOT (id < 0)", "clerk NOT LIKE 'D%'",
            "substr(clerk, 1, 0) = ''", "left(clerk, 0) = ''"}) {
     const auto counted = Ask(session, "SELECT count(*) AS n FROM t WHERE " + condition), added = Ask(session, "SELECT sum(price) AS s FROM t WHERE " + condition);
     Expect(Rows(counted.table) == Lines{"2000"} && counted.pages == 0, counted, condition);
@@ -56,12 +56,13 @@ void ConditionsThatSkipRowGroups() {
   auto session = MakeSession();
   AddTables(session);
   for (const std::string condition : {"substr(clerk, 7, 3) = '001'", "left(clerk, 2) = 'cl'", "substr(clerk, 7, 3) IN ('1', '01')", "clerk NOT LIKE 'Clerk%'", "NOT starts_with(clerk, 'C')", "substr(city, 2, 1) = 'é'",
-                                      "one NOT IN ('c0', 'c1')", "substr(clerk, 1, 5) < 'Clerk'", "left(code, 2) = '19'", "left(code, 1) > '1'"}) {
+                                      "one NOT IN ('c0', 'c1')", "substr(clerk, 1, 5) < 'Clerk'", "left(code, 2) = '19'", "left(code, 1) > '1'",
+                                      "year(day) = 2021", "date_trunc('month', day) = DATE '2020-03-02'"}) {
     const auto asked = Ask(session, "SELECT count(*) AS n FROM t WHERE " + condition);
     Expect(Rows(asked.table) == Lines{"0"} && asked.pages == 0 && asked.groups_skipped == kGroups, asked, condition);
   }
   // A sum needs the rows. The footer could answer count(*) for a row group in which the condition holds.
-  for (const auto& [condition, skipped] : {std::pair{"left(code, 2) = '12'", kGroups - 1}, {"substr(code, 1, 2) IN ('11', '16')", kGroups - 2}, {"substr(code, 2, 1) = '3'", kGroups - 1}, {"one NOT IN ('c1')", kGroups / 2}}) {
+  for (const auto& [condition, skipped] : {std::pair{"left(code, 2) = '12'", kGroups - 1}, {"substr(code, 1, 2) IN ('11', '16')", kGroups - 2}, {"substr(code, 2, 1) = '3'", kGroups - 1}, {"date_trunc('month', day) = DATE '2020-03-01'", kGroups - 2}, {"date_trunc('week', day) < DATE '2020-01-13'", kGroups - 1}, {"one NOT IN ('c1')", kGroups / 2}}) {
     const auto asked = Ask(session, std::string("SELECT sum(id) AS n FROM t WHERE ") + condition);
     Expect(asked.groups_skipped == skipped && Exact(asked.table) == Exact(session.Sql(std::string("SELECT sum(id) AS n FROM memory WHERE ") + condition).Collect()), asked, condition);
   }

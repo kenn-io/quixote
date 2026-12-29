@@ -165,9 +165,9 @@ def letters(file):
     file.compare("one", ["ascii('A')", "ascii('abc')", "ascii('')", "ascii('é')", "ascii('🎉')", "ascii(NULL)", "chr(65)", "chr(233)", "chr(127881)", "chr(0)", "chr(1114111)", "chr(NULL)", "chr(0) = ''", "length(chr(0))",
                          "translate('café🎉', 'é🎉', 'e!')", "translate('café🎉', 'é🎉', 'e')", "translate('a', 'a', '🎉')", "translate('é', 'éé', 'xy')", "translate(NULL, 'a', 'b')",
                          "translate('a', NULL, 'b')", "translate('a', 'b', NULL)"], rows="")
-    # DuckDB takes an INTEGER only, and has no initcap(), which finds words as PostgreSQL does and only changes ASCII letters.
+    # DuckDB takes an INTEGER only, and has no initcap(), which finds words as PostgreSQL does.
     file.query("SELECT chr(65::BIGINT) AS a, chr(97::TINYINT) AS b, chr(66::UBIGINT) AS c", ["a utf8", "b utf8", "c utf8"], [("A", "a", "B")])
-    words = {"hello world": "Hello World", "hELLO wORLD": "Hello World", "foo-bar_baz 123abc": "Foo-Bar_Baz 123abc", "café naïve": "Café Naïve", "hello's world": "Hello'S World", "": "", "café\u00a0world": "Café\u00a0World"}
+    words = {"hello world": "Hello World", "hELLO wORLD": "Hello World", "foo-bar_baz 123abc": "Foo-Bar_Baz 123abc", "café naïve": "Café Naïve", "hello's world": "Hello'S World", "": "", "élan VITAL ÉCOLE": "Élan Vital École", "жизнь И мир": "Жизнь И Мир", "café\u00a0world": "Café\u00a0World"}
     file.table("words", {"s": "VARCHAR"}, [(word,) for word in [*words, None]])
     file.query("SELECT initcap(s) AS a FROM words", ["a utf8"], [(word,) for word in [*words.values(), None]], nosort=True)
     for word, result in words.items():

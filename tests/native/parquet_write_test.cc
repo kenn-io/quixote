@@ -258,7 +258,11 @@ void AdaptiveEncoding(const std::filesystem::path& dir) {
 void DictionaryFallback(const std::filesystem::path& dir) {
   const Schema schema{{{"x", Type::UInt16, false, {}}}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-  const uint16_t keys[]{7, 7, 7, 7, 7, 7, 65535, 7, 7, 7, 7, 7};
+  // Three pages, with the other value in the second one. Because it comes after the first page, a dictionary has to save two
+  // thirds of what a reader could copy, and with fewer rows it does not.
+  uint16_t keys[24];
+  std::ranges::fill(keys, uint16_t{7});
+  keys[14] = 65535;
   auto data = MutableBuffer::Allocate(budget, sizeof(keys));
   std::memcpy(data.data(), keys, sizeof(keys));
   const std::array<Column, 1> columns{Column(std::move(data).Freeze())};
@@ -274,7 +278,7 @@ void DictionaryFallback(const std::filesystem::path& dir) {
   const std::pair<Query, Encoding::type> cases[]{{flat, Encoding::RLE_DICTIONARY},
                                                 {flat.Select({StructPack({{"x", Col("x")}}).Alias("s")}), Encoding::PLAIN}};
   for (const auto& [query, second] : cases) {
-    WriteParquet(query, path.string(), {.compression=ParquetCompression::Uncompressed, .page_rows=4});
+    WriteParquet(query, path.string(), {.compression=ParquetCompression::Uncompressed, .page_rows=8});
     {
       auto file = parquet::ParquetFileReader::OpenFile(path.string());
       auto pages = file->RowGroup(0)->GetColumnPageReader(0);

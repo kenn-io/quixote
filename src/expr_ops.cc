@@ -1002,9 +1002,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (text.empty()) {
             out.strings[row] = {};
           } else {
-            char* dst = out.built.Allocate(text.size());
-            InitCapString(text, dst);
-            out.strings[row] = {dst, text.size()};
+            const auto room = LetterCaseRoom(text.size());
+            char* dst = out.built.Allocate(room);
+            const auto size = InitCapString(text, dst);
+            out.built.Return(room - size);
+            out.strings[row] = {dst, size};
           }
           break;
         }
