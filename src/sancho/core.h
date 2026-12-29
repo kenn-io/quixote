@@ -20,13 +20,22 @@ struct Type {
   enum class Kind : uint8_t {
     Bool, Int, Decimal, Float, Text, Instant,
     Duration,  // Whole nanoseconds, as an int. No table of the engine has such a column.
+    Date,      // Whole days since 1970.
+    TimeOfDay,  // Nanoseconds since midnight, as an int until it is a column of the result.
+    Period,    // Months and days. Only written out.
     Missing,  // Only for the word, until it is known what it stands beside.
   };
   Kind kind = Kind::Int;
   bool optional = false;  // Whether a value can be missing.
   int precision = 0, scale = 0;  // Of a Decimal: at most 38 digits, and how many of them stand after the point.
 
-  Type With(bool may_miss) const { return {kind, may_miss, precision, scale}; }
+  std::string zone = {};  // Of a Date: where it has a beginning and an end, or empty.
+
+  Type With(bool may_miss) const {
+    auto type = *this;
+    type.optional = may_miss;
+    return type;
+  }
 };
 std::string Name(Type::Kind kind);
 std::string Name(const Type& type);  // With the digits of a decimal.

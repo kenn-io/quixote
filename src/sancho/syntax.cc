@@ -15,6 +15,7 @@
 #include "plan_work.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
+#include "temporal.h"
 #include "utf8_check.h"
 
 namespace quixote::sancho {
@@ -168,6 +169,16 @@ std::vector<LogicalLine> SplitLines(std::string_view text) {
     if (end == text.npos) return lines;
     text.remove_prefix(end + 1);
   }
+}
+
+// The text without its quotes.
+std::string Unquote(std::string_view text) {
+  std::string out;
+  for (std::size_t i = 1; i + 1 < text.size(); ++i) {
+    if (text[i] != '\\') out += text[i];
+    else out += text[++i] == 'n' ? '\n' : text[i];
+  }
+  return out;
 }
 
 // One logical line.
@@ -571,7 +582,7 @@ class Parser {
     if (t.kind == Token::Kind::Decimal) return number(Node::Kind::Decimal);
     if (t.kind == Token::Kind::Float) return number(Node::Kind::Float);
     if (t.kind == Token::Kind::Text) return literal(Node::Kind::Text, Unquote(t.text));
-    if (t.kind == Token::Kind::Moment) NotYet(t.place, "a date or time that is written out");
+    if (t.kind == Token::Kind::Moment) return Moment();
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
     if (Sees("missing")) return literal(Node::Kind::Missing, word);
     if (SeesName()) {
@@ -587,13 +598,103 @@ class Parser {
     Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
   }
 
+  // Two digits, or so many.
+  static int64_t Digits(std::string_view text, std::size_t from, std::size_t count = 2) {
+    int64_t number = 0;
+    std::from_chars(text.data() + from, text.data() + from + count, number);
+    return number;
+  }
+
+  // A day such as `2026-03-02`, a time of day such as `09:30`, or a moment such as `2026-03-02T09:30Z`.
+  QUIXOTE_OWN_FRAME NodePtr Moment() {
+    const auto start = place();
+    const std::string_view text = token().text;
+    const auto wrong = [&](const std::string& what) { Refuse(start, "'" + std::string(text) + "' is no " + what, "write for example `2026-03-02`, `09:30`, `09:30:00.250` or `2026-03-02T14:30:00Z`"); };
+    const auto looks = [&](std::string_view pattern, std::size_t from) {
+      if (text.size() < from + pattern.size()) return false;
+      for (std::size_t i = 0; i < pattern.size(); ++i)
+        if (pattern[i] == 'd' ? !Digit(text[from + i]) : text[from + i] != pattern[i]) return false;
+      return true;
+    };
+    const auto made = [&](Node::Kind kind, int64_t number) {
+      auto node = Make(kind, start, std::to_string(number));
+      ++at_;
+      return Finish(std::move(node));
+    };
+    std::size_t at = 0;
+    const bool dated = looks("dddd-dd-dd", 0);
+    int64_t days = 0;
+    if (dated) {
+      const auto year = Digits(text, 0, 4), month = Digits(text, 5), day = Digits(text, 8);
+      const auto last = month == 2 ? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28) : month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+      if (!year || !month || month > 12 || !day || day > last) wrong("day of the calendar");
+      days = detail::DaysFromCivil(year, static_cast<int>(month), static_cast<int>(day));
+      if (text.size() == 10) return made(Node::Kind::Date, days);
+      if (text[10] != 'T') wrong("day, and no moment");
+      at = 11;
+    }
+    if (!looks("dd:dd", at)) wrong("time of day");
+    const auto hour = Digits(text, at), minute = Digits(text, at + 3);
+    at += 5;
+    int64_t second = 0, rest = 0;
+    if (looks(":dd", at)) {
+      second = Digits(text, at + 1);
+      at += 3;
+      if (looks(".d", at)) {
+        int64_t worth = 100'000'000;
+        for (++at; at < text.size() && Digit(text[at]); ++at, worth /= 10) {
+          if (!worth && text[at] != '0') Refuse(start, "a time has whole nanoseconds, and this one more than 9 digits after the point");
+          rest += (text[at] - '0') * worth;
+        }
+      }
+    }
+    if (hour > 23 || minute > 59 || second > 59) wrong("time of day");
+    const int64_t time = (hour * 3600 + minute * 60 + second) * 1'000'000'000 + rest;
+    if (!dated) {
+      if (at != text.size()) wrong("time of day");
+      return made(Node::Kind::TimeOfDay, time);
+    }
+    int64_t ahead = 0;
+    if (at == text.size()) Refuse(start, "this names no moment without its time zone", "write `Z` behind it if it is UTC, or its distance from it, as in `" + std::string(text) + "-05:00`");
+    if (looks("+dd:dd", at) || looks("-dd:dd", at)) {
+      ahead = (Digits(text, at + 1) * 60 + Digits(text, at + 4)) * (text[at] == '-' ? -60 : 60);
+      if (Digits(text, at + 1) > 23 || Digits(text, at + 4) > 59) wrong("moment");
+      at += 6;
+    } else if (text[at] == 'Z') {
+      ++at;
+    }
+    if (at != text.size()) wrong("moment");
+    int64_t moment = 0;
+    if (__builtin_mul_overflow(days * 86'400 - ahead, int64_t{1'000'000'000}, &moment) || __builtin_add_overflow(moment, time, &moment))
+      Refuse(start, "this moment does not fit", "an instant lies in the years 1677 to 2262");
+    return made(Node::Kind::Instant, moment);
+  }
+
+  // A number of days or months, such as `1 day` or `2 weeks`. These are no lengths of time.
+  QUIXOTE_OWN_FRAME NodePtr Period() {
+    static const std::map<std::string_view, std::pair<int64_t, int64_t>> units{{"day", {0, 1}}, {"week", {0, 7}}, {"month", {1, 0}}, {"quarter", {3, 0}}, {"year", {12, 0}}};
+    const auto start = place();
+    auto unit = token(1).text;
+    if (unit.ends_with('s')) unit.remove_suffix(1);
+    const auto [months, days] = units.at(unit);
+    if (token().kind != Token::Kind::Int) Refuse(start, "days, weeks, months, quarters and years are counted in whole numbers", "a length of time can have a fraction, as in `1.5 h`");
+    std::string digits(token().text);
+    std::erase(digits, '_');
+    int64_t count = 0;
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), count);
+    if (error != std::errc{} || count > 1'000'000) Refuse(start, "no two dates are so far apart", "the calendar has the years 1 to 9999");
+    auto node = Make(Node::Kind::Period, start, std::to_string(count * months) + " " + std::to_string(count * days));
+    at_ += 2;
+    return Finish(std::move(node));
+  }
+
   // A length of time, such as `5 min` or `1.5 s`.
   QUIXOTE_OWN_FRAME NodePtr Length() {
     static const std::map<std::string_view, int64_t> units{{"ns", 1}, {"us", 1'000}, {"ms", 1'000'000}, {"s", 1'000'000'000}, {"min", 60'000'000'000}, {"h", 3'600'000'000'000}};
     const auto start = place();
     const auto text = token().text;
     const auto unit = units.find(token(1).text);
-    if (unit == units.end()) NotYet(start, "a length of days or months", "a day is not always 24 h; if you mean that, write `24 h`");
+    if (unit == units.end()) return Period();
     // One digit after the other. Behind the point each of them stands for a tenth of the unit before.
     int64_t total = 0, worth = unit->second;
     bool fits = true, behind = false;
@@ -617,15 +718,6 @@ class Parser {
     auto node = Make(Node::Kind::Duration, start, std::to_string(total));
     at_ += 2;
     return Finish(std::move(node));
-  }
-
-  static std::string Unquote(std::string_view text) {
-    std::string out;
-    for (std::size_t i = 1; i + 1 < text.size(); ++i) {
-      if (text[i] != '\\') out += text[i];
-      else out += text[++i] == 'n' ? '\n' : text[i];
-    }
-    return out;
   }
 
   QUIXOTE_OWN_FRAME NodePtr RowsOf() {
@@ -757,6 +849,11 @@ TypeName ParseType(Parser& in) {
     in.Need(",", hint);
     type.scale = number(0, type.precision);
     in.Need(")", hint);
+  } else if (name == "date" && in.Take("in")) {
+    type.zone_place = in.place();
+    if (in.token().kind != Token::Kind::Text) in.Fail("expected a time zone, found " + in.Found(), "write for example `date in \"America/New_York\"`");
+    type.zone = Unquote(in.token().text);
+    in.Skip();
   } else if (in.Sees("(") || in.Sees("in")) {
     NotYet(place, "the type `" + name + " " + std::string(in.token().text) + "…`");
   }

@@ -173,15 +173,15 @@ table result: each group of trades by start = floor(ts, 0 s)
 ----
 line 4, column 57: the width has to be more than 0
 
-program error NotImplemented
+program error Invalid
 input trades
   time ts : instant
 
 table result: each group of trades by start = floor(ts, 1 day)
   n = count()
 ----
-line 4, column 57: a length of days or months is not supported yet
-    a day is not always 24 h; if you mean that, write `24 h`
+line 4, column 47: where a day begins depends on the time zone
+    write `floor(ts, 1 day, "America/New_York")`, or `floor(ts, 24 h)` for whole days since 1970
 
 program error Invalid
 input trades

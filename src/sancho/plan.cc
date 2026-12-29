@@ -173,8 +173,11 @@ class Planner {
     std::vector<Expr> columns;
     Schema schema;
     for (std::size_t c = 0; c < names.size(); ++c) {
-      columns.push_back(Col(names[c]));
-      schema.fields.push_back({table.columns[c].name, TypeOf(table.columns[c].type), table.columns[c].type.optional, {}});
+      const auto& type = table.columns[c].type;
+      const bool clock = type.kind == Kind::TimeOfDay;
+      const auto time = quixote::Type::Time(TimeUnit::Nano);
+      columns.push_back(clock ? Col(names[c]).Cast(quixote::Type::Timestamp(TimeUnit::Nano)).Cast(time) : Col(names[c]));
+      schema.fields.push_back({table.columns[c].name, clock ? time : TypeOf(type), type.optional, {}});
     }
     return detail::QueryAccess::WithSchema(query.Select(std::move(columns)), std::move(schema));
   }
@@ -183,12 +186,13 @@ class Planner {
   static quixote::Type TypeOf(const Type& type) {
     switch (type.kind) {
       case Kind::Bool: return quixote::Type::Boolean;
-      case Kind::Int: case Kind::Duration: return quixote::Type::Int64;
+      case Kind::Int: case Kind::Duration: case Kind::TimeOfDay: return quixote::Type::Int64;
+      case Kind::Date: return quixote::Type::Date32;
       case Kind::Float: return quixote::Type::Float64;
       case Kind::Text: return quixote::Type::Utf8;
       case Kind::Instant: return quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
       case Kind::Decimal: return quixote::Type::Decimal128(type.precision, type.scale);
-      case Kind::Missing: break;
+      case Kind::Period: case Kind::Missing: break;
     }
     throw EngineError(ErrorCode::Internal, "Sancho has planned a column of the type " + Name(type));
   }
@@ -210,6 +214,9 @@ class Planner {
       const auto exact = "write `" + column.name + " : decimal(" + std::to_string(type.precision()) + ", " + std::to_string(type.scale()) + ")`";
       return column.type.kind == Kind::Float ? "not every decimal is a float: " + exact + ", and `float(" + column.name + ")` where a float is needed" : exact;
     }
+    if (column.type.kind == Kind::Date && type.id() == TypeId::Timestamp)
+      return "write `" + column.name + " : instant`, and `date(" + column.name + ", \"America/New_York\")` for the day in some place";
+    if (type.is_date()) return "write `" + column.name + " : date`";
     if (column.type.kind == Kind::Decimal && type.integer_bits()) return "write `" + column.name + " : int`";
     if (column.type.kind == Kind::Decimal && type.is_floating()) return "not every float is a decimal: write `" + column.name + " : float`";
     return {};
@@ -235,9 +242,20 @@ class Planner {
         const auto bits = type.integer_bits();
         return bits && before >= (bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : type == quixote::Type::UInt64 ? 20 : 19);
       }
-      case Kind::Duration: case Kind::Missing: break;
+      case Kind::Date: return type.is_date();
+      case Kind::TimeOfDay: return type.is_time();
+      case Kind::Duration: case Kind::Period: case Kind::Missing: break;
     }
     return false;
+  }
+
+  // Nanoseconds since midnight. The engine has no number for a time of day, but for a difference in microseconds.
+  static Expr SinceMidnight(const Expr& time, const quixote::Type& type) {
+    if (type.unit() == TimeUnit::Nano) {
+      const auto stamp = LitUtf8("1970-01-01 ").Concat(time.Cast(quixote::Type::Utf8));
+      return stamp.Cast(quixote::Type::Timestamp(TimeUnit::Nano)).Cast(quixote::Type::Int64);
+    }
+    return time.DateDiff("microsecond", LitTicks(0, type)).Multiply(Lit(int64_t{1000}));
   }
 
   Rows ReadInput(const TableCore& input, const Needs& needs) {
@@ -277,7 +295,8 @@ class Planner {
         checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
       const detail::PlaceScope here(PlaceOf(text_, column.place));
-      if (at->type != TypeOf(column.type)) value = value.Cast(TypeOf(column.type));
+      if (column.type.kind == Kind::TimeOfDay) value = SinceMidnight(value, at->type);
+      else if (at->type != TypeOf(column.type)) value = value.Cast(TypeOf(column.type));
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));
     }
@@ -829,7 +848,7 @@ class Planner {
       const auto time = Col(found[*other.time]);
       if (lookup.lower) cut.push_back(lookup.from ? time.GreaterEqual(Col(bounds[0])) : time.Greater(Col(bounds[0])));
       if (lookup.upper) cut.push_back(lookup.through ? time.LessEqual(Col(bounds[1])) : time.Less(Col(bounds[1])));
-      if (lookup.known) cut.push_back(time.LessEqual(Earlier(Col(bounds[2]), other.delay)));
+      if (lookup.known) cut.push_back(time.LessEqual(LatestKnown(other, Col(bounds[2]))));
       Unless(work, found, sql::FoldBalanced(std::move(cut), &Expr::And));
     }
   }
@@ -844,6 +863,13 @@ class Planner {
 
   static Expr Earlier(const Expr& time, int64_t by) {
     return by ? time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(quixote::Type::Timestamp(TimeUnit::Nano, "UTC")) : time;
+  }
+
+  // The latest time that a row of the table can have if it is known by a moment.
+  static Expr LatestKnown(const TableCore& table, const Expr& by) {
+    const auto& type = table.columns[*table.time].type;
+    const auto end = Earlier(by, table.delay);
+    return type.kind == Kind::Date ? LastEndedDay(end, type.zone) : end;
   }
 
   // Whether a value reads the row of this lookup, and whether it reads the current one.
@@ -928,6 +954,7 @@ class Planner {
   };
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
+    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
       const auto& b = *out.moment;
@@ -1019,7 +1046,7 @@ class Planner {
         const auto time = Col(other.found[*table.time]);
         if (lookup.lower) conditions.push_back(lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)));
         if (lookup.upper) conditions.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
-        if (lookup.known) conditions.push_back(time.LessEqual(Earlier(Col(other.known), table.delay)));
+        if (lookup.known) conditions.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
       }
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
       auto both = work.query.Join(rows, other.left, other.right, JoinType::Inner);
@@ -1057,21 +1084,23 @@ class Planner {
     const auto lower = lookup.lower ? named(*lookup.lower) : "";
     bool through = lookup.through;
     const auto upper = [&] {
-      const auto moment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
-      const auto earlier = [&](const Value& value, int64_t by) { return Earlier(Compile(work, value), by); };
+      const bool days = other.columns[*other.time].type.kind == Kind::Date;
       if (!lookup.known) {
         if (lookup.upper) return named(*lookup.upper);
         through = true;  // The last one of all.
-        return column(LitTicks(std::numeric_limits<int64_t>::max(), moment));
+        return column(days ? Lit(std::chrono::sys_days(std::chrono::days(std::numeric_limits<int32_t>::max()))) : LitTicks(std::numeric_limits<int64_t>::max(), quixote::Type::Timestamp(TimeUnit::Nano, "UTC")));
       }
-      // A row is known `delay` after its time. So it is one at most so long before that.
-      const auto known = earlier(*lookup.known, other.delay);
+      // The same is asked several times of the last day that has ended, so it is computed once.
+      const auto by = named(*lookup.known);
+      Flush(work);
+      const auto known = LatestKnown(other, Col(by));
       if (!lookup.upper) {
         through = true;
         return column(known);
       }
       // Both bounds in one. The moment before a time is the last one that is less. If a bound is missing, so are both.
-      const auto last = earlier(*lookup.upper, lookup.through ? 0 : 1);
+      const auto bound = Compile(work, *lookup.upper);
+      const auto last = lookup.through ? bound : days ? bound.DateAddDays(Lit(int64_t{-1})) : Earlier(bound, 1);
       through = true;
       return column(IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last)));
     }();
@@ -1138,8 +1167,10 @@ class Planner {
       case Op::ToFloat: return part(0).Cast(quixote::Type::Float64);
       case Op::ToDecimal: return part(0).Cast(TypeOf(value.type));
       case Op::Minus: return part(0).Negate();
-      case Op::Add: return Exact(side(0).Add(side(1)), value.type);
-      case Op::Subtract: return Exact(side(0).Subtract(side(1)), value.type);
+      case Op::Add: case Op::Subtract:
+        if (value.type.kind == Kind::Date) return AddDays(part(0), value.parts[1]->text, value.op == Op::Add ? 1 : -1);
+        if (value.parts[0]->type.kind == Kind::Date) return part(0).DateDiffDays(part(1));
+        return Exact(value.op == Op::Add ? side(0).Add(side(1)) : side(0).Subtract(side(1)), value.type);
       case Op::Multiply: return Exact(side(0).Multiply(side(1)), value.type);
       case Op::Power: return PlanPower(value, part(0), part(1));
       case Op::Divide: {
@@ -1211,7 +1242,9 @@ class Planner {
   static Expr Constant(const Value& value) {
     switch (value.type.kind) {
       case Kind::Bool: return Lit(value.text == "true");
-      case Kind::Int: case Kind::Duration: return Lit(WholeNumber(value.text));
+      case Kind::Int: case Kind::Duration: case Kind::TimeOfDay: return Lit(WholeNumber(value.text));
+      case Kind::Date: return Lit(std::chrono::sys_days(std::chrono::days(WholeNumber(value.text))));
+      case Kind::Period: return Lit(int64_t{0});  // Whoever takes it reads the text.
       case Kind::Decimal: return LitDecimal(value.text).Cast(TypeOf(value.type));
       case Kind::Float: return Lit(NearestFloat(value.text));
       case Kind::Text: return LitUtf8(value.text);

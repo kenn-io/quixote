@@ -4,14 +4,19 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "expression.h"
+#include "sancho/days.h"
 #include "sancho/words.h"
+#include "temporal.h"
+#include "time_zone.h"
 
 namespace quixote::sancho {
 ValuePtr Strict(Called call, Type type) {
@@ -113,8 +118,10 @@ ValuePtr CheckText(Called call) {
   const auto kind = call.arguments[0]->type.kind;
   if (kind == Kind::Text) return std::move(call.arguments[0]);
   if (kind == Kind::Missing) Refuse(call.places[0], "nothing here says of which type this is", "write a value");
+  if (kind == Kind::Period) Refuse(call.places[0], "a number of days or months has no text", "it is added to a date, as in `date + 1 month`");
   // A new type is written like none of these, so it is not known here by itself.
-  if (!Number(kind) && kind != Kind::Bool && kind != Kind::Instant) NotYet(call.place, "`text` of " + Name(call.arguments[0]->type));
+  if (!Number(kind) && kind != Kind::Bool && kind != Kind::Instant && kind != Kind::Date && kind != Kind::TimeOfDay && kind != Kind::Duration)
+    NotYet(call.place, "`text` of " + Name(call.arguments[0]->type));
   return Strict(std::move(call), {Kind::Text});
 }
 // Each value as a program writes it.
@@ -122,6 +129,20 @@ Expr PlanText(const Value& value, std::vector<Expr> x) {
   switch (value.parts[0]->type.kind) {
     case Kind::Float: return x[0].Add(Lit(0.0)).Cast(quixote::Type::Utf8);  // There is one zero, and it has no minus.
     case Kind::Instant: return Shortest(x[0].Strftime("%Y-%m-%dT%H:%M:%S.%n")).Concat(LitUtf8("Z"));
+    case Kind::TimeOfDay: return Shortest(x[0].Cast(quixote::Type::Timestamp(TimeUnit::Nano)).Strftime("%H:%M:%S.%n"));
+    case Kind::Duration: {
+      // In the largest unit of which it is a whole number.
+      constexpr std::array<std::pair<int64_t, const char*>, 6> units{{{1, " ns"}, {1'000, " us"}, {1'000'000, " ms"}, {1'000'000'000, " s"}, {60'000'000'000, " min"}, {3'600'000'000'000, " h"}}};
+      const auto zero = Lit(int64_t{0});
+      auto text = LitUtf8("0 s");
+      auto whole = x[0].Equal(zero);
+      auto out = LitNull(quixote::Type::Utf8);
+      for (const auto& [size, name] : units) {
+        const auto number = x[0].IntDivide(Lit(size)).Cast(quixote::Type::Utf8).Concat(LitUtf8(name));
+        out = size == 1 ? number : IfElse(x[0].Modulo(Lit(size)).Equal(zero), number, out);
+      }
+      return IfElse(whole, text, out);
+    }
     default: return x[0].Cast(quixote::Type::Utf8);
   }
 }
@@ -243,12 +264,75 @@ ValuePtr CheckExtreme(Called call) {
   return Make({.op = Value::Op::Function, .type = type, .text = call.name, .parts = std::move(call.arguments)});
 }
 
+constexpr int64_t kDay = 86'400'000'000'000;
+
+// The zone of an argument, which is a text that is written out.
+const std::string& Zone(const Called& call, std::size_t place) {
+  const auto& zone = *call.arguments[place];
+  Need(call, place, Kind::Text);
+  if (!Written(zone)) Refuse(call.places[place], "a time zone is the same for all rows", "write its name here, or in a `let` of the program");
+  NeedZone(zone.text, call.places[place]);
+  return zone.text;
+}
+// A date can be one of any zone, or of the one that the call names.
+void SameZone(const Called& call, std::size_t place, const std::string& zone) {
+  Need(call, place, Kind::Date);
+  const auto& own = call.arguments[place]->type.zone;
+  if (!own.empty() && own != zone) Refuse(call.places[place], "this is a day in " + own + ", and not in " + zone, "`date(d)` is d without its time zone");
+}
+
+// The unit of a period of one day, week, month, quarter or year.
+std::optional<std::string_view> Unit(const std::string& period) {
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 5> units{{{"0 1", "day"}, {"0 7", "week"}, {"1 0", "month"}, {"3 0", "quarter"}, {"12 0", "year"}}};
+  const auto at = std::ranges::find(units, period, &std::pair<std::string_view, std::string_view>::first);
+  return at == units.end() ? std::nullopt : std::optional(at->second);
+}
+
+const auto kMoment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
+constexpr auto kOtherYears = "a time zone is known for the years 1970 to 2199";
+
+// Whether it is true, or missing because a value in it is.
+Expr NotFalse(Expr condition) { return detail::ExprAccess::IsDistinctFrom(std::move(condition), Lit(false), false); }
+// A day from the first to the last one, or missing. The distance from the middle of both needs the day only once, so the plan of dates
+// that are made of dates stays small.
+Expr DayWithin(const Expr& day, int64_t first, int64_t last, const char* message) {
+  const auto twice = day.DateDiffDays(Lit(std::chrono::sys_days())).Multiply(Lit(int64_t{2})).Subtract(Lit(first + last)).Abs();
+  return Checked(NotFalse(twice.LessEqual(Lit(last - first))), message, day, quixote::Type::Date32);
+}
+// The rules of the zones are used for these years. `from` and `to` are the limits, in nanoseconds.
+Expr LocalTime(const Expr& at, const std::string& zone, int64_t from = kFirstZoneDay * kDay, int64_t to = kEndOfZoneDays * kDay) {
+  const auto known = Checked(NotFalse(at.GreaterEqual(LitTicks(from, kMoment)).And(at.Less(LitTicks(to, kMoment)))), kOtherYears, at, kMoment);
+  return detail::ExprAccess::AtTimeZone(known, zone);
+}
+// The first moment in the zone whose local time is not earlier.
+Expr Moment(Expr local, const std::string& zone) {
+  return detail::ExprAccess::InstantOf(std::move(local), zone, detail::InstantRule::First).Cast(kMoment);
+}
+
 ValuePtr CheckFloor(Called call) {
+  const auto kind = call.arguments[0]->type.kind;
   if (call.arguments.size() == 1) {
-    if (call.arguments[0]->type.kind == Kind::Instant) Refuse(call.place, "`floor` of an instant needs a length", "write for example `floor(ts, 5 min)`");
+    if (kind == Kind::Instant) Refuse(call.place, "`floor` of an instant needs a length", "write for example `floor(ts, 5 min)`");
+    if (kind == Kind::Date) Refuse(call.place, "`floor` of a date needs a period", "write for example `floor(d, 1 month)`");
     return CheckWhole(std::move(call));
   }
-  if (Number(call.arguments[0]->type.kind)) Refuse(call.places[1], "`floor` of a number takes nothing else", "write `floor(x / n) * n` for the last multiple of n");
+  if (Number(kind)) Refuse(call.places[1], "`floor` of a number takes nothing else", "write `floor(x / n) * n` for the last multiple of n");
+  const auto& by = *call.arguments[1];
+  if (by.type.kind == Kind::Period) {
+    if (!Written(by)) Refuse(call.places[1], "the period is the same for all rows", "write it out, as in `floor(d, 1 month)`");
+    if (!Unit(by.text)) Refuse(call.places[1], "only a day, a week, a month, a quarter and a year have a beginning in the calendar", "write for example `floor(d, 1 month)`");
+    if (kind == Kind::Instant && call.arguments.size() == 2)
+      Refuse(call.place, "where a day begins depends on the time zone", "write `floor(ts, 1 day, \"America/New_York\")`, or `floor(ts, 24 h)` for whole days since 1970");
+    if (call.arguments.size() == 3) {
+      Need(call, 0, Kind::Instant);
+      (void)Zone(call, 2);
+      return Strict(std::move(call), {Kind::Instant});
+    }
+    Need(call, 0, Kind::Date);
+    const auto type = call.arguments[0]->type;
+    return Strict(std::move(call), type);
+  }
+  if (call.arguments.size() == 3) Refuse(call.places[2], "`floor` takes a time zone only with a day, a week, a month, a quarter or a year", "write for example `floor(ts, 1 day, \"America/New_York\")`");
   Need(call, 0, Kind::Instant);
   Need(call, 1, Kind::Duration);
   const auto& width = *call.arguments[1];
@@ -260,13 +344,57 @@ ValuePtr CheckFloor(Called call) {
 // The last whole multiple of the width since 1970 that is not after the time.
 Expr PlanFloor(const Value& value, std::vector<Expr> parts) {
   if (parts.size() == 1) return parts[0].Floor().Cast(kInt);
-  constexpr int64_t kDay = 86'400'000'000'000;
+  if (const auto& by = *value.parts[1]; by.type.kind == Kind::Period) {
+    const std::string unit(*Unit(by.text));
+    if (parts.size() == 2) return parts[0].DateTrunc(unit);
+    // The period begins in these years, too. Of all periods only a week can begin in another year than 1970 or 2200 does.
+    const auto& zone = value.parts[2]->text;
+    const auto whole = [&](int64_t day) { return BeginningOfDay(zone, unit == "week" ? day + (11 - day % 7) % 7 : day); };
+    const auto from = std::max(kFirstZoneDay * kDay, whole(kFirstZoneDay)), to = std::min(kEndOfZoneDays * kDay, whole(kEndOfZoneDays));
+    return Moment(LocalTime(parts[0], zone, from, to).DateTrunc(unit), zone);
+  }
   const auto width = std::stoll(value.parts[1]->text);
   // The engine counts from a Monday in 2000, which is the same if a day is a multiple.
   if (kDay % width == 0 && width % 1000 == 0) return parts[0].TimeBucket(width / 1000, "microsecond");
   const auto ticks = parts[0].Cast(quixote::Type::Int64);
   const auto over = ticks.Modulo(Lit(int64_t{width}));  // It has the sign of the time.
   return ticks.Subtract(IfElse(over.Less(Lit(int64_t{0})), over.Add(Lit(int64_t{width})), over)).Cast(quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
+}
+
+// A part of a day, such as its year.
+ValuePtr CheckPartOfDay(Called call) {
+  if (call.arguments[0]->type.kind == Kind::Instant)
+    Refuse(call.place, "the " + call.name + " of an instant depends on the time zone", "write for example `" + call.name + "(date(ts, \"America/New_York\"))`");
+  Need(call, 0, Kind::Date);
+  return Strict(std::move(call), {Kind::Int});
+}
+// The day of a moment in some place, or a day without its place.
+ValuePtr CheckDate(Called call) {
+  if (call.arguments.size() == 1) {
+    if (call.arguments[0]->type.kind == Kind::Instant) Refuse(call.place, "the date of an instant depends on the time zone", "write for example `date(ts, \"America/New_York\")`");
+    Need(call, 0, Kind::Date);
+    return WithType(call.arguments[0], {Kind::Date, call.arguments[0]->type.optional});
+  }
+  Need(call, 0, Kind::Instant);
+  const auto zone = Zone(call, 1);
+  return Strict(std::move(call), {Kind::Date, false, 0, 0, zone});
+}
+ValuePtr CheckTimeOfDay(Called call) {
+  if (call.arguments.size() == 1) Refuse(call.place, "the time of day depends on the time zone", "write for example `time_of_day(ts, \"America/New_York\")`");
+  Need(call, 0, Kind::Instant);
+  (void)Zone(call, 1);
+  return Strict(std::move(call), {Kind::TimeOfDay});
+}
+ValuePtr CheckMoment(Called call) {
+  const auto last = call.arguments.size() - 1;
+  SameZone(call, 0, Zone(call, last));
+  if (last == 2) Need(call, 1, Kind::TimeOfDay);
+  return Strict(std::move(call), {Kind::Instant});
+}
+Expr PlanMoment(const Value& value, std::vector<Expr> x) {
+  auto local = DayWithin(x[0], kFirstZoneDay, kEndOfZoneDays - 1, kOtherYears).Cast(quixote::Type::Timestamp(TimeUnit::Nano));
+  if (x.size() == 3) local = local.Cast(kInt).Add(x[1]).Cast(quixote::Type::Timestamp(TimeUnit::Nano));
+  return Moment(std::move(local), value.parts.back()->text);
 }
 
 // In the order of their names.
@@ -276,12 +404,15 @@ constexpr std::array kTable{
     Function{"ceil", 1, 1, "ceil(x)", CheckWhole, [](const Value&, std::vector<Expr> x) { return x[0].Ceil().Cast(kInt); }},
     Function{"concat", 1, kMany, "concat(first, \" \", last)", CheckTexts<Kind::Text>, PlanConcat},
     Function{"contains", 2, 2, "contains(name, \"a\")", CheckTexts<Kind::Bool>, [](const Value&, std::vector<Expr> x) { return detail::ExprAccess::FindText(x[0], x[1], detail::TextPlace::Anywhere); }},
+    Function{"date", 1, 2, "date(ts, \"America/New_York\")", CheckDate, [](const Value& value, std::vector<Expr> x) { return LocalTime(x[0], value.parts[1]->text).Cast(quixote::Type::Date32); }},
+    Function{"day", 1, 1, "day(d)", CheckPartOfDay, [](const Value&, std::vector<Expr> x) { return x[0].Day(); }},
     Function{"decimal", 3, 3, "decimal(x, 9, 2)", CheckDecimal, PlanDecimal},
     Function{"ends_with", 2, 2, "ends_with(name, \"a\")", CheckTexts<Kind::Bool>, [](const Value&, std::vector<Expr> x) { return detail::ExprAccess::FindText(x[0], x[1], detail::TextPlace::End); }},
     Function{"exp", 1, 1, "exp(x)", CheckExp, [](const Value&, std::vector<Expr> x) { return x[0].Exp(); }},
     Function{"float", 1, 1, "float(x)", CheckFloat, PlanFloat},
-    Function{"floor", 1, 2, "floor(ts, 5 min)", CheckFloor, PlanFloor},
+    Function{"floor", 1, 3, "floor(ts, 5 min)", CheckFloor, PlanFloor},
     Function{"greatest", 2, kMany, "greatest(x, y)", CheckExtreme, [](const Value&, std::vector<Expr> x) { return Greatest(std::move(x)); }},
+    Function{"instant", 3, 3, "instant(d, 09:30, \"America/New_York\")", CheckMoment, PlanMoment},
     Function{"int", 1, 1, "int(x)", CheckInt, PlanInt},
     Function{"least", 2, kMany, "least(x, y)", CheckExtreme, [](const Value&, std::vector<Expr> x) { return Least(std::move(x)); }},
     Function{"left", 2, 2, "left(name, 3)", CheckTexts<Kind::Text, 1>, [](const Value& value, std::vector<Expr> x) { return x[0].Left(Count(*value.parts[1], x[1])); }},
@@ -289,7 +420,10 @@ constexpr std::array kTable{
     Function{"ln", 1, 1, "ln(x)", CheckRoot, [](const Value&, std::vector<Expr> x) { return AboveZero(x[0]).Ln(); }},
     Function{"log10", 1, 1, "log10(x)", CheckRoot, [](const Value&, std::vector<Expr> x) { return AboveZero(x[0]).Log10(); }},
     Function{"lower", 1, 1, "lower(name)", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return x[0].Lower(); }},
+    Function{"midnight", 2, 2, "midnight(d, \"America/New_York\")", CheckMoment, PlanMoment},
     Function{"mod", 2, 2, "mod(n, 10)", CheckMod, PlanMod},
+    Function{"month", 1, 1, "month(d)", CheckPartOfDay, [](const Value&, std::vector<Expr> x) { return x[0].Month(); }},
+    Function{"quarter", 1, 1, "quarter(d)", CheckPartOfDay, [](const Value&, std::vector<Expr> x) { return x[0].Quarter(); }},
     Function{"replace", 3, 3, "replace(name, \"a\", \"b\")", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return detail::ExprAccess::Replace(x[0], x[1], x[2]); }},
     Function{"right", 2, 2, "right(name, 3)", CheckTexts<Kind::Text, 1>, [](const Value& value, std::vector<Expr> x) { return x[0].Right(Count(*value.parts[1], x[1])); }},
     Function{"round", 1, 2, "round(x, 2)", CheckRound, PlanRound},
@@ -298,8 +432,14 @@ constexpr std::array kTable{
     Function{"starts_with", 2, 2, "starts_with(name, \"a\")", CheckTexts<Kind::Bool>, [](const Value&, std::vector<Expr> x) { return detail::ExprAccess::FindText(x[0], x[1], detail::TextPlace::Begin); }},
     Function{"substring", 3, 3, "substring(name, 2, 3)", CheckTexts<Kind::Text, 1>, PlanSubstring},
     Function{"text", 1, 1, "text(x)", CheckText, PlanText},
+    Function{"time_of_day", 1, 2, "time_of_day(ts, \"America/New_York\")", CheckTimeOfDay, [](const Value& value, std::vector<Expr> x) {
+      const auto day = Lit(kDay);
+      return LocalTime(x[0], value.parts[1]->text).Cast(kInt).Modulo(day).Add(day).Modulo(day);
+    }},
     Function{"trim", 1, 1, "trim(name)", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return x[0].Trim(LitUtf8(std::string(kWhite))); }},
     Function{"upper", 1, 1, "upper(name)", CheckTexts<Kind::Text>, [](const Value&, std::vector<Expr> x) { return x[0].Upper(); }},
+    Function{"weekday", 1, 1, "weekday(d)", CheckPartOfDay, [](const Value&, std::vector<Expr> x) { return x[0].IsoDayOfWeek(); }},
+    Function{"year", 1, 1, "year(d)", CheckPartOfDay, [](const Value&, std::vector<Expr> x) { return x[0].Year(); }},
 };
 static_assert(std::ranges::is_sorted(kTable, {}, &Function::name));
 static_assert(std::ranges::all_of(kTable, [](const auto& f) { return words::Has(words::kFunctions, f.name); }), "a function is missing in words.h");
@@ -315,6 +455,21 @@ Expr PlanPower(const Value& value, const Expr& base, const Expr& exponent) {
   }
   const auto none = base.Less(zero).And(exponent.NotEqual(exponent.Trunc())).Or(base.Equal(zero).And(exponent.Less(zero)));
   return IfElse(none, LitNull(quixote::Type::Float64), base.Power(exponent));
+}
+
+Expr AddDays(const Expr& day, const std::string& period, int sign) {
+  const auto [months, days] = MonthsAndDays(period);
+  const auto moved = months ? day.DateAddInterval("month", Lit(sign * months)) : day.DateAddInterval("day", Lit(sign * days));
+  return DayWithin(moved, detail::DaysFromCivil(int64_t{1}, 1, 1), detail::DaysFromCivil(int64_t{9999}, 12, 31), "the calendar has the years 1 to 9999, and this day lies outside of them");
+}
+
+Expr LastEndedDay(const Expr& at, const std::string& zone) {
+  const auto day = LocalTime(at, zone).Cast(quixote::Type::Date32);
+  const auto before = day.DateAddDays(Lit(int64_t{-1}));
+  if (!LengthsOfDays(zone).back) return before;
+  // The day before can come back after this moment. The one before that has ended.
+  const auto end = detail::ExprAccess::InstantOf(day.Cast(quixote::Type::Timestamp(TimeUnit::Nano)), zone, detail::InstantRule::Over).Cast(kMoment);
+  return IfElse(end.LessEqual(at), before, day.DateAddDays(Lit(int64_t{-2})));
 }
 
 const Function* FindFunction(std::string_view name) {

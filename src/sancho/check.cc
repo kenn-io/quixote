@@ -15,6 +15,7 @@
 #include "c_locale.h"
 #include "plan_work.h"
 #include "sancho/core.h"
+#include "sancho/days.h"
 #include "sancho/functions.h"
 #include "sancho/known.h"
 #include "sancho/values.h"
@@ -30,6 +31,9 @@ std::string Name(Type::Kind kind) {
     case Type::Kind::Text: return "text";
     case Type::Kind::Instant: return "instant";
     case Type::Kind::Duration: return "duration";
+    case Type::Kind::Date: return "date";
+    case Type::Kind::TimeOfDay: return "time_of_day";
+    case Type::Kind::Period: return "period";
     case Type::Kind::Decimal: return "decimal";
     case Type::Kind::Missing: return "missing";
   }
@@ -37,8 +41,13 @@ std::string Name(Type::Kind kind) {
 }
 
 std::string Name(const Type& type) {
-  return type.kind == Type::Kind::Decimal ? "decimal(" + std::to_string(type.precision) + ", " + std::to_string(type.scale) + ")" : Name(type.kind);
+  if (type.kind == Type::Kind::Decimal) return "decimal(" + std::to_string(type.precision) + ", " + std::to_string(type.scale) + ")";
+  return Name(type.kind) + (type.zone.empty() ? "" : " in \"" + type.zone + "\"");
 }
+
+// A day that ends nowhere, because nobody says in which time zone it is one.
+bool NoPlace(const Type& type) { return type.kind == Type::Kind::Date && type.zone.empty(); }
+constexpr const char* kNoPlace = "nobody knows when this day has ended without its place";
 
 std::string List(const std::vector<std::string>& names) {
   constexpr std::size_t kShown = 30;
@@ -111,7 +120,8 @@ void CheckRole(const ColumnRole& role, const InputColumn& of, std::vector<bool>&
     case Role::Time:
       if (out.time) Refuse(role.place, "an input has one time", "it is '" + out.columns[*out.time].name + "'");
       if (series[column]) same();
-      if (c.type.kind != Kind::Instant) Refuse(of.type.place, "a time is an instant, and not " + Name(c.type.kind));
+      if (c.type.kind != Kind::Instant && c.type.kind != Kind::Date) Refuse(of.type.place, "a time is an instant or a day in some place, and not " + Name(c.type.kind));
+      if (NoPlace(c.type)) Refuse(of.type.place, kNoPlace, "write for example `time " + c.name + " : date in \"America/New_York\"`");
       if (c.type.optional) Refuse(of.type.place, "a time cannot be missing", "write the type without `?`");
       out.time = column;
       out.clock = true;
@@ -120,13 +130,14 @@ void CheckRole(const ColumnRole& role, const InputColumn& of, std::vector<bool>&
 }
 
 Type TypeOf(const TypeName& type, bool column = false) {
-  constexpr std::array kinds{Kind::Bool, Kind::Int, Kind::Decimal, Kind::Float, Kind::Text, Kind::Instant, Kind::Duration};
+  constexpr std::array kinds{Kind::Bool, Kind::Int, Kind::Decimal, Kind::Float, Kind::Text, Kind::Instant, Kind::Duration, Kind::Date, Kind::TimeOfDay};
   const auto kind = std::ranges::find(kinds, type.name, [](Kind k) { return Name(k); });
   if (kind == kinds.end()) {
     if (words::Has(words::kTypesLater, type.name)) NotYet(type.place, "the type " + type.name);
-    Refuse(type.place, "there is no type '" + type.name + "'", std::string("the types are bool, int, decimal(p, s), float, text, instant") + (column ? "" : ", duration"));
+    Refuse(type.place, "there is no type '" + type.name + "'", std::string("the types are bool, int, decimal(p, s), float, text, instant, date, date in \"America/New_York\", time_of_day") + (column ? "" : ", duration"));
   }
-  return {*kind, type.optional, type.precision, type.scale};
+  if (!type.zone.empty()) NeedZone(type.zone, type.zone_place);
+  return {*kind, type.optional, type.precision, type.scale, type.zone};
 }
 
 TableCore CheckInput(const Input& input) {
@@ -470,9 +481,12 @@ class TableChecker {
       const auto place = out_.columns.size();
       out_.Add({key.name, value->type, key.place, value});
       out_.keys.push_back(place);
-      const auto later = Later(*value);
+      auto later = Later(*value);
+      // Without a clock a day puts the groups in order if the program says so. Most dates are no time of their row.
+      if (key.time && !later && !source_.clock && value->type.kind == Kind::Date && !value->type.optional) later = 0;
       if (later) moments.emplace_back(place, *later);
       if (!key.time) continue;
+      if (!later && NoPlace(value->type)) Refuse(key.place, kNoPlace, "write for example `time " + key.name + " = date(…, \"America/New_York\")`");
       if (!later) Refuse(key.place, "'" + key.name + "' is not made from the time of '" + source_.name + "'", "a time is that of the rows, or for example `floor(" + (source_.time ? source_.columns[*source_.time].name : "ts") + ", 5 min)`");
       if (chosen) Refuse(key.place, "a table has one time");
       chosen = moments.size() - 1;
@@ -490,12 +504,26 @@ class TableChecker {
       if (k != time) out_.series.push_back(k);
   }
 
+  std::string HowToOrder(const TableCore& table) const {
+    if (table.kind != TableCore::Kind::Groups || !above_[table.source].time) return "a line `time ts : instant` in the input says when a row was";
+    const auto& time = above_[table.source].columns[*above_[table.source].time];
+    return "a group key made from the time puts them in order, such as `" + (time.type.kind == Kind::Date ? "week = floor(" + time.name + ", 1 week)`" : "day = date(" + time.name + ", \"America/New_York\")`");
+  }
+
   // Whether a group key gives the groups a time, and how long after it the last row of a group can come.
   std::optional<int64_t> Later(const Value& key) const {
     if (!source_.clock) return key.type.kind == Kind::Instant && !key.type.optional ? std::optional<int64_t>(0) : std::nullopt;
+    if (NoPlace(key.type)) return {};  // The same day ends elsewhere at another time.
     const auto is_time = [&](const Value& value) { return value.op == Op::Source && value.index == source_.time; };
-    if (is_time(key)) return 0;
-    if (key.op == Op::Function && key.text == "floor" && is_time(*key.parts[0])) return std::stoll(key.parts[1]->text);
+    if (is_time(key) || (IsDayOf(key) && is_time(*key.parts[0]))) return 0;  // A day counts from its end, so all of it is there.
+    if (FloorsToPeriod(key)) {
+      const bool of_moment = key.parts.size() == 3;
+      const auto& of = *key.parts[0];
+      if (!is_time(of) && !(IsDayOf(of) && is_time(*of.parts[0]))) return {};
+      const auto lengths = LengthsOfDays(of_moment ? key.parts[2]->text : key.type.zone);
+      return (of_moment ? lengths.longest : 0) + DaysAfterFirst(key.parts[1]->text) * lengths.step;
+    }
+    if (key.op == Op::Function && key.text == "floor" && key.parts.size() == 2 && key.parts[1]->type.kind == Kind::Duration && is_time(*key.parts[0])) return std::stoll(key.parts[1]->text);
     return {};
   }
 
@@ -611,9 +639,13 @@ class TableChecker {
     std::string of;
     for (const auto& key : keys) of += (of.empty() ? "" : ", ") + key;
     const auto time = source_.time ? source_.columns[*source_.time].name : other.time ? other.columns[*other.time].name : "ts";
-    if (by_key) return other.name + "[" + of + "] through " + time;
+    // The day of a moment is not over yet.
+    const std::string zone = other.time ? other.columns[*other.time].type.zone : "";
+    const bool of_days = !zone.empty() && !(source_.time && source_.columns[*source_.time].type.kind == Kind::Date);
+    const auto cut = of_days ? " before date(" + time + ", \"" + zone + "\")" : " through " + time;
+    if (by_key) return other.name + "[" + of + "]" + cut;
     const bool all = rows ? rows->parts.empty() : keys.empty();
-    const auto which = other.name + (all ? " as " + (rows ? rows->alias : "o") : keys.size() == 1 ? " of " + of : " of (" + of + ")") + (other.time ? " through " + time : "");
+    const auto which = other.name + (all ? " as " + (rows ? rows->alias : "o") : keys.size() == 1 ? " of " + of : " of (" + of + ")") + (other.time ? cut : "");
     return many || (rows && all) ? which : "last(" + which + ")";
   }
 
@@ -639,7 +671,7 @@ class TableChecker {
     if (node.along) Refuse(node.place, "these are rows of another table, and a window goes along this one");
     const auto& rows = *node.parts[0];
     const auto place = Above(rows);
-    if (!above_[place].time) NotYet(rows.place, "a lookup into a table without a time");
+    if (!above_[place].time) NotYet(rows.place, "a lookup into a table without a time", HowToOrder(above_[place]));
     if (rows.condition) NotYet(rows.condition->place, "`where` for a single row of another table");
     if (rows.parts.empty()) NotYet(rows.place, "a row of a whole table", "take a value of its rows: `last((" + Example(above_[place], &rows) + ")." + above_[place].columns.back().name + ")`");
     NeedSeries(rows, above_[place]);
@@ -756,7 +788,7 @@ class TableChecker {
     for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
                          value.text.size(), std::size_t{static_cast<uint8_t>(window.kind)}, static_cast<std::size_t>(window.length), std::size_t{window.full}, window.peers, std::size_t{value.filtered}})
       out += std::to_string(n) + ',';
-    out += value.text + '(';
+    out += value.type.zone + ',' + value.text + '(';
     for (const auto& part : value.parts) Describe(*part, out);
     out += ')';
   }
@@ -770,6 +802,8 @@ class TableChecker {
       if (key->type.kind != column.type.kind && !(column.type.kind == Kind::Decimal && key->type.kind == Kind::Int))
         Refuse(rows.parts[i]->place, "'" + other.name + "." + column.name + "' is " + Name(column.type) + ", and this is " + Name(key->type));
       if (column.type.kind == Kind::Float) NotYet(rows.place, "a lookup by a float");
+      if (!column.type.zone.empty() && !key->type.zone.empty() && column.type.zone != key->type.zone)
+        Refuse(rows.parts[i]->place, "'" + other.name + "." + column.name + "' is a day in " + column.type.zone + ", and this is one in " + key->type.zone, "`date(d)` is d without its time zone");
       if (column.type.kind == Kind::Decimal && (key->type.kind != Kind::Decimal || key->type.precision != column.type.precision || key->type.scale != column.type.scale)) {
         const auto exact = Exact(*key);
         if (exact.scale > column.type.scale || exact.precision - exact.scale > column.type.precision - column.type.scale)
@@ -787,20 +821,26 @@ class TableChecker {
       out.example = Example(other, &rows);
       return;
     }
-    if (!other.time) Refuse(rows.place, "the rows of '" + other.name + "' have no order that could be cut", "a line `time ts : instant` in the input says when a row was");
+    if (!other.time) Refuse(rows.place, "the rows of '" + other.name + "' have no order that could be cut", HowToOrder(other));
     out.from = rows.from || rows.at, out.through = rows.through || rows.at;
-    const auto moment = [&](const NodePtr& bound) -> ValuePtr {
+    const auto& time = other.columns[*other.time];
+    const auto moment = [&](const NodePtr& bound, const Type& type) -> ValuePtr {
       if (!bound) return {};
       auto value = Finished(Bind(*bound), bound->place);
-      if (value->type.kind != Kind::Instant)
-        Refuse(bound->place, "'" + other.name + "." + other.columns[*other.time].name + "' is an instant, and this is " + Name(value->type));
+      const auto what = &type == &time.type ? "'" + other.name + "." + time.name + "' is " : "a row of '" + other.name + "' is known at ";
+      if (value->type.kind != type.kind)
+        Refuse(bound->place, what + (type.kind == Kind::Date ? "a day" : "an instant") + ", and this is " + Name(value->type),
+               type.kind == Kind::Date && value->type.kind == Kind::Instant ? "write for example `date(…, \"" + type.zone + "\")`" :
+               type.kind == Kind::Instant && value->type.kind == Kind::Date ? "write for example `midnight(…, \"" + (value->type.zone.empty() ? "America/New_York" : value->type.zone) + "\")`" : "");
+      if (!type.zone.empty() && !value->type.zone.empty() && value->type.zone != type.zone)
+        Refuse(bound->place, what + "a day in " + type.zone + ", and this is one in " + value->type.zone, "a day begins and ends elsewhere at another time");
       return value;
     };
-    out.lower = moment(rows.lower);
-    out.upper = moment(rows.upper);
+    out.lower = moment(rows.lower, time.type);
+    out.upper = moment(rows.upper, time.type);
     if (rows.at) out.lower = out.upper;
     if (rows.known && !other.clock) Refuse(rows.known->place, "nothing says when a row of '" + other.name + "' is known", "it needs a time that is one, and not only an order");
-    out.known = moment(rows.known);
+    out.known = moment(rows.known, {Kind::Instant});
     out.example = Example(other, &rows);
   }
 
@@ -817,6 +857,10 @@ class TableChecker {
       case Node::Kind::Float: return Float(node.text, node.place);
       case Node::Kind::Text: return Literal(Kind::Text, node.text);
       case Node::Kind::Duration: return Literal(Kind::Duration, node.text);
+      case Node::Kind::Period: return Literal(Kind::Period, node.text);
+      case Node::Kind::Date: return Literal(Kind::Date, node.text);
+      case Node::Kind::Instant: return Literal(Kind::Instant, node.text);
+      case Node::Kind::TimeOfDay: return Literal(Kind::TimeOfDay, node.text);
       case Node::Kind::Bool: return Literal(Kind::Bool, node.text);
       case Node::Kind::Missing: return Make({.op = Op::Missing, .type = {Kind::Missing, true}});
       case Node::Kind::Name: return Named(node.text, node.place);
@@ -912,12 +956,34 @@ class TableChecker {
     return Make({.op = Op::Otherwise, .type = type, .parts = std::move(values)});
   }
 
-  static bool IsTime(Kind kind) { return kind == Kind::Instant || kind == Kind::Duration; }
+  static bool IsTime(Kind kind) { return kind == Kind::Instant || kind == Kind::Duration || kind == Kind::Date || kind == Kind::TimeOfDay || kind == Kind::Period; }
+
+  // Arithmetic with a day.
+  static ValuePtr OfDays(const Node& node, ValuePtr left, ValuePtr right) {
+    const auto a = left->type.kind, b = right->type.kind;
+    const bool plus = node.text == "+", minus = node.text == "-";
+    if (plus && a == Kind::Period && b == Kind::Date) return OfDays(node, std::move(right), std::move(left));
+    const bool optional = left->type.optional || right->type.optional;
+    if ((plus || minus) && a == Kind::Date && b == Kind::Period) {
+      if (right->op != Op::Literal) Refuse(node.parts[1]->place, "a number of days or months is written out here", "a `let` of the program can name it");
+      const auto type = left->type.With(optional);
+      return Make({.op = plus ? Op::Add : Op::Subtract, .type = type, .parts = {std::move(left), std::move(right)}});
+    }
+    if (minus && a == Kind::Date && b == Kind::Date) return Calculated({.op = Op::Subtract, .type = {Kind::Int, optional}, .parts = InOneType({std::move(left), std::move(right)}, node.place)});
+    const auto beside = [&](Kind x, Kind y) { return (a == x && b == y) || (a == y && b == x); };
+    Refuse(node.place, Name(a) + " " + node.text + " " + Name(b) + " has no meaning",
+           beside(Kind::Instant, Kind::Period) ? "a day begins and ends somewhere, and is not always 24 h: write `ts + 24 h`, or count from `date(ts, \"America/New_York\")`" :
+           beside(Kind::Date, Kind::Duration) ? "a date is a whole day: write `date + 1 day`, or `midnight(date, \"America/New_York\") + 5 min`" :
+           beside(Kind::Date, Kind::Int) ? "write a unit, as in `date + 1 day`" :
+           beside(Kind::Date, Kind::TimeOfDay) ? "write `instant(date, 09:30, \"America/New_York\")` for the moment" : "");
+  }
 
   // Arithmetic with a moment or a length of time.
   static ValuePtr OfTimes(const Node& node, ValuePtr left, ValuePtr right) {
     const auto a = left->type.kind, b = right->type.kind;
     const char sign = node.text[0];
+    for (const auto kind : {Kind::Date, Kind::TimeOfDay, Kind::Period})
+      if (a == kind || b == kind) return OfDays(node, std::move(left), std::move(right));
     const bool optional = left->type.optional || right->type.optional;
     const auto made = [&](Op op, Type type) { return Calculated({.op = op, .type = type, .parts = {left, right}, .place = node.place}); };
     if (sign == '+' && (b == Kind::Duration || (a == Kind::Duration && b == Kind::Instant)) && IsTime(a)) return made(Op::Add, {a == Kind::Duration ? b : a, optional});
@@ -1051,7 +1117,7 @@ class TableChecker {
     if (!along_) along_ = node.place;
   }
   void NeedOrder(const Node& node, Place place) const {
-    if (!out_.time) Refuse(place, "the rows of '" + table_.name + "' have no order", "`" + node.text + "` needs one: a line `time ts : instant` in the input says when a row was");
+    if (!out_.time) Refuse(place, "the rows of '" + table_.name + "' have no order", "`" + node.text + "` needs one: " + HowToOrder(out_));
   }
 
   // A number of rows or a length of time that is the same everywhere.
@@ -1089,6 +1155,8 @@ class TableChecker {
     if (along.way == Way::History) return {.kind = Rows::History};
     const bool last = along.way != Way::Next;
     const auto length = Size(*along.size, along.rows ? Kind::Int : Kind::Duration);
+    if (!along.rows && out_.columns[*out_.time].type.kind == Kind::Date)
+      Refuse(along.place, "'" + out_.columns[*out_.time].name + "' is a day, and days are not all of one length", "count rows, as in `last 5 rows of`");
     return {.kind = along.rows ? (last ? Rows::LastRows : Rows::NextRows) : last ? Rows::LastTime : Rows::NextTime, .length = length, .full = along.way == Way::Last && along.rows};
   }
 
@@ -1241,7 +1309,13 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
       const int64_t units = have.unit() == TimeUnit::Second ? 1'000'000'000 : have.unit() == TimeUnit::Milli ? 1'000'000 : have.unit() == TimeUnit::Micro ? 1'000 : 1;
       return __builtin_mul_overflow(ticks, units, &ticks) ? std::nullopt : std::optional(std::to_string(ticks));
     }
-    case Kind::Duration: case Kind::Missing: break;
+    case Kind::Date: return have.is_date() ? std::optional(std::to_string(have == quixote::Type::Date32 ? value.as_int64() : value.as_int64() / 86'400'000)) : std::nullopt;
+    case Kind::TimeOfDay: {
+      if (!have.is_time()) return {};
+      const int64_t units = have.unit() == TimeUnit::Second ? 1'000'000'000 : have.unit() == TimeUnit::Milli ? 1'000'000 : have.unit() == TimeUnit::Micro ? 1'000 : 1;
+      return std::to_string(value.as_int64() * units);
+    }
+    case Kind::Duration: case Kind::Period: case Kind::Missing: break;
   }
   return {};
 }
@@ -1327,7 +1401,8 @@ Core Check(const Program& program, const std::map<std::string, quixote::Value>& 
   }
   (void)constants.Above(std::size_t(-1));
   for (const auto& column : core.back().columns)
-    if (column.type.kind == Kind::Duration) Refuse(column.place, "'" + column.name + "' is a length of time, and a result has none", "divide it by a unit, as in `" + column.name + " / 1 s`, for a number");
+    if (column.type.kind == Kind::Period) Refuse(column.place, "'" + column.name + "' is a number of days or months, and a result has none");
+    else if (column.type.kind == Kind::Duration) Refuse(column.place, "'" + column.name + "' is a length of time, and a result has none", "divide it by a unit, as in `" + column.name + " / 1 s`, for a number");
   return core;
 }
 }  // namespace quixote::sancho

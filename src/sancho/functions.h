@@ -35,6 +35,10 @@ Expr PlanPower(const Value& value, const Expr& base, const Expr& exponent);
 
 // A call that is computed by `plan`. Missing if an argument is.
 ValuePtr Strict(Called call, Type type);
+// A day so many months and days later, or with the sign -1 earlier. `period` is the text of a Period.
+Expr AddDays(const Expr& day, const std::string& period, int sign);
+// The last day of the zone that has ended by a moment.
+Expr LastEndedDay(const Expr& at, const std::string& zone);
 // Refuses the argument in this place if it has another type.
 void Need(const Called& call, std::size_t place, Kind kind);
 void NeedNumber(const Called& call, std::size_t place);

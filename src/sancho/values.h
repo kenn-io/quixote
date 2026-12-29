@@ -2,6 +2,7 @@
 // The rules of Sancho about types, for whoever makes a Value.
 #pragma once
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "sancho/core.h"
@@ -10,6 +11,20 @@ namespace quixote::sancho {
 using Kind = Type::Kind;
 
 bool Number(Kind kind);
+// The months and the days of the text of a Period.
+std::pair<int64_t, int64_t> MonthsAndDays(const std::string& period);
+// The most days that lie between the first and the last day of a week, month, quarter or year, given as a Period. 0 for a day.
+int64_t DaysAfterFirst(const std::string& period);
+// Whether it is `date(at, Z)`, the day of a moment.
+inline bool IsDayOf(const Value& value) { return value.op == Value::Op::Function && value.text == "date"; }
+// Whether it is `floor` with a Period, of a day or with a time zone of a moment.
+inline bool FloorsToPeriod(const Value& value) {
+  return value.op == Value::Op::Function && value.text == "floor" && value.parts.size() > 1 && value.parts[1]->type.kind == Type::Kind::Period;
+}
+// Refuses a name that is no time zone.
+void NeedZone(const std::string& name, Place place);
+// The value with another type of the same kind, such as a date without its zone.
+ValuePtr WithType(const ValuePtr& value, Type type);
 // A node of the core. Counts its parts.
 ValuePtr Make(Value value);
 

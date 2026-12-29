@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "decimal.h"
+#include "sancho/days.h"
 #include "sancho/values.h"
 #include "stack_guard.h"
 
@@ -16,15 +18,11 @@ namespace quixote::sancho {
 namespace {
 using Op = Value::Op;
 using Status = TableCore::Status;
-// Nanoseconds after the time that is measured from. Never and Always are far outside of what 64 bits can add up to.
+// Nanoseconds after the end of the time that is measured from. A moment is its own end, and a day ends with the first moment from
+// which on every date in its time zone is later. A day without a zone has no end. Never and Always are far outside of what 64 bits can add up to.
 using Span = detail::Int128;
 constexpr Span kAlways = Span{1} << 100, kNever = -kAlways;
 Span Plus(Span a, Span b) { return a <= kNever || b <= kNever ? kNever : a >= kAlways || b >= kAlways ? kAlways : a + b; }
-
-// The least and the most that a moment lies after the time that is measured from.
-struct Range {
-  Span low = kNever, high = kAlways;
-};
 
 std::string Shown(Span span) {
   constexpr std::array<std::pair<const char*, int64_t>, 6> units{{{"h", 3'600'000'000'000}, {"min", 60'000'000'000}, {"s", 1'000'000'000}, {"ms", 1'000'000}, {"us", 1'000}, {"ns", 1}}};
@@ -55,12 +53,15 @@ class Known {
       const auto* value = std::get_if<ValuePtr>(&step);
       multiples_.push_back(value ? Multiple(**value) : 0);
       for (const auto mode : {kRow, kSource}) {
-        ranges_[mode].push_back(value ? Of(**value, mode) : Range{});
+        ends_[mode].push_back(value ? Of(**value, mode) : kAlways);
         until_[mode].push_back(value ? Until(**value, mode) : OfLookup(std::get<Lookup>(step), mode));
         if (const auto* lookup = std::get_if<Lookup>(&step); lookup && lookup->where) until_[mode].back() = std::max(until_[mode].back(), Until(*lookup->where, mode));
       }
     }
   }
+
+  // Whether it is `floor(at, 5 min)`, and not that of a number or in a time zone.
+  static bool FloorsBy(const Value& value) { return value.text == "floor" && value.parts.size() == 2 && value.parts[1]->type.kind == Kind::Duration; }
 
   // How long after that the value can still depend on new data.
   Span Until(const Value& value, Mode mode) const {
@@ -81,40 +82,65 @@ class Known {
     }
   }
 
-  // Where a moment lies.
-  Range Of(const Value& value, Mode mode) const {
+  // The most that the end of a moment, or of a day in a time zone, lies after the one that is measured from.
+  Span Of(const Value& value, Mode mode) const {
     detail::CheckStack();
-    if (value.type.kind != Kind::Instant) return {};
+    const bool day = value.type.kind == Kind::Date;
+    if (value.type.kind != Kind::Instant && !(day && !value.type.zone.empty())) return kAlways;
     switch (value.op) {
       case Op::Source:
-        if (value.index != source_.time) return {};
-        if (mode == kSource || table_.kind == TableCore::Kind::Rows) return {0, 0};
-        return table_.time ? Range{0, table_.delay - source_.delay} : Range{};  // A member of a group comes so much later at most.
-      case Op::Key: return value.index == table_.time ? Range{0, 0} : Range{};
-      case Op::Own: return ranges_[mode][value.step];
+        if (value.index != source_.time) return kAlways;
+        if (mode == kSource || table_.kind == TableCore::Kind::Rows) return 0;
+        return table_.time ? table_.delay - source_.delay : kAlways;  // A member of a group comes so much later at most.
+      case Op::Key: return value.index == table_.time ? 0 : kAlways;
+      case Op::Own: return ends_[mode][value.step];
       case Op::Found: {
         const auto& lookup = std::get<Lookup>(table_.steps[value.step]);
-        return {kNever, value.index == above_[lookup.table].time && lookup.upper ? Of(*lookup.upper, mode).high : kAlways};
+        if (value.index != above_[lookup.table].time || !lookup.upper) return kAlways;
+        return day && !lookup.through ? BeforeDay(*lookup.upper, mode) : Of(*lookup.upper, mode);
       }
       case Op::Add: case Op::Subtract: {
+        if (day) {
+          const auto [months, days] = MonthsAndDays(value.parts[1]->text);
+          if (value.op == Op::Subtract && (months || days)) return BeforeDay(*value.parts[0], mode);
+          return months ? kAlways : Plus(Of(*value.parts[0], mode), Span{days} * Lengths(value.type.zone).step);
+        }
         const bool turned = value.parts[0]->type.kind == Kind::Duration;
         const auto &time = *value.parts[turned], &length = *value.parts[!turned];
-        if (length.op != Op::Literal && length.op != Op::Given) return {};
-        const Span step = value.op == Op::Add ? Span{std::stoll(length.text)} : -Span{std::stoll(length.text)};
-        const auto range = Of(time, mode);
-        return {Plus(range.low, step), Plus(range.high, step)};
+        if (length.op != Op::Literal && length.op != Op::Given) return kAlways;
+        const Span step{std::stoll(length.text)};
+        return Plus(Of(time, mode), value.op == Op::Add ? step : -step);
       }
       case Op::Function: {
-        const auto first = Of(*value.parts[0], mode);
-        if (value.text == "floor") return {Plus(first.low, -Span{std::stoll(value.parts[1]->text)}), first.high};
-        if (value.text != "least" && value.text != "greatest") return {};
+        const auto& of = *value.parts[0];
+        // A moment comes no later than the end of its day, and no earlier than the beginning.
+        if (IsDayOf(value)) return Plus(Of(of, mode), Lengths(value.type.zone).longest);
+        if (FloorsToPeriod(value) || FloorsBy(value)) return Of(of, mode);  // The beginning of a period that has begun by then.
+        // A day ends no later than the next one begins, and a time in it comes no later than its end.
+        if (value.text == "midnight") return BeforeDay(of, mode);
+        if (value.text == "instant") return Of(of, mode);
+        if (value.text != "least" && value.text != "greatest") return kAlways;
         return OfSome(value.parts, mode, value.text == "least");
       }
       case Op::If: return OfSome({value.parts[1], value.parts[2]}, mode, false);
-      case Op::Prior: return IsTime(*value.parts[0]) ? Range{kNever, 0} : Range{};
+      case Op::Prior: return IsTime(*value.parts[0]) ? 0 : kAlways;
       case Op::Otherwise: return OfSome(value.parts, mode, false);
-      default: return {};
+      default: return kAlways;
     }
+  }
+
+  // The most that the end of the day before this one lies after the one that is measured from. Those of earlier days come no later.
+  Span BeforeDay(const Value& day, Mode mode) const {
+    const auto* at = &day;
+    while (true) {
+      if (at->type.zone.empty()) return kAlways;
+      if (at->op == Op::Own) at = std::get<ValuePtr>(table_.steps[at->step]).get();
+      else if (FloorsToPeriod(*at)) at = at->parts[0].get();  // The first day of a period is no later than any day in it.
+      else break;
+    }
+    // Any moment of a day comes after the end of the day before, but for so much where a date can come back.
+    if (IsDayOf(*at)) return Plus(Of(*at->parts[0], mode), Lengths(at->type.zone).back);
+    return Of(*at, mode);
   }
 
   // A length of time of which the moment is a whole multiple since 1970, or 0 if none is known.
@@ -124,7 +150,7 @@ class Known {
       case Op::Source: return value.index == source_.time ? source_.multiple : 0;
       case Op::Key: return Multiple(*table_.columns[value.index].value);
       case Op::Own: return multiples_[value.step];
-      case Op::Function: return value.text == "floor" && value.type.kind == Kind::Instant ? std::stoll(value.parts[1]->text) : 0;
+      case Op::Function: return FloorsBy(value) ? std::stoll(value.parts[1]->text) : 0;
       case Op::Add: case Op::Subtract: {
         const auto& length = *value.parts[1];
         if (value.type.kind != Kind::Instant || (length.op != Op::Literal && length.op != Op::Given) || length.type.kind != Kind::Duration) return 0;
@@ -178,6 +204,8 @@ class Known {
     if (end >= kAlways)
       return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
     const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
+    if (const auto& zone = other.columns[*other.time].type.zone; !zone.empty() && !lookup.through && !other.delay && Lengths(zone).back)
+      return {lookup.place, text, "a day in " + zone + " can come back for " + Shown(Lengths(zone).back) + " after it seemed over: write `known by " + TimeName() + "`"};
     if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
     return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
   }
@@ -235,36 +263,44 @@ class Known {
   Span Cut(const Lookup& lookup, Mode mode) const {
     const auto& other = above_[lookup.table];
     auto out = kAlways;
-    if (lookup.known) out = Of(*lookup.known, mode).high;
+    if (lookup.known) out = Of(*lookup.known, mode);
     // A time in the key is a cut, too.
     for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
-      if (other.keys[k] == other.time) out = std::min(out, Plus(Of(*lookup.keys[k], mode).high, other.delay));
+      if (other.keys[k] == other.time) out = std::min(out, Plus(Of(*lookup.keys[k], mode), other.delay));
     if (!lookup.upper) return out;
+    if (other.columns[*other.time].type.kind == Kind::Date)
+      return std::min(out, Plus(lookup.through ? Of(*lookup.upper, mode) : BeforeDay(*lookup.upper, mode), other.delay));
     // On a grid the row before a point is a whole step before it.
     const auto multiple = lookup.through || !other.multiple ? 0 : Multiple(*lookup.upper);
     const Span step = multiple && multiple % other.multiple == 0 ? other.multiple : 0;
-    return std::min(out, Plus(Of(*lookup.upper, mode).high, other.delay - step));
+    return std::min(out, Plus(Of(*lookup.upper, mode), other.delay - step));
   }
 
   // One of several moments, or the least of them.
-  Range OfSome(const std::vector<ValuePtr>& parts, Mode mode, bool least) const {
-    Range out{kAlways, kNever};
+  Span OfSome(const std::vector<ValuePtr>& parts, Mode mode, bool least) const {
+    Span out = kNever;
     std::optional<Span> present;
     for (const auto& part : parts) {
-      const auto range = Of(*part, mode);
-      out = {std::min(out.low, range.low), std::max(out.high, range.high)};
-      if (!part->type.optional) present = present ? std::min(*present, range.high) : range.high;
+      const auto end = Of(*part, mode);
+      out = std::max(out, end);
+      if (!part->type.optional) present = present ? std::min(*present, end) : end;
     }
-    if (least && present) out.high = *present;  // It is at most each of those that are there.
-    return out;
+    return least && present ? *present : out;  // The least is at most each of those that are there.
+  }
+
+  const DayLengths& Lengths(const std::string& zone) const {
+    const auto [at, added] = lengths_.try_emplace(zone);
+    if (added) at->second = LengthsOfDays(zone);
+    return at->second;
   }
 
   const TableCore& table_;
   const Core& above_;
   const TableCore& source_;
+  mutable std::map<std::string, DayLengths> lengths_;
   // Of the steps, for each mode.
   std::array<std::vector<Span>, 2> until_;
-  std::array<std::vector<Range>, 2> ranges_;
+  std::array<std::vector<Span>, 2> ends_;
   std::vector<int64_t> multiples_;
 };
 }  // namespace

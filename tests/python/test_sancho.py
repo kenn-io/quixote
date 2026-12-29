@@ -122,7 +122,8 @@ table result: each row of t
     ("bool", True, True), ("int", -7, -7), ("int", 2**63 - 1, 2**63 - 1), ("float", 3, 3.0), ("float", 0.1, 0.1), ("float", 2**60, 2.0**60), ("float", -2**63, -2.0**63), ("text", 'a" or 1 --\n', 'a" or 1 --\n'),
     ("decimal(9, 2)", decimal.Decimal("12.50"), decimal.Decimal("12.50")), ("decimal(9, 2)", decimal.Decimal("1.500"), decimal.Decimal("1.50")),
     ("decimal(9, 2)", -3, decimal.Decimal("-3.00")), ("text?", None, None), ("float", math.inf, math.inf),
-    ("instant", datetime.datetime(2026, 1, 5, 9, 30, tzinfo=zoneinfo.ZoneInfo("America/New_York")), datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)),
+    ("instant", datetime.datetime(2026, 1, 5, 9, 30, tzinfo=zoneinfo.ZoneInfo("America/New_York")), datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)), ("date", datetime.date(2024, 2, 29), datetime.date(2024, 2, 29)), ('date in "Europe/Berlin"', datetime.date(1969, 12, 31), datetime.date(1969, 12, 31)),
+    ("time_of_day", datetime.time(9, 30, 0, 250), datetime.time(9, 30, 0, 250)),
 ])
 def test_a_parameter_gets_its_value_by_name(session, kind, value, expected):
     table = pa.table(session.sancho(GIVEN.format(kind), params={"value": value}, tables={"t": pa.table({"x": [1]})}).collect())

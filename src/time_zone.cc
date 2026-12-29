@@ -138,6 +138,11 @@ TimeZone::Span TimeZone::PlainSpanAt(int64_t local) const {
   return {Offsets::Later(begin, cycles), Offsets::Later(end, cycles), offsets[i]};
 }
 
+std::vector<std::string_view> TimeZone::Names() {
+  const auto names = std::views::transform(kNames, &ZoneName::name);
+  return {names.begin(), names.end()};
+}
+
 std::string_view TimeZone::Similar(std::string_view name) {
   std::string_view best;
   // A short name such as PST is near many others that mean something else.

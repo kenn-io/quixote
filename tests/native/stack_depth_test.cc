@@ -486,6 +486,8 @@ void SanchoTest() {
       {"calls of two values", [&](size_t n) { return row(Repeat("greatest(", n) + "x" + Repeat(", x)", n)); }, 60},
       {"calls in the second value", [&](size_t n) { return row(Repeat("least(x, ", n) + "x" + Repeat(")", n)); }, 60},
       {"texts in texts", [&](size_t n) { return row(Repeat("concat(text(", n) + "x" + Repeat("), s)", n)); }, 20, 200},
+      {"weeks of weeks", [&](size_t n) { return row(Repeat("floor(", n) + "date(ts, \"UTC\")" + Repeat(", 1 week)", n)); }, 60},
+      {"lookups before weeks of weeks", [&](size_t n) { return last("t of s before midnight(" + Repeat("floor(", n) + "date(ts, \"UTC\")" + Repeat(", 1 week)", n) + ", \"UTC\")"); }, 60},
       {"powers", [&](size_t n) { return row(Repeat("(", n) + "x" + Repeat(" ^ 2)", n)); }, 60},
       {"conditions", [&](size_t n) { return row("1 if x > 0" + Repeat(" and x > 1 or x > 2", n / 2) + " else 2"); }, 100},
       {"conditions in brackets", [&](size_t n) { return row(Repeat("(x > 0) == (", n) + "x > 1" + Repeat(")", n)); }, 40},
@@ -517,7 +519,10 @@ void SanchoTest() {
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
   refused("power of powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ ", n) + "nope"); });
   refused("power of negative powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ -", n) + "nope"); });
-  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t[", "exists(t as o where ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round("})
+  refused("days after days of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + 1 day", n)); });
+  refused("midnights of an unknown name", [&](size_t n) { return row(Repeat("midnight(date(", n) + "nope" + Repeat(", \"UTC\"), \"UTC\")", n)); });
+  refused("lookups before days that are too late", [&](size_t n) { return last("t of s before midnight(date(ts, \"UTC\")" + Repeat(" + 1 day", n) + ", \"UTC\")"); });
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t[", "exists(t as o where ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round(", "midnight(date("})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 

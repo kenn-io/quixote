@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "decimal.h"
+#include "time_zone.h"
 
 namespace quixote::sancho {
 using Op = Value::Op;
@@ -19,6 +20,29 @@ bool Number(Kind kind) { return kind == Kind::Int || kind == Kind::Float || kind
 ValuePtr Make(Value value) {
   for (const auto& part : value.parts) value.nodes += part->nodes;
   return std::make_shared<const Value>(std::move(value));
+}
+
+std::pair<int64_t, int64_t> MonthsAndDays(const std::string& period) {
+  int64_t months = 0, days = 0;
+  const auto space = std::from_chars(period.data(), period.data() + period.size(), months).ptr;
+  std::from_chars(space + 1, period.data() + period.size(), days);
+  return {months, days};
+}
+int64_t DaysAfterFirst(const std::string& period) {
+  const auto [months, days] = MonthsAndDays(period);
+  return (months == 12 ? 366 : months == 3 ? 92 : months == 1 ? 31 : days) - 1;
+}
+
+void NeedZone(const std::string& name, Place place) {
+  if (detail::TimeZone::Exists(name)) return;
+  const auto similar = detail::TimeZone::Similar(name);
+  Refuse(place, "there is no time zone '" + name + "'", similar.empty() ? "write a name of the IANA database, such as \"Europe/Paris\"" : "did you mean \"" + std::string(similar) + "\"?");
+}
+
+ValuePtr WithType(const ValuePtr& value, Type type) {
+  auto out = *value;
+  out.type = std::move(type);
+  return std::make_shared<const Value>(std::move(out));
 }
 
 ValuePtr Literal(Kind kind, std::string text) { return Make({.op = Op::Literal, .type = {kind, false}, .text = std::move(text)}); }
@@ -108,7 +132,7 @@ std::optional<std::string> OfDecimals(const Value& value) {
 ValuePtr Calculated(Value value) {
   const bool given = (value.type.kind == Kind::Int || value.type.kind == Kind::Duration) && std::ranges::any_of(value.parts, [](const auto& part) { return part->op == Op::Given; });
   if (!std::ranges::all_of(value.parts, [&](const auto& part) { return part->op == Op::Literal || (given && part->op == Op::Given); })) return Make(std::move(value));
-  if (value.type.kind == Kind::Instant) return Make(std::move(value));
+  if (value.type.kind == Kind::Instant || value.type.kind == Kind::Date) return Make(std::move(value));
   if (value.type.kind == Kind::Decimal) {
     auto text = OfDecimals(value);
     return text ? WithPoint(*std::move(text)) : Make(std::move(value));
@@ -157,6 +181,26 @@ std::vector<ValuePtr> InOneType(std::vector<ValuePtr> values, Place place, const
     else common = Kind::Decimal;
   }
   if (!common) Refuse(place, "nothing here says of which type this is", "write a value beside `missing`");
+  if (common == Kind::Period) Refuse(place, "a number of days or months stands only beside a date", "write `date + 1 month`");
+  if (common == Kind::Date) {
+    // A day without a zone is one of any place, and then so is the result.
+    std::string zone;
+    bool plain = false;
+    for (const auto& value : values) {
+      const auto& own = value->type.zone;
+      if (value->type.kind == Kind::Missing) continue;
+      if (own.empty()) plain = true;
+      else if (zone.empty()) zone = own;
+      else if (own != zone) Refuse(place, "a day in " + zone + " and a day in " + own + " are not the same time", "`date(d)` is d without its time zone");
+    }
+    if (plain) zone.clear();
+    for (auto& value : values) {
+      const Type type{Kind::Date, value->type.optional, 0, 0, zone};
+      if (value->type.kind == Kind::Missing) value = Make({.op = Op::Missing, .type = type.With(true)});
+      else if (value->type.zone != zone) value = WithType(value, type);
+    }
+    return values;
+  }
   Type exact{Kind::Decimal};
   if (common == Kind::Float) NoDecimal(values, place);
   if (common == Kind::Decimal) {

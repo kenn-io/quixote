@@ -56,7 +56,7 @@ FUNCTIONS = {
     "float": [("abs", ["float"], any), ("least", ["float", "float"], all), ("greatest", ["int", "float"], all), ("sqrt", ["float"], always), ("sqrt", ["int"], always),
               ("mod", ["float", "divisor"], any), ("round", ["float", "digits"], any)],
     "text": [("least", ["text", "text"], all), ("greatest", ["text", "text"], all), ("lower", ["text"], any), ("upper", ["text"], any), ("concat", ["text", "text"], any),
-             ("left", ["text", "int"], any), ("substring", ["text", "int", "int"], any), ("replace", ["text", "text", "text"], any), ("text", ["int"], any), ("text", ["decimal"], any), ("text", ["float"], any), ("text", ["bool"], any), ("text", ["instant"], any)],
+             ("left", ["text", "int"], any), ("substring", ["text", "int", "int"], any), ("replace", ["text", "text", "text"], any), ("text", ["int"], any), ("text", ["decimal"], any), ("text", ["float"], any), ("text", ["bool"], any), ("text", ["instant"], any), ("text", ["width"], any)],
     "instant": [("least", ["instant", "instant"], all), ("floor", ["instant", "width"], any)],
 }
 WIDTHS = ["2 s", "5 s", "7 s", "1.5 s", "1 min", "7 min", "1 h"]

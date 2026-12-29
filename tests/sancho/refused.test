@@ -246,7 +246,7 @@ input trades
 table result: each row of trades
   keep ts
 ----
-line 2, column 13: a time is an instant, and not text
+line 2, column 13: a time is an instant or a day in some place, and not text
 
 # Groups.
 program error Invalid

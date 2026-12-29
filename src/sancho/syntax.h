@@ -64,6 +64,10 @@ struct Node {
   enum class Kind : uint8_t {
     Int, Decimal, Float, Text, Bool,  // `text` is the value, for a Text without its quotes.
     Duration,    // `text` is the number of nanoseconds.
+    Period,      // `text` is a number of months and one of days, such as "3 0". One of them is 0.
+    Date,        // `text` is the number of days since 1970.
+    Instant,     // `text` is the number of nanoseconds since 1970.
+    TimeOfDay,   // `text` is the number of nanoseconds since midnight.
     Name,        // `text`
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
@@ -110,6 +114,8 @@ struct TypeName {
   Place place;
   bool optional = false;
   int precision = 0, scale = 0;  // Of a decimal.
+  std::string zone = {};         // Of a date, or empty.
+  Place zone_place = {};
 };
 
 struct InputColumn {

@@ -20,6 +20,7 @@ class TimeZone {
   // Nullptr if no zone has this name. The case of its letters does not matter.
   static std::shared_ptr<const TimeZone> Find(std::string_view name);
   static bool Exists(std::string_view name);
+  static std::vector<std::string_view> Names();
   // For an error about such a name: a similar one, or nothing.
   static std::string_view Similar(std::string_view name);
   // The version of the rules, such as 2026f.

@@ -16,8 +16,8 @@ inline constexpr auto kReserved = std::to_array<std::string_view>({
 inline constexpr auto kUnits = std::to_array<std::string_view>({
     "ns", "us", "ms", "s", "min", "h", "day", "days", "week", "weeks", "month", "months", "quarter", "quarters", "year", "years"});
 
-inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "decimal", "float", "text", "instant", "duration"});
-inline constexpr auto kTypesLater = std::to_array<std::string_view>({"date", "time_of_day", "period"});
+inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "decimal", "float", "text", "instant", "duration", "date", "time_of_day"});
+inline constexpr auto kTypesLater = std::to_array<std::string_view>({"period"});
 
 // At the beginning of a program's lines.
 inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "hindsight"});
@@ -38,10 +38,10 @@ inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
 inline constexpr auto kFunctions = std::to_array<std::string_view>({
     "count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "exists",
     "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least", "greatest", "float", "int", "decimal", "text",
-    "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains"});
-inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
-    "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place", "decayed_mean",
+    "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains",
     "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
+inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
+    "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place", "decayed_mean"});
 
 template <class Words>
 constexpr bool Has(const Words& words, std::string_view word) {

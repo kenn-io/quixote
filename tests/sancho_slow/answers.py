@@ -13,7 +13,9 @@ from .values import ProgramFails, Type, Unsettled, fits, to_float
 
 __all__ = ["ProgramFails", "Unsettled", "answer"]
 
-ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC")}
+ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC"),
+         "date": pa.date32(), "time_of_day": pa.time64("ns")}
+STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64()}  # As which whole numbers their values are computed.
 
 
 def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
@@ -38,7 +40,7 @@ def arrow(kind: Type) -> pa.DataType:
 def array(values: list, kind: Type) -> pa.Array:
     if kind.name == "decimal":
         values = [None if value is None else Decimal(int(value * 10**kind.scale)).scaleb(-kind.scale, Context(prec=40)) for value in values]
-    return pa.array(values, pa.int64() if kind.name == "instant" else arrow(kind)).cast(arrow(kind))
+    return pa.array(values, STORED.get(kind.name) or arrow(kind)).cast(arrow(kind))
 
 
 def must_fit(printed: dict, data: pa.Table) -> None:
@@ -67,13 +69,15 @@ def holds(kind: Type, have: pa.DataType) -> bool:
             return whole >= {8: 3, 16: 5, 32: 10, 64: 20 if pa.types.is_unsigned_integer(have) else 19}[have.bit_width]
         return pa.types.is_decimal(have) and have.scale <= kind.scale and have.precision - have.scale <= whole
     return {"bool": pa.types.is_boolean, "int": pa.types.is_integer, "text": pa.types.is_string,
-            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None}[kind.name](have)
+            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None, "date": pa.types.is_date, "time_of_day": pa.types.is_time}[kind.name](have)
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
-    if kind.name == "instant":
+    if kind.name == "date":
+        found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
+    elif kind.name in ("instant", "time_of_day"):
         ticks = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[column.type.unit]
-        found = [None if value is None else value * ticks for value in column.cast(pa.int64()).to_pylist()]
+        found = [None if value is None else value * ticks for value in column.cast(pa.int32() if column.type.bit_width == 32 else pa.int64()).cast(pa.int64()).to_pylist()]
     else:
         found = column.to_pylist()
     if None in found and not kind.optional:
@@ -105,7 +109,7 @@ class Reader:
         printed, made = self.printed, self.made
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
-        made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], Type("instant") if printed["clock"] else None)
+        made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
         made.delay = printed.get("delay", 0)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
@@ -170,6 +174,11 @@ class Reader:
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
                         [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]])
             return Expr("pick", kind, [self.column(e, table, row)], Pick("key" if by_key else "last", rows))
+        if op == "floor" and len(e["parts"]) > 1 and type_of(e["parts"][1]).name == "period":
+            period, *zone = [literal(part["text"], type_of(part)) for part in e["parts"][1:]]
+            return Expr("floor_zoned", kind, [self.expr(e["parts"][0], whose)], (period, *zone)) if zone else Expr("floor_date", kind, [self.expr(e["parts"][0], whose)], period)
+        if op in ("date", "midnight", "instant", "time_of_day"):  # The zone is the last part.
+            return Expr("date_in" if op == "date" else op, kind, [self.expr(part, whose) for part in e["parts"][:-1]], e["parts"][-1]["text"])
         if op == "floor" and kind.name == "instant":
             return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op == "round" and len(e["parts"]) == 2:
@@ -200,14 +209,17 @@ class Reader:
 
 
 def type_of(printed: dict) -> Type:
-    name, *digits = re.findall(r"\w+", printed["type"])
-    return Type(name, printed["optional"], *map(int, digits))
+    name, _, zone = printed["type"].partition(" in ")
+    name, *digits = re.findall(r"\w+", name)
+    return Type(name, printed["optional"], *map(int, digits), **({"zone": zone.strip('"')} if zone else {}))
 
 
 def literal(text: str, kind: Type):
     if kind.name == "bool":
         return text == "true"
-    if kind.name in ("int", "decimal", "float", "instant", "duration"):
+    if kind.name == "period":
+        return tuple(map(int, text.split()))  # Months and days.
+    if kind.name in ("int", "decimal", "float", "instant", "duration", "date", "time_of_day"):
         number = Fraction(text.replace("_", ""))
         return to_float(number) if kind.name == "float" else fits(number if kind.name == "decimal" else int(number), kind)
     if kind.name == "text":
