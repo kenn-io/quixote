@@ -151,8 +151,9 @@ These are the seconds for all queries of a suite together, first with 0.6.0 and 
 | ClickBench | later runs in a process | 20.5 → 20.0 | 5.10 → 5.01 | 5.31 → 5.08 |
 | | first run, in a new process | 22.8 → 22.4 | 8.02 → 7.85 | 12.9 → 12.7 |
 
-Each query counts with the median of two or three rounds, in which the versions took turns. Others compiled on the machine meanwhile, so
-do not compare these times with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
+Each query counts with the median of two or three rounds, in which the versions took turns. Other programs ran on the machine meanwhile.
+They used about 11 of its 128 cores during the later runs and 15 during the first runs. So the differences hold, but do not compare these
+times with those of the [benchmarks page](benchmarks.md). The peak memory is the same.
 
 The larger gains are in particular cases. Their seconds and milliseconds come from our own builds, on the same machine if nothing else is
 said. Percentages also come from other machines.
