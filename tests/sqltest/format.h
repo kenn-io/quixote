@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// What a file in tests/sql says. README.md there explains the words.
+// What a file in tests/sql or tests/sancho says. tests/sql/README.md explains the words.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -20,9 +20,10 @@ struct FormatError : std::runtime_error {
   std::size_t line;
 };
 
-// One statement or query. A loop has become one record for each of its values.
+// One statement, query or program. A loop has become one record for each of its values.
 struct Record {
-  bool query = false;
+  bool query = false;    // Its rows are compared. Also for a program that has to work.
+  bool program = false;  // `sql` is a program in Sancho.
   std::size_t first = 0, line = 0, end = 0;  // Counted from 1: where its comment begins, its first word, and its last line.
   std::string sql{};
   std::string loop{};  // Such as "x = 3, y = a".

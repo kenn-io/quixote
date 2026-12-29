@@ -317,10 +317,20 @@ void ReadsUpstreamFixture(const std::filesystem::path& fixtures) {
   CHECK(days[0] == 18262 && days[999] == 18262 + 999);  // 2020-01-01 is day 18262.
 }
 
+void FixedSizeListsReadAsLists(const Session& s, const std::filesystem::path& fixtures) {
+  const auto path = (fixtures / "upstream_fixed_size_list.vortex").string();
+  const auto scan = ScanVortex(s, path);
+  CHECK(scan.schema().fields[1].type.id() == TypeId::kList);
+  const auto pairs = scan.Filter(Col("id").Greater(Lit(int64_t{6})))
+      .Select({Col("pair").ListLength(), Col("pair").ListElement(0).Cast(Type::Int64).Alias("a"), Col("pair").ListElement(1).Cast(Type::Int64).Alias("b")})
+      .Collect();
+  CHECK(Int64s(pairs, 1) == (std::vector<Cell>{7, 8, 9}) && Int64s(pairs, 2) == (std::vector<Cell>{-7, -8, -9}));
+}
+
 void UnsupportedDtypeNamesColumn(const Session& s, const std::filesystem::path& fixtures) {
   const auto path = (fixtures / "upstream_unsupported.vortex").string();
-  ExpectThrows([&] { (void)Read(path); }, ErrorCode::NotImplemented, "column pair");
-  ExpectThrows([&] { (void)ScanVortex(s, path); }, ErrorCode::NotImplemented, "column pair");
+  ExpectThrows([&] { (void)Read(path); }, ErrorCode::NotImplemented, "column wide");
+  ExpectThrows([&] { (void)ScanVortex(s, path); }, ErrorCode::NotImplemented, "column wide");
   // Columns the engine supports stay readable when the unsupported one is not selected.
   CHECK(Int64s(ScanVortex(s, path, std::vector<std::string>{"id"}).Collect(), 0) ==
         (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
@@ -343,6 +353,7 @@ int main(int argc, char** argv) {
   RUN(SearchViewsIgnoringCase());
   RUN(CorruptFileFailsCleanly(session));
   RUN(ReadsUpstreamFixture(fixtures));
+  RUN(FixedSizeListsReadAsLists(session, fixtures));
   RUN(UnsupportedDtypeNamesColumn(session, fixtures));
   std::cout << "vortex wrapper tests passed\n";
 }

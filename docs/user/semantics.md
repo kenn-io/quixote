@@ -173,6 +173,21 @@ return 0.0 for -0.0 inside such a value.
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
 
+#### Fixed-size lists
+
+Vectors, such as the embeddings of texts, often come as an Arrow `fixed_size_list` or a
+Polars `Array`. Quixote reads them as a `List` and does not copy the values. That holds for
+tables, streams, ADBC and Vortex files, and for Parquet files that Arrow wrote from such
+columns. Results and written files then have lists too. To get the fixed size back, cast the
+result in Arrow:
+
+```python
+vectors = result["v"].cast(pa.list_(pa.float32(), 768))
+```
+
+One batch can have up to 2,147,483,647 values in such a column, which is 2.7 million rows of 768.
+Split a larger one first, for example with `table.to_reader(max_chunksize=1_000_000)`.
+
 ### Arithmetic and conversions
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
@@ -770,7 +785,8 @@ in input order. An offset at or beyond the end returns an empty result.
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
 The expressions of the select list right before a limit are computed after it, so
-a row that the limit or its offset leaves out raises no error there either. DuckDB
+a row that the limit or its offset leaves out raises no error there either. That is
+also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.

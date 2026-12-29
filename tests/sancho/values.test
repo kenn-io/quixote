@@ -1,0 +1,201 @@
+statement ok
+CREATE TABLE numbers AS SELECT * FROM (VALUES (3::BIGINT, 0.5::DOUBLE, 1.5::FLOAT, 'x  y'), (1, -0.25, NULL, ''), (2, 4.0, 2.25, 'z')) AS t(i, x, y, s)
+
+# Without series and time, the rows come as they stand in the table. An int, or a number that is written out, becomes a float
+# beside one. What can be missing makes the result missing.
+program
+input numbers
+  i : int
+  x : float
+  y : float?
+  s : text
+
+table result: each row of numbers
+  keep s
+  sum      = x + 1
+  product  = i * x
+  negative = -x - -0.5e0
+  order    = 1.5 - x * 2.0 - (0.25 - x)
+  absent   = x * y
+  one      = 1
+  word     = "a \"b\" ü"
+  yes      = true
+----
+s utf8  sum float64  product float64  negative float64  order float64  absent float64?  one int64  word utf8    yes boolean
+"x  y"  1.5          1.5              0.0               0.75           0.75             1          "a \"b\" ü"  true
+""      0.75         -0.25            0.75              1.5            NULL             1          "a \"b\" ü"  true
+z       5.0          8.0              -3.5              -2.75          9.0              1          "a \"b\" ü"  true
+
+query nosort
+SELECT s, x + 1 AS sum, i * x AS product, -x - -0.5e0 AS negative, 1.5e0 - x * 2 - (0.25e0 - x) AS "order", x * CAST(y AS DOUBLE) AS absent,
+  1::BIGINT AS one, 'a "b" ü' AS word, true AS yes
+FROM numbers
+----
+s utf8  sum float64  product float64  negative float64  order float64  absent float64  one int64  word utf8    yes boolean
+"x  y"  1.5          1.5              0.0               0.75           0.75            1          "a \"b\" ü"  true
+""      0.75         -0.25            0.75              1.5            NULL            1          "a \"b\" ü"  true
+z       5.0          8.0              -3.5              -2.75          9.0             1          "a \"b\" ü"  true
+
+# 0.1 is the nearest float, and so is a whole number that no float has.
+program
+input numbers
+  x : float
+
+table result: each row of numbers
+  tenth = x * 0.1
+  large = 9007199254740993 + x * 0.0
+----
+tenth float64  large float64
+0.05           9007199254740992.0
+-0.025         9007199254740992.0
+0.4            9007199254740992.0
+
+# What nothing reads is neither computed nor checked, here a missing value of `y`.
+program
+input numbers
+  i : int
+  y : float
+
+table result: each row of numbers
+  let unused = y * 2.0
+  keep i
+----
+i int64
+3
+1
+2
+
+program error Invalid
+input numbers
+  y : float
+
+table result: each row of numbers
+  twice = y * 2.0
+----
+Sancho error at line 2, column 3: a value of numbers.y is missing, and its type allows none
+    write `float?`
+
+program error Invalid
+input numbers
+  x : float
+
+table result: each row of numbers
+  y = x * 1e400
+----
+line 5, column 11: this number does not fit a float
+
+program error Invalid
+input numbers
+  x : float
+
+table result: each row of numbers
+  y = 9223372036854775808
+----
+line 5, column 7: this number does not fit an int
+
+program
+input numbers
+  x : float
+
+table result: each row of numbers
+  y = -9223372036854775808
+----
+y int64
+-9223372036854775808
+-9223372036854775808
+-9223372036854775808
+
+program error NotImplemented
+input numbers
+  i : int
+
+table result: each row of numbers
+  y = i + 1
+----
+line 5, column 9: arithmetic without a float is not supported yet
+    until then, `float(x)` makes a float of an int
+
+# `float` rounds an int to the nearest one. What is missing stays missing.
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740993::BIGINT, 1.5::DOUBLE), (NULL, 2.5), (-3, -0.5)) AS t(i, x)
+
+program
+input large
+  i : int?
+  x : float
+
+table result: each row of large
+  f    = float(i)
+  same = float(x)
+  sum  = float(i) + float(2) + float(0.5)
+----
+f float64?          same float64  sum float64?
+9007199254740992.0  1.5           9007199254740994.0
+NULL                2.5           NULL
+-3.0                -0.5          -0.5
+
+program
+input large
+  i : int?
+  x : float
+
+table result: one group of large
+  most = max(float(i))
+  same = float(max(i))
+  rows = float(count())
+----
+most float64?       same float64?       rows float64
+9007199254740992.0  9007199254740992.0  3.0
+
+program error Invalid
+input large
+  x : float
+
+table result: each row of large
+  y = float(x, x)
+----
+line 5, column 7: `float` takes one value
+
+program error Invalid
+input large
+  x : float
+
+table result: each row of large
+  y = float(true)
+----
+line 5, column 7: `float` is for numbers, and this is bool
+
+program error NotImplemented
+input large
+  x : float
+
+table result: each row of large
+  y = float("1.5")
+----
+line 5, column 7: `float` of a text is not supported yet
+
+# Every name can have letters of both sizes, digits and underscores, and most words of the language are names too.
+statement ok
+CREATE TABLE named AS SELECT 'A' AS _sym_1, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS "timeOf_Day", 1.5::DOUBLE AS bid_price, 2.0::DOUBLE AS "last", 3.0::DOUBLE AS "Open2"
+
+program
+input named
+  series _sym_1 : text
+  time timeOf_Day : instant
+  bid_price : float
+  last : float
+  Open2 : float
+
+table by_symbol_2: each row of named
+  let half_of_it = bid_price * 0.5
+  let row_before = last(named of _sym_1 through timeOf_Day)
+  a_b   = half_of_it + 1_000
+  first = last * Open2
+  _     = named.bid_price + row_before.bid_price
+
+table result: each group of by_symbol_2 by _sym_1
+  max_of_a_b = max(a_b + _)
+  key        = max(first)
+----
+_sym_1 utf8  max_of_a_b float64?  key float64
+A            1003.75              6.0

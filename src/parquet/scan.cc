@@ -825,6 +825,7 @@ class State final : public ScanState {
   // What the query needs to know of each output, if that is all it needs.
   struct Summary { size_t column; SummaryNeed need; };
   std::pmr::vector<Summary> summaries_{&resource_};
+  bool summarizes_ = false;  // Whether that is all. Also set if it only needs the number of rows, which asks for no column.
   // A condition for each predicate. If no row of a row group meets one of them, all rows pass.
   std::vector<std::shared_ptr<const BoundExpr>> negations_;
   bool BindNegations();
@@ -1777,6 +1778,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     // The number of rows alone asks nothing of any column, so the first filter column can stand for that. A filter such
     // as `NOT false` has none, and then the rows are counted as usual.
     if (summaries_.empty() && !selected_.empty()) summaries_.push_back({selected_.front(), {}});
+    summarizes_ = !summaries_.empty() || predicates_.empty();
   }
   const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
   // The footers settle some queries without a look at the data: which row groups can
@@ -2383,7 +2385,7 @@ bool State::BindNegations() {
 // Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
 // if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
 bool State::HasSummary(const RowGroup& group, GroupStats& kept) const {
-  if (summaries_.empty() || !group.rows) return false;
+  if (!summarizes_ || !group.rows) return false;
   if (plan_.VisibleRows(group) != uint64_t(group.rows)) return false;  // They describe the hidden rows as well.
   const auto& layout = plan_.Layout(group);
   if (!std::ranges::all_of(negations_, [&](const auto& e) { return NoneMatches(layout, group, selected_, *e, &kept); })) return false;
@@ -2675,7 +2677,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     // Whether all rows pass takes as long to find out as whether any can. So ask that first: many row groups can
     // be ruled out, and few of them cost more than these tests.
     context.stats.Begin(group);
-    const bool excluded = !summaries_.empty() && !MayMatch(plan_.Layout(group), group, selected_, predicates_, &context.stats);
+    const bool excluded = summarizes_ && !MayMatch(plan_.Layout(group), group, selected_, predicates_, &context.stats);
     if (!excluded && Summarize(context)) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       ScanResult skipped{ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
@@ -2698,7 +2700,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     } else {
       context.dense_positions = false;
     }
-    if (excluded || (summaries_.empty() && !MayMatch(layout, group, selected_, predicates_))) {
+    if (excluded || (!summarizes_ && !MayMatch(layout, group, selected_, predicates_))) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }

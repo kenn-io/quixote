@@ -423,7 +423,7 @@ application selection is always the explicit API argument.
 ## Optional Parquet reader and writer
 
 The Parquet component builds two private PIC static codecs from vendored sources:
-Zstandard 1.5.7, and the Brotli decoder. No system package, external codec prefix
+Zstandard 1.6.0, and the Brotli decoder. No system package, external codec prefix
 or download is needed. Their upstream archives and file hashes are in
 `third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
 archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary

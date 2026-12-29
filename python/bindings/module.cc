@@ -919,6 +919,14 @@ void Bind(nb::module_& module) {
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
+    .def("sancho", [](PySession& self, std::string_view program, nb::handle tables) {
+      const auto extra = SqlTables(self, tables);
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(self.value->Sancho(program, extra), self.value);
+    }, "program"_a, nb::kw_only(), "tables"_a = nb::none(),
+       "EXPERIMENTAL: this and the language can still change. Plan a program in Sancho, a language for\n"
+       "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
+       "sql() finds by the same names. tables maps extra names to sources for this program only.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();
