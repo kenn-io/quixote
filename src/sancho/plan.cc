@@ -473,7 +473,7 @@ class Planner {
     for (const auto column : table.for_each) each.push_back(OfTable(work, column));
     KeepPlace(work, each);
     std::vector<SortKey> order;
-    for (const auto& key : table.sort) order.push_back({*Plain(work, *key.value), key.down});
+    for (const auto& key : table.sort) order.push_back({PlainThere(work, *key.value), key.down});
     if (!table.follows)
       for (const auto column : OrderOf(table)) order.push_back({OfTable(work, column)});
     order.insert(order.end(), work.place.begin(), work.place.end());
@@ -539,6 +539,13 @@ class Planner {
     if (value.op == Op::ArgMin || value.op == Op::ArgMax)
       return detail::ExprAccess::ArgExtreme(of, Argument(work, value, 1), value.op == Op::ArgMax, {}, std::move(keys));
     return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, of, std::move(keys), last ? "last" : "first", 1, {}, last);
+  }
+  // The order in which `first` and `last` take rows of a table from several series: by the time if there is one, and else as the table gives them,
+  // like those of one time.
+  static std::vector<SortKey> OrderInTime(const Work& work, const TableCore& table, const Names& names, const std::vector<SortKey>& place) {
+    auto order = OrderOfRows(table, names, place);
+    if (table.time) order.insert(order.begin(), {There(work, names, *table.time)});
+    return order;
   }
   // The order of the rows of a table, whose columns have these names.
   static std::vector<SortKey> OrderOfRows(const TableCore& table, const Names& names, const std::vector<SortKey>& place) {
@@ -664,7 +671,7 @@ class Planner {
 
   // The name of a column of this table whose value is there. It is a step, a column of the source, or a group key.
   static std::string OfTable(const Work& work, std::size_t column) {
-    return column < work.keys.size() ? work.keys[column] : *Plain(work, *work.table.columns[column].value);
+    return column < work.keys.size() ? work.keys[column] : PlainThere(work, *work.table.columns[column].value);
   }
 
   // Computes what waits, beside the columns that are there.
@@ -692,7 +699,12 @@ class Planner {
       if (placed) work.query = work.query.Sort(work.place);
       std::vector<SortKey> keys;
       if (pass.ordered) {
-        for (const auto& name : pass.series ? inside : order) keys.push_back({name});
+        // Over several series `first` and `last` go by the time, and take those of one time as the table gives them.
+        const auto time = !pass.series && work.table.time ? OfTable(work, *work.table.time) : "";
+        if (!time.empty()) keys.push_back({time});
+        if (time.empty() || !follows)
+          for (const auto& name : pass.series ? inside : order)
+            if (name != time) keys.push_back({name});
         if (!placed) keys.insert(keys.end(), work.place.begin(), work.place.end());
       }
       work.query = detail::QueryAccess::Window(work.query, std::move(pass.together), std::move(keys), std::move(pass.calls));
@@ -727,15 +739,35 @@ class Planner {
     });
   }
 
+  // The name of a column that has to be there. If it is not, the checker has let something through that nobody can compute here. Then this is an
+  // error, and not the end of the process.
+  static const std::string& There(const Work& work, const Names& names, std::size_t at) {
+    if (at < names.size() && !names[at].empty()) return names[at];
+    Nothing(work);
+  }
+  static const std::string& AggregateThere(const Work& work, const Value& value) {
+    const auto name = work.aggregates.find(&value);
+    if (name == work.aggregates.end()) Nothing(work);
+    return name->second;
+  }
+  [[noreturn]] static void Nothing(const Work& work) {
+    throw EngineError(ErrorCode::Internal, Message(work.table.place, "the table '" + work.table.name + "' reads a value that nobody has computed. This is a fault of Quixote"));
+  }
+  static std::string PlainThere(const Work& work, const Value& value) {
+    auto name = Plain(work, value);
+    if (!name) Nothing(work);
+    return *std::move(name);
+  }
+
   // The name of the column that has `value`, if there is one.
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
     if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
     switch (value.op) {
-      case Op::Source: return work.source[value.index];
-      case Op::Key: return work.keys[value.index];
-      case Op::Own: return work.steps[value.step][0];
-      case Op::Found: return work.steps[value.step][value.index];
+      case Op::Source: return There(work, work.source, value.index);
+      case Op::Key: return There(work, work.keys, value.index);
+      case Op::Own: return There(work, work.steps.at(value.step), 0);
+      case Op::Found: return There(work, work.steps.at(value.step), value.index);
       case Op::Sum:
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
@@ -804,11 +836,11 @@ class Planner {
       const auto whole = [&](const Expr& side) { return written ? side.Cast(quixote::Type::Utf8) : side; };
       if (!written && (!key.type.optional || !type.optional)) {
         left.push_back(Named(work, key));
-        right.push_back(found[to[k]]);
+        right.push_back(There(work, found, to[k]));
         continue;
       }
       // A join finds nothing for a missing key, but missing is the same as missing here. So such a key goes in two parts.
-      const auto mine = Compile(work, key), theirs = Col(done_[lookup.table]->names[to[k]]);
+      const auto mine = Compile(work, key), theirs = Col(There(work, done_[lookup.table]->names, to[k]));
       if (!key.type.optional || !type.optional) {
         Pair(work, whole(mine), whole(theirs), columns, left, right);
         continue;
@@ -850,7 +882,7 @@ class Planner {
     join(right_rows, right, work.only_found ? JoinType::Inner : JoinType::Left);
     std::vector<Expr> cut;
     if (lookup.lower || lookup.upper || lookup.known) {
-      const auto time = Col(found[*other.time]);
+      const auto time = Col(There(work, found, *other.time));
       if (lookup.lower) cut.push_back(lookup.from ? time.GreaterEqual(Col(bounds[0])) : time.Greater(Col(bounds[0])));
       if (lookup.upper) cut.push_back(lookup.through ? time.LessEqual(Col(bounds[1])) : time.Less(Col(bounds[1])));
       if (lookup.known) cut.push_back(time.LessEqual(LatestKnown(other, Col(bounds[2]))));
@@ -1006,10 +1038,10 @@ class Planner {
       for (const auto* value : other.values) {
         const detail::PlaceScope there(PlaceOf(work.text, value->place));
         if (every_group && value->op == Op::Sum && value->type.kind == Kind::Int) {
-          out.push_back(Argument(work, *value, 0).Cast(quixote::Type::Decimal128(19, 0)).Sum().Alias(work.aggregates.at(value)));
+          out.push_back(Argument(work, *value, 0).Cast(quixote::Type::Decimal128(19, 0)).Sum().Alias(AggregateThere(work, *value)));
           continue;
         }
-        out.push_back((value->op >= Op::First && !window ? InOrder(work, *value, order) : AggregateOf(work, *value)).Alias(work.aggregates.at(value)));
+        out.push_back((value->op >= Op::First && !window ? InOrder(work, *value, order) : AggregateOf(work, *value)).Alias(AggregateThere(work, *value)));
       }
       return out;
     };
@@ -1025,8 +1057,8 @@ class Planner {
       // The engine keeps rows of one time as they come, which matters for the first and the last one. The columns of the join are the same in all.
       std::erase_if(order, [&](const SortKey& key) { return key.name == other.found[*table.time] || std::ranges::find(other.right, key.name) != other.right.end(); });
       if (!order.empty() && std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; })) rows = rows.Sort(order);
-      const auto moment = Plain(work, *around->moment);
-      work.query = work.query.WindowJoin(rows, other.left, other.right, *moment, other.found[*table.time], aggregates(true), around->range);
+      const auto moment = PlainThere(work, *around->moment);
+      work.query = work.query.WindowJoin(rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range);
     } else if (!cut && alone) {
       if (other.left.empty()) {
         // One result for all rows.
@@ -1048,7 +1080,7 @@ class Planner {
       if (work.row.empty()) work.query = work.query.Window({}, {}, {RowNumber().Alias(work.row = Fresh())});
       std::vector<Expr> conditions;
       if (cut) {
-        const auto time = Col(other.found[*table.time]);
+        const auto time = Col(There(work, other.found, *table.time));
         if (lookup.lower) conditions.push_back(lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)));
         if (lookup.upper) conditions.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
         if (lookup.known) conditions.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
@@ -1112,10 +1144,10 @@ class Planner {
     Flush(work);
     detail::ChargePlanWork(4 * work.query.schema().fields.size());
     const auto right_rows = rows.place.empty() ? rows.query : rows.query.Sort(rows.place);  // Of several with one time the last one counts.
-    work.query = work.query.AsofJoin(right_rows.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
+    work.query = work.query.AsofJoin(right_rows.Select(std::move(columns)), std::move(left), std::move(right), upper, There(work, found, *other.time), {.strict = !through});
     if (!lookup.lower) return;
     // The last row up to a time is no row of the cut if it is too early.
-    const auto time = Col(found[*other.time]);
+    const auto time = Col(There(work, found, *other.time));
     Unless(work, found, lookup.from ? time.GreaterEqual(Col(lower)) : time.Greater(Col(lower)));
   }
 
@@ -1131,13 +1163,19 @@ class Planner {
       work.keys.push_back(Fresh());
       keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
     }
+    // Inside of one series they stand by the time already.
+    const auto& source = core_[work.table.source];
+    const bool one = !source.sorted && std::ranges::all_of(source.series, [&](auto s) {
+      return std::ranges::any_of(work.table.keys, [&](auto k) { const auto& key = *work.table.columns[k].value; return key.op == Op::Source && key.index == s; });
+    });
+    const auto order = !needs.ordered ? std::vector<SortKey>{} : one ? OrderOfRows(source, inside.source, inside.place) : OrderInTime(inside, source, inside.source, inside.place);
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
       const auto collect = [&](const Value& value) {
         if (!Aggregates(value) || LooksAlong(value) || OfOther(value)) return;
         const auto name = work.aggregates[&value] = Fresh();
         const detail::PlaceScope here(PlaceOf(work.text, value.place));
-        aggregates.push_back((Orders(value) ? InOrder(inside, value, OrderOfRows(core_[inside.table.source], inside.source, inside.place)) : AggregateOf(inside, value)).Alias(name));
+        aggregates.push_back((Orders(value) ? InOrder(inside, value, order) : AggregateOf(inside, value)).Alias(name));
       };
       if (const auto* value = std::get_if<ValuePtr>(&work.table.steps[s])) {
         Walk(**value, collect);
@@ -1218,7 +1256,7 @@ class Planner {
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
       case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax: {
-        auto out = Col(work.aggregates.at(&value));
+        auto out = Col(AggregateThere(work, value));
         if (OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) out = out.Cast(quixote::Type::Int64);
         if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
         return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;

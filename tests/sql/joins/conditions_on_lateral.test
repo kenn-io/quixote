@@ -1,0 +1,189 @@
+# A condition on the columns of a LATERAL subquery can be tested inside of it, before its rows meet those of the other
+# table. The answers have to be the same, whatever the subquery does with its rows.
+
+statement ok
+CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER)
+
+statement count 3
+INSERT INTO t VALUES (1, 3, 1), (2, 5, 2), (3, NULL, 2)
+
+statement ok
+CREATE TABLE u (a INTEGER, b INTEGER, x DOUBLE)
+
+statement count 5
+INSERT INTO u VALUES (1, 1, 0.5), (2, 2, 1.5), (3, 2, CAST('-0.0' AS DOUBLE)), (4, 2, 0.0), (4, NULL, 2.5)
+
+query
+SELECT t.id, l.a, l.b FROM t CROSS JOIN LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l WHERE l.b = 2 ORDER BY t.id, l.a
+----
+id int32  a int32  b int32
+1         2        2
+2         2        2
+2         3        2
+2         4        2
+
+query
+SELECT t.id, l.a FROM t JOIN LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l ON l.b = 2 WHERE l.a > 1 AND t.id > 1 ORDER BY t.id, l.a
+----
+id int32  a int32
+2         2
+2         3
+2         4
+
+query
+SELECT t.id, p, q FROM t, LATERAL (SELECT * FROM u WHERE u.a < t.a) l(p, q) WHERE q IS NULL OR p < 2 ORDER BY t.id, p
+----
+id int32  p int32  q int32
+1         1        1
+2         1        1
+2         4        NULL
+
+# The condition is part of the join here. A row of t without a match stays.
+query
+SELECT t.id, l.a FROM t LEFT JOIN LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l ON l.b = 2 ORDER BY t.id, l.a
+----
+id int32  a int32
+1         2
+2         2
+2         3
+2         4
+3         NULL
+
+# And here it reads what the join has made.
+query
+SELECT t.id, l.a FROM t LEFT JOIN LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l ON true WHERE l.b IS NULL ORDER BY t.id, l.a
+----
+id int32  a int32
+2         4
+3         NULL
+
+query
+SELECT t.id, l.a, l.b FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a UNION ALL SELECT u.b, u.a FROM u WHERE u.a > t.a) l WHERE l.b > 2 ORDER BY t.id, l.a, l.b
+----
+id int32  a int32  b int32
+1         2        4
+1         NULL     4
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u WHERE u.a < t.a EXCEPT SELECT u.b FROM u) l WHERE l.a > 1 ORDER BY t.id, l.a
+----
+id int32  a int32
+2         3
+2         4
+
+query
+SELECT t.id, l.b, l.n FROM t, LATERAL (SELECT u.b, count(*) AS n FROM u WHERE u.a < t.a GROUP BY u.b HAVING count(*) > 1) l WHERE l.b = 2 ORDER BY t.id
+----
+id int32  b int32  n int64
+2         2        3
+
+query
+SELECT t.id, l.b FROM t, LATERAL (SELECT DISTINCT u.b FROM u WHERE u.a < t.a) l WHERE l.b < 9 ORDER BY t.id, l.b
+----
+id int32  b int32
+1         1
+1         2
+2         1
+2         2
+
+# The subquery counts or picks its rows before the condition.
+query
+SELECT t.id, l.a, l.b FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a ORDER BY u.a LIMIT 1) l WHERE l.b = 2 ORDER BY t.id
+----
+id int32  a int32  b int32
+
+query
+SELECT t.id, l.a, l.n FROM t, LATERAL (SELECT u.a, u.b, 0 AS n FROM u WHERE u.a < t.a UNION ALL SELECT u.a, u.b, row_number() OVER (ORDER BY u.a, u.b) FROM u) l WHERE l.b = 2 ORDER BY t.id, l.a, l.n
+----
+id int32  a int32  n int64
+1         2        0
+1         2        2
+1         3        3
+1         4        4
+2         2        0
+2         2        2
+2         3        0
+2         3        3
+2         4        0
+2         4        4
+3         2        2
+3         3        3
+3         4        4
+
+query
+SELECT t.id, l.n FROM t, LATERAL (SELECT count(*) AS n FROM u WHERE u.a < t.a) l WHERE l.n = 0 ORDER BY t.id
+----
+id int32  n int64
+3         0
+
+query
+SELECT t.id, l.b, l.n FROM t, LATERAL (SELECT u.a % 2 AS b, count(*) AS n FROM u WHERE u.a < t.a GROUP BY 1) l WHERE l.b = 0 ORDER BY t.id
+----
+id int32  b int64  n int64
+1         0        1
+2         0        3
+
+# DISTINCT makes 0.0 of -0.0, and that is what the condition reads. DuckDB keeps -0.0.
+skipif duckdb
+query
+SELECT t.id, l.x FROM t, LATERAL (SELECT DISTINCT u.x FROM u WHERE u.a <= t.a) l WHERE 1.0 / l.x > 1 ORDER BY t.id, l.x
+----
+id int32  x float64
+1         0.0
+1         0.5
+2         0.0
+2         0.5
+
+# Names. The column b of the subquery is u.a, a without a table is the one of the subquery, and s is a table of its own.
+query
+SELECT t.id, l.b FROM t, LATERAL (SELECT u.a AS b, u.b AS a2 FROM u WHERE u.a < t.a) l WHERE l.b = 2 ORDER BY t.id
+----
+id int32  b int32
+1         2
+2         2
+
+query
+SELECT s.id, a2 FROM (SELECT id, a AS a1 FROM t) s, LATERAL (SELECT u.a AS a2, u.b FROM u WHERE u.a < s.a1) l WHERE a2 = 2 ORDER BY s.id
+----
+id int32  a2 int32
+1         2
+2         2
+
+query
+SELECT t.id, l.a, m.b FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l, LATERAL (SELECT u.b FROM u WHERE u.a > l.a) m WHERE l.a = 2 AND m.b = 2 ORDER BY t.id, l.a
+----
+id int32  a int32  b int32
+1         2        2
+1         2        2
+2         2        2
+2         2        2
+
+# Two outputs are called n, and so is a column of the table behind the subquery. WHERE means that column.
+query
+SELECT count(*) AS n, CAST(sum(found) AS BIGINT) AS found FROM (SELECT t.id AS n, l.a AS n, s.n AS found FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l JOIN (VALUES (1, 7), (2, 8)) AS s(a, n) ON s.a = l.a WHERE n = 7) q
+----
+n int64  found int64
+2        14
+
+query
+SELECT count(*) AS n, CAST(sum(own) AS BIGINT) AS own FROM (SELECT t.id AS n, l.a AS n, l.a AS own FROM t, LATERAL (SELECT u.a, u.b FROM u WHERE u.a < t.a) l LEFT JOIN (VALUES (1, 7), (2, 8)) AS s(a, n) ON s.a = l.a WHERE n IS NULL AND l.b = 2) q
+----
+n int64  own int64
+2        7
+
+# In a UNION with a DECIMAL column, // keeps the fraction also for the whole numbers of the other part: 3 // 2 is 1.5. By
+# itself, a whole number that comes from more than 64 bits gives 1.
+query
+SELECT t.id, l.part, CAST(l.x AS INTEGER) AS x FROM t, LATERAL (SELECT 'decimal' AS part, d.x FROM (SELECT a, CAST(a AS DECIMAL(22, 0)) AS x FROM u) d WHERE d.a < t.a UNION ALL
+  SELECT 'whole', w.x FROM (SELECT a, a + 10000000000000000000 - 10000000000000000000 AS x FROM u) w WHERE w.a < t.a) l WHERE l.x // 2 = 1.5 ORDER BY t.id, l.part
+----
+id int32  part utf8  x int32
+2         decimal    3
+2         whole      3
+
+# A condition that fails for a group that the subquery drops.
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u WHERE u.a < t.a GROUP BY u.a HAVING count(*) > 1) l WHERE 6 // (l.a - 2) > 2 ORDER BY t.id, l.a
+----
+id int32  a int32
+2         4

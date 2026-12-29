@@ -64,6 +64,9 @@ struct QueryAccess {
   // Whether any part of the plan of `query` takes rows from `source`, a query that has them from outside.
   static bool Reads(const Query& query, const Query& source);
   static Query SingleRow(const Query& query);
+  // The same as Filter() with each of the predicates in turn. That would copy the plan with all predicates before it for each
+  // one, and keep all copies.
+  static Query Filter(const Query& query, std::vector<Expr> predicates);
   // Window functions with frames of their own over the same partitions and order, and so one sort.
   static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                       std::vector<FramedExpressions> calls);

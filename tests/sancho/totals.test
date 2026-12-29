@@ -405,3 +405,29 @@ sym utf8  ts timestamp(ns, UTC)   volume int64?
 A         2026-01-05 14:30:10+00  15
 A         2026-01-05 14:31:00+00  16
 B         2026-01-05 14:30:10+00  49
+
+# A lookup is made once for each row of this table, so its key and its cut cannot read rows that an aggregate goes over.
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let until = trades as t through ts
+  pairs = sum(until.size * last(trades of (until.sym) through ts).size)
+----
+line 8, column 28: a lookup for each row of another table is not supported yet
+    look it up in that table first, as a column of its own, and read that one here
+
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let until = trades of sym through ts
+  pairs = sum(until.size * count(trades as t through ts where t.size == until.size))
+----
+line 8, column 34: a lookup for each row of another table is not supported yet

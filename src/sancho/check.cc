@@ -269,9 +269,31 @@ class TableChecker {
       Refuse(table_.place, "the table '" + table_.name + "' has no columns", "write a line for each column, such as `paid = price * size`, or `keep price`");
     out_.at_most_one = out_.kind == TableCore::Kind::OneGroup || (!Grouped() && source_.at_most_one);
     out_.exactly_one = (out_.kind == TableCore::Kind::OneGroup || (!Grouped() && source_.exactly_one && out_.where.empty())) && out_.having.empty() && !out_.first;
+    for (std::size_t s = 0; s < out_.steps.size(); ++s)
+      if (const auto* lookup = std::get_if<Lookup>(&out_.steps[s])) NeedNoRows(*lookup, s);
     // A `where` below a column says something about that one, too.
     for (auto& column : out_.columns) column.type.optional = column.type.optional && !known_.contains(FactOf(*column.value));
     return std::move(out_);
+  }
+
+  // A lookup is made once for each row of this table, before anything goes over rows of another one. So its keys and its cut cannot read those,
+  // unless an aggregate goes over them. Its condition reads only its own.
+  void NeedNoRows(const Lookup& lookup, std::size_t step) const {
+    const auto need = [&](const ValuePtr& value, std::optional<std::size_t> inside) {
+      if (value && ReadsRows(*value, inside)) NotYet(lookup.place, "a lookup for each row of another table", "look it up in that table first, as a column of its own, and read that one here");
+    };
+    for (const auto& key : lookup.keys) need(key, {});
+    for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known}) need(*bound, {});
+    need(lookup.where, step);
+  }
+  bool ReadsRows(const Value& value, std::optional<std::size_t> inside) const {
+    detail::CheckStack();
+    if (value.op == Op::Found) {
+      const auto* lookup = std::get_if<Lookup>(&out_.steps[value.step]);
+      return lookup && lookup->many && value.step != inside;
+    }
+    if (value.window.kind == Window::Kind::Other) inside = value.step;
+    return std::ranges::any_of(value.parts, [&](const auto& part) { return ReadsRows(*part, inside); });
   }
 
   // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
