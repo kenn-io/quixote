@@ -2289,11 +2289,11 @@ size_t GroupState::FitPartials(size_t begin, size_t end, size_t max_bytes) const
 }
 
 size_t GroupState::PartialBytes() const {
-  const auto width = SpillSchema(plan).fields.front().type.offset_width();
-  const bool brief = ShortPartialBytes(plan) != 0;
-  for (auto row = SpillExtent(); row-- > 0;)  // A bitmap has places without a group.
-    if (const auto bytes = EncodePartial(row, nullptr, width, brief)) return bytes + width;
-  return 0;
+  if (!size()) return 0;
+  const size_t width = SpillSchema(plan).fields.front().type.offset_width(), brief = ShortPartialBytes(plan);
+  // A bitmap has one integer for a key, and at most counts beside it.
+  if (!distinct_bits_.empty()) return 2 * width + 1 + sizeof(int64_t) + brief;
+  return width + EncodePartial(size() - 1, nullptr, width, brief != 0);
 }
 
 Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema,
