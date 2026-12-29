@@ -171,9 +171,34 @@ bool CopyFlags(const uint8_t* views, int64_t rows, ArrowBuffer* data) {
   return !different;
 }
 
+// The array of records or fixed-size lists that a column is inside of, and the one that this array is inside of. Value
+// `i` of the column belongs to the row at `first + i / items` of the buffers.
+struct Records {
+  const ArrowArray* array;
+  const Records* outer;
+  int64_t first;
+  int64_t items;
+};
+
+// Whether no row can show value `row` of a column: a record or a fixed-size list around it is null, or it is outside of
+// their rows. Producers leave any index in such a value. Nobody has checked the arrays of records yet.
+bool IsHidden(const Records* records, int64_t row) {
+  for (; records; records = records->outer) {
+    const ArrowArray& array = *records->array;
+    if (array.offset < 0 || array.length < 0 || array.n_buffers != 1 || !array.buffers) return false;
+    row = records->first + row / records->items;
+    if (row < array.offset || row - array.offset >= array.length) return true;
+    // The import does not read the bitmap either if there are no nulls.
+    const auto* validity = array.null_count ? static_cast<const uint8_t*>(array.buffers[0]) : nullptr;
+    if (validity && !(validity[row / 8] & (1u << (row % 8)))) return true;
+    row -= array.offset;
+  }
+  return false;
+}
+
 // Appends every value of `array` (described by `field`) to a new array of `target`.
 uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const ArrowSchema* target, ArrowArray* out,
-                       const NormalizeLimits& limits) {
+                       const NormalizeLimits& limits, const Records* records) {
   if (!array || !array->release) Malformed("released or missing column");
   if (static_cast<bool>(field->dictionary) != static_cast<bool>(array->dictionary))
     Malformed("dictionary present in only one of schema and array");
@@ -190,7 +215,11 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     null = indexes->IsNull(row);
     if (null) return 0;
     const int64_t j = indexes->Integer(row);
-    if (j < 0 || j >= values.length()) Malformed("dictionary index out of range");
+    if (j < 0 || j >= values.length()) {
+      if (!IsHidden(records, row)) Malformed("dictionary index out of range");
+      null = true;
+      return 0;
+    }
     null = values.IsNull(j);
     return j;
   };
@@ -416,18 +445,19 @@ void NormalizeSchemaNode(const ArrowSchema* orig, ArrowSchema* dest, bool is_map
 
 ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array,
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
-                          ArrowArray* root_out);
+                          ArrowArray* root_out, const Records* outer = nullptr);
 
 // Normalizes `length` values of the caller's array from `first`, and no others. They must exist.
 ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* source, int64_t first,
-                           int64_t length, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted) {
+                           int64_t length, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
+                           const Records* outer) {
   ArrowArray& slice = wrapper.shallow.emplace_back(*source);
   slice.release = NoRelease;
   slice.offset += first;
   slice.length = length;
   if (length != source->length && slice.null_count > 0 && slice.n_buffers > 0 && slice.buffers && slice.buffers[0])
     slice.null_count = -1;
-  auto* out = NormalizeNode(schema, normalized, &slice, wrapper, remaining, total_converted, nullptr);
+  auto* out = NormalizeNode(schema, normalized, &slice, wrapper, remaining, total_converted, nullptr, outer);
   // The array of the caller is what can be released early.
   std::ranges::replace(wrapper.converted_sources, &slice, source);
   return out;
@@ -458,7 +488,7 @@ bool IsSliceOfRecords(const ArrowSchema* schema, const ArrowArray* array) {
 // Arrow allows. The array can be a small slice of a large one. So the list starts within the first eight rows of its
 // buffers, and only the items of the slice are converted.
 ArrowArray FixedSizeToList(const ArrowSchema* schema, const ArrowSchema* normalized, const ArrowArray* array, int32_t size,
-                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted) {
+                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted, const Records* outer) {
   if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset)
     Malformed("negative or overflowing length or offset");
   if (array->n_buffers != 1 || !array->buffers) Malformed("a fixed-size list needs one buffer");
@@ -494,9 +524,10 @@ ArrowArray FixedSizeToList(const ArrowSchema* schema, const ArrowSchema* normali
   list.buffers[0] = SliceValidity(*array);
   list.buffers[1] = list.offsets.get();
 
+  const Records records{array, outer, array->offset, std::max(size, 1)};
   auto& children = wrapper.child_lists.emplace_back();
   children.push_back(NormalizeSlice(schema->children[0], normalized->children[0], source, array->offset * size, count,
-                                    wrapper, remaining, total_converted));
+                                    wrapper, remaining, total_converted, &records));
   ArrowArray out = *array;
   out.offset = skipped;
   out.n_buffers = 2;
@@ -508,11 +539,11 @@ ArrowArray FixedSizeToList(const ArrowSchema* schema, const ArrowSchema* normali
 
 ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array,
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
-                          ArrowArray* root_out) {
+                          ArrowArray* root_out, const Records* outer) {
   if (!array || !array->release) Malformed("released or missing array");
   if (!TargetFormat(schema).empty()) {
     ArrowArray& built = wrapper.converted.emplace_back();
-    const uint64_t bytes = ConvertColumn(schema, array, normalized, &built, remaining);
+    const uint64_t bytes = ConvertColumn(schema, array, normalized, &built, remaining, outer);
     total_converted += bytes;
     remaining.max_bytes -= bytes;
     if (root_out) {
@@ -533,7 +564,7 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
     return &shallow;
   }
   if (const auto size = ItemsPerRow(schema)) {
-    const ArrowArray list = FixedSizeToList(schema, normalized, array, *size, wrapper, remaining, total_converted);
+    const ArrowArray list = FixedSizeToList(schema, normalized, array, *size, wrapper, remaining, total_converted, outer);
     if (!root_out) return &wrapper.shallow.emplace_back(list);
     *root_out = list;
     return root_out;
@@ -548,15 +579,18 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
     out.buffers = records.buffers;
     out.offset = array->offset % 8;
   }
+  // The items of a list are not at the rows of the records around it.
+  const Records records{array, outer, array->offset - out.offset, 1};
+  const Records* around = std::string_view(schema->format) == "+s" ? &records : nullptr;
   auto& children = wrapper.child_lists.emplace_back();
   children.reserve(static_cast<size_t>(array->n_children));
   for (int64_t i = 0; i < array->n_children; ++i) {
     if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
     children.push_back(slice ? NormalizeSlice(schema->children[i], normalized->children[i], array->children[i],
                                               array->offset - out.offset, out.offset + array->length, wrapper, remaining,
-                                              total_converted)
+                                              total_converted, around)
                              : NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
-                                             wrapper, remaining, total_converted, nullptr));
+                                             wrapper, remaining, total_converted, nullptr, around));
   }
   out.children = children.data();
   if (root_out) {

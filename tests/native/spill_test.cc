@@ -151,7 +151,6 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   CHECK(actual == expected);
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 std::vector<std::vector<Cell>> SortedRows(const Table& table) {
   std::vector<std::vector<Cell>> rows(table.num_rows());
   for (size_t c = 0; c < table.schema().fields.size(); ++c) {
@@ -948,9 +947,7 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
     CHECK(std::filesystem::is_empty(directory));
   }
 }
-#endif
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // One context may fill most of its limit with groups by strings if they go to a
 // top-K. These tables pass the quarter of the limit at which any other grouping
 // by strings goes to disk. Every query must finish within its limit.
@@ -1086,7 +1083,6 @@ void CheckLargeTable(const std::filesystem::path& directory, size_t half) {
   }
   CHECK(std::filesystem::is_empty(directory));
 }
-#endif
 
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
@@ -1328,13 +1324,11 @@ int main(int argc, char** argv) {
     auto name = path.string();
     CHECK(mkdtemp(name.data()));
     ledger->spill = std::make_shared<SpillDirectory>(name);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (argc == 3 && argv[1] == std::string_view("large-table")) {
       RUN(CheckLargeTable(name, argv[2] == std::string_view("1")));
       CHECK(std::filesystem::remove(name));
       return 0;
     }
-#endif
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
     RUN(CheckFixedWidths(ledger, budget));
@@ -1344,7 +1338,6 @@ int main(int argc, char** argv) {
     RUN(CheckNarrowOperands(ledger));
     RUN(CheckLargeAveragePartials(ledger));
     RUN(CheckNumericPartitions(ledger));
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     RUN(CheckBufferedReplay(name));
     RUN(CheckPartitionTopK(name));
     RUN(CheckMemoryOfLargeLimit(name));
@@ -1362,7 +1355,6 @@ int main(int argc, char** argv) {
     RUN(CheckRowsThatWait(name));
     RUN(CheckGroupsThatStay(name));
     RUN(CheckPrepareMergeHeadroomSpill(name));
-#endif
     RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
     RUN(CheckFrameBatches(ledger));

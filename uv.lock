@@ -697,6 +697,7 @@ dev = [
     { name = "ty" },
 ]
 docs = [
+    { name = "quixote-sancho-lexer" },
     { name = "zensical" },
 ]
 interop = [
@@ -735,7 +736,10 @@ dev = [
     { name = "scikit-build-core", specifier = "==1.1.1" },
     { name = "ty", specifier = "==0.0.100" },
 ]
-docs = [{ name = "zensical", specifier = "==0.1.1" }]
+docs = [
+    { name = "quixote-sancho-lexer", editable = "docs/sancho-lexer" },
+    { name = "zensical", specifier = "==0.1.1" },
+]
 interop = [
     { name = "adbc-driver-manager", specifier = "==1.13.0" },
     { name = "duckdb", specifier = "==2.0.1" },
@@ -761,6 +765,17 @@ wheel-test = [
     { name = "ty", specifier = "==0.0.100" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = "==2026.6" },
 ]
+
+[[package]]
+name = "quixote-sancho-lexer"
+version = "0"
+source = { editable = "docs/sancho-lexer" }
+dependencies = [
+    { name = "pygments" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pygments" }]
 
 [[package]]
 name = "scikit-build-core"

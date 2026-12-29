@@ -1560,6 +1560,49 @@ void NestedNormalizationAndRollback() {
   norm_schema.release(&norm_schema);
 }
 
+// PyArrow leaves index 0 in the fields of a null record, also if the dictionary has no values.
+void IndexesThatNoRowShows() {
+  // A bitmap of one byte for one row, and twenty indexes: nothing may look for the other rows in the bitmap.
+  const std::vector<uint8_t> null_record(1, 0);
+  const std::vector<int32_t> indexes(20, 0);
+  const int32_t no_offsets[1] = {0};
+  const auto import = [&](const uint8_t* outer_bits, const uint8_t* inner_bits, int64_t nulls) {
+    ArrowSchema text{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema field{"i", "f", nullptr, 0, 0, nullptr, &text, NoSchemaRelease, nullptr};
+    ArrowSchema* inner_fields[1] = {&field};
+    ArrowSchema inner{"+s", "inner", nullptr, ARROW_FLAG_NULLABLE, 1, inner_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* outer_fields[1] = {&inner};
+    ArrowSchema outer{"+s", "outer", nullptr, ARROW_FLAG_NULLABLE, 1, outer_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* columns[1] = {&outer};
+    ArrowSchema root{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+    const void* text_buffers[3] = {nullptr, no_offsets, nullptr};
+    ArrowArray texts{0, 0, 0, 3, 0, text_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    const void* field_buffers[2] = {nullptr, indexes.data()};
+    ArrowArray field_array{20, 0, 0, 2, 0, field_buffers, nullptr, &texts, NoArrayRelease, nullptr};
+    ArrowArray* inner_children[1] = {&field_array};
+    const void* inner_buffers[1] = {inner_bits};
+    ArrowArray inner_array{1, inner_bits ? nulls : 0, 0, 1, 1, inner_buffers, inner_children, nullptr, NoArrayRelease, nullptr};
+    ArrowArray* outer_children[1] = {&inner_array};
+    const void* outer_buffers[1] = {outer_bits};
+    ArrowArray outer_array{1, outer_bits ? nulls : 0, 0, 1, 1, outer_buffers, outer_children, nullptr, NoArrayRelease, nullptr};
+    ArrowArray* root_children[1] = {&outer_array};
+    const void* root_buffers[1] = {nullptr};
+    ArrowArray root_array{1, 0, 0, 1, 1, root_buffers, root_children, nullptr, NoArrayRelease, nullptr};
+    try {
+      return ImportArray(&root, &root_array).num_rows() == 1;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Invalid);
+      return false;
+    }
+  };
+  CHECK(import(null_record.data(), nullptr, 1));
+  CHECK(import(nullptr, null_record.data(), -1));
+  // Without nulls, the import leaves the bitmap out, so the row shows the field.
+  CHECK(!import(nullptr, null_record.data(), 0));
+  CHECK(!import(nullptr, nullptr, 0));
+}
+
 // A fixed-size list imports as a list. Its items are not copied, and a slice of a large array only gets offsets for its
 // own rows.
 struct FixedSizeLists {
@@ -1874,6 +1917,7 @@ int main() {
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
+  converted::IndexesThatNoRowShows();
   converted::FixedSizeListsBecomeLists();
   converted::EmptyFixedSizeLists();
   converted::FixedSizeListsConvertTheirItems();
