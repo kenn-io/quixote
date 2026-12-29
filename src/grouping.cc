@@ -3,6 +3,7 @@
 #include "collected.h"
 #include "distinct_group.h"
 #include "group_keys.h"
+#include "made_once.h"
 #include "text_hash.h"
 #include "group_probe.h"
 #include "string_ops_view.h"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <ranges>
 #include <utility>
 
 namespace quixote::detail {
@@ -399,6 +401,47 @@ void GroupState::StartDense(size_t words, bool blocks) {
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
 }
 
+void GroupState::WidenDense(int64_t base, size_t words, bool blocks) {
+  assert(base <= distinct_base_ && words > distinct_bits_.size());
+  const size_t shift = uint64_t(distinct_base_) - uint64_t(base);
+  // Without the memory for all of it, nothing changes.
+  std::pmr::vector<uint64_t> wide(words, resource_);
+  std::pmr::vector<CountBlock> counts(resource_);
+  std::pmr::map<size_t, uint64_t> carries(resource_);
+  if (aggregate_count_ && !blocks) {
+    counts.emplace_back(words * 64);
+    std::ranges::copy(dense_counts_.front(), counts.front().begin() + shift);
+  } else if (aggregate_count_) {
+    counts.resize(words / kDenseBlockWords);
+    if (dense_counts_.size() > 1) {
+      assert(shift % kBlockKeys == 0);
+      std::ranges::move(dense_counts_, counts.begin() + shift / kBlockKeys);
+    } else {
+      // One array for a small range, which can lie across two blocks.
+      const std::span from(dense_counts_.front());
+      for (size_t i = 0; i < from.size();) {
+        const auto at = (shift + i) % kBlockKeys, n = std::min(from.size() - i, kBlockKeys - at);
+        auto& block = counts[(shift + i) / kBlockKeys];
+        block.resize(kBlockKeys);
+        std::ranges::copy(from.subspan(i, n), block.begin() + at);
+        i += n;
+      }
+    }
+  }
+  std::ranges::copy(distinct_bits_, wide.begin() + shift / 64);
+  wide.swap(distinct_bits_);
+  counts.swap(dense_counts_);
+  if (shift) {
+    while (!count_carries_.empty()) {
+      auto entry = count_carries_.extract(count_carries_.begin());
+      entry.key() += shift;
+      carries.insert(std::move(entry));
+    }
+    carries.swap(count_carries_);
+  }
+  distinct_base_ = base;
+}
+
 bool GroupState::FitsDense(const GroupState& hashed) const {
   assert(!distinct_bits_.empty() && hashed.packed_rows_.empty() && !hashed.appended_);
   return hashed.distinct_bits_.empty() &&
@@ -438,9 +481,9 @@ void GroupState::AddToDense(const GroupState& hashed) {
   }
 }
 
-// Starts the arrays for a batch whose keys lie between `low` and `high`, if they are worth their memory. `read` gives its
-// first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows changes how that
-// is compiled.
+// Starts the arrays for a batch whose keys lie between `low` and `high`, or widens them, if they are worth their memory.
+// `read` gives its first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows
+// changes how that is compiled.
 template <class Read>
 [[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit,
                                                size_t contexts, Read read) {
@@ -460,11 +503,16 @@ template <class Read>
   // be enough groups for the range, already or by what the first rows show. For a small range they take half a MiB at
   // most and are fast with few groups too. With many contexts the counters come in blocks, as they are needed.
   const bool blocks = contexts > 16;
+  const bool started = !distinct_bits_.empty();
   const auto enough = [&] {
     constexpr uint64_t kSmallRange = uint64_t{1} << 18;
     const uint64_t range = uint64_t(high) - uint64_t(low);
     needed = range / (!aggregate_count_ ? 4096 : blocks ? 1024 : 512);
+    // Arrays that have started show their groups, so they get no trust in what is to come. A hash table takes less
+    // memory than wider counters for few groups.
+    if (started) needed *= aggregate_count_ ? 8 : 1;
     if (range < kSmallRange || needed < groups) return true;
+    if (started) return false;
     std::array<int64_t, kKeySample> sample;
     const auto first = std::span(sample).first(std::min(rows, kKeySample));
     read(first);
@@ -475,6 +523,13 @@ template <class Read>
     extend(refused_low_);
     extend(refused_high_);
   }
+  if (started) {
+    const uint64_t last = distinct_bits_.size() * 64 - 1;
+    // Arrays at the end of all integers stay as they are.
+    if (last > uint64_t(INT64_MAX) - uint64_t(distinct_base_)) return false;
+    extend(distinct_base_);
+    extend(static_cast<int64_t>(uint64_t(distinct_base_) + last));
+  }
   // The keys of the hash table are only read if the arrays have a chance without them.
   if (!enough()) return refuse(needed);
   for (const auto key : keys_) extend(key);
@@ -483,20 +538,33 @@ template <class Read>
     refused_rows_ = 0;
     return false;
   }
-  const auto base = low & ~int64_t{4095};
-  const auto words = std::bit_ceil((uint64_t(high) - uint64_t(base)) / 64 + 1);
+  auto base = low & ~int64_t{4095};
+  const auto words_from = [&] { return std::bit_ceil((uint64_t(high) - uint64_t(base)) / 64 + 1); };
+  auto words = words_from();
+  // The arrays can become wider. Then whole blocks move, and the arrays of all contexts still have the same first key.
+  if (words > kDenseBlockWords) {
+    base = low & ~int64_t{kBlockKeys - 1};
+    words = words_from();
+  }
   if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return refuse(2 * std::max(size(), rows));
-  distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
+  if (low >= 0 && uint64_t(high) / 64 < words) base = 0;
   // With fewer contexts each sees more repeats, often enough to
   // expand every block. Keep direct counters for those scans.
-  StartDense(words, blocks && words > kDenseBlockWords);
+  const bool lists = blocks && words > kDenseBlockWords;
+  if (started) {
+    WidenDense(base, words, lists);
+  } else {
+    distinct_base_ = base;
+    StartDense(words, lists);
+  }
   return true;
 }
 
 // Budget for a membership bit and, for COUNT, a full counter per key even
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows) {
+                                 Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows,
+                                 std::optional<uint64_t> wider_limit) {
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
   const auto rows = selection ? selection->size() : count;
   // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
@@ -526,11 +594,21 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       high = std::max(high, value);
     }
     // If as many of the later rows are selected as here.
-    if (distinct_bits_.empty() && !ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
-          for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
-        })) return false;
-    if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
-      return false;
+    const bool started = !distinct_bits_.empty();
+    if (!started || low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size()) {
+      // Keys that only grow need no arrays: each context appends its own.
+      const auto key_at = [&](size_t i) { return lanes.Read<T>(row(i)); };
+      if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, size_t(rows)), {}, key_at))
+        return false;
+      if (started) byte_limit = wider_limit.value_or(byte_limit);
+      if (!ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
+            for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
+          })) {
+        // Arrays that are too narrow become a hash table, for good.
+        if (started) refused_rows_ = 0;
+        return false;
+      }
+    }
     const auto* validity = operand && operand->validity.size()
         ? reinterpret_cast<const uint8_t*>(operand->validity.data()) : nullptr;
     auto* const counters = dense_counts_.size() == 1 ? dense_counts_.front().data() : nullptr;
@@ -1093,7 +1171,8 @@ void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_
 
 void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t words, DenseCarries& carries) {
   // A gap in a sparse domain needs neither counters nor a merge pass.
-  const auto bits = std::span(other.distinct_bits_).subspan(begin, words);
+  const auto from = begin - WordsBefore(other);
+  const auto bits = std::span(other.distinct_bits_).subspan(from, words);
   if (std::ranges::none_of(bits, [](uint64_t word) { return word != 0; })) return;
   const auto index = begin / kDenseBlockWords;
   const auto first = begin * 64;
@@ -1103,7 +1182,7 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
   if (dense_counts_.size() > 1 && target.size() != kBlockKeys) ExpandBlock(index);
   auto* out = target.data() + (dense_counts_.size() == 1 ? first : local);
   const auto& blocks = other.dense_counts_;
-  const auto& source = blocks[blocks.size() == 1 ? 0 : index];
+  const auto& source = blocks[blocks.size() == 1 ? 0 : from / kDenseBlockWords];
   if (blocks.size() > 1 && source.size() != kBlockKeys) {
     auto increment = [&](size_t i) {
       if (++out[i] == 0) carries.emplace_back(first + i, uint64_t{1} << 16);
@@ -1113,7 +1192,7 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
       if (key >= local && key < local + n) increment(key - local);
     return;
   }
-  const auto* in = source.data() + (blocks.size() == 1 ? first : local);
+  const auto* in = source.data() + (blocks.size() == 1 ? from * 64 : local);
   bool carried = false;
   for (size_t i = 0; i < n; ++i) {
     const auto addend = in[i];
@@ -1127,21 +1206,25 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
 }
 
 size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
+  const auto before = WordsBefore(other);
+  const auto end = std::min(begin + count, before + other.distinct_bits_.size());
+  begin = std::max(begin, before);
+  if (begin >= end) return 0;
   if (!dense_counts_.empty()) {
-    for (size_t w = begin; w < begin + count;) {
-      const auto words = std::min(begin + count - w, kDenseBlockWords - w % kDenseBlockWords);
+    for (size_t w = begin; w < end;) {
+      const auto words = std::min(end - w, kDenseBlockWords - w % kDenseBlockWords);
       MergeCountBlock(other, w, words, carries);
       w += words;
     }
-    const auto end = (begin + count) * 64;
-    for (auto it = other.count_carries_.lower_bound(begin * 64);
-         it != other.count_carries_.end() && it->first < end; ++it)
-      carries.emplace_back(it->first, it->second);
+    for (auto it = other.count_carries_.lower_bound((begin - before) * 64);
+         it != other.count_carries_.end() && it->first < (end - before) * 64; ++it)
+      carries.emplace_back(it->first + before * 64, it->second);
   }
   size_t added = 0;
-  for (size_t w = begin; w < begin + count; ++w) {
-    added += std::popcount(other.distinct_bits_[w] & ~distinct_bits_[w]);
-    distinct_bits_[w] |= other.distinct_bits_[w];
+  for (size_t w = begin; w < end; ++w) {
+    const auto word = other.distinct_bits_[w - before];
+    added += std::popcount(word & ~distinct_bits_[w]);
+    distinct_bits_[w] |= word;
   }
   return added;
 }
@@ -1775,6 +1858,96 @@ void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> ro
   }
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+namespace {
+// A string append can copy both operands. A group crossing another boundary also
+// carries the bytes it received at the last one. Account for all of them before
+// changing any state so a refusal can fall back to the parallel merge.
+bool CanMergeOrderedQuantiles(std::span<const GroupContext> groups, std::span<const GroupSlice> slices,
+                              size_t quantiles, uint64_t limit) {
+  WorkingBound bytes(limit);
+  const auto& values = groups.front().state->plan.values;
+  for (size_t c = 0; c < values.size(); ++c) {
+    if (values[c]->op != Op::Collect) continue;
+    uint64_t carried = 0;
+    for (size_t i = 1; i < slices.size(); ++i) {
+      const auto& prev = slices[i - 1];
+      const auto& next = slices[i];
+      const auto& a = *groups[prev.source].state;
+      const auto& b = *groups[next.source].state;
+      if (a.Key(prev.end - 1)[0] != b.Key(next.begin)[0]) {
+        carried = 0;
+        continue;
+      }
+      if (prev.end - prev.begin > 1) carried = 0;
+      const auto& from = a.accumulators()[(prev.end - 1) * values.size() + c];
+      if (from.count) carried += a.aggregate_storage.strings[from.sum].size();
+      if (!carried) continue;
+      bytes.Add(carried);
+      const auto& to = b.accumulators()[next.begin * values.size() + c];
+      const auto& strings = b.aggregate_storage.strings;
+      if (to.count) bytes.Add(strings[to.sum].size());
+      // An all-null partial needs a slot. Allow one per column and boundary
+      // so the merge never relocates the whole string vector under the lock.
+      else if ((strings.capacity() - strings.size()) / quantiles < slices.size() - 1) return false;
+      if (bytes.bytes() >= limit) return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
+                        std::pmr::vector<GroupSlice>& slices) {
+  slices.clear();
+  if (groups.empty()) return true;
+  size_t quantiles = 0;
+  for (const auto& expr : groups.front().state->plan.values) {
+    if (!ExtendedAggregate(*expr)) continue;
+    if (expr->op != Op::Collect || expr->left->type.is_nested() || expr->left->type.has_byte_offsets()) return false;
+    ++quantiles;
+  }
+  for (const auto& group : groups)
+    if (group.state->OrderedKeys().size() != group.state->size()) return false;
+  auto* resource = slices.get_allocator().resource();
+  struct Cursor { size_t source, begin; int64_t key; };
+  std::pmr::vector<Cursor> cursors(resource);
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const auto keys = groups[i].state->OrderedKeys();
+    if (!keys.empty()) cursors.push_back({i, 0, keys.front()});
+  }
+  const auto later = [](const Cursor& a, const Cursor& b) { return a.key > b.key; };
+  std::make_heap(cursors.begin(), cursors.end(), later);
+  while (!cursors.empty()) {
+    if (slices.size() == max_slices) return false;
+    std::pop_heap(cursors.begin(), cursors.end(), later);
+    const auto cursor = cursors.back();
+    cursors.pop_back();
+    const auto keys = groups[cursor.source].state->OrderedKeys();
+    const size_t end = cursors.empty() ? keys.size() :
+        std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
+    slices.push_back({cursor.source, cursor.begin, end});
+    if (end < keys.size()) {
+      cursors.push_back({cursor.source, end, keys[end]});
+      std::push_heap(cursors.begin(), cursors.end(), later);
+    }
+  }
+  if (quantiles && !CanMergeOrderedQuantiles(groups, slices, quantiles, max_copy_bytes)) return false;
+  // Adjacent slices can share exactly their boundary key. Fold left to
+  // right so a key split across three or more contexts is emitted once.
+  for (size_t i = 1; i < slices.size(); ++i) {
+    auto& prev = slices[i - 1];
+    const auto& next = slices[i];
+    auto& a = *groups[prev.source].state;
+    auto& b = *groups[next.source].state;
+    if (a.Key(prev.end - 1)[0] == b.Key(next.begin)[0])
+      b.MergeRow(next.begin, a, --prev.end);
+  }
+  std::erase_if(slices, [](const auto& slice) { return slice.begin == slice.end; });
+  return true;
+}
+#endif
+
 void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_ && other.compact_sums_) {
@@ -2144,14 +2317,13 @@ void NumericPartitions::Finish() {
 }
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
-  static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
   const auto large = [](const auto& e) {
     return e->type.offset_width() == 8 || e->type.is_nested() ||
            (IsDistinctAggregate(e->op) && e->left->type.offset_width() == 8);
   };
-  if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
-  static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
-  return schema;
+  if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large))
+    return MadeOnce([] { return Schema{{{"partial", Type::LargeBinary(), false, {}}}, {}}; });
+  return MadeOnce([] { return Schema{{{"partial", Type::Binary(), false, {}}}, {}}; });
 }
 
 size_t GroupState::SpillExtent() const {

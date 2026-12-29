@@ -1,8 +1,0 @@
-[[build]]
-name = "build-recycle-leases"
-cwd = "$repo"
-argv = ["$cmake", "--build", "$work/page-recycle-native", "--parallel", "2", "--target", "page_recycle_lease_test"]
-[[check]]
-name = "bounded-reuse-and-leases"
-cwd = "$repo"
-argv = ["$ctest", "--test-dir", "$work/page-recycle-native", "--output-on-failure", "--no-tests=error"]

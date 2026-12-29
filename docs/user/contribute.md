@@ -16,8 +16,9 @@ Only collaborators can open pull requests. The
 [contribution policy](https://github.com/kenn-io/quixote/blob/main/CONTRIBUTING.md)
 explains why and how to become one.
 
-AI coding agents wrote most of Quixote, and a maintainer reviews and merges
-their work. The project tests how far agents can take a query engine when every
+AI coding agents wrote most of Quixote. A maintainer decides what is built and
+released, and an agent merges changes that pass every check and an automated
+review. The project tests how far agents can take a query engine when every
 change needs a test and every speed claim needs a measurement.
 
 ## Open problems
@@ -30,9 +31,7 @@ Two main tracks are open right now:
 
 - **SQL speed.** The [SQL frontend](sql.md#query-optimizer) runs all 22 TPC-H
   queries unmodified, but some of them take longer than the hand-written plans.
-  The [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
-  compares the two query by query for release 0.5.0. The largest gaps there are
-  in Q18, Q21, Q07 and Q20.
+  The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare the two query by query.
 - **Scaling past 32 cores.** High-cardinality ClickBench `GROUP BY` queries
   (`Q16` to `Q18`, `Q32` to `Q34`) still leave room to scale.
 

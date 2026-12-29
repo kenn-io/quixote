@@ -291,7 +291,9 @@ than the width of the type gives zero. In SQL a plain number is a `BIGINT`, so `
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
 only a sign, digits and space around them, while a SQL `CAST` accepts and rounds the rest. For a
-decimal, both round the digits beyond its scale. A floating-point number
+decimal, both round the digits beyond its scale. For a floating-point number,
+`cast()` reads `0x10` as 16 and fails for a number beyond the range, such as `1e400`.
+A SQL `CAST` fails for `0x10` and gives infinity for `1e400`. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
@@ -874,7 +876,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
-| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, because Quixote does not wait until the disk has all of it. |
+| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, and the one that it replaced is gone then, because Quixote does not wait until the disk has all of it. If that matters, sync the file and its folder after the write, in Python with `os.fsync`, or on macOS with `fcntl.F_FULLFSYNC`. |
 
 ## Disk spilling
 

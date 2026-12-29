@@ -5,6 +5,7 @@
 #include "parquet/write.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
@@ -67,6 +68,29 @@ using namespace quixote::detail;
 using namespace quixote::detail::parquet_write;
 
 namespace {
+// A Parquet file has whole days in 32 bits. A DATE64 from outside can have a time of day, or a day far away.
+void DatesThatDoNotFit() {
+  const auto dir = MakeTestDirectory("quixote-write-publish");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  constexpr int64_t kDay = 86'400'000;
+  const Schema schema{{{"d", Type::Date64(), true, {}}}, {}};
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  const auto path = dir / "dates.parquet";
+  const auto write = [&](const std::vector<Cell>& days) { WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {days})})), path.string(), {.overwrite = true}); };
+  for (const auto& [wrong, message] : {std::pair{int64_t{-1}, "midnight"}, {kDay + 1, "midnight"}, {(int64_t{1} << 31) * kDay, "overflow"}, {((int64_t{-1} << 31) - 1) * kDay, "overflow"}}) {
+    std::ofstream(path) << "original";
+    std::string error;
+    try { write({0, {}, wrong}); }
+    catch (const EngineError& e) { if (e.code() == ErrorCode::Invalid) error = e.what(); }
+    std::ifstream in(path);
+    std::string line;
+    std::getline(in, line);
+    CHECK(error.find(message) != error.npos && line == "original" && std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+  }
+  write({0, {}, -kDay, INT32_MAX * kDay, INT32_MIN * kDay});
+  CHECK(Values(ScanParquet(session, path.string()).Collect()) == (std::vector<Cell>{0, {}, -1, INT32_MAX, INT32_MIN}));
+}
+
 // After its three rows, the LIMIT needs no more from the source, but the read that has begun can still fail. The new
 // file must wait for it: a statement that reports an error has not replaced the old one.
 void WaitsForAReadAfterALimit() {
@@ -242,6 +266,18 @@ void OnlyForTheOwner() {
 #endif
 }
 
+// A link into a folder that this user may not enter. Only the link is replaced.
+void ALinkIntoAPrivateFolder() {
+  if (::geteuid() == 0) return;  // Nobody keeps that user out.
+  const Files files, other;
+  other.Write(1, false);
+  std::filesystem::create_symlink(other.path, files.path);
+  CHECK(::chmod(other.dir.c_str(), 0) == 0);
+  const auto error = files.Error(2, true);
+  CHECK(::chmod(other.dir.c_str(), 0700) == 0 && error.empty());
+  CHECK(files.Mode() == 0600 && files.Holds(2) && other.Holds(1));
+}
+
 void WithoutHardLinks() {
   const Files files;
   link_fails = EPERM;
@@ -260,11 +296,13 @@ void WithoutHardLinks() {
 }  // namespace
 
 int main() {
-  WaitsForAReadAfterALimit();
+  RUN(DatesThatDoNotFit());
+  RUN(WaitsForAReadAfterALimit());
 #if !defined(_WIN32)
-  Permissions();
-  Groups();
-  OnlyForTheOwner();
-  WithoutHardLinks();
+  RUN(Permissions());
+  RUN(Groups());
+  RUN(OnlyForTheOwner());
+  RUN(ALinkIntoAPrivateFolder());
+  RUN(WithoutHardLinks());
 #endif
 }

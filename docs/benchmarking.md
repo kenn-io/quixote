@@ -58,12 +58,44 @@ the causes apart:
 
 We measure DuckDB, ClickHouse, chDB, DataFusion and Polars beside Quixote. Before a set of
 measurements we choose a day. Every engine runs in the newest stable release that was out by
-then, and no version changes until the set is complete. Quixote runs twice: the last release
-and one commit of `main`, so you can read before and after.
+then, and no version changes until the set is complete. A development build of DuckDB's next
+release has rows of its own beside the release, marked as what it is: many of its changes concern
+what we measure. Quixote runs twice: the last release and one commit of `main`, so you can read
+before and after.
 
-We use the Python packages, because that is what most people install. ClickHouse runs as
+We use the Python packages, because that is what most people install. That is the rule for Quixote,
+too: a set measures the wheels as our workflow builds them for PyPI, and no build of our own.
+In the set of December 2026 only the laptop does that, and the page says how far our build on the other machines was from the
+wheel.
+ClickHouse runs as
 `clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
 queries written by hand. Quixote's own hand-written plans for TPC-H have a separate row.
+
+### How each engine is built
+
+A package has to run on many processors. Some projects build it for older ones and choose faster code when the program runs, and
+others ask for a newer processor. We read the build files of December 2026 and looked at the instructions in the x86-64 packages
+that we measure:
+
+| Engine | Built for | Chosen when it runs |
+| --- | --- | --- |
+| Quixote | any x86-64 processor | AVX2 in its own inner loops |
+| DuckDB 2.0.1 and its development build | AVX2 (`x86-64-v3`) | |
+| ClickHouse 26.12.9 | AVX2 (`x86-64-v3`) | AVX-512 in some functions |
+| chDB 4.6.0 | AVX2 | AVX-512 in some functions |
+| Polars 2.2.0 | AVX2 | AVX-512 in some functions |
+| DataFusion 56.0.0 | any x86-64 processor | AVX2 and AVX-512 in a few libraries that it uses |
+
+On a Mac with Apple Silicon, DuckDB is built for the M1.
+
+We also built two of them ourselves for the processor of our server. DuckDB's development version was within 1% of its package.
+DataFusion took 4 to 6% less time, which changes no engine's place in a table.
+[Both comparisons](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-28-engine-builds).
+
+In the set of December 2026 the laptop has the package of Quixote. The other times are from builds of our own: GCC 15.2 with `-O2 -DNDEBUG`.
+The package on PyPI has GCC 14.2 with
+`-O3 -DNDEBUG` on Linux, and Apple clang 17 with `-O3 -DNDEBUG` on a Mac. On our server the two are within 3% of each other in total, in warm sessions
+at 64 threads.
 
 ### Settings
 
@@ -90,7 +122,7 @@ DataFusion's own clients and compare. If our script is more than 5% slower, or m
 faster, we find out why before we publish. If we know the cause and it is not our script, the
 page shows both numbers and the cause. That is the case for DataFusion: its client and its
 Python package contain different versions of a memory allocator. `clickhouse-local` is
-ClickHouse's own client, and Polars has none.
+ClickHouse's own client. Polars has none, and we compare no client with a development build.
 
 ## Files
 
@@ -208,8 +240,9 @@ DuckDB writes a reference answer for every query. Each engine must match it, dec
 and floating-point numbers within 0.001%. In a first run we check the answer that was timed.
 In a warm session we check the one of the untimed run. A wrong answer is a failure.
 
-If an engine cannot run a query, we record the query and the error and go on. The table shows
-the failure and gives that engine no total.
+If an engine cannot run a query, we record the query and the error and go on with its next one. The
+table shows the failure and the times of the other queries, and gives that engine no total. To compare it
+with the others, the table per query has a second total, over the queries that every engine ran.
 
 ## From a run to the page
 
@@ -258,5 +291,5 @@ followed a reader's advice, and [withdrew the numbers](https://github.com/kenn-i
 
 ## Run it yourself
 
-[`benchmarks/README.md`](../benchmarks/README.md) has the commands to make the files, run one
-engine or all of them, and compare your numbers with ours.
+[Repeat our measurements](../benchmarks/README.md#repeat-our-measurements) has the commands, from
+an empty directory to a comparison of your numbers with ours. We have followed them ourselves in a new clone.

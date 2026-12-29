@@ -43,7 +43,7 @@ void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_
   size_t present = valid ? 0 : count;
   if (valid) ForValid(valid, index, count, [&](size_t, size_t, uint64_t mask) { present += std::popcount(mask); });
   if (present > (INT32_MAX - std::min<size_t>(before, INT32_MAX)) / lane)
-    throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
+    PageTooLarge();
   words.resize(before + present * lane);
   auto* to = words.data() + before;
   const auto append = [&]<class T>(T, const auto& convert) {
@@ -131,7 +131,7 @@ std::pair<Int128, Int128> WordBounds(Type type, std::span<const std::byte> words
 namespace {
 void AppendBytes(std::string_view value, Bytes& out) {
   if (value.size() + 4 > size_t(INT32_MAX) - out.size())
-    throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
+    PageTooLarge();
   const uint32_t size = value.size();
   for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(std::byte(size >> shift));
   auto bytes = std::as_bytes(std::span(value));
@@ -249,7 +249,7 @@ ValueEncoding EncodePageValues(Type type, const PageValues& values, bool first_p
     prefixes.reserve(values.size());
     for (auto v : values.texts) {
       if (v.size() + 4 > size_t(INT32_MAX) - plain_size)
-        throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
+        PageTooLarge();
       plain_size += 4 + v.size();
       lengths.push_back(v.size());
       const auto prefix = std::mismatch(v.begin(), v.end(), previous.begin(), previous.end()).first - v.begin();

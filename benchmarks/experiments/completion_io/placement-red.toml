@@ -1,7 +1,0 @@
-[[check]]
-name = "placement-replacement-required"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-sync", "pytest", "-q",
-  "tests/tools/test_experiment.py::test_variant_replaces_and_replays_a_launcher_argument"]
-expect_nonzero = true
-stdout_contains = "replacement is not an argv element: wide"

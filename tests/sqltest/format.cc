@@ -101,6 +101,13 @@ Lines AlignRows(const std::vector<Row>& rows) {
   return out;
 }
 
+std::size_t Number(std::string_view text) {
+  std::size_t number = 0;
+  const auto* const end = text.data() + text.size();
+  const auto [rest, error] = std::from_chars(text.data(), end, number);
+  return error == std::errc{} && rest == end ? number : 0;
+}
+
 bool OrdersRows(std::string_view sql) {
   int depth = 0;
   std::string word, previous;
@@ -141,6 +148,8 @@ Lines Words(const std::string& line, std::size_t number) {
   }
 }
 
+constexpr const char* kNoQuery = "a query with its answer has to follow `answers with`";
+
 class Parser {
  public:
   explicit Parser(const Lines& lines) : lines_(lines) {}
@@ -148,12 +157,14 @@ class Parser {
   // Up to the end of the file, or of the loop that begins on line `loop`.
   void Records(std::vector<Record>& out, std::size_t loop = 0) {
     std::string differs;
+    std::size_t limit = 0;
     std::size_t comment = 0;  // The first line of the comment right above.
     while (at_ < lines_.size()) {
       const auto& text = lines_[at_++];
       line_ = at_;
       if (text.empty()) {
         if (!differs.empty()) Fail("a statement or a query has to follow `skipif`");
+        if (limit) Fail(kNoQuery);
         comment = 0;
         continue;
       }
@@ -163,12 +174,20 @@ class Parser {
       const auto word = words.empty() ? "" : words[0];
       if (word == "skipif") {
         if (words != Lines{"skipif", "duckdb"}) Fail("only `skipif duckdb` is known. It says that DuckDB gives another answer");
-        for (auto i = comment; i < line_; ++i) differs += (differs.empty() ? "" : " ") + lines_[i - 1].substr(std::min(lines_[i - 1].size(), std::size_t{2}));
+        for (auto i = comment; i < line_; ++i)
+          if (lines_[i - 1][0] == '#') differs += (differs.empty() ? "" : " ") + lines_[i - 1].substr(std::min(lines_[i - 1].size(), std::size_t{2}));
         if (differs.empty()) Fail("say why DuckDB differs, in a comment on the line above");
+        continue;
+      }
+      if (word == "answers") {
+        if (limit) Fail("the query already has a line `answers with`");
+        if (words.size() != 4 || words[1] != "with" || words[3] != "KiB" || !(limit = Number(words[2])))
+          Fail("write it like this, with a whole number: `answers with 160 KiB`");
         continue;
       }
       if (word == "endloop" || word == "foreach") {
         if (!differs.empty()) Fail("a statement or a query has to follow `skipif`");
+        if (limit) Fail(kNoQuery);
         if (word == "foreach") Loop(words, out);
         else if (words.size() != 1) Fail("`endloop` stands alone");
         else if (loop) return;
@@ -178,6 +197,8 @@ class Parser {
       }
       Record record;
       record.first = std::exchange(comment, 0), record.line = line_, record.duckdb_differs = std::exchange(differs, {});
+      record.limit = std::exchange(limit, 0);
+      if (record.limit && (word != "query" || words.back() == "same")) Fail(kNoQuery);
       if (word == "statement") Statement(words, record);
       else if (word == "query") Query(words, record);
       else Fail("a test begins with `statement` or `query`, and not with `" + word + "`. An empty line ends a test, so SQL cannot have one");
@@ -188,6 +209,7 @@ class Parser {
     }
     if (loop) throw FormatError(loop, "this loop has no `endloop`");
     if (!differs.empty()) Fail("a statement or a query has to follow `skipif`");
+    if (limit) Fail(kNoQuery);
   }
 
  private:
