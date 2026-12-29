@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/parquet/scan.cc" = "2a53213bad6788ee837ed122f7ee8b997ac77e5b1fb5e847113ec97bec37c44f"
-"$repo/benchmarks/experiments/bounded_chunk/io-placement.patch" = "3fd9e6f0c624be716ebe0e1677eca262168f71a0449fc01cf4ebb461dcd44b68"
-
-[[build]]
-name = "route-optional-chunk-reads-to-io"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/bounded_chunk/io-placement.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

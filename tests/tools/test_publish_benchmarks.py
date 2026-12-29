@@ -19,15 +19,15 @@ import draw_benchmarks as draw
 import publish_benchmarks as publish
 from benchmarks import whole_set
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name
-from benchmarks.engines import CONFIGURATIONS
+from benchmarks.engines import CONFIGURATIONS, has_client
 
-CACHED, OPENED, RELEASE = "duckdb-metadata-cache", "quixote-sql-open", "quixote-sql-open@0.5.1"
+CACHED, NEXT, OPENED, RELEASE = "duckdb-metadata-cache", "duckdb-dev-metadata-cache", "quixote-sql-open", "quixote-sql-open@0.5.1"
 WARM, FIRST = "tpch-100/epyc-7763/warm-session", "tpch-100/epyc-7763/first-run"
 MAIN, BASELINE = "a" * 40, "b" * 40  # The commits of the two checkouts.
 HOST = {"platform": "Linux-7", "machine": "x86_64", "cpu_model": "AMD EPYC 7763 64-Core Processor", "visible_cpus": 256}
 SMALL = whole_set.Machine("epyc-7763", "AMD EPYC 7763", (64, 8), ("tpch-100", "clickbench"), 0.5)
 # Milliseconds of every query in a warm session at 64 threads.
-TIMES = {"duckdb": 200.0, CACHED: 150.0, OPENED: 100.0, "quixote": 90.0}
+TIMES = {"duckdb": 200.0, CACHED: 150.0, "duckdb-dev": 210.0, NEXT: 160.0, OPENED: 100.0, "quixote": 90.0}
 
 
 def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]], *, clickbench: bool = False, clients: dict | None = None,
@@ -47,7 +47,7 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
                     **({"register_ms": [ms / 10 for ms in samples]} if condition == FIRST_RUN else {})}
                    for n in (range(43) if clickbench else range(1, 23))]
         # Real results differ in every time. These differ in where they are.
-        raw = json.dumps({**named, "written_to": "/".join(directory.parts[-4:]), "engine": engine, "version": version, "threads": threads, "runs": timed_runs, "queries": queries,
+        raw = json.dumps({**named, "written_to": "/".join(directory.parts[-4:]), "engine": engine, "version": CONFIGURATIONS[engine].version or version if engine in CONFIGURATIONS else version, "threads": threads, "runs": timed_runs, "queries": queries,
                           "total_median_ms": len(queries) * middle,
                           "settings": {"options": CONFIGURATIONS[engine].options if engine in CONFIGURATIONS and options is None else options}}).encode()
         name = result_name(engine, threads, condition) if condition else f"{engine}-{threads}t.json"
@@ -59,7 +59,7 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
                            {"cpus": cpus, "other_cpu_s": other_cpus * 10, "wall_s": 10.0})})
     checks = {engine: {"ok": True, "version": "1.0", "threads": 64, "script_ms": 3300.0, "client_ms": 3000.0,
                        **({"explained": "Its client has another allocator."} if engine.startswith("datafusion") else {})}
-              for engine, _ in runs if engine.startswith(("duckdb", "datafusion")) and condition == WARM_SESSION}
+              for engine, _ in runs if has_client(engine) and condition == WARM_SESSION}
     reads = {engine: {"threads": 64, "most_footers": {"count": 2 if engine == "duckdb" else 1, "query": "Q21", "file": "x"}}
              for engine, _ in runs if engine.startswith(("duckdb", "quixote"))}
     suite = {**named, "source": {"commit": commit, "dirty": False}, "host": HOST, "dataset_sha256": "a" * 64, "manifest_sha256": "1" * 64,
@@ -140,12 +140,42 @@ def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data
 | Quixote plans 0.5.1 | v1 | 2.20 s | 13.20 s |
 | DuckDB 1.0 | v1 | 3.33 s | 20.00 s |
 | DuckDB 1.0 | v2 | 2.00 s | 12.00 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 3.56 s | 21.33 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 2.13 s | 12.80 s |
 | ClickHouse local 1.0 | v1 | 2.67 s | 16.00 s |
 | chDB 1.0 | v1 | 2.67 s | 16.00 s |
 | DataFusion 1.0 | v1 | 2.67 s | 16.00 s |
 | Polars plans 1.0 | v1 | 2.67 s | 16.00 s |
 
 No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
+
+
+def test_a_page_can_show_one_version_of_quixote(data: Path):
+    for suite in (data / "set").glob("*/*/release-round-*"):
+        shutil.move(suite, data / "before" / suite.relative_to(data / "set"))
+    # The third round is from a later commit, which a control found to be as fast.
+    later = "c" * 40
+    change(round_of(data, part="main", number=3), lambda suite: suite["source"].update(commit=later))
+    toml = (data / "published.toml").read_text().replace('release = "0.5.1"\n', "")
+    (data / "published.toml").write_text(toml)
+    with pytest.raises(ValueError, match=f"ran from {later}"):
+        publish.collect(data)
+    (data / "published.toml").write_text(f'also = ["{later}"]\n' + toml)
+    summary = publish.collect(data)
+    table = publish.render(f"threads {WARM}", summary)
+    assert "| Quixote SQL main (aaaaaaaa) | v1 | 2.22 s | 13.33 s |\n| Quixote plans main (aaaaaaaa) | v1 | 2.00 s | 12.00 s |" in table
+    assert "0.5.1" not in table + publish.render(f"settings {WARM}/v1 64", summary) + publish.render("reads tpch-100", summary)
+    assert [commit[2:10] for commit in publish.render("commit", summary).split(" and ")] == ["aaaaaaaa", "cccccccc"]
+
+
+def test_the_released_version_does_not_pass_for_the_development_build(data: Path):
+    for threads in (64, 8):
+        path = round_of(data, number=2) / result_name(NEXT, threads, WARM_SESSION)
+        raw = json.dumps({**json.loads(path.read_text()), "version": "2.0.1"}).encode()
+        path.write_bytes(raw)
+        change(path.parent, lambda suite: [run.update(sha256=hashlib.sha256(raw).hexdigest()) for run in suite["runs"] if run["result"] == path.name])
+    with pytest.raises(ValueError, match=f"{NEXT} 2.0.1 ran with other settings than benchmarks/engines.py has, or in another version"):
+        publish.collect(data)
 
 
 def test_a_table_names_the_queries_at_which_another_engine_is_faster(data: Path):
@@ -157,6 +187,7 @@ def test_a_table_names_the_queries_at_which_another_engine_is_faster(data: Path)
     assert publish.render(f"fastest {WARM} 64", summary).splitlines()[2:] == [
         "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |", "| Quixote SQL | 20, all others | 0 |",
         f"| DuckDB | 0 | 21: {duckdb} |", "| Polars plans | 2: Q02, Q17 | 0 |", "| chDB | 0 | 1: Q14 |"]
+    assert [publish.render(f"wins {WARM}/{files} 64 {engine}", summary) for files, engine in (("v1", "polars"), ("v2", "polars"), ("v2", CACHED))] == ["2", "0", "21"]
     with pytest.raises(ValueError, match="no result for acero"):
         publish.render(f"fastest {WARM} 64 acero", summary)
 
@@ -212,7 +243,7 @@ def test_other_markers(data: Path):
     assert "| DuckDB, default settings | 2 (Q21) | 2 (Q21) |" in reads and "| DuckDB, parquet_metadata_cache = true | 1 | 1 |" in reads
     assert publish.render("sources", summary) == f"- [`set`]({publish.BRANCH}/set)\n- [Review of the settings]({publish.BRANCH.replace('tree', 'blob')}/review.md)"
     # DuckDB is the only engine here that takes another time with the other files. All have a column in both tables.
-    for files, row in (("v1", "| Q00 | 101 ms | 111 ms | 152 ms | 121 ms | 121 ms | 121 ms |"), ("v2", "| Q00 | 101 ms | 111 ms | 91 ms | 121 ms | 121 ms | 121 ms |")):
+    for files, row in (("v1", "| Q00 | 101 ms | 111 ms | 152 ms | 162 ms | 121 ms | 121 ms | 121 ms |"), ("v2", "| Q00 | 101 ms | 111 ms | 91 ms | 97 ms | 121 ms | 121 ms | 121 ms |")):
         queries = publish.render(f"queries clickbench/epyc-7763/warm-session/{files} 64", summary)
         assert row in queries and f"`{files}` files" in queries, queries
     for wrong in (f"threads {WARM.replace('100', '10')}", "guess", f"_rows {WARM}", f"peak {table} 64 {CACHED}", f"time {table} 4 {CACHED}"):
@@ -231,6 +262,11 @@ def test_small_differences_are_equal_in_both_directions(ours, theirs, expected):
     engines = {name: {"threads": {"64": {"rounds_s": rounds, "total_s": sum(rounds) / len(rounds)}}} for name, rounds in (("a", ours), ("b", theirs))}
     summary = {"tables": {"t": {"engines": engines}}}
     assert (publish.render("ratio t 64 a b", summary), publish.render("ratio t 64 b a", summary)) == expected
+    if expected[0] == "about as long as":
+        with pytest.raises(ValueError, match="use the marker `ratio`"):
+            publish.render("factor t 64 a b", summary)
+    else:
+        assert publish.render("factor t 64 a b", summary) == expected[0].split()[0]
 
 
 def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
@@ -244,11 +280,49 @@ def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
     lacking = str(error.value).splitlines()[1:]
     assert sorted(lacking) == sorted([
         *(f"epyc-7763: clickbench v2 first-run: {engine} at 64 threads has 2 of 3 rounds"
-          for engine in (CACHED, "clickhouse-local", "chdb", "datafusion-pushdown", "duckdb")),
+          for engine in (CACHED, NEXT, "clickhouse-local", "chdb", "datafusion-pushdown", "duckdb")),
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 64 threads has 2 of 3 rounds" for engine in (OPENED, "quixote", "quixote-sql")),
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 8 threads has 1 of 2 rounds" for engine in (OPENED, "quixote")),
         # DuckDB has another round of its client on ClickBench. Polars has three rounds at 8 threads, as rounds that disagree need.
     ])
+
+
+def test_short_rounds_agree_by_their_measured_times(data: Path):
+    # 4.95% apart. In whole milliseconds it would be 5.2%, and the page would ask for a round that whole_set.py does not measure.
+    for number, total_ms in enumerate((231.495, 242.954, 238.298), 1):
+        directory = round_of(data, number=number)
+        path = directory / result_name("polars", 64, WARM_SESSION)
+        report = json.loads(path.read_text())
+        for query in report["queries"]:
+            query.update(median_ms=total_ms / 22, samples_ms=[total_ms / 22] * 3)
+        path.write_text(json.dumps({**report, "total_median_ms": total_ms}))
+        change(directory, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    assert publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] == 0.238
+
+
+@pytest.mark.parametrize("name", ["DuckDB", "DuckDB development build"])
+def test_the_name_of_an_engine_ends_before_the_files_of_its_bar(name: str):
+    drawn = draw.totals("Title", "Subtitle", "Footer", [("Machine", [(name, "v1", 2.0), (name, "v2", 1.0)])], "light")
+    place = lambda text: float(re.search(rf'<text x="([\d.]+)"[^>]*>{text}</text>', drawn)[1])
+    # A letter of this font is about half as wide as it is high. The files are written up to their place, and the bar begins after it.
+    assert place(name) + 0.52 * 12 * len(name) < place("v1") - 14 < float(re.search(r'<path d="M([\d.]+)', drawn.split(">v1<")[1])[1])
+
+
+def test_an_engine_can_be_left_out_of_the_tables_and_still_has_to_be_complete(data: Path):
+    toml = (data / "published.toml").read_text()
+    (data / "published.toml").write_text('not_in_tables = ["chdb"]\n' + toml)
+    # So that it would win a query, if it counted.
+    summary = publish.collect(data)
+    for table in summary["tables"].values():
+        table["engines"]["chdb"]["threads"]["64"]["queries_ms"]["Q03"] = 0.1
+    summary["charts"] = [{"name": kind, "kind": kind, "title": "TPC-H", "at": [[WARM, 64]]} for kind in ("totals", "scaling")]
+    pages = [publish.render(call, summary) for call in (f"threads {WARM}", f"fastest {WARM} 64", f"queries {WARM}/v1 64", f"settings {WARM}/v1 64", "clients")]
+    assert not [text for text in (*pages, *publish.charts_of(summary).values()) if "chDB" in text]
+    # A sentence can still have its time.
+    assert publish.render(f"time {WARM}/v1 64 chdb", summary) == "2.67 s"
+    shutil.rmtree(round_of(data, number=2))
+    with pytest.raises(ValueError, match="chdb at 64 threads has 2 of 3 rounds"):
+        publish.collect(data)
 
 
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
@@ -445,12 +519,12 @@ def test_the_other_queries_of_an_engine_that_fails_at_one_have_times(data: Path)
     describe(data, extra=FAILURE)
     summary, place = publish.collect(data), "clickbench/epyc-7763/warm-session"
     table = publish.render(f"queries {place}/v1 64", summary).splitlines()
-    assert "| Query | Quixote SQL | Quixote SQL 0.5.1 | DuckDB | ClickHouse local | chDB | DataFusion |" in table
-    assert "| Q31 | 101 ms | 111 ms | 152 ms | 121 ms | 121 ms | 121 ms |" in table
-    assert "| Q32 | 101 ms | failed: out of memory | 152 ms | 121 ms | 121 ms | 121 ms |" in table
+    assert "| Query | Quixote SQL | Quixote SQL 0.5.1 | DuckDB | DuckDB development build | ClickHouse local | chDB | DataFusion |" in table
+    assert "| Q31 | 101 ms | 111 ms | 152 ms | 162 ms | 121 ms | 121 ms | 121 ms |" in table
+    assert "| Q32 | 101 ms | failed: out of memory | 152 ms | 162 ms | 121 ms | 121 ms | 121 ms |" in table
     # 43 queries, and 42 that every engine ran.
-    assert "| **Total** | 4.34 s | none | 6.51 s | 5.21 s | 5.21 s | 5.21 s |" in table
-    assert "| **Total without Q32** | 4.24 s | 4.67 s | 6.36 s | 5.09 s | 5.09 s | 5.09 s |" in table
+    assert "| **Total** | 4.34 s | none | 6.51 s | 6.95 s | 5.21 s | 5.21 s | 5.21 s |" in table
+    assert "| **Total without Q32** | 4.24 s | 4.67 s | 6.36 s | 6.79 s | 5.09 s | 5.09 s | 5.09 s |" in table
     assert table[-1].startswith("Quixote SQL 0.5.1 fails at Q32 on AMD EPYC 7763 with 64 threads (files v1): ")
     assert "| Quixote SQL 0.5.1 | v1 | failed: out of memory | failed: out of memory |" in publish.render(f"threads {place}", summary)
     # It can be the fastest at a query that it ran, and somebody else has to be at Q32.
@@ -737,7 +811,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     describe(data, "old", extra='older = "older.json"\n')
     text = (data / "published.toml").read_text()
     chdb = lambda: publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["chdb"]["threads"]["64"]["rounds_s"]
-    assert sorted(chdb()) == [2.64, 2.662, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.662, 2.6664, 2.6928]
     report = data / "old" / "chdb-64t.json"
     report.write_text(report.read_text() + " ")
     with pytest.raises(ValueError, match="does not say whether"):
@@ -754,7 +828,7 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     entries = json.loads((data / "older.json").read_text())
     next(e for e in entries["results"] if "polars" in e["file"]).pop("set_aside")
     (data / "older.json").write_text(json.dumps(entries))
-    assert sorted(chdb()) == [2.64, 2.666, 2.693]
+    assert sorted(chdb()) == [2.64, 2.6664, 2.6928]
     # Nor does what the suite recorded beside it.
     assert "chdb" not in publish.collect(data)["reads"]["tpch-100/warm-session"]
 
@@ -797,7 +871,7 @@ def test_pages_are_written_from_the_summary_and_checked(data: Path, tmp_path: Pa
     text = page.read_text()
     assert f"It takes <!-- benchmarks: {call} -->3.33 s<!-- /benchmarks -->.\n" in text
     assert "-->\n\n**Warm session**, TPC-H SF 100, `v1` files, AMD EPYC 7763." in text
-    assert "\n| Query | Quixote SQL | Quixote SQL 0.5.1 | Quixote plans | Quixote plans 0.5.1 | DuckDB | ClickHouse local | chDB | DataFusion | Polars plans |" in text
+    assert "\n| Query | Quixote SQL | Quixote SQL 0.5.1 | Quixote plans | Quixote plans 0.5.1 | DuckDB | DuckDB development build | ClickHouse local | chDB | DataFusion | Polars plans |" in text
     assert text.endswith("\n\n<!-- /benchmarks -->\nEnd.\n")
     assert publish.update([page], summary, write=False) == []
 
@@ -844,10 +918,92 @@ def test_charts_show_every_engine_and_file_set_of_the_summary(data: Path):
     assert "AMD EPYC 7763, 64 threads" in totals
     rows = [text for text in totals if text in ("DuckDB", "Polars plans", "v1", "v2") or text.startswith(("Quixote SQL", "3.33", "2.00", "2.22", "2.44"))]
     assert rows == ["Quixote SQL", "v1", "2.22 s", "Quixote SQL 0.5.1", "v1", "2.44 s", "v1", "2.00 s", "v1",
-                    "DuckDB", "v1", "3.33 s", "v2", "2.00 s", "v1", "v1", "v1", "Polars plans", "v1"]
-    (long, short), (ours, released) = _bars(charts["totals-light.svg"], "DuckDB"), _bars(charts["totals-light.svg"], "Quixote SQL")
-    assert [short / long, ours / long, released / long] == pytest.approx([0.6, 2.222 / 3.333, 2.444 / 3.333], abs=0.002)
+                    "DuckDB", "v1", "3.33 s", "v2", "2.00 s", "v1", "v2", "v1", "v1", "v1", "Polars plans", "v1"]
+    (long, short, coming, _), (ours, released) = _bars(charts["totals-light.svg"], "DuckDB"), _bars(charts["totals-light.svg"], "Quixote SQL")
+    assert [short / long, coming / long, ours / long, released / long] == pytest.approx([0.6, 160 / 150, 2.222 / 3.333, 2.444 / 3.333], abs=0.002)
     assert {"DuckDB (v1)", "DuckDB (v2)", "Quixote SQL (v1)", "Q01", "Q22"} <= set(_texts(charts["queries-light.svg"]))
+
+
+def test_an_overview_has_the_suites_beside_each_other(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "overview"
+kind = "overview"
+title = "Total time"
+subtitle = "Every query has run once before"
+engines = ["quixote-sql-open", "polars", "{CACHED}"]
+at = [["{WARM}", 64], ["{WARM.replace("tpch-100", "clickbench")}", 64]]
+""")
+    drawn = publish.charts_of(publish.collect(data))["overview-light.svg"]
+    texts = _texts(drawn)
+    assert {"Total time", "Every query has run once before", "TPC-H SF 100, 22 queries", "ClickBench, 43 queries"} <= set(texts)
+    # Polars does not run ClickBench. Nobody should take a missing bar for a very short one.
+    assert texts.count("not measured") == 1 and "chDB" not in texts
+    # DuckDB takes 3.33 and 2.00 s on TPC-H and 6.51 and 3.91 s on ClickBench, and it is the slowest here. So its bars are the longest in both.
+    (tpch, tpch_v2, clickbench, clickbench_v2) = _bars(drawn, "DuckDB")
+    assert (tpch, tpch_v2 / tpch, clickbench_v2 / clickbench) == pytest.approx((clickbench, 0.6, 0.6), abs=0.01)
+    assert ["3.3 s", "2.0 s", "6.5 s", "3.9 s"] == [text for text in texts if text in ("3.3 s", "2.0 s", "6.5 s", "3.9 s")]
+
+
+@pytest.mark.parametrize(("files", "winner", "saved"), [("v1", "ClickHouse local", "20% less time"), ("v2", "DuckDB", "25% less time")])
+def test_a_chart_of_two_engines_has_the_bar_on_the_side_of_the_faster_one(data: Path, files: str, winner: str, saved: str):
+    describe(data, extra=f"""
+[[chart]]
+name = "two"
+kind = "against"
+title = "Who is faster"
+subtitle = "Of two engines"
+engines = ["{CACHED}", "clickhouse-local"]
+files = "{files}"
+at = [["{WARM}", 8], ["{WARM}", 64]]
+""")
+    summary = publish.collect(data)
+    drawn = publish.charts_of(summary)["two-dark.svg"]
+    texts = _texts(drawn)
+    assert {"DuckDB is faster", "ClickHouse local is faster", "Server, 8 threads", "Server, 64 threads"} <= set(texts) and texts.count(saved) == 2
+    bars = [node for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("fill")]
+    assert [node.get("fill") for node in bars] == [draw.COLORS[winner]["dark"]] * 2
+    # The first number is where a bar begins, in the middle, and the second where it ends.
+    begin, end = map(float, re.match(r"M([\d.]+) [\d.]+H([\d.]+)", bars[0].get("d")).groups())
+    assert (end > begin) == (winner == "DuckDB")
+    # 4% apart, and so are the rounds of one of them.
+    engines = summary["tables"][f"{WARM}/{files}"]["engines"]
+    engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
+    engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+        publish.charts_of(summary)
+
+
+def test_a_chart_names_the_next_fastest_engine_of_each_cell(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "next"
+kind = "runner_up"
+title = "Quixote and the next fastest engine"
+subtitle = "Total time"
+ours = "{OPENED}"
+at = [["{WARM}", 64], ["{WARM}", 8]]
+""")
+    summary = publish.collect(data)
+    # DuckDB takes 2.00 s with the v2 files, and Quixote 2.22 s.
+    with pytest.raises(ValueError, match=f"{CACHED} is not behind {OPENED} in {WARM}/v2 at 64 threads"):
+        publish.charts_of(summary)
+    for files in ("v1", "v2"):
+        for cell in summary["tables"][f"{WARM}/{files}"]["engines"][OPENED]["threads"].values():
+            cell["total_s"] /= 2
+    # Our own plans are faster than these 2.67 s, and they are no other engine.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] = 2.4
+    drawn = publish.charts_of(summary)["next-light.svg"]
+    texts = _texts(drawn)
+    assert {"Server, 64 threads", "Server, 8 threads", "TPC-H SF 100", "V1 files", "V2 files"} <= set(texts)
+    assert {"1.1 s, Polars plans 2.4 s", "1.1 s, DuckDB 2.0 s", "\u221254%", "\u221244%"} <= set(texts)
+    faint = [node.get("d") for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("opacity") == "0.3"]
+    ours = _bars(drawn, "Quixote SQL")
+    assert len(faint) == len(ours) == 4 and [length / 186 for length in ours[:2]] == pytest.approx([1.111 / 2.4, 1.111 / 2.0], abs=0.01)
+    # A lead of 4% that the rounds show too is none.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"].update(total_s=1.155, rounds_s=[1.13, 1.18])
+    with pytest.raises(ValueError, match=f"polars is not behind {OPENED} in {WARM}/v1 at 64 threads"):
+        publish.charts_of(summary)
 
 
 def test_a_release_of_quixote_is_paler_than_main(data: Path):
@@ -917,7 +1073,7 @@ def test_single_results_are_checked_before_a_set_is_complete(data: Path, monkeyp
 
 
 def test_the_documentation_build_checks_the_pages_without_pyarrow():
-    code = "import sys; sys.modules['pyarrow'] = None; sys.path.insert(0, 'scripts'); import publish_benchmarks as p; print(*sorted(p.WITH_CLIENT))"
+    code = "import sys; sys.modules['pyarrow'] = None; sys.path.insert(0, 'scripts'); import publish_benchmarks as p; print(*sorted({c.engine for name, c in p.CONFIGURATIONS.items() if p.has_client(name)}))"
     done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     from benchmarks import bench_client

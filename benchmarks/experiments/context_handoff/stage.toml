@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "d2cee96398250177a566eae0b1e58fe3bfd5c6e14d20026a62491b1fd103a386"
-"$source/src/pipeline.cc" = "9970817c132c6252d4a02e837962f66c19797e51d2d6504cb92a776d974fe852"
-
-[[build]]
-name = "phase-observer"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/context_handoff/stage.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

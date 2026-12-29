@@ -1,5 +1,0 @@
-[[build]]
-name = "add-first-dispatch-guards"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$source/benchmarks/experiments/first_dispatch/integration.patch"]

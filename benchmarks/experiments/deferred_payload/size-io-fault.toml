@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/parquet/scan.cc" = "4f104630f8744115e44f29b34701d179d2deeb2a76029383ad6edccb7efdef06"
-
-
-[[build]]
-name = "restore-cpu-size-check-for-negative-test"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/deferred_payload/size-io-fault.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

@@ -6,9 +6,6 @@ import pyarrow as pa
 import quixote as qe
 
 
-Q6_COLUMNS = ["l_shipdate", "l_quantity", "l_extendedprice", "l_discount"]
-
-
 def q6_input():
     def values(items):
         return pa.array([None if x is None else Decimal(x) for x in items], type=pa.decimal128(15, 2))

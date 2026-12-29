@@ -1,6 +1,0 @@
---- a/profiler_threads.c
-+++ b/profiler_threads.c
-@@ -26 +26,2 @@
--  return start.function(start.argument);
-+  start.function(start.argument);
-+  return NULL;

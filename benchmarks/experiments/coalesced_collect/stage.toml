@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/context_collect/context_collect.cc" = "73d247cf023be0410360cb2100f0de5057902850feede38ad320cf52e5b88101"
-"$source/src/pipeline.cc" = "9970817c132c6252d4a02e837962f66c19797e51d2d6504cb92a776d974fe852"
-
-[[build]]
-name = "bounded-output-coalescing"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/coalesced_collect/stage.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }
