@@ -13,7 +13,9 @@ namespace quixote::detail {
 namespace {
 // More would leave a merge with frames of a few rows.
 constexpr size_t kMostRuns = 256;
-constexpr size_t kFileRuns = 64;
+// How many runs a file takes: a part of those that there are, and at least so many. So a thousand times as many runs need only a
+// few times as many files.
+constexpr size_t kFileShare = 16, kFileRuns = 8;
 
 Schema WithNumber(Schema schema) {
   std::string name = "__row";
@@ -64,7 +66,7 @@ uint64_t RestoredOrder::RowBytes(const Batch& batch, uint64_t row) const {
 void RestoredOrder::Write(Run& run, const Batch& batch, uint64_t rows) {
   if (!run.file) {
     auto& file = files_[run.number % 2];
-    if (!file || file_runs_[run.number % 2]++ == kFileRuns) {
+    if (!file || file_runs_[run.number % 2]++ >= std::max(kFileRuns, runs_.size() / kFileShare)) {
       file = std::make_shared<SpillFile>(resource_->ledger());
       file_runs_[run.number % 2] = 1;
     }
