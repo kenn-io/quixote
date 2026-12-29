@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "check.h"
+#include "nested.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -52,6 +53,7 @@ struct Outcome {
   detail::RowSums rows;
   bool grows = true;  // The numbers of the left rows never fall.
   uint64_t spilled = 0;
+  uint64_t largest = 0;  // the bytes of the largest batch with several rows
 };
 std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime) {
   Outcome outcome;
@@ -65,6 +67,10 @@ std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime)
       const auto* numbers = reinterpret_cast<const int64_t*>(column.values.data()) + column.offset;
       outcome.grows &= last <= numbers[0] && std::is_sorted(numbers, numbers + batch->num_rows());
       last = numbers[batch->num_rows() - 1];
+      uint64_t bytes = 0;
+      for (size_t c = 0; c < batch->schema().fields.size(); ++c)
+        bytes += detail::ColumnRangeBytes(batch->schema().fields[c].type, detail::Columns(*batch)[c], 0, batch->num_rows());
+      if (batch->num_rows() > 1) outcome.largest = std::max(outcome.largest, bytes);
     }
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -123,6 +129,20 @@ void LimitsTakeTheFirstRows(size_t threads) {
         return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep).Limit(rows, offset); }, threads) >= 2);
 }
 
+// Each partition has a few of the long texts beside many short ones. In their order the long ones stand together, and no batch may
+// have more of them than the share of a thread.
+void LongRowsStandTogether() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({4, 2, 1 << 30, directory.path});
+  const Session session(runtime, 256 << 20);
+  const auto left = session.Sql("SELECT i AS n, i * 7919 % 4000 AS k, CASE WHEN i // 64 = 20 THEN repeat('x', 3000) ELSE 'y' END AS a FROM generate_series(0, 3999) AS g(i)").Collect();
+  const auto right = session.Sql("SELECT i AS k, repeat('r', 200) AS b FROM generate_series(0, 3999) AS g(i)").Collect();
+  const auto query = Join(session.FromTable(left), session.FromTable(right), "k", "k", JoinType::Inner, true);
+  const auto outcome = Run(query, 512 << 10, *runtime);
+  CHECK(outcome && outcome->spilled && outcome->grows && outcome->rows.rows == 4000);
+  CHECK(outcome->largest <= (512 << 10) / 16 / 4);
+}
+
 // Who does not look at the order does not pay for it: the join writes as much as one without the promise.
 void NobodyPaysWithoutNeed() {
   const Directory directory;
@@ -148,5 +168,6 @@ int main() {
     RUN(OrderGoesThroughTwoJoins(threads));
     RUN(LimitsTakeTheFirstRows(threads));
   }
+  RUN(LongRowsStandTogether());
   RUN(NobodyPaysWithoutNeed());
 }

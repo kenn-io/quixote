@@ -17,9 +17,9 @@ namespace quixote::detail {
 // into a small part of the memory, the runs go to disk. As long as a merge can hold a frame of each run, they do so once.
 class RestoredOrder {
  public:
-  // The rows without the number have `schema`. The next step takes `wanted` rows at most.
+  // The rows without the number have `schema`. The next step takes `wanted` rows at most, on `contexts` threads.
   RestoredOrder(const std::shared_ptr<BudgetResource>& resource, const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
-                uint64_t wanted);
+                uint64_t wanted, size_t contexts);
 
   // The schema with the number, and the channel for such rows, which the step before finishes after the last ones. The
   // ordinal of a batch is the number of its run. Of rows with the same number, those of an earlier run come first. Two runs
@@ -42,10 +42,11 @@ class RestoredOrder {
     std::optional<Batch> head;
     SpillReader reader;
     size_t next = 0;
-    uint64_t row = 0, row_bytes = 0;
+    uint64_t row = 0;
     int64_t Number() const;
   };
   uint64_t Bytes(const Batch& batch) const;
+  uint64_t RowBytes(const Batch& batch, uint64_t row) const;
   void Keep(const Batch& batch, uint64_t number);
   // The first `rows` of the batch.
   void Write(Run& run, const Batch& batch, uint64_t rows);
@@ -62,7 +63,9 @@ class RestoredOrder {
   const std::shared_ptr<QueryBudget> budget_;
   const Schema& schema_;
   const Schema numbered_;
-  const uint64_t wanted_, frame_bytes_;
+  const uint64_t wanted_, frame_bytes_, batch_bytes_;
+  uint64_t fixed_bytes_ = 0;           // of a row, without the values of
+  std::vector<size_t> varying_;        // these columns.
   const std::shared_ptr<OutputState> rows_ = std::make_shared<OutputState>();
   std::atomic<int64_t> last_number_{INT64_MAX};
 

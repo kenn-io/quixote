@@ -29,17 +29,28 @@ int64_t NumberOf(const Batch& batch, uint64_t row) {
 int64_t RestoredOrder::Run::Number() const { return NumberOf(*head, row); }
 
 RestoredOrder::RestoredOrder(const std::shared_ptr<BudgetResource>& resource, const std::shared_ptr<QueryBudget>& budget,
-                             const Schema& schema, uint64_t wanted)
+                             const Schema& schema, uint64_t wanted, size_t contexts)
     : resource_(resource), budget_(budget), schema_(schema), numbered_(WithNumber(schema)), wanted_(wanted),
       frame_bytes_(std::clamp<uint64_t>(budget->state()->limit / 2 / kMostRuns, 4 << 10, 256 << 10)),
-      runs_(resource.get()), heap_(resource.get()) {
+      batch_bytes_(std::min<uint64_t>(budget->state()->limit / 16 / contexts, 1 << 20)), runs_(resource.get()), heap_(resource.get()) {
   rows_->internal_sink = true;
+  for (size_t c = 0; c < numbered_.fields.size(); ++c) {
+    const auto& type = numbered_.fields[c].type;
+    if (type.is_nested() || type.has_byte_offsets()) varying_.push_back(c);
+    else fixed_bytes_ += 1 + (ValueBitWidth(type) + 7) / 8;
+  }
 }
 
 uint64_t RestoredOrder::Bytes(const Batch& batch) const {
   uint64_t bytes = 0;
   for (size_t c = 0; c < numbered_.fields.size(); ++c)
     bytes += ColumnRangeBytes(numbered_.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
+  return bytes;
+}
+
+uint64_t RestoredOrder::RowBytes(const Batch& batch, uint64_t row) const {
+  uint64_t bytes = fixed_bytes_;
+  for (const auto c : varying_) bytes += ColumnRangeBytes(numbered_.fields[c].type, Columns(batch)[c], row, 1);
   return bytes;
 }
 
@@ -86,9 +97,7 @@ bool RestoredOrder::Advance(Run& run) {
   run.row = 0;
   if (run.next < run.batches.size()) run.head.emplace(run.batches[run.next++]);
   else if (run.file) run.head = run.reader.Next(*run.file, numbered_, budget_);
-  if (!run.head) return false;
-  run.row_bytes = Bytes(*run.head) / run.head->num_rows();
-  return true;
+  return run.head.has_value();
 }
 
 bool RestoredOrder::Open(std::span<Run> runs) {
@@ -116,19 +125,19 @@ std::optional<Batch> RestoredOrder::Merge(QueryState& query, std::span<Run> runs
   std::pmr::vector<Batch> batches(resource_.get());
   std::pmr::vector<SortRow> rows(resource_.get());
   std::pmr::vector<size_t> places(runs.size(), SIZE_MAX, resource_.get());
-  const auto target = std::min<uint64_t>(1 << 20, budget_->state()->limit / 32);
   uint64_t bytes = 0;
-  while (!heap_.empty() && rows.size() < 32768 && bytes < target && given_ < wanted_) {
+  while (!heap_.empty() && rows.size() < 32768 && given_ < wanted_) {
     if (rows.size() % 1024 == 0 && query.IsTerminal()) return {};
-    std::pop_heap(heap_.begin(), heap_.end(), later);
-    const auto at = heap_.back();
+    const auto at = heap_.front();
     auto& run = runs[at];
+    bytes += RowBytes(*run.head, run.row);
+    if (bytes > batch_bytes_ && !rows.empty()) break;
+    std::pop_heap(heap_.begin(), heap_.end(), later);
     if (places[at] == SIZE_MAX) {
       places[at] = batches.size();
       batches.push_back(*run.head);
     }
     rows.push_back({places[at], run.row});
-    bytes += run.row_bytes;
     if (&schema == &schema_) ++given_;
     if (++run.row == run.head->num_rows()) {
       places[at] = SIZE_MAX;
