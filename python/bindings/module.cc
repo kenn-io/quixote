@@ -411,33 +411,49 @@ std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   }
   return out;
 }
-// The values for the parameters of a statement. None is a NULL without a type.
+// None is a NULL without a type.
+std::optional<Value> Param(nb::handle value) {
+  if (value.is_none()) return {};
+  if (PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr())) {
+    int overflow = 0;
+    (void)PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (overflow > 0) {  // It can still be a UBIGINT.
+      const auto number = PyLong_AsUnsignedLongLong(value.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      return Value::UInt64(static_cast<uint64_t>(number));
+    }
+  }
+  const auto literal = Expression(value);
+  const auto op = detail::ExprAccess::Get(literal).op;
+  if (op != detail::Op::Literal && op != detail::Op::TypedNull)
+    throw nb::type_error("a parameter must be a value or a literal such as qe.lit_int8(1), not another expression");
+  return sql::ValueOf(literal);
+}
+// The values for the parameters of a program in Sancho, which have names.
+std::map<std::string, Value> NamedParams(nb::handle values) {
+  std::map<std::string, Value> params;
+  if (values.is_none()) return params;
+  if (!PyDict_Check(values.ptr()) && !nb::isinstance(values, nb::module_::import_("collections.abc").attr("Mapping")))
+    throw nb::type_error("params must be a mapping of names to values, such as params={\"least\": 10}");
+  const auto items = nb::steal<nb::list>(PyMapping_Items(values.ptr()));
+  if (!items.is_valid()) throw nb::python_error();
+  for (nb::handle item : items) {
+    auto [key, value] = nb::cast<std::pair<nb::object, nb::object>>(item);
+    if (!PyUnicode_Check(key.ptr())) throw nb::type_error("params must map names to values, and a name is a str");
+    // A moment in any time zone.
+    const auto datetime = nb::module_::import_("datetime");
+    if (nb::isinstance(value, datetime.attr("datetime")) && !value.attr("tzinfo").is_none()) value = value.attr("astimezone")(datetime.attr("timezone").attr("utc"));
+    params.insert_or_assign(nb::cast<std::string>(key), Param(value).value_or(Value::Null(Type::Boolean)));
+  }
+  return params;
+}
+// The values for the parameters of a statement.
 sql::ParamValues Params(nb::handle values) {
   sql::ParamValues params;
   if (values.is_none()) return params;
   if (!PySequence_Check(values.ptr()) || PyUnicode_Check(values.ptr()) || PyBytes_Check(values.ptr()))
     throw nb::type_error("params must be a list or tuple with a value for each parameter, such as params=(10,)");
-  for (nb::handle value : nb::iter(values)) {
-    if (value.is_none()) {
-      params.push_back(std::nullopt);
-      continue;
-    }
-    if (PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr())) {
-      int overflow = 0;
-      (void)PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
-      if (overflow > 0) {  // It can still be a UBIGINT.
-        const auto number = PyLong_AsUnsignedLongLong(value.ptr());
-        if (PyErr_Occurred()) throw nb::python_error();
-        params.push_back(Value::UInt64(static_cast<uint64_t>(number)));
-        continue;
-      }
-    }
-    const auto literal = Expression(value);
-    const auto op = detail::ExprAccess::Get(literal).op;
-    if (op != detail::Op::Literal && op != detail::Op::TypedNull)
-      throw nb::type_error("a parameter must be a value or a literal such as qe.lit_int8(1), not another expression");
-    params.push_back(sql::ValueOf(literal));
-  }
+  for (nb::handle value : nb::iter(values)) params.push_back(Param(value));
   return params;
 }
 struct CallerScope {
@@ -920,14 +936,16 @@ void Bind(nb::module_& module) {
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
-    .def("sancho", [](PySession& self, std::string_view program, nb::handle tables) {
+    .def("sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
       const auto extra = SqlTables(self, tables);
+      const auto params = NamedParams(values);
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(self.value->Sancho(program, extra), self.value);
-    }, "program"_a, nb::kw_only(), "tables"_a = nb::none(),
+      return std::make_unique<PyQuery>(self.value->Sancho(program, params, extra), self.value);
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
        "EXPERIMENTAL: this and the language can still change. Plan a program in Sancho, a language for\n"
        "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
-       "sql() finds by the same names. tables maps extra names to sources for this program only.")
+       "sql() finds by the same names. params has a value for each parameter of the program by its name,\n"
+       "and tables maps extra names to sources for this program only.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();

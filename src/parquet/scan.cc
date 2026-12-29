@@ -1466,6 +1466,10 @@ class Plan final : public ScanPlan {
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
+  bool HasNoNulls(size_t column) const override {
+    return !metadata.schema.fields[column].type.is_nested() &&
+           std::ranges::all_of(metadata.groups, [&](const auto& group) { return group.rows <= 0 || group.Column(column).null_count == 0; });
+  }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
       const std::vector<bool>& wanted) const override {

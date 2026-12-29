@@ -71,11 +71,11 @@ table result: each row of data
   keep local
 ----
 line 2, column 3: data.local is a timestamp(us), which names no moment without its time zone
-    if it is UTC, a view in SQL can say so: `CAST(local AS TIMESTAMP WITH TIME ZONE)`
+    if it is UTC, a view in SQL can say so: `"local" AT TIME ZONE 'UTC'`
 
 # Both hints that show SQL, as they stand in the messages.
 statement ok
-CREATE VIEW mended AS SELECT CAST(local AS TIMESTAMP WITH TIME ZONE) AS local, CAST(exact AS DOUBLE) AS exact FROM data
+CREATE VIEW mended AS SELECT "local" AT TIME ZONE 'UTC' AS local, CAST("exact" AS DOUBLE) AS exact FROM data
 
 program
 input mended
@@ -87,6 +87,35 @@ table result: each row of mended
 ----
 local timestamp(ns, UTC)  exact float64
 2026-01-05 14:30:00+00    1.25
+
+# The first one keeps every nanosecond. Without that, both times would be the same here, and the trade would find a quote from after it.
+statement ok
+CREATE TABLE raw_trades AS SELECT 'A' AS sym, TIMESTAMP_NS '2026-01-05 14:30:00.123456789' AS ts
+
+statement ok
+CREATE TABLE raw_quotes AS SELECT * FROM (VALUES ('A', TIMESTAMP_NS '2026-01-05 14:30:00.123456700', 10.0::DOUBLE), ('A', TIMESTAMP_NS '2026-01-05 14:30:00.123456889', 99.0)) AS t(sym, ts, mid)
+
+statement ok
+CREATE VIEW exact_trades AS SELECT sym, "ts" AT TIME ZONE 'UTC' AS ts FROM raw_trades
+
+statement ok
+CREATE VIEW exact_quotes AS SELECT sym, "ts" AT TIME ZONE 'UTC' AS ts, mid FROM raw_quotes
+
+program
+input exact_trades
+  series sym : text
+  time ts : instant
+
+input exact_quotes
+  series sym : text
+  time ts : instant
+  mid : float
+
+table result: each row of exact_trades
+  mid = last(exact_quotes of sym through ts).mid
+----
+sym utf8  ts timestamp(ns, UTC)             mid float64?
+A         2026-01-05 14:30:00.123456789+00  10.0
 
 # A whole number has the same value as an int, whatever its size and sign. Above the largest one it is an error of its row.
 statement ok
@@ -166,7 +195,7 @@ table result: each row of data
   keep exact
 ----
 line 2, column 3: data.exact is a decimal128(5, 2) in the data, which is no float
-    not every decimal is a float; in SQL, a view with `CAST(exact AS DOUBLE)` rounds it
+    not every decimal is a float: write `exact : decimal(5, 2)`, and `float(exact)` where a float is needed
 
 program error Type
 input wide
@@ -176,7 +205,7 @@ table result: each row of wide
   keep f
 ----
 line 2, column 3: wide.f is a decimal128(5, 2) in the data, which is no float
-    not every decimal is a float; in SQL, a view with `CAST(f AS DOUBLE)` rounds it
+    not every decimal is a float: write `f : decimal(5, 2)`, and `float(f)` where a float is needed
 
 # A moment that does not fit into nanoseconds, before 1678 or after 2262.
 statement ok
@@ -316,3 +345,40 @@ table result: each row of broad
   keep c
 ----
 c28, c29, c30, and 2 more
+
+# A declared column has to be there and to fit, also if nobody reads it. A whole input that nobody reads can be missing.
+program error Invalid
+input wide
+  a : int
+  nowhere : int
+
+table result: one group of wide
+  most = max(a)
+----
+line 3, column 3: the table 'wide' has no column 'nowhere'
+
+program error Type
+input wide
+  a : int
+  f : text
+
+table result: one group of wide
+  most = max(a)
+----
+line 3, column 3: wide.f is a decimal128(5, 2) in the data, which is no text
+
+program
+input nowhere
+  x : int
+
+input wide
+  a : int
+
+table unread: each row of nowhere
+  keep x
+
+table result: one group of wide
+  most = max(a)
+----
+most int64?
+255

@@ -20,6 +20,10 @@ FIRST_DAY, LAST_DAY = 1 - EPOCH, datetime.date(9999, 12, 31).toordinal() - EPOCH
 DAY = 86_400 * 10**9
 
 
+class Unsettled(Exception):
+    """The language does not say what the last digits of a number are, so there is no one right answer."""
+
+
 class ProgramFails(Exception):
     """An error of section 6.6: the program ends without a result."""
 
@@ -151,6 +155,9 @@ def arithmetic(sign: str, a, left: Type, b, right: Type, result: Type):
         return None
     names = {left.name, right.name}
     if sign == "/":
+        # Whole numbers of one unit, such as 0.01. A float has room for so many.
+        if "float" not in names and max(abs(a), abs(b)) * 10 ** max(left.scale, right.scale) >= 2**51:
+            raise Unsettled(f"{a} / {b}")
         return divided(a, b)
     if sign == "^":
         return power(to_float(a), to_float(b))

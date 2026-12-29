@@ -1,6 +1,9 @@
 """Sancho from Python and through ADBC. What a program answers is tested in tests/sancho."""
 import datetime
+import decimal
+import math
 import os
+import zoneinfo
 
 import pyarrow as pa
 import pytest
@@ -65,6 +68,22 @@ def test_inputs_can_be_files(session, tmp_path):
     assert pa.table(result.collect()).equals(ANSWER)
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("statistics", [True, False])
+def test_the_metadata_of_a_file_can_tell_that_nothing_is_missing(session, tmp_path, statistics):
+    import pyarrow.parquet as pq
+    program = "input t\n  sym : text\n  price : float\n\ntable result: one group of t where sym == \"b\"\n  most = max(price)\n"
+    pq.write_table(pa.table({"sym": ["a", "b", "c"], "price": [1.0, 2.0, 3.0]}), tmp_path / "whole.parquet", row_group_size=1, write_statistics=statistics)
+    result = session.sancho(program, tables={"t": session.scan_parquet(tmp_path / "whole.parquet")}).collect(profile=True)
+    assert pa.table(result).to_pydict() == {"most": [2.0]}
+    # Then there is nothing to check, and the condition alone decides what is read.
+    scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+    assert scan["row_groups_pruned"] == (2 if statistics else 0)
+    pq.write_table(pa.table({"sym": ["a", "b", "c"], "price": [1.0, None, 3.0]}), tmp_path / "gap.parquet", row_group_size=1, write_statistics=statistics)
+    with pytest.raises(ValueError, match="a value of t.price is missing"):
+        session.sancho(program, tables={"t": session.scan_parquet(tmp_path / "gap.parquet")}).collect()
+
+
 def test_the_result_is_a_query_like_any_other(session):
     session.register("trades", TRADES)
     session.register("quotes", QUOTES)
@@ -76,16 +95,55 @@ def test_the_result_is_a_query_like_any_other(session):
 def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
     with pytest.raises(ValueError, match="line 2, column 7: there is no table 'trades'"):
         session.sancho(PROGRAM)
-    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `mean`"):
-        session.sancho(PROGRAM.replace("count()", "mean(above)"), tables={"trades": TRADES, "quotes": QUOTES})
+    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `median`"):
+        session.sancho(PROGRAM.replace("count()", "median(above)"), tables={"trades": TRADES, "quotes": QUOTES})
     with pytest.raises(TypeError, match="which is no float"):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
     with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
         session.sancho(PROGRAM.replace("count()", "(" * 600 + "1" + ")" * 600), tables={"trades": TRADES, "quotes": QUOTES})
+    # It would end the text of the message, or change the color of a terminal.
+    with pytest.raises(ValueError, match="line 1, column 7: a control character, number 0"):
+        session.sancho("input \0")
     # A missing value where the program allows none is found when the rows are read.
     query = session.sancho(PROGRAM, tables={"trades": TRADES, "quotes": QUOTES.set_column(2, "mid", pa.array([10.0, None]))})
     with pytest.raises(ValueError, match="line 10, column 3: a value of quotes.mid is missing"):
         query.collect()
+
+
+GIVEN = """
+parameter value : {}
+
+input t
+  x : int
+
+table result: each row of t
+  y = value
+"""
+
+
+@pytest.mark.parametrize("kind, value, expected", [
+    ("bool", True, True), ("int", -7, -7), ("int", 2**63 - 1, 2**63 - 1), ("float", 3, 3.0), ("float", 0.1, 0.1), ("text", 'a" or 1 --\n', 'a" or 1 --\n'),
+    ("decimal(9, 2)", decimal.Decimal("12.50"), decimal.Decimal("12.50")), ("decimal(9, 2)", decimal.Decimal("1.500"), decimal.Decimal("1.50")),
+    ("decimal(9, 2)", -3, decimal.Decimal("-3.00")), ("text?", None, None), ("float", math.inf, math.inf),
+    ("instant", datetime.datetime(2026, 1, 5, 9, 30, tzinfo=zoneinfo.ZoneInfo("America/New_York")), datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)),
+])
+def test_a_parameter_gets_its_value_by_name(session, kind, value, expected):
+    table = pa.table(session.sancho(GIVEN.format(kind), params={"value": value}, tables={"t": pa.table({"x": [1]})}).collect())
+    assert table["y"].to_pylist() == [expected]
+    assert table.schema.field("y").nullable == kind.endswith("?")
+
+
+@pytest.mark.parametrize("kind, value, error, message", [
+    ("int", 1.0, TypeError, "the value for 'value' is the float64 1.0, which is no int"), ("float", 2**53 + 1, TypeError, "which is no float"),
+    ("decimal(9, 2)", decimal.Decimal("0.125"), TypeError, "which is no decimal"), ("decimal(3, 2)", 10, TypeError, "which is no decimal"),
+    ("instant", datetime.datetime(2026, 1, 5), TypeError, "which is no instant"), ("int", None, ValueError, "no value is given for 'value', and its type allows none"),
+])
+def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, message):
+    with pytest.raises(error, match="line 2, column 11: ") as raised:
+        session.sancho(GIVEN.format(kind), params={"value": value})
+    assert message in str(raised.value)
+    with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
+        session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
 
 
 def test_adbc_statement_has_a_language():

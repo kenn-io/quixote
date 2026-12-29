@@ -178,8 +178,10 @@ class QUIXOTE_EXPORT Session {
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
-  // series and tables. Its inputs are tables that SQL finds by the same names.
-  Query Sancho(std::string_view program, const std::map<std::string, Query>& tables = {}) const;
+  // series and tables. Its inputs are tables that SQL finds by the same names. `params` has the values of its parameters by
+  // name. One fits if the type in the program has the same value: 3 is a float, too, and 0.1 is no int. A value is never read
+  // as text of the program.
+  Query Sancho(std::string_view program, const std::map<std::string, Value>& params = {}, const std::map<std::string, Query>& tables = {}) const;
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
                              ExecutionOptions options);

@@ -242,6 +242,8 @@ class ScanPlan {
   virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
+  // Whether the metadata say that no row has a null in this column. False if they do not tell.
+  virtual bool HasNoNulls(size_t /*column*/) const { return false; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.

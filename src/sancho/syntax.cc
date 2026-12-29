@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -60,9 +62,11 @@ class Lexer {
   void Move(std::size_t bytes) {
     for (; bytes; --bytes, ++at_) place_.column += (line_[at_] & 0xC0) != 0x80;
   }
+  Place Here() const { return {place_.line, place_.column, 1}; }
   Token Take(Token::Kind kind, std::size_t bytes) {
-    const Token token{kind, line_.substr(at_, bytes), place_};
+    Token token{kind, line_.substr(at_, bytes), place_};
     Move(bytes);
+    token.place.length = place_.column - token.place.column;
     return token;
   }
   // Whether digits stand where the pattern has a d, and else the same signs.
@@ -84,11 +88,12 @@ class Lexer {
     constexpr std::array<std::string_view, 4> pairs{"==", "!=", "<=", ">="};
     if (words::Has(pairs, line_.substr(at_, 2))) return Take(Token::Kind::Sign, 2);
     if (std::string_view("-+*/^()[],.:=<>?").find(c) != std::string_view::npos) return Take(Token::Kind::Sign, 1);
-    if (c == '\t') Refuse(place_, "a tab", "indent with spaces");
+    if (c == '\t') Refuse(Here(), "a tab", "indent with spaces");
+    if (static_cast<unsigned char>(c) < 32 || c == 127) Refuse(Here(), "a control character, number " + std::to_string(static_cast<int>(c)));
     std::size_t n = 1;
     while ((At(n) & 0xC0) == 0x80) ++n;
     const std::string sign(line_.substr(at_, n));
-    Refuse(place_, "unexpected character '" + sign + "'",
+    Refuse(Here(), "unexpected character '" + sign + "'",
            c == '\'' ? "a text stands in double quotes" : c == '`' ? "names need no quotes" : c == ';' ? "a line ends without a mark" :
            c == '#' ? "a comment begins with `--`" : c == '%' ? "write `mod(a, b)`" : "");
   }
@@ -120,12 +125,12 @@ class Lexer {
   Token Text() {
     std::size_t n = 1;
     while (At(n) != '"') {
-      if (at_ + n >= line_.size()) Refuse(place_, "this text does not end on its line", "inside a text write \\\" for a quotation mark");
+      if (at_ + n >= line_.size()) Refuse(Here(), "this text does not end on its line", "inside a text write \\\" for a quotation mark");
       if (At(n) == '\\') {
         const char escaped = At(n + 1);
         if (escaped != '"' && escaped != '\\' && escaped != 'n') {
           Move(n);
-          Refuse(place_, "a text can have \\\", \\\\ and \\n after a backslash", "write \\\\ for a backslash");
+          Refuse(Here(), "a text can have \\\", \\\\ and \\n after a backslash", "write \\\\ for a backslash");
         }
         ++n;
       }
@@ -168,7 +173,7 @@ class Parser {
   Parser(Tokens tokens, const std::set<std::string, std::less<>>& tables, std::size_t most_levels)
       : tokens_(std::move(tokens)), tables_(tables), most_levels_(most_levels) {
     const auto last = tokens_.back();
-    tokens_.push_back({Token::Kind::End, {}, {last.place.line, last.place.column + last.text.size()}});
+    tokens_.push_back({Token::Kind::End, {}, {last.place.line, last.place.column + last.place.length}});
   }
 
   const Token& token(std::size_t ahead = 0) const { return tokens_[std::min(at_ + ahead, tokens_.size() - 1)]; }
@@ -182,6 +187,7 @@ class Parser {
     ++at_;
     return true;
   }
+  void Skip() { ++at_; }
   void Need(words::Word word, const std::string& hint = {}) {
     if (!Take(word)) Fail("expected '" + std::string(word.text) + "', found " + Found(), hint);
   }
@@ -190,13 +196,13 @@ class Parser {
   // For somebody who knows another language, `hint` gives way to what they have to write here.
   [[noreturn]] void Fail(const std::string& message, std::string hint = {}) const {
     const auto word = token().text;
-    const auto next = token(1).text;
     if (word == "null" || word == "None" || word == "NULL") hint = "write `missing`";
     else if (word == "=" ) hint = "compare with `==`";
     else if (word == "join") hint = "a row looks into other tables by itself: `last(quotes of sym through ts)`";
     else if (word == "if" || word == "case" || word == "CASE" || word == "when" || word == "WHEN") hint = "write `a if price > 2 else b`";
     else if (word == "over") hint = "write `sum(size within sym)` or `sum(history of size)`";
-    else if (word == "<" && next == ">") hint = "unequal is `!=`";
+    else if (word == ">" && at_ && tokens_[at_ - 1].text == "<") hint = "unequal is `!=`";
+    else if (word == "otherwise") hint = "write brackets around the values that it is for, as in `through (a otherwise b)`";
     else if (word == "desc" || word == "asc") hint = "write `sort by size down`, or without `down` for upward";
     Refuse(place(), message, hint);
   }
@@ -230,13 +236,26 @@ class Parser {
 
   // An expression, from the weakest binding to the strongest.
   NodePtr Expression() {
-    auto value = Sum();
-    constexpr std::array<std::string_view, 7> later{"if", "or", "and", "is", "in", "like", "same"};
-    constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
-    if (Sees("=")) Fail("'=' defines a name");
-    if (token().kind == Token::Kind::Name && words::Has(later, token().text)) NotYet(place(), "`" + std::string(token().text) + "`");
-    if (token().kind == Token::Kind::Sign && words::Has(comparisons, token().text)) NotYet(place(), "a comparison");
-    return value;
+    const auto begin = at_;
+    auto value = Either();
+    if (!Sees("if")) return value;
+    auto node = Make(Node::Kind::If, place());
+    node.first = begin;
+    ++at_;
+    node.parts.push_back(Either());
+    node.parts.push_back(std::move(value));
+    Need("else", "without another value write `else missing`");
+    const Inside inside(*this);
+    const auto other = at_;
+    auto no = Expression();
+    if (no->kind == Node::Kind::Otherwise && !no->bracketed) {
+      const auto before = Written(begin, other);
+      const auto* const left = no->parts[0].get();
+      no->readings = {{{node.parts[1].get(), left}, "(" + before + " " + Written(other, no->sign) + ") " + Written(no->sign, at_)},
+                      {{left}, before + " (" + Written(other, at_) + ")"}};
+    }
+    node.parts.push_back(std::move(no));
+    return Finish(std::move(node));
   }
 
   NodePtr Sum() {
@@ -265,26 +284,203 @@ class Parser {
     Refuse(place, "an expression is more than " + std::to_string(most) + " levels deep", "give a part of it a name with `let`");
   }
 
-  static Node Make(Node::Kind kind, Place place, std::string_view text = {}) { return Node{.kind = kind, .place = place, .text = std::string(text)}; }
+  Node Make(Node::Kind kind, Place place, std::string_view text = {}) const { return Node{.kind = kind, .place = place, .text = std::string(text), .first = at_, .sign = at_}; }
+  // The same with what stands on its left, up to the token of this place.
+  Node Behind(NodePtr left, Node::Kind kind, std::string_view text = {}) const {
+    auto node = Make(kind, place(), text);
+    node.first = left->first;
+    node.parts.push_back(std::move(left));
+    return node;
+  }
+  // What the program has from one token up to another.
+  std::string Written(std::size_t from, std::size_t to) const {
+    std::string out;
+    for (auto i = from; i < to; ++i) out += (i > from ? Gap(i) : "") + std::string(tokens_[i].text);
+    return out;
+  }
+  // The space before a token, as a line of the program has it.
+  std::string Gap(std::size_t i) const {
+    const auto &before = tokens_[i - 1].place, &after = tokens_[i].place;
+    return before.line < after.line ? " " : std::string(after.column - before.column - before.length, ' ');
+  }
+
   NodePtr Finish(Node node) const {
     for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
     if (node.upper) node.depth = std::max(node.depth, node.upper->depth + 1);
     if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
-    return std::make_unique<const Node>(std::move(node));
+    return std::make_unique<Node>(std::move(node));
   }
 
   NodePtr Operator(NodePtr left, NodePtr (Parser::*right)()) {
-    auto node = Make(Node::Kind::Arithmetic, place(), token().text);
+    auto node = Behind(std::move(left), Node::Kind::Arithmetic, token().text);
     ++at_;
-    node.parts.push_back(std::move(left));
     node.parts.push_back((this->*right)());
     return Finish(std::move(node));
   }
 
+  NodePtr Either() {
+    auto value = Both();
+    while (Sees("or")) {
+      auto node = Behind(std::move(value), Node::Kind::Or);
+      ++at_;
+      node.parts.push_back(Both());
+      value = Finish(std::move(node));
+    }
+    return value;
+  }
+
+  NodePtr Both() {
+    auto value = Negation();
+    while (Sees("and")) {
+      auto node = Behind(std::move(value), Node::Kind::And);
+      ++at_;
+      node.parts.push_back(Negation());
+      value = Finish(std::move(node));
+    }
+    return value;
+  }
+
+  NodePtr Negation() {
+    if (!Sees("not")) return Filled();
+    const Inside inside(*this);
+    auto node = Make(Node::Kind::Not, place());
+    const auto first = ++at_;
+    auto value = Negation();
+    if (value->kind == Node::Kind::Otherwise && !value->bracketed) {
+      const auto* const left = value->parts[0].get();
+      value->readings = {{{left}, "(not " + Written(first, value->sign) + ") " + Written(value->sign, at_)}, {{left}, "not (" + Written(first, at_) + ")"}};
+    }
+    node.parts.push_back(std::move(value));
+    return Finish(std::move(node));
+  }
+
+  // `x otherwise y` takes what stands beside it, up to a word such as `and` or `if`, a comma or a bracket. But a sum, a product,
+  // a minus sign or a `not` beside it can be read in two ways, and both fit by their types. So they need brackets.
+  NodePtr Filled() {
+    const auto first = at_;
+    auto value = Comparison();
+    while (Sees("otherwise")) {
+      auto node = Behind(std::move(value), Node::Kind::Otherwise);
+      const auto word = at_, second = ++at_;
+      node.parts.push_back(Sees("not") ? Negation() : Comparison());
+      const auto *const left = node.parts[0].get(), *const other = node.parts[1].get();
+      auto after = Written(second, at_);
+      if (Open(*other)) {
+        const auto* inner = other;
+        while (inner->kind == Node::Kind::Arithmetic && Open(*inner->parts[0])) inner = inner->parts[0].get();
+        after = "(" + after + ")";
+        node.readings.push_back({{left}, Written(first, second) + " " + after});
+        if (inner->kind == Node::Kind::Arithmetic) node.readings.push_back({{left}, "(" + Written(first, inner->sign) + ") " + Written(inner->sign, at_)});
+      }
+      if (Open(*left)) {
+        const auto* last = left;
+        while (Open(*last)) last = last->parts.back().get();
+        node.readings = {{{left}, "(" + Written(first, word) + ") otherwise " + after},
+                         {{last}, Written(first, last->first) + Gap(last->first) + "(" + Written(last->first, second) + " " + after + ")"}};
+      }
+      value = Finish(std::move(node));
+    }
+    return value;
+  }
+
+  // Whether this is a sum, a product, a minus sign or a `not` without brackets. A negative number is one value.
+  static bool Open(const Node& node) {
+    if (node.bracketed) return false;
+    if (node.kind == Node::Kind::Minus) {
+      const auto of = node.parts[0]->kind;
+      return of != Node::Kind::Int && of != Node::Kind::Decimal && of != Node::Kind::Float;
+    }
+    return node.kind == Node::Kind::Arithmetic || node.kind == Node::Kind::Not;
+  }
+
+  NodePtr Comparison() {
+    constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
+    const auto compares = [&] { return token().kind == Token::Kind::Sign && words::Has(comparisons, token().text); };
+    auto value = Sum();
+    if (compares()) {
+      auto node = Behind(std::move(value), Node::Kind::Compare, token().text);
+      ++at_;
+      node.parts.push_back(Sum());
+      if (compares()) Refuse(place(), "comparisons cannot be chained", "write `a < b and b < c`, or `b from a before c`");
+      return Finish(std::move(node));
+    }
+    if (Sees("same") && Sees("as", 1)) {
+      auto node = Behind(std::move(value), Node::Kind::Same);
+      at_ += 2;
+      node.parts.push_back(Sum());
+      return Finish(std::move(node));
+    }
+    if (Sees("is")) {
+      auto node = Behind(std::move(value), Sees("missing", 1) ? Node::Kind::IsMissing : Node::Kind::IsPresent);
+      ++at_;
+      if (!Take("missing") && !Take("present")) NotAsked(*node.parts[0]);
+      return Finish(std::move(node));
+    }
+    if (Sees("from") || Sees("after") || Sees("before") || Sees("through")) {
+      auto node = Behind(std::move(value), Node::Kind::Between);
+      if (Sees("from") || Sees("after")) {
+        node.lower_word = Sees("from") ? "from" : "after";
+        ++at_;
+        node.parts.push_back(Sum());
+      }
+      if (Sees("before") || Sees("through")) {
+        node.upper_word = Sees("before") ? "before" : "through";
+        ++at_;
+        node.parts.push_back(Sum());
+      }
+      return Finish(std::move(node));
+    }
+    std::optional<Node> negated;
+    if (Sees("not") && (Sees("in", 1) || Sees("like", 1))) {
+      negated = Make(Node::Kind::Not, place());
+      negated->first = value->first;
+      ++at_;
+    }
+    if (Sees("in")) {
+      auto node = Behind(std::move(value), Node::Kind::In);
+      ++at_;
+      if (!Sees("("))
+        Fail("`in` compares with a list of values, such as `(1, 2)`", "whether another table has it will be written `exists(…)`");
+      const Inside inside(*this);
+      ++at_;
+      do node.parts.push_back(Expression());
+      while (Take(","));
+      Need(")");
+      value = Finish(std::move(node));
+    } else if (Sees("like")) {
+      auto node = Behind(std::move(value), Node::Kind::Like);
+      ++at_;
+      node.parts.push_back(Sum());
+      value = Finish(std::move(node));
+    } else if (Sees("=")) {
+      Fail("'=' defines a name");
+    }
+    if (!negated) return value;
+    negated->parts.push_back(std::move(value));
+    return Finish(std::move(*negated));
+  }
+
+  // What to write instead of `is null`, `is not true` or `is 3`, which SQL and Python have. The next token is behind the `is`.
+  [[noreturn]] void NotAsked(const Node& value) {
+    const auto start = place();
+    const bool no = Take("not");
+    const std::string x = value.kind == Node::Kind::Name ? value.text : "x";
+    std::string word(token().kind == Token::Kind::Name ? token().text : "");
+    std::ranges::transform(word, word.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; });
+    std::string hint = "to compare values write `" + x + (no ? " !=" : " ==") + " …`";
+    if (word == "missing" || word == "null" || word == "none" || word == "present")
+      hint = "write `" + x + " is " + ((word == "present") == no ? "missing`" : "present`");
+    else if (word == "true" || word == "false")  // Missing is neither: it is not true, and not false.
+      hint = "write `" + ((word == "true") == no ? "not " + x : x) + "`, or `" +
+             (word == "true" ? (no ? "not (" + x + " otherwise false)" : x + " otherwise false") : (no ? x + " otherwise true" : "not (" + x + " otherwise true)")) + "` if it can be missing";
+    else if (word == "nan") hint = "NaN is a value and not missing, and it is larger than all others: write `" + x + (no ? " <= " : " > ") + "1e999`";
+    else if (token().kind == Token::Kind::End) hint = "write `" + x + " is missing` or `" + x + " is present`";
+    Refuse(start, "after `is` stands `missing` or `present`", hint);
+  }
+
   NodePtr Product() {
     auto value = Unary();
-    while (Sees("*")) value = Operator(std::move(value), &Parser::Unary);
-    if (Sees("/")) NotYet(place(), "a division");
+    while (Sees("*") || Sees("/")) value = Operator(std::move(value), &Parser::Unary);
     return value;
   }
 
@@ -298,16 +494,14 @@ class Parser {
     }
     auto value = Postfix();
     if (Sees("^")) NotYet(place(), "a power");
-    if (Sees("otherwise")) NotYet(place(), "`otherwise`");
     return value;
   }
 
   NodePtr Postfix() {
     auto value = Primary();
     while (Take(".")) {
-      auto [name, where] = Name("a column");
-      auto node = Make(Node::Kind::Column, where, name);
-      node.parts.push_back(std::move(value));
+      auto node = Behind(std::move(value), Node::Kind::Column);
+      std::tie(node.text, node.place) = Name("a column");
       value = Finish(std::move(node));
     }
     return value;
@@ -319,8 +513,9 @@ class Parser {
     const auto literal = [&](Node::Kind kind, std::string text) {
       if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
         NotYet(t.place, "a length of time");
+      auto node = Make(kind, t.place, text);
       ++at_;
-      return Finish(Make(kind, t.place, text));
+      return Finish(std::move(node));
     };
     const std::string word(t.text);
     const auto number = [&](Node::Kind kind) {
@@ -334,10 +529,13 @@ class Parser {
     if (t.kind == Token::Kind::Text) return literal(Node::Kind::Text, Unquote(t.text));
     if (t.kind == Token::Kind::Moment) NotYet(t.place, "a date or time that is written out");
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
-    if (Sees("missing") || Sees("not")) NotYet(t.place, "`" + word + "`");
-    if (Take("(")) {
+    if (Sees("missing")) return literal(Node::Kind::Missing, word);
+    if (Sees("(")) {
+      const auto opened = at_++;
       auto value = Expression();
       Need(")");
+      value->first = opened;
+      value->bracketed = true;
       return value;
     }
     if (SeesName()) {
@@ -347,8 +545,9 @@ class Parser {
       if (Sees("(", 1)) return Call();
       if (Sees("[", 1) || Sees("of", 1))
         Refuse(t.place, "there is no table '" + word + "' above", "a table can only look into tables above it");
+      auto node = Make(Node::Kind::Name, t.place, word);
       ++at_;
-      return Finish(Make(Node::Kind::Name, t.place, word));
+      return Finish(std::move(node));
     }
     Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
   }
@@ -401,9 +600,11 @@ class Parser {
         node.parts.push_back(Expression());
         option();
         if (Sees("down")) NotYet(place(), "`down` in a function");
+        if (Sees(",") && node.parts[0]->kind == Node::Kind::Rows)
+          Fail("expected ')', found ','", "several series stand in parentheses, as in `quotes of (sym, venue) through ts`");
       } while (Take(","));
     }
-    Need(")", Sees("through") || Sees("before") ? "several series stand in parentheses, as in `quotes of (sym, venue) through ts`" : "");
+    Need(")");
     return Finish(std::move(node));
   }
 
@@ -415,8 +616,27 @@ class Parser {
 
 TypeName ParseType(Parser& in) {
   const auto [name, place] = in.Name("a type");
-  if (in.Sees("(") || in.Sees("in")) NotYet(place, "the type `" + name + " " + std::string(in.token().text) + "…`");
-  return {name, place, in.Take("?")};
+  TypeName type{name, place};
+  if (name == "decimal") {
+    const std::string hint = "write for example `decimal(9, 2)`: up to 9 digits, and 2 of them after the point";
+    const auto number = [&](int least, int most) {
+      const auto text = in.token().text;
+      int value = -1;
+      if (in.token().kind == Token::Kind::Int) std::from_chars(text.data(), text.data() + text.size(), value);
+      if (value < least || value > most) in.Fail("expected a number from " + std::to_string(least) + " to " + std::to_string(most) + ", found " + in.Found(), hint);
+      in.Skip();
+      return value;
+    };
+    in.Need("(", hint);
+    type.precision = number(1, 38);
+    in.Need(",", hint);
+    type.scale = number(0, type.precision);
+    in.Need(")", hint);
+  } else if (in.Sees("(") || in.Sees("in")) {
+    NotYet(place, "the type `" + name + " " + std::string(in.token().text) + "…`");
+  }
+  type.optional = in.Take("?");
+  return type;
 }
 
 struct RoleWord {
@@ -463,7 +683,10 @@ void ParseTableLine(Parser& in, Table& table) {
   const auto start = in.place();
   const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
   Line line{.kind = Line::Kind::Equation, .place = start};
-  if (plain && in.Take("let")) {
+  if (in.Take("where")) {
+    line.kind = Line::Kind::Where;
+    line.value = in.Expression();
+  } else if (plain && in.Take("let")) {
     line.kind = Line::Kind::Let;
     std::tie(line.name, line.place) = in.Name();
     in.Need("=");
@@ -512,7 +735,7 @@ void ParseHeader(Parser& in, Table& table) {
     if (in.Sees("split")) NotYet(in.place(), "`split when`");
   }
   if (in.Sees(",")) NotYet(in.place(), "a table with a row for each point in time");
-  if (in.Sees("where")) NotYet(in.place(), "`where`");
+  if (in.Take("where")) table.where = in.Expression();
 }
 }  // namespace
 
@@ -520,7 +743,7 @@ Program Parse(std::string_view text) {
   if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
     throw EngineError(ErrorCode::Invalid, "Sancho error: the program is not UTF-8 text");
   Program program;
-  std::set<std::string, std::less<>> tables;
+  std::set<std::string, std::less<>> tables, constants;
   const auto most_levels = detail::DepthLimit(kMostLevels);
   enum class In : uint8_t { Nothing, Input, Table } inside = In::Nothing;
   for (auto& [belongs, tokens] : SplitLines(text)) {
@@ -533,13 +756,29 @@ Program Parse(std::string_view text) {
       else ParseTableLine(in, program.tables.back());
     } else {
       if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
-      const bool input = in.Take("input");
-      if (!input && !in.Take("table"))
+      const bool let = in.Take("let"), parameter = !let && in.Take("parameter");
+      const bool input = !let && !parameter && in.Take("input");
+      if (!let && !parameter && !input && !in.Take("table"))
         in.Fail("expected 'input' or 'table', found " + in.Found(),
                 in.Sees("=", 1) ? "the lines of a table are indented by two spaces"
                                 : "a program is made of tables, such as `table t: each row of trades`, and indented lines below that give each row its values");
       auto [name, place] = in.Name();
       if (tables.contains(name)) Refuse(place, "there is a table '" + name + "' above", "choose another name");
+      if (constants.contains(name)) Refuse(place, "'" + name + "' has a value above", "choose another name");
+      if (let || parameter) {
+        Constant constant{name, place};
+        if (parameter) {
+          in.Need(":", "a parameter has a type, as in `parameter least : float = 0`");
+          constant.type = ParseType(in);
+        }
+        if (let) in.Need("=");
+        if (let || in.Take("=")) constant.value = in.Expression();
+        program.constants.push_back(std::move(constant));
+        constants.insert(name);
+        inside = In::Nothing;
+        in.End();
+        continue;
+      }
       if (input) {
         program.inputs.push_back({name, place});
         inside = In::Input;

@@ -90,6 +90,9 @@ struct QueryAccess {
   // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.
   static void End(ResultStream&);
   static const Schema& OutputSchema(const Query&);
+  // Whether no row of the query can have a null in this column, by the schema, the metadata of the files or the buffers of a table.
+  // False if a look at the rows would have to tell.
+  static bool HasNoNulls(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
                                  SinkOverlap overlap = {});
