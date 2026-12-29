@@ -292,7 +292,7 @@ class TableChecker {
     return Known({.op = Op::Found, .type = type.With(type.optional || !known_.contains(RowThere(lookup))), .index = column, .step = lookup});
   }
 
-  ValuePtr Condition(const Node& node, Asked& asked) {
+  QUIXOTE_OWN_FRAME ValuePtr Condition(const Node& node, Asked& asked) {
     detail::CheckStack();
     switch (node.kind) {
       case Node::Kind::Not: {
@@ -549,7 +549,7 @@ class TableChecker {
       case Node::Kind::Missing: return Make({.op = Op::Missing, .type = {Kind::Missing, true}});
       case Node::Kind::Name: return Named(node.text, node.place);
       case Node::Kind::Column: return OfRow(node);
-      case Node::Kind::Minus: {
+      case Node::Kind::Minus: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         const auto& of = *node.parts[0];
         if (of.kind == Node::Kind::Int) return WholeNumber("-" + of.text, node.place);
         if (of.kind == Node::Kind::Decimal) return WithPoint("-" + of.text, of.place);
@@ -558,33 +558,33 @@ class TableChecker {
         if (!Number(value->type.kind)) Refuse(node.place, "a minus is for numbers, and this is " + Name(value->type.kind));
         const auto type = value->type;
         return Calculated({.op = Op::Minus, .type = type, .parts = {std::move(value)}});
-      }
+      }();
       case Node::Kind::Arithmetic: return Arithmetic(node);
-      case Node::Kind::Compare: {
+      case Node::Kind::Compare: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         static const std::map<std::string, Op, std::less<>> signs{
             {"==", Op::Equal}, {"!=", Op::NotEqual}, {"<", Op::Less}, {"<=", Op::LessEqual}, {">", Op::Greater}, {">=", Op::GreaterEqual}};
         return Compare(signs.at(node.text), Bind(*node.parts[0]), Bind(*node.parts[1]), node.place);
-      }
-      case Node::Kind::Same: {
+      }();
+      case Node::Kind::Same: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         auto sides = Comparable({Bind(*node.parts[0]), Bind(*node.parts[1])}, node.place);
         return Make({.op = Op::Same, .type = {Kind::Bool, false}, .parts = std::move(sides)});
-      }
-      case Node::Kind::Like: {
+      }();
+      case Node::Kind::Like: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         std::vector<ValuePtr> sides{Bind(*node.parts[0]), Bind(*node.parts[1])};
         for (std::size_t i = 0; i < 2; ++i)
           if (sides[i]->type.kind != Kind::Text) Refuse(node.parts[i]->place, "`like` compares texts, and this is " + Name(sides[i]->type.kind));
         const Type type{Kind::Bool, sides[0]->type.optional || sides[1]->type.optional};
         return Make({.op = Op::Like, .type = type, .parts = std::move(sides)});
-      }
-      case Node::Kind::In: {
+      }();
+      case Node::Kind::In: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         std::vector<ValuePtr> parts;
         for (const auto& part : node.parts) parts.push_back(Bind(*part));
         if (parts[0]->type.kind == Kind::Missing) Refuse(node.place, "nothing equals missing", "ask `is missing` or `is present`");
         parts = Comparable(std::move(parts), node.place);
         const Type type{Kind::Bool, std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; })};
         return Make({.op = Op::In, .type = type, .parts = std::move(parts)});
-      }
-      case Node::Kind::Between: {
+      }();
+      case Node::Kind::Between: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         const auto value = Bind(*node.parts[0]);
         std::vector<ValuePtr> bounds;
         if (!node.lower_word.empty()) bounds.push_back(Compare(node.lower_word == "from" ? Op::GreaterEqual : Op::Greater, value, Bind(*node.parts[1]), node.place));
@@ -593,12 +593,12 @@ class TableChecker {
         detail::ChargePlanWork(value->nodes);  // It stands in both, and can hold others of its kind.
         const Type type{Kind::Bool, bounds[0]->type.optional || bounds[1]->type.optional};
         return Make({.op = Op::And, .type = type, .parts = std::move(bounds)});
-      }
-      case Node::Kind::IsMissing: case Node::Kind::IsPresent: case Node::Kind::Not: case Node::Kind::And: case Node::Kind::Or: {
+      }();
+      case Node::Kind::IsMissing: case Node::Kind::IsPresent: case Node::Kind::Not: case Node::Kind::And: case Node::Kind::Or: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         Asked asked;
         return Condition(node, asked);
-      }
-      case Node::Kind::If: {
+      }();
+      case Node::Kind::If: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         Asked asked;
         auto condition = Condition(*node.parts[0], asked);
         if (condition->type.optional)
@@ -613,17 +613,18 @@ class TableChecker {
         values = InOneType(std::move(values), node.place);
         const auto type = values[0]->type.With(values[0]->type.optional || values[1]->type.optional);
         return Make({.op = Op::If, .type = type, .parts = {std::move(condition), std::move(values[0]), std::move(values[1])}});
-      }
+      }();
       case Node::Kind::Otherwise: return Otherwise(node);
       case Node::Kind::Call: return Call(node);
-      case Node::Kind::Rows:
+      case Node::Kind::Rows: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         Refuse(node.place, "these are many rows, and one value is needed",
                "write one of its columns, such as `" + Example(above_[Above(node)], &node) + "." + above_[Above(node)].columns.front().name + "`");
+      }();
     }
     Refuse(node.place, "this has no value");
   }
 
-  ValuePtr Otherwise(const Node& node) {
+  QUIXOTE_OWN_FRAME ValuePtr Otherwise(const Node& node) {
     if (!node.readings.empty()) {
       std::string texts;
       for (const auto& reading : node.readings)
@@ -636,7 +637,7 @@ class TableChecker {
     return Make({.op = Op::Otherwise, .type = type, .parts = std::move(values)});
   }
 
-  ValuePtr Arithmetic(const Node& node) {
+  QUIXOTE_OWN_FRAME ValuePtr Arithmetic(const Node& node) {
     auto left = Bind(*node.parts[0]), right = Bind(*node.parts[1]);
     for (const auto* side : {&left, &right}) {
       const auto kind = (*side)->type.kind;
@@ -662,7 +663,7 @@ class TableChecker {
     return Calculated({.op = op, .type = type, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});
   }
 
-  ValuePtr OfRow(const Node& node) {
+  QUIXOTE_OWN_FRAME ValuePtr OfRow(const Node& node) {
     const auto& of = *node.parts[0];
     if (const auto row = Row(of)) {
       const auto& other = Seen(*row);
@@ -683,7 +684,7 @@ class TableChecker {
     Refuse(node.place, "only a row has columns", "a row is for example `last(quotes of sym through ts)`");
   }
 
-  ValuePtr Call(const Node& node) {
+  QUIXOTE_OWN_FRAME ValuePtr Call(const Node& node) {
     if (node.parts.size() == 1 && node.parts[0]->kind == Node::Kind::Rows && Row(node))
       Refuse(node.place, "this is a row, and one value is needed", "write one of its columns: `" + node.text + "(…)." + above_[places_.at(node.parts[0]->text)].columns.front().name + "`");
     if (const auto* function = FindFunction(node.text)) {

@@ -237,11 +237,15 @@ class Parser {
     return name;
   }
 
-  // An expression, from the weakest binding to the strongest.
+  // An expression, from the weakest binding to the strongest. Most values pass through all of these functions, and inside of brackets again.
+  // So each keeps its frame small, and leaves the work to another function if there is any.
   NodePtr Expression() {
     const auto begin = at_;
     auto value = Either();
-    if (!Sees("if")) return value;
+    return Sees("if") ? Choice(std::move(value), begin) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Choice(NodePtr value, std::size_t begin) {
     auto node = Make(Node::Kind::If, place());
     node.first = begin;
     ++at_;
@@ -314,8 +318,8 @@ class Parser {
     return std::make_unique<Node>(std::move(node));
   }
 
-  NodePtr Operator(NodePtr left, NodePtr (Parser::*right)()) {
-    auto node = Behind(std::move(left), Node::Kind::Arithmetic, token().text);
+  QUIXOTE_OWN_FRAME NodePtr Operator(NodePtr left, NodePtr (Parser::*right)(), Node::Kind kind = Node::Kind::Arithmetic) {
+    auto node = Behind(std::move(left), kind, kind == Node::Kind::Arithmetic ? token().text : "");
     ++at_;
     node.parts.push_back((this->*right)());
     return Finish(std::move(node));
@@ -323,28 +327,19 @@ class Parser {
 
   NodePtr Either() {
     auto value = Both();
-    while (Sees("or")) {
-      auto node = Behind(std::move(value), Node::Kind::Or);
-      ++at_;
-      node.parts.push_back(Both());
-      value = Finish(std::move(node));
-    }
+    while (Sees("or")) value = Operator(std::move(value), &Parser::Both, Node::Kind::Or);
     return value;
   }
 
   NodePtr Both() {
     auto value = Negation();
-    while (Sees("and")) {
-      auto node = Behind(std::move(value), Node::Kind::And);
-      ++at_;
-      node.parts.push_back(Negation());
-      value = Finish(std::move(node));
-    }
+    while (Sees("and")) value = Operator(std::move(value), &Parser::Negation, Node::Kind::And);
     return value;
   }
 
-  NodePtr Negation() {
-    if (!Sees("not")) return Filled();
+  NodePtr Negation() { return Sees("not") ? Negated() : Filled(); }
+
+  QUIXOTE_OWN_FRAME NodePtr Negated() {
     const Inside inside(*this);
     auto node = Make(Node::Kind::Not, place());
     const auto first = ++at_;
@@ -362,6 +357,10 @@ class Parser {
   NodePtr Filled() {
     const auto first = at_;
     auto value = Comparison();
+    return Sees("otherwise") ? Filling(std::move(value), first) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Filling(NodePtr value, std::size_t first) {
     while (Sees("otherwise")) {
       auto node = Behind(std::move(value), Node::Kind::Otherwise);
       const auto word = at_, second = ++at_;
@@ -397,29 +396,33 @@ class Parser {
   }
 
   NodePtr Comparison() {
+    auto value = Sum();
+    return token().kind == Token::Kind::Name || token().kind == Token::Kind::Sign ? Compared(std::move(value)) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Compared(NodePtr value) {
     constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
     const auto compares = [&] { return token().kind == Token::Kind::Sign && words::Has(comparisons, token().text); };
-    auto value = Sum();
-    if (compares()) {
+    if (compares()) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Compare, token().text);
       ++at_;
       node.parts.push_back(Sum());
       if (compares()) Refuse(place(), "comparisons cannot be chained", "write `a < b and b < c`, or `b from a before c`");
       return Finish(std::move(node));
-    }
-    if (Sees("same") && Sees("as", 1)) {
+    }();
+    if (Sees("same") && Sees("as", 1)) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Same);
       at_ += 2;
       node.parts.push_back(Sum());
       return Finish(std::move(node));
-    }
-    if (Sees("is")) {
+    }();
+    if (Sees("is")) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Sees("missing", 1) ? Node::Kind::IsMissing : Node::Kind::IsPresent);
       ++at_;
       if (!Take("missing") && !Take("present")) NotAsked(*node.parts[0]);
       return Finish(std::move(node));
-    }
-    if (Sees("from") || Sees("after") || Sees("before") || Sees("through")) {
+    }();
+    if (Sees("from") || Sees("after") || Sees("before") || Sees("through")) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Between);
       if (Sees("from") || Sees("after")) {
         node.lower_word = Sees("from") ? "from" : "after";
@@ -432,7 +435,7 @@ class Parser {
         node.parts.push_back(Sum());
       }
       return Finish(std::move(node));
-    }
+    }();
     std::optional<Node> negated;
     if (Sees("not") && (Sees("in", 1) || Sees("like", 1))) {
       negated = Make(Node::Kind::Not, place());
@@ -440,21 +443,25 @@ class Parser {
       ++at_;
     }
     if (Sees("in")) {
-      auto node = Behind(std::move(value), Node::Kind::In);
-      ++at_;
-      if (!Sees("("))
-        Fail("`in` compares with a list of values, such as `(1, 2)`", "whether another table has it will be written `exists(…)`");
-      const Inside inside(*this);
-      ++at_;
-      do node.parts.push_back(Expression());
-      while (Take(","));
-      Need(")");
-      value = Finish(std::move(node));
+      value = [&]() QUIXOTE_OWN_FRAME -> NodePtr {
+        auto node = Behind(std::move(value), Node::Kind::In);
+        ++at_;
+        if (!Sees("("))
+          Fail("`in` compares with a list of values, such as `(1, 2)`", "whether another table has it will be written `exists(…)`");
+        const Inside inside(*this);
+        ++at_;
+        do node.parts.push_back(Expression());
+        while (Take(","));
+        Need(")");
+        return Finish(std::move(node));
+      }();
     } else if (Sees("like")) {
-      auto node = Behind(std::move(value), Node::Kind::Like);
-      ++at_;
-      node.parts.push_back(Sum());
-      value = Finish(std::move(node));
+      value = [&]() QUIXOTE_OWN_FRAME -> NodePtr {
+        auto node = Behind(std::move(value), Node::Kind::Like);
+        ++at_;
+        node.parts.push_back(Sum());
+        return Finish(std::move(node));
+      }();
     } else if (Sees("=")) {
       Fail("'=' defines a name");
     }
@@ -488,30 +495,44 @@ class Parser {
   }
 
   NodePtr Unary() {
-    if (Sees("-")) {
-      const Inside inside(*this);
-      auto node = Make(Node::Kind::Minus, place());
-      ++at_;
-      node.parts.push_back(Unary());
-      return Finish(std::move(node));
-    }
+    if (Sees("-")) return Minus();
     auto value = Postfix();
     if (Sees("^")) NotYet(place(), "a power");
     return value;
   }
 
+  QUIXOTE_OWN_FRAME NodePtr Minus() {
+    const Inside inside(*this);
+    auto node = Make(Node::Kind::Minus, place());
+    ++at_;
+    node.parts.push_back(Unary());
+    return Finish(std::move(node));
+  }
+
   NodePtr Postfix() {
     auto value = Primary();
-    while (Take(".")) {
-      auto node = Behind(std::move(value), Node::Kind::Column);
-      std::tie(node.text, node.place) = Name("a column");
-      value = Finish(std::move(node));
-    }
+    while (Take(".")) value = OfRow(std::move(value));
     return value;
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr OfRow(NodePtr row) {
+    auto node = Behind(std::move(row), Node::Kind::Column);
+    std::tie(node.text, node.place) = Name("a column");
+    return Finish(std::move(node));
   }
 
   NodePtr Primary() {
     const Inside inside(*this);
+    if (!Sees("(")) return Plain();
+    const auto opened = at_++;
+    auto value = Expression();
+    Need(")");
+    value->first = opened;
+    value->bracketed = true;
+    return value;
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Plain() {
     const auto& t = token();
     const auto literal = [&](Node::Kind kind, std::string text) {
       if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
@@ -533,14 +554,6 @@ class Parser {
     if (t.kind == Token::Kind::Moment) NotYet(t.place, "a date or time that is written out");
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
     if (Sees("missing")) return literal(Node::Kind::Missing, word);
-    if (Sees("(")) {
-      const auto opened = at_++;
-      auto value = Expression();
-      Need(")");
-      value->first = opened;
-      value->bracketed = true;
-      return value;
-    }
     if (SeesName()) {
       const bool picks = Sees("last") || Sees("next") || Sees("history");
       if (picks && (token(1).kind == Token::Kind::Int || Sees("of", 1) || Sees("up", 1))) NotYet(t.place, "a window such as `" + word + " … of`");
@@ -564,7 +577,7 @@ class Parser {
     return out;
   }
 
-  NodePtr RowsOf() {
+  QUIXOTE_OWN_FRAME NodePtr RowsOf() {
     auto node = Make(Node::Kind::Rows, place(), token().text);
     ++at_;
     if (Sees("[")) NotYet(place(), "a lookup by key, `" + node.text + "[…]`,");
@@ -588,7 +601,7 @@ class Parser {
     return Finish(std::move(node));
   }
 
-  NodePtr Call() {
+  QUIXOTE_OWN_FRAME NodePtr Call() {
     auto node = Make(Node::Kind::Call, place(), token().text);
     at_ += 2;
     const auto option = [&] {
