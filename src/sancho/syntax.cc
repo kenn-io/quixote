@@ -6,6 +6,7 @@
 #include <charconv>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -313,7 +314,8 @@ class Parser {
 
   NodePtr Finish(Node node) const {
     for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
-    if (node.upper) node.depth = std::max(node.depth, node.upper->depth + 1);
+    for (const auto* bound : {&node.lower, &node.upper, &node.known})
+      if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
     if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
     return std::make_unique<Node>(std::move(node));
   }
@@ -534,9 +536,8 @@ class Parser {
 
   QUIXOTE_OWN_FRAME NodePtr Plain() {
     const auto& t = token();
+    if ((t.kind == Token::Kind::Int || t.kind == Token::Kind::Decimal) && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text)) return Length();
     const auto literal = [&](Node::Kind kind, std::string text) {
-      if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
-        NotYet(t.place, "a length of time");
       auto node = Make(kind, t.place, text);
       ++at_;
       return Finish(std::move(node));
@@ -568,6 +569,38 @@ class Parser {
     Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
   }
 
+  // A length of time, such as `5 min` or `1.5 s`.
+  QUIXOTE_OWN_FRAME NodePtr Length() {
+    static const std::map<std::string_view, int64_t> units{{"ns", 1}, {"us", 1'000}, {"ms", 1'000'000}, {"s", 1'000'000'000}, {"min", 60'000'000'000}, {"h", 3'600'000'000'000}};
+    const auto start = place();
+    const auto text = token().text;
+    const auto unit = units.find(token(1).text);
+    if (unit == units.end()) NotYet(start, "a length of days or months", "a day is not always 24 h; if you mean that, write `24 h`");
+    // One digit after the other. Behind the point each of them stands for a tenth of the unit before.
+    int64_t total = 0, worth = unit->second;
+    bool fits = true, behind = false;
+    for (const char c : text) {
+      if (c == '_') continue;
+      if (c == '.') {
+        behind = true;
+        continue;
+      }
+      int64_t part = 0;
+      if (behind) {
+        if (worth % 10 && c != '0') Refuse(start, "a length of time is a whole number of nanoseconds");
+        worth /= 10;
+        fits = fits && !__builtin_mul_overflow(int64_t{c - '0'}, worth, &part);
+      } else {
+        fits = fits && !__builtin_mul_overflow(total, int64_t{10}, &total) && !__builtin_mul_overflow(int64_t{c - '0'}, worth, &part);
+      }
+      fits = fits && !__builtin_add_overflow(total, part, &total);
+    }
+    if (!fits) Refuse(start, "this length of time does not fit", "the longest one has about 292 years");
+    auto node = Make(Node::Kind::Duration, start, std::to_string(total));
+    at_ += 2;
+    return Finish(std::move(node));
+  }
+
   static std::string Unquote(std::string_view text) {
     std::string out;
     for (std::size_t i = 1; i + 1 < text.size(); ++i) {
@@ -591,13 +624,24 @@ class Parser {
       node.parts.push_back(Postfix());
     }
     if (Sees("as")) NotYet(place(), "a name for the row");
-    if (Sees("from") || Sees("after") || Sees("at")) NotYet(place(), "`" + std::string(token().text) + "`");
+    if (Sees("from") || Sees("after")) {
+      node.from = Sees("from");
+      ++at_;
+      node.lower = Sum();
+    }
     if (Sees("through") || Sees("before")) {
       node.through = Sees("through");
       ++at_;
       node.upper = Sum();
+    } else if (!node.lower && Take("at")) {
+      node.at = true;
+      node.upper = Sum();
     }
-    if ((Sees("known") && Sees("by", 1)) || Sees("last")) NotYet(place(), "`" + std::string(token().text) + "` after rows");
+    if (Sees("known") && Sees("by", 1)) {
+      at_ += 2;
+      node.known = Sum();
+    }
+    if (Sees("last")) NotYet(place(), "`last` after rows");
     return Finish(std::move(node));
   }
 
@@ -684,7 +728,11 @@ void ParseInputLine(Parser& in, Input& input) {
       }
       return;
     }
-  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("known") || in.Sees("define") || in.Sees("measure"))) {
+  } else if (!in.Sees(":", 1) && in.Take("known")) {
+    if (input.known) Refuse(start, "an input says once when its rows are known");
+    input.known = in.Expression();
+    return;
+  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("define") || in.Sees("measure"))) {
     NotYet(start, "`" + std::string(in.token().text) + "` in an input");
   }
   auto [name, place] = in.Name("a column");
@@ -697,8 +745,13 @@ void ParseInputLine(Parser& in, Input& input) {
 
 void ParseTableLine(Parser& in, Table& table) {
   const auto start = in.place();
-  const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
   Line line{.kind = Line::Kind::Equation, .place = start};
+  if (!in.Sees("=", 1) && !in.Sees(":", 1) && in.Take("hindsight")) {
+    line.hindsight = true;
+    if (in.Sees("let") && !in.Sees("=", 1)) Refuse(start, "a `let` is not in the result, so it needs no mark", "mark the columns that use it");
+  }
+  const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
+  if (plain && in.Sees("known")) NotYet(start, "`known` in a table");
   if (in.Take("where")) {
     line.kind = Line::Kind::Where;
     line.value = in.Expression();
@@ -743,10 +796,12 @@ void ParseHeader(Parser& in, Table& table) {
   if (table.kind == Table::Kind::Groups) {
     in.Need("by");
     do {
-      if (in.Sees("time") && in.SeesName(1)) NotYet(in.place(), "`time` before a group key");
-      table.keys.push_back(in.Name("a group key"));
+      GroupKey key;
+      key.time = in.SeesName(1) && in.Take("time");
+      std::tie(key.name, key.place) = in.Name("a group key");
       if (in.Sees("(")) in.Fail("a group key that is calculated has a name", "write `by sym, start = floor(ts, 5 min)`");
-      if (in.Sees("=")) NotYet(in.place(), "a group key that is calculated");
+      if (in.Take("=")) key.value = in.Expression();
+      table.keys.push_back(std::move(key));
     } while (in.Take(","));
     if (in.Sees("split")) NotYet(in.place(), "`split when`");
   }
@@ -772,6 +827,8 @@ Program Parse(std::string_view text) {
       else ParseTableLine(in, program.tables.back());
     } else {
       if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
+      const bool hindsight = in.Take("hindsight");
+      if (hindsight && !in.Sees("table")) in.Fail("expected 'table', found " + in.Found(), "`hindsight` in the first column marks a whole table");
       const bool let = in.Take("let"), parameter = !let && in.Take("parameter");
       const bool input = !let && !parameter && in.Take("input");
       if (!let && !parameter && !input && !in.Take("table"))
@@ -802,6 +859,7 @@ Program Parse(std::string_view text) {
         if (in.Sees("(") || in.Sees("=")) NotYet(in.place(), "a table with parameters");
         in.Need(":");
         Table table{.name = name, .place = place};
+        table.hindsight = hindsight;
         ParseHeader(in, table);
         program.tables.push_back(std::move(table));
         inside = In::Table;

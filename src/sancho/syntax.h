@@ -53,6 +53,7 @@ struct Reading {
 struct Node {
   enum class Kind : uint8_t {
     Int, Decimal, Float, Text, Bool,  // `text` is the value, for a Text without its quotes.
+    Duration,    // `text` is the number of nanoseconds.
     Name,        // `text`
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
@@ -76,6 +77,9 @@ struct Node {
   std::vector<NodePtr> parts = {};
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
+  NodePtr lower = {}, known = {};  // Of Rows: the other bounds of a cut.
+  bool from = false;               // Whether `lower` itself belongs to it.
+  bool at = false;                 // `upper` is the only time that belongs to it.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
@@ -112,6 +116,7 @@ struct Input {
   Place place;
   std::vector<InputColumn> columns = {};
   Places places = {};  // Of the columns.
+  NodePtr known = {};  // When a row is known, such as `ts + 2 h`.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
 };
 
@@ -123,6 +128,15 @@ struct Line {
   NodePtr value = {};  // Not for Keep.
   bool all = false;    // For Keep: all but `names`, and not just these.
   std::vector<std::pair<std::string, Place>> names = {};
+  bool hindsight = false;
+};
+
+// Such as `sym`, or `time start = floor(ts, 5 min)`.
+struct GroupKey {
+  std::string name;
+  Place place;
+  bool time = false;   // Whether the program says that this one is the time of the groups.
+  NodePtr value = {};  // Null for a column of the source.
 };
 
 struct Table {
@@ -132,8 +146,9 @@ struct Table {
   Kind kind = Kind::Rows;
   std::string source = {};
   Place source_place = {};
-  std::vector<std::pair<std::string, Place>> keys = {};  // For Groups.
+  std::vector<GroupKey> keys = {};  // For Groups.
   NodePtr where = {};  // At the end of the header.
+  bool hindsight = false;
   std::vector<Line> lines = {};
 };
 

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MIT
+#include "sancho/known.h"
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "decimal.h"
+#include "sancho/values.h"
+#include "stack_guard.h"
+
+namespace quixote::sancho {
+namespace {
+using Op = Value::Op;
+using Status = TableCore::Status;
+// Nanoseconds after the time that is measured from. Never and Always are far outside of what 64 bits can add up to.
+using Span = detail::Int128;
+constexpr Span kAlways = Span{1} << 100, kNever = -kAlways;
+Span Plus(Span a, Span b) { return a <= kNever || b <= kNever ? kNever : a >= kAlways || b >= kAlways ? kAlways : a + b; }
+
+// The least and the most that a moment lies after the time that is measured from.
+struct Range {
+  Span low = kNever, high = kAlways;
+};
+
+std::string Shown(Span span) {
+  constexpr std::array<std::pair<const char*, int64_t>, 6> units{{{"h", 3'600'000'000'000}, {"min", 60'000'000'000}, {"s", 1'000'000'000}, {"ms", 1'000'000}, {"us", 1'000}, {"ns", 1}}};
+  if (span == 0) return "0 s";
+  std::string out;
+  auto rest = span < 0 ? -span : span;
+  for (const auto& [name, size] : units) {
+    if (const auto count = static_cast<int64_t>(rest / size)) out += (out.empty() ? "" : " ") + std::to_string(count) + " " + name;
+    rest %= size;
+  }
+  return (span < 0 ? "-" : "") + out;
+}
+
+// What to say about a value that is not known yet.
+struct Reason {
+  Place place;  // Line 0 if it is that of the column.
+  std::string text, advice;
+};
+
+class Known {
+ public:
+  // What a value is measured from: the time of the row, or for what makes the groups the time of a row of the source.
+  enum Mode : uint8_t { kRow, kSource };
+
+  Known(const TableCore& table, const Core& above) : table_(table), above_(above), source_(above[table.source]) {
+    // In their order, as each step reads those above it. So a long chain of them does not nest calls.
+    for (const auto& step : table.steps) {
+      const auto* value = std::get_if<ValuePtr>(&step);
+      multiples_.push_back(value ? Multiple(**value) : 0);
+      for (const auto mode : {kRow, kSource}) {
+        ranges_[mode].push_back(value ? Of(**value, mode) : Range{});
+        until_[mode].push_back(value ? Until(**value, mode) : OfLookup(std::get<Lookup>(step), mode));
+      }
+    }
+  }
+
+  // How long after that the value can still depend on new data.
+  Span Until(const Value& value, Mode mode) const {
+    detail::CheckStack();
+    switch (value.op) {
+      case Op::Source:
+        if (source_.status != Status::Timed) return Foreign(source_, value.index);
+        if (source_.columns[value.index].hindsight) return kAlways;
+        return mode == kSource ? source_.delay : table_.delay;
+      case Op::Key: return table_.delay;
+      case Op::Own: return until_[mode][value.step];
+      case Op::Found: return std::max(until_[mode][value.step], Foreign(above_[std::get<Lookup>(table_.steps[value.step]).table], value.index));
+      default: {
+        Span out = kNever;
+        for (const auto& part : value.parts) out = std::max(out, Until(*part, mode));
+        return out;
+      }
+    }
+  }
+
+  // Where a moment lies.
+  Range Of(const Value& value, Mode mode) const {
+    detail::CheckStack();
+    if (value.type.kind != Kind::Instant) return {};
+    switch (value.op) {
+      case Op::Source: return value.index == source_.time && (mode == kSource || table_.kind == TableCore::Kind::Rows) ? Range{0, 0} : Range{};
+      case Op::Key: return value.index == table_.time ? Range{0, 0} : Range{};
+      case Op::Own: return ranges_[mode][value.step];
+      case Op::Found: {
+        const auto& lookup = std::get<Lookup>(table_.steps[value.step]);
+        return {kNever, value.index == above_[lookup.table].time && lookup.upper ? Of(*lookup.upper, mode).high : kAlways};
+      }
+      case Op::Add: case Op::Subtract: {
+        const bool turned = value.parts[0]->type.kind == Kind::Duration;
+        const auto &time = *value.parts[turned], &length = *value.parts[!turned];
+        if (length.op != Op::Literal && length.op != Op::Given) return {};
+        const Span step = value.op == Op::Add ? Span{std::stoll(length.text)} : -Span{std::stoll(length.text)};
+        const auto range = Of(time, mode);
+        return {Plus(range.low, step), Plus(range.high, step)};
+      }
+      case Op::Function: {
+        const auto first = Of(*value.parts[0], mode);
+        if (value.text == "floor") return {Plus(first.low, -Span{std::stoll(value.parts[1]->text)}), first.high};
+        if (value.text != "least" && value.text != "greatest") return {};
+        return OfSome(value.parts, mode, value.text == "least");
+      }
+      case Op::If: return OfSome({value.parts[1], value.parts[2]}, mode, false);
+      case Op::Otherwise: return OfSome(value.parts, mode, false);
+      default: return {};
+    }
+  }
+
+  // A length of time of which the moment is a whole multiple since 1970, or 0 if none is known.
+  int64_t Multiple(const Value& value) const {
+    detail::CheckStack();
+    switch (value.op) {
+      case Op::Source: return value.index == source_.time ? source_.multiple : 0;
+      case Op::Key: return Multiple(*table_.columns[value.index].value);
+      case Op::Own: return multiples_[value.step];
+      case Op::Function: return value.text == "floor" && value.type.kind == Kind::Instant ? std::stoll(value.parts[1]->text) : 0;
+      case Op::Add: case Op::Subtract: {
+        const auto& length = *value.parts[1];
+        if (value.type.kind != Kind::Instant || (length.op != Op::Literal && length.op != Op::Given) || length.type.kind != Kind::Duration) return 0;
+        const auto multiple = Multiple(*value.parts[0]);
+        return multiple && std::stoll(length.text) % multiple == 0 ? multiple : 0;
+      }
+      default: return 0;
+    }
+  }
+
+  // In words, what makes a value depend on data that come more than `limit` later.
+  Reason Why(const Value& value, Mode mode, Span limit) const {
+    for (const auto* at = &value;;) {
+      const auto late = [&](const std::vector<ValuePtr>& parts) {
+        const auto part = std::ranges::find_if(parts, [&](const auto& p) { return Until(*p, mode) > limit; });
+        return part == parts.end() ? nullptr : part->get();
+      };
+      if (at->op == Op::Source) return Late(source_, at->index);
+      if (at->op == Op::Own) {
+        at = std::get<ValuePtr>(table_.steps[at->step]).get();
+        continue;
+      }
+      if (at->op != Op::Found) {
+        at = late(at->parts);
+        if (!at) return {{0, 0}, "it depends on later data", ""};
+        continue;
+      }
+      const auto& lookup = std::get<Lookup>(table_.steps[at->step]);
+      const auto& other = above_[lookup.table];
+      if (Foreign(other, at->index) > limit) return Late(other, at->index);
+      if (const auto* part = late(Parts(lookup))) {
+        at = part;
+        continue;
+      }
+      const auto end = Cut(lookup, mode);
+      if (end >= kAlways)
+        return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
+      const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
+      if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
+      return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+    }
+  }
+
+  std::string TimeName() const { return table_.columns[*table_.time].name; }
+
+ private:
+  // A column of a row of another table, apart from when that row is known.
+  static Span Foreign(const TableCore& table, std::size_t column) { return table.status == Status::Open || table.columns[column].hindsight ? kAlways : kNever; }
+
+  static Reason Late(const TableCore& table, std::size_t column) {
+    if (table.status == Status::Open) return {{0, 0}, "'" + table.name + "' is complete only at the end of the data", ""};
+    return {{0, 0}, "'" + table.columns[column].name + "' of '" + table.name + "' is marked `hindsight`", ""};
+  }
+
+  static std::vector<ValuePtr> Parts(const Lookup& lookup) {
+    auto parts = lookup.keys;
+    for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
+      if (bound) parts.push_back(bound);
+    return parts;
+  }
+
+  Span OfLookup(const Lookup& lookup, Mode mode) const {
+    Span out = kNever;
+    for (const auto& part : Parts(lookup)) out = std::max(out, Until(*part, mode));
+    const auto status = above_[lookup.table].status;
+    return status == Status::Constant ? out : status == Status::Open ? kAlways : std::max(out, Cut(lookup, mode));
+  }
+
+  // When all rows that a cut lets through are known.
+  Span Cut(const Lookup& lookup, Mode mode) const {
+    const auto& other = above_[lookup.table];
+    auto out = kAlways;
+    if (lookup.known) out = Of(*lookup.known, mode).high;
+    if (!lookup.upper) return out;
+    // On a grid the row before a point is a whole step before it.
+    const auto multiple = lookup.through || !other.multiple ? 0 : Multiple(*lookup.upper);
+    const Span step = multiple && multiple % other.multiple == 0 ? other.multiple : 0;
+    return std::min(out, Plus(Of(*lookup.upper, mode).high, other.delay - step));
+  }
+
+  // One of several moments, or the least of them.
+  Range OfSome(const std::vector<ValuePtr>& parts, Mode mode, bool least) const {
+    Range out{kAlways, kNever};
+    std::optional<Span> present;
+    for (const auto& part : parts) {
+      const auto range = Of(*part, mode);
+      out = {std::min(out.low, range.low), std::max(out.high, range.high)};
+      if (!part->type.optional) present = present ? std::min(*present, range.high) : range.high;
+    }
+    if (least && present) out.high = *present;  // It is at most each of those that are there.
+    return out;
+  }
+
+  const TableCore& table_;
+  const Core& above_;
+  const TableCore& source_;
+  // Of the steps, for each mode.
+  std::array<std::vector<Span>, 2> until_;
+  std::array<std::vector<Range>, 2> ranges_;
+  std::vector<int64_t> multiples_;
+};
+}  // namespace
+
+void Settle(TableCore& table, const Core& above) {
+  if (table.kind == TableCore::Kind::Input) {
+    table.status = table.clock ? Status::Timed : Status::Constant;
+    return;
+  }
+  const auto& source = above[table.source];
+  const auto whole = "write `hindsight table " + table.name + "` if that is meant";
+  const auto marked = std::ranges::find(table.columns, true, &Column::hindsight);
+  if (table.hindsight) {
+    if (!table.clock) Refuse(table.place, "'" + table.name + "' has no time, so nothing in it can be too early", "leave out `hindsight`");
+    if (marked != table.columns.end()) Refuse(marked->place, "all of '" + table.name + "' is marked already", "leave out this `hindsight`");
+    table.status = Status::Open;
+    return;
+  }
+  if (!table.clock) {
+    if (marked != table.columns.end()) Refuse(marked->place, "'" + table.name + "' has no time, so nothing in it can be too early", "leave out `hindsight`");
+    const auto constant = [&](const Step& step) { return !std::holds_alternative<Lookup>(step) || above[std::get<Lookup>(step).table].status == Status::Constant; };
+    table.status = source.status == Status::Constant && std::ranges::all_of(table.steps, constant) ? Status::Constant : Status::Open;
+    return;
+  }
+  if (source.status == Status::Open) Refuse(table.place, "'" + table.name + "' has a time, but '" + source.name + "' is complete only at the end of the data", whole);
+  table.status = Status::Timed;
+  Known known(table, above);
+  const bool rows = table.kind == TableCore::Kind::Rows;
+  const auto after = [](const Reason& reason) { return reason.advice.empty() ? "" : reason.advice + ", or "; };
+  // What decides which rows there are.
+  const auto check = [&](const Value& value, const std::string& what, Place place) {
+    const auto mode = rows ? Known::kRow : Known::kSource;
+    const Span limit = rows ? table.delay : source.delay;
+    if (known.Until(value, mode) <= limit) return;
+    const auto reason = known.Why(value, mode, limit);
+    Refuse(reason.place.line ? reason.place : place, what + " looks ahead: " + reason.text, after(reason) + whole);
+  };
+  for (const auto& condition : table.where) check(*condition, "`where`", table.place);
+  for (const auto key : table.keys)
+    if (!rows) check(*table.columns[key].value, "the group key '" + table.columns[key].name + "'", table.columns[key].place);
+  for (std::size_t c = rows ? 0 : table.keys.size(); c < table.columns.size(); ++c) {
+    auto& column = table.columns[c];
+    const bool late = known.Until(*column.value, Known::kRow) > table.delay;
+    if (late && !column.hindsight) {
+      const auto reason = known.Why(*column.value, Known::kRow, table.delay);
+      const auto time = known.TimeName();
+      Refuse(reason.place.line ? reason.place : column.place,
+             "'" + column.name + "' is not known yet when its row is (" + (table.delay ? Shown(table.delay) + " after " : "at ") + time + "): " + reason.text,
+             after(reason) + "write `hindsight " + column.name + " = …` if that is meant");
+    }
+    if (!late && column.hindsight) {
+      if (!column.from_all) Refuse(column.place, "'" + column.name + "' is known with its row and needs no `hindsight`", "leave out the mark");
+      column.hindsight = false;
+    }
+  }
+  if (table.time) table.multiple = known.Multiple(*table.columns[*table.time].value);
+}
+}  // namespace quixote::sancho

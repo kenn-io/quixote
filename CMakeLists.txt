@@ -95,7 +95,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
-  src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
+  src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/known.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS

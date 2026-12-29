@@ -1,8 +1,8 @@
 """Changes all data that become known after a moment. No row that was known by then may notice, if the checker accepts the program.
 
-Random programs try that, with the answers of the interpreter in this folder, which does not know why a program is accepted.
-`random_programs.py` writes the answers for both sets of data into its files, so the engine has to give the same ones, also with many
-threads and from disk.
+That is what docs/design/sancho.md proves of the rule in `src/sancho/known.cc`. Here random programs try it, with the answers of the
+interpreter in this folder, which does not know the rule. `random_programs.py` writes the answers for both sets of data into its files,
+so the engine has to give the same ones, also with many threads and from disk.
 """
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ def written(moment: int) -> str:
 
 
 def a_moment(random) -> int:
-    return ticks(START.isoformat()) + random.randrange(1, 32) * SECOND // 2 + random.choice([0, 0, 1000, 700 * 10**6])
+    # Seldom so late that bars of a minute or an hour are known, too.
+    after = random.choice([0, 0, 0, 0, 0, 60, 3600]) * SECOND
+    return ticks(START.isoformat()) + after + random.randrange(1, 32) * SECOND // 2 + random.choice([0, 0, 1000, 700 * 10**6])
 
 
 def changed(random, columns: dict[str, list], new_value, time: str, delay: int, moment: int) -> list[tuple]:
@@ -46,21 +48,28 @@ def changed(random, columns: dict[str, list], new_value, time: str, delay: int, 
     return out
 
 
-def seen_by(core: dict, rows: pa.Table, moment: int) -> list[tuple]:
-    """The rows of a table that are known by `moment`, as texts, because NaN is not equal to itself."""
+def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay: int | None = None) -> list[tuple]:
+    """The rows of a timed table that are known by `moment`, as texts, because NaN is not equal to itself. Without the columns that have the mark
+    `hindsight`, unless they are asked for."""
+    delay = core.get("delay", 0) if delay is None else delay
     times = rows.column(core["time"]).cast(pa.int64()).to_pylist()
-    return [row for time, *row in zip(times, *(map(repr, column.to_pylist()) for column in rows.columns), strict=True) if time <= moment]
+    columns = [map(repr, rows.column(i).to_pylist()) for i, column in enumerate(core["columns"]) if marked or not column.get("hindsight")]
+    return [row for time, *row in zip(times, *columns, strict=True) if time + delay <= moment]
 
 
 def timed(core: list[dict] | None) -> bool:
-    """Whether the rows of the result are known at their time, so that this can be tried."""
-    return bool(core) and core[-1]["clock"]
+    """Whether the result of a program promises something."""
+    return bool(core) and core[-1]["status"] == "timed"
 
 
 def compare(core: list[dict], before: pa.Table, after: pa.Table, moment: int, counts: Counter) -> str:
-    """What is wrong, or nothing."""
-    a, b = seen_by(core[-1], before, moment), seen_by(core[-1], after, moment)
+    """What is wrong, or nothing. `counts` also learns how often there would be a difference without the mark and without the delay: if that is
+    never, this test sees nothing."""
+    last = core[-1]
+    a, b = seen_by(last, before, moment), seen_by(last, after, moment)
     counts["compared"] += 1
     counts["with rows that were known"] += bool(a)
     counts["where the later rows differ"] += str(before) != str(after)
+    counts["where a mark hides a difference"] += seen_by(last, before, moment, marked=True) != seen_by(last, after, moment, marked=True)
+    counts["where the delay does"] += seen_by(last, before, moment, delay=0) != seen_by(last, after, moment, delay=0)
     return "" if a == b else f"the rows that are known by {written(moment)} differ if later data change:\n  {a}\n  {b}"

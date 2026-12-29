@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <string>
 #include <utility>
 
 #include "sancho/words.h"
@@ -44,10 +45,32 @@ ValuePtr CheckExtreme(Called call) {
   return Make({.op = Value::Op::Function, .type = type, .text = call.name, .parts = std::move(call.arguments)});
 }
 
+ValuePtr CheckFloor(Called call) {
+  if (call.arguments.size() == 1 || Number(call.arguments[0]->type.kind)) NotYet(call.place, "`floor` of a number");
+  Need(call, 0, Kind::Instant);
+  Need(call, 1, Kind::Duration);
+  const auto& width = *call.arguments[1];
+  if (width.op != Value::Op::Literal && width.op != Value::Op::Given) Refuse(call.places[1], "the width is the same for all rows", "write it out, as in `floor(ts, 5 min)`, or use a `let` or a parameter of the program");
+  if (width.text[0] == '-' || width.text == "0") Refuse(call.places[1], "the width has to be more than 0");
+  return Strict(std::move(call), {Kind::Instant});
+}
+
+// The last whole multiple of the width since 1970 that is not after the time.
+Expr PlanFloor(const Value& value, std::vector<Expr> parts) {
+  constexpr int64_t kDay = 86'400'000'000'000;
+  const auto width = std::stoll(value.parts[1]->text);
+  // The engine counts from a Monday in 2000, which is the same if a day is a multiple.
+  if (kDay % width == 0 && width % 1000 == 0) return parts[0].TimeBucket(width / 1000, "microsecond");
+  const auto ticks = parts[0].Cast(quixote::Type::Int64);
+  const auto over = ticks.Modulo(Lit(int64_t{width}));  // It has the sign of the time.
+  return ticks.Subtract(IfElse(over.Less(Lit(int64_t{0})), over.Add(Lit(int64_t{width})), over)).Cast(quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
+}
+
 // In the order of their names.
 constexpr std::array kTable{
     Function{"abs", 1, 1, "abs(x)", CheckAbs, [](const Value&, std::vector<Expr> x) { return x[0].Abs(); }},
     Function{"float", 1, 1, "float(x)", CheckFloat},
+    Function{"floor", 1, 2, "floor(ts, 5 min)", CheckFloor, PlanFloor},
     Function{"greatest", 2, std::size_t(-1), "greatest(x, y)", CheckExtreme, [](const Value&, std::vector<Expr> x) { return Greatest(std::move(x)); }},
     Function{"least", 2, std::size_t(-1), "least(x, y)", CheckExtreme, [](const Value&, std::vector<Expr> x) { return Least(std::move(x)); }},
 };

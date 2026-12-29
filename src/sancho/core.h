@@ -19,6 +19,7 @@ namespace quixote::sancho {
 struct Type {
   enum class Kind : uint8_t {
     Bool, Int, Decimal, Float, Text, Instant,
+    Duration,  // Whole nanoseconds, as an int. No table of the engine has such a column.
     Missing,  // Only for the word, until it is known what it stands beside.
   };
   Kind kind = Kind::Int;
@@ -37,8 +38,10 @@ struct Value {
   enum class Op : uint8_t {
     Literal,  // `text`
     Given,    // `text`, the value of a parameter. It counts as any value of its type, so that a program is right or wrong whatever is given.
+              // Only a length of time in a cut, or the size of a window, goes by what is given.
     Missing,
-    Source,   // Column `index` of the source row, or in an aggregate of a member of the group.
+    Source,   // Column `index` of the source row, or in an aggregate and a group key of a member of the group.
+    Key,      // The group key in place `index`, outside of an aggregate.
     Found,    // Column `index` of the row that the lookup in step `step` has found. Missing without such a row.
     Own,      // The value of step `step` of this table.
     ToFloat,    // Rounded once.
@@ -55,8 +58,9 @@ struct Value {
     Otherwise,  // parts[0], or parts[1] if it is missing.
     Function,   // `text` names it, see functions.h.
     // Over the members of the group for which the part is there. A Count without a part counts them all. Without any, a Count and a Sum
-    // are 0, and the others are missing. A Mean is a float.
-    Count, Sum, Mean, Min, Max,
+    // are 0, and the others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
+    // for the least and the greatest parts[1], and of several the first one. Both parts have to be there.
+    Count, Sum, Mean, Min, Max, First, Last, ArgMin, ArgMax,
   };
   Op op;
   Type type;
@@ -66,12 +70,16 @@ struct Value {
   std::size_t nodes = 1;  // Of this and all below it. A part can stand in several places, and counts in each.
 };
 
-// The last row of an input, in the order of its time, whose series are the same as `keys`, up to a time.
+// The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Each part of the cut can be null.
+// One that is missing for a row lets nothing through.
 struct Lookup {
   std::size_t table;
-  std::vector<ValuePtr> keys;
-  ValuePtr upper;
-  bool through;  // Whether a row at the time `upper` counts.
+  std::vector<ValuePtr> keys = {};
+  ValuePtr lower = {}, upper = {};      // Bounds of its time.
+  bool from = false, through = false;   // Whether a row at these times counts.
+  ValuePtr known = {};                  // The row has to be known by then.
+  Place place = {};                     // For messages, with the usual form of such a lookup in the words of the program.
+  std::string example = {};
 };
 
 // What a table computes for each of its rows, or for each group.
@@ -81,7 +89,9 @@ struct Column {
   std::string name;
   Type type;
   Place place;     // Of an input.
-  ValuePtr value;  // Of a table, from its source and its steps. Of a group key, the column of the members.
+  ValuePtr value;  // Of a table, from its source and its steps. Of a group key, from a member. Those are the first columns.
+  bool hindsight = false;  // Whether it can depend on data that come after its row.
+  bool from_all = false;   // Whether that was said about all columns together.
 };
 
 struct TableCore {
@@ -95,7 +105,13 @@ struct TableCore {
   // one line, in the order of `time`. Those of one time are in the order of `ties`, and else as in the source.
   std::vector<std::size_t> keys = {}, series = {}, ties = {};
   std::optional<std::size_t> time = {};
-  bool clock = false;  // Whether a row is known at its `time`. Without it, `time` is only an order.
+  bool clock = false;  // Whether a row is known `delay` nanoseconds after its `time`. Without it, `time` is only an order.
+  int64_t delay = 0;
+  // Constant: nothing in it changes with time, by assumption for an input. Timed: a row uses only what is known when it is, but for
+  // the columns that are marked. Open: complete only at the end of the data.
+  enum class Status : uint8_t { Constant, Timed, Open } status = Status::Constant;
+  bool hindsight = false;  // Whether the program marks the whole table.
+  int64_t multiple = 0;    // If not 0, all its times are whole multiples of so many nanoseconds since 1970.
   std::size_t source = 0;  // The place of a table above.
   // What has to be true for a row of the source, or for a member of a group, or it plays no part. Steps are computed only for rows that
   // are left, but for those that a condition reads.

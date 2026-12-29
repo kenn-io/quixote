@@ -15,8 +15,8 @@ input quotes
 table result: each row of trades
   mid = last(quotes of sym).mid
 ----
-Sancho error at line 12, column 14: this takes rows of 'quotes' that come later than the row itself
-    write `last(quotes of sym through ts)` for the last row up to its time
+Sancho error at line 12, column 9: 'mid' is not known yet when its row is (at ts): the rows of 'quotes' have no end in time that can be compared with this row
+    write `last(quotes of sym through ts)`, or write `hindsight mid = …` if that is meant
 
 program error Invalid
 input trades
@@ -476,8 +476,8 @@ input bids
 table result: each row of deals
   x = last(bids of (code, place)).bid
 ----
-line 14, column 12: this takes rows of 'bids' that come later than the row itself
-    write `last(bids of (code, place) through done)` for the last row up to its time
+line 14, column 7: 'x' is not known yet when its row is (at done): the rows of 'bids' have no end in time that can be compared with this row
+    write `last(bids of (code, place) through done)`, or write `hindsight x = …` if that is meant
 
 program error Invalid
 input deals

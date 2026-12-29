@@ -38,9 +38,12 @@ struct Rows {
 struct Needs {
   bool rows = false;
   std::vector<bool> columns, steps;
+  bool ordered = false;  // Whether some step reads the members of a group in their order.
 };
 
-bool Aggregates(const Value& value) { return value.op >= Op::Count && value.op <= Op::Max; }
+bool Aggregates(const Value& value) { return value.op >= Op::Count && value.op <= Op::ArgMax; }
+// Whether it depends on the order of the members.
+bool Orders(const Value& value) { return value.op >= Op::First && value.op <= Op::ArgMax; }
 
 template <class F>
 void Walk(const Value& value, const F& visit) {
@@ -65,7 +68,7 @@ std::vector<std::size_t> OrderOf(const TableCore& table) {
 // What the last table needs of each one. All that a table or a step reads stands above it.
 std::vector<Needs> FindNeeds(const Core& core) {
   std::vector<Needs> needs;
-  for (const auto& table : core) needs.push_back({false, std::vector<bool>(table.columns.size()), std::vector<bool>(table.steps.size())});
+  for (const auto& table : core) needs.push_back({false, std::vector<bool>(table.columns.size()), std::vector<bool>(table.steps.size()), false});
   needs.back().rows = true;
   needs.back().columns.assign(core.back().columns.size(), true);
   for (auto t = core.size(); t-- > 0;) {
@@ -78,6 +81,9 @@ std::vector<Needs> FindNeeds(const Core& core) {
         if (value.op == Op::Source) needs[table.source].columns[value.index] = true;
         if (value.op == Op::Own || value.op == Op::Found) own.steps[value.step] = true;
         if (value.op == Op::Found) needs[std::get<Lookup>(table.steps[value.step]).table].columns[value.index] = true;
+        if (!Orders(value) || own.ordered) return;
+        own.ordered = true;
+        for (const auto column : OrderOf(core[table.source])) needs[table.source].columns[column] = true;
       });
     };
     for (std::size_t c = 0; c < table.columns.size(); ++c)
@@ -93,7 +99,8 @@ std::vector<Needs> FindNeeds(const Core& core) {
       }
       const auto& lookup = std::get<Lookup>(table.steps[s]);
       for (const auto& key : lookup.keys) read(key);
-      read(lookup.upper);
+      for (const auto& bound : {lookup.lower, lookup.upper, lookup.known})
+        if (bound) read(bound);
       needs[lookup.table].rows = true;
       for (const auto column : OrderOf(core[lookup.table])) needs[lookup.table].columns[column] = true;
     }
@@ -130,7 +137,7 @@ class Planner {
   static quixote::Type TypeOf(const Type& type) {
     switch (type.kind) {
       case Kind::Bool: return quixote::Type::Boolean;
-      case Kind::Int: return quixote::Type::Int64;
+      case Kind::Int: case Kind::Duration: return quixote::Type::Int64;
       case Kind::Float: return quixote::Type::Float64;
       case Kind::Text: return quixote::Type::Utf8;
       case Kind::Instant: return quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
@@ -182,7 +189,7 @@ class Planner {
         const auto bits = type.integer_bits();
         return bits && before >= (bits == 8 ? 3 : bits == 16 ? 5 : bits == 32 ? 10 : type == quixote::Type::UInt64 ? 20 : 19);
       }
-      case Kind::Missing: break;
+      case Kind::Duration: case Kind::Missing: break;
     }
     return false;
   }
@@ -236,11 +243,12 @@ class Planner {
   struct Work {
     const TableCore& table;
     Query query;
-    Names source;                       // The names of the columns of the source, and in a group those of its keys.
+    Names source;                       // The names of the columns of the source. In a group nobody reads them but its aggregates.
     std::vector<Names> steps;           // The name of each value, and of each column that a lookup has found.
     std::vector<Expr> pending = {};     // Values that no query computes yet.
     std::vector<bool> waits = {};       // The steps they belong to.
     std::map<const Value*, std::string> aggregates = {};
+    Names keys = {};                    // Of a group.
   };
 
   Rows Compute(const TableCore& table, const Needs& needs) {
@@ -267,7 +275,7 @@ class Planner {
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
       if (!needs.columns[c]) continue;
       out.names[c] = Fresh();
-      columns.push_back(Compile(work, *table.columns[c].value).Alias(out.names[c]));
+      columns.push_back((c < work.keys.size() ? Col(work.keys[c]) : Compile(work, *table.columns[c].value)).Alias(out.names[c]));
     }
     out.query = out.query.Select(OrOne(std::move(columns), Fresh()));
     return out;
@@ -284,10 +292,26 @@ class Planner {
         if ((value.op != Op::Own && value.op != Op::Found) || !work.steps[value.step].empty() || !out.insert(value.step).second) return;
         const auto& step = work.table.steps[value.step];
         if (const auto* own = std::get_if<ValuePtr>(&step)) left.push_back(own->get());
-        else for (const auto& key : std::get<Lookup>(step).keys) left.push_back(key.get());
+        else {
+          const auto& lookup = std::get<Lookup>(step);
+          for (const auto& key : lookup.keys) left.push_back(key.get());
+          for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known})
+            if (*bound) left.push_back(bound->get());
+        }
       });
     }
     return out;
+  }
+
+  // An aggregate that depends on the order of the members. Those that are the same in all of this stand in the order of the input.
+  Expr InOrder(const Work& inside, const Value& value, const Expr& of) const {
+    const bool last = value.op == Op::Last;
+    std::vector<detail::ExprAccess::OrderKey> order;
+    for (const auto column : OrderOf(core_[inside.table.source])) order.push_back({Col(inside.source[column]), last, last});
+    if (order.empty()) order.push_back({Lit(int64_t{0})});  // Without a key the engine takes any row.
+    if (value.op == Op::ArgMin || value.op == Op::ArgMax)
+      return detail::ExprAccess::ArgExtreme(of, Compile(inside, *value.parts[1]), value.op == Op::ArgMax, {}, std::move(order));
+    return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, of, std::move(order), last ? "last" : "first", 1, {}, last);
   }
 
   static Expr Conditions(const Work& work, const TableCore& table) {
@@ -337,13 +361,14 @@ class Planner {
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     switch (value.op) {
       case Op::Source: return work.source[value.index];
+      case Op::Key: return work.keys[value.index];
       case Op::Own: return work.steps[value.step][0];
       case Op::Found: return work.steps[value.step][value.index];
       case Op::Sum:
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
-      case Op::Count: case Op::Mean: case Op::Min: case Op::Max:
+      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
         return {};
       default: return {};
@@ -354,16 +379,44 @@ class Planner {
     const auto& other = core_[lookup.table];
     const auto& rows = *done_[lookup.table];
     for (const auto& key : lookup.keys) Settle(work, *key);
+    for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known})
+      if (*bound) Settle(work, **bound);
+    // The name of a column with this value, which the join needs. The next query computes it.
+    const auto column = [&](const Expr& value) {
+      const auto name = Fresh();
+      work.pending.push_back(value.Alias(name));
+      return name;
+    };
+    const auto named = [&](const Value& value) {
+      auto name = Plain(work, value);
+      return name ? *name : column(Compile(work, value));
+    };
     Names left, right;
-    for (const auto& key : lookup.keys) {
-      auto name = Plain(work, *key);
-      if (!name) {
-        name = Fresh();
-        work.pending.push_back(Compile(work, *key).Alias(*name));
+    for (const auto& key : lookup.keys) left.push_back(named(*key));
+    const auto lower = lookup.lower ? named(*lookup.lower) : "";
+    bool through = lookup.through;
+    const auto upper = [&] {
+      const auto moment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
+      const auto earlier = [&](const Value& value, int64_t by) {
+        const auto time = Compile(work, value);
+        return by ? time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(moment) : time;
+      };
+      if (!lookup.known) {
+        if (lookup.upper) return named(*lookup.upper);
+        through = true;  // The last one of all.
+        return column(LitTicks(std::numeric_limits<int64_t>::max(), moment));
       }
-      left.push_back(std::move(*name));
-    }
-    Settle(work, *lookup.upper);
+      // A row is known `delay` after its time. So it is one at most so long before that.
+      const auto known = earlier(*lookup.known, other.delay);
+      if (!lookup.upper) {
+        through = true;
+        return column(known);
+      }
+      // Both bounds in one. The moment before a time is the last one that is less. If a bound is missing, so are both.
+      const auto last = earlier(*lookup.upper, lookup.through ? 0 : 1);
+      through = true;
+      return column(IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last)));
+    }();
     Flush(work);
     // The same input can be there several times.
     std::vector<Expr> columns;
@@ -372,20 +425,27 @@ class Planner {
       found.push_back(name.empty() ? "" : Fresh());
       if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));
     }
-    for (const auto column : other.series) right.push_back(found[column]);
-    work.query = work.query.AsofJoin(rows.query.Select(std::move(columns)), std::move(left), std::move(right), *Plain(work, *lookup.upper),
-                                     found[*other.time], {.strict = !lookup.through});
+    for (const auto s : other.series) right.push_back(found[s]);
+    work.query = work.query.AsofJoin(rows.query.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
+    if (!lookup.lower) return;
+    // The last row up to a time is no row of the cut if it is too early.
+    const auto time = Col(found[*other.time]);
+    const auto late = lookup.from ? time.GreaterEqual(Col(lower)) : time.Greater(Col(lower));
+    const std::set<std::string_view> own(found.begin(), found.end());
+    std::vector<Expr> all;
+    detail::ChargePlanWork(work.query.schema().fields.size());
+    for (const auto& field : work.query.schema().fields)
+      all.push_back(own.contains(field.name) ? IfElse(late, Col(field.name), LitNull(field.type)).Alias(field.name) : Col(field.name));
+    work.query = work.query.Select(std::move(all));
   }
 
   void Group(Work& work, const Needs& needs) {
     std::vector<Expr> keys, aggregates;
-    const Names members = std::exchange(work.source, Names(work.source.size()));
+    const Work inside{work.table, work.query, std::exchange(work.source, {}), {}};
     for (const auto key : work.table.keys) {
-      const auto column = work.table.columns[key].value->index;
-      work.source[column] = Fresh();
-      keys.push_back(Col(members[column]).Alias(work.source[column]));
+      work.keys.push_back(Fresh());
+      keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
     }
-    const Work inside{work.table, work.query, members, {}};
     if (!work.table.where.empty()) work.query = work.query.Filter(Conditions(inside, work.table));
     for (std::size_t s = 0; s < work.table.steps.size(); ++s) {
       if (!needs.steps[s]) continue;
@@ -397,6 +457,10 @@ class Planner {
           return;
         }
         const auto of = Compile(inside, *value.parts[0]);
+        if (Orders(value)) {
+          aggregates.push_back(InOrder(inside, value, of).Alias(name));
+          return;
+        }
         aggregates.push_back((value.op == Op::Count ? of.Count() : value.op == Op::Sum ? of.Sum() : value.op == Op::Mean ? of.Avg() :
                               value.op == Op::Min ? of.Min() : of.Max()).Alias(name));
       });
@@ -414,6 +478,7 @@ class Planner {
     // An int beside a decimal is one as well.
     const auto side = [&](std::size_t i) {
       const auto& of = *value.parts[i];
+      if (of.type.kind == Kind::Instant) return part(i).Cast(quixote::Type::Int64);  // As a number of nanoseconds.
       if (value.type.kind != Kind::Decimal || of.type.kind != Kind::Int) return part(i);
       return Known(of) ? LitDecimal(of.text) : part(i).Cast(quixote::Type::Decimal128(19, 0));
     };
@@ -470,8 +535,8 @@ class Planner {
     }
   }
 
-  // The engine gives the sum or product of two decimals no more digits than it can need. Here it always has 38.
-  static Expr Exact(Expr value, const Type& type) { return type.kind == Kind::Decimal ? value.Cast(TypeOf(type)) : value; }
+  // The engine gives the sum or product of two decimals no more digits than it can need. Here it always has 38. A moment was a number.
+  static Expr Exact(Expr value, const Type& type) { return type.kind == Kind::Decimal || type.kind == Kind::Instant ? value.Cast(TypeOf(type)) : value; }
 
   // A number as so many units of 10^-scale, as a float. So 0.3 / 0.1 is 3 / 1. The float next to 0.3 is not quite that, but ten times it
   // is next to 3. That holds below 2^51. Above, the last digits of a quotient can differ, and no number is too large.
@@ -489,7 +554,7 @@ class Planner {
   static Expr Constant(const Value& value) {
     switch (value.type.kind) {
       case Kind::Bool: return Lit(value.text == "true");
-      case Kind::Int: return Lit(WholeNumber(value.text));
+      case Kind::Int: case Kind::Duration: return Lit(WholeNumber(value.text));
       case Kind::Decimal: return LitDecimal(value.text).Cast(TypeOf(value.type));
       case Kind::Float: return Lit(NearestFloat(value.text));
       case Kind::Text: return LitUtf8(value.text);

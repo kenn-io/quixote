@@ -1,2 +1,2 @@
-Sancho error at line 12, column 20: this takes rows of 'quotes' that come later than the row itself
-    write `last(quotes of sym through ts)` for the last row up to its time
+Sancho error at line 12, column 15: 'over' is not known yet when its row is (at ts): the rows of 'quotes' have no end in time that can be compared with this row
+    write `last(quotes of sym through ts)`, or write `hindsight over = …` if that is meant

@@ -108,12 +108,13 @@ std::optional<std::string> OfDecimals(const Value& value) {
 // not 0. One without a result stays as it is, and is an error for the rows that ask for it.
 ValuePtr Calculated(Value value) {
   if (!std::ranges::all_of(value.parts, [](const auto& part) { return part->op == Op::Literal; })) return Make(std::move(value));
+  if (value.type.kind == Kind::Instant) return Make(std::move(value));
   if (value.type.kind == Kind::Decimal) {
     auto text = OfDecimals(value);
     return text ? WithPoint(*std::move(text)) : Make(std::move(value));
   }
   if (std::ranges::any_of(value.parts, [](const auto& part) { return part->type.kind == Kind::Decimal; })) return Make(std::move(value));  // A quotient.
-  if (value.type.kind == Kind::Int) {
+  if (value.type.kind == Kind::Int || value.type.kind == Kind::Duration) {
     const auto number = [&](std::size_t i) {
       int64_t out = 0;
       const auto& text = value.parts[i]->text;
@@ -124,7 +125,7 @@ ValuePtr Calculated(Value value) {
     const bool wrong = value.op == Op::Minus ? __builtin_sub_overflow(int64_t{0}, number(0), &result) :
                        value.op == Op::Add ? __builtin_add_overflow(number(0), number(1), &result) :
                        value.op == Op::Subtract ? __builtin_sub_overflow(number(0), number(1), &result) : __builtin_mul_overflow(number(0), number(1), &result);
-    return wrong ? Make(std::move(value)) : Literal(Kind::Int, std::to_string(result));
+    return wrong ? Make(std::move(value)) : Literal(value.type.kind, std::to_string(result));
   }
   const auto number = [&](std::size_t i) { return NearestFloat(value.parts[i]->text); };
   const double result = value.op == Op::Minus ? -number(0) : value.op == Op::Add ? number(0) + number(1) : value.op == Op::Subtract ? number(0) - number(1) :
