@@ -1165,6 +1165,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
+    case Op::FindText:
     case Op::Like:
     case Op::LikeExpr:
     case Op::Substr:
@@ -4409,27 +4410,20 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
       }();
-      if (fn == "replace") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Replace(RequireConstString(ast.args[1], "REPLACE from"),
-                               RequireConstString(ast.args[2], "REPLACE to")),
-                s.type, false, nullptr};
-      }();
-      if (fn == "starts_with" || fn == "prefix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.StartsWith(RequireConstString(ast.args[1], fn + " prefix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "ends_with" || fn == "suffix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.EndsWith(RequireConstString(ast.args[1], fn + " suffix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, "CONTAINS requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Contains(RequireConstString(ast.args[1], "CONTAINS needle")), Type::Boolean, false, nullptr};
+      if (fn == "replace" || fn == "contains" || fn == "starts_with" || fn == "prefix" || fn == "ends_with" || fn == "suffix")
+        return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const size_t count = fn == "replace" ? 3 : 2;
+        if (ast.args.size() != count) Fail(ast.pos, fn + " requires " + std::to_string(count) + " arguments");
+        std::vector<BoundVal> texts;
+        for (const auto& arg : ast.args) {
+          auto v = BindExpr(st, arg, cols, group_env, windows, Type::Utf8);
+          // Only the first one can be a number, which becomes a text.
+          if (!texts.empty() && !v.is_untyped_null && !v.type.is_text()) Fail(arg.pos, fn + " requires a string, got " + v.type.ToString(), ErrorCode::Type);
+          texts.push_back(CoerceTo(st, std::move(v), Type::Utf8, arg.pos));
+        }
+        if (count == 3) return {detail::ExprAccess::Replace(texts[0].expr, texts[1].expr, texts[2].expr), texts[0].type, false, nullptr};
+        const auto place = fn == "contains" ? detail::TextPlace::Anywhere : fn == "starts_with" || fn == "prefix" ? detail::TextPlace::Begin : detail::TextPlace::End;
+        return {detail::ExprAccess::FindText(texts[0].expr, texts[1].expr, place), Type::Boolean, false, nullptr};
       }();
       if (fn == "string_split" || fn == "str_split" || fn == "split" || fn == "string_to_array")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

@@ -54,31 +54,33 @@ def parts(file):
 
 
 def fields(file):
-    """replace and split_part, whose other arguments are constants."""
+    """replace, and split_part, whose other arguments are constants."""
     file.arrow("t", table(s=(pa.string(), ["hello", "aaaaa", "étéé", "😀😀b😀", "", None, "a\0b", "a,b,,c", "x" * 40, "ab" * 9])))
     of_columns = [*(f"replace(s, {old}, {new})" for old in ("'a'", "'aa'", "'é'", "'😀'", "'ab'", "'\0'", "''") for new in ("'x'", "''", "'😀🌍'")),
                   *(f"split_part(s, {separator}, {part})" for separator in ("'a'", "'aa'", "'é'", "'😀'", "'ab'", "'\0'", "','", "''") for part in (-MOST - 1, -5, -2, -1, 0, 1, 2, 5, MOST))]
     file.compare("t", of_columns)
     file.compare(EMPTY, of_columns, rows="")
-    refuse(file, {("Invalid", "requires a constant"): ["replace(s, s, 'x') FROM t", "replace(s, 'x', s) FROM t", "split_part(s, s, 1) FROM t", "split_part(s, ',', length(s)) FROM t"]})
+    refuse(file, {("Invalid", "requires a constant"): ["split_part(s, s, 1) FROM t", "split_part(s, ',', length(s)) FROM t"]})
 
 
 def after_longer_ones(file):
     """A text that the engine makes for a row takes the place of the one in the block before. So long texts come first, then short ones, then longer ones again."""
     file.arrow("t", table(s=(pa.string(), ["hello", "aaaaa", "étéé", "😀😀b😀", "", None, "a,b,,c"]), f=(pa.string(), ["lo", "a", "é", "x", "a", "b", None]), t=(pa.string(), ["01", "", "e", "yz", "q", None, "z"])))
     file.statement("CREATE TABLE many AS SELECT nr + 7 * i AS nr, i, repeat(s, CASE WHEN i < 100 THEN 50 WHEN i < 250 THEN 1 ELSE 8 END) AS s, f, t FROM t, range(300) AS r(i)")
-    for one in ("translate(s, 'aé', 'b')", "translate(s, f, t)", "replace(s, 'b', 'xyz')", "lpad(s, 30, f || '-')", "rpad(reverse(s), 30, '日')", "repeat(left(s, 3), 2)", "reverse(s)", "s || t", "concat_ws('-', s, t)", "regexp_replace(s, 'a+', '', 'g')",
+    for one in ("translate(s, 'aé', 'b')", "translate(s, f, t)", "replace(s, 'b', 'xyz')", "replace(s, f, t)", "lpad(s, 30, f || '-')", "rpad(reverse(s), 30, '日')", "repeat(left(s, 3), 2)", "reverse(s)", "s || t", "concat_ws('-', s, t)", "regexp_replace(s, 'a+', '', 'g')",
                 "split_part(s, 'b', 2)", "upper(translate(s, 'é', 'e')) || lower(f)", "chr((65 + nr % 60)::INTEGER)", "(nr * 7919 - 50000)::VARCHAR", "substr(s, 3, 20)", "hex(s)", "md5(s)"):
         for rows in ("", " WHERE nr % 3 <> 1"):
             file.query(f"SELECT i // 25 AS part, count(x) AS n, sum(length(x))::BIGINT AS size, md5(string_agg(x, ',' ORDER BY nr)) AS all_of_them FROM (SELECT nr, i, {one} AS x FROM many{rows}) AS q GROUP BY part ORDER BY part")
 
 
 def places(file):
-    """strpos, instr and position."""
+    """strpos, instr and position, and the functions that tell whether a text is there."""
     file.statement(ONE)
     file.arrow("t", table(s=(pa.string(), ["hello", "café🎉x", "日本語", "", None, "aaa", "ab"]), needle=(pa.string(), ["l", "🎉", "語", "", "a", "aa", None])))
     of_columns = ["strpos(s, 'l')", "instr(s, 'l')", "position('l' IN s)", "strpos(s, needle)", "instr(s, needle)", "position(needle IN s)", "strpos(s, '')", "position('' IN s)", "strpos('', s)",
-                  "position(s IN '')", "position((CASE WHEN TRUE THEN 'é' ELSE 'x' END) IN s)", "position(('l') IN s)", ("position('l' IN s) + 10", "int64")]
+                  "position(s IN '')", "position((CASE WHEN TRUE THEN 'é' ELSE 'x' END) IN s)", "position(('l') IN s)", ("position('l' IN s) + 10", "int64"),
+                  *(f"{function}({texts})" for function in ("contains", "starts_with", "ends_with", "prefix", "suffix") for texts in ("s, needle", "'aaa', needle", "s, 'l'", "s, substr(s, 2)", "s, NULL::VARCHAR")),
+                  "replace(s, needle, '-')", "replace(s, needle, s)", "replace(s, 'a', needle)", "replace(s, needle, NULL)"]
     file.compare("t", of_columns)
     file.compare(EMPTY, of_columns, rows="")
     for columns in (["s"], ["needle"], ["s", "needle"]):

@@ -614,6 +614,20 @@ Expr Expr::ILike(Expr pattern, std::string escape) const {
 Expr Expr::Replace(std::string from, std::string to) const {
   return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
 }
+namespace {
+bool IsConstantText(const detail::ExprNode& node) { return node.op == detail::Op::Literal && node.type.is_text(); }
+}  // namespace
+Expr detail::ExprAccess::FindText(Expr text, Expr other, TextPlace place) {
+  if (const auto& node = Get(other); IsConstantText(node))
+    return place == TextPlace::Anywhere ? text.Contains(node.name) : place == TextPlace::Begin ? text.StartsWith(node.name) : text.EndsWith(node.name);
+  return Make({Op::FindText, {}, static_cast<int64_t>(place), Type::Boolean, text.node_, other.node_});
+}
+Expr detail::ExprAccess::Replace(Expr text, Expr from, Expr to) {
+  ExprNode node{Op::Replace, {}, 0, Type::Utf8, text.node_, to.node_};
+  if (IsConstantText(Get(from))) node.name = Get(from).name;
+  else node.otherwise = from.node_;
+  return Make(std::move(node));
+}
 Expr Expr::RegexpLike(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::RegexpLike, std::move(pattern), 0, Type::Boolean, node_});
 }
@@ -1761,6 +1775,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Repeat: name = "repeat"; break;
       case Op::Reverse: name = "reverse"; break;
       case Op::Strpos: name = "strpos"; break;
+      case Op::FindText:
+        name = std::array{"contains", "starts_with", "ends_with"}[static_cast<size_t>(node.value)];
+        break;
       case Op::LikeExpr: name = node.value ? "ilike" : "like"; break;
       case Op::InitCap: name = "initcap"; break;
       case Op::Ascii: name = "ascii"; break;
@@ -1800,7 +1817,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->regex = nullptr;
       }
     }
-    if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
+    if (regex || (node.op == Op::Replace && !node.otherwise) || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
         node.op == Op::Strptime)
       arguments += ", '" + LiteralName(node.name) + "'";
@@ -1842,6 +1859,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires an integer count");
       if (node.op == Op::Strpos && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "strpos requires UTF-8 needle");
+      if ((node.op == Op::FindText || node.op == Op::Replace) && !rhs.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8");
       if (node.op == Op::LikeExpr && !rhs.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 pattern");
       if (node.op == Op::Translate && !rhs.is_text())
@@ -1870,8 +1889,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
       if ((node.op == Op::Substr || node.op == Op::Slice) && !other.field.type.integer_bits())
         throw EngineError(ErrorCode::Type, name + " requires integer positions");
-      if (node.op == Op::Translate && !other.field.type.is_text())
-        throw EngineError(ErrorCode::Type, "translate requires UTF-8");
+      if ((node.op == Op::Translate || node.op == Op::Replace) && !other.field.type.is_text())
+        throw EngineError(ErrorCode::Type, name + " requires UTF-8");
       if ((node.op == Op::LPad || node.op == Op::RPad || node.op == Op::Translate) &&
           other.field.type.offset_width() == 8)
         result->type = other.field.type;

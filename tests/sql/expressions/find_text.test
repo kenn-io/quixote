@@ -1,0 +1,78 @@
+# contains, starts_with, ends_with and replace with texts from columns.
+query
+SELECT i, contains(s, t) AS has, starts_with(s, t) AS begins, ends_with(s, t) AS ends, prefix('banana', t) AS of_constant, suffix(s, 'an' || 'a') AS computed
+FROM (VALUES (1, 'banana', 'ana'), (2, 'banana', 'ban'), (3, 'banana', ''), (4, '', 'a'), (5, '', ''), (6, 'an', 'banana'), (7, 'größe', 'öß'), (8, 'größe', 'e'), (9, NULL, 'a'), (10, 'a', NULL)) AS v(i, s, t) ORDER BY i
+----
+i int64  has boolean  begins boolean  ends boolean  of_constant boolean  computed boolean
+1        true         false           true          false                true
+2        true         true            false         true                 true
+3        true         true            true          true                 true
+4        false        false           false         false                false
+5        true         true            true          true                 false
+6        false        false           false         true                 false
+7        true         false           false         false                false
+8        true         false           true          false                false
+9        NULL         NULL            NULL          false                NULL
+10       NULL         NULL            NULL          NULL                 false
+
+query
+SELECT i, replace(s, f, t) AS all_columns, replace(s, f, '-') AS to_constant, replace(s, 'a', t) AS from_constant, replace('banana', f, t) AS of_constant
+FROM (VALUES (1, 'banana', 'an', 'AN'), (2, 'banana', 'a', ''), (3, 'banana', '', 'x'), (4, 'banana', 'banana', 'one'), (5, '', 'a', 'b'), (6, 'größe', 'ß', 'ss'), (7, 'aaa', 'aa', 'a'),
+  (8, NULL, 'a', 'b'), (9, 'a', NULL, 'b'), (10, 'a', 'b', NULL)) AS v(i, s, f, t) ORDER BY i
+----
+i int64  all_columns utf8  to_constant utf8  from_constant utf8  of_constant utf8
+1        bANANa            b--a              bANnANnAN           bANANa
+2        bnn               b-n-n-            bnn                 bnn
+3        banana            banana            bxnxnx              banana
+4        one               -                 bonenonenone        one
+5        ""                ""                ""                  bbnbnb
+6        grösse            grö-e             größe               banana
+7        aa                -a                aaa                 banana
+8        NULL              NULL              NULL                bbnbnb
+9        NULL              NULL              b                   NULL
+10       NULL              a                 NULL                NULL
+
+query
+SELECT contains('abc', NULL::VARCHAR) AS a, starts_with('abc', NULL) AS b, ends_with(NULL, 'c') AS c, replace('abc', NULL, 'x') AS d, contains('abc', 'b') AS e, replace('abc', 'b', 'x') AS f
+----
+a boolean  b boolean  c boolean  d utf8  e boolean  f utf8
+NULL       NULL       NULL       NULL    true       axc
+
+# As a condition, on many rows, and of itself.
+query
+SELECT count(*) FILTER (WHERE contains(s, t)) AS has, count(*) FILTER (WHERE strpos(s, t) > 0) AS found, count(*) FILTER (WHERE starts_with(s, t)) AS begins, count(*) FILTER (WHERE left(s, length(t)) = t) AS left_part,
+  count(*) FILTER (WHERE ends_with(s, t)) AS ends, count(*) FILTER (WHERE right(s, length(t)) = t) AS right_part, count(*) FILTER (WHERE contains(s, s) AND starts_with(s, s) AND ends_with(s, s)) AS itself,
+  (sum(length(s) - length(replace(s, t, ''))) // 2)::BIGINT AS removed
+FROM (SELECT (i * 7919 % 1000003)::VARCHAR AS s, lpad((i % 100)::VARCHAR, 2, '0') AS t FROM range(20000) AS r(i))
+----
+has int64  found int64  begins int64  left_part int64  ends int64  right_part int64  itself int64  removed int64
+957        957          201           201              200         200               20000         967
+
+query
+SELECT a.i, b.i AS other FROM (VALUES (1, 'one'), (2, 'stone'), (3, 'ton')) AS a(i, s) JOIN (VALUES (1, 'on'), (2, 'st'), (3, 'one')) AS b(i, t) ON contains(a.s, b.t) ORDER BY ALL
+----
+i int64  other int64
+1        1
+1        3
+2        1
+2        2
+2        3
+3        1
+
+# Only a row that needs the result computes it.
+query
+SELECT i, CASE WHEN i = 1 THEN length(replace(repeat('ab', 1000), 'a', t)) END AS n FROM (VALUES (1, 'xyz'), (2, repeat('x', 1000))) AS v(i, t) ORDER BY i
+----
+i int64  n int64
+1        4000
+2        NULL
+
+statement error Type
+SELECT contains(s, 1) FROM (VALUES ('a')) AS v(s)
+----
+contains requires a string, got int64
+
+statement error Invalid
+SELECT starts_with('a') FROM (VALUES ('a')) AS v(s)
+----
+starts_with requires 2 arguments

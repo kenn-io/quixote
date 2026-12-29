@@ -823,7 +823,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::Replace:
-          out.strings[row] = ReplaceText(text_at(row), expr.text, *ReadString(right, row),
+          out.strings[row] = ReplaceText(text_at(row), expr.otherwise ? *ReadString(other, row) : expr.text, *ReadString(right, row),
                                          !left.strings, max_bytes, literal_search, out);
           failed = out.strings[row].data() == &kTooLong;
           break;
@@ -939,6 +939,12 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Strpos:
           out.values[row] = StrposString(text_at(row), *ReadString(right, row), literal_search, count_utf8);
           break;
+        case Op::FindText: {
+          const auto text = text_at(row), part = *ReadString(right, row);
+          const auto place = static_cast<TextPlace>(expr.value);
+          out.values[row] = place == TextPlace::Begin ? text.starts_with(part) : place == TextPlace::End ? text.ends_with(part) : ContainsString(text, part, search);
+          break;
+        }
         case Op::LikeExpr: {
           const char esc = expr.text.empty() ? '\0' : expr.text[0];
           bool valid_pattern = true;
