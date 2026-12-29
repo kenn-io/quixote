@@ -42,6 +42,28 @@ corrected script: <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 du
 [Full benchmarks](benchmarks.md){ .md-button }
 </div>
 
+## Sancho, a query language for agents
+
+**Experimental.** [Sancho](sancho/index.md) is a small language for relational queries and time series, made for agents
+that write queries. It reads the same tables as SQL. Quixote checks a program before it reads a row, and says what to
+repair. It also refuses a program in which a row uses something that was not known yet at its time.
+
+This program asks how much more than the middle of the last quote each trade paid:
+
+```sancho
+--8<-- "examples/sancho/last_quote.sancho"
+```
+
+```text
+--8<-- "examples/sancho/last_quote.txt"
+```
+
+Sancho does not replace SQL: unions, and joins that find several rows for one, are missing.
+
+<div class="qx-actions" markdown>
+[Learn Sancho](sancho/index.md){ .md-button }
+</div>
+
 ## Quickstart
 
 === "SQL"
