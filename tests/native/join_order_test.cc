@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+// The order of the left rows through joins, also of those that go to disk. The right rows are those of the same join in memory, which
+// join_rows_test compares with a model.
+#include <algorithm>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "check.h"
+#include "query.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "show_row.h"
+#include "test_platform.h"
+
+using namespace quixote;
+
+namespace {
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-join-order");
+};
+
+// The left rows have a number that grows, and keys in no order. Some of them match several right rows, some none, and some are NULL.
+const char* const kLeft = "SELECT i AS n, CASE WHEN i % 97 > 0 THEN i * 7919 % 3600 END AS k, 'left ' || i AS a FROM generate_series(0, 7999) AS g(i)";
+const char* const kRight = "SELECT i AS m, i * 104729 % 2800 AS k, repeat('r', 200 + i % 100) || i AS b FROM generate_series(0, 3999) AS g(i)";
+const char* const kOther = "SELECT i AS o, i * 31 % 3800 AS j, repeat('o', 300) || i AS c FROM generate_series(0, 3199) AS g(i)";
+
+struct Tables {
+  explicit Tables(const std::shared_ptr<Runtime>& runtime) : session(runtime, 256 << 20) {
+    left = session.Sql(kLeft).Collect(), right = session.Sql(kRight).Collect(), other = session.Sql(kOther).Collect();
+  }
+  Query Of(const std::optional<Table>& table) const { return session.FromTable(*table); }
+  Session session;
+  std::optional<Table> left, right, other;
+};
+
+Query Join(const Query& left, const Query& right, const std::string& a, const std::string& b, JoinType type, bool keeps_order, std::optional<Expr> filter = {}) {
+  const auto join = left.Join(right, {a}, {b}, type, std::move(filter));
+  return keeps_order ? detail::QueryAccess::KeepOrder(join) : join;
+}
+
+// What a query gives, and how much it wrote to disk. Nothing if it needs more memory.
+struct Outcome {
+  detail::RowSums rows;
+  bool grows = true;  // The numbers of the left rows never fall.
+  uint64_t spilled = 0;
+};
+std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime) {
+  Outcome outcome;
+  const auto before = runtime.stats().total_spilled_bytes;
+  try {
+    auto stream = query.Stream({.memory_limit = limit});
+    int64_t last = 0;
+    while (const auto batch = stream.Next()) {
+      outcome.rows.Add(*batch);
+      const auto& column = detail::Columns(*batch)[0];
+      const auto* numbers = reinterpret_cast<const int64_t*>(column.values.data()) + column.offset;
+      outcome.grows &= last <= numbers[0] && std::is_sorted(numbers, numbers + batch->num_rows());
+      last = numbers[batch->num_rows() - 1];
+    }
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return {};
+  }
+  outcome.spilled = runtime.stats().total_spilled_bytes - before;
+  return outcome;
+}
+
+using Make = std::function<Query(const Tables&, bool keeps_order)>;
+
+// With less and less memory, until the query says that it needs more: the same rows in the same order as with much. Returns how often
+// it wrote to disk.
+size_t SameOrder(const std::string& name, const Make& make, size_t threads, uint64_t most = 576 << 10) {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({threads, 2, 1 << 30, directory.path});
+  const Tables tables(runtime);
+  const auto query = make(tables, true);
+  const auto want = Run(query, 256 << 20, *runtime);
+  CHECK(want && want->rows.rows && want->grows && !want->spilled);
+  size_t written = 0;
+  for (uint64_t limit = most; limit >= 240 << 10; limit = limit * 3 / 4) {
+    const auto got = Run(query, limit, *runtime);
+    if (!got) continue;  // A smaller limit makes other pieces, which can fit again.
+    written += got->spilled > 0;
+    if (got->rows.rows != want->rows.rows || got->rows.sum != want->rows.sum || got->rows.ordered != want->rows.ordered)
+      throw std::runtime_error(name + ", " + std::to_string(threads) + " threads, " + std::to_string(limit >> 10) + " KiB: " +
+                               (got->rows.sum == want->rows.sum ? "another order" : "other rows"));
+  }
+  return written;
+}
+
+void LeftRowsKeepTheirOrder(size_t threads) {
+  for (const auto& [name, type] : {std::pair{"inner", JoinType::Inner}, {"left", JoinType::Left}, {"semi", JoinType::LeftSemi}, {"anti", JoinType::LeftAnti}})
+    for (const bool condition : {false, true})
+      CHECK(SameOrder(std::string(name) + (condition ? " with a condition" : ""), [&](const Tables& t, bool keep) {
+        return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep,
+                    condition ? std::optional(Col("n").Add(Col("m")).Greater(Lit(int64_t{3600}))) : std::nullopt);
+      }, threads) >= 2);
+}
+
+// The order goes through a second join, whose left side is the first one, and through the steps in between.
+void OrderGoesThroughTwoJoins(size_t threads) {
+  CHECK(SameOrder("two joins", [](const Tables& t, bool keep) {
+    const auto first = Join(t.Of(t.left), t.Of(t.right), "k", "k", JoinType::Left, keep).Filter(Col("n").Modulo(Lit(int64_t{5})).NotEqual(Lit(int64_t{2})))
+                           .Select({Col("n"), Col("a"), Col("m"), Col("b"), Col("n").Multiply(Lit(int64_t{3})).Modulo(Lit(int64_t{3800})).Alias("j")});
+    return Join(first, t.Of(t.other), "j", "j", JoinType::Inner, keep);
+  }, threads, 768 << 10) >= 1);
+}
+
+// A limit gives the first rows, whichever partition they are in.
+void LimitsTakeTheFirstRows(size_t threads) {
+  for (const auto& [rows, offset] : {std::pair<uint64_t, uint64_t>{10, 0}, {50, 1100}})
+    for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftAnti})
+      CHECK(SameOrder("limit " + std::to_string(rows), [=](const Tables& t, bool keep) {
+        return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep).Limit(rows, offset); }, threads) >= 2);
+}
+
+// Who does not look at the order does not pay for it: the join writes as much as one without the promise.
+void NobodyPaysWithoutNeed() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({1, 1, 1 << 30, directory.path});
+  const Tables tables(runtime);
+  const auto written = [&](bool keep, const std::function<Query(const Query&)>& next) {
+    const auto outcome = Run(next(Join(tables.Of(tables.left), tables.Of(tables.right), "k", "k", JoinType::Inner, keep)), 576 << 10, *runtime);
+    CHECK(outcome && outcome->spilled);
+    return outcome->spilled;
+  };
+  const auto totals = [](const Query& join) { return join.Select({Col("n").Sum(), Col("b").Max()}); };
+  const auto rows = [](const Query& join) { return join; };
+  CHECK(written(true, totals) == written(false, totals));
+  CHECK(written(true, rows) > written(false, rows));
+  // Of a limit that is far smaller than the result, not even the rest of the first partition goes to disk.
+  CHECK(written(true, [](const Query& join) { return join.Limit(10); }) < written(false, rows) * 5 / 4);
+}
+}  // namespace
+
+int main() {
+  for (const size_t threads : {1, 3, 8}) {
+    RUN(LeftRowsKeepTheirOrder(threads));
+    RUN(OrderGoesThroughTwoJoins(threads));
+    RUN(LimitsTakeTheFirstRows(threads));
+  }
+  RUN(NobodyPaysWithoutNeed());
+}

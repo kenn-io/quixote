@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT
+#include "restored_order.h"
+
+#include <algorithm>
+#include <string>
+#include <utility>
+
+#include "nested.h"
+#include "sort.h"
+
+namespace quixote::detail {
+namespace {
+// More would leave a merge with frames of a few rows.
+constexpr size_t kMostRuns = 256;
+
+Schema WithNumber(Schema schema) {
+  std::string name = "__row";
+  while (std::ranges::find(schema.fields, name, &Field::name) != schema.fields.end()) name += '_';
+  schema.fields.push_back({std::move(name), Type::Int64, false});
+  return schema;
+}
+
+int64_t NumberOf(const Batch& batch, uint64_t row) {
+  const auto& numbers = Columns(batch).back();
+  return reinterpret_cast<const int64_t*>(numbers.values.data())[numbers.offset + row];
+}
+}  // namespace
+
+int64_t RestoredOrder::Run::Number() const { return NumberOf(*head, row); }
+
+RestoredOrder::RestoredOrder(const std::shared_ptr<BudgetResource>& resource, const std::shared_ptr<QueryBudget>& budget,
+                             const Schema& schema, uint64_t wanted)
+    : resource_(resource), budget_(budget), schema_(schema), numbered_(WithNumber(schema)), wanted_(wanted),
+      frame_bytes_(std::clamp<uint64_t>(budget->state()->limit / 2 / kMostRuns, 4 << 10, 256 << 10)),
+      runs_(resource.get()), heap_(resource.get()) {
+  rows_->internal_sink = true;
+}
+
+uint64_t RestoredOrder::Bytes(const Batch& batch) const {
+  uint64_t bytes = 0;
+  for (size_t c = 0; c < numbered_.fields.size(); ++c)
+    bytes += ColumnRangeBytes(numbered_.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
+  return bytes;
+}
+
+void RestoredOrder::Write(Run& run, const Batch& batch, uint64_t rows) {
+  if (!run.file) run.file.emplace(resource_->ledger());
+  const auto step = std::clamp<uint64_t>(batch.num_rows() * frame_bytes_ / Bytes(batch), 1, rows);
+  for (uint64_t begin = 0; begin < rows; begin += step) {
+    std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
+    for (auto& column : columns) column.offset += begin;
+    const auto start = run.file->size();
+    SpillWriter::Write(*run.file, MakeSinkBatch(budget_, numbered_, std::min(step, rows - begin), columns), budget_);
+    largest_frame_ = std::max(largest_frame_, run.file->size() - start);
+  }
+}
+
+void RestoredOrder::Keep(const Batch& batch, uint64_t number) {
+  auto& open = open_[number % 2];
+  if (open == SIZE_MAX || runs_[open].number != number) {
+    open = runs_.size();
+    runs_.emplace_back(number, resource_.get());
+  }
+  auto& run = runs_[open];
+  // A limit takes the first rows of the merge, so no run gives more than that.
+  if (run.rows >= wanted_ || NumberOf(batch, 0) > last_number()) return;
+  const auto rows = std::min(batch.num_rows(), wanted_ - run.rows);
+  run.rows += rows;
+  if (!on_disk_) {
+    held_ += Bytes(batch);
+    // The step before needs its memory for the next partitions.
+    const auto& state = *budget_->state();
+    on_disk_ = held_ > state.limit / 8 || budget_->state()->Available() < state.limit / 4;
+    if (!on_disk_) run.batches.push_back(MakeSinkBatch(budget_, numbered_, rows, Columns(batch)));
+    else for (auto& kept : runs_) {
+      for (const auto& one : kept.batches) Write(kept, one, one.num_rows());
+      std::pmr::vector<Batch>(resource_.get()).swap(kept.batches);
+    }
+  }
+  if (on_disk_) Write(run, batch, rows);
+  if (run.rows == wanted_) last_number_ = std::min(last_number(), NumberOf(batch, rows - 1));
+}
+
+bool RestoredOrder::Advance(Run& run) {
+  run.head.reset();
+  run.row = 0;
+  if (run.next < run.batches.size()) run.head.emplace(run.batches[run.next++]);
+  else if (run.file) run.head = run.reader.Next(*run.file, numbered_, budget_);
+  if (!run.head) return false;
+  run.row_bytes = Bytes(*run.head) / run.head->num_rows();
+  return true;
+}
+
+bool RestoredOrder::Open(std::span<Run> runs) {
+  heap_.clear();
+  try {
+    for (uint32_t i = 0; i < runs.size(); ++i)
+      if (Advance(runs[i])) heap_.push_back(i);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit || runs.size() <= 2) throw;
+    for (auto& run : runs) {
+      run.head.reset();
+      run.reader = {};
+      run.next = 0;
+    }
+    return false;
+  }
+  const auto later = [&](uint32_t a, uint32_t b) { return std::pair(runs[a].Number(), a) > std::pair(runs[b].Number(), b); };
+  std::make_heap(heap_.begin(), heap_.end(), later);
+  return true;
+}
+
+std::optional<Batch> RestoredOrder::Merge(QueryState& query, std::span<Run> runs, const Schema& schema) {
+  const auto later = [&](uint32_t a, uint32_t b) { return std::pair(runs[a].Number(), a) > std::pair(runs[b].Number(), b); };
+  // The heads that rows come from. Those that have ended stay until the rows are copied.
+  std::pmr::vector<Batch> batches(resource_.get());
+  std::pmr::vector<SortRow> rows(resource_.get());
+  std::pmr::vector<size_t> places(runs.size(), SIZE_MAX, resource_.get());
+  const auto target = std::min<uint64_t>(1 << 20, budget_->state()->limit / 32);
+  uint64_t bytes = 0;
+  while (!heap_.empty() && rows.size() < 32768 && bytes < target && given_ < wanted_) {
+    if (rows.size() % 1024 == 0 && query.IsTerminal()) return {};
+    std::pop_heap(heap_.begin(), heap_.end(), later);
+    const auto at = heap_.back();
+    auto& run = runs[at];
+    if (places[at] == SIZE_MAX) {
+      places[at] = batches.size();
+      batches.push_back(*run.head);
+    }
+    rows.push_back({places[at], run.row});
+    bytes += run.row_bytes;
+    if (&schema == &schema_) ++given_;
+    if (++run.row == run.head->num_rows()) {
+      places[at] = SIZE_MAX;
+      if (!Advance(run)) {
+        heap_.pop_back();
+        continue;
+      }
+    }
+    std::push_heap(heap_.begin(), heap_.end(), later);
+  }
+  if (rows.empty()) return {};
+  return MaterializeRows(budget_, resource_.get(), schema, batches, rows, true);
+}
+
+void RestoredOrder::Reduce(QueryState& query) {
+  auto most = std::clamp<size_t>(budget_->state()->limit / 2 / largest_frame_, 2, kMostRuns);
+  while (!query.IsTerminal()) {
+    if (runs_.size() <= most) {
+      if (Open(runs_)) return;
+      most = std::max<size_t>(runs_.size() / 2, 2);
+      continue;
+    }
+    // Neighbors, so that rows with the same number stay in their order.
+    std::pmr::vector<Run> larger(resource_.get());
+    for (size_t begin = 0; begin < runs_.size() && !query.IsTerminal();) {
+      const auto group = std::span(runs_).subspan(begin, std::min(most, runs_.size() - begin));
+      if (!Open(group)) {
+        most = std::max<size_t>(group.size() / 2, 2);
+        continue;
+      }
+      auto& run = larger.emplace_back(begin, resource_.get());
+      while (const auto batch = Merge(query, group, numbered_)) Write(run, *batch, batch->num_rows());
+      for (auto& done : group) done = Run(done.number, resource_.get());
+      begin += group.size();
+    }
+    runs_.swap(larger);
+  }
+}
+
+InvokeResult RestoredOrder::Invoke(QueryState& query, size_t index, OutputState& output) {
+  if (query.IsTerminal()) return InvokeResult::Cancelled;
+  if (merging_) {
+    if (index) return InvokeResult::Waiting;
+    if (next_ || ended_) {
+      std::lock_guard lock(output.mutex);
+      if (output.failed) return InvokeResult::Cancelled;
+      if (next_) {
+        if (output.Full()) return output.BlockProducer();
+        output.PushBatch(std::move(*next_));
+        next_.reset();
+      } else output.finished = true;
+      output.Notify();
+      return ended_ ? InvokeResult::Finished : InvokeResult::Ready;
+    }
+    query.StartIO(0, [this, &query] {
+      if (!std::exchange(opened_, true)) Reduce(query);
+      next_ = Merge(query, runs_, schema_);
+      ended_ = !next_;
+      query.Wake();
+    });
+    return InvokeResult::Ready;
+  }
+  std::unique_lock lock(mutex_);
+  if (keeping_ || merging_) return InvokeResult::Waiting;
+  bool wake = false, ended = false;
+  uint64_t run = 0;
+  std::optional<Batch> batch;
+  {
+    std::lock_guard rows_lock(rows_->mutex);
+    batch = rows_->TakeBatch(&wake, &run);
+    ended = !batch && rows_->finished;
+  }
+  if (!batch) {
+    if (!ended) return InvokeResult::Waiting;
+    merging_ = true;
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+  keeping_ = true;
+  lock.unlock();
+  if (wake) query.Wake();
+  query.StartIO(index, [this, &query, run, batch = std::move(*batch)] {
+    Keep(batch, run);
+    {
+      std::lock_guard done(mutex_);
+      keeping_ = false;
+    }
+    query.Wake();
+  });
+  return InvokeResult::Ready;
+}
+}  // namespace quixote::detail
