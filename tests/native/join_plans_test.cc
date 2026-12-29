@@ -13,7 +13,9 @@
 #include "plans.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "query.h"
 #include "run_test.h"
+#include "shared_subplan.h"
 #include "small_stack.h"
 #include "test_platform.h"
 
@@ -422,6 +424,16 @@ void WorkThatGrows(const std::shared_ptr<Runtime>& runtime) {
   for (const std::string row : {"({k}, 'x{k}', -{k}.5)", "([{k}, NULL], {'a': {k}, 'b': ['{k}']}, [[{k}.5], []])"}) {
     const auto rows = [&](int count) { return "SELECT * FROM (VALUES " + Join(Times(count, [&](int k) { return Fill(row, {{"k", std::to_string(k)}}); }), ", ") + ") v(a, b, c)"; };
     Check(session, {{.sql = rows(500), .same_as = rows(2)}});
+  }
+  // Conditions come into a query in one step. With one for each, which keeps all conditions before it too, planning took memory
+  // with the square of their number.
+  for (const std::string from : {"t WHERE ", "t JOIN x ON t.k = x.k WHERE ", "t LEFT JOIN x ON t.k = x.k AND ", "t, LATERAL (SELECT w FROM u WHERE u.k < t.k) l WHERE "}) {
+    const auto steps_of = [&](int count) {
+      const auto query = session.Sql("SELECT * FROM " + from + Join(Times(count, [](int i) { return "t.id <> " + std::to_string(i + 9); }), " AND "));
+      const auto all = [](const auto& self, const detail::QueryData* data) -> int { return data ? 1 + self(self, data->left.get()) + self(self, data->right.get()) : 0; };
+      return all(all, &detail::QueryAccess::Data(query));
+    };
+    CHECK(steps_of(2) > 1 && steps_of(24) == steps_of(2));
   }
 }
 

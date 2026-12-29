@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
@@ -566,7 +567,8 @@ struct BoundPlan {
   size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
-BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
+BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
+inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
