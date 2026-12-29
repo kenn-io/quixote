@@ -310,7 +310,7 @@ class Lines:
 
 
 def make_lookups(random, inputs, input_lines):
-    """A program that shows what it finds in other tables. If it found a later row, that would change with later data. `make_program` shows too
+    """A program that shows what it finds in other tables. If it found a later row, that would change with later data. `make_program` shows
     seldom what it has found. The inputs are `timed`."""
     source = random.choice(inputs)
     lines = [f"table result: each row of {source.name}"]

@@ -30,7 +30,7 @@ the third one gives them to the engine. DuckDB makes the tables for both. The ni
 **No program looks ahead.** A table with a time uses only rows up to its own time. The second command tries that, too: it changes all data
 that become known after a random moment, computes the answers again, and stops with `programs look ahead` if a row that was known by then is
 another one. The programs stand in the files twice, for both sets of data, so the engine has to give both answers.
-In a quarter of the files, `lookups_*.test`, each program shows what it finds in other tables. The other programs do that too seldom to notice a wrong bound.
+In a quarter of the files, `lookups_*.test`, each program shows what it finds in other tables. The other programs do that seldom.
 
 ## What is where
 
