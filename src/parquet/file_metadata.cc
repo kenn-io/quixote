@@ -148,7 +148,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
   if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY && !field.__isset.converted_type &&
       (field.__isset.logicalType ? set.UUID && field.type_length == int32_t{kUuidBytes} : field.type_length > 0)) {
     const bool uuid = field.__isset.logicalType;
-    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid};
+    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid, .unmarked = !uuid};
     return uuid || binary_as_string ? Type(Type::Utf8) : Type::Binary();
   }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
@@ -161,7 +161,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
     const auto is = [&](bool logical, format::ConvertedType::type converted) {
       return annotated && (!field.__isset.logicalType || logical) && (!field.__isset.converted_type || field.converted_type == converted);
     };
-    encoding = {0, false};
+    encoding = {.bytes = 0, .big_endian = false, .unmarked = !annotated};
     if (!annotated) return binary_as_string ? Type(Type::Utf8) : Type::Binary();
     if (is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
     if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON) ||
@@ -1883,7 +1883,7 @@ bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
 // list and the keys and values of a map any name, and it has no metadata for the fields inside a column.
 class ColumnCheck {
  public:
-  // `encodings` are those of the leaves. With `binary_as_string`, a text of the table can be bytes in the file.
+  // `encodings` are those of the leaves. With `binary_as_string`, a text of the table can be unmarked bytes in the file.
   ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids, std::vector<ValueEncoding>& encodings, bool binary_as_string)
       : want_ids_(column.field_ids), ids_(ids), encodings_(encodings), binary_as_string_(binary_as_string) {}
   // The paths lead to the two fields. `next_` counts the fields depth first, as the lists of IDs do.
@@ -1901,7 +1901,7 @@ class ColumnCheck {
     const auto wants = FieldsInside(want.type), has = FieldsInside(field.type);
     const auto name = [](const Field* child) { return std::string_view(child->name); };
     if (wants.empty() && has.empty()) {
-      const bool text = binary_as_string_ && want.type.is_text() && field.type == Type::Binary();
+      const bool text = binary_as_string_ && want.type.is_text() && encodings_[leaf_].unmarked;
       if (want.type != field.type && !text && !IsWider(want.type, field.type, encodings_[leaf_]))
         fail("is " + want.type.ToString(), "is " + field.type.ToString());
       ++leaf_;

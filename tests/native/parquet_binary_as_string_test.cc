@@ -141,7 +141,9 @@ void SeveralFiles() {
 // The columns of a table say which bytes are text.
 void ColumnsOfATable() {
   Session session(MakeTestRuntime({.cpu_threads = 2}));
-  const auto file = MakeFile({Column("x", {"a", "b"}, false), Column("y", {"c", "d"}, false)});
+  auto document = Column("document", {"e", "f"}, false);
+  document.type.__set_converted_type(format::ConvertedType::BSON);
+  const auto file = MakeFile({Column("x", {"a", "b"}, false), Column("y", {"c", "d"}, false), document});
   const auto scan = [&](bool binary_as_string) {
     return ScanParquet(session, {InMemory(file)}, {.columns = {{.name = "y", .type = Type::Binary()}, {.name = "x", .type = Type::Utf8}}, .binary_as_string = binary_as_string});
   };
@@ -149,6 +151,10 @@ void ColumnsOfATable() {
   CHECK(TypesOf(query) == (std::vector<Type>{Type::Binary(), Type::Utf8}));
   CHECK(Rows(query.Collect()) == (Lines{"c|a", "d|b"}));
   Fails(ErrorCode::Invalid, [&] { scan(false); });
+  // The file says that these bytes are something else.
+  const auto documents = [&](Type type) { return ScanParquet(session, {InMemory(file)}, {.columns = {{.name = "document", .type = type}}, .binary_as_string = true}); };
+  CHECK(Rows(documents(Type::Binary()).Collect()) == (Lines{"e", "f"}));
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { documents(Type::Utf8); }), "the column 'document' of the table is utf8"));
 }
 }  // namespace
 

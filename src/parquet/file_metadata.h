@@ -26,6 +26,7 @@ struct ValueEncoding {
   // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
   uint32_t fixed = 0;
   bool uuid = false;  // The column has the texts of these UUIDs.
+  bool unmarked = false;  // The file has bytes and does not say what they are.
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
