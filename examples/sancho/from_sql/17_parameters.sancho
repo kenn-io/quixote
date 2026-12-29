@@ -1,0 +1,12 @@
+parameter wanted : text = "paid"
+parameter least : float = 50.0
+
+input orders
+  key id : int
+  amount : float
+  status : text
+
+table result: each row of orders
+  where status == wanted
+    and amount >= least
+  keep amount

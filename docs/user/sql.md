@@ -14,6 +14,9 @@ column or a missing file is an error here already. The rows are read when you ca
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
 `sink_parquet()`.
 
+To write queries in Sancho alongside SQL on the same tables, see
+[Sancho for SQL users](sancho/from-sql.md).
+
 ## Register tables and run a query
 
 Run `examples/sql.py` to register an Arrow table, create a view and group it.

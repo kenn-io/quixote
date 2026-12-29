@@ -403,8 +403,8 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 In a small check of 32 programs ([PR #1205](https://github.com/kenn-io/quixote/pull/1205)),
 three fresh agents running a small model received only the Sancho documentation
 and produced the right answer on the first try for 31 of them. Read the
-[Sancho introduction](sancho/index.md), [Time and look-ahead](sancho/time.md),
-and [Sancho reference](sancho/reference.md).
+[Sancho introduction](sancho/index.md), [Sancho for SQL users](sancho/from-sql.md),
+[Time and look-ahead](sancho/time.md), and [Sancho reference](sancho/reference.md).
 
 </section>
 

@@ -1051,7 +1051,7 @@ body:has(.qx-home) .md-sidebar--secondary {
   border-bottom: 1px solid var(--qx-border);
 }
 
-.qx-pane-head :is(h2, h3, h4) {
+.qx-pane-head :is(h2, h3, h4, p) {
   margin: 0;
   padding: 0;
   border: none;
@@ -1331,6 +1331,49 @@ body:has(.qx-home) .md-sidebar--secondary {
     padding-left: 0.68rem;
     padding-right: 0.68rem;
   }
+}
+
+/* Side-by-side Rosetta stone panes & compact sample tables on guide pages */
+.qx-rosetta {
+  gap: 0.75rem;
+  margin: 0.9rem 0 0.75rem;
+}
+
+.qx-rosetta .qx-pane pre > code {
+  padding: 0.7rem 0.85rem;
+  font-size: 0.66rem;
+  line-height: 1.5;
+}
+
+.qx-sample-tables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.9rem 1.25rem;
+  align-items: flex-start;
+  margin: 0.85rem 0 1rem;
+}
+
+.qx-sample-tables > div {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.qx-sample-tables > div > p {
+  margin: 0 0 0.35rem;
+  font-size: 0.74rem;
+}
+
+.qx-sample-tables .md-typeset__scrollwrap {
+  margin: 0;
+}
+
+.qx-sample-tables td {
+  white-space: nowrap;
+}
+
+.md-typeset .qx-sample-tables table:not([class]) :is(th, td) {
+  padding: 0.36rem 0.46rem;
 }
 
 @media (prefers-reduced-motion: reduce) {

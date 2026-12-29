@@ -2,14 +2,86 @@
 type: Guide
 title: "Time and look-ahead"
 description: "How Sancho knows when a row was known, how to look back without using later data, and how to work with days and time zones."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T13:00:00Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T13:00:00Z" }
 ---
 
 # Time and look-ahead
 
 Whoever tests an idea on old data can fool themselves with a value that nobody had at that time.
-Sancho refuses such a program before it reads a row. This page says how it decides that, and what to
-write in the usual cases.
+Sancho refuses such a program before it reads a row. This page introduces time series with trades,
+quotes, and bars, explains how Sancho decides when a row is known, and shows what to write in the
+usual cases.
+
+## Trades, quotes, and bars
+
+The examples on this page read two small tables of trades and quotes (`bid` and `ask` prices):
+
+<div class="qx-sample-tables" markdown>
+
+<div markdown>
+
+**`trades`**
+
+| Trade | At | Price | Size |
+| --- | --- | ---: | ---: |
+| AAPL | 14:30:10 | 180.25 | 100 |
+| AAPL | 14:31:40 | 180.25 | 300 |
+| AAPL | 14:35:20 | 181.25 | 200 |
+| AAPL | 14:36:10 | 180.75 | 150 |
+| MSFT | 14:30:15 | 420.25 | 50 |
+| MSFT | 14:35:30 | 420.75 | 250 |
+
+</div>
+
+<div markdown>
+
+**`quotes`**
+
+| Quote | At | Bid | Ask |
+| --- | --- | ---: | ---: |
+| AAPL | 14:30:05 | 180.00 | 180.25 |
+| AAPL | 14:31:35 | 180.25 | 180.50 |
+| AAPL | 14:35:15 | 180.75 | 181.00 |
+| AAPL | 14:36:25 | 181.00 | 181.25 |
+| MSFT | 14:30:20 | 420.00 | 420.50 |
+| MSFT | 14:35:25 | 420.50 | 420.75 |
+
+</div>
+
+</div>
+
+### Match each trade to its last quote
+
+How much more than the middle of the last quote did each trade pay?
+
+```sancho
+--8<-- "examples/sancho/last_quote.sancho"
+```
+
+```text
+--8<-- "examples/sancho/last_quote.txt"
+```
+
+- `series sym` says that rows of one symbol belong together, and `time ts` puts them in order and
+  says when each row was known. Both stay in the result automatically.
+- `last(quotes of sym through ts)` finds the last quote of the same symbol up to and including the
+  trade's time. The first MSFT trade came before the first quote, so `over` is `missing`.
+
+### Make bars
+
+A group can go by a calculated time bucket. `floor(ts, 5 min)` is the start of the five-minute bar
+in which a trade happened:
+
+```sancho
+--8<-- "examples/sancho/bars.sancho"
+```
+
+```text
+--8<-- "examples/sancho/bars.txt"
+```
+
+`first` and `last` follow the time of the trades. A name from a line above can be used further
+down, as `volume` is for `vwap`. Five minutes without a trade have no bar.
 
 ## When a row is known
 
@@ -58,7 +130,19 @@ make it look ahead either: Sancho refuses -1.
 
 ## A bar is known when it is over
 
-This gives each trade the last bar that was over:
+A bar carries the time at which it begins, but its highest price is known only when it ends.
+Looking up bars with `through ts` lets a trade at 14:31:40 read the 14:30 bar, which includes
+trades from the next three minutes. Sancho refuses that before reading a row and gives the repair:
+
+```sancho
+--8<-- "examples/sancho/early_bar.sancho"
+```
+
+```text
+--8<-- "examples/sancho/early_bar.txt"
+```
+
+With `known by ts`, each trade gets the last bar that has ended:
 
 ```sancho
 --8<-- "examples/sancho/complete_bar.sancho"
@@ -68,8 +152,7 @@ This gives each trade the last bar that was over:
 --8<-- "examples/sancho/complete_bar.txt"
 ```
 
-The trade at 14:31:40 finds nothing, because the bar of 14:30 still runs. With `through ts`, Sancho refuses
-the program.
+The trade at 14:31:40 finds nothing, because the bar of 14:30 is still running.
 
 `last(bars of sym before floor(ts, 5 min))` works too: the bar before the present one is over. In a table made from
 the bars themselves, `prior(high)` is the bar before.
