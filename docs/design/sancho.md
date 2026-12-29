@@ -158,6 +158,7 @@ A table is a finite *sequence* of rows. Besides its columns it has
 
 **Nobody checks a key of an input.** Two rows with the same key are an error only for a lookup
 that asks for this key, because there it matters which of the two is meant.
+[A lookup is made](#errors) for every row, also if the value is not needed in the end.
 
 The rows of an input stand by its series and then by its time, a missing value last. Rows of one
 series and one time stay in the order of the source. For an input that is the order of the data:
@@ -176,7 +177,9 @@ Each step takes the finished result of the one before.
 3. **Roles and order.** `each row of T` has the key, the series, the time and the order of `T`. A
    table of groups has the group keys as its key. If one of them is made from the time of `T`, it
    is the time here, and the others are the series; if several are, the program says which one
-   with the word `time`. The rows stand by series and time, or by the keys if there is no time.
+   with the word `time`. If `T` has no clock, a key that is a moment and never missing takes this
+   place, or a date for which the program says `time`. It only puts the groups in order, and is no
+   clock. The groups stand by series and time, or by the keys if there is no time.
 4. **Columns.** Each line gives every row one value. A line can use only lines above it, so there
    is always an order in which they can be computed.
 5. **`having`** keeps the rows for which a condition on the finished columns is true. It never
@@ -187,8 +190,11 @@ Each step takes the finished result of the one before.
    more. Without one of the series or the time it has neither series nor time, so a timed table is
    then [open](#known-at).
 
-`sort by` changes the sequence in which the rows are given out. It does not change series and
-time: a window or lookup goes by those.
+**`sort by` changes the sequence in which the rows are given out,** in this table and in all that
+have its rows one by one, with `each row of` or `keep only`. The result, `first n rows`, rows that
+are the same in another `sort by`, and the members of a group go by it. It does not change series
+and time: a window goes by those, and takes rows of one series and one time as the source gives
+them.
 
 **The text can be read from top to bottom.** A `where` must stand above every line that looks at
 other rows of the table, because the filter is carried out first.
@@ -199,17 +205,24 @@ In a table of rows: a line above, then a column of the source, then a value of t
 own line, a name means the column of the source. `trades.price` is that column anywhere.
 
 An aggregate in a table of groups goes over the members, so in it a name is a column of the
-member. **If the same name also stands for another value above, the program is refused.** After
-`volume = sum(volume)` nobody could be sure what `sum(volume)` adds up.
+member. The same holds for `where`, which chooses the members. A row of another table that a `let`
+has found belongs to the whole group, so it has no name there. **If the same name also stands for
+another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
+what `sum(volume)` adds up.
 
 ## Looking at other rows
 
 ### Rows of another table
 
-- `last(T of k from a through b)` is one row or none: the last one, in the order of `T`, whose
-  series are the *same as* `k` and whose time lies in the cut. `from` and `through` count the
-  bound itself, `after` and `before` do not, and `at b` is both. A bound that is missing lets
-  nothing through.
+**They stand by time, and rows of one time as the table gives them.** Without a time, all of them
+stand as the table gives them. So rows of several series that have one time stand by series,
+unless a `sort by` says something else. `first` and `last` go by that, and of several rows with
+the largest value `arg_max` takes the first one.
+
+- `last(T of k from a through b)` is one row or none: the last one, in this order, whose series
+  are the *same as* `k` and whose time lies in the cut. `from` and `through` count the bound
+  itself, `after` and `before` do not, and `at b` is both. A bound that is missing lets nothing
+  through.
 - `known by c` keeps the rows that are [known](#known-at) by `c`.
 - `T[k]` is the row with this key, or none. A cut can stand behind it. If two rows have the key,
   that is an error, whatever the cut lets through: it is no key then.
@@ -230,8 +243,6 @@ member. **If the same name also stands for another value above, the program is r
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
   over one such name. `count(many)` counts the rows, and `exists(…)` is true if there is one.
-- They stand in the order of their table, so by series first and then by time, and `first` and
-  `last` go by that.
 
 ### Rows of this table
 
@@ -257,6 +268,10 @@ refused, because whoever writes `last 20 rows of price` there means the rows of 
 
 In an aggregate along a window the row that is walked is the current one. So in
 `mean(last 20 rows of price - prior(price))` each of the 20 steps has its own `prior`.
+
+**A window makes another row of this table the current one, and a row of another table does not
+come along.** So `prior(o.price)` in the condition behind `orders as o where`, and `prior` of a
+column of many rows, mean nothing and are refused.
 
 ### Aggregates
 
@@ -293,7 +308,9 @@ other rows, too:
 - **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So
   `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit. In a `where`
   that is every row that reaches the aggregate: the parts of an `and` are gone through one after
-  the other, and a row that one part drops does not reach the next.
+  the other, and a row that one part drops does not reach the next;
+- **a lookup by key**, in the same way. So `0 if x else T[k].y` is an error if two rows of `T`
+  have the key `k`, also where `x` is true.
 
 But if nobody reads the column at all, none of this counts.
 
@@ -525,9 +542,10 @@ that is how the delay was made. So if the group is due, all its members are. The
 other run has the same members: one more would have the same key, so it would be due and would
 match.
 
-**In the same order.** The rows stand by series, time and the order before, which are the same for
-due rows. `having` and `sort by` read only values that are the same. `first n rows` for each time
-counts only among rows of one time, and those are all due or none is.
+**In the same order.** The rows stand by series, time and the order before, or below a `sort by`
+as the source gives them. All of these are the same for due rows. `having` and `sort by` read only
+values that are the same. `first n rows` for each time counts only among rows of one time, and
+those are all due or none is.
 
 ## What is guaranteed
 
