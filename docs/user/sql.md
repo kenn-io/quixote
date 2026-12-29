@@ -600,8 +600,11 @@ is special about some of them.
   local time of a zone: buckets of days, weeks, months and years begin at midnight there,
   so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
   `TIMESTAMPTZ`. Where midnight comes twice, a day begins with the first one, so each time
-  is in the bucket of its local date; DuckDB can count that hour to the day before. An
-  origin as the third argument is not supported.
+  is in the bucket of its local date; DuckDB can count that hour to the day before.
+  The third argument can also be a constant date or timestamp where one of the buckets
+  begins, as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks from a
+  Tuesday, or an interval to shift them by. For months only the month of an origin
+  counts.
 - `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
   and constants. The text form takes several parts and the usual abbreviations:
   `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.

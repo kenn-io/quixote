@@ -228,8 +228,13 @@ class DateFunctionBinder {
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
   // as in DuckDB, so that weeks start on a Monday.
   BoundVal TimeBucket() {
-    if (ast_.args.size() == 3) return TimeBucketInZone();
-    Arguments(2, "an interval and a date, and at most the name of a time zone");
+    if (ast_.args.size() == 3) {
+      const auto& third = ast_.args[2];
+      if (third.kind == ExprKind::Interval) return TimeBucketWithOffset();
+      const auto v = Argument(2, Type::Utf8);
+      return !v.type.is_text() && !v.is_untyped_null ? TimeBucketFromOrigin(v) : TimeBucketInZone();
+    }
+    Arguments(2, "an interval and a date, and at most an origin, an offset or the name of a time zone");
     auto v = Temporal(1, Type::TimestampUs());
     const auto& width = ast_.args[0];
     if (width.kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
@@ -261,8 +266,6 @@ class DateFunctionBinder {
   BoundVal TimeBucketInZone() {
     const auto& width = ast_.args[0];
     auto v = Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
-    if (ast_.args[2].kind == ExprKind::Interval || Argument(2, Type::Utf8).type.id() == TypeId::Timestamp)
-      Fail(ast_.args[2].pos, "time_bucket with an origin or offset is not supported", ErrorCode::NotImplemented);
     if (v.type.id() != TypeId::Timestamp || v.type.timezone().empty())
       Fail(ast_.args[1].pos, "time_bucket with a time zone requires a TIMESTAMPTZ, got " + v.type.ToString(), ErrorCode::Type);
     const auto zone = ZoneName(2, "time_bucket");
@@ -285,6 +288,71 @@ class DateFunctionBinder {
     // A column of Arrow can name another zone in its type. The bucket keeps it.
     if (v.type.timezone() != "UTC") instant = instant.Cast(v.type);
     return Value(std::move(instant), v.type);
+  }
+
+  // The buckets of `value - offset`, put back by the offset. A date is a timestamp in between if it has to be, and a date again.
+  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, const IntervalValue& offset) {
+    const __int128 months = width.months, micros = width.days * kDay + width.micros;
+    if (months && micros) Fail(ast_.args[0].pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
+    const auto type = v.type;
+    const bool of_day = type.is_date() && (offset.micros || micros % kDay);
+    if (of_day) v = Value(SqlCast(std::move(v.expr), type, Type::TimestampUs(), ast_.pos), Type::TimestampUs());
+    const auto add = [&](BoundVal& value, const char* unit, __int128 count) {
+      if (!count) return;
+      if (count > INT64_MAX || count < INT64_MIN) Fail(ast_.args[2].pos, "the origin or offset of time_bucket is out of range");
+      value.expr = value.expr.DateAddInterval(unit, Lit(static_cast<int64_t>(count)));
+    };
+    const auto move = [&](BoundVal& value, int sign) {
+      add(value, "month", sign * offset.months);
+      add(value, "day", sign * offset.days);
+      // The largest unit, so that a timestamp in seconds stays one.
+      const auto part = offset.micros % 1'000'000 == 0 ? 1'000'000 : offset.micros % 1000 == 0 ? 1000 : 1;
+      add(value, part == 1'000'000 ? "second" : part == 1000 ? "millisecond" : "microsecond", sign * offset.micros / part);
+      if (!value.type.is_date() && offset.micros) value.type = TypeAfter(value.type, part);
+    };
+    move(v, -1);
+    auto start = Bucket(std::move(v), months, micros);
+    move(start, 1);
+    return of_day ? Value(SqlCast(std::move(start.expr), start.type, type, ast_.pos), type) : start;
+  }
+  // The type of a timestamp after whole seconds, milliseconds or microseconds have been added.
+  static Type TypeAfter(const Type& type, int64_t part) {
+    if (part == 1000 && type.unit() == TimeUnit::Second) return Type::Timestamp(TimeUnit::Milli, type.timezone());
+    if (part == 1 && (type.unit() == TimeUnit::Second || type.unit() == TimeUnit::Milli)) return Type::Timestamp(TimeUnit::Micro, type.timezone());
+    return type;
+  }
+
+  BoundVal TimeBucketWithOffset() {
+    auto v = Temporal(1, Type::TimestampUs());
+    if (ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
+    return BucketWithOffset(std::move(v), ReadInterval(ast_.args[0], fn_), ReadInterval(ast_.args[2], fn_));
+  }
+
+  // One bucket begins at the origin, or for months with its month.
+  BoundVal TimeBucketFromOrigin(const BoundVal& origin) {
+    auto v = Temporal(1, Type::TimestampUs());
+    const auto pos = ast_.args[2].pos;
+    if (!IsTemporal(origin.type)) Fail(pos, "time_bucket takes an origin, an offset or the name of a time zone, not " + origin.type.ToString(), ErrorCode::Type);
+    // A date with a timestamp as the origin gives timestamps, as in DuckDB.
+    if (v.type.is_date() && !origin.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
+    const auto from = SqlCast(origin.expr, origin.type, Type::TimestampUs(), pos);
+    if (origin.has_param && st_.inferred_params && st_.params.empty()) return Value(LitNull(v.type), v.type);
+    if (!IsStandaloneExpr(ast_.args[2], true)) Fail(pos, "time_bucket requires a constant origin", ErrorCode::NotImplemented);
+    const auto constant = FoldConstant(st_.session, from, Type::TimestampUs());
+    if (!constant || ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
+    const auto& node = detail::ExprAccess::Get(*constant);
+    const auto width = ReadInterval(ast_.args[0], fn_);
+    IntervalValue offset;
+    const auto rest = [](__int128 a, __int128 b) { return b > 0 ? (a % b + b) % b : 0; };
+    if (width.months) {
+      const auto date = detail::GregorianDate(detail::FloorQuotient(node.value, kDay));
+      offset.months = rest(__int128{date.year} * 12 + date.month - 1 - 24000, width.months);
+      v.expr = v.expr.DateTrunc("month");  // So that no day is cut off where a month is shorter.
+    } else {
+      offset.micros = rest(node.value - detail::DaysFromCivil(int64_t{2000}, 1, 3) * __int128{kDay}, width.days * kDay + width.micros);
+      if (offset.micros % kDay == 0) offset.days = std::exchange(offset.micros, 0) / kDay;
+    }
+    return BucketWithOffset(std::move(v), width, offset);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;
