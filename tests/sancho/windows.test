@@ -312,7 +312,7 @@ input trades
 table result: each row of trades
   x = prior(size * 2_500_000_000_000_000_000)
 ----
-integer overflow
+line 7, column 18: integer overflow: a result of * does not fit into an int
 
 program error Invalid
 input trades

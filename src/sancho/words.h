@@ -26,14 +26,14 @@ inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"fun
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});
 inline constexpr auto kRolesLater = std::to_array<std::string_view>({"order"});
-inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where", "known", "hindsight"});
+inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where", "known", "hindsight", "having", "sort", "first"});
 inline constexpr auto kLinesLater = std::to_array<std::string_view>({
-    "having", "sort", "first", "expect", "define", "measure"});
+    "expect", "define", "measure"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
-inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to"});
+inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to", "for", "down", "only"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "pair", "every", "split", "when", "only", "down", "distinct", "for"});
+    "pair", "every", "split", "when", "distinct"});
 
 inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "abs", "float", "floor", "greatest", "least"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({

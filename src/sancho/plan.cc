@@ -33,7 +33,11 @@ using Names = std::vector<std::string>;
 struct Rows {
   Query query;
   Names names;
-  std::string place = {};  // The column that puts rows in order which are the same in OrderOf(). Without one they stand in that order.
+  // What puts rows in order which are the same in OrderOf(), or all rows of a table with `sort by`. If this is empty, they stand in that
+  // order, or nobody asks for it.
+  std::vector<SortKey> place = {};
+  bool numbered = false;  // Whether the last part of `place` is a number of its own for each row. Else rows can be the same there, too, and
+                          // stand in their order.
 };
 
 // What something reads of a table.
@@ -71,6 +75,9 @@ std::vector<std::size_t> OrderOf(const TableCore& table) {
   return order;
 }
 
+// Whether a table of rows has all of the order of its source. `keep only` can leave a part of it out.
+bool KeepsOrder(const TableCore& table, const TableCore& source) { return OrderOf(table).size() == OrderOf(source).size(); }
+
 // What the last table needs of each one. All that a table or a step reads stands above it.
 std::vector<Needs> FindNeeds(const Core& core) {
   std::vector<Needs> needs;
@@ -99,6 +106,10 @@ std::vector<Needs> FindNeeds(const Core& core) {
     if (table.kind == TableCore::Kind::Groups)
       for (const auto key : table.keys) read(table.columns[key].value);
     for (const auto& condition : table.where) read(condition);
+    for (const auto* ends : {&table.having, &table.sort})
+      for (const auto& end : *ends) read(end.value);
+    for (const auto column : table.for_each) read(table.columns[column].value);
+    own.order = own.order || table.first;
     for (auto s = table.steps.size(); s-- > 0;) {
       if (!own.steps[s]) continue;
       if (const auto* value = std::get_if<ValuePtr>(&table.steps[s])) {
@@ -112,16 +123,18 @@ std::vector<Needs> FindNeeds(const Core& core) {
       needs[lookup.table].rows = needs[lookup.table].order = true;
       for (const auto column : OrderOf(core[lookup.table])) needs[lookup.table].columns[column] = true;
     }
-    if (own.along)
+    if (own.along || own.order)
       for (const auto column : OrderOf(table)) read(table.columns[column].value);
-    if (own.order && table.kind == TableCore::Kind::Rows) needs[table.source].order = true;
+    if (!own.order || table.kind != TableCore::Kind::Rows) continue;
+    needs[table.source].order = true;
+    for (const auto column : OrderOf(core[table.source])) needs[table.source].columns[column] = true;
   }
   return needs;
 }
 
 class Planner {
  public:
-  Planner(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core)
+  Planner(sql::PlannerState& catalog, const ProgramText& text, const Core& core)
       : catalog_(catalog), text_(text), core_(core), needs_(FindNeeds(core)), done_(core.size()) {}
 
   Query Run() {
@@ -131,10 +144,13 @@ class Planner {
       done_[t] = core_[t].kind == TableCore::Kind::Input ? ReadInput(core_[t], needs_[t]) : Compute(core_[t], needs_[t]);
     }
     const auto& table = core_.back();
-    auto [query, names, place] = *done_.back();
+    auto query = done_.back()->query;
+    const auto &names = done_.back()->names;
+    const auto& place = done_.back()->place;
     std::vector<SortKey> order;
-    for (const auto column : OrderOf(table)) order.push_back({names[column]});
-    if (!place.empty()) order.push_back({place});
+    if (!table.sorted)
+      for (const auto column : OrderOf(table)) order.push_back({names[column]});
+    order.insert(order.end(), place.begin(), place.end());
     if (!order.empty()) query = query.Sort(std::move(order));
     std::vector<Expr> columns;
     Schema schema;
@@ -235,13 +251,14 @@ class Planner {
       if (!Fits(at->type, column, shown))
         Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;
-      auto value = Col(at->physical);
+      auto value = Col(at->physical);  // The texts of these checks say their place themselves.
       if (at->nullable && !column.type.optional && !detail::QueryAccess::HasNoNulls(found->query, at->physical))
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
                                                                              needed[c] ? "" : "write `" + Name(column.type) + "?`")));
       if (column.type.kind == Kind::Int && at->type == quixote::Type::UInt64)
         checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
+      const detail::PlaceScope here(PlaceOf(text_, column.place));
       if (at->type != TypeOf(column.type)) value = value.Cast(TypeOf(column.type));
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));
@@ -261,12 +278,19 @@ class Planner {
     std::vector<detail::FramedExpressions> calls = {};
   };
 
+  // All operators that are made while a PlaceScope with this lives fail there.
+  static detail::Place PlaceOf(const ProgramText& text, Place place) {
+    return {place.line ? &text : nullptr, ProgramText::Packed(place)};
+  }
+
   // The rows of one table while its steps are computed.
   struct Work {
     const TableCore& table;
+    const ProgramText& text;
     Query query;
     const Needs& needs;
-    std::string place;                  // As in Rows.
+    std::vector<SortKey> place;         // As in Rows, with
+    bool numbered;                      // this.
     Names source;                       // The names of the columns of the source. In a group nobody reads them but its aggregates.
     std::vector<Names> steps;           // The name of each value, and of each column that a lookup has found.
     std::vector<Expr> pending = {};     // Values that no query computes yet, and then
@@ -281,11 +305,16 @@ class Planner {
 
   Rows Compute(const TableCore& table, const Needs& needs) {
     const auto& source = *done_[table.source];
-    Work work{table, source.query, needs, source.place, source.names, std::vector<Names>(table.steps.size())};
+    Work work{table, text_, source.query, needs, source.place, source.numbered, source.names, std::vector<Names>(table.steps.size())};
     work.waits.resize(table.steps.size());
     if (table.kind != TableCore::Kind::Rows) {
       Group(work, needs);
     } else {
+      if (const auto& of = core_[table.source]; needs.order && !of.sorted && !KeepsOrder(table, of)) {
+        std::vector<SortKey> before;
+        for (const auto column : OrderOf(of)) before.push_back({source.names[column]});
+        work.place.insert(work.place.begin(), before.begin(), before.end());
+      }
       // One after the other: rows that a condition drops compute nothing for the next one, and look up nothing.
       for (const auto& condition : table.where) {
         for (const auto s : StepsFor(*condition, work)) Take(work, s);
@@ -297,6 +326,7 @@ class Planner {
     for (std::size_t s = 0; s < table.steps.size(); ++s)
       if (needs.steps[s] && work.steps[s].empty()) Take(work, s);
     Flush(work);
+    End(work);
     Rows out{std::move(work.query), Names(table.columns.size())};
     std::vector<Expr> columns;
     detail::ChargePlanWork(table.columns.size());
@@ -305,9 +335,59 @@ class Planner {
       out.names[c] = Fresh();
       columns.push_back((c < work.keys.size() ? Col(work.keys[c]) : Compile(work, *table.columns[c].value)).Alias(out.names[c]));
     }
-    if (needs.order && !work.place.empty()) columns.push_back(Col(work.place).Alias(out.place = Fresh()));
+    if (needs.order)
+      for (const auto& key : work.place) {
+        out.place.push_back({Fresh(), key.descending});
+        columns.push_back(Col(key.name).Alias(out.place.back().name));
+        out.numbered = work.numbered;
+      }
     out.query = out.query.Select(OrOne(std::move(columns), Fresh()));
     return out;
+  }
+
+  static constexpr std::size_t kMostKeys = 16;
+
+  // `having`, `sort by` and `first`.
+  void End(Work& work) {
+    const auto& table = work.table;
+    std::vector<Expr> having;  // All of them are calculated already.
+    for (const auto& condition : table.having) having.push_back(Compile(work, *condition.value));
+    if (!having.empty()) work.query = work.query.Filter(sql::FoldBalanced(std::move(having), &Expr::And));
+    if (!work.needs.order) return;
+    Names each;
+    for (const auto column : table.for_each) each.push_back(OfTable(work, column));
+    KeepPlace(work, each);
+    std::vector<SortKey> order;
+    for (const auto& key : table.sort) order.push_back({*Plain(work, *key.value), key.down});
+    for (const auto column : OrderOf(table)) order.push_back({OfTable(work, column)});
+    order.insert(order.end(), work.place.begin(), work.place.end());
+    if (table.first && table.for_each.empty()) {
+      const auto rows = order.empty() ? work.query : work.query.Sort(order);
+      work.query = rows.Limit(static_cast<uint64_t>(*table.first));
+      ForgetPlace(work);
+      return;
+    } else if (table.first) {
+      const auto number = Fresh();
+      work.query = work.query.Window(std::move(each), order, {RowNumber().Alias(number)}).Filter(Col(number).LessEqual(Lit(*table.first)));
+    }
+    if (table.sort.empty()) return;
+    work.place = std::move(order);
+    if (work.place.size() <= kMostKeys) return;
+    // Tables that are sorted one after the other would take more and more columns along.
+    work.query = work.query.Sort(work.place);
+    ForgetPlace(work);
+  }
+
+  // Before a window puts the rows with the same values in `together` side by side. For rows that are the same in all that puts them in
+  // order, somebody has to remember how they stood. Those with one series and time have the same values there, but not always in other columns.
+  void KeepPlace(Work& work, const Names& together) {
+    if (!work.needs.order || work.numbered) return;
+    std::set<std::string> order;
+    for (const auto column : OrderOf(work.table)) order.insert(OfTable(work, column));
+    if (std::ranges::all_of(together, [&](const auto& name) { return order.contains(name); })) return;
+    work.place.push_back({Fresh()});
+    work.numbered = true;
+    work.query = work.query.Window({}, {}, {RowNumber().Alias(work.place.back().name)});
   }
 
   // The steps that a condition needs and nobody has taken yet, in their order.
@@ -337,8 +417,9 @@ class Planner {
     const bool last = value.op == Op::Last;
     const auto of = Argument(inside, value, 0);
     std::vector<detail::ExprAccess::OrderKey> order;
-    for (const auto column : OrderOf(core_[inside.table.source])) order.push_back({Col(inside.source[column]), last, last});
-    if (!inside.place.empty()) order.push_back({Col(inside.place), last, last});
+    if (const auto& source = core_[inside.table.source]; !source.sorted)
+      for (const auto column : OrderOf(source)) order.push_back({Col(inside.source[column]), last, last});
+    for (const auto& key : inside.place) order.push_back({Col(key.name), key.descending != last, last});
     if (order.empty()) order.push_back({Lit(int64_t{0})});  // Without a key the engine takes any row.
     if (value.op == Op::ArgMin || value.op == Op::ArgMax)
       return detail::ExprAccess::ArgExtreme(of, Argument(inside, value, 1), value.op == Op::ArgMax, {}, std::move(order));
@@ -384,6 +465,7 @@ class Planner {
     if (!LooksAlong(value) || work.aggregates.contains(&value)) return;
     using Rows = Window::Kind;
     const auto& window = value.window;
+    const detail::PlaceScope here(PlaceOf(work.text, value.place));
     // A pass can read what the query before it computes, but not what it computes itself.
     Settle(work, value, Waits::Pass);
     const auto part = [&](std::size_t i) { return Compile(work, *value.parts[i]); };
@@ -461,7 +543,7 @@ class Planner {
     }
   }
 
-  // The name of a column of this table that has a role. Its value is a column of the source, or a group key.
+  // The name of a column of this table whose value is there. It is a step, a column of the source, or a group key.
   static std::string OfTable(const Work& work, std::size_t column) {
     return column < work.keys.size() ? work.keys[column] : *Plain(work, *work.table.columns[column].value);
   }
@@ -473,29 +555,33 @@ class Planner {
     Names order, inside;  // Inside of a series the first columns are the same.
     for (const auto column : OrderOf(work.table)) order.push_back(OfTable(work, column));
     inside.assign(order.begin() + static_cast<std::ptrdiff_t>(work.table.series.size()), order.end());
-    // A pass gives the rows out sorted by its columns. For rows that are the same in all that puts them in order, somebody has to
-    // remember how they stood. They have the same series, but not always the same peers.
+    // A pass gives the rows out sorted by its columns.
     std::ranges::stable_partition(work.passes, std::not_fn(&Pass::series));
     for (auto& pass : work.passes) {
       // The engine makes several steps of a window, each with all columns.
       detail::ChargePlanWork(4 * (work.query.schema().fields.size() + pass.calls.size()));
-      const bool stays = std::ranges::all_of(pass.together, [&](const auto& name) { return std::ranges::find(order, name) != order.end(); });
-      if (!stays && work.needs.order && work.place.empty()) work.query = work.query.Window({}, {}, {RowNumber().Alias(work.place = Fresh())});
+      KeepPlace(work, pass.together);
       // A length of time goes by the time alone.
       if (pass.series && !work.place.empty() && std::ranges::any_of(pass.calls, [](const auto& call) { return call.frame.exclude != WindowFrame::Exclude::None; }))
-        work.query = work.query.Sort({{std::exchange(work.place, "")}});
+        work.query = work.query.Sort(work.place), ForgetPlace(work);
       std::vector<SortKey> keys;
       if (pass.ordered) {
         for (const auto& name : pass.series ? inside : order) keys.push_back({name});
-        if (!work.place.empty()) keys.push_back({work.place});
+        keys.insert(keys.end(), work.place.begin(), work.place.end());
       }
       work.query = detail::QueryAccess::Window(work.query, std::move(pass.together), std::move(keys), std::move(pass.calls));
-      if (pass.series) work.place.clear();
+      if (pass.series) ForgetPlace(work);
     }
     Compute(work, work.after);
     work.passes.clear();
     work.asked.clear();
     work.waits.assign(work.waits.size(), Waits::No);
+  }
+
+  // The rows stand in the order of the table now.
+  static void ForgetPlace(Work& work) {
+    work.place.clear();
+    work.numbered = false;
   }
 
   static void Compute(Work& work, std::vector<Expr>& values) {
@@ -588,7 +674,7 @@ class Planner {
       if (!name.empty()) columns.push_back(Col(name).Alias(found.back()));
     }
     for (const auto s : other.series) right.push_back(found[s]);
-    const auto right_rows = rows.place.empty() ? rows.query : rows.query.Sort({{rows.place}});  // Of several with one time the last one counts.
+    const auto right_rows = rows.place.empty() ? rows.query : rows.query.Sort(rows.place);  // Of several with one time the last one counts.
     work.query = work.query.AsofJoin(right_rows.Select(std::move(columns)), std::move(left), std::move(right), upper, found[*other.time], {.strict = !through});
     if (!lookup.lower) return;
     // The last row up to a time is no row of the cut if it is too early.
@@ -604,7 +690,7 @@ class Planner {
 
   void Group(Work& work, const Needs& needs) {
     std::vector<Expr> keys, aggregates;
-    const Work inside{work.table, work.query, work.needs, std::exchange(work.place, ""), std::exchange(work.source, {}), {}};
+    const Work inside{work.table, work.text, work.query, work.needs, std::exchange(work.place, {}), std::exchange(work.numbered, false), std::exchange(work.source, {}), {}};
     for (const auto key : work.table.keys) {
       work.keys.push_back(Fresh());
       keys.push_back(Compile(inside, *work.table.columns[key].value).Alias(work.keys.back()));
@@ -615,6 +701,7 @@ class Planner {
       Walk(*std::get<ValuePtr>(work.table.steps[s]), [&](const Value& value) {
         if (!Aggregates(value) || LooksAlong(value)) return;
         const auto name = work.aggregates[&value] = Fresh();
+        const detail::PlaceScope here(PlaceOf(work.text, value.place));
         aggregates.push_back((Orders(value) ? InOrder(inside, value) : AggregateOf(inside, value)).Alias(name));
       });
     }
@@ -627,6 +714,7 @@ class Planner {
   static Expr Compile(const Work& work, const Value& value) {
     detail::CheckStack();
     if (const auto name = Plain(work, value)) return Col(*name);
+    const detail::PlaceScope here(PlaceOf(work.text, value.place));
     const auto part = [&](std::size_t i) { return Compile(work, *value.parts[i]); };
     // An int beside a decimal is one as well.
     const auto side = [&](std::size_t i) {
@@ -721,7 +809,7 @@ class Planner {
   }
 
   sql::PlannerState& catalog_;
-  const sql::SqlText& text_;
+  const ProgramText& text_;
   const Core& core_;
   const std::vector<Needs> needs_;
   std::vector<std::optional<Rows>> done_;
@@ -729,5 +817,5 @@ class Planner {
 };
 }  // namespace
 
-Query Plan(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core) { return Planner(catalog, text, core).Run(); }
+Query Plan(sql::PlannerState& catalog, const ProgramText& text, const Core& core) { return Planner(catalog, text, core).Run(); }
 }  // namespace quixote::sancho

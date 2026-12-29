@@ -10,9 +10,23 @@ sancho::Core sancho::Read(std::string_view program, const std::map<std::string, 
   return Check(Parse(program), params);
 }
 
+std::string sancho::ProgramText::Describe(uint64_t at, const std::string& message) const {
+  if (at & kPlace) at = SqlText::At((at & ~kPlace) >> 32, static_cast<uint32_t>(at)).offset;
+  // What stands behind is advice for SQL, and a number of 64 bits has another name here.
+  auto text = message.substr(0, message.find("; cast "));
+  if (const auto type = text.rfind("int64"); type != text.npos) text.replace(type, 5, "an int");
+  auto error = SqlText::Describe(at, text);
+  const auto put = [&](std::string_view sql, std::string_view here) {
+    if (const auto found = error.substr(0, error.find(text)).find(sql); found != error.npos) error.replace(found, sql.size(), here);
+  };
+  put(" of the statement behind '", " of the program behind '");
+  put("SQL error", "Sancho error");
+  return error;
+}
+
 Query Session::Sancho(std::string_view program, const std::map<std::string, Value>& params, const std::map<std::string, Query>& tables) const {
   return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement& active) {
-    const auto text = std::make_shared<const sql::SqlText>(std::string(program));
+    const auto text = std::make_shared<const sancho::ProgramText>(program);
     sql::StatementState statement(active, text);
     const std::vector<sql::BoundParam> none;
     sql::PlannerState catalog{*this, statement, tables, none};

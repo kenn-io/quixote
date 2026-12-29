@@ -99,7 +99,7 @@ void AnotherLanguageShowsItsOwnLine() {
     (void)words.session.Sancho("-- \u00e4\ninput trades\n  price : float\n\ntable result: each row of trades\n  keep price\n",
                                {}, {{"trades", table}, {"TRADES", table}});
   });
-  CHECK(error == "SQL error at line 2, column 7: ambiguous per-call table name: trades\nLINE 2: input trades\n              ^");
+  CHECK(error == "Sancho error at line 2, column 7: ambiguous per-call table name: trades\nLINE 2: input trades\n              ^");
   const sql::SqlText text("a\n\u00e4b\n");
   CHECK(text.At(1, 1).offset == 0 && text.At(2, 1).offset == 2 && text.At(2, 2).offset == 4 && text.At(2, 9).offset == 5);
   CHECK(text.At(3, 1).offset == 6 && text.At(9, 9).offset == 6);

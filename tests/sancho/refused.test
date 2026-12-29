@@ -427,9 +427,9 @@ input trades
 
 table result: each row of trades
   time = first
-  first 1 row
+  expect first > 1
 ----
-line 7, column 3: a line with `first` is not supported yet
+line 7, column 3: a line with `expect` is not supported yet
 
 # Words of other languages.
 program error Invalid

@@ -23,7 +23,7 @@ ValuePtr WithPoint(std::string text, Place place);  // A decimal, such as 12.50.
 Type Exact(const Type& type);
 Type Exact(const Value& value);
 // Conversions without a word in the program. A Float is rounded once. The caller knows that the type has the digits after the point.
-ValuePtr ToDecimal(ValuePtr value, Type type);
+ValuePtr ToDecimal(ValuePtr value, Type type, Place place);
 ValuePtr ToFloat(ValuePtr value, Place place);
 
 // `value`, or its result if it is arithmetic on numbers that are written out.

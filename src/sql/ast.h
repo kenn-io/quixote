@@ -23,7 +23,7 @@ namespace quixote::sql {
 // The text of a statement, of a script, or of the query of a view. The syntax tree points into it, and so do the places of
 // errors.
 struct Position;
-class SqlText final : public detail::SourceText {
+class SqlText : public detail::SourceText {
  public:
   explicit SqlText(std::string sql, std::string view = {}) : sql_(std::move(sql)), view_(std::move(view)) {}
   const std::string& sql() const noexcept { return sql_; }

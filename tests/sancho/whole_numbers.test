@@ -40,7 +40,7 @@ input orders
 table result: each row of orders
   x = a + 1
 ----
-integer overflow
+line 5, column 9: integer overflow: a result of + does not fit into an int
 
 program error Invalid
 input orders
@@ -49,7 +49,7 @@ input orders
 table result: each row of orders
   x = 9223372036854775807 * 2
 ----
-integer overflow
+line 5, column 27: integer overflow: a result of * does not fit into an int
 
 # Nobody asks for the number that does not fit.
 program

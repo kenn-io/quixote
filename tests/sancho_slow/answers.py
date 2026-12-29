@@ -108,7 +108,7 @@ class Reader:
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], Type("instant") if printed["clock"] else None)
         made.delay = printed.get("delay", 0)
         keys = printed["keys"] if made.kind == "group" else []
-        columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys})
+        columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
         if made.kind == "input":
             return
@@ -120,6 +120,11 @@ class Reader:
         self.before_rows = False
         # The rows are sorted by the roles first. Everything else can look at other rows.
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
+        made.having = [self.expr(e, whose) for e in printed.get("having", [])]
+        made.sort = [(self.expr(e, whose), down) for e, down in printed.get("sort", [])]
+        made.sorted = "sorted" in printed
+        if "first" in printed:
+            made.first = printed["first"], [name[i] for i in printed["for_each"]]
         steps = []
         for i in reversed(range(len(printed["steps"]))):
             if i in self.steps and "value" in printed["steps"][i]:

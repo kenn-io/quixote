@@ -71,4 +71,4 @@ input facts
 table result: each row of facts
   x = abs(id * 0 - 9223372036854775807 - 1)
 ----
-overflow
+line 5, column 7: expression overflow

@@ -108,7 +108,7 @@ input bills
 table result: each row of bills
   x = amount * 99999999999999999999999999999999999.9
 ----
-overflow
+line 5, column 14: decimal arithmetic overflow
 
 program error Type
 input bills

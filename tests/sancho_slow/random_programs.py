@@ -458,6 +458,31 @@ class Lines:
             self.equation(self.name(), *self.any())
 
 
+    def ends(self, series, time, keys):
+        """The lines at the end of a table. Gives the series, the time and the key that are left."""
+        pick, chance = self.random.choice, self.random.random
+        self.looking = bool(keys or self.time or self.source.keys)
+        if chance() < 0.3:
+            self.text.append(f"  having {self.condition()[0]}")
+        there = [name for name in self.made if name not in self.marked]
+        if chance() < 0.4:
+            values = [pick([*there, self.any()[0]]) for _ in range(pick([1, 1, 2]))]
+            self.text.append(f"  sort by {', '.join(value + pick(['', ' down']) for value in values)}")
+        if chance() < 0.3:
+            # Which rows are the first of all is not known before the end.
+            each = [*([time] if time else []), *self.random.sample(others := [name for name in there if name != time], min(len(others), pick([0, 0, 1, 2])))]
+            self.text.append(f"  first {pick(['1 row', '2 rows', '5 rows'])}{' for each ' * bool(each)}{', '.join(each)}")
+        if chance() < 0.2 and self.made:
+            left = self.random.sample([*self.made], pick(range(1, len(self.made) + 1)))
+            self.text.append(f"  keep only {', '.join(left)}")
+            self.made = {name: self.made[name] for name in left}
+            keys = keys if set(keys) <= set(left) else []
+            if not {*series, *([time] if time else [])} <= set(left):
+                series, time = [], None
+            self.marked = self.marked & set(left) if time else set()
+        return series, time, keys
+
+
 def make_early_or_late(random, inputs, input_lines):
     """A program with values of other tables that are known in time, just in time, or not at all. The checker has to know which. If it is wrong, a
     row changes with later data. `make_program` gets there too seldom. The inputs are `timed`."""
@@ -532,6 +557,7 @@ def make_program(random, inputs, input_lines):
             lines.groups(keys, own, time)
             keys = [text.split(" = ")[0] for text in written]
             series = [key for key in keys if key != time] if time else []
+        series, time, keys = lines.ends(series, time, keys)
         text += [f"table {name}: {header}{where}", *lines.text, ""]
         tables.append(Table(name, lines.made, series, time, keys))
         tables[-1].marked = lines.marked

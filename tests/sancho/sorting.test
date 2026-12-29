@@ -1,0 +1,266 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0::DOUBLE, 1::BIGINT), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 12.0, 2),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:10+00', NULL, 7), ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 11.0, 3),
+  ('C', TIMESTAMPTZ '2026-01-05 14:31:00+00', 15.0, 2)) AS t(sym, ts, price, size)
+
+# The largest first. A report has no time, so it can use the end of the data.
+program
+input trades
+  sym : text
+  size : int
+
+table result: each group of trades by sym
+  trades = count()
+  volume = sum(size)
+  having volume > 2 or trades == 1
+  sort by trades down, volume
+  first 2 rows
+----
+sym utf8  trades int64  volume int64
+A         3             6
+C         1             2
+
+query
+SELECT sym, count(*) AS trades, sum(size)::BIGINT AS volume FROM trades GROUP BY sym HAVING sum(size) > 2 OR count(*) = 1 ORDER BY trades DESC, volume LIMIT 2
+----
+sym utf8  trades int64  volume int64
+A         3             6
+C         1             2
+
+# What is missing comes last, upward and downward. Rows that are the same keep the order of the table.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float?
+  size : int
+
+table result: each row of trades
+  keep price
+  sort by price down
+----
+sym utf8  ts timestamp(ns, UTC)   price float64?
+C         2026-01-05 14:31:00+00  15.0
+A         2026-01-05 14:30:10+00  12.0
+A         2026-01-05 14:30:10+00  11.0
+A         2026-01-05 14:30:00+00  10.0
+B         2026-01-05 14:30:10+00  NULL
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let odd = size == 1 or size == 3 or size == 7
+  keep size
+  sort by odd
+----
+sym utf8  ts timestamp(ns, UTC)   size int64
+A         2026-01-05 14:30:10+00  2
+C         2026-01-05 14:31:00+00  2
+A         2026-01-05 14:30:00+00  1
+A         2026-01-05 14:30:10+00  3
+B         2026-01-05 14:30:10+00  7
+
+# The first row of each moment is known at that moment. Without `sort by` it is the first one of the table.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  keep size
+  first 1 row for each ts
+----
+sym utf8  ts timestamp(ns, UTC)   size int64
+A         2026-01-05 14:30:00+00  1
+A         2026-01-05 14:30:10+00  2
+C         2026-01-05 14:31:00+00  2
+
+# Behind a window, `having` drops rows without a change to those that stay.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  former = prior(size)
+  having former is present
+  sort by ts down, size
+  keep only former, ts
+----
+former int64?  ts timestamp(ns, UTC)
+1              2026-01-05 14:30:10+00
+2              2026-01-05 14:30:10+00
+
+# `keep only` leaves the rows in the order of `sort by`, also if it keeps the group key, or the series and the time.
+program
+input trades
+  sym : text
+  size : int
+
+table result: each group of trades by sym
+  total = sum(size)
+  sort by total down
+  keep only sym, total
+----
+sym utf8  total int64
+B         7
+A         6
+C         2
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  keep size
+  sort by size down
+  keep only size, sym, ts
+----
+size int64  sym utf8  ts timestamp(ns, UTC)
+7           B         2026-01-05 14:30:10+00
+3           A         2026-01-05 14:30:10+00
+2           A         2026-01-05 14:30:10+00
+2           C         2026-01-05 14:31:00+00
+1           A         2026-01-05 14:30:00+00
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table ordered: each row of trades
+  keep size
+  sort by size down
+  keep only size, sym, ts
+
+table result: one group of ordered
+  largest = first(sym)
+  least   = last(sym)
+----
+largest utf8?  least utf8?
+B              A
+
+# The order of a table without a time goes on into the table below.
+program
+input trades
+  sym : text
+  price : float?
+  size : int
+
+table ordered: each row of trades
+  keep all
+  sort by size down, sym down
+  keep only sym, size
+
+table result: one group of ordered
+  largest = first(sym)
+  least   = last(sym)
+----
+largest utf8?  least utf8?
+B              A
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  keep size
+  sort by size down
+  first 10 rows
+----
+line 9, column 3: which rows are the first is settled only at the end of the data
+    write `first 10 rows for each ts`, or write `hindsight table result` if that is meant
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+hindsight table result: each row of trades
+  keep size
+  sort by size down
+  first 2 rows
+  keep only sym, size
+----
+sym utf8  size int64
+B         7
+A         3
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  keep size
+  sort by next(size)
+----
+line 8, column 11: `sort by` looks ahead: `next` looks at rows that come after this one
+    write `hindsight table result` if that is meant
+
+# A column with a role that is left out takes the role away, and the table has no time any more.
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table sizes: each row of trades
+  keep size
+  keep only ts, size
+
+table result: each row of trades
+  x = last(sizes of sym through ts).size
+----
+line 11, column 12: a lookup into a table without a time is not supported yet
+
+program error Invalid
+input trades
+  sym : text
+  size : int
+
+table result: each row of trades
+  keep all
+  first 5 rows
+  sort by size
+----
+line 8, column 3: this line comes too late
+    a table has its columns first, then `having`, `sort by`, `first`, `keep only`
+
+program error Invalid
+input trades
+  sym : text
+  size : int
+
+table result: each row of trades
+  keep sym
+  first 5 rows for each side
+----
+line 7, column 25: there is no column 'side' in this table
+    it has sym
+
+program error Invalid
+input trades
+  sym : text
+  size : int
+
+table result: each row of trades
+  keep sym
+  order by size
+----
+line 7, column 3: a table has no line `order`
+    for the order of the result write `sort by size`

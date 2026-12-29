@@ -84,7 +84,8 @@ class Making:
             for row in rows:
                 row.values[name] = self.value(e, row, {})
         self.must_be_unique(rows)
-        rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
+        if not table.sorted:
+            rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
         put_in_lines(series_of(rows, self.series_values) if table.lines.series or table.lines.order else [rows])
         self.rows = rows
         for name, e in table.equations:

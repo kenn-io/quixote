@@ -96,6 +96,7 @@ class Table:
     expects: list[Expr] = field(default_factory=list)
     having: list[Expr] = field(default_factory=list)
     sort: list[tuple[Expr, bool]] = field(default_factory=list)
+    sorted: bool = False  # Whether the rows are already in their order: `keep only` takes them from a table that `sort by` has put in order.
     first: tuple[int, list[str]] | None = None
     seen: Lines = field(default_factory=Lines)  # For the tables below. `keep only` can take the lines away.
     delay: int = 0

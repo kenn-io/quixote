@@ -12,7 +12,7 @@
 namespace quixote::sancho {
 ValuePtr Strict(Called call, Type type) {
   type.optional = type.optional || std::ranges::any_of(call.arguments, [](const auto& argument) { return argument->type.optional; });
-  return Make({.op = Value::Op::Function, .type = type, .text = call.name, .parts = std::move(call.arguments)});
+  return Make({.op = Value::Op::Function, .type = type, .text = call.name, .parts = std::move(call.arguments), .place = call.place});
 }
 
 void Need(const Called& call, std::size_t place, Kind kind) {

@@ -128,7 +128,11 @@ std::string Show(const TableCore& table) {
          ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") + (table.delay ? ", \"delay\": " + std::to_string(table.delay) : "") +
          ", \"status\": " + Json(table.status == TableCore::Status::Constant ? "constant" : table.status == TableCore::Status::Timed ? "timed" : "open") +
          (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
-                          ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); })) + "}";
+                          ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); }) +
+                          (table.having.empty() ? "" : ", \"having\": " + List<TableCore::End>(table.having, [](const auto& end) { return Show(end.value); })) +
+                          (table.sort.empty() ? "" : ", \"sort\": " + List<TableCore::End>(table.sort, [](const auto& end) { return "[" + Show(end.value) + ", " + (end.down ? "true" : "false") + "]"; })) +
+                          (table.sorted && table.sort.empty() ? ", \"sorted\": true" : "") +
+                          (table.first ? ", \"first\": " + std::to_string(*table.first) + ", \"for_each\": " + Places(table.for_each) : "")) + "}";
 }
 }  // namespace
 

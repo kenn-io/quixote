@@ -60,11 +60,11 @@ Type Exact(const Value& value) {
   return {Kind::Decimal, false, static_cast<int>(digits), 0};
 }
 
-ValuePtr ToDecimal(ValuePtr value, Type type) {
+ValuePtr ToDecimal(ValuePtr value, Type type, Place place) {
   type.optional = value->type.optional;
   if (value->op == Op::Literal || value->op == Op::Missing) return Make({.op = value->op, .type = type, .text = value->text});
   if (value->type.kind == Kind::Decimal && value->type.precision == type.precision && value->type.scale == type.scale) return value;
-  return Make({.op = Op::ToDecimal, .type = type, .parts = {std::move(value)}});
+  return Make({.op = Op::ToDecimal, .type = type, .parts = {std::move(value)}, .place = place});
 }
 
 ValuePtr ToFloat(ValuePtr value, Place place) {
@@ -171,7 +171,7 @@ std::vector<ValuePtr> InOneType(std::vector<ValuePtr> values, Place place, const
   }
   for (auto& value : values) {
     if (common == Kind::Float) value = ToFloat(std::move(value), place);
-    else if (common == Kind::Decimal) value = value->type.kind == Kind::Missing ? Make({.op = Op::Missing, .type = exact.With(true)}) : ToDecimal(std::move(value), exact);
+    else if (common == Kind::Decimal) value = value->type.kind == Kind::Missing ? Make({.op = Op::Missing, .type = exact.With(true)}) : ToDecimal(std::move(value), exact, place);
     else if (value->type.kind == Kind::Missing) value = Make({.op = Op::Missing, .type = {*common, true}});
   }
   return values;

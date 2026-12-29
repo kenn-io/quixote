@@ -286,6 +286,19 @@ void Settle(TableCore& table, const Core& above) {
     Refuse(reason.place.line ? reason.place : place, what + " looks ahead: " + reason.text, after(reason) + whole);
   };
   for (const auto& condition : table.where) check(*condition, "`where`", table.place);
+  const auto end = [&](const Value& value, const std::string& what, Place place) {
+    if (known.Until(value, Known::kRow) <= table.delay) return;
+    const auto reason = known.Why(value, Known::kRow, table.delay);
+    Refuse(reason.place.line ? reason.place : place, what + " looks ahead: " + reason.text, after(reason) + whole);
+  };
+  for (const auto& condition : table.having) end(*condition.value, "`having`", condition.place);
+  for (const auto& key : table.sort) end(*key.value, "`sort by`", key.place);
+  if (table.first) {
+    const auto time = known.TimeName();
+    if (std::ranges::find(table.for_each, *table.time) == table.for_each.end())
+      Refuse(table.first_place, "which rows are the first is settled only at the end of the data", "write `first " + std::to_string(*table.first) + " rows for each " + time + "`, or " + whole);
+    for (const auto column : table.for_each) end(*table.columns[column].value, "`for each " + table.columns[column].name + "`", table.first_place);
+  }
   for (const auto key : table.keys)
     if (!rows) check(*table.columns[key].value, "the group key '" + table.columns[key].name + "'", table.columns[key].place);
   for (std::size_t c = rows ? 0 : table.keys.size(); c < table.columns.size(); ++c) {

@@ -88,6 +88,7 @@ struct Value {
   std::vector<ValuePtr> parts = {};
   Window window = {};     // Of an aggregate.
   bool filtered = false;  // Whether the last part of an aggregate is a condition: only rows count for which it is true.
+  Place place = {.line = 0};  // Of an operation that has no result for some values, or line 0.
   std::size_t nodes = 1;  // Of this and all below it. A part can stand in several places, and counts in each.
 };
 
@@ -146,6 +147,19 @@ struct TableCore {
   // are left, but for those that a condition reads.
   std::vector<ValuePtr> where = {};
   std::vector<Step> steps = {};  // Each reads only steps above it. One that nothing reads is not computed.
+
+  // The end of a table, in this order. All values are steps.
+  struct End {
+    ValuePtr value;
+    Place place;
+    bool down = false;
+  };
+  std::vector<End> having = {};        // What has to be true for a finished row.
+  std::vector<End> sort = {};          // Rows that are the same in these stay in their order. A missing value comes last, also downward.
+  bool sorted = false;  // Whether the rows stand in the order of a `sort by`, of this table or of the one that `keep only` picks from.
+  std::optional<int64_t> first = {};   // Only so many rows are left, or so many with the same values in the columns
+  std::vector<std::size_t> for_each = {};  // in these places.
+  Place first_place = {};
 
   void Add(Column column);  // Its name is new here.
   std::optional<std::size_t> Find(std::string_view name) const;

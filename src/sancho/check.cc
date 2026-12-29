@@ -178,7 +178,7 @@ class TableChecker {
     if (kind == Kind::Missing) return Make({.op = Op::Missing, .type = type});
     const bool exact = kind == Kind::Int || kind == Kind::Decimal;
     if (type.kind == Kind::Float && exact) value = ToFloat(std::move(value), parameter.value->place);
-    else if (type.kind == Kind::Decimal && exact) value = ToDecimal(Keeps(std::move(value), parameter, type), type);
+    else if (type.kind == Kind::Decimal && exact) value = ToDecimal(Keeps(std::move(value), parameter, type), type, parameter.value->place);
     else if (kind != type.kind) Refuse(parameter.value->place, "'" + parameter.name + "' is " + Name(type) + ", and this is " + Name(value->type));
     return Make({.op = value->op == Op::Literal ? Op::Given : value->op, .type = type, .index = value->index, .step = value->step, .text = value->text, .parts = value->parts});
   }
@@ -201,7 +201,7 @@ class TableChecker {
       if (line.kind == Line::Kind::Where) {
         if (line.hindsight) Refuse(line.place, "a `where` that looks ahead makes a whole table that does", "write `hindsight table " + table_.name + "`");
         if (Grouped() && !out_.steps.empty())
-          Refuse(line.place, "`where` chooses the rows of the groups, so it stands above the lines that calculate", "a condition on the finished groups will be written `having`");
+          Refuse(line.place, "`where` chooses the rows of the groups, so it stands above the lines that calculate", "for a condition on the finished groups write `having`");
         Where(*line.value);
         continue;
       }
@@ -214,6 +214,26 @@ class TableChecker {
           out_.columns[c].hindsight = line.hindsight;
           out_.columns[c].from_all = line.all;
         }
+        continue;
+      }
+      if (line.kind == Line::Kind::Having) {
+        Asked asked;
+        out_.having.push_back({AtEnd(Condition(*line.value, asked)), line.value->place});
+        continue;
+      }
+      if (line.kind == Line::Kind::Sort) {
+        out_.sorted = true;
+        for (const auto& [key, down] : line.keys) out_.sort.push_back({AtEnd(Finished(Bind(*key), key->place)), key->place, down});
+        continue;
+      }
+      if (line.kind == Line::Kind::First) {
+        out_.first = Size(*line.value, Kind::Int);
+        out_.first_place = line.place;
+        for (const auto& [name, place] : line.names) out_.for_each.push_back(ColumnHere(name, place));
+        continue;
+      }
+      if (line.kind == Line::Kind::Only) {
+        for (const auto& [name, place] : line.names) (void)ColumnHere(name, place);
         continue;
       }
       if (line.kind == Line::Kind::Let) {
@@ -236,7 +256,45 @@ class TableChecker {
     return std::move(out_);
   }
 
+  // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
+  // the same order.
+  static TableCore Only(const TableCore& of, std::size_t source, const Line& line) {
+    TableCore out{.kind = TableCore::Kind::Rows, .name = of.name, .place = of.place, .source = source, .sorted = of.sorted};
+    const auto kept = [&](const std::vector<std::size_t>& columns) { return std::ranges::all_of(columns, [&](auto c) { return out.Find(of.columns[c].name).has_value(); }); };
+    const auto places = [&](const std::vector<std::size_t>& columns) {
+      std::vector<std::size_t> in;
+      for (const auto c : columns) in.push_back(*out.Find(of.columns[c].name));
+      return in;
+    };
+    for (const auto& [name, place] : line.names) {
+      if (out.Find(name)) Refuse(place, "'" + name + "' stands here twice");
+      const auto column = *of.Find(name);
+      const auto type = of.columns[column].type;
+      out.Add({name, type, of.columns[column].place, Make({.op = Op::Source, .type = type, .index = column})});
+    }
+    if (kept(of.keys)) out.keys = places(of.keys);
+    if (!kept(of.series) || (of.time && !kept({*of.time})) || !kept(of.ties)) return out;  // Then it has no order that a program could use.
+    out.series = places(of.series), out.ties = places(of.ties);
+    if (of.time) out.time = places({*of.time})[0];
+    out.clock = of.clock, out.delay = of.delay, out.hindsight = of.hindsight;
+    if (out.clock && !out.hindsight)
+      for (const auto& [name, place] : line.names) out.columns[*out.Find(name)].hindsight = of.columns[*of.Find(name)].hindsight;
+    return out;
+  }
+
  private:
+  // The place of a column of this table.
+  std::size_t ColumnHere(const std::string& name, Place place) const {
+    const auto column = out_.Find(name);
+    if (!column) Refuse(place, "there is no column '" + name + "' in this table", "it has " + List(out_.columns));
+    return *column;
+  }
+  // Makes a value of the end of the table a step.
+  ValuePtr AtEnd(const ValuePtr& value) {
+    out_.steps.emplace_back(value);
+    return Own(out_.steps.size() - 1, value->type);
+  }
+
   // Where a name stands. A Member is one of the rows of a group, a Filter chooses them, and a Key puts them into groups.
   enum class Scope : uint8_t { Line, Member, Filter, Key };
 
@@ -581,7 +639,7 @@ class TableChecker {
         const auto exact = Exact(key->type);
         if (exact.scale > column.type.scale || exact.precision - exact.scale > column.type.precision - column.type.scale)
           NotYet(rows.parts[i]->place, "a lookup in " + Name(column.type) + " for a value of the type " + Name(key->type) + ", which has more digits,");
-        out.keys.push_back(ToDecimal(key, column.type));
+        out.keys.push_back(ToDecimal(key, column.type, rows.parts[i]->place));
         continue;
       }
       out.keys.push_back(key);
@@ -628,7 +686,7 @@ class TableChecker {
         auto value = Bind(of);
         if (!Number(value->type.kind) && value->type.kind != Kind::Duration) Refuse(node.place, "a minus is for numbers, and this is " + Name(value->type.kind));
         const auto type = value->type;
-        return Calculated({.op = Op::Minus, .type = type, .parts = {std::move(value)}});
+        return Calculated({.op = Op::Minus, .type = type, .parts = {std::move(value)}, .place = node.place});
       }();
       case Node::Kind::Arithmetic: return Arithmetic(node);
       case Node::Kind::Compare: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
@@ -715,7 +773,7 @@ class TableChecker {
     const auto a = left->type.kind, b = right->type.kind;
     const char sign = node.text[0];
     const bool optional = left->type.optional || right->type.optional;
-    const auto made = [&](Op op, Type type) { return Calculated({.op = op, .type = type, .parts = {left, right}}); };
+    const auto made = [&](Op op, Type type) { return Calculated({.op = op, .type = type, .parts = {left, right}, .place = node.place}); };
     if (sign == '+' && (b == Kind::Duration || (a == Kind::Duration && b == Kind::Instant)) && IsTime(a)) return made(Op::Add, {a == Kind::Duration ? b : a, optional});
     if (sign == '-' && IsTime(a) && b == Kind::Duration) return made(Op::Subtract, {a, optional});
     if (sign == '-' && a == Kind::Instant && b == Kind::Instant) return made(Op::Subtract, {Kind::Duration, optional});
@@ -749,7 +807,7 @@ class TableChecker {
       if (type.scale > 38)
         Refuse(node.place, "this product has " + std::to_string(type.scale) + " digits after the point, and a decimal has at most 38", "write `float(x)` for both sides");
     }
-    if (type.kind != Kind::Float || (divides && any(Kind::Decimal) && !any(Kind::Float))) return Calculated({.op = op, .type = type, .parts = {std::move(left), std::move(right)}});
+    if (type.kind != Kind::Float || (divides && any(Kind::Decimal) && !any(Kind::Float))) return Calculated({.op = op, .type = type, .parts = {std::move(left), std::move(right)}, .place = node.place});
     return Calculated({.op = op, .type = type, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});
   }
 
@@ -876,7 +934,7 @@ class TableChecker {
     } else {
       if (scope_ == Scope::Member) Refuse(node.place, "an aggregate inside of another one", "give the inner one a name in a table of its own");
       if (scope_ == Scope::Key) Refuse(node.place, "a group key is calculated for each row, and `" + name + "` is about a whole group");
-      if (scope_ == Scope::Filter) Refuse(node.place, "`where` chooses the rows of the groups, and `" + name + "` is about a whole group", "a condition on the finished groups will be written `having`");
+      if (scope_ == Scope::Filter) Refuse(node.place, "`where` chooses the rows of the groups, and `" + name + "` is about a whole group", "for a condition on the finished groups write `having`");
     }
     if (node.parts.size() > (pair ? 2 : 1) || (node.parts.size() < (pair ? 2 : 1) && op != Op::Count))
       Refuse(node.place, "`" + name + "` takes " + (pair ? "two values" : "one value"), pair ? "`" + name + "(price, size)` is the price where the size is " + (op == Op::ArgMin ? "smallest" : "largest") : "");
@@ -907,7 +965,7 @@ class TableChecker {
       for (const auto& peer : node.along->peers) parts.push_back(Finished(Bind(*peer), peer->place));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));
-    return Make({.op = op, .type = type, .parts = std::move(parts), .window = window, .filtered = filtered});
+    return Make({.op = op, .type = type, .parts = std::move(parts), .window = window, .filtered = filtered, .place = node.place});
   }
 
   const Table& table_;
@@ -1041,6 +1099,11 @@ Core Check(const Program& program, const std::map<std::string, quixote::Value>& 
     auto checked = TableChecker(table, core, places, constants.Above(table.place.line)).Run();
     Settle(checked, core);
     core.push_back(std::move(checked));
+    if (!table.lines.empty() && table.lines.back().kind == Line::Kind::Only) {
+      auto picked = TableChecker::Only(core.back(), core.size() - 1, table.lines.back());
+      Settle(picked, core);
+      core.push_back(std::move(picked));
+    }
     places[table.name] = core.size() - 1;
   }
   (void)constants.Above(std::size_t(-1));

@@ -68,6 +68,11 @@ A table has
 | `source` | the place of a table above |
 | `where` | conditions, or absent. A row of the source, or a member of a group, for which one of them is not true plays no part. They can read steps |
 | `steps` | what is computed for each row or group before its columns. Each step reads only those above it |
+| `having` | conditions for the finished rows, or absent. A row stays if all are true |
+| `sort` | what sorts the rows that stay, or absent: expressions, each with whether it goes down. A missing value comes last in both cases, and rows that are the same keep their order |
+| `first`, `for_each` | how many rows are left, or absent: of all rows, or of those that are the same in the columns in these places |
+
+A table with `keep only` stands there twice under the same name. The second one has the rows of the first one with fewer columns, in the same order.
 
 A step is `{"value": EXPRESSION}` or `{"lookup": …}`. A lookup finds one row or none: the last one of `table`, in the order of that table, whose series are the same as `keys` and which every bound in `cut` lets
 through. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.

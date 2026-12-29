@@ -236,7 +236,7 @@ input trades
 table result: one group of trades
   total = sum(size * 9223372036854775807)
 ----
-overflow
+line 5, column 20: integer overflow: a result of * does not fit into an int
 
 program error Invalid
 input trades

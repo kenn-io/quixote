@@ -272,6 +272,18 @@ class Parser {
     return value;
   }
 
+  // A number, or a name before `rows` or `of`.
+  bool SeesSize(std::size_t ahead) const {
+    const auto kind = token(ahead).kind;
+    return kind == Token::Kind::Int || kind == Token::Kind::Decimal || (SeesName(ahead) && (Sees("rows", ahead + 1) || Sees("row", ahead + 1) || Sees("of", ahead + 1)));
+  }
+  NodePtr Size() {
+    if (token().kind != Token::Kind::Name) return Primary();
+    auto node = Make(Node::Kind::Name, place(), token().text);
+    ++at_;
+    return Finish(std::move(node));
+  }
+
  private:
   // The parser calls itself for each value inside of another one, also for those that are no level of the tree, such as a
   // pair of brackets. Every way back to itself goes through one of these.
@@ -646,11 +658,6 @@ class Parser {
     return Finish(std::move(node));
   }
 
-  // A number, or a name before `rows` or `of`.
-  bool SeesSize(std::size_t ahead) const {
-    const auto kind = token(ahead).kind;
-    return kind == Token::Kind::Int || kind == Token::Kind::Decimal || (SeesName(ahead) && (Sees("rows", ahead + 1) || Sees("row", ahead + 1) || Sees("of", ahead + 1)));
-  }
   // Whether these words are a window here, and not names.
   bool SeesWindow() const {
     if (Sees("history")) return Sees("of", 1);
@@ -674,13 +681,7 @@ class Parser {
       }
       if (!SeesSize(0) || ((Sees("rows") || Sees("row")) && Sees("of", 1))) Fail("expected a number of rows or a length of time, found " + Found(), "write for example " + example);
       const bool number = token().kind != Token::Kind::Name;
-      if (number) {
-        size = Primary();
-      } else {
-        auto node = Make(Node::Kind::Name, place(), token().text);
-        ++at_;
-        size = Finish(std::move(node));
-      }
+      size = Size();
       rows = Take("rows") || Take("row");
       if (!rows && number && size->kind != Node::Kind::Duration) Fail("expected 'rows', found " + Found(), "write for example " + example);
       if (!rows && way == Way::LastUpTo) Refuse(size->place, "`up to` is for a number of rows", "a length of time takes what is there: leave out `up to`");
@@ -818,17 +819,50 @@ void ParseTableLine(Parser& in, Table& table) {
     line.value = in.Expression();
   } else if (plain && in.Take("keep")) {
     line.kind = Line::Kind::Keep;
-    if (in.Sees("only")) NotYet(start, "`keep only`");
-    line.all = in.Take("all");
+    if (in.Sees("only") && in.SeesName(1)) {
+      in.Skip();
+      line.kind = Line::Kind::Only;
+    } else {
+      line.all = in.Take("all");
+    }
     if (!line.all || in.Take("except")) line.names = in.Names("a column");
+  } else if (plain && in.Take("having")) {
+    line.kind = Line::Kind::Having;
+    line.value = in.Expression();
+  } else if (plain && in.Sees("sort") && in.Sees("by", 1)) {
+    in.Skip(), in.Skip();
+    line.kind = Line::Kind::Sort;
+    do {
+      auto key = in.Expression();
+      line.keys.emplace_back(std::move(key), in.Take("down"));
+    } while (in.Take(","));
+  } else if (plain && in.Sees("first") && in.SeesSize(1)) {
+    in.Skip();
+    line.kind = Line::Kind::First;
+    line.value = in.Size();
+    if (!in.Take("rows") && !in.Take("row")) in.Fail("expected 'rows', found " + in.Found(), "write for example `first 5 rows` or `first 5 rows for each sym`");
+    if (in.Take("for")) {
+      in.Need("each");
+      line.names = in.Names("a column");
+    }
   } else {
     const auto word = in.token().text;
+    static const std::map<std::string_view, const char*> others{
+        {"order", "for the order of the result write `sort by size`"}, {"sort", "write `sort by size`"}, {"group", "groups stand in the first line of a table: `table t: each group of trades by sym`"},
+        {"limit", "for the first rows write `first 5 rows`"}, {"select", "write a line for each column, such as `paid = price * size`, or `keep price, size`"},
+        {"drop", "write `keep all except size`"}, {"filter", "write `where size > 1`"}};
+    if (const auto other = others.find(word); plain && other != others.end() && (word != "order" || in.Sees("by", 1))) Refuse(start, "a table has no line `" + std::string(word) + "`", other->second);
     const bool role = (words::Has(words::kRoles, word) || words::Has(words::kRolesLater, word)) && (word != "time" || in.SeesName(1));
     if (plain && (role || words::Has(words::kLinesLater, word))) NotYet(start, "a line with `" + std::string(in.token().text) + "`");
     std::tie(line.name, line.place) = in.Name("a column");
     if (in.Sees(":")) NotYet(in.place(), "a type in a table");
     if (!in.Take("=")) in.Fail("expected '=' after '" + line.name + "', found " + in.Found(), "a line of a table is `name = value`");
     line.value = in.Expression();
+  }
+  if (line.kind > Line::Kind::Where && line.hindsight) Refuse(start, "only a column can have this mark", "if the rows of a table depend on later data, the whole table does: `hindsight table " + table.name + "`");
+  if (const auto before = table.lines.empty() ? Line::Kind::Let : table.lines.back().kind; before > Line::Kind::Where) {
+    if (line.kind < before) Refuse(start, "this line comes too late", "a table has its columns first, then `having`, `sort by`, `first`, `keep only`");
+    if (line.kind == before && line.kind != Line::Kind::Having) Refuse(start, "a table has this line only once");
   }
   table.lines.push_back(std::move(line));
 }

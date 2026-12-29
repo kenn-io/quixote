@@ -218,7 +218,7 @@ input late
 table result: each row of late
   keep ts
 ----
-does not fit
+line 2, column 3: cast overflow: a value does not fit timestamp(ns, UTC)
 
 # A role can stand on a line of its own, below the types. A column can be a series and a part of the key.
 statement ok

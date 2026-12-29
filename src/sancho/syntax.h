@@ -133,13 +133,15 @@ struct Input {
 };
 
 struct Line {
-  enum class Kind : uint8_t { Let, Equation, Keep, Where };
+  // Those behind Where stand at the end, in this order.
+  enum class Kind : uint8_t { Let, Equation, Keep, Where, Having, Sort, First, Only };
   Kind kind;
   Place place;
   std::string name = {};
-  NodePtr value = {};  // Not for Keep.
+  NodePtr value = {};  // Not for Keep, Sort and Only. For First it is the number of rows.
   bool all = false;    // For Keep: all but `names`, and not just these.
-  std::vector<std::pair<std::string, Place>> names = {};
+  std::vector<std::pair<std::string, Place>> names = {};  // For First those behind `for each`.
+  std::vector<std::pair<NodePtr, bool>> keys = {};        // For Sort: what puts the rows in order, and whether it goes down.
   bool hindsight = false;
 };
 
