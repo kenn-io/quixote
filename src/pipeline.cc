@@ -1074,6 +1074,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return census_->ManyGroups(input_rows_, groups_.size());
   }
 
+  // Whether the groups that will come cannot fit into the memory for them. Partitions would be of no use then: they go to
+  // disk right after the contexts have handed their groups to them, in many small pieces and by one context. The contexts can
+  // keep more groups themselves, above all in arrays, and which of the two came first was a matter of chance.
+  bool GroupsWillNotFit(uint64_t groups, uint64_t rows) const {
+    if (!spill_ || !input_rows_known_ || filtered_) return false;
+    const auto expected = ExpectedGroups(static_cast<double>(groups), static_cast<double>(rows), static_cast<double>(input_rows_));
+    // The groups that the contexts have would move to the partitions.
+    return expected * static_cast<double>(GroupRowBytes()) > static_cast<double>(GroupHeadroom() + spill_->memory.size());
+  }
+
   // How many files it takes until the groups of one fit into a table, if all files together have so many groups. Arrays
   // that grow take twice what they need, and GroupMemoryPressure stops a merge that has a third of the memory, or a quarter
   // with texts. A fifth more, because files differ.
@@ -1855,7 +1865,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             for (size_t i = 0; i < groups_.size(); ++i)
               spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
             NumericPartitionHooks().numeric_activations.fetch_add(1, std::memory_order_relaxed);
-          } else if (cfg) {
+          } else if (cfg && (rows_wait || !GroupsWillNotFit(g.size(), seen))) {
             std::pmr::memory_resource* table_mem = spillable
                 ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
                 : static_cast<std::pmr::memory_resource*>(resource_.get());

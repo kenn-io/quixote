@@ -11,8 +11,10 @@
 #include "radix_group.h"
 #include "runtime_factory.h"
 #include "scan.h"
+#include "test_platform.h"
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <iostream>
 
 using namespace quixote;
@@ -259,6 +261,24 @@ void RowsThatAScanDropsDoNotCount() {
   constexpr uint64_t enough = 2 * 16 * GroupCensus::kFewestContextRows;
   CHECK(!partitions(enough / 2) && partitions(enough * 2));
 }
+
+// 100,000 groups take at least 5.7 MB. With 4 MiB the partitions would go to disk soon after they are made.
+void GroupsThatDoNotFitGetNoPartitions() {
+  const auto path = MakeTestDirectory("quixote-early-partition");
+  PartitionedGroupingActivationGroups() = 1024;
+  for (const bool fits : {true, false}) {
+    auto runtime = MakeTestRuntime({2, 1, 128 << 20, path});
+    const auto rows = Session(runtime, 64 << 20).Sql("SELECT range * 7919 % 100000 * 1000003 AS k FROM range(100000)").Collect();
+    Session session(runtime, fits ? 64 << 20 : 4 << 20);
+    const auto result = session.Sql("SELECT count(*) AS n, max(n) AS most FROM (SELECT k, count(*) AS n FROM t GROUP BY k) q", {{"t", session.FromTable(rows)}})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(Values(result, 0).front() == 100'000 && Values(result, 1).front() == 1);
+    CHECK(MadePartitions(result) == fits);
+    CHECK((runtime->stats().total_spilled_bytes == 0) == fits);
+  }
+  PartitionedGroupingActivationGroups() = 0;
+  CHECK(std::filesystem::remove(path));
+}
 }  // namespace
 
 int main() try {
@@ -271,6 +291,7 @@ int main() try {
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   RowsThatAScanDropsDoNotCount();
+  GroupsThatDoNotFitGetNoPartitions();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;
