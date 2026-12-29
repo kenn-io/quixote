@@ -36,8 +36,22 @@ def by_order(table_lines) -> list[tuple]:
     return [(column(name), down) for name, down in table_lines.order]
 
 
+def by_time(table: Table) -> list[tuple]:
+    """How `first` and `last` go over the rows of a table that stand as it gives them: those of one time, and all without a time, stay so."""
+    return by_order(table.seen)[:1] if table.timed else []
+
+
 def by_lines(table_lines) -> list[tuple]:
     return [*((column(name), False) for name in table_lines.series), *by_order(table_lines)]
+
+
+def by_key(expressions: list[Expr]):
+    """Every lookup by key in them. Each is made for every row or member, also where nobody asks for its value."""
+    for e in expressions:
+        line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
+        yield from by_key([*e.parts, *([part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else [])])
+        if e.op == "pick" and e.info.way == "key":
+            yield e.info
 
 
 class Program:
@@ -62,7 +76,7 @@ class Program:
         known = (id(table), *names)
         if known not in self.found:
             self.found[known] = {}
-            for row in stably_sorted(self.rows(table), by_order(table.seen)[:1] if table.timed else []):
+            for row in stably_sorted(self.rows(table), by_time(table)):
                 self.found[known].setdefault(mark(of_row(row)), []).append(row)
         return with_keys(self.found[known].get(mark(values), []), values, of_row)
 
@@ -72,6 +86,7 @@ class Making:
     def __init__(self, program: Program, table: Table):
         self.program, self.table = program, table
         self.rows: list[Row] = []
+        self.by_time: list[Row] = []  # The same rows for `within`.
         self.along: dict[tuple[int, int, bool], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
         self.for_all_rows = False  # Whether something is computed for each row, also where nobody asks for it.
 
@@ -90,6 +105,7 @@ class Making:
         self.rows = rows
         if table.timed or not table.sorted:
             self.rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
+        self.by_time = stably_sorted(rows if table.sorted else self.rows, by_time(table))
         put_in_lines(series_of(self.rows, self.series_values) if table.lines.series or table.lines.order else [self.rows])
         if not table.sorted:
             rows = self.rows
@@ -126,7 +142,11 @@ class Making:
         or in the branch of an `if` that is not taken (6.6). The engine can also calculate a line that a condition reads before it looks at the condition."""
         line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
         if isinstance(line, Members):  # Whatever stands inside is about them.
+            asked = list(by_key([*e.parts, *([e.info.condition] if e.info.condition else [])]))
             for row in self.rows:
+                for member in row.members if asked else ():
+                    for pick in asked:
+                        self.picked(pick, row, {line.row: member})
                 self.value(e, row, {})
             return
         inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
@@ -185,6 +205,8 @@ class Making:
 
     def grouped(self, rows: list[Row]) -> list[Row]:
         table = self.table
+        if table.kind in ("one", "group") and not table.split:
+            rows = stably_sorted(rows, [(lambda row, value=value: value(row.sources[0]), down) for value, down in by_time(table.sources[0])])
         if table.kind == "one":
             return [Row(members=[row.sources[0] for row in rows])]
         if table.kind != "group":
@@ -308,7 +330,7 @@ class Making:
 
     def window(self, line: Own, row: Row, walked: dict) -> list[Row]:
         if line.way == "within":
-            return peers(self.rows, row, lambda r: [self.value(e, r, walked) for e in line.within])
+            return peers(self.by_time, row, lambda r: [self.value(e, r, walked) for e in line.within])
         if line.way == "history":
             return row.line[:row.at + 1]
         if line.count is not None:

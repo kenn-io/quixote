@@ -172,8 +172,8 @@ Each step takes the finished result of the one before.
 1. **Rows of the source.** A `where` keeps those for which its condition is true. False and
    missing both drop a row. A dropped row computes nothing, also in lines above the `where`.
 2. **Groups.** `each group of T by a, b` makes a group of all rows with the same `a` and `b`. The
-   members keep their order. Every such group has a member. `one group of T` makes one group, also
-   of no rows. From here on a group is one row.
+   members stand [by time](#aggregates). Every such group has a member. `one group of T` makes one
+   group, also of no rows. From here on a group is one row.
 3. **Roles and order.** `each row of T` has the key, the series, the time and the order of `T`. A
    table of groups has the group keys as its key. If one of them is made from the time of `T`, it
    is the time here, and the others are the series; if several are, the program says which one
@@ -191,10 +191,10 @@ Each step takes the finished result of the one before.
    then [open](#known-at).
 
 **`sort by` changes the sequence in which the rows are given out,** in this table and in all that
-have its rows one by one, with `each row of` or `keep only`. The result, `first n rows`, rows that
-are the same in another `sort by`, and the members of a group go by it. It does not change series
-and time: a window goes by those, and takes rows of one series and one time as the source gives
-them.
+have its rows one by one, with `each row of` or `keep only`. The result, `first n rows`, and rows
+that are the same in another `sort by` go by it. It does not change series and time: a window goes
+by those, and takes rows of one series and one time as the source gives them. Aggregates go by the
+time, too, [if there is one](#aggregates).
 
 **The text can be read from top to bottom.** A `where` must stand above every line that looks at
 other rows of the table, because the filter is carried out first.
@@ -216,8 +216,7 @@ what `sum(volume)` adds up.
 
 **They stand by time, and rows of one time as the table gives them.** Without a time, all of them
 stand as the table gives them. So rows of several series that have one time stand by series,
-unless a `sort by` says something else. `first` and `last` go by that, and of several rows with
-the largest value `arg_max` takes the first one.
+unless a `sort by` says something else.
 
 - `last(T of k from a through b)` is one row or none: the last one, in this order, whose series
   are the *same as* `k` and whose time lies in the cut. `from` and `through` count the bound
@@ -278,8 +277,14 @@ column of many rows, mean nothing and are refused.
 An aggregate goes over one sequence of rows. A row takes part if the `where` of the aggregate is
 true for it and all arguments are there.
 
+**The rows stand by time, and those of one time as their table gives them.** Without a time all of
+them stand as the table gives them. This is so for the members of a group, for `within`, and for
+rows of another table. So in bars over all symbols `last(price)` is the last price of all, and not
+that of the last symbol. In a table without a time it is the last one after a `sort by`.
+
 - The `count` and the `sum` of nothing are 0, all others are missing.
 - `first` and `last` are the first and the last value that is there, in the order of the rows.
+
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
   the first one.
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.

@@ -1,7 +1,7 @@
 """Random programs in which one table is made of another, with a `sort by` somewhere above, and in which the order of the rows can be seen.
 
-A `sort by` counts in every table below it that has the same rows: for what is given out, for `first n rows`, for rows that are the same in a new `sort by`,
-for `first` and `last` of the members of a group, and for all rows of a whole other table. It does not count for windows. `random_programs.py` writes these
+A `sort by` counts in every table below it that has the same rows: for what is given out, for `first n rows`, and for rows that are the same in a new `sort by`.
+For `first` and `last` it counts only among rows of one time, and for windows only among those of one series and one time. `random_programs.py` writes these
 programs into its files `chains_*.test`."""
 from __future__ import annotations
 
