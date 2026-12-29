@@ -400,10 +400,10 @@ struct Wrapper {
   std::deque<ArrowArray> shallow;              // non-owning shallow copies (NoRelease)
   std::deque<std::vector<ArrowArray*>> child_lists;
   struct Buffers {
-    std::unique_ptr<int32_t[]> offsets;  // of a list that had a fixed size
+    std::unique_ptr<std::byte[]> offsets;  // of a list that had a fixed size or is a slice
     const void* buffers[2];
   };
-  std::deque<Buffers> buffers;  // of the fixed-size lists, and of the records that are slices
+  std::deque<Buffers> buffers;  // of the fixed-size lists, and of the lists and records that are slices
   Wrapper() = default;
   Wrapper(const Wrapper&) = delete;
   Wrapper& operator=(const Wrapper&) = delete;
@@ -469,12 +469,18 @@ const void* SliceValidity(const ArrowArray& array) {
   return validity ? validity + array.offset / 8 : nullptr;
 }
 
+// Whether one of the rows is null. Without a null, the import does not need the bitmap.
+bool HasNulls(const ArrowArray& array) {
+  const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
+  return validity && array.null_count && ArrowBitCountSet(validity, array.offset, array.length) < array.length;
+}
+
 // Whether a record array has more values than its rows need. An array that cannot be right is left for the import to reject.
 bool IsSliceOfRecords(const ArrowSchema* schema, const ArrowArray* array) {
   if (std::string_view(schema->format) != "+s" || array->n_buffers != 1 || !array->buffers) return false;
   if (array->length < 0 || array->offset < 0 || array->length > std::numeric_limits<int64_t>::max() - array->offset) return false;
   const int64_t end = array->offset + array->length;
-  bool more = array->offset >= 8;
+  bool more = array->offset > 0;
   for (int64_t i = 0; i < array->n_children; ++i) {
     const ArrowArray* child = array->children[i];
     if (!child || child->offset < 0 || child->length < end || child->length > std::numeric_limits<int64_t>::max() - child->offset)
@@ -482,6 +488,33 @@ bool IsSliceOfRecords(const ArrowSchema* schema, const ArrowArray* array) {
     more |= child->length > end;
   }
   return more;
+}
+
+// Writes offsets for the rows of `array`, which get the values that `offset` has for 0 to `length`. The rows then start at
+// `offset % 8` of the buffers.
+template <class Offset>
+const void** WriteOffsets(const ArrowArray& array, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
+                          const auto& offset) {
+  const int64_t skipped = array.offset % 8;
+  if (array.length > std::numeric_limits<int64_t>::max() / 16)
+    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+  const uint64_t bytes = (static_cast<uint64_t>(skipped + array.length) + 1) * sizeof(Offset);
+  if (bytes > remaining.max_bytes)
+    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+  CheckCancelled(remaining);
+  auto& list = wrapper.buffers.emplace_back();
+  list.offsets = std::make_unique_for_overwrite<std::byte[]>(bytes);
+  auto* out = reinterpret_cast<Offset*>(list.offsets.get());
+  std::fill_n(out, skipped, Offset{0});
+  for (int64_t row = 0; row <= array.length;) {
+    if (row) CheckCancelled(remaining);
+    for (const int64_t stop = std::min(row + 65536, array.length + 1); row < stop; ++row) out[skipped + row] = offset(row);
+  }
+  total_converted += bytes;
+  remaining.max_bytes -= bytes;
+  list.buffers[0] = SliceValidity(array);
+  list.buffers[1] = out;
+  return list.buffers;
 }
 
 // The items of row i are at i * size, so a list of the same items only needs offsets. A null row keeps its items, which
@@ -503,38 +536,62 @@ ArrowArray FixedSizeToList(const ArrowSchema* schema, const ArrowSchema* normali
   const int64_t count = array->length * size;
   if (count > std::numeric_limits<int32_t>::max())
     throw EngineError(ErrorCode::Invalid, "a batch of fixed-size lists has more than 2147483647 items; use batches with fewer rows");
-  const int64_t skipped = array->offset % 8;
-  if (array->length > std::numeric_limits<int64_t>::max() / 8)
-    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
-  const auto entries = static_cast<uint64_t>(skipped + array->length) + 1;
-  const uint64_t bytes = entries * sizeof(int32_t);
-  if (bytes > remaining.max_bytes)
-    throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
-  CheckCancelled(remaining);
-  auto& list = wrapper.buffers.emplace_back();
-  list.offsets = std::make_unique_for_overwrite<int32_t[]>(entries);
-  std::fill_n(list.offsets.get(), skipped, 0);
-  for (int64_t row = 0; row <= array->length;) {
-    if (row) CheckCancelled(remaining);
-    for (const int64_t stop = std::min(row + 65536, array->length + 1); row < stop; ++row)
-      list.offsets[skipped + row] = static_cast<int32_t>(row * size);
-  }
-  total_converted += bytes;
-  remaining.max_bytes -= bytes;
-  list.buffers[0] = SliceValidity(*array);
-  list.buffers[1] = list.offsets.get();
-
+  const void** buffers = WriteOffsets<int32_t>(*array, wrapper, remaining, total_converted,
+                                               [&](int64_t row) { return static_cast<int32_t>(row * size); });
   const Records records{array, outer, array->offset, std::max(size, 1)};
   auto& children = wrapper.child_lists.emplace_back();
   children.push_back(NormalizeSlice(schema->children[0], normalized->children[0], source, array->offset * size, count,
                                     wrapper, remaining, total_converted, &records));
   ArrowArray out = *array;
-  out.offset = skipped;
+  out.offset = array->offset % 8;
   out.n_buffers = 2;
-  out.buffers = list.buffers;
+  out.buffers = buffers;
   out.children = children.data();
   out.release = NoRelease;
   return out;
+}
+
+// The items of a list or map that its rows refer to. Without those before the first row, the offsets have to be written
+// again. That is done, in `out`, if there are at least as many such items as offsets. Nothing is left out of an array that
+// cannot be right: the import rejects it.
+struct Items {
+  int64_t first;
+  int64_t length;
+};
+template <class Offset>
+std::optional<Items> ItemsOfRows(const ArrowArray* array, ArrowArray& out, Wrapper& wrapper, NormalizeLimits& remaining,
+                                 uint64_t& total_converted) {
+  if (array->n_buffers != 2 || !array->buffers || array->n_children != 1 || !array->children[0]) return {};
+  if (array->length < 0 || array->offset < 0 || array->length >= std::numeric_limits<int64_t>::max() - array->offset) return {};
+  const ArrowArray& items = *array->children[0];
+  if (items.length < 0 || items.offset < 0 || items.length > std::numeric_limits<int64_t>::max() - items.offset) return {};
+  if (!array->length) {
+    // There may be no offsets to read.
+    if (!items.length) return {};
+    out.buffers = WriteOffsets<Offset>(*array, wrapper, remaining, total_converted, [](int64_t) { return Offset{0}; });
+    out.offset = array->offset % 8;
+    return Items{0, 0};
+  }
+  if (!array->buffers[1]) return {};
+  const auto offset = [&](int64_t row) { return Load<Offset>(array->buffers[1], array->offset + row); };
+  const int64_t first = offset(0), last = offset(array->length);
+  if (first < 0 || last < first || last > items.length) return {};
+  if (first <= array->length) return Items{0, last};
+  // An offset between the first and the last can be anything. The import finds it, because the new ones then descend too.
+  using Bits = std::make_unsigned_t<Offset>;
+  out.buffers = WriteOffsets<Offset>(*array, wrapper, remaining, total_converted, [&](int64_t row) {
+    return static_cast<Offset>(static_cast<Bits>(offset(row)) - static_cast<Bits>(first));
+  });
+  out.offset = array->offset % 8;
+  return Items{first, last - first};
+}
+
+std::optional<Items> ItemsOfRows(const ArrowSchema* schema, const ArrowArray* array, ArrowArray& out, Wrapper& wrapper,
+                                 NormalizeLimits& remaining, uint64_t& total_converted) {
+  const std::string_view format = schema->format;
+  if (format == "+l" || format == "+m") return ItemsOfRows<int32_t>(array, out, wrapper, remaining, total_converted);
+  if (format == "+L") return ItemsOfRows<int64_t>(array, out, wrapper, remaining, total_converted);
+  return {};
 }
 
 ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array,
@@ -572,12 +629,17 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
   if (array->n_children != schema->n_children || (array->n_children && !array->children))
     Malformed("child count differs from schema");
   ArrowArray out = *array;
-  const bool slice = IsSliceOfRecords(schema, array);
-  if (slice) {
+  auto slice = ItemsOfRows(schema, array, out, wrapper, remaining, total_converted);
+  if (IsSliceOfRecords(schema, array)) {
     auto& records = wrapper.buffers.emplace_back();
-    records.buffers[0] = SliceValidity(*array);
+    // Without nulls, the records start at 0. For the entries of a map they have to: Arrow C++ looks for the keys and
+    // values of a map at their own offsets only, and not also at the offset of the entries.
+    const bool nulls = HasNulls(*array);
+    records.buffers[0] = nulls ? SliceValidity(*array) : nullptr;
     out.buffers = records.buffers;
-    out.offset = array->offset % 8;
+    out.offset = nulls ? array->offset % 8 : 0;
+    if (array->buffers[0] && !nulls) out.null_count = 0;
+    slice = {array->offset - out.offset, out.offset + array->length};
   }
   // The items of a list are not at the rows of the records around it.
   const Records records{array, outer, array->offset - out.offset, 1};
@@ -587,8 +649,7 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
   for (int64_t i = 0; i < array->n_children; ++i) {
     if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
     children.push_back(slice ? NormalizeSlice(schema->children[i], normalized->children[i], array->children[i],
-                                              array->offset - out.offset, out.offset + array->length, wrapper, remaining,
-                                              total_converted, around)
+                                              slice->first, slice->length, wrapper, remaining, total_converted, around)
                              : NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
                                              wrapper, remaining, total_converted, nullptr, around));
   }
