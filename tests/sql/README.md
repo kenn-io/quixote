@@ -7,7 +7,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-26T19:00:00Z" }
 
 # SQL tests
 
-The files here say what Quixote answers to SQL. A C++ program, `sqltest`, runs them. The format is that of
+The files here say what Quixote answers to SQL, and those in `tests/sancho` what it answers to programs in Sancho. A C++ program,
+`sqltest`, runs them. The format is that of
 [sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki), with a few changes.
 
 ## A new test in two minutes
@@ -145,6 +146,26 @@ missing boolean  n int64
 false            1
 true             1
 ```
+
+**`program`** is for a program in Sancho. It ends at `----`, so it can have empty lines. Its rows always have an order, so they are
+compared in that order. A `?` behind the type says that a value of the column can be missing.
+
+```text
+program
+input t
+  s : text?
+
+table result: each group of t by s
+  n = count()
+----
+s utf8?  n int64
+one      1
+NULL     1
+```
+
+**`program error`** is like `statement error`. Give the line and the column too, because a mistake is easy to find with them. Where
+SQL can ask the same question, write a `query` with the same answer below the program. DuckDB does not know Sancho, and so it
+checks that one.
 
 **`query same`** has no answer. `sqltest` runs the query once in a plain way, with one thread and much memory, and all other runs
 have to agree with that. It finds what goes wrong between threads and on disk, and not an answer that is always wrong. So it is

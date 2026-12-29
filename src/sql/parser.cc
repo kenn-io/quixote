@@ -463,9 +463,10 @@ class Parser {
   }
 
   // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
-  std::string ParseArgumentName() {
+  // With `equals`, also over `name =`, as DuckDB writes it. Elsewhere that compares.
+  std::string ParseArgumentName(bool equals = false) {
     if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
-    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1) && !(equals && AtSym("=", 1))) return {};
     auto name = Advance().text;
     Advance();
     return name;
@@ -1541,7 +1542,7 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto pos = Peek().pos;
-          if (auto name = ParseArgumentName(); !name.empty()) {
+          if (auto name = ParseArgumentName(ref->name == "read_parquet"); !name.empty()) {
             ref->arg_names.resize(ref->func_args.size());
             ref->arg_names.push_back({std::move(name), pos});
           } else if (!ref->arg_names.empty()) {
@@ -1782,7 +1783,8 @@ class Parser {
       }
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
-        if (MatchKw("null")) {
+        // A condition that is neither true nor false is null.
+        if (MatchKw("null") || MatchKw("unknown")) {
           auto e = Node(ExprKind::IsNull, p);
           e.flag = neg;
           Finish(e, std::move(left));
@@ -1806,7 +1808,7 @@ class Parser {
           left = std::move(e);
           continue;
         }
-        Fail(Peek().pos, "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS");
+        Fail(Peek().pos, "expected NULL, UNKNOWN, TRUE, FALSE, or DISTINCT FROM after IS");
       }
 
       const bool negated = AtKw("not") &&
@@ -2133,7 +2135,7 @@ class Parser {
     return NestedType(pos, [&] { return map ? Type::Map(std::move(fields[0]), std::move(fields[1])) : Type::Struct(std::move(fields)); });
   }
 
-  ExprAst ParsePostfix() {
+  ExprAst ParsePostfix(bool time_zone = false) {
     auto expr = ParsePrimary();
     size_t links = 0;
     for (;;) {
@@ -2144,11 +2146,27 @@ class Parser {
         expr = ParseSubscript(std::move(expr));
       } else if (MatchSym(".")) {
         expr = ParseFieldAccess(std::move(expr));
+      } else if (!time_zone && AtKw("at") && AtKw("time", 1) && AtKw("zone", 2)) {
+        expr = ParseAtTimeZone(std::move(expr));
       } else {
         break;
       }
     }
     return expr;
+  }
+
+  // AT TIME ZONE binds stronger than the operators, so its zone is a value with its own postfixes. A second one takes the
+  // whole result of the first.
+  QUIXOTE_OWN_FRAME ExprAst ParseAtTimeZone(ExprAst timestamp) {
+    const Position p = Peek().pos;
+    for (int words = 0; words < 3; ++words) Advance();
+    DepthGuard guard(depth_, p);
+    auto call = Node(ExprKind::Call, p, "timezone");
+    auto zone = ParsePostfix(true);
+    call.args.push_back(std::move(zone));
+    call.args.push_back(std::move(timestamp));
+    FinalizeExpr(call);
+    return call;
   }
 
   // [a, b], after the bracket.

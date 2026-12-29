@@ -14,6 +14,7 @@
 #include <set>
 #include <thread>
 
+#include "core.h"
 #include "run.h"
 #include "running.h"
 #include "show.h"
@@ -125,20 +126,6 @@ struct Command {
   }
 };
 
-std::string Json(const std::string& text) {
-  std::string out = "\"";
-  for (const unsigned char c : text) {
-    if (c == '"' || c == '\\') out += '\\';
-    if (c >= 32) out += static_cast<char>(c);
-    else {
-      char code[8];
-      std::snprintf(code, sizeof(code), "\\u%04x", static_cast<unsigned>(c));
-      out += code;
-    }
-  }
-  return out + '"';
-}
-
 // For programs that compare the same tests with another engine.
 std::string List(const std::string& path, const std::vector<Record>& records) {
   std::string out;
@@ -146,6 +133,10 @@ std::string List(const std::string& path, const std::vector<Record>& records) {
     out += "{\"file\": " + Json(path) + ", \"line\": " + std::to_string(record.line) + ", \"loop\": " + Json(record.loop) + ", \"sql\": " + Json(record.sql) +
            ", \"duckdb_differs\": " + Json(record.duckdb_differs);
     if (!record.error_kind.empty()) out += ", \"kind\": " + Json(record.error_kind) + ", \"error\": " + Json(record.error_text);
+    if (record.program) {
+      const auto core = CoreAsJson(record.sql);
+      out += ", \"program\": true" + (core.empty() ? "" : ", \"core\": " + core);
+    }
     if (record.count) out += ", \"count\": " + std::to_string(*record.count);
     if (record.query) {
       if (record.same) out += ", \"same\": true";

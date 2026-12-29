@@ -3,7 +3,7 @@ name: Nightly
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
 # request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock. A job of its own
-# builds with the oldest compiler that the guide names.
+# builds with the oldest compiler that the guide names, and runs several clients with as little memory as a small container.
 on:
   workflow_dispatch:
   schedule:
@@ -59,7 +59,11 @@ jobs:
           # A template or a mode that fails does not keep the others from being run.
           failed=0
           uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql || failed=1
-          for mode in "" --stress --little-memory; do build/parquet/sqltest $mode build/generated-sql || failed=1; done
+          uv run --no-sync python tests/sancho_slow/random_programs.py --seed "$GITHUB_RUN_ID" --files 300 build/parquet/sqltest build/generated-sancho || failed=1
+          for mode in "" --stress --little-memory; do
+            build/parquet/sqltest $mode build/generated-sql || failed=1
+            build/parquet/sqltest $mode build/generated-sancho || failed=1
+          done
           exit $failed
       - name: Repeat all files with small limits
         if: always() && steps.build.outcome == 'success'
@@ -68,7 +72,7 @@ jobs:
           repeat() {
             local rounds=0 end=$((SECONDS + 60 * $2))
             while ((SECONDS < end)); do
-              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql > round.txt 2>&1; then
+              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql tests/sancho > round.txt 2>&1; then
                 tail -n 200 round.txt
                 echo "After $rounds good rounds with $1, one failed."
                 return 1
@@ -102,7 +106,7 @@ jobs:
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
-        run: build/tsan/sqltest --stress tests/sql build/generated-sql
+        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql build/generated-sancho
 
   oldest-compiler:
     # Installs from source, as the guide says it. All other jobs have a newer compiler.
@@ -126,3 +130,8 @@ jobs:
           uv venv prefix/oldest --managed-python --python 3.14.4
           uv pip install --python prefix/oldest . pyarrow
           uv run --no-project --python prefix/oldest python -I examples/getting_started.py
+      - name: Run several clients with 512 MiB for all
+        run: |
+          # As in a container of this size. If the process takes more, the system kills it, and the step ends with 137.
+          sudo systemd-run --quiet --scope --uid="$(id -u)" -p MemoryMax=512M -p MemorySwapMax=0 \
+            prefix/oldest/bin/python -I tests/qualification/small_container.py 120

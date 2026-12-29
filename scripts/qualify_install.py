@@ -93,6 +93,10 @@ def python_command(interpreter, *args):
     return ["uv", "run", "--no-project", "--python", interpreter, "python", *args]
 
 
+# A local package has no hash, and an install with --require-hashes refuses it. The docs group has one, which no check needs.
+EXPORT_REQUIREMENTS = ["uv", "export", "--frozen", "--all-groups", "--no-group", "docs", "--no-emit-project", "--format", "requirements.txt"]
+
+
 def stage_python_tests(source, destination, extra_tests=()):
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns("__pycache__"))
     for test in extra_tests:
@@ -342,8 +346,7 @@ print("RUNTIME_AND_VALIDATION_OK")
 '''], cwd=work)
     run("bare-parquet", [*python_command(bare / "bin/python"), "-I",
         test_dir / "standalone_parquet.py", fixtures / "consumer/numeric.parquet"], cwd=work)
-    run("locked-requirements", ["uv", "export", "--frozen", "--all-groups", "--no-emit-project",
-                               "--format", "requirements.txt", "--output-file", work / "requirements.txt"])
+    run("locked-requirements", [*EXPORT_REQUIREMENTS, "--output-file", work / "requirements.txt"])
     interop = work / "interop"
     run("interop-venv", ["uv", "venv", interop, "--python", python])
     run("interop-dependencies", ["uv", "pip", "sync", "--python", interop / "bin/python",

@@ -1,0 +1,111 @@
+# The default of lag and lead can read the row. It counts where the other row is not there, and not where that one has a NULL.
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a', 10, 1.5), (2, 'a', NULL, 2.5), (3, 'a', 30, 3.5), (4, 'b', 40, NULL), (5, 'b', 50, 5.5)) AS v(id, g, x, d)
+
+query
+SELECT id, lag(x, 1, id) OVER (ORDER BY id) AS a, lead(x, 1, id) OVER (ORDER BY id) AS b, lag(x, 2, -id) OVER (PARTITION BY g ORDER BY id) AS c FROM t ORDER BY id
+----
+id int64  a int64  b int64  c int64
+1         1        NULL     -1
+2         10       30       -2
+3         NULL     40       10
+4         30       50       -4
+5         40       5        -5
+
+# A negative distance looks the other way, and 0 always finds its own row.
+query
+SELECT id, lag(x, -1, id * 100) OVER (ORDER BY id) AS a, lag(x, 0, id * 100) OVER (ORDER BY id) AS b, lead(x, 9, id) OVER (ORDER BY id) AS c FROM t ORDER BY id
+----
+id int64  a int64  b int64  c int64
+1         NULL     10       1
+2         30       NULL     2
+3         40       30       3
+4         50       40       4
+5         500      50       5
+
+# Without the NULLs, the default is for rows that have no other value before them.
+query
+SELECT id, lag(x, 1, id IGNORE NULLS) OVER (PARTITION BY g ORDER BY id) AS a, lead(d, 1, id IGNORE NULLS) OVER (ORDER BY id) AS b FROM t ORDER BY id
+----
+id int64  a int64  b decimal128(2, 1)
+1         1        2.5
+2         10       3.5
+3         10       5.5
+4         4        5.5
+5         40       5.0
+
+# A row finds itself, also if it has a NULL.
+query
+SELECT id, lag(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS a, lead(x, 0, id * 100 IGNORE NULLS) OVER (ORDER BY id) AS b, lead(x, 0, x + id) OVER (PARTITION BY g ORDER BY id) AS c FROM t ORDER BY id
+----
+id int64  a int64  b int64  c int64
+1         10       10       10
+2         NULL     NULL     NULL
+3         30       30       30
+4         40       40       40
+5         50       50       50
+
+# The default takes the type of the value.
+query
+SELECT id, lag(d, 1, id) OVER (ORDER BY id) AS a, typeof(lag(d, 1, id) OVER (ORDER BY id)) AS b, lag(id, 1, d) OVER (ORDER BY id) AS c FROM t WHERE d IS NOT NULL ORDER BY id
+----
+id int64  a decimal128(2, 1)  b utf8        c int64
+1         1.0                 DECIMAL(2,1)  2
+2         1.5                 DECIMAL(2,1)  1
+3         2.5                 DECIMAL(2,1)  2
+5         3.5                 DECIMAL(2,1)  3
+
+# DuckDB has no type for this NULL.
+skipif duckdb
+query
+SELECT id, lag(NULL, 1, g) OVER (ORDER BY id) AS a FROM t ORDER BY id
+----
+id int64  a utf8
+1         a
+2         NULL
+3         NULL
+4         NULL
+5         NULL
+
+query
+SELECT id, lag(g, 1, 'no row before ' || id) OVER (PARTITION BY g ORDER BY id) AS a, lag([id], 1, [x]) OVER (ORDER BY id) AS b, lag(DATE '2024-01-01' + id::INTEGER, 1, DATE '2024-02-01' - id::INTEGER) OVER (PARTITION BY g ORDER BY id) AS c FROM t ORDER BY id
+----
+id int64  a utf8           b list<item: int64>  c date32
+1         no row before 1  [10]                 2024-01-31
+2         a                [1]                  2024-01-02
+3         a                [2]                  2024-01-03
+4         no row before 4  [3]                  2024-01-28
+5         b                [4]                  2024-01-05
+
+# In an expression, above a grouping, in ORDER BY and in QUALIFY.
+query
+SELECT g, (sum(x) - lag(sum(x), 1, sum(x)) OVER (ORDER BY g))::BIGINT AS more, lag(count(*), 1, count(*) + 100) OVER (ORDER BY g) AS n FROM t GROUP BY g ORDER BY lag(g, 1, g || 'z') OVER (ORDER BY g)
+----
+g utf8  more int64  n int64
+b       50          3
+a       0           103
+
+query
+SELECT id FROM t QUALIFY x <> lag(x, 1, x) OVER (ORDER BY id) ORDER BY id
+----
+id int64
+4
+5
+
+# The same call twice, and one with another default.
+query
+SELECT id, lag(x, 1, id) OVER w AS a, lag(x, 1, id) OVER w + 1 AS b, lag(x, 1, x) OVER w AS c, lag(x) OVER w AS e FROM t WINDOW w AS (ORDER BY id DESC) ORDER BY id
+----
+id int64  a int64  b int64  c int64  e int64
+1         NULL     NULL     NULL     NULL
+2         30       31       30       30
+3         40       41       40       40
+4         50       51       50       50
+5         5        6        50       NULL
+
+query
+SELECT count(*) AS n FROM (SELECT lag(x, 1, id) OVER (ORDER BY id) AS a FROM t WHERE false) AS q
+----
+n int64
+0

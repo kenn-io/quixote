@@ -296,6 +296,7 @@ void GroupState::StartDense(size_t words, bool blocks) {
   }
   if (keys_.empty()) return;
   AddToDense(*this);
+  scratch.small_keys.Forget();
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);
@@ -2878,6 +2879,7 @@ void GroupState::Reset() {
   strings = StringPool(resource_, resource_);
   aggregate_storage = AggregateStorage(resource_);
   kept_strings = KeptStrings(resource_);
+  scratch.small_keys.Forget();
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);

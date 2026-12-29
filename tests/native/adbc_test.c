@@ -12,6 +12,17 @@
 
 #include "quixote/adbc.h"
 
+#if defined(__SANITIZE_ADDRESS__)
+#define ADDRESS_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ADDRESS_SANITIZER 1
+#endif
+#endif
+#ifndef ADDRESS_SANITIZER
+#define ADDRESS_SANITIZER 0
+#endif
+
 #define CHECK(cond)                                                       \
   do {                                                                    \
     if (!(cond)) {                                                        \
@@ -1230,10 +1241,10 @@ static void DatabaseOptionsAndHostDefaults(void) {
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.memory_limit", &mem, &ok_error));
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.query_memory_limit", &qmem, &ok_error));
   CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 16777216);
-  /* A small database keeps no memory between queries, and zero turns that off for any. */
+  /* By default a database keeps a quarter of its limit between queries. The address sanitizer turns that off, and so does zero. */
   int64_t kept = -1;
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.kept_memory_limit", &kept, &ok_error));
-  CHECK(kept == 0);
+  CHECK(kept == (SystemKeepsMemory() && !ADDRESS_SANITIZER ? 16777216 : 0));
   OK(driver.DatabaseRelease(&custom, &ok_error));
   const char* limits[] = {"0", "1048576"};
   for (int i = 0; i < 2; ++i) {

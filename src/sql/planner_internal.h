@@ -305,7 +305,7 @@ struct StatementState {
   // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
   // also parses its footer, so all references share the immutable scan.
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
   StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
@@ -700,6 +700,8 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+// The table or view that a query of the session reads by this name, if there is one.
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos);
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);

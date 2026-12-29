@@ -180,6 +180,25 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
     CheckRows(got, usual, sql);
   }
 }
+
+// A partition that is still too large is divided again. Its rows are collected for that, because each write of a few rows has
+// bytes and a wait of its own.
+void DividesPartitionsInFewWrites() {
+  struct Step { std::string sql, answer; uint64_t most; };
+  const std::vector<Step> steps{
+      {"SELECT count(*) AS n, min(c) AS c FROM (SELECT 'text ' || i AS s, count(*) AS c FROM t GROUP BY 'text ' || i) q", "60000 | 1", 4 << 20},
+      {"SELECT count(*) AS n, min(c) AS c FROM (SELECT i, count(*) AS c FROM t GROUP BY i) q", "60000 | 1", 3 << 20},
+      {"SELECT min(d) AS n, max(d) AS c FROM (SELECT i % 100 AS g, count(DISTINCT i) AS d FROM t GROUP BY i % 100) q", "600 | 600", 4 << 20}};
+  const Directory directory;
+  for (const auto& step : steps) {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+    Session session(runtime, 256 << 10);
+    const auto t = Session(runtime, 32 << 20).Sql("SELECT i * 7919 % 60000 AS i FROM range(60000) AS r(i)").Collect();
+    CheckRows(ShowRows(session.Sql(step.sql, {{"t", session.FromTable(t)}}).Collect()), {step.answer}, step.sql);
+    const auto bytes = runtime->stats().total_spilled_bytes;
+    if (!bytes || bytes > step.most) throw std::runtime_error(step.sql + ": " + std::to_string(bytes) + " bytes went to disk");
+  }
+}
 }  // namespace
 
 int main() {
@@ -187,6 +206,7 @@ int main() {
     const auto rows = MakeRows();
     EveryBatchComesBack(rows);
     EveryStepGetsItsRowsBack(rows);
+    DividesPartitionsInFewWrites();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

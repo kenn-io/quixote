@@ -31,6 +31,8 @@ CALLS += [f"round({function}(v) OVER w, 9)" for function in ("stddev", "stddev_p
 CALLS += ["count(*) OVER w", "bool_and(b) OVER w", "bool_or(b) OVER w", "any_value(v) OVER w"]
 CALLS += [f"{function}({column}) OVER w" for column in "vxfmsbd" for function in ("first_value", "last_value", "first", "last")]
 CALLS += [f"nth_value({column}, 2) OVER w" for column in "vsbm"]
+CALLS += [f"{function}({value}, {key}) OVER w" for value, key in ("sx", "xv", "vs", "bm", "md", "df", "fb") for function in ("arg_min", "arg_max")]
+CALLS += [f"round({function}(v, m) OVER w, 9)" for function in ("corr", "covar_pop", "covar_samp", "regr_slope")] + ["(regr_count(v, m) OVER w)::BIGINT"]
 
 
 def named(calls):
@@ -54,7 +56,8 @@ RANGES = ["RANGE BETWEEN 5 PRECEDING AND CURRENT ROW", "RANGE BETWEEN 5 PRECEDIN
 def ranges(file):
     file.table("t", COLUMNS, ROWS)
     # Peers have no order of their own, so these functions do not depend on it.
-    calls = named(["sum(v) OVER w", "count(*) OVER w", "count(v) OVER w", "min(v) OVER w", "max(s) OVER w", "avg(m) OVER w", "count(DISTINCT v) OVER w"])
+    calls = named(["sum(v) OVER w", "count(*) OVER w", "count(v) OVER w", "min(v) OVER w", "max(s) OVER w", "avg(m) OVER w", "count(DISTINCT v) OVER w",
+                   "arg_max(id, id) OVER w", "arg_min(s, id) OVER w", "(regr_count(v, f) OVER w)::BIGINT", "round(covar_pop(v, f) OVER w, 9)"])
     for frame, order, partition in itertools.product(RANGES, ["k", "k DESC", "k NULLS FIRST", "k DESC NULLS FIRST"], ["PARTITION BY p ", ""]):
         file.query(f"SELECT id, {calls} FROM t WINDOW w AS ({partition}ORDER BY {order} {frame}) ORDER BY id")
 
@@ -62,7 +65,7 @@ def ranges(file):
 def exclusions(file):
     file.table("t", COLUMNS, ROWS)
     calls = named(f"{call} OVER w" for call in ["sum(v)", "avg(m)", "count(*)", "count(v)", "min(v)", "max(s)", "sum(f)", "count(DISTINCT v)", "sum(DISTINCT v)",
-                                                "first_value(id)", "last_value(id)", "nth_value(id, 3)"])
+                                                "first_value(id)", "last_value(id)", "nth_value(id, 3)", "arg_min(id, v)", "arg_max(id, v)"])
     for frame, exclude in itertools.product(["ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING", "ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING",
                                              "ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING", "ROWS BETWEEN 4 PRECEDING AND 2 PRECEDING",
                                              "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING",
@@ -105,7 +108,7 @@ def distances(file):
 
 
 SPECS = ["PARTITION BY p", "PARTITION BY p ORDER BY id", "ORDER BY k", "PARTITION BY p ORDER BY id ROWS 2 PRECEDING", "ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING"]
-FILTERED = ["sum(v) FILTER (WHERE v > 3)", "count(*) FILTER (WHERE v > 3)", "count(v) FILTER (WHERE s <> 'a')", "max(s) FILTER (WHERE false)", "bool_or(b) FILTER (WHERE id > 1)"]
+FILTERED = ["arg_max(v, id) FILTER (WHERE v > 3)", "sum(v) FILTER (WHERE v > 3)", "count(*) FILTER (WHERE v > 3)", "count(v) FILTER (WHERE s <> 'a')", "max(s) FILTER (WHERE false)", "bool_or(b) FILTER (WHERE id > 1)"]
 DISTINCT = ["count(DISTINCT v)", "count(DISTINCT s)", "count(DISTINCT x)", "count(DISTINCT m)", "count(DISTINCT b)", "sum(DISTINCT v)", "avg(DISTINCT m)", "max(DISTINCT v)",
             "count(DISTINCT v) FILTER (WHERE id % 2 = 0)", "sum(DISTINCT f)", "avg(DISTINCT f)"]
 NULLS = ["first_value({} IGNORE NULLS)", "last_value({} IGNORE NULLS)", "nth_value({}, 2 IGNORE NULLS)", "last_value({} RESPECT NULLS)", "lag({} IGNORE NULLS)",
@@ -169,7 +172,8 @@ def quoted(value):
 
 def long(file):
     """Partitions and frames that reach over many batches. Sums of products stand for the rows, as each of them counts."""
-    calls = ["row_number()", "rank()", "dense_rank()", "count(*)", "sum(v)", "sum(v - 400)", "count(v)", "min(v)", "max(v)", "lag(v, 5000, -999)", "lead(v, 5000, -888)", "lag(id, 32770, -1)"]
+    calls = ["row_number()", "rank()", "dense_rank()", "count(*)", "sum(v)", "sum(v - 400)", "count(v)", "min(v)", "max(v)", "lag(v, 5000, -999)", "lead(v, 5000, -888)", "lag(id, 32770, -1)",
+             "arg_min(v, id)", "arg_max(v, id)"]
     texts = ["min(s)", "max(s)", "lag(s, 2, 'd')", "lead(s, 2, 'd')"]
     # One partition of 9,000 rows and 2,500 of 15, and pairs of peers that begin at the first or at the second row of a batch.
     file.statement("""CREATE TABLE parts AS SELECT i AS id, CASE WHEN i < 9000 THEN 0 ELSE 1 + (i - 9000) // 15 END AS p, i // 3 AS o,
