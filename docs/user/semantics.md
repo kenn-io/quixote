@@ -558,6 +558,9 @@ current row and every one before it. So `range_between(-10, 0, exclude="followin
 does not take later rows with the same key. Peers stand in input order. SQL has no
 words for these two.
 
+Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
+Quantiles, `string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows.
+
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
 `rows_between(None, None)` to reach the end of the partition. With
@@ -731,8 +734,8 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions), and also
-`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+It takes the aggregates of [window functions](#window-functions) that read one column, and
+also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.

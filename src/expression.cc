@@ -3299,9 +3299,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;
-    if (ReadsCollected(node.op))
+    const bool extreme_row = node.op == Op::FirstKept && node.value == 2 && node.fields.size() == 1;
+    if (ReadsCollected(node.op) && ((!extreme_row && !IsPairStatistic(node.op)) || node.otherwise))
       throw EngineError(ErrorCode::NotImplemented,
-                        "quantiles and aggregates that order or pair their rows are not supported as window functions");
+                        "quantiles and aggregates that order their rows are not supported as window functions");
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
@@ -3358,6 +3359,10 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;
           fn.aggregate = std::move(aggregate.expr);
+        }
+        if (HasSecondColumn(node.op)) {
+          fn.by = WindowValueColumn(projected, Bind(extreme_row ? *node.fields[0].second : *node.right, source, false));
+          field.nullable = true;
         }
       }
       if (fn.frame && RunsByRow(*fn.frame, fn.op, value.field.type)) {

@@ -40,6 +40,10 @@ bool IsArgMinName(std::string_view fn) { return fn == "arg_min" || fn == "argmin
 bool IsPairName(std::string_view fn) {
   return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope" || fn == "regr_count";
 }
+detail::Op PairStatistic(std::string_view fn) {
+  return fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
+         : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
+}
 // The aggregates that are 0 and not null without rows.
 bool IsCountName(std::string_view fn) { return fn == "count" || IsCountIfName(fn) || fn == "regr_count"; }
 }  // namespace
@@ -2485,9 +2489,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     for (auto* v : {&a, &b})
       if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), pair ? Type(Type::Float64) : Type(Type::Int32));
     if (pair) {
-      const auto op = fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
-                    : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
-      raw_agg = detail::ExprAccess::PairAggregate(op, a.expr, b.expr, filter_cond);
+      raw_agg = detail::ExprAccess::PairAggregate(PairStatistic(fn), a.expr, b.expr, filter_cond);
       result_type = Type::Float64;
     } else {
       result_type = a.type;
@@ -2668,8 +2670,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn) || IsArgMaxName(fn) || IsArgMinName(fn) ||
-      IsPairName(fn))
+  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
@@ -2863,6 +2864,21 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     auto value = filtered(std::move(val));
     raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn); extreme || IsPairName(fn)) {
+    if (ast.args.size() != 2)
+      Fail(ast.pos, fn + " requires 2 arguments", extreme && ast.args.size() == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+    if (ast.flag && !extreme) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    auto a = BindExpr(st, ast.args[0], cols, group_env, nullptr, extreme ? expected_type : std::nullopt);
+    auto b = BindExpr(st, ast.args[1], cols, group_env, nullptr);
+    whole = extreme && a.whole;
+    if (extreme && !expected_type) KeepColumnType(st, a);
+    for (auto* v : {&a, &b})
+      if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), extreme ? Type(Type::Int32) : Type(Type::Float64));
+    // A row without one of the two does not count, so the filter can take away the first.
+    const auto value = filtered(std::move(a));
+    if (extreme) raw_win = detail::ExprAccess::ArgExtreme(value, std::move(b.expr), IsArgMaxName(fn));
+    else if (IsCountName(fn)) raw_win = IfElse(value.IsNotNull().And(b.expr.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+    else raw_win = detail::ExprAccess::PairAggregate(PairStatistic(fn), value, std::move(b.expr));
   } else if (IsAggregateName(fn)) {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     // Only a sum, average or count depends on how often a value occurs.

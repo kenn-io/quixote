@@ -758,9 +758,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
-subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg` and
+`list` with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 

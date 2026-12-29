@@ -197,6 +197,9 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     // The others need the current row, and a left row is none of the right rows.
     if (!ReadsFrame(node.left->op))
       throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
+    // Each function has one column of the right input here.
+    if (HasSecondColumn(node.left->op))
+      throw EngineError(ErrorCode::NotImplemented, "a window join does not take arg_min, arg_max and the statistics of two numbers");
     output_names.push_back(node.name);
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;

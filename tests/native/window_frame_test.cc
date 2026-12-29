@@ -376,10 +376,10 @@ void FramesAcrossRowRanges() {
     }
     const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {positions, values}, 3, true)});
     for (const auto& [start, end] : {std::pair<int64_t, int64_t>{-2, 0}, {-1, 1}, {-5, -1}, {1, 4}, {0, 0}, {-3, -3}, {2, 1}}) {
-      std::vector<Cell> count, sum, least, first, number, lag, lead;
+      std::vector<Cell> count, sum, least, first, number, lag, lead, best;
       for (int64_t row = 0; row < rows; ++row) {
         int64_t present = 0;
-        Cell total, low, leading;
+        Cell total, low, leading, high, greatest;
         const auto from = std::max<int64_t>(0, row + start), to = std::min(rows - 1, row + end);
         for (auto other = from; other <= to; ++other) {
           const auto value = values[other];
@@ -388,7 +388,9 @@ void FramesAcrossRowRanges() {
           ++present;
           total = total.value_or(0) + *value;
           low = std::min(low.value_or(*value), *value);
+          if (!high || *value > *high) high = value, greatest = other;
         }
+        best.push_back(greatest);
         count.push_back(present);
         sum.push_back(total);
         least.push_back(low);
@@ -399,7 +401,7 @@ void FramesAcrossRowRanges() {
       }
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({}, {{"o"}}, {v.Count().Alias("n"), v.Sum().Alias("s"), v.Min().Alias("lo"), v.FirstValue().Alias("first"),
-                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead")},
+                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead"), Col("o").ArgMax(v).Alias("best")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.profile = true});
       CHECK(EvaluatedByRows(result.profile()));
@@ -411,6 +413,7 @@ void FramesAcrossRowRanges() {
       CHECK(Values(result, 6) == number);
       CHECK(Values(result, 7) == lag);
       CHECK(Values(result, 8) == lead);
+      CHECK(Values(result, 9) == best);
     }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
@@ -987,11 +990,14 @@ void RowRangesKeepFloatingPointBits() {
     const auto run = [&](size_t range, size_t contexts) {
       Scoped steps(sort_step_rows, SortStepRows{.output = range});
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo")},
+          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo"),
+                                v.CovarPop(Col("o")).Alias("c"), v.RegrSlope(Col("o")).Alias("slope"), Col("o").ArgMin(v).Alias("least")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.max_contexts = contexts, .profile = true});
       CHECK(EvaluatedByRows(result.profile()));
-      return std::array{Values(result, 0), Values(result, 2), Values(result, 3), Values(result, 4), Values(result, 5)};
+      std::array<std::vector<Cell>, 8> columns;
+      for (size_t c = 0; c < columns.size(); ++c) columns[c] = Values(result, c ? c + 1 : 0);
+      return columns;
     };
     const auto whole = run(1000, 1);
     for (const size_t range : {11, 16, 40}) CHECK(run(range, 4) == whole);
