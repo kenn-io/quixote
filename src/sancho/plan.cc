@@ -1141,6 +1141,7 @@ class Planner {
       case Op::Add: return Exact(side(0).Add(side(1)), value.type);
       case Op::Subtract: return Exact(side(0).Subtract(side(1)), value.type);
       case Op::Multiply: return Exact(side(0).Multiply(side(1)), value.type);
+      case Op::Power: return PlanPower(value, part(0), part(1));
       case Op::Divide: {
         const auto &a = *value.parts[0], &b = *value.parts[1];
         const auto unit = std::max(a.type.scale, b.type.scale);

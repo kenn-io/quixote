@@ -155,15 +155,6 @@ table result: each row of large
 ----
 line 5, column 13: `float` is for numbers, and this is bool
 
-program error NotImplemented
-input large
-  x : float
-
-table result: each row of large
-  y = float("1.5")
-----
-line 5, column 7: `float` of a text is not supported yet
-
 # Every name can have letters of both sizes, digits and underscores, and most words of the language are names too.
 statement ok
 CREATE TABLE named AS SELECT 'A' AS _sym_1, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS "timeOf_Day", 1.5::DOUBLE AS bid_price, 2.0::DOUBLE AS "last", 3.0::DOUBLE AS "Open2"

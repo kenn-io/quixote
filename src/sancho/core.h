@@ -69,6 +69,7 @@ struct Value {
     // A float, and missing if the second part is 0. Of two floats, or of ints and decimals: those are written as whole numbers of one unit, such as
     // 0.01, and rounded to floats first.
     Divide,
+    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole.
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Like,  // Missing if a part is. NaN is the largest number, and equals itself.
     Same,     // As Equal, but always true or false: missing is the same as missing.
     In,       // Whether the first part equals one of the others. If none does and one is missing, it is missing.

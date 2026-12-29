@@ -30,6 +30,9 @@ struct Function {
 // Null if there is no such function.
 const Function* FindFunction(std::string_view name);
 
+// Of Op::Power.
+Expr PlanPower(const Value& value, const Expr& base, const Expr& exponent);
+
 // A call that is computed by `plan`. Missing if an argument is.
 ValuePtr Strict(Called call, Type type);
 // Refuses the argument in this place if it has another type.

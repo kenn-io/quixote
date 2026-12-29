@@ -172,6 +172,8 @@ class Reader:
             return Expr("pick", kind, [self.column(e, table, row)], Pick("key" if by_key else "last", rows))
         if op == "floor" and kind.name == "instant":
             return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
+        if op == "round" and len(e["parts"]) == 2:
+            return Expr("round_to", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
         if op in ("count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"):

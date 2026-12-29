@@ -92,7 +92,7 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `key` | `key` | a column that the rows of the group have in common, counted among the first columns of the table |
 | `found` | `step`, `column` | a column of the row that the lookup has found, and missing without one |
 | `float`, `convert` | `parts` | the number as a float, and an int or a decimal as a decimal with more digits |
-| `minus`, `+`, `-`, `*`, `/` | `parts` | arithmetic on floats, on ints and decimals, or on moments and lengths of time. `/` is missing if the divisor is 0 |
+| `minus`, `+`, `-`, `*`, `/`, `^` | `parts` | arithmetic on floats, on ints and decimals, or on moments and lengths of time. `/` is missing if the divisor is 0 |
 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `like` | `parts` | of two values of one type |
 | `in` | `parts` | whether the first one equals one of the others |
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
@@ -102,7 +102,7 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |
 | `arg_min`, `arg_max` | `parts` | the first part, of the member where the second is least or greatest, the first such member in the order of the source. Members without the second play no part |
 | `prior`, `next` | `distance`, `parts` | the part, for the row that stands so many places before or behind this one in its series |
-| `abs`, `floor`, `greatest`, `least` | `parts` | the functions of these names. `floor` takes a moment and a length, and counts from 1970 |
+| `abs`, `ceil`, `concat`, `contains`, `decimal`, `ends_with`, `exp`, `float`, `floor`, `greatest`, `int`, `least`, `left`, `length`, `ln`, `log10`, `lower`, `mod`, `replace`, `right`, `round`, `sign`, `sqrt`, `starts_with`, `substring`, `text`, `trim`, `upper` | `parts` | the functions of these names. `floor` of a moment takes a length as well, and counts from 1970. `round` can have the number of digits as a second part. The digits of a `decimal` are those of its type |
 
 An aggregate can have a condition, `where`: a row or member for which it is not true does not count, and its parts are not computed. And it can go along rows of the
 table itself, which are then no members of a group. Each of them takes the place of the current row in the parts and the condition. `along` says which ones:

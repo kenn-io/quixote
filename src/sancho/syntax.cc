@@ -513,8 +513,13 @@ class Parser {
   NodePtr Unary() {
     if (Sees("-")) return Minus();
     auto value = Postfix();
-    if (Sees("^")) NotYet(place(), "a power");
-    return value;
+    return Sees("^") ? Power(std::move(value)) : std::move(value);
+  }
+
+  // Stronger than a minus before it, and from the right: 2 ^ 3 ^ 2 is 2 ^ 9.
+  QUIXOTE_OWN_FRAME NodePtr Power(NodePtr base) {
+    const Inside inside(*this);
+    return Operator(std::move(base), &Parser::Unary);
   }
 
   QUIXOTE_OWN_FRAME NodePtr Minus() {
