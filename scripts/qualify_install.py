@@ -511,6 +511,7 @@ print(json.dumps(sorted(paths)))
             extra_artifacts += [sdk / f"lib/libparquet{SHARED_SUFFIX}"]
     parquet_binaries = {"wheel", "parquet-consumer", "parquet-host-first", "parquet-tbb-consumer", "parquet-plain-wheel", "parquet-tbb-wheel"}
     tbb_binaries = {"tbb-consumer", "tbb-adapter", "tbb-wheel", "parquet-tbb-consumer", "parquet-tbb-wheel"}
+    arrow_binaries = {"adapter", "tbb-adapter", "parquet-host-first"}
     for name, binary in binaries.items():
         if not MACOS:
             run(f"{name}-elf", ["readelf", "-d", binary])
@@ -522,11 +523,15 @@ print(json.dumps(sorted(paths)))
         forbidden = ["libthrift", "libboost", "libzstd", "libbrotli"]
         if name != "parquet-host-first":
             forbidden.append("libparquet")
-        if name not in {"adapter", "tbb-adapter", "parquet-host-first"}:
+        if name not in arrow_binaries:
             forbidden.append("libarrow")
         if name not in tbb_binaries:
             forbidden.append("libtbb")
-        if any(lib in dependencies for lib in forbidden):
+        # ldd also lists the libraries that Arrow needs. Many builds of Arrow need Zstandard and Brotli,
+        # so for a program that links Arrow only its own entries count. otool lists nothing else.
+        own = ((logs / f"{name}-elf.log").read_text() if name in arrow_binaries and not MACOS
+               else dependencies)
+        if any(lib in own for lib in forbidden):
             raise RuntimeError(f"{name} has a forbidden engine dependency")
         if name in tbb_binaries and TBB_LIBRARY not in dependencies:
             raise RuntimeError(f"{name} did not load the shared TBB runtime")
