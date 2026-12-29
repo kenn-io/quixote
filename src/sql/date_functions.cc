@@ -290,10 +290,20 @@ class DateFunctionBinder {
     return Value(std::move(instant), v.type);
   }
 
+  // The value of time_bucket. A Date64 can hold a time of day, which does not count.
+  BoundVal DateOrTime() {
+    auto v = Temporal(1, Type::TimestampUs());
+    return v.type.is_date() ? Value(AsDate(std::move(v)), Type::Date32) : v;
+  }
+
   // The buckets of `value - offset`, put back by the offset. A date is a timestamp in between if it has to be, and a date again.
-  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, const IntervalValue& offset) {
+  BoundVal BucketWithOffset(BoundVal v, const IntervalValue& width, IntervalValue offset) {
     const __int128 months = width.months, micros = width.days * kDay + width.micros;
     if (months && micros) Fail(ast_.args[0].pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
+    if (micros > 0 && !offset.months) {  // Whole buckets change nothing, and could lead out of the range.
+      const auto shift = Modulo(offset.days * kDay + offset.micros, micros);
+      offset = shift % kDay ? IntervalValue{0, 0, shift} : IntervalValue{0, shift / kDay, 0};
+    }
     const auto type = v.type;
     const bool of_day = type.is_date() && (offset.micros || micros % kDay);
     if (of_day) v = Value(SqlCast(std::move(v.expr), type, Type::TimestampUs(), ast_.pos), Type::TimestampUs());
@@ -323,14 +333,14 @@ class DateFunctionBinder {
   }
 
   BoundVal TimeBucketWithOffset() {
-    auto v = Temporal(1, Type::TimestampUs());
+    auto v = DateOrTime();
     if (ast_.args[0].kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
     return BucketWithOffset(std::move(v), ReadInterval(ast_.args[0], fn_), ReadInterval(ast_.args[2], fn_));
   }
 
   // One bucket begins at the origin, or for months with its month.
   BoundVal TimeBucketFromOrigin(const BoundVal& origin) {
-    auto v = Temporal(1, Type::TimestampUs());
+    auto v = DateOrTime();
     const auto pos = ast_.args[2].pos;
     if (!IsTemporal(origin.type)) Fail(pos, "time_bucket takes an origin, an offset or the name of a time zone, not " + origin.type.ToString(), ErrorCode::Type);
     // A date with a timestamp as the origin gives timestamps, as in DuckDB.
@@ -343,18 +353,17 @@ class DateFunctionBinder {
     const auto& node = detail::ExprAccess::Get(*constant);
     const auto width = ReadInterval(ast_.args[0], fn_);
     IntervalValue offset;
-    const auto rest = [](__int128 a, __int128 b) { return b > 0 ? (a % b + b) % b : 0; };
-    if (width.months) {
+    if (width.months > 0) {
       const auto date = detail::GregorianDate(detail::FloorQuotient(node.value, kDay));
-      offset.months = rest(__int128{date.year} * 12 + date.month - 1 - 24000, width.months);
+      offset.months = Modulo(__int128{date.year} * 12 + date.month - 1 - 24000, width.months);
       v.expr = v.expr.DateTrunc("month");  // So that no day is cut off where a month is shorter.
     } else {
-      offset.micros = rest(node.value - detail::DaysFromCivil(int64_t{2000}, 1, 3) * __int128{kDay}, width.days * kDay + width.micros);
-      if (offset.micros % kDay == 0) offset.days = std::exchange(offset.micros, 0) / kDay;
+      offset.micros = node.value - detail::DaysFromCivil(int64_t{2000}, 1, 3) * __int128{kDay};
     }
     return BucketWithOffset(std::move(v), width, offset);
   }
 
+  static __int128 Modulo(__int128 value, __int128 by) { return (value % by + by) % by; }
   static constexpr int64_t kDay = 86'400'000'000;
 
   PlannerState& st_;
