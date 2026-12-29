@@ -1,5 +1,6 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import importlib.metadata
 import os
 
@@ -64,6 +65,31 @@ def test_cancel_reaches_the_schema_of_a_view(conn):
             pytest.fail("no lookup was cancelled")
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="no operation to cancel"):
         raw.cancel()
+
+
+def test_cancel_ends_the_planning_of_its_own_statement(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
+        for i in range(1, 11):
+            cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
+    with conn.cursor() as other, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
+        other.execute("SELECT x FROM range(100000) t(x)")
+        first = other.fetchone()
+        statement = cur.adbc_statement
+        statement.set_sql_query("SELECT x FROM v10")
+        # A cancel can come before the planning begins or after it has ended. Then another one follows.
+        for _ in range(200):
+            planning = pool.submit(statement.execute_schema)
+            while not planning.done():
+                with contextlib.suppress(adbc_driver_manager.ProgrammingError):  # There is no operation to cancel.
+                    statement.cancel()
+            if error := planning.exception():
+                assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error)
+                break
+        else:
+            pytest.fail("no planning was cancelled")
+        # The stream of the other statement goes on.
+        assert first == (0,) and len(other.fetchall()) == 99_999
 
 
 def test_ingest_and_metadata(conn):
