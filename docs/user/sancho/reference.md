@@ -64,9 +64,10 @@ is rounded or converted from text.
 - **A BIGINT is an `int`.** Beside a `float` it can be used as it is, as in `price * size`. Between
   two ints, write `float(size)`.
 - **A DECIMAL, a DATE or a TIMESTAMP without a zone fits no type yet.** Make a view first:
-  `CAST(price AS DOUBLE)`,
-  `CAST(ts AS TIMESTAMP WITH TIME ZONE)` for a time that is UTC, and
-  `ts AT TIME ZONE 'America/New_York'` for one that is local.
+  `CAST(price AS DOUBLE)` for a price, `ts AT TIME ZONE 'UTC'` for a time that is UTC, and
+  `ts AT TIME ZONE 'America/New_York'` for one that is local. Do not cast a time to
+  `TIMESTAMP WITH TIME ZONE`: that cuts nanoseconds off, and a trade could then find a quote
+  that came just after it.
 - **`?` behind a type says that values can be missing**, as in `int?`. Without it, a missing
   value is an error when the program runs, but only if the result needs that column.
 - An `int` above 9223372036854775807 and an instant outside of the years 1677 to 2262 are
@@ -255,7 +256,7 @@ the repair.
 | `the series of 'quotes' are sym, and here are 2 values` | Give one value for each series, in their order. |
 | `data.word is a utf8 in the data, which is no int` | Declare the type that the data has, or convert it in a view. |
 | `wide.e is a uint64 in the data, which is no float` | Declare it as `int`, and write `float(e)` where you calculate. |
-| `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `CAST(local AS TIMESTAMP WITH TIME ZONE)` if the time is UTC, or `local AT TIME ZONE 'America/New_York'` if it is local there. |
+| `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `local AT TIME ZONE 'UTC'` if the time is UTC, or `local AT TIME ZONE 'America/New_York'` if it is local there. |
 | `a value of numbers.y is missing, and its type allows none` | Write a `?` behind the type in the `input`. |
 | `arithmetic without a float is not supported yet` | Write `float(size) * 2`. Between two numbers, write one with an exponent: `1 - 0.25e0`. |
 | `a tab` | Indent with spaces. |
@@ -291,6 +292,10 @@ The program then has `input large`, and so on. Two other questions need a view t
 row of each series, and a value of the whole group beside each row, such as the largest price of
 the symbol. For the other direction, such as sorting,
 `session.register("result", session.sancho(program))` lets SQL read the result.
+
+**Sancho believes the time that a view gives it.** The total of an hour is known at the end of
+that hour. If a lookup is to find such a row, give it the end as its time, and not the beginning:
+`date_trunc('hour', ts) + INTERVAL 1 HOUR`.
 
 ## Grammar
 
