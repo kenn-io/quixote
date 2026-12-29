@@ -38,7 +38,7 @@ struct WindowFunction {
   bool by_row = false;
   bool ignore_nulls = false;
   std::shared_ptr<const Decay> decay{};
-  KeptPlace place{};
+  Place place{};
 };
 struct WindowPlan {
   std::vector<BoundPlan::OrderKey> keys;

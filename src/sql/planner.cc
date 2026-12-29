@@ -181,10 +181,17 @@ StatementState::StatementState(const detail::ActiveStatement& active, size_t tex
 
 StatementState::StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), text_size(text_size), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+    : active(active), text_size(text_size), text(AddText(*texts)), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
       reads(active.Reads() ? active.Reads() : &own_reads_), given_time_(time_us.has_value()), own_reads_{this->time_us} {
   reads->hosts.push_back(this->catalog.hosts);
   previous_reads_ = active.SetReads(reads);
+}
+
+const StatementText& StatementState::AddText(detail::SourceTexts& texts) {
+  auto text = std::make_shared<const StatementText>();
+  const auto& result = *text;
+  texts.Add(std::move(text));
+  return result;
 }
 
 StatementState::~StatementState() {
@@ -198,6 +205,11 @@ void StatementState::ReadAlone() noexcept {
   if (!given_time_) time_us = own_reads_.time_us = Now();
   own_reads_.hosts.splice(own_reads_.hosts.end(), reads->hosts, std::prev(reads->hosts.end()));
   active.SetReads(reads = &own_reads_);
+}
+
+// `given` can be the query of another statement. The place of an error in it is one in that statement, and has to say so.
+static void ReadAs(const Query& given, const std::string& name) {
+  if (const auto& texts = detail::QueryAccess::Data(given).texts) texts->ReadAs(name);
 }
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
@@ -600,7 +612,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     return rel;
   };
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
-  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
+  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+    ReadAs(r->query, obj.name);
+    return read(r->query);
+  }
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
     const auto files = ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths);
     return read(files, UnreadOf(files).get());
@@ -645,7 +660,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates), obj.name);
+  if (!parsed) {
+    parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates), obj.name);
+    st.statement.texts->Add(parsed->view);
+  }
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -830,6 +848,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
         std::vector<ColumnRef> cols;
+        ReadAs(*per_call_hit, ref.name);
         Query q = RenameToFresh(st, *per_call_hit, disp_qual, cols, aliases);
         return {std::move(q), std::move(cols)};
       }
@@ -852,6 +871,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
         std::vector<ColumnRef> cols;
+        ReadAs(*resolved, ref.name);
         Query q = RenameToFresh(st, *resolved, disp_qual, cols, aliases);
         return {std::move(q), std::move(cols)};
       }

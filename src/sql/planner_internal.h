@@ -288,6 +288,9 @@ struct StatementState {
 
   const detail::ActiveStatement& active;  // for calls to the host
   const size_t text_size;
+  // What the places of errors point to. The queries hold it, so it can outlive the planning.
+  const std::shared_ptr<detail::SourceTexts> texts = std::make_shared<detail::SourceTexts>();
+  const StatementText& text;
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
@@ -315,6 +318,8 @@ struct StatementState {
  private:
   StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
                  std::optional<int64_t> time_us);
+  static const StatementText& AddText(detail::SourceTexts& texts);
+  const detail::TextScope text_scope_{&texts};
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;

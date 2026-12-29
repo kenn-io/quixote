@@ -27,20 +27,25 @@ uint64_t Packed(Position pos) { return uint64_t{pos.line} << 32 | pos.column; }
 std::string ErrorAt(uint64_t at, const std::string& where, const std::string& message) {
   return "SQL error at line " + std::to_string(at >> 32) + ", column " + std::to_string(static_cast<uint32_t>(at)) + where + ": " + message;
 }
-
-class StatementText final : public detail::SourceText {
-  std::string Describe(uint64_t at, const std::string& message) const override { return ErrorAt(at, "", message); }
-};
-constinit const StatementText kStatement;
 }  // namespace
+
+std::string StatementText::Describe(uint64_t at, const std::string& message) const {
+  const std::lock_guard lock(mutex_);
+  return ErrorAt(at, name_.empty() ? "" : " of the statement behind '" + name_ + "'", message);
+}
+
+void StatementText::ReadAs(const std::string& name) const {
+  const std::lock_guard lock(mutex_);
+  name_ = name;
+}
 
 std::string ViewText::Describe(uint64_t at, const std::string& message) const {
   return ErrorAt(at, " of view '" + name_ + "'", message);
 }
 
-detail::Place PlaceOf(Position pos) {
+detail::Place PlaceOf(const StatementText& statement, Position pos) {
   if (pos.line == 1 && pos.column == 1) return {};
-  return {pos.view ? static_cast<const detail::SourceText*>(pos.view) : &kStatement, Packed(pos)};
+  return {pos.view ? static_cast<const detail::SourceText*>(pos.view) : &statement, Packed(pos)};
 }
 
 bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }

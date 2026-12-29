@@ -1049,7 +1049,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = true;
     return {result, {"null", node.type, true, {}}};
   }
-  result->place = KeptPlace(node.place);
+  result->place = node.place;
   if (IsAggregate(node.op)) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
@@ -3189,7 +3189,7 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
 BoundPlan BindSingleRow(const BoundPlan& input) {
   auto plan = StageInput(input);
   plan.single_row = true;
-  plan.single_row_place = KeptPlace(current_place);
+  plan.single_row_place = current_place;
   for (auto& field : plan.schema.fields) field.nullable = true;
   for (auto& value : plan.values) {
     auto copy = std::make_shared<BoundExpr>(*value);
@@ -3299,7 +3299,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
-    fn.place = KeptPlace(node.place);
+    fn.place = node.place;
     Field field{alias.name, Type::Int64, false, {}};
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
     const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);

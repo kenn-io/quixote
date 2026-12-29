@@ -5,6 +5,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,20 +29,28 @@ struct Position {
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
 bool NamesPlace(const EngineError& error);  // Whether its message begins with a place.
-// For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, and
-// expressions that nobody wrote have it.
-detail::Place PlaceOf(Position pos);
 
-// The query of a view. Its places say so.
-class ViewText final : public detail::SourceText, public std::enable_shared_from_this<ViewText> {
+class StatementText final : public detail::SourceText {
+ public:
+  std::string Describe(uint64_t at, const std::string& message) const override;
+  void ReadAs(const std::string& name) const override;
+
+ private:
+  mutable std::mutex mutex_;
+  mutable std::string name_;  // that another statement has last read the query by
+};
+class ViewText final : public detail::SourceText {
  public:
   explicit ViewText(std::string name) : name_(std::move(name)) {}
-  std::shared_ptr<const detail::SourceText> Keep() const override { return shared_from_this(); }
   std::string Describe(uint64_t at, const std::string& message) const override;
+  void ReadAs(const std::string&) const override {}
 
  private:
   const std::string name_;
 };
+// For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, and
+// expressions that nobody wrote have it.
+detail::Place PlaceOf(const StatementText& statement, Position pos);
 
 // The tallest expression tree the recursive binder accepts: 1000 chained operators,
 // DuckDB's default max_expression_depth, have height 1001.

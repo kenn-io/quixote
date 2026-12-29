@@ -461,7 +461,7 @@ struct BoundExpr {
   bool exact_sum = false;
   // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
   bool can_overflow = false;
-  KeptPlace place{};  // Without one, that of the nearest operator above which has one.
+  Place place{};  // Without one, that of the nearest operator above which has one.
 };
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
@@ -528,7 +528,7 @@ struct BoundPlan {
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
   bool single_row = false;
-  KeptPlace single_row_place{};  // for the error if there is a second one
+  Place single_row_place{};  // for the error if there is a second one
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;

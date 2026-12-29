@@ -883,8 +883,8 @@ SQL error at line 3, column 14: invalid cast: a string cannot be converted to in
 
 For an operator such as `+` it is the operator itself, and for `x::INTEGER` the type. In a
 view the error says `of view 'v'` and counts from the start of the view's query. If a
-statement reads a query that another `session.sql()` made, the place can be in the text of
-that one, and the error does not say so.
+statement reads a query that another `session.sql()` made, and the value fails in there,
+the error says `of the statement behind 'a'`, with the name that the statement reads it by.
 
 An error about a file is the one that Python's own `open` raises, such as
 `FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.

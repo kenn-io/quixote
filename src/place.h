@@ -1,30 +1,39 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "quixote/error.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 // A text that a frontend turns into expressions, such as a SQL statement or the query of a view.
 class SourceText {
  public:
   virtual ~SourceText() = default;
-  // For the plan of a query, which can outlive the planning. This is for a static object, which nobody has to count.
-  virtual std::shared_ptr<const SourceText> Keep() const { return {std::shared_ptr<void>(), this}; }
   // The error `message` with the place in this text. `at` is the number that the frontend gave to the expression. It means
   // nothing to anybody else.
   virtual std::string Describe(uint64_t at, const std::string& message) const = 0;
+  // Another text reads the query made of this one, as `name`. From then on a place has to say in which text it is. Any thread
+  // can call this.
+  virtual void ReadAs(const std::string& name) const = 0;
 };
 
 // Where a frontend's text has an expression, for the error if a value of it fails. Nothing else looks at this: expressions
 // that differ in their places only are equal, and can be computed once.
 struct Place {
-  const SourceText* text = nullptr;  // Without one, nobody has said a place.
+  const SourceText* text = nullptr;  // Without one, nobody has said a place. SourceTexts owns it.
   uint64_t at = 0;
 };
+
+// Reports a value that failed.
+[[noreturn]] inline void ThrowAt(const Place& place, ErrorCode code, std::string message) {
+  throw EngineError(code, place.text ? place.text->Describe(place.at, message) : std::move(message));
+}
 
 // The place of the operators that this thread makes; see PlaceScope.
 inline constinit thread_local Place current_place;
@@ -45,17 +54,57 @@ class PlaceScope {
   const Place previous_;
 };
 
-// The same in the plan of a query.
-struct KeptPlace {
-  std::shared_ptr<const SourceText> text;
-  uint64_t at = 0;
+// The texts that the places in the plan of a query point to. The query holds them, and so does each run of it.
+class SourceTexts {
+ public:
+  void Add(std::shared_ptr<const SourceText> text) { texts_.push_back(std::move(text)); }
+  // Those of a query that this one reads.
+  void Add(const std::shared_ptr<const SourceTexts>& others) {
+    if (others && others.get() != this && std::ranges::find(others_, others) == others_.end()) others_.push_back(others);
+  }
+  // Another text reads the query as `name`.
+  void ReadAs(const std::string& name) const {
+    if (!texts_.empty()) return texts_.front()->ReadAs(name);
+    for (const auto& others : others_) others->ReadAs(name);  // Nobody wrote a text that joins these.
+  }
 
-  KeptPlace() = default;
-  explicit KeptPlace(const Place& place) : text(place.text ? place.text->Keep() : nullptr), at(place.at) {}
+ private:
+  std::vector<std::shared_ptr<const SourceText>> texts_;  // that of the query itself first
+  std::vector<TreePtr<const SourceTexts>> others_;
 };
 
-// Reports a value that failed.
-[[noreturn]] inline void ThrowAt(const KeptPlace& place, ErrorCode code, std::string message) {
-  throw EngineError(code, place.text ? place.text->Describe(place.at, message) : std::move(message));
+inline constinit thread_local const std::shared_ptr<SourceTexts>* current_texts = nullptr;
+// While this lives, all queries that this thread makes hold `texts`, and its operators have no place yet. A frontend sets
+// this before it plans anything. With null it is for code of the host, whose expressions can live longer than the texts.
+class TextScope {
+ public:
+  explicit TextScope(const std::shared_ptr<SourceTexts>* texts) noexcept
+      : texts_(std::exchange(current_texts, texts)), place_(std::exchange(current_place, {})) {}
+  ~TextScope() {
+    current_texts = texts_;
+    current_place = place_;
+  }
+  TextScope(const TextScope&) = delete;
+  TextScope& operator=(const TextScope&) = delete;
+
+ private:
+  const std::shared_ptr<SourceTexts>* const texts_;
+  const Place place_;
+};
+
+// Those for a query that is made of two others, or of one. Each can be null.
+inline std::shared_ptr<const SourceTexts> JoinTexts(const std::shared_ptr<const SourceTexts>& a,
+                                                    const std::shared_ptr<const SourceTexts>& b) {
+  if (current_texts) {
+    (*current_texts)->Add(a);
+    (*current_texts)->Add(b);
+    return *current_texts;
+  }
+  if (!a || a == b) return b;
+  if (!b) return a;
+  auto both = std::make_shared<SourceTexts>();
+  both->Add(a);
+  both->Add(b);
+  return both;
 }
 }  // namespace quixote::detail
