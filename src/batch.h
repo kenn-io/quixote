@@ -8,7 +8,6 @@
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type);
 struct NestedColumns;
-struct TextEntries;
 struct Column {
   Column() = default;
   Column(Buffer values, Buffer validity = {}, uint64_t offset = 0, uint8_t value_width = 0,
@@ -22,12 +21,11 @@ struct Column {
   uint8_t value_width = 0;
   uint8_t offset_width = 4;
   Buffer offsets{};
-  // Of a nested type. A text column has one in a slot that ScanProjection::coded_text names, and only there:
-  // see Dictionary.
+  // Of a nested type. A text column can have one of two others here, and most have none. In a slot that
+  // ScanProjection::coded_text names it has only numbers and no text: see Dictionary. In a stored table it can have
+  // TextEntries beside its text, so nothing has to know of them. These must go when the buffers are replaced: a column
+  // that is computed or copied is a new one. They have no member of their own, because all columns would be larger for it.
   std::shared_ptr<const NestedColumns> children;
-  // Of a text column in a stored table whose rows a scan has read from a dictionary. The column has its text as well, so
-  // nothing has to know of this. It must go when the buffers are replaced: a column that is computed or copied is a new one.
-  std::shared_ptr<const TextEntries> entries;
   bool ChargedTo(const QueryBudget&) const;
 };
 
@@ -42,6 +40,8 @@ struct NestedColumns {
                                                              uint64_t entries, Column texts);
   NestedColumns(std::shared_ptr<BudgetResource> r, const Type& type, uint64_t length)
       : resource(std::move(r)), columns(resource.get()), type(type), length(length) {}
+  // Without columns, and so without a resource.
+  explicit NestedColumns(const Type& type) : type(type), length(0) {}
   std::shared_ptr<BudgetResource> resource;
   std::pmr::vector<Column> columns;
   Type type;
@@ -49,8 +49,9 @@ struct NestedColumns {
 };
 
 // Which entry of a dictionary each row of a text column has. All batches that come from the same dictionary share it, so
-// that a grouping can tell by its address that it has met the entries before.
-struct TextEntries {
+// that a grouping can tell by its address that it has met the entries before. Its type is that of the numbers, which no
+// other children have.
+struct TextEntries : NestedColumns {
   static constexpr uint32_t kMost = 1 << 16;
   static uint8_t WidthFor(uint64_t entries) { return entries <= 256 ? 1 : 2; }
   // Whether a thread that groups so many rows is faster with the numbers. They save it the look at the text of each row, but
@@ -60,6 +61,10 @@ struct TextEntries {
   // For at least one row.
   static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
                                                  uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary);
+  TextEntries(const std::shared_ptr<MemoryLedger>& ledger, Buffer numbers, uint8_t width, uint64_t dictionary_rows,
+              std::shared_ptr<const NestedColumns> dictionary)
+      : NestedColumns(width == 1 ? Type::UInt8 : Type::UInt16), numbers(std::move(numbers)), width(width),
+        dictionary_rows(dictionary_rows), dictionary(std::move(dictionary)), metadata(Borrow(ledger), sizeof(TextEntries)) {}
   Buffer numbers;  // In the same places as the rows in the buffers of the column. Any number under a null.
   uint8_t width;   // Of a number, 1 or 2 bytes.
   uint32_t Number(uint64_t row) const {
@@ -72,6 +77,11 @@ struct TextEntries {
   std::shared_ptr<const NestedColumns> dictionary;
   MetadataCharge metadata;  // The last member, because the numbers keep its ledger.
 };
+// Those of a text column, or null.
+inline const TextEntries* TextEntriesOf(const Column& column) {
+  if (!column.children || column.children->type.is_nested() || column.children->type.has_byte_offsets()) return nullptr;
+  return static_cast<const TextEntries*>(column.children.get());
+}
 
 Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
                  const std::function<Column(size_t)>& make_column);

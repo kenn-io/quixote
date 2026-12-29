@@ -133,7 +133,7 @@ void ForEachBuffer(const Type& type, const Column& col, uint64_t start, uint64_t
 
 // The dictionary of the entries of a column, or null.
 const detail::NestedColumns* DictionaryOf(const Batch& batch, size_t column) {
-  const auto& entries = detail::Columns(batch)[column].entries;
+  const auto* entries = detail::TextEntriesOf(detail::Columns(batch)[column]);
   return entries ? entries->dictionary.get() : nullptr;
 }
 
@@ -143,14 +143,14 @@ std::shared_ptr<const detail::TextEntries> JoinedEntries(const std::shared_ptr<d
                                                          size_t column, const std::pmr::vector<detail::SortRow>& rows) {
   if (rows.empty() || !DictionaryOf(sources.front(), column)) return {};
   for (const auto& batch : sources) if (DictionaryOf(batch, column) != DictionaryOf(sources.front(), column)) return {};
-  const auto& entries = *detail::Columns(sources.front())[column].entries;
+  const auto& entries = *detail::TextEntriesOf(detail::Columns(sources.front())[column]);
   if (rows.size() < entries.dictionary->length) return {};
   std::pmr::vector<uint32_t> numbers(rows.size(), rows.get_allocator());
   const auto gather = [&]<class Number>(Number) {
     std::pmr::vector<const Number*> from(rows.get_allocator());
     for (const auto& batch : sources) {
       const auto& texts = detail::Columns(batch)[column];
-      from.push_back(reinterpret_cast<const Number*>(texts.entries->numbers.data()) + texts.offset);
+      from.push_back(reinterpret_cast<const Number*>(detail::TextEntriesOf(texts)->numbers.data()) + texts.offset);
     }
     for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = from[rows[i].batch][rows[i].row];
   };
@@ -199,7 +199,7 @@ class NewVersion {
       const auto made = detail::MaterializeRows(budget, &scratch, schema, sources, from);
       for (size_t c = 0; c < at.size(); ++c) {
         columns[at[c].first] = detail::Columns(made)[c];
-        columns[at[c].first].entries = JoinedEntries(budget, sources, c, from);
+        if (auto entries = JoinedEntries(budget, sources, c, from)) columns[at[c].first].children = std::move(entries);
       }
       sources.clear();
     };

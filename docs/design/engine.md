@@ -464,7 +464,7 @@ ownership where independent consumers need it; no new intrusive pointer scheme
 or general allocator is justified by current measurements.
 
 A text column in a stored table is always text. If a Parquet scan has read it from
-dictionary pages, it also says which entry each row has (`Column::entries`), and all
+dictionary pages, it also says which entry each row has (`TextEntries`), and all
 batches of a row group share the dictionary. The scan has these numbers anyway, so
 nothing is hashed to get them, and dictionaries of different row groups are not
 unified. Only a grouping that needs the column as a key and for nothing else reads

@@ -330,7 +330,7 @@ struct GroupSpill {
           growth.Add(bytes);
           continue;
         }
-        if (column.children || !column.offsets.size()) continue;
+        if ((column.children && !TextEntriesOf(column)) || !column.offsets.size()) continue;
         growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
       for (const auto* value : nested_values) {
@@ -350,7 +350,7 @@ struct GroupSpill {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
           } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
-                return (Dictionary(column) || (!column.children && column.offsets.size())) &&
+                return (Dictionary(column) || ((!column.children || TextEntriesOf(column)) && column.offsets.size())) &&
                     LongestString(column, first, end) > long_key_bytes;
               })) {
             oversized_keys.store(true, std::memory_order_relaxed);

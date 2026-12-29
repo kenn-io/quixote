@@ -2080,7 +2080,7 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
     rows_left_ -= count;
     page_left_ -= count;
     auto result = MakeStrings(budget_, rows, 8, [&](size_t i) { return values[i]; });
-    result.entries = std::move(entries);
+    result.children = std::move(entries);
     return result;
   }
   const auto* source_offsets = reinterpret_cast<const int32_t*>(source.offsets.data());
@@ -2152,7 +2152,7 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   rows_left_ -= count;
   page_left_ -= count;
   Column result(std::move(bytes).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze());
-  result.entries = std::move(entries);
+  result.children = std::move(entries);
   return result;
 }
 }  // namespace quixote::detail::parquet_scan

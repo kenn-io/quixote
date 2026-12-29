@@ -108,7 +108,7 @@ std::string Show(const Column& column, size_t rows) {
 
 // Whether the number of each row is that of an entry with its text.
 bool EntriesFit(const Column& column, size_t rows) {
-  const auto& entries = *column.entries;
+  const auto& entries = *TextEntriesOf(column);
   for (size_t i = 0; i < rows; ++i) {
     const auto text = StringAt(column, i);
     const auto number = entries.Number(column.offset + i);
@@ -149,10 +149,10 @@ void SameTextInBothForms() {
       const auto selection = all ? std::optional<std::span<const uint32_t>>{} : std::optional(std::span<const uint32_t>(some));
       const auto expected = all ? text.reader.Read(count, text.levels) : text.reader.ReadSelected(count, some, text.levels, text.indices);
       const auto kept = all ? stored.reader.Read(count, stored.levels) : stored.reader.ReadSelected(count, some, stored.levels, stored.indices);
-      CHECK(!Dictionary(kept) && !expected.entries && Show(kept, all ? count : some.size()) == Show(expected, all ? count : some.size()));
-      if (kept.entries) {
-        CHECK(EntriesFit(kept, all ? count : some.size()) && (!stored_dictionary || stored_dictionary == kept.entries->dictionary.get()));
-        stored_dictionary = kept.entries->dictionary.get();
+      CHECK(!Dictionary(kept) && !TextEntriesOf(expected) && Show(kept, all ? count : some.size()) == Show(expected, all ? count : some.size()));
+      if (const auto* entries = TextEntriesOf(kept)) {
+        CHECK(EntriesFit(kept, all ? count : some.size()) && (!stored_dictionary || stored_dictionary == entries->dictionary.get()));
+        stored_dictionary = entries->dictionary.get();
         ++stored_batches;
       }
       auto found = coded.reader.ReadCoded(count, selection, coded.levels, coded.indices);
@@ -211,7 +211,7 @@ void TextWhereEntriesDoNotRepeat() {
     reading.Prepare();
     std::vector<uint32_t> some;
     for (uint32_t i = 0; i < selected; ++i) some.push_back(i);
-    return reading.reader.ReadSelected(200, some, reading.levels, reading.indices).entries != nullptr;
+    return TextEntriesOf(reading.reader.ReadSelected(200, some, reading.levels, reading.indices)) != nullptr;
   };
   CHECK(stored(1194, 200) && !stored(1193, 200) && stored(2388, 100) && !stored(2387, 100) && !stored(2388, 0) && !stored(0, 200));
 }

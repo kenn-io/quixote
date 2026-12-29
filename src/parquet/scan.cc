@@ -732,7 +732,7 @@ class State final : public ScanState {
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
-  std::pmr::vector<bool> stored_ = std::pmr::vector<bool>(&resource_);  // Likewise, those with Column::entries.
+  std::pmr::vector<bool> stored_ = std::pmr::vector<bool>(&resource_);  // Likewise, those with TextEntries.
   CommonDictionaries dictionaries_{&resource_};
   // An output that no filter has read, with all rows or a selection.
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);

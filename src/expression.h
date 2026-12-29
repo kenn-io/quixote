@@ -641,7 +641,7 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
-  // Physical text columns whose output slots are stored: the scan leaves Column::entries with the text where that pays.
+  // Physical text columns whose output slots are stored: the scan leaves TextEntries with the text where that pays.
   std::vector<size_t> stored_text;
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
   // scan may deliver any other values for them.

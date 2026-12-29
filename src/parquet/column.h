@@ -177,7 +177,7 @@ class ColumnReader {
   // reader is asked for the rows of a part of the row group, `part_rows` in all.
   void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
   // Set before Prepare if the rows are stored. Read and ReadSelected then leave the numbers with the text of a column, in
-  // Column::entries, where these take little beside it. `rows` are all that share the dictionary.
+  // TextEntries, where these take little beside it. `rows` are all that share the dictionary.
   void KeepEntries(int64_t rows) { stored_rows_ = rows; }
   // Set before Prepare if other readers have other parts of the same column chunk.
   void ShareDictionary(CommonDictionaries& all, size_t group, size_t column) { common_ = &all, chunk_ = {group, column}; }

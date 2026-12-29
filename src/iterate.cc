@@ -40,7 +40,7 @@ static void AddRows(const Input& input, std::optional<uint64_t>& rows) {
 // The same values in a column of `type`, whose inner fields can be null where those of the column cannot.
 static Column WithType(const std::shared_ptr<QueryBudget>& budget, Column column, const Type& type) {
   const auto from = column.children;
-  if (from && from->type != type)
+  if (from && type.is_nested() && from->type != type)
     column.children = NestedColumns::Make(budget, type, from->length, [&](size_t i) {
       return WithType(budget, from->columns[i], type.fields()[i].type);
     });

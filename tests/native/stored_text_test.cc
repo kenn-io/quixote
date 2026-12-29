@@ -76,9 +76,9 @@ size_t Numbered(const Table& table, size_t column) {
   size_t found = 0;
   for (const auto& batch : table.batches()) {
     const auto& texts = Columns(batch)[column];
-    if (!texts.entries) continue;
+    if (!TextEntriesOf(texts)) continue;
     ++found;
-    const auto& entries = *texts.entries;
+    const auto& entries = *TextEntriesOf(texts);
     REQUIRE(entries.width == (entries.dictionary->length <= 256 ? 1 : 2));
     for (uint64_t row = 0; row < batch.num_rows(); ++row) {
       const auto text = StringAt(texts, row);
@@ -167,9 +167,9 @@ void NumbersForAGrouping(const std::string& file) {
   const auto one = bound(1), many = bound(1000);
   for (const auto& to : {one, many}) {
     const auto columns = Columns(to);
-    REQUIRE(Dictionary(columns[kFew]) && columns[kFew].children == Columns(batch)[kFew].entries->dictionary);
+    REQUIRE(Dictionary(columns[kFew]) && columns[kFew].children == TextEntriesOf(Columns(batch)[kFew])->dictionary);
     REQUIRE(!Dictionary(columns[kEmpty]) && !Dictionary(columns[kAlone]) && !columns[kBytes].offsets.size());
-    for (const auto& column : columns) REQUIRE(!column.entries);
+    for (const auto& column : columns) REQUIRE(!TextEntriesOf(column));
     for (uint64_t row = 0; row < rows; ++row) REQUIRE(StringAt(columns[kEmpty], row) == StringAt(Columns(batch)[kEmpty], row));
   }
   // Each of so many threads would see only one batch of the 4,000 rows with a dictionary.
@@ -189,7 +189,7 @@ void PartsOfARowGroup(const std::string& file) {
   for (const auto column : {kFew, kMany}) {
     REQUIRE(Numbered(table, column) == table.batches().size());
     std::set<const NestedColumns*> dictionaries;
-    for (const auto& batch : table.batches()) dictionaries.insert(Columns(batch)[column].entries->dictionary.get());
+    for (const auto& batch : table.batches()) dictionaries.insert(TextEntriesOf(Columns(batch)[column])->dictionary.get());
     REQUIRE(dictionaries.size() == 3);
   }
 }
