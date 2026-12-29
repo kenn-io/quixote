@@ -471,7 +471,7 @@ static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty(
 // Notes for `select` that a subquery reads more of it than the ordinary way of planning gives. It is planned again if that
 // is news.
 static void PlanAgain(PlannerState& st, PlannerState::FailedReads::Places& places, Position place, const SelectAst* select) {
-  if (select && places.emplace(place.line, place.column).second) st.reads.plan_again = select;
+  if (select && places.insert(place.offset).second) st.reads.plan_again = select;
 }
 
 static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
@@ -1849,7 +1849,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
   RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
     RecordUntypedParams(st, val.untyped_parts, target);
-    const detail::PlaceScope here(PlaceOf(st.statement.text, pos));
+    const detail::PlaceScope here(PlaceOf(pos));
     return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }
   if (val.is_untyped_null) {
@@ -1857,7 +1857,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
         st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
-  const detail::PlaceScope here(PlaceOf(st.statement.text, pos));
+  const detail::PlaceScope here(PlaceOf(pos));
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
   return FoldConstantVal(
@@ -3063,7 +3063,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
   detail::CheckStack(ast.nesting);
-  const detail::PlaceScope here(PlaceOf(st.statement.text, ast.pos));
+  const detail::PlaceScope here(PlaceOf(ast.pos));
   const uint64_t refs_before = st.param_refs_seen;
   // What a value is made of says whether it is whole. After an error, the value around this one is in doubt.
   struct Parts {
@@ -4976,7 +4976,7 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
 }
 
 std::shared_ptr<QueryAst> SettleReadsFurtherIn(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer, bool lateral) {
-  if (!st.reads.further_in.contains({sub->pos.line, sub->pos.column})) return sub;
+  if (!st.reads.further_in.contains(sub->pos.offset)) return sub;
   std::optional<ExprAst> aggregate;
   auto settled = ReplaceOuterParts(st, sub, outer, [&](const ExprAst& part, size_t further_in) -> std::optional<ExprAst> {
     if (!further_in) return std::nullopt;
@@ -5150,7 +5150,7 @@ class JoinableSubquery {
 // Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return replacement Column AST.
 ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_ast,
                              bool strict_null_rejecting_parent) {
-  const detail::PlaceScope here(PlaceOf(st.statement.text, sq_ast.pos));
+  const detail::PlaceScope here(PlaceOf(sq_ast.pos));
   JoinableSubquery joinable(st, rel, sq_ast.subquery, SubqueryUse::Value);
   if (joinable.unnested() && joinable.unnested()->single_row) {
     return JoinSingleRow(st, rel, *joinable.unnested(), sq_ast.pos);

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-// The place that a SQL error names, where one statement reads the query of another, and how long the texts live that places
-// point to. tests/sql/expressions/places_of_errors.test has the places within one statement.
+// The line that a SQL error shows, the place that it names where one statement reads the query of another, and how long the
+// texts live that places point to. tests/sql/expressions/places_of_errors.test has the places within one statement.
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "check.h"
@@ -26,7 +28,9 @@ std::string ErrorOf(const std::function<void()>& run) {
   try { run(); } catch (const EngineError& error) { return error.what(); }
   return "no error";
 }
-std::string Error(const Query& query) { return ErrorOf([&] { (void)query.Collect(); }); }
+// Without the line that follows.
+std::string FirstLine(const std::string& error) { return error.substr(0, error.find('\n')); }
+std::string Error(const Query& query) { return FirstLine(ErrorOf([&] { (void)query.Collect(); })); }
 std::string At(int column, const std::string& where = "") {
   return "SQL error at line 1, column " + std::to_string(column) + where + ": " + kFails;
 }
@@ -35,6 +39,78 @@ struct WithWords {
   Session session{MakeTestRuntime({2, 1, 64 << 20}), 16 << 20};
   WithWords() { (void)session.Execute("CREATE TABLE words AS SELECT * FROM (VALUES (1, '1'), (2, 'two'), (3, '3')) AS v(id, s)"); }
 };
+
+void TheLineIsBelowTheMessage() {
+  WithWords words;
+  const auto error = [&](const std::string& sql) { return ErrorOf([&] { (void)words.session.Execute(sql); }); };
+  const auto unknown = [](const std::string& where) { return "SQL error at line " + where + ": unknown column: nope"; };
+  // While a statement is parsed, planned and run.
+  CHECK(error("SELECT id,, s FROM words") == "SQL error at line 1, column 11: unexpected token in expression: ','\n"
+                                             "LINE 1: SELECT id,, s FROM words\n"
+                                             "                  ^");
+  CHECK(error("SELECT id,\n  nope\nFROM words") == unknown("2, column 3") + "\nLINE 2:   nope\n          ^");
+  CHECK(error("SELECT id,\n  CAST(s AS INTEGER) AS n\nFROM words") ==
+        std::string("SQL error at line 2, column 3: ") + kFails + "\nLINE 2:   CAST(s AS INTEGER) AS n\n          ^");
+  // In a script, the line counts from the start of the script. In a view, from that of its query.
+  CHECK(error("SELECT 1;\nSELECT 2;\n SELECT nope") == unknown("3, column 9") + "\nLINE 3:  SELECT nope\n                ^");
+  (void)words.session.Execute("CREATE VIEW v AS SELECT id,\n CAST(s AS INTEGER) AS n FROM words");
+  CHECK(error("SELECT n FROM v") == std::string("SQL error at line 2, column 2 of view 'v': ") + kFails +
+                                        "\nLINE 2:  CAST(s AS INTEGER) AS n FROM words\n         ^");
+  // What is missing at the end is missing after the last word. There is nothing to show of an empty text.
+  CHECK(error("SELECT id FROM words WHERE\n\n -- nothing\n") ==
+        "SQL error at line 1, column 27: unexpected token in expression: end of input\n"
+        "LINE 1: SELECT id FROM words WHERE\n"
+        "                                  ^");
+  CHECK(FirstLine(error(" \n ")) == error(" \n "));
+
+  // A tab is one column. It becomes a space, or it would move the mark. A line can end as on Windows.
+  CHECK(error("SELECT id,\r\n\t\tnope\tAS n\r\nFROM words") == unknown("2, column 3") + "\nLINE 2:   nope AS n\n          ^");
+  // Columns count characters, and not their bytes.
+  CHECK(error("SELECT '\u00e4\u00f6\u00fc', nope FROM words") == unknown("1, column 15") +
+        "\nLINE 1: SELECT '\u00e4\u00f6\u00fc', nope FROM words\n                      ^");
+  // The mark allows for characters that are two columns wide in a terminal, or none, as an accent of its own.
+  CHECK(error("SELECT '\u6771\u4eac\U0001f642', nope FROM words") == unknown("1, column 15") +
+        "\nLINE 1: SELECT '\u6771\u4eac\U0001f642', nope FROM words\n                         ^");
+  CHECK(error("SELECT 'e\u0301', nope FROM words") == unknown("1, column 14") +
+        "\nLINE 1: SELECT 'e\u0301', nope FROM words\n                    ^");
+  // Whoever reads the error may expect valid UTF-8.
+  CHECK(error("SELECT id AS \u00e4 FROM words") == "SQL error at line 1, column 14: unexpected character: '\u00e4'\n"
+                                                 "LINE 1: SELECT id AS \u00e4 FROM words\n"
+                                                 "                     ^");
+  CHECK(error("SELECT /* \xff\xc3 */ nope FROM words") == unknown("1, column 17") +
+        "\nLINE 1: SELECT /* ?? */ nope FROM words\n                        ^");
+}
+
+// Of a long line, which programs write, the error has a part with the place in it.
+void ALongLineIsCut() {
+  WithWords words;
+  std::string before, after;
+  for (int i = 0; i < 100; ++i) {
+    before += "'\u00e4' AS a" + std::to_string(i) + ", ";
+    after += ", '\u00f6' AS b" + std::to_string(i);
+  }
+  const auto shown = [&](const std::string& items) {
+    const auto error = ErrorOf([&] { (void)words.session.Execute("SELECT " + items + " FROM words"); });
+    const auto line = error.find("\nLINE 1: ") + 1, mark = error.find('\n', line) + 1;
+    CHECK(error.substr(0, line).find("unknown column: nope\n") != std::string::npos);
+    // The mark is below the word. Each letter of two bytes before it is one column.
+    auto text = error.substr(line, mark - line - 1);
+    const auto word = text.find("nope");
+    const auto accents = std::ranges::count(text.substr(0, word), '\xc3');
+    CHECK(error.substr(mark) == std::string(word - static_cast<size_t>(accents), ' ') + "^");
+    return text.substr(8);
+  };
+  const auto size = [](const std::string& text) { return text.size() - static_cast<size_t>(std::ranges::count(text, '\xc3')); };
+  CHECK(shown("nope").starts_with("SELECT nope FROM"));
+  const auto first = shown("nope" + after), last = shown(before + "nope"), middle = shown(before + "nope" + after);
+  CHECK(first.starts_with("SELECT nope, '\u00f6' AS b0") && first.ends_with("...") && size(first) == 83);
+  CHECK(last.starts_with("...") && last.ends_with("nope FROM words") && size(last) == 83);
+  CHECK(middle.starts_with("...") && middle.ends_with("...") && size(middle) == 86);
+  // One byte less or more than fits.
+  const auto fits = [](size_t n) { return "'" + std::string(n - std::string_view("SELECT '', nope FROM words").size(), 'x') + "', nope"; };
+  CHECK(shown(fits(80)).size() == 80 && !shown(fits(80)).starts_with("..."));
+  CHECK(shown(fits(81)).size() == 83 && shown(fits(81)).starts_with("..."));
+}
 
 void APlaceInAnotherStatementSaysSo() {
   WithWords words;
@@ -65,7 +141,7 @@ void AnErrorCanComeAfterTheStatementIsGone() {
   auto rows = [&] {
     return session.Sql("SELECT n + 1 AS m FROM given", {}, {{"given", session.Sql(kNumbers)}}).Stream();
   }();
-  CHECK(ErrorOf([&] { while (rows.Next()) {} }) == At(12, " of the statement behind 'given'"));
+  CHECK(FirstLine(ErrorOf([&] { while (rows.Next()) {} })) == At(12, " of the statement behind 'given'"));
 
   // Statements that each read the one before are a chain, however long. Letting go of it takes no more stack for that.
   auto chain = std::make_shared<detail::SourceTexts>();
@@ -96,6 +172,8 @@ void WhatTheHostMakesHasNothingOfTheStatement() {
 }  // namespace
 
 int main() {
+  RUN(TheLineIsBelowTheMessage());
+  RUN(ALongLineIsCut());
   RUN(APlaceInAnotherStatementSaysSo());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
   RUN(WhatTheHostMakesHasNothingOfTheStatement());

@@ -491,7 +491,7 @@ bool NamesOuter(const PlannerState& st, const QueryAst& query, const std::vector
 // Whether a derived table or an arm of a set operation reads the outer query: planned on its own, it fails because of
 // that. Its names alone do not tell. DuckDB takes some for an alias in the same query, and that is what planning does.
 bool PartReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& part, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({part->pos.line, part->pos.column})) return true;
+  if (st.reads.further_in.contains(part->pos.offset)) return true;
   if (!NamesOuter(st, *part, outer)) return false;
   auto& known = st.FactsOf(part).reads_outer;
   if (known) return *known;
@@ -791,7 +791,7 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
 }
 
 bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({query->pos.line, query->pos.column})) return true;
+  if (st.reads.further_in.contains(query->pos.offset)) return true;
   if (!NamesOuter(st, *query, outer)) return false;
   if (!std::holds_alternative<SelectAst>(query->body)) return PartsReadOuter(st, query, outer, false);
   auto& facts = st.FactsOf(query);
