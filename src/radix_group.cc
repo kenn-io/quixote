@@ -600,7 +600,7 @@ inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedCh
   std::memcpy(&begin, row + kTextOffset, sizeof(begin));
   // The next string starts in this row or the next one. A second field can
   // follow a key longer than the chunk target.
-  if (layout_.text_offsets.size() > 1) {
+  if (layout_.text_offsets.size() > 1) [[likely]] {
     uint32_t end;
     std::memcpy(&end, row + layout_.text_offsets[1], sizeof(end));
     return {begin, end};
@@ -629,11 +629,13 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
   }
   // A staged text cannot change. If the new row has a smaller one for MIN, it gets a place of its own, and the next rows join there.
   for (const auto& extreme : layout_.extreme_texts) {
-    if (!GetValidBit(row, extreme.bit)) continue;
+    if (!GetValidBit(row, extreme.bit)) [[unlikely]] continue;
     RadixGroupLayout::StrRef ref;
     std::memcpy(&ref, row + layout_.text_offsets[extreme.text], sizeof(ref));
     const std::string_view staged(chunk.text.data() + ref.offset, ref.length), next = texts[extreme.text].Resolve(tile_text);
-    if (extreme.largest ? staged < next : next < staged) return false;
+    const auto* const first = extreme.largest ? &staged : &next;
+    const auto* const second = extreme.largest ? &next : &staged;
+    if (*first < *second) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
   row[kRepeatOffset] = static_cast<std::byte>(repeats);
@@ -646,12 +648,12 @@ bool RadixGroupState::SameTextKey(const StagedChunk& chunk, size_t place, const 
   size_t text = 0;
   for (size_t c = 0; c < layout_.keys.size(); ++c) {
     const auto& key = layout_.keys[c];
-    if (key.kind != RadixGroupLayout::KeyKind::Text) {
+    if (key.kind != RadixGroupLayout::KeyKind::Text) [[unlikely]] {
       if (std::memcmp(row + key.offset, src + key.offset, key.bytes) != 0) return false;
       continue;
     }
     size_t begin, end;
-    if (c == layout_.hashed_text_key) {
+    if (c == layout_.hashed_text_key) [[likely]] {
       if (LoadWord(row + key.offset) != LoadWord(src + key.offset)) return false;
       std::tie(begin, end) = HashedTextRange(chunk, place);
     } else {

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
+#include <unordered_set>
 
 namespace quixote::detail {
 
@@ -666,29 +667,59 @@ void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec) {
 }
 
 void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const std::vector<std::string>& segs,
-              bool strip_dot, std::vector<std::string>& out) {
+              bool strip_dot, const std::function<void()>& check_cancel, std::vector<std::string>& out,
+              size_t* visited_dirs) {
   struct GlobFrame {
     std::filesystem::path dir;
     size_t seg_idx = 0;
   };
+  struct VisitKey {
+    std::string dir;
+    size_t seg_idx;
+    bool operator==(const VisitKey&) const = default;
+  };
+  struct VisitHash {
+    size_t operator()(const VisitKey& k) const noexcept {
+      return std::hash<std::string>{}(k.dir) ^ (std::hash<size_t>{}(k.seg_idx) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  size_t steps = 0;
+  auto step = [&] {
+    ++steps;
+    if (check_cancel && (steps == 1 || (steps & 255) == 0)) check_cancel();
+  };
+
+  std::unordered_set<std::string> seen_matches;
+  auto add_match = [&](std::string matched) {
+    if (seen_matches.insert(matched).second) out.push_back(std::move(matched));
+  };
+
+  std::unordered_set<VisitKey, VisitHash> visited;
   std::vector<GlobFrame> stack;
-  stack.push_back({start_dir, start_seg});
+  auto push = [&](std::filesystem::path dir, size_t seg_idx) {
+    while (seg_idx + 1 < segs.size() && segs[seg_idx] == "**" && segs[seg_idx + 1] == "**") ++seg_idx;
+    if (visited.insert({PathText(dir), seg_idx}).second) stack.push_back({std::move(dir), seg_idx});
+  };
+  push(start_dir, start_seg);
 
   while (!stack.empty()) {
     GlobFrame frame = std::move(stack.back());
     stack.pop_back();
-    size_t seg_idx = frame.seg_idx;
+    const size_t seg_idx = frame.seg_idx;
     if (seg_idx >= segs.size()) continue;
+    step();
 
     if (segs[seg_idx] == "**") {
-      while (seg_idx + 1 < segs.size() && segs[seg_idx + 1] == "**") ++seg_idx;
       const bool terminal = (seg_idx + 1 == segs.size());
-      if (!terminal) stack.push_back({frame.dir, seg_idx + 1});
+      if (!terminal) push(frame.dir, seg_idx + 1);
 
       std::error_code ec;
+      if (visited_dirs) ++*visited_dirs;
       auto it = std::filesystem::directory_iterator(frame.dir, ec);
       if (ec) throw FileError(ec, PathText(frame.dir));
       for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        step();
         const auto entry_path = it->path();
         std::error_code sym_ec;
         const auto sym_st = std::filesystem::symlink_status(entry_path, sym_ec);
@@ -700,15 +731,15 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
             const auto target_st = std::filesystem::status(entry_path, target_ec);
             CheckFsStatus(entry_path, target_ec);
             if (!target_ec && std::filesystem::is_regular_file(target_st)) {
-              out.push_back(FormatGlobPath(entry_path, strip_dot));
+              add_match(FormatGlobPath(entry_path, strip_dot));
             }
           }
           continue;  // Never descend into symlinked directories on **
         }
         if (std::filesystem::is_directory(sym_st)) {
-          stack.push_back({entry_path, seg_idx});
+          push(entry_path, seg_idx);
         } else if (terminal && std::filesystem::is_regular_file(sym_st)) {
-          out.push_back(FormatGlobPath(entry_path, strip_dot));
+          add_match(FormatGlobPath(entry_path, strip_dot));
         }
       }
       if (ec) throw FileError(ec, PathText(frame.dir));
@@ -724,17 +755,19 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       CheckFsStatus(child, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(child, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(child, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({child, seg_idx + 1});
+        push(child, seg_idx + 1);
       }
       continue;
     }
 
     std::error_code ec;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(frame.dir, ec);
     if (ec) throw FileError(ec, PathText(frame.dir));
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      step();
       const auto entry_path = it->path();
       const std::string name = PathText(entry_path.filename());
       if (!GlobSegmentMatch(seg, name)) continue;
@@ -743,9 +776,9 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       CheckFsStatus(entry_path, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(entry_path, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(entry_path, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({entry_path, seg_idx + 1});
+        push(entry_path, seg_idx + 1);
       }
     }
     if (ec) throw FileError(ec, PathText(frame.dir));
@@ -754,20 +787,27 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
 
 }  // namespace
 
-std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format) {
+std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format,
+                                                       const std::function<void()>& check_cancel,
+                                                       size_t* visited_dirs) {
   const auto label = FileFormatLabel(format);
   const auto extension = "." + std::string(format);
   if (path.empty()) throw EngineError(ErrorCode::Invalid, label + " path cannot be empty");
   if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, label + " path contains null byte");
+  if (check_cancel) check_cancel();
   std::error_code ec;
   const auto p = PathFromText(path);
   const auto p_st = std::filesystem::status(p, ec);
   CheckFsStatus(p, ec);
   if (!ec && std::filesystem::is_directory(p_st)) {
     std::vector<std::string> files;
+    size_t entries = 0;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(p, ec);
     if (ec) throw FileError(ec, path);
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      ++entries;
+      if (check_cancel && (entries & 255) == 0) check_cancel();
       const auto entry_path = it->path();
       std::error_code entry_ec;
       const auto entry_st = std::filesystem::status(entry_path, entry_ec);
@@ -802,10 +842,9 @@ std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, 
   const auto start_st = std::filesystem::status(start_dir, start_ec);
   CheckFsStatus(start_dir, start_ec);
   if (!start_ec && std::filesystem::is_directory(start_st)) {
-    WalkGlob(start_dir, first_glob, segs, strip_dot, matches);
+    WalkGlob(start_dir, first_glob, segs, strip_dot, check_cancel, matches, visited_dirs);
   }
   std::sort(matches.begin(), matches.end());
-  matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
   if (matches.empty())
     throw FileError(std::errc::no_such_file_or_directory, "no files matched " + label + " pattern", path);
   return matches;

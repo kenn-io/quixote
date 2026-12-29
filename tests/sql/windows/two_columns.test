@@ -178,13 +178,6 @@ SELECT arg_max(x, y, 2) OVER () FROM t
 ----
 arg_max requires 2 arguments
 
-# DuckDB has this, too.
-skipif duckdb
-statement error NotImplemented
-SELECT median(x) OVER () FROM t
-----
-unsupported window function: median
-
 # DuckDB takes the pairs with different values.
 skipif duckdb
 statement error NotImplemented

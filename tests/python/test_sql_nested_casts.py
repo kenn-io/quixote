@@ -122,6 +122,19 @@ def test_python_nested_casts(session):
     assert pa.table(query.select(qe.struct_(a=qe.lit(2)).cast(pair).alias("x")).collect())["x"].to_pylist()[0] == {"a": 2}
 
 
+def test_defaults_of_lag_beside_sorted_maps(session):
+    # The default comes from another map, so the result promises no order of its keys. Their fields still cannot be null in the table.
+    key = pa.struct([pa.field("a", pa.int64(), nullable=False)])
+    session.register("sorted_maps", pa.table({
+        "i": [1, 2],
+        "m": pa.array([[({"a": 1}, 10)], [({"a": 2}, 20)]], pa.map_(key, pa.int64(), keys_sorted=True)),
+        "d": pa.array([[({"a": 8}, 80)], [({"a": 9}, None)]], pa.map_(key, pa.int32(), keys_sorted=True)),
+    }))
+    for default, last in ("d", [({"a": 9}, None)]), ("MAP {{'a': i}: 5}", [({"a": 2}, 5)]):
+        result = pa.table(session.sql(f"SELECT lead(m, 1, {default}) OVER (ORDER BY i) AS x FROM sorted_maps ORDER BY i").collect())
+        assert result["x"].to_pylist() == [[({"a": 2}, 20)], last]
+
+
 def test_python_random_nested_casts(session):
     source = random.Random(20261223)
     numbers = [(pa.int16(), qe.Type.int16, int), (pa.int64(), qe.Type.int64, int), (pa.float64(), qe.Type.float64, float),

@@ -1,4 +1,4 @@
-"""Validate the fifteen repaired candidates and their source/execution identities."""
+"""Validate the repaired candidates of all platforms and their source/execution identities."""
 import argparse
 from email.parser import BytesParser
 import hashlib
@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 EXPECTED_ABIS = tuple(f"cp3{minor}" for minor in range(11, 16))
-EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64")
+EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64", "win_amd64")
 EXPECTED_CELLS = tuple((abi, platform) for platform in EXPECTED_PLATFORMS for abi in EXPECTED_ABIS)
 
 
@@ -40,7 +40,8 @@ def native_module_suffix(wheel_name):
 
 def artifact_directory(root, wheel):
     abi = wheel.name.split("-")[-3]
-    return root / f"{abi}-{wheel_platform_os(wheel.name)}"
+    machine = "-aarch64" if "aarch64" in wheel.name else ""
+    return root / f"{abi}-{wheel_platform_os(wheel.name)}{machine}"
 
 
 def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
@@ -340,7 +341,7 @@ def write_manifest(source, artifacts, output):
         expected.remove(cell)
         abi, platform = cell
         require(all(tag.interpreter == tag.abi == abi for tag in tags), "unexpected interpreter ABI")
-        allowed = {platform} | ({"manylinux_2_27_x86_64"} if platform.startswith("manylinux") else set())
+        allowed = {platform} | ({platform.replace("_2_28_", "_2_27_")} if platform.startswith("manylinux") else set())
         require(all(tag.platform in allowed for tag in tags), "unexpected platform tag")
         suffix = ".pyd" if platform.startswith("win_") else ".so"
         with zipfile.ZipFile(wheel) as archive:

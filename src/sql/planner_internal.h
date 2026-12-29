@@ -257,40 +257,25 @@ struct OuterContext {
 
 struct PlannedSelect;
 
-// SQL with its syntax tree, which points into this text. A short string holds its characters itself,
-// so this must stay where it is.
-struct ParsedText {
-  ParsedText(std::string text, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
-      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates), limits)) {}
-  // The query of a view.
-  ParsedText(std::string text, HostAggregateNames host_aggregates, std::string name)
-      : sql(std::move(text)), view(std::make_shared<const ViewText>(std::move(name))),
-        statement(ParseStatement(sql, std::move(host_aggregates), nullptr, view.get())) {}
-  ParsedText(const ParsedText&) = delete;
-  ParsedText& operator=(const ParsedText&) = delete;
-  const std::string sql;
-  const std::shared_ptr<const ViewText> view;
-  const StatementAst statement;
-};
-
 // What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
 struct StatementState {
-  // `text_size` is that of the statement, for the limit on the work of planning. `time_us` is its time, or now.
-  StatementState(const detail::ActiveStatement& active, size_t text_size, std::optional<int64_t> time_us = {});
-  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog)
-      : StatementState(active, text_size, std::move(catalog), {}) {}
+  // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
+  // For a text in another language that is planned as a whole.
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
   void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
-  const size_t text_size;
+  const size_t text_size;  // for the limit on the work of planning
   // What the places of errors point to. The queries hold it, so it can outlive the planning.
   const std::shared_ptr<detail::SourceTexts> texts = std::make_shared<detail::SourceTexts>();
-  const StatementText& text;
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one
   // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
   // statement either is cancelled or finds no host.
@@ -316,9 +301,8 @@ struct StatementState {
   std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
-  StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
-                 std::optional<int64_t> time_us);
-  static const StatementText& AddText(detail::SourceTexts& texts);
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
+                 detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
   const detail::TextScope text_scope_{&texts};
   const bool given_time_;
   detail::StatementReads own_reads_;
@@ -377,13 +361,13 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedText>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
   std::set<std::string> active_views;
   bool unknown_function = false;  // set before an error says so
   // What a subquery has failed to read of the queries around it, set before the error says so. Whoever goes on after such
   // an error puts back what was here before.
   struct FailedReads {
-    using Places = std::set<std::pair<size_t, size_t>>;
+    using Places = std::set<size_t>;  // offsets
     bool outer = false;                    // a column that is out of reach
     const SelectAst* plan_again = nullptr;  // the SELECT to plan once more, now that there is a new entry below
     Places aggregates;  // where the SELECTs begin whose subqueries read their aggregates or computed group keys
@@ -1073,6 +1057,27 @@ std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);
+// date_trunc(), year() or a cast to DATE of a column, compared with constants: the same as a range of the column.
+class StepComparison {
+ public:
+  // Nothing if `value` is none of these, or if a constant is NULL, of another kind or too far away.
+  static std::optional<StepComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants,
+                                            const std::vector<ColumnRef>& cols, Position pos);
+  Expr Compare(std::string_view op) const;  // with the first constant
+  Expr Between() const;                     // the first constant and the second
+  Expr In() const;                          // equal to one of the constants
+
+ private:
+  using Wide = __int128;
+  StepComparison(Expr column, Type type);
+  void Add(Wide first, Wide after);
+  Expr Range(std::optional<Wide> first, std::optional<Wide> after) const;
+
+  Expr column_;
+  Type type_;
+  // For each constant, the first tick of the column for which the value is not below it, and the first for which it is above.
+  std::vector<std::pair<Wide, Wide>> steps_;
+};
 Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).

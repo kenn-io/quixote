@@ -237,40 +237,47 @@ static constexpr auto NearLetters(std::span<const CaseRange> ranges) {
   return letters;
 }
 
-size_t ChangeLetterCase(std::string_view text, char* to, bool lower) noexcept {
-  static constexpr auto near_upper = NearLetters(kUpperCase), near_lower = NearLetters(kLowerCase);
-  const auto& near = lower ? near_lower : near_upper;
-  const std::span<const CaseRange> all = lower ? std::span<const CaseRange>(kLowerCase) : kUpperCase;
-  const auto byte = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
-  char* const begin = to;
-  for (size_t i = 0; i < text.size();) {
-    const auto c = byte(i);
-    if (c < 0x80) {
-      *to++ = static_cast<char>(near[c]);
-      ++i;
-      continue;
-    }
-    if (c >= 0xc2 && c < 0xc0 + (kNearLetters >> 6) && i + 1 < text.size() && (byte(i + 1) & 0xc0) == 0x80) {
-      const auto other = near[(c & 0x1f) << 6 | (byte(i + 1) & 0x3f)];
-      i += 2;
-      if (other >= 0x80 && other < 0x800) {
-        *to++ = static_cast<char>(0xc0 | other >> 6);
-        *to++ = static_cast<char>(0x80 | (other & 0x3f));
-      } else {
-        to += EncodeUtf8(other, to);
-      }
-      continue;
-    }
-    const auto next = NextCharacter(text, i);
-    // No letter from U+3000 to U+9FFF has a case, and Chinese and Japanese texts consist of little else.
-    const int cp = c >= 0xe3 && c <= 0xe9 ? -1 : DecodeCodePoint(text.substr(i, next - i));
-    const int other = cp < 0 ? cp : MapCase(all, cp);
-    if (other != cp) {
-      to += EncodeUtf8(static_cast<uint32_t>(other), to);
-      i = next;
-    }
-    while (i < next) *to++ = text[i++];
+namespace {
+struct LetterCase {
+  std::span<const CaseRange> all;
+  std::array<uint16_t, kNearLetters> near;
+};
+constexpr LetterCase kUpper{kUpperCase, NearLetters(kUpperCase)}, kLower{kLowerCase, NearLetters(kLowerCase)}, kTitle{kTitleCase, NearLetters(kTitleCase)};
+
+// Writes the character that begins at `i` in this case, and moves `i` to the next one.
+[[gnu::always_inline]] inline char* PutInCase(std::string_view text, size_t& i, const LetterCase& letters, char* to) {
+  const auto byte = [&](size_t at) { return static_cast<unsigned char>(text[at]); };
+  const auto c = byte(i);
+  if (c < 0x80) {
+    *to = static_cast<char>(letters.near[c]);
+    ++i;
+    return to + 1;
   }
+  if (c >= 0xc2 && c < 0xc0 + (kNearLetters >> 6) && i + 1 < text.size() && (byte(i + 1) & 0xc0) == 0x80) {
+    const auto other = letters.near[(c & 0x1f) << 6 | (byte(i + 1) & 0x3f)];
+    i += 2;
+    if (other < 0x80 || other >= 0x800) return to + EncodeUtf8(other, to);
+    to[0] = static_cast<char>(0xc0 | other >> 6);
+    to[1] = static_cast<char>(0x80 | (other & 0x3f));
+    return to + 2;
+  }
+  const auto next = NextCharacter(text, i);
+  // No letter from U+3000 to U+9FFF has a case, and Chinese and Japanese texts consist of little else.
+  const int cp = c >= 0xe3 && c <= 0xe9 ? -1 : DecodeCodePoint(text.substr(i, next - i));
+  const int other = cp < 0 ? cp : MapCase(letters.all, cp);
+  if (other != cp) {
+    to += EncodeUtf8(static_cast<uint32_t>(other), to);
+    i = next;
+  }
+  while (i < next) *to++ = text[i++];
+  return to;
+}
+}  // namespace
+
+size_t ChangeLetterCase(std::string_view text, char* to, bool lower) noexcept {
+  const auto& letters = lower ? kLower : kUpper;
+  char* const begin = to;
+  for (size_t i = 0; i < text.size();) to = PutInCase(text, i, letters, to);
   return static_cast<size_t>(to - begin);
 }
 
@@ -573,34 +580,23 @@ int64_t StrposString(std::string_view text, std::string_view needle,
   return byte_pos == 0 ? 1 : 1 + count(text.substr(0, byte_pos));
 }
 
-void InitCapString(std::string_view text, char* dst) {
+size_t InitCapString(std::string_view text, char* to) noexcept {
+  char* const begin = to;
   bool in_word = false;
-  for (size_t pos = 0; pos < text.size();) {
-    const auto c = static_cast<unsigned char>(text[pos]);
-    if (c < 128) {
-      const bool lower = c >= 'a' && c <= 'z';
-      const bool upper = c >= 'A' && c <= 'Z';
-      const bool digit = c >= '0' && c <= '9';
-      if (lower || upper || digit) {
-        if (!in_word) {
-          dst[pos] = lower ? static_cast<char>(c - ('a' - 'A')) : static_cast<char>(c);
-        } else {
-          dst[pos] = upper ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
-        }
-        in_word = true;
-      } else {
-        dst[pos] = static_cast<char>(c);
-        in_word = false;
-      }
-      ++pos;
-    } else {
-      const size_t next = NextCharacter(text, pos);
-      const auto ch = text.substr(pos, next - pos);
-      std::memcpy(dst + pos, ch.data(), ch.size());
-      in_word = !IsSpaceSeparator(ch);
-      pos = next;
+  for (size_t i = 0; i < text.size();) {
+    const auto at = i;
+    if (const auto c = static_cast<unsigned char>(text[at]); c < 0x80) {
+      const unsigned char small = c | 32;
+      const bool letter = small >= 'a' && small <= 'z';
+      *to++ = static_cast<char>(!letter ? c : in_word ? small : small - 32);
+      in_word = letter || (c >= '0' && c <= '9');
+      ++i;
+      continue;
     }
+    to = PutInCase(text, i, in_word ? kLower : kTitle, to);
+    in_word = !IsSpaceSeparator(text.substr(at, i - at));
   }
+  return static_cast<size_t>(to - begin);
 }
 
 int32_t AsciiCodePoint(std::string_view text) {

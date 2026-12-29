@@ -30,9 +30,25 @@ struct Place {
   uint64_t at = 0;
 };
 
+// Whether this thread drops the errors of values; see DroppedErrors.
+inline constinit thread_local bool drops_errors = false;
+
+// While this lives, nobody reads the error of a value that fails on this thread, so it has no place. Finding the place in a
+// long text can take much longer than the value.
+class DroppedErrors {
+ public:
+  DroppedErrors() noexcept : previous_(std::exchange(drops_errors, true)) {}
+  ~DroppedErrors() { drops_errors = previous_; }
+  DroppedErrors(const DroppedErrors&) = delete;
+  DroppedErrors& operator=(const DroppedErrors&) = delete;
+
+ private:
+  const bool previous_;
+};
+
 // Reports a value that failed.
 [[noreturn]] inline void ThrowAt(const Place& place, ErrorCode code, std::string message) {
-  throw EngineError(code, place.text ? place.text->Describe(place.at, message) : std::move(message));
+  throw EngineError(code, place.text && !drops_errors ? place.text->Describe(place.at, message) : std::move(message));
 }
 
 // The place of the operators that this thread makes; see PlaceScope.

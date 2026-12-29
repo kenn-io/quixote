@@ -58,6 +58,26 @@ SELECT upper('z{àöøþ÷ÿāĀƿǝ') AS a, lower('Z[ÀÖØÞ×ŸĀāǷƎ') AS 
 a utf8        b utf8        c utf8    d utf8
 Z{ÀÖØÞ÷ŸĀĀǷƎ  z[àöøþ×ÿāāƿǝ  АЯЀЏѠѠҀ҂  аяѐџѡѡҁ҂
 
+# initcap() begins a word with the letter that Unicode has for titles, which is no plain capital for ǆ and none for Georgian.
+# DuckDB does not have it.
+skipif duckdb
+query
+SELECT s, initcap(s) AS titled, strlen(initcap(s)) AS bytes
+FROM (VALUES (1, 'élan VITAL de l''ÉCOLE'), (2, 'ЖИЗНЬ и мир'), (3, 'ǆep ǆǄ'), (4, 'თბილისი'), (5, 'ɐɐ ɐ-ɐ'), (6, 'ßa ŉa ﬁ'), (7, '日本 語a 2nd'), (8, 'é' || chr(160) || 'é' || chr(8195) || 'ÉÉ'), (9, '𐐨𐐀 𞤢'), (10, ''), (11, NULL)) AS v(i, s) ORDER BY i
+----
+s utf8                 titled utf8            bytes int64
+élan VITAL de l'ÉCOLE  Élan Vital De L'École  23
+ЖИЗНЬ и мир            Жизнь И Мир            20
+ǆep ǆǄ                 ǅep ǅǆ                 9
+თბილისი                თბილისი                21
+ɐɐ ɐ-ɐ                 Ɐɐ Ɐ-Ɐ                 13
+ßa ŉa ﬁ                ßa ŉa ﬁ                11
+日本 語a 2nd              日本 語a 2nd              15
+é é ÉÉ                 É É Éé                 13
+𐐨𐐀 𞤢                   𐐀𐐨 𞤀                   13
+""                     ""                     0
+NULL                   NULL                   NULL
+
 # Every piece of up to 40 of the ASCII characters.
 query
 WITH characters AS (SELECT string_agg(chr(i::INTEGER), '' ORDER BY i) AS s FROM range(1, 128) AS r(i)),

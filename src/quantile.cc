@@ -102,10 +102,8 @@ QuantilePosition LocateQuantile(const BoundExpr& quantile, uint64_t count) {
   return {lower, upper, part, whole};
 }
 
-namespace {
-// The value of a continuous quantile, as a lane of its type.
-Int128 Interpolate(const BoundExpr& quantile, const QuantilePosition& position, Int128 lower, Int128 upper) {
-  const auto input = quantile.fields.front()->type, output = quantile.type;
+Int128 Interpolate(const BoundExpr& quantile, const Type& input, const QuantilePosition& position, Int128 lower, Int128 upper) {
+  const auto output = quantile.type;
   if (output.is_floating()) {
     // One minus a rounded share could lose a small weight, which matters next to a large value.
     const auto share = [&](Int128 part) { return static_cast<double>(part) / static_cast<double>(position.whole); };
@@ -127,7 +125,13 @@ Int128 Interpolate(const BoundExpr& quantile, const QuantilePosition& position, 
     lower *= micros;
     upper *= micros;
   }
-  if (!position.part) return lower;
+  // A date can lie outside of the timestamps.
+  const auto checked = [&](Int128 value) {
+    if (input.is_date() && (value < INT64_MIN || value > INT64_MAX))
+      throw EngineError(ErrorCode::Invalid, "date out of range for a timestamp");
+    return value;
+  };
+  if (!position.part) return checked(lower);
   // Exact, then rounded toward zero to a value of the type. The distance fits 128 bits without its sign.
   const bool up = upper > lower;
   const auto distance = up ? static_cast<UInt128>(upper) - static_cast<UInt128>(lower)
@@ -137,9 +141,10 @@ Int128 Interpolate(const BoundExpr& quantile, const QuantilePosition& position, 
   const bool between = rest != 0;
   const auto start = static_cast<UInt128>(lower);
   const auto floor = static_cast<Int128>(up ? start + steps : start - steps - between);
-  return floor + (between && floor < 0);
+  return checked(floor + (between && floor < 0));
 }
 
+namespace {
 // NaN is the greatest number.
 struct Precedes {
   template <class T>
@@ -286,10 +291,7 @@ template <class T>
 Int128 Answer(const BoundExpr& quantile, const QuantilePosition& position, const std::pmr::vector<T>& values) {
   const auto lower = CollectedLane(values[position.lower]);
   if (quantile.op == Op::QuantileDisc) return lower;
-  const auto value = Interpolate(quantile, position, lower, CollectedLane(values[position.upper]));
-  if (quantile.fields.front()->type.is_date() && (value < INT64_MIN || value > INT64_MAX))
-    throw EngineError(ErrorCode::Invalid, "date out of range for a timestamp");
-  return value;
+  return Interpolate(quantile, quantile.fields.front()->type, position, lower, CollectedLane(values[position.upper]));
 }
 
 // Split at the middle of the sorted, unique ranks. Neither half will move

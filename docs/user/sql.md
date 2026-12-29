@@ -611,7 +611,10 @@ is special about some of them.
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
   its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
   smaller unit is supported in the text form, and one of a month or longer is
-  not. `INTERVAL (expr) DAY` with a column is not supported yet.
+  not.
+- The number of units can come from a column: `ts + n * INTERVAL 1 DAY`,
+  `ts + INTERVAL (n) DAY` and `ts + to_days(n)` are the same, for all ten units
+  (`to_months`, `to_hours`, ...). `n` is a whole number; DuckDB also takes fractions.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -786,8 +789,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg` and
-`list` with `OVER`; and subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
+`DISTINCT` values with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 

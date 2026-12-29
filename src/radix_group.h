@@ -371,7 +371,7 @@ class RadixGroupState {
     uint32_t length = 0;
 
     std::string_view Resolve(std::string_view copy_buf) const noexcept {
-      if (!length) return {};
+      if (!length) [[unlikely]] return {};
       return direct ? std::string_view(direct, length) : std::string_view(copy_buf.data() + offset, length);
     }
   };

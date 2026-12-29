@@ -21,9 +21,9 @@ def artifacts(candidates, tmp_path):
     (root / "quixote-source").mkdir(parents=True)
     shutil.move(source, root / "quixote-source" / source.name)
     lines = (wheels / "build.log").read_text().splitlines()
-    platform_tags = {"linux": "manylinux", "macos": "macosx", "windows": "win_"}
-    platform_evidence = {"linux": "linux", "macos": "darwin", "windows": "windows"}
-    for platform in ("linux", "macos", "windows"):
+    platform_tags = {"linux": "x86_64", "linux-aarch64": "aarch64", "macos": "macosx", "windows": "win_"}
+    platform_evidence = {"linux": "linux", "linux-aarch64": "linux-aarch64", "macos": "darwin", "windows": "windows"}
+    for platform in platform_tags:
         target = root / f"quixote-wheels-{platform}" / platform
         (target / "evidence").mkdir(parents=True)
         for wheel in list(wheels.glob("*.whl")):
@@ -41,7 +41,7 @@ def artifacts(candidates, tmp_path):
     guide.mkdir(parents=True)
     (guide / "index.html").write_bytes(b"<h1>Quixote</h1>")
     (guide / "llms.txt").write_bytes(b"Guide for agents\n")
-    for platform in ("linux", "macos"):
+    for platform in ("linux", "linux-aarch64", "macos"):
         sdk = root / f"quixote-sdk-{platform}" / "sdk-qualified"
         prefix = sdk / "relocated-parquet"
         (prefix / "lib/cmake/Quixote").mkdir(parents=True)
@@ -86,9 +86,11 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     bundle_tool.build_bundle(artifacts, output, revision="a" * 40,
                              run_url="https://github.com/example/quixote/actions/runs/123")
     assert len(list((output / "wheels/linux").glob("*.whl"))) == 5
+    assert len(list((output / "wheels/linux-aarch64").glob("*.whl"))) == 5
     assert len(list((output / "wheels/macos").glob("*.whl"))) == 5
     assert len(list((output / "wheels/windows").glob("*.whl"))) == 5
     assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
+    assert (output / "sdk/linux-aarch64/lib/libquixote_core.a").read_bytes() == b"linux-aarch64"
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
     assert (output / "README.md").read_bytes() == b"Install instructions from this source archive"
@@ -136,7 +138,7 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
     assert not output.exists()
 
 
-@pytest.mark.parametrize("platform", ["linux", "macos"])
+@pytest.mark.parametrize("platform", ["linux", "linux-aarch64", "macos"])
 @pytest.mark.parametrize("file", ["lib/libquixote_core.a", "include/quixote/query.h"])
 @pytest.mark.parametrize("fault", ["missing", "changed"])
 def test_sdk_payload_must_match_producer_inventory(artifacts, bundle_tool, tmp_path,
