@@ -1,0 +1,4 @@
+sym   trades  quoted  most
+text  int     int     float?
+AAPL  4       4       0.375
+MSFT  2       1       0.125

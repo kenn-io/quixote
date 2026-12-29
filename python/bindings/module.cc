@@ -730,7 +730,7 @@ void Bind(nb::module_& module) {
   module.def("_after_fork_in_child", &AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux with 4 KiB pages keeps memory so far.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. In a small container, 96 MiB or half\nof it stay free. Thread counts are positive integers. memory_limit accepts integer bytes\nor a KiB/MiB/GiB string. Caller-held output can exceed this admission limit.\nkept_memory_limit is the most memory to keep between queries, and zero keeps none. It\ndefaults to a quarter of memory_limit and at most 8 GiB. Only Linux with 4 KiB pages keeps\nmemory so far.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor, nb::handle directory, nb::handle max_spill, nb::handle kept) {
       auto options = RuntimeOptions::HostDefaults();
@@ -838,23 +838,24 @@ void Bind(nb::module_& module) {
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
-                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
+                           std::optional<std::vector<std::string>> columns, bool binary_as_string) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_PARQUET
+      std::vector<std::string> paths;
       if (PyUnicode_Check(path.ptr()) || PyBytes_Check(path.ptr()) || PyByteArray_Check(path.ptr()) ||
           PyObject_HasAttrString(path.type().ptr(), "__fspath__")) {
-        const auto native_path = FilePath(path);
-        WithoutGil unlock;
-        return std::make_unique<PyQuery>(ScanParquet(*self.value, native_path, std::move(columns)), self.value);
+        paths.push_back(FilePath(path));
+      } else {
+        for (auto item : path) paths.push_back(FilePath(item));
       }
-      std::vector<std::string> paths;
-      for (auto item : path) paths.push_back(FilePath(item));
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(ScanParquet(*self.value, paths, std::move(columns)), self.value);
+      return std::make_unique<PyQuery>(
+          detail::parquet_scan::ScanParquetPaths(*self.value, paths, std::move(columns), binary_as_string), self.value);
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
-    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "binary_as_string"_a = false,
+       "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\n"
+       "With binary_as_string, bytes are text where a file does not say what they are.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("scan_vortex", [](PySession& self, nb::handle path,
                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_VORTEX

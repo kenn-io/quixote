@@ -59,7 +59,11 @@ jobs:
           # A template or a mode that fails does not keep the others from being run.
           failed=0
           uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql || failed=1
-          for mode in "" --stress --little-memory; do build/parquet/sqltest $mode build/generated-sql || failed=1; done
+          uv run --no-sync python tests/sancho_slow/random_programs.py --seed "$GITHUB_RUN_ID" --files 300 build/parquet/sqltest build/generated-sancho || failed=1
+          for mode in "" --stress --little-memory; do
+            build/parquet/sqltest $mode build/generated-sql || failed=1
+            build/parquet/sqltest $mode build/generated-sancho || failed=1
+          done
           exit $failed
       - name: Repeat all files with small limits
         if: always() && steps.build.outcome == 'success'
@@ -102,7 +106,7 @@ jobs:
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
-        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql
+        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql build/generated-sancho
 
   oldest-compiler:
     # Installs from source, as the guide says it. All other jobs have a newer compiler.

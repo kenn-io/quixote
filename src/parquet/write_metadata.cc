@@ -273,12 +273,13 @@ class FieldIds {
 
 // Adds how many IDs a field has with those inside it. Types share their parts, so a short one can describe more fields
 // than anybody can count. No file has as many as this allows.
-void CountIds(const Field& field, size_t& count) {
+void CountIds(const Field& field, size_t& count, size_t& total) {
   CheckStack();
-  if (++count > ParquetSchemaLimits{}.nodes) throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
+  if (++total > ParquetSchemaLimits{}.nodes) throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
+  ++count;
   const auto& type = field.type;
   const auto parts = type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
-  for (const auto& part : parts) CountIds(part, count);
+  for (const auto& part : parts) CountIds(part, count, total);
 }
 
 // A bound as the file stores it, in the type of the column.
@@ -311,13 +312,14 @@ void CheckFieldIds(const Schema& schema, std::span<const std::vector<int32_t>> f
   if (field_ids.size() != schema.fields.size())
     throw EngineError(ErrorCode::Invalid, "field_ids has " + std::to_string(field_ids.size()) + " lists for " +
                                               std::to_string(schema.fields.size()) + " columns");
+  std::vector<size_t> counts(field_ids.size());
+  size_t total = 0;
+  for (size_t c = 0; c < field_ids.size(); ++c) CountIds(schema.fields[c], counts[c], total);
   std::unordered_set<int32_t> seen;
   for (size_t c = 0; c < field_ids.size(); ++c) {
     const auto& field = schema.fields[c];
-    size_t count = 0;
-    CountIds(field, count);
-    if (field_ids[c].size() != count)
-      throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " needs " + std::to_string(count) +
+    if (field_ids[c].size() != counts[c])
+      throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " needs " + std::to_string(counts[c]) +
                                                 " IDs and has " + std::to_string(field_ids[c].size()));
     for (const auto id : field_ids[c]) {
       if (id < 0) throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " has a negative ID");

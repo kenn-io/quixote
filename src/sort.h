@@ -29,7 +29,7 @@ inline uint64_t FloatWord(double value) {
 struct SortStepRows {
   std::size_t order = 65536, output = 32768;
   // The largest limits for which one context keeps a heap, and each of 20 contexts one of its own. With a larger limit the
-  // sort looks for a bound in a sample of this size (see SortState::Cut). There one context takes in all rows, so heaps
+  // sort looks for a bound in a sample of this size (see SortState::Cut). There one context takes in all batches, so heaps
   // pay up to larger limits the more contexts there are.
   std::size_t heap = 2048, heaps = 8192, sample = 4096;
   // It does so when it has this many times as many rows as the limit. A bound then leaves out nine of ten.

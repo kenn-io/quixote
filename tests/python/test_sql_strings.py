@@ -18,6 +18,28 @@ def test_strpos_and_position_bound_parameters():
                 cur.execute("SELECT strpos('abc', ?)", parameters=(123,))
 
 
+def test_functions_that_look_for_a_text_take_parameters():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    names = ("contains", "starts_with", "prefix", "ends_with", "suffix")
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn:
+        with conn.cursor() as cur:
+            for call in (*(f"{name}(?, ?)" for name in names), "replace(?, ?, 'x')", "replace('x', ?, ?)"):
+                assert [f.type for f in cur.adbc_prepare(f"SELECT {call}")] == [pa.string(), pa.string()], call
+            found = ", ".join(f"{name}(s, ?)" for name in names)
+            rows = "FROM (VALUES ('banana')) AS v(s)"
+            for value, want in (("ban", (True, True, True, False, False)), ("ana", (True, False, False, True, True)), (None, (None,) * 5)):
+                cur.execute(f"SELECT {found} {rows}", parameters=(value,) * 5)
+                assert cur.fetchall() == [want], value
+            for texts, want in ((("an", "AN"), "bANANa"), (("an", ""), "ba"), ((None, "x"), None), (("a", None), None)):
+                cur.execute(f"SELECT replace(s, ?, ?) {rows}", parameters=texts)
+                assert cur.fetchall() == [(want,)], texts
+            for call in ("contains('a1', ?)", "replace('a1', ?, 'x')", "replace('a1', 'a', ?)"):
+                with pytest.raises(adbc_dbapi.Error, match="requires a string, got int64"):
+                    cur.execute(f"SELECT {call}", parameters=(1,))
+
+
 def test_dynamic_like_bound_parameters():
     adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc as qadbc

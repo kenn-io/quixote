@@ -141,7 +141,7 @@ int main() {
   size_t safe = 0, fail = 0, overflow = 0;
   for (const auto& expression : expressions) {
     const auto [outcome, is_safe, but, error] = Try(session, expression);
-    const bool overflows = error.starts_with("integer overflow: ");
+    const bool overflows = error.find("integer overflow: ") != error.npos;
     const bool wrong = outcome == Outcome::Fails && (is_safe || (but && !overflows));
     if (wrong) std::cerr << "called safe, but fails: " << expression << ": " << error << '\n';
     CHECK(!wrong && (but || !is_safe));

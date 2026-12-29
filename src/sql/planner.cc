@@ -181,10 +181,17 @@ StatementState::StatementState(const detail::ActiveStatement& active, size_t tex
 
 StatementState::StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), text_size(text_size), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+    : active(active), text_size(text_size), text(AddText(*texts)), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
       reads(active.Reads() ? active.Reads() : &own_reads_), given_time_(time_us.has_value()), own_reads_{this->time_us} {
   reads->hosts.push_back(this->catalog.hosts);
   previous_reads_ = active.SetReads(reads);
+}
+
+const StatementText& StatementState::AddText(detail::SourceTexts& texts) {
+  auto text = std::make_shared<const StatementText>();
+  const auto& result = *text;
+  texts.Add(std::move(text));
+  return result;
 }
 
 StatementState::~StatementState() {
@@ -198,6 +205,11 @@ void StatementState::ReadAlone() noexcept {
   if (!given_time_) time_us = own_reads_.time_us = Now();
   own_reads_.hosts.splice(own_reads_.hosts.end(), reads->hosts, std::prev(reads->hosts.end()));
   active.SetReads(reads = &own_reads_);
+}
+
+// `given` can be the query of another statement. The place of an error in it is one in that statement, and has to say so.
+static void ReadAs(const Query& given, const std::string& name) {
+  if (const auto& texts = detail::QueryAccess::Data(given).texts) texts->ReadAs(name);
 }
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
@@ -342,16 +354,16 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 // Each reference gets its own query node, so sharing a scan does not make its readers
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
-                const std::vector<std::string>& paths) {
-  auto& opened = st.statement.file_scans[{format, paths}];
+                const std::vector<std::string>& paths, const detail::FileScanOptions& options = {}) {
+  auto& opened = st.statement.file_scans[{format, paths, options}];
   if (opened)
     return detail::QueryAccess::WithUnread(detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened)), opened->unread());
   auto& left_open = st.statement.left_open;
   if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
   std::shared_ptr<const detail::OpenedFiles> left;
-  if (left_open)
+  if (left_open && options == detail::FileScanOptions{})  // Registering reads files without any.
     if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
-  Query q = hooks.scan(st.session, paths, left);
+  Query q = hooks.scan(st.session, paths, options, left);
   opened = detail::QueryAccess::Data(q).input->scan;
   return opened ? detail::QueryAccess::WithUnread(q, opened->unread()) : q;
 }
@@ -360,10 +372,29 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
 // value yet. The type that the function expects is recorded before.
 struct UnboundTableParam {};
 
+// The arguments of read_<format>(...) without a name. Those with one come after them.
+std::span<const ExprAst> PathArguments(const TableRefAst& ref) {
+  const auto named = std::ranges::find_if(ref.arg_names, [](const auto& name) { return !name.text.empty(); });
+  return std::span(ref.func_args).first(ref.arg_names.empty() ? ref.func_args.size() : named - ref.arg_names.begin());
+}
+
+detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
+  detail::FileScanOptions options;
+  for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
+    const auto& [name, pos] = ref.arg_names[i];
+    if (detail::FoldAscii(name) != "binary_as_string") Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string");
+    if (i > first) Fail(pos, "read_parquet gets 'binary_as_string' twice");
+    const auto& value = ref.func_args[i];
+    if (value.kind != ExprKind::Boolean) Fail(value.pos, "binary_as_string is TRUE or FALSE");
+    options.binary_as_string = value.flag;
+  }
+  return options;
+}
+
 std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& ref, std::string_view format) {
   const std::string fn = "read_" + std::string(format);
   std::vector<std::string> raw;
-  if (ref.func_args.size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
+  if (PathArguments(ref).size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
   bool unbound = false;
   auto extract_one = [&](const ExprAst& elem, const std::string& err_msg) {
     if (elem.kind == ExprKind::String) {
@@ -597,7 +628,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     return rel;
   };
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(detail::QueryAccess::WithUnread(st.session.FromTable(t->table), t->unread));
-  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
+  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+    ReadAs(r->query, obj.name);
+    return read(r->query);
+  }
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload))
     return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths));
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
@@ -640,7 +674,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates));
+  if (!parsed) {
+    parsed = std::make_shared<const ParsedText>(v.sql, NamesOf(st.catalog.aggregates), obj.name);
+    st.statement.texts->Add(parsed->view);
+  }
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -825,6 +862,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
         std::vector<ColumnRef> cols;
+        ReadAs(*per_call_hit, ref.name);
         Query q = RenameToFresh(st, *per_call_hit, disp_qual, cols, aliases);
         return {std::move(q), std::move(cols)};
       }
@@ -847,6 +885,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
         std::vector<ColumnRef> cols;
+        ReadAs(*resolved, ref.name);
         Query q = RenameToFresh(st, *resolved, disp_qual, cols, aliases);
         return {std::move(q), std::move(cols)};
       }
@@ -1597,7 +1636,7 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual:
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide: case Op::Modulo:
     case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
-    case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
+    case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::FindText:
     case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
     case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::AtTimeZone: case Op::DateAddDays: case Op::DateDiffDays:
       return is_null(left) || is_null(right) ? kNull : Outcomes{};
@@ -1881,10 +1920,11 @@ void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref) {
   if (!is(ref.schema, own.default_schema()) || !is(ref.catalog, own.default_catalog())) FailUnknownTableFunction(st, ref);
 }
 
-// Only functions of the host have names for their arguments. No other call may ignore one.
+// Only functions of the host have names for their arguments, and read_parquet for its options. No other call may ignore one.
 void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   if (ref.arg_names.empty()) return;
   const auto fn = detail::FoldAscii(ref.name);
+  if (fn == "read_parquet") return (void)OptionsOf(ref);
   if (fn != "range" && fn != "generate_series" && fn != "unnest" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
     FailUnknownTableFunction(st, ref);
   Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
@@ -1937,7 +1977,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
-      Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
+      Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format), OptionsOf(ref));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
@@ -3166,8 +3206,17 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       });
       return reads_row && !groups;
     };
+    const ExprAst* window = nullptr;
     for (const auto& it : items) {
-      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr) && !subquery_reads_row(it.expr))) continue;
+      if (ContainsAggregate(it.expr)) continue;
+      if (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr)) {
+        if (!subquery_reads_row(it.expr)) continue;
+        // It can still read a key of the other items.
+        if (ContainsWindow(it.expr)) {
+          window = &it.expr;
+          continue;
+        }
+      }
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }
@@ -3188,6 +3237,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       if (!dup) resolved_group_by.push_back(it.expr);
     }
+    if (window && resolved_group_by.empty()) Fail(window->pos, "GROUP BY ALL cannot group on a window expression");
   }
   const bool has_grouping_sets = !sel.grouping_sets.empty();
   bool has_agg = !sel.group_by.empty() || !resolved_group_by.empty() || has_grouping_sets || sel.having.has_value();
@@ -3299,6 +3349,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   };
   std::vector<GroupingCallBinding> grouping_calls;
   if (has_agg) {
+    // A column that is written twice is one key. A subquery that reads it could not tell two of one name apart.
+    if (!has_grouping_sets) {
+      std::set<std::string> seen;
+      std::erase_if(resolved_group_by, [&](const ExprAst& key) {
+        const auto* column = GroupKeyColumn(rel, key);
+        return column && !seen.insert(column->physical).second;
+      });
+    }
     // Decorrelate subqueries in GROUP BY keys before grouping, and replace matching
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
     // with the rewritten key so post-aggregate matching still finds them.
@@ -4130,7 +4188,16 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     }
     Query q = rel.query.Select(std::move(proj_exprs));
     if (sel.distinct) q = q.Distinct();
-    if (limit || offset) q = LimitForDomain(st, q, rows->keys, sort_keys, limit, offset);
+    // Measured, one thread: with 20 rows for each domain row a window takes half the time, with 200 rows twice the time.
+    constexpr double kManyRows = 100;
+    std::optional<Query> first;
+    if (limit == 1 && !offset && !out_cols.empty() && EstimateCardinality(q) >= kManyRows * EstimateCardinality(rows->domain.rel.query)) {
+      std::vector<std::string> columns;
+      for (const auto& c : out_cols) columns.push_back(c.physical);
+      first = FirstForDomain(st, q, rows->keys, columns, sort_keys);
+    }
+    if (first) q = std::move(*first);
+    else if (limit || offset) q = LimitForDomain(st, q, rows->keys, sort_keys, limit, offset);
     rows->single = rows->single || (limit && *limit <= 1);
     if (rows->ordered && !rows->single && !sort_keys.empty()) q = q.Sort(std::move(sort_keys));
     std::vector<Expr> proj;
@@ -5034,9 +5101,10 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
                      size_t source_count, Position pos) {
   auto inner = std::make_shared<QueryAst>(source);
   const auto* select = std::get_if<SelectAst>(&inner->body);
+  const auto item_of = [&](size_t j) { return select ? ItemForColumn(*select, j, source_count) : nullptr; };
   const auto constant_item = [&](size_t j) -> const ExprAst* {
     if (!select || !select->grouping_sets.empty()) return nullptr;
-    const ExprAst* expr = ItemForColumn(*select, j, source_count);
+    const ExprAst* expr = item_of(j);
     const bool constant = expr && (expr->kind == ExprKind::Null || expr->kind == ExprKind::String ||
                                    expr->kind == ExprKind::Param);
     return constant ? expr : nullptr;
@@ -5067,7 +5135,8 @@ QueryAst InsertQuery(const QueryAst& source, const Schema& table, const std::vec
       value.pos = pos;
       value.text = "__insert_c" + std::to_string(*source_of[i]);
     }
-    item.expr = CastTo(std::move(value), table.fields[i].type, pos);
+    const auto* written = source_of[i] ? item_of(*source_of[i]) : nullptr;
+    item.expr = CastTo(std::move(value), table.fields[i].type, written ? written->pos : pos);
     outer_select.items.push_back(std::move(item));
   }
   QueryAst outer;
@@ -5886,7 +5955,7 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       }
       RefuseArgumentNames(st, ref);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
-        for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+        for (const auto& arg : PathArguments(ref)) RecordParquetParamExpr(st, arg);
       } else if (IsUnnest(ref)) {
         for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg);
       } else {

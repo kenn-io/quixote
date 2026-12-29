@@ -624,7 +624,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
     if (expr.exact_sum)
-      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow();
+      for (size_t r = 0; r < count; ++r) if (!FitsResult(state[r * aggregates], expr.type)) ThrowSumOverflow(expr.place);
     if (field.type.is_nested() && KeepsKey(expr.op)) {
       columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
         const auto& a = state[r*aggregates];
@@ -661,7 +661,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
             failed |= !groups.Decimal(begin + r, c).Get(field.type, value);
             return value;
           }, [=](auto r) { return state[r * aggregates].count != 0; });
-      if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+      if (failed) ThrowAt(expr.place, ErrorCode::Invalid, "decimal sum overflow");
     } else {
       Write(output, field.type, count, [](auto r) { return r; },
           [=](auto r) { return std::bit_cast<int64_t>(sum ? state[r * aggregates].sum : state[r * aggregates].count); },
