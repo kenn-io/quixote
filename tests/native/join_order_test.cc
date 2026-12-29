@@ -146,7 +146,7 @@ void SeveralThreadsMatchAtOnce() {
   const auto left = session.Sql("SELECT i AS n, CASE WHEN i % 20 = 0 THEN i * 7919 % 100000 ELSE -1 END AS k FROM generate_series(0, 99999) AS g(i)").Collect();
   const auto right = session.Sql("SELECT i AS m, CASE WHEN i = 0 THEN -1 ELSE i % 2500 * 40 END AS k, CASE WHEN i = 0 THEN 'r' ELSE repeat('r', 2200) || i END AS b FROM generate_series(0, 4999) AS g(i)").Collect();
   for (const auto type : {JoinType::Inner, JoinType::Left})
-    for (const uint64_t rows : {UINT64_MAX, uint64_t{1500}, uint64_t{10}}) {
+    for (const uint64_t rows : std::vector<uint64_t>{UINT64_MAX, 1500, 10}) {
       // Computed texts count toward the limit.
       const auto join = Join(session.FromTable(left), session.FromTable(right).Select({Col("m"), Col("k"), Col("b").Upper().Alias("b")}), "k", "k", type, true);
       const auto query = rows == UINT64_MAX ? join : join.Limit(rows);
