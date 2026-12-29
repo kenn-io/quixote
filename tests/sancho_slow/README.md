@@ -27,12 +27,17 @@ $ build/dev/sqltest --stress build/generated-sancho
 The first one computes the answers in `tests/sancho` again. The second one writes random programs with the answers of the interpreter, and
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
+**No program looks ahead.** A table with a time uses only rows up to its own time. The second command tries that, too: it changes all data
+that become known after a random moment, computes the answers again, and stops with `programs look ahead` if a row that was known by then is
+another one. The programs stand in the files twice, for both sets of data, so the engine has to give both answers.
+In a quarter of the files, `lookups_*.test`, each program shows what it finds in other tables. The other programs do that too seldom to notice a wrong bound.
+
 ## What is where
 
 `answers.py` reads the printed core and Arrow tables. `core.py` has the forms that it makes of them, and `tables.py` computes these. They are
 those of the whole language, which are more than the checker prints today: a new form of the core needs a few lines in `answers.py`, and
 the table below. `lines.py` finds the rows that an aggregate looks at, and `aggregates.py`, `functions.py`, `zones.py` and `values.py`
-compute with single values. Numbers are exact fractions until the end, so a sum of floats is rounded once.
+compute with single values. `later_data.py` changes the data after a moment, and compares. Numbers are exact fractions until the end, so a sum of floats is rounded once.
 
 ## The core
 

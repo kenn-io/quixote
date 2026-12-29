@@ -7,8 +7,13 @@
 
 The tables come from DuckDB, and what a program means comes from the checker in C++, through `sqltest --list`. So a wrong answer is
 a fault of the planner, the engine or the interpreter. The same seed gives the same files.
+
+Each file has its programs twice, before and after a change of all data that become known after some moment. If a row that was known by then
+is another one afterwards, the checker has accepted a program that looks ahead, and this program says so (later_data.py).
 """
 import argparse
+from collections import Counter
+import itertools
 import json
 import math
 from pathlib import Path
@@ -22,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File  # noqa: E402
+from sancho_slow import later_data  # noqa: E402
 from sancho_slow.answers import ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -45,24 +51,26 @@ class Table:
         self.name, self.columns = name, columns
         self.exact = exact  # Numbers of which a sum is exact, so it does not depend on the order in which the engine adds them.
         self.series, self.time, self.keys = list(series), time, list(keys)
+        self.values, self.new_value = {}, None  # Of an input: the values of each column, and a function that draws one for a column.
+        self.create = ""
 
     def fixed(self):
         """The columns that a table made of its rows always has."""
         return dict.fromkeys([*self.keys, *self.series, *([self.time] if self.time else [])])
 
 
-def make_input(file, name):
-    """A table of the session, and the lines about it."""
+def make_input(file, name, timed=False):
+    """A table of the session, and the lines about it. If it is `timed`, it has a series, a time and some rows."""
     pick, chance = file.random.choice, file.random.random
     columns = {}
     series, time, keys = [], None, []
-    if chance() < 0.85:
+    if timed or chance() < 0.85:
         columns["sym"] = "text"
-        series = ["sym"] if chance() < 0.85 else []
-    if chance() < 0.85:
+        series = ["sym"] if timed or chance() < 0.85 else []
+    if timed or chance() < 0.85:
         columns["ts"] = "instant"
-        time = "ts" if chance() < 0.9 else None
-    if series and chance() < 0.25:
+        time = "ts" if timed or chance() < 0.9 else None
+    if series and not timed and chance() < 0.25:
         columns["venue"] = "text"
         series.append("venue")
     if chance() < 0.3:
@@ -70,17 +78,24 @@ def make_input(file, name):
         keys = ["id"]
     others = {"price": "float", "x_y": "float", "last": "float", "size": "int", "flag": "bool", "note": "text", "cost": "decimal", "fee": "decimal"}
     columns |= {column: others[column] for column in file.random.sample(sorted(others), pick([1, 2, 3, 4]))}
-    optional = [column for column in columns if column not in (time, *keys) and chance() < 0.4]
+    optional = [column for column in columns if column not in (time, *keys, *(series if timed else [])) and chance() < 0.4]
 
     kinds = {column: pick(sorted(VALUES[kind])) for column, kind in columns.items()}
-    count = pick([0, 1, 3, 8, 30])
-    values = {}
-    for column, kind in columns.items():
-        few = VALUES[kind][kinds[column]]
-        values[column] = [None if column in optional and chance() < 0.25 else pick(few) for _ in range(count)]
+    count = pick([8, 30, 60] if timed else [0, 1, 3, 8, 30])
+    values, few = {}, {column: VALUES[kind][kinds[column]] for column, kind in columns.items()}
+    new_keys = itertools.count(1000)
+
+    def new_value(column):
+        if column in keys:
+            return next(new_keys)
+        return None if column in optional and chance() < 0.25 else pick(few[column])
+
+    for column in columns:
+        values[column] = [new_value(column) for _ in range(count)]
         if column in keys:
             kinds[column], values[column] = "BIGINT", file.random.sample(range(count), count)
-    file.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in kinds.items())})")
+    create = f"TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in kinds.items())})"
+    file.statement(f"CREATE {create}")
     if count:
         file.insert(name, zip(*values.values()))
 
@@ -98,8 +113,10 @@ def make_input(file, name):
         lines.append(f"  {role} {column}")
         if role in roles:
             roles[role].append(column)
-    return Table(name, {column: kind + "?" * (column in optional) for column, kind in columns.items()}, roles["series"], time, roles["key"],
-                 [column for column, kind in kinds.items() if kind in ("FLOAT", "BIGINT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")]), lines
+    table = Table(name, {column: kind + "?" * (column in optional) for column, kind in columns.items()}, roles["series"], time, roles["key"],
+                  [column for column, kind in kinds.items() if kind in ("FLOAT", "BIGINT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")])
+    table.values, table.new_value, table.create = values, new_value, create
+    return table, lines
 
 
 def bare(kind):
@@ -292,6 +309,17 @@ class Lines:
             self.equation(self.name(), value, kind)
 
 
+def make_lookups(random, inputs, input_lines):
+    """A program that shows what it finds in other tables. If it found a later row, that would change with later data. `make_program` shows too
+    seldom what it has found. The inputs are `timed`."""
+    source = random.choice(inputs)
+    lines = [f"table result: each row of {source.name}"]
+    for number in range(random.choice([1, 2])):
+        table, found = Lines(random, source, inputs).lookup()
+        lines.append(f"  v{number} = {found}.{random.choice(sorted(table.columns))}")
+    return "\n".join([*input_lines, *lines])
+
+
 def make_program(random, inputs, input_lines):
     tables, text = list(inputs), [*input_lines]
     for number in range(random.choice([1, 1, 2, 3])):
@@ -322,37 +350,66 @@ def cores(sqltest, path):
     return [test.get("core") for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
 
 
-def write_file(sqltest, path, seed, count):
-    file = File(path.stem, seed, duckdb, path)
-    random = file.random
-    inputs, lines = [], []
-    for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-        table, text = make_input(file, name)
-        inputs.append(table)
-        lines += [*text, ""]
-    programs = [make_program(random, inputs, lines) for _ in range(count)]
-    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
-    answered = 0
-    for program, core in zip(programs, cores(sqltest, path), strict=True):
-        if core is None:
-            continue
-        data = {table["name"]: file.duckdb.table(table["name"]).to_arrow_table() for table in core if table["kind"] == "input"}
-        try:
-            result = answer(core, data)
-        except Unsettled:
-            continue
-        except ProgramFails:
-            # A whole number is too large. The interpreter computes each step in its turn, and the engine can see that nothing depends on it,
-            # so it can have an answer. The other way round, it may not fail where the interpreter does not.
-            continue
-        if any(value == 0.0 for column in result.columns if pa.types.is_floating(column.type) for value in column.to_pylist()):
+def an_answer(file, core):
+    """That of the interpreter for the tables as they are now, or nothing where the engine may say something else."""
+    if core is None:
+        return None
+    data = {table["name"]: file.duckdb.table(table["name"]).to_arrow_table() for table in core if table["kind"] == "input"}
+    try:
+        result = answer(core, data)
+    except Unsettled:
+        return None
+    except ProgramFails:
+        # A whole number is too large. The interpreter computes each step in its turn, and the engine can see that nothing depends on it,
+        # so it can have an answer. The other way round, it may not fail where the interpreter does not.
+        return None
+    zero = any(value == 0.0 for column in result.columns if pa.types.is_floating(column.type) for value in column.to_pylist())
+    return None if zero else result
+
+
+def write_answers(file, programs, answers):
+    for program, result in zip(programs, answers, strict=True):
+        if result is None:
             continue
         names, rows = rows_of(result)
         header = [f"{name} {kind}{'?' * field.nullable}" for (name, kind), field in zip(names, result.schema)]
         file.parts.append("\n".join(["program", program, "----", "  ".join(header), *map("  ".join, rows)]) + "\n")
-        answered += 1
+
+
+def write_file(sqltest, path, seed, count, counts):
+    file = File(path.stem, seed, duckdb, path)
+    random = file.random
+    inputs, lines = [], []
+    lookups = path.stem.startswith("lookups")
+    for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
+        table, text = make_input(file, name, timed=lookups)
+        inputs.append(table)
+        lines += [*text, ""]
+    programs = [(make_lookups if lookups else make_program)(random, inputs, lines) for _ in range(count)]
+    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
+    listed = cores(sqltest, path)
+    before = [an_answer(file, core) for core in listed]
+    write_answers(file, programs, before)
+    counts["answers"] += sum(result is not None for result in before)
+
+    # The same programs again, after all data have changed that become known after some moment.
+    moment = later_data.a_moment(random)
+    for table in inputs:
+        if table.time:
+            rows = later_data.changed(random, table.values, table.new_value, table.time, 0, moment)
+            file.statement(f"CREATE OR REPLACE {table.create}")
+            if rows:
+                file.insert(table.name, rows)
+    after = [an_answer(file, core) if later_data.timed(core) else None for core in listed]
+    wrong = {}
+    for program, core, a, b in zip(programs, listed, before, after, strict=True):
+        if a is not None and b is not None and (difference := later_data.compare(core, a, b, moment, counts)):
+            wrong[program] = difference
+    write_answers(file, programs, after)
     path.write_text("\n".join(file.parts), encoding="utf-8")
-    return answered
+    for program, difference in wrong.items():
+        print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr)
+    return len(wrong)
 
 
 def main():
@@ -368,8 +425,12 @@ def main():
         if old.suffix != ".test" or not old.read_text(encoding="utf-8").startswith(MARK):
             sys.exit(f"{old} is not from here, so this folder is for something else")
         old.unlink()
-    answered = sum(write_file(arguments.sqltest, arguments.folder / f"programs_{number}.test", arguments.seed, arguments.programs) for number in range(arguments.files))
-    print(f"{answered} programs with an answer, of {arguments.files * arguments.programs}")
+    counts = Counter()
+    wrong = sum(write_file(arguments.sqltest, arguments.folder / f"{'programs' if number % 4 else 'lookups'}_{number}.test", arguments.seed, arguments.programs, counts) for number in range(arguments.files))
+    answered = counts.pop("answers")
+    print(f"{answered} programs with an answer, of {arguments.files * arguments.programs}. With other data after a moment: {dict(counts)}")
+    if wrong:
+        sys.exit(f"{wrong} programs look ahead")
     if answered < arguments.files * arguments.programs / 2:
         sys.exit("most programs are refused, so this tests little")
 

@@ -168,7 +168,7 @@ def type_of(printed: dict) -> Type:
 def literal(text: str, kind: Type):
     if kind.name == "bool":
         return text == "true"
-    if kind.name in ("int", "decimal", "float"):
+    if kind.name in ("int", "decimal", "float", "instant"):
         number = Fraction(text.replace("_", ""))
         return to_float(number) if kind.name == "float" else fits(int(number) if kind.name == "int" else number, kind)
     if kind.name == "text":
