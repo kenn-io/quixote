@@ -99,7 +99,7 @@ def make_input(file, name):
         if role in roles:
             roles[role].append(column)
     return Table(name, {column: kind + "?" * (column in optional) for column, kind in columns.items()}, roles["series"], time, roles["key"],
-                 [column for column, kind in kinds.items() if kind in ("FLOAT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")]), lines
+                 [column for column, kind in kinds.items() if kind in ("FLOAT", "BIGINT", "INTEGER", "SMALLINT") or kind.startswith("DECIMAL")]), lines
 
 
 def bare(kind):

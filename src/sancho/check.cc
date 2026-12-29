@@ -166,9 +166,19 @@ class TableChecker {
     if (kind == Kind::Missing) return Make({.op = Op::Missing, .type = type});
     const bool exact = kind == Kind::Int || kind == Kind::Decimal;
     if (type.kind == Kind::Float && exact) value = ToFloat(std::move(value), parameter.value->place);
-    else if (type.kind == Kind::Decimal && exact) value = ToDecimal(std::move(value), type);
+    else if (type.kind == Kind::Decimal && exact) value = ToDecimal(Keeps(std::move(value), parameter, type), type);
     else if (kind != type.kind) Refuse(parameter.value->place, "'" + parameter.name + "' is " + Name(type) + ", and this is " + Name(value->type));
     return Make({.op = value->op == Op::Literal ? Op::Given : value->op, .type = type, .index = value->index, .step = value->step, .text = value->text, .parts = value->parts});
+  }
+
+  // Refuses a default with more digits after the point than the type of its parameter has. They would be rounded away without a word.
+  static ValuePtr Keeps(ValuePtr value, const sancho::Constant& parameter, const Type& type) {
+    auto scale = Exact(*value).scale;
+    if (value->op == Op::Literal)
+      for (auto digit = value->text.rbegin(); scale > type.scale && *digit == '0'; ++digit) --scale;
+    if (scale > type.scale)
+      Refuse(parameter.value->place, "this has " + std::to_string(scale) + " digits after the point, and the type of '" + parameter.name + "' has " + std::to_string(type.scale), "write the type with more digits, or the value with fewer");
+    return value;
   }
 
   TableCore Run() {
@@ -267,6 +277,7 @@ class TableChecker {
 
   // The facts that follow if `value` is there.
   Facts There(const ValuePtr& value) const {
+    if (value->step == kOfProgram) return {FactOf(*value)};
     Facts out;
     for (const auto* at = value.get(); at->op == Op::Source || at->op == Op::Own || at->op == Op::Found;) {
       out.insert(FactOf(*at));
@@ -276,6 +287,7 @@ class TableChecker {
     }
     return out;
   }
+  static constexpr std::size_t kOfProgram = std::size_t(-2);  // The step of a constant that can be missing.
   static Fact RowThere(std::size_t lookup) { return {Op::Found, lookup, std::size_t(-1)}; }
 
   // A column of the row that a lookup has found.
@@ -437,7 +449,12 @@ class TableChecker {
     const auto constant = constants_.find(name);
     if (constant == constants_.end()) Unknown(name, place);
     detail::ChargePlanWork(constant->second->nodes);  // One can be made of others, and each of them twice.
-    return constant->second;
+    if (!constant->second->type.optional) return constant->second;
+    auto value = *constant->second;
+    value.nodes = 1;
+    value.step = kOfProgram;  // So a program can ask about this one, too.
+    value.index = static_cast<std::size_t>(std::distance(constants_.begin(), constant));
+    return Known(std::move(value));
   }
 
   // The place of the table whose rows these are. The parser knows the name, but it can be that of this table.
@@ -843,7 +860,6 @@ class TableChecker {
       const Type type{of->type.kind, false, of->type.kind == Kind::Decimal ? 38 : 0, of->type.scale};
       return Make({.op = op, .type = type, .parts = {std::move(of)}});
     }
-    if (op == Op::Mean && of->type.kind == Kind::Int) of = ToFloat(std::move(of), node.parts[0]->place);
     // A group has a row. A single one for the whole table can be without any.
     auto type = of->type.With(of->type.optional || out_.kind == TableCore::Kind::OneGroup);
     if (op == Op::Mean) type = {Kind::Float, type.optional};
@@ -885,10 +901,14 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
       return std::cmp_less_equal(after, type.scale) && std::cmp_less_equal(before, type.precision - type.scale) ? std::optional(text) : std::nullopt;
     }
     case Kind::Float: {
-      constexpr int64_t most = int64_t{1} << 53;
-      const bool exact = whole && (have != quixote::Type::UInt64 || value.as_uint64() <= uint64_t{most}) && value.as_int64() >= -most && value.as_int64() <= most;
-      if (!have.is_floating() && !exact) return {};
-      const double number = exact ? static_cast<double>(value.as_int64()) : value.as_double();
+      if (!have.is_floating() && !whole) return {};
+      const auto near = [&](auto number) -> std::optional<double> {  // The same number, if there is one.
+        const auto out = static_cast<double>(number);
+        return out < std::ldexp(1.0, std::numeric_limits<decltype(number)>::digits) && static_cast<decltype(number)>(out) == number ? std::optional(out) : std::nullopt;
+      };
+      const auto same = have.is_floating() ? std::optional(value.as_double()) : have == quixote::Type::UInt64 ? near(value.as_uint64()) : near(value.as_int64());
+      if (!same) return {};
+      const double number = *same;
       std::array<char, 32> text;
       return std::string(text.data(), std::to_chars(text.data(), text.data() + text.size(), number).ptr);
     }

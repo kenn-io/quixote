@@ -130,3 +130,55 @@ table result: each row of trades
 ----
 line 7, column 23: this condition can be missing, and then neither side is right
     write `(…) otherwise false`, or ask `is missing` first
+
+# Zeros at the end say nothing. Any other digit would be lost, and the same value from the caller is refused, too.
+program
+parameter share : decimal(9, 2) = 0.1200
+
+input trades
+  size : int
+
+table result: one group of trades
+  y = max(share)
+----
+y decimal128(9, 2)?
+0.12
+
+program error Invalid
+parameter share : decimal(9, 2) = 0.125
+
+input trades
+  size : int
+
+table result: each row of trades
+  y = share
+----
+line 1, column 35: this has 3 digits after the point, and the type of 'share' has 2
+    write the type with more digits, or the value with fewer
+
+program error Invalid
+parameter fee : decimal(9, 2) = 0.05
+parameter share : decimal(9, 2) = fee * 0.5
+
+input trades
+  size : int
+
+table result: each row of trades
+  y = share
+----
+line 2, column 39: this has 3 digits after the point, and the type of 'share' has 2
+
+# A program can ask whether a parameter is there, as it asks about a column.
+program
+parameter most : int? = 3
+parameter none : int?  = missing
+
+input trades
+  size : int
+
+table result: one group of trades where most is present
+  few  = sum(1 if size <= most else 0)
+  none = max(size if none is present and size > none else 0)
+----
+few int64  none int64?
+1          0

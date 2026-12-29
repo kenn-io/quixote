@@ -215,6 +215,20 @@ table result: one group of trades where size > 100
 total int64  paid float64  middle float64?
 0            0.0           NULL
 
+# A mean of whole numbers adds them exactly, also if a float cannot hold each of them.
+statement ok
+CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740993::BIGINT), (-9007199254740992)) AS t(size)
+
+program
+input large
+  size : int
+
+table result: one group of large
+  middle = mean(size)
+----
+middle float64?
+0.5
+
 program error Invalid
 input trades
   size : int?
