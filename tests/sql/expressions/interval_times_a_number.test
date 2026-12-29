@@ -109,6 +109,19 @@ SELECT ts + 9223372036854775807 * n * INTERVAL 2 DAY FROM t
 ----
 overflow
 
+# A product of numbers has the type of the numbers.
+statement error Invalid
+SELECT ts + small * small * INTERVAL 1 DAY FROM t
+----
+overflow
+
+query
+SELECT id, ts + n * (9223372036854775807 * 0) * INTERVAL 2 DAY AS same, ts + small * (small * INTERVAL 1 DAY) AS product FROM t WHERE id < 3 ORDER BY id
+----
+id int32  same timestamp(us)   product timestamp(us)
+1         2024-01-31 10:00:00  2024-02-01 10:00:00
+2         2024-01-31 10:00:00  2051-06-18 10:00:00
+
 # DuckDB takes fractions, and cuts them for INTERVAL (x) DAY.
 skipif duckdb
 statement error Type

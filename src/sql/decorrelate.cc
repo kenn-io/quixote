@@ -202,21 +202,17 @@ bool IsDateOnlyIntervalUnit(std::string_view canonical_unit) {
 
 // The INTERVAL that is a factor of a product, as in n * INTERVAL 1 DAY, or `ast` itself. Null if there is none.
 const ExprAst* FindInterval(const ExprAst& ast, std::vector<const ExprAst*>* other_factors = nullptr) {
-  const ExprAst* interval = nullptr;
-  std::vector<const ExprAst*> open{&ast};
-  while (!open.empty()) {
-    const auto& factor = *open.back();
-    open.pop_back();
-    if (factor.kind == ExprKind::Binary && factor.text == "*") {
-      open.push_back(&factor.args[1]);
-      open.push_back(&factor.args[0]);
-    } else if (factor.kind == ExprKind::Interval && !interval) {
-      interval = &factor;
-    } else if (other_factors) {
-      other_factors->push_back(&factor);
+  if (ast.kind == ExprKind::Interval) return &ast;
+  if (ast.kind != ExprKind::Binary || ast.text != "*") return nullptr;
+  detail::CheckStack();
+  for (const size_t side : {0, 1}) {
+    if (const auto* interval = FindInterval(ast.args[side], other_factors)) {
+      // The other side stays whole: a product of numbers has its own type, which can overflow.
+      if (other_factors) other_factors->push_back(&ast.args[1 - side]);
+      return interval;
     }
   }
-  return interval;
+  return nullptr;
 }
 bool IsIntervalOrMultiple(const ExprAst& ast) {
   return ast.kind == ExprKind::Interval || (ast.kind == ExprKind::Binary && ast.text == "*" && FindInterval(ast));
