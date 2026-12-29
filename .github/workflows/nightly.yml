@@ -60,7 +60,7 @@ jobs:
           failed=0
           uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql || failed=1
           uv run --no-sync python tests/sancho_slow/random_programs.py --seed "$GITHUB_RUN_ID" --files 300 build/parquet/sqltest build/generated-sancho || failed=1
-          for mode in "" --stress --little-memory; do
+          for mode in "" --stress --little-memory "--stress --little-memory"; do
             build/parquet/sqltest $mode build/generated-sql || failed=1
             build/parquet/sqltest $mode build/generated-sancho || failed=1
           done
