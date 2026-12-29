@@ -437,6 +437,9 @@ Query Query::Filter(Expr predicate) const {
     return detail::BindFilter(plan, predicate);
   }));
 }
+Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicates) {
+  return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
+}
 Query Query::Select(std::vector<Expr> expressions) const {
   return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
     return detail::BindSelect(plan, expressions);

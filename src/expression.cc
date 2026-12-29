@@ -2226,12 +2226,14 @@ static bool NeedsStage(const BoundPlan& input) {
          std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
 }
 
-BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
-  if (NeedsStage(input)) return BindFilter(StageInput(input), predicate);
-  auto binding = Bind(ExprAccess::Get(predicate), input, false);
-  if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
+BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
+  if (NeedsStage(input)) return BindFilter(StageInput(input), predicates);
   auto plan = input;
-  plan.predicates.push_back(std::move(binding.expr));
+  for (const auto& predicate : predicates) {
+    auto binding = Bind(ExprAccess::Get(predicate), input, false);
+    if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
+    plan.predicates.push_back(std::move(binding.expr));
+  }
   return plan;
 }
 
