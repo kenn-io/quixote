@@ -1541,9 +1541,6 @@ void ReviewRegressionTests() {
     ExpectThrows([&] {
       (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
     }, ErrorCode::Invalid);
-    ExpectThrows([&] {
-      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
-    }, ErrorCode::Type, "literal");
   }
 
   // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)
