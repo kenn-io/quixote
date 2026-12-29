@@ -17,12 +17,12 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T16:35:00Z" }
 
 <section class="qx-hero" markdown>
 
-# SQL for Parquet and Arrow. Sancho for agents.
+# A fast query engine for you and your agents
 
 <p class="qx-lead">
-Quixote queries Parquet files and Arrow data on one machine from Python, ADBC,
-or C++, with SQL or with Sancho, a query language for agents that handles
-relational queries and time series.
+Quixote runs SQL over Parquet files and Arrow data on one machine, from Python,
+ADBC, or C++. Your agents can also use Sancho, a language for relational queries
+and time series that catches their mistakes before it reads a row.
 </p>
 
 <p class="qx-speed-line" markdown>

@@ -872,7 +872,8 @@ body:has(.qx-home) .md-sidebar--secondary {
   letter-spacing: -0.036em;
   font-weight: 750;
   margin: 0 0 0.75rem;
-  max-width: 13.5em;  /* One sentence on each line. */
+  max-width: 13.5em;
+  text-wrap: balance;
 }
 
 .qx-home h1 .headerlink,
