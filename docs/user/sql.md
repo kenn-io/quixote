@@ -599,8 +599,9 @@ is special about some of them.
   3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
   local time of a zone: buckets of days, weeks, months and years begin at midnight there,
   so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
-  `TIMESTAMPTZ`. Where midnight comes twice, a day begins with the first one, so each time
-  is in the bucket of its local date; DuckDB can count that hour to the day before.
+  `TIMESTAMPTZ`. Where midnight comes twice, as in Havana on 3 November 2024, a day begins
+  with the first one, so each time is in the bucket of its local date; DuckDB can count that
+  hour to the day before.
   The third argument can also be a constant date or timestamp where one of the buckets
   begins, as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks from a
   Tuesday, or an interval to shift them by. For months only the month of an origin
