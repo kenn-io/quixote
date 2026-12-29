@@ -17,16 +17,16 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T16:35:00Z" }
 
 <section class="qx-hero" markdown>
 
+<div class="qx-opening" markdown>
+
+<div markdown>
+
 # A fast query engine for you and your agents
 
 <p class="qx-lead">
 Quixote runs SQL over Parquet files and Arrow data on one machine, from Python,
 ADBC, or C++. Your agents can also use Sancho, a language for relational queries
 and time series that catches many of their mistakes before it reads a row.
-</p>
-
-<p class="qx-speed-line" markdown>
-On TPC-H, Quixote has the lowest total of the engines we measured, on all three machines. With 64 threads on our server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long on ordinary (V1) Parquet files, in warm sessions. Measured with 0.6.0. [How we measure](benchmarks.md)
 </p>
 
 <div class="qx-hero-controls" markdown>
@@ -45,12 +45,44 @@ On TPC-H, Quixote has the lowest total of the engines we measured, on all three 
     pip install quixote-engine
     ```
 
+=== "ADBC (dbc)"
+
+    ```sh
+    dbc install quixote
+    ```
+
 </div>
 
 <div class="qx-actions" markdown>
 [Quickstart](quickstart.md){ .md-button .md-button--primary }
 [Install](installation.md){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
+</div>
+
+</div>
+
+<p class="qx-install-note" markdown>
+uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
+</p>
+
+</div>
+
+<div class="qx-opening-chart" markdown>
+
+=== "TPC-H"
+
+    ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-light.svg#only-light)
+    ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-dark.svg#only-dark)
+
+    Quixote has the lowest total on all three machines we measured, with version 0.6.0. [How we measure](benchmarks.md)
+
+=== "ClickBench"
+
+    ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-light.svg#only-light)
+    ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-dark.svg#only-dark)
+
+    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 16 threads or fewer. [All results](benchmarks.md#clickbench)
+
 </div>
 
 </div>
@@ -373,30 +405,6 @@ three fresh agents running a small model received only the Sancho documentation
 and produced the right answer on the first try for 31 of them. Read the
 [Sancho introduction](sancho/index.md), [Time and look-ahead](sancho/time.md),
 and [Sancho reference](sancho/reference.md).
-
-</section>
-
-<section class="qx-section" markdown>
-
-## Speed
-
-Warm-session totals for the 22 queries of TPC-H SF 100 and the 43 queries of
-ClickBench, measured with Quixote 0.6.0 on 64 threads of an AMD EPYC 7763. All
-engines read the same Parquet V1 and V2 files from memory, and every answer is
-checked. On TPC-H, Quixote SQL has the lowest total on all three machines we
-measured. On ClickBench, who is ahead depends on the machine and the number of
-threads: Quixote on this server with 64 threads, as the chart shows, and
-ClickHouse on the same server at 16 threads and fewer and on a laptop. In first
-runs on the server the two are about even.
-
-<div class="qx-chart" markdown>
-![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
-![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-dark.svg#only-dark)
-</div>
-
-<div class="qx-actions" markdown>
-[Full benchmarks](benchmarks.md){ .md-button }
-</div>
 
 </section>
 
