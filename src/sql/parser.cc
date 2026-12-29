@@ -463,9 +463,10 @@ class Parser {
   }
 
   // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
-  std::string ParseArgumentName() {
+  // With `equals`, also over `name =`, as DuckDB writes it. Elsewhere that compares.
+  std::string ParseArgumentName(bool equals = false) {
     if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
-    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1) && !(equals && AtSym("=", 1))) return {};
     auto name = Advance().text;
     Advance();
     return name;
@@ -1541,7 +1542,7 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto pos = Peek().pos;
-          if (auto name = ParseArgumentName(); !name.empty()) {
+          if (auto name = ParseArgumentName(ref->name == "read_parquet"); !name.empty()) {
             ref->arg_names.resize(ref->func_args.size());
             ref->arg_names.push_back({std::move(name), pos});
           } else if (!ref->arg_names.empty()) {

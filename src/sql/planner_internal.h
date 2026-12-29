@@ -305,7 +305,7 @@ struct StatementState {
   // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
   // also parses its footer, so all references share the immutable scan.
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
   StatementState(const detail::ActiveStatement& active, size_t text_size, detail::CatalogSnapshot catalog,

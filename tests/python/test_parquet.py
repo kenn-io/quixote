@@ -683,6 +683,20 @@ def test_less_common_types_from_pyarrow(tmp_path):
         assert old.type == pa.timestamp("us") and old.cast(pa.int64()).to_pylist() == [-1, None, 0, 1_790_000_000]
 
 
+def test_binary_as_string(tmp_path):
+    texts = ["a", None, "é", ""]
+    table = pa.table({"b": pa.array(texts).cast(pa.binary()), "large": pa.array(texts).cast(pa.large_binary()), "s": texts})
+    paths = [tmp_path / "1.parquet", tmp_path / "2.parquet"]
+    for path in paths:
+        pq.write_table(table, path)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert session.scan_parquet(paths[0]).collect().to_arrow().equals(table)
+        text = session.scan_parquet(paths[0], binary_as_string=True).collect().to_arrow()
+        assert text.schema.types == [pa.string(), pa.large_string(), pa.string()] and text.to_pydict() == dict.fromkeys(table.column_names, texts)
+        some = session.scan_parquet(paths, columns=["s", "b"], binary_as_string=True).filter(qe.col("b") == "é").collect()
+        assert some.to_arrow().to_pydict() == {"s": ["é", "é"], "b": ["é", "é"]}
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_duckdb_copy_page_indexes(tmp_path, indexed):
     import duckdb

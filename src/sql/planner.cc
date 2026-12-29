@@ -341,15 +341,15 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 // Each reference gets its own query node, so sharing a scan does not make its readers
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
-                const std::vector<std::string>& paths) {
-  auto& opened = st.statement.file_scans[{format, paths}];
+                const std::vector<std::string>& paths, const detail::FileScanOptions& options = {}) {
+  auto& opened = st.statement.file_scans[{format, paths, options}];
   if (opened) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened));
   auto& left_open = st.statement.left_open;
   if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
   std::shared_ptr<const detail::OpenedFiles> left;
-  if (left_open)
+  if (left_open && options == detail::FileScanOptions{})  // Registering reads files without any.
     if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
-  Query q = hooks.scan(st.session, paths, left);
+  Query q = hooks.scan(st.session, paths, options, left);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
@@ -364,10 +364,29 @@ std::shared_ptr<const detail::UnreadColumns> UnreadOf(const Query& files) {
 // value yet. The type that the function expects is recorded before.
 struct UnboundTableParam {};
 
+// The arguments of read_<format>(...) without a name. Those with one come after them.
+std::span<const ExprAst> PathArguments(const TableRefAst& ref) {
+  const auto named = std::ranges::find_if(ref.arg_names, [](const auto& name) { return !name.text.empty(); });
+  return std::span(ref.func_args).first(ref.arg_names.empty() ? ref.func_args.size() : named - ref.arg_names.begin());
+}
+
+detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
+  detail::FileScanOptions options;
+  for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
+    const auto& [name, pos] = ref.arg_names[i];
+    if (detail::FoldAscii(name) != "binary_as_string") Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string");
+    if (i > first) Fail(pos, "read_parquet gets 'binary_as_string' twice");
+    const auto& value = ref.func_args[i];
+    if (value.kind != ExprKind::Boolean) Fail(value.pos, "binary_as_string is TRUE or FALSE");
+    options.binary_as_string = value.flag;
+  }
+  return options;
+}
+
 std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& ref, std::string_view format) {
   const std::string fn = "read_" + std::string(format);
   std::vector<std::string> raw;
-  if (ref.func_args.size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
+  if (PathArguments(ref).size() != 1) Fail(ref.pos, fn + " requires 1 path or list of paths argument");
   bool unbound = false;
   auto extract_one = [&](const ExprAst& elem, const std::string& err_msg) {
     if (elem.kind == ExprKind::String) {
@@ -1880,10 +1899,11 @@ void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref) {
   if (!is(ref.schema, own.default_schema()) || !is(ref.catalog, own.default_catalog())) FailUnknownTableFunction(st, ref);
 }
 
-// Only functions of the host have names for their arguments. No other call may ignore one.
+// Only functions of the host have names for their arguments, and read_parquet for its options. No other call may ignore one.
 void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   if (ref.arg_names.empty()) return;
   const auto fn = detail::FoldAscii(ref.name);
+  if (fn == "read_parquet") return (void)OptionsOf(ref);
   if (fn != "range" && fn != "generate_series" && fn != "unnest" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
     FailUnknownTableFunction(st, ref);
   Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
@@ -1936,7 +1956,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
-      Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
+      Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format), OptionsOf(ref));
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases, UnreadOf(q).get());
@@ -5883,7 +5903,7 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       }
       RefuseArgumentNames(st, ref);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
-        for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+        for (const auto& arg : PathArguments(ref)) RecordParquetParamExpr(st, arg);
       } else if (IsUnnest(ref)) {
         for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg);
       } else {
