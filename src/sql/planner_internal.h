@@ -64,9 +64,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
-  // For a column of a file whose type Quixote does not have: the error for a query that needs it. A name stands for it
+  // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
-  std::shared_ptr<const std::string> unreadable;
+  std::shared_ptr<const detail::UnreadColumn> unreadable;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It

@@ -179,7 +179,7 @@ inline std::atomic<bool> host_files_seen{false};
 // A column of a file that Quixote cannot read. It is not in the schema of the scan.
 struct UnreadColumn {
   size_t place;           // Among all columns of the file.
-  std::string name, why;  // `why` is a sentence for an error.
+  std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
   bool operator==(const UnreadColumn&) const = default;
 };

@@ -456,7 +456,7 @@ void AColumnThatCannotBeRead() {
 
   detail::UnreadColumns unread;
   const auto source = ImportReadable(&stream, unread);
-  const detail::UnreadColumns expected{{1, "b", why, false}};
+  const detail::UnreadColumns expected{{1, "b", "duration('s')", why, false}};
   CHECK(unread == expected && source->schema() == (Schema{{schema.fields[0], schema.fields[2]}, {}}));
   // Places in the schema of the source mean the right columns of the stream.
   const auto turned = SelectColumns(source, std::array<size_t, 2>{1, 0});

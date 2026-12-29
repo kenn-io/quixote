@@ -15,6 +15,7 @@
 #include "expression.h"
 #include "plan_work.h"
 #include "query.h"
+#include "scan.h"
 #include "stack_guard.h"
 
 namespace quixote::sancho {
@@ -192,7 +193,7 @@ class Planner {
       if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
-      if (at->unreadable) Refuse(column.place, *at->unreadable, {}, ErrorCode::NotImplemented);
+      if (at->unreadable) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
       if (!Fits(at->type, column, shown))
         Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;

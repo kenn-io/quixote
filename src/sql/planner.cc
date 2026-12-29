@@ -234,7 +234,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
       proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
       const std::string disp = i < named ? (*override_names)[i] : column.name;
       out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
-      out_cols.back().unreadable = std::make_shared<const std::string>(column.why);
+      out_cols.back().unreadable = {unread, &column};
       continue;
     }
     const auto& f = sc.fields[i - other];
@@ -246,7 +246,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 }
 
 void RequireReadable(const ColumnRef& column, Position pos) {
-  if (column.unreadable) Fail(pos, *column.unreadable, ErrorCode::NotImplemented);
+  if (column.unreadable) Fail(pos, column.unreadable->why, ErrorCode::NotImplemented);
 }
 
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
@@ -2148,7 +2148,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.alias = it.replace[i];
         }
         if (c.unreadable && expanded.expr.physical == c.physical)
-          Fail(it.expr.pos, *c.unreadable + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
+          Fail(it.expr.pos, c.unreadable->why + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
         // Stop while expanding, not after the whole list is built, so a star over a wide input or
         // stars multiplied through nested views cannot allocate an unbounded SELECT list. Each level's
         // output feeds the next as input, so capping every expansion bounds the whole chain.
@@ -4856,7 +4856,7 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
       if (f.name == c.physical) nullable = f.nullable;
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
-    rows.push_back({c.name, c.unreadable ? "cannot be read" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
+    rows.push_back({c.name, c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
   }
   return MakeUtf8Table({"column_name", "column_type", "null", "key"}, std::move(rows));
 }

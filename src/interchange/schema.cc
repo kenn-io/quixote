@@ -242,8 +242,9 @@ Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
       result.fields.push_back(ReadColumn(column));
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::NotImplemented) throw;
-      const auto type = column->n_children ? " of type " + TypeName(column) : "";
-      others.push_back({static_cast<size_t>(i), name, "cannot read the Arrow column '" + name + "'" + type + ": " + error.what(), !std::strcmp(column->format, "+s")});
+      auto type = TypeName(column);
+      auto why = "cannot read the Arrow column '" + name + "'" + (column->n_children ? " of type " + type : "") + ": " + error.what();
+      others.push_back({static_cast<size_t>(i), name, std::move(type), std::move(why), !std::strcmp(column->format, "+s")});
     }
   }
   if (!others.empty() && (!unread || result.fields.empty())) throw EngineError(ErrorCode::NotImplemented, others.front().why);
