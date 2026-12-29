@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -93,7 +94,7 @@ class State final : public ScanState {
   ScanResult Next(QueryState& query, size_t index, uint64_t max_rows, ScanWork& work) override {
     auto& c = *contexts_[index];
     if (first_.empty() && later_.empty()) return Count(max_rows);
-    std::call_once(opened_, [&] { Open(); });
+    if (!ready_.load(std::memory_order_acquire)) OpenOnce();
     while (c.begin == c.rows) {
       c.Drop();
       if (query.IsTerminal()) return {ScanStatus::Yield, {}, 0, 0};
@@ -174,6 +175,19 @@ class State final : public ScanState {
     }
   };
 
+  // One context asks the application, and the others wait for it. If that fails, it fails for all of them. Not with
+  // std::call_once, which can leave the others waiting for good after an exception.
+  void OpenOnce() {
+    std::lock_guard lock(open_mutex_);
+    if (open_error_) std::rethrow_exception(open_error_);
+    if (ready_.load(std::memory_order_relaxed)) return;
+    try {
+      Open();
+    } catch (...) {
+      open_error_ = std::current_exception();
+      throw;
+    }
+  }
   void Open() {
     auto all = first_;
     all.insert(all.end(), later_.begin(), later_.end());
@@ -234,7 +248,8 @@ class State final : public ScanState {
   std::vector<size_t> first_, later_;  // Columns of the table: those that are read at once, and the others.
   std::vector<size_t> filters_;        // Where they are in `first_`.
   std::vector<Output> outputs_;
-  std::once_flag opened_;
+  std::mutex open_mutex_;
+  std::exception_ptr open_error_;
   std::atomic<bool> ready_{false};
   std::shared_ptr<const ForeignBatches> batches_;
   std::optional<Selected> first_columns_, later_columns_;

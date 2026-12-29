@@ -13,6 +13,7 @@
 #include "quixote/interchange.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "sql/cardinality.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -116,11 +117,131 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   CHECK(error(sum()).find("another number of rows") != std::string::npos);
   host.wrong_rows = 0;
   host.fails = true;
-  CHECK(error(sum()) == "the host has no table");
+  for (int run = 0; run < 50; ++run) {
+    const auto before = host.opened.load();
+    CHECK(error(sum()) == "the host has no table");
+    CHECK(host.opened == before + 1);  // No other thread asks again.
+  }
   host.fails = false;
   CHECK(error(sum()).empty());
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
+}
+// Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
+struct Damaged {
+  static constexpr int32_t kRows = 1000, kBad = 700;
+  enum class Kind { FarOffset, NegativeOffset, FallingOffset, FarIndex, NegativeIndex, FarView, LongView };
+
+  explicit Damaged(Kind kind) : dictionary(kind == Kind::FarIndex || kind == Kind::NegativeIndex), view(kind == Kind::FarView || kind == Kind::LongView) {
+    for (int32_t i = 0; i < kRows; ++i) {
+      ids.push_back(i);
+      offsets.push_back(i * 2);
+      indexes.push_back(static_cast<int8_t>(i % 2));
+      views.insert(views.end(), {14, 0, 0, (i % 50) * 14});  // The length, four bytes of the text, a buffer and a place in it.
+    }
+    offsets.push_back(kRows * 2);
+    text.assign(kRows * 2, 'x');
+    switch (kind) {
+      case Kind::FarOffset: offsets[kBad] = 1 << 30; break;
+      case Kind::NegativeOffset: offsets[kBad] = -(1 << 30); break;
+      case Kind::FallingOffset: offsets[kBad] = 3; break;
+      case Kind::FarIndex: indexes[kBad] = 100; break;
+      case Kind::NegativeIndex: indexes[kBad] = -100; break;
+      case Kind::FarView: views[kBad * 4 + 2] = 1000; break;
+      case Kind::LongView: views[kBad * 4] = 1 << 30; break;
+    }
+  }
+  std::shared_ptr<const interop::TableInMemory> Table() {
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"t", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [this](std::span<const size_t> columns) { return Batches(columns); };
+    table->look = [this](std::span<const size_t> columns, uint64_t, uint64_t) { return Batches(columns); };
+    return table;
+  }
+
+ private:
+  static void Drop(ArrowArray* array) { array->release = nullptr; }
+  static void DropSchema(ArrowSchema* schema) { schema->release = nullptr; }
+  std::shared_ptr<const interop::ForeignBatches> Batches(std::span<const size_t> columns) {
+    auto out = std::make_shared<interop::ForeignBatches>();
+    out->places = {columns.begin(), columns.end()};
+    out->schema.value = root_schema;
+    out->arrays.push_back(root);
+    return out;
+  }
+
+  bool dictionary, view;
+  std::vector<int64_t> ids;
+  std::vector<int32_t> offsets, views;
+  std::vector<int8_t> indexes;
+  std::vector<char> text;
+  std::vector<int32_t> word_offsets{0, 1, 2};
+  int64_t text_size = kRows * 2;
+  const void* id_buffers[2] = {nullptr, nullptr};
+  const void* text_buffers[4] = {};
+  const void* word_buffers[3] = {};
+  const void* root_buffers[1] = {nullptr};
+  ArrowSchema word_schema{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema id_schema{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema text_schema{"u", "t", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema* fields[2] = {&id_schema, &text_schema};
+  ArrowSchema root_schema{"+s", "", nullptr, 0, 2, fields, nullptr, DropSchema, nullptr};
+  ArrowArray words{2, 0, 0, 3, 0, word_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray id_array{kRows, 0, 0, 2, 0, id_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray text_array{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray* children[2] = {&id_array, &text_array};
+  ArrowArray root{kRows, 0, 0, 1, 2, root_buffers, children, nullptr, Drop, nullptr};
+
+ public:
+  void Bind() {
+    id_buffers[1] = ids.data();
+    word_buffers[1] = word_offsets.data();
+    word_buffers[2] = text.data();
+    if (dictionary) {
+      text_schema.format = "c";
+      text_schema.dictionary = &word_schema;
+      text_array.dictionary = &words;
+      text_array.n_buffers = 2;
+      text_buffers[1] = indexes.data();
+    } else if (view) {
+      text_schema.format = "vu";
+      text_array.n_buffers = 4;
+      text_buffers[1] = views.data();
+      text_buffers[2] = text.data();
+      text_buffers[3] = &text_size;
+    } else {
+      text_buffers[1] = offsets.data();
+      text_buffers[2] = text.data();
+    }
+  }
+};
+
+void DamageInDroppedRows(const std::shared_ptr<Runtime>& runtime) {
+  using Kind = Damaged::Kind;
+  Session session(runtime, 256 << 20);
+  const auto old = sql::RowsWorthALook().exchange(1);  // The planner looks at the rows of these small tables too.
+  for (const auto kind : {Kind::FarOffset, Kind::NegativeOffset, Kind::FallingOffset, Kind::FarIndex, Kind::NegativeIndex, Kind::FarView, Kind::LongView}) {
+    Damaged host(kind);
+    host.Bind();
+    session.RegisterQuery("t", interop::ScanTable(session, host.Table()));
+    const auto invalid = [&](const char* sql) {
+      try {
+        (void)session.Sql(sql).Collect();
+      } catch (const EngineError& e) {
+        return e.code() == ErrorCode::Invalid;
+      }
+      return false;
+    };
+    // Other rows of the batch pass, so its texts are read, and all of them are checked first.
+    CHECK(invalid("SELECT max(t) FROM t WHERE id <> 700"));
+    CHECK(invalid("SELECT count(*) FROM t WHERE t = 'xx'"));
+    CHECK(invalid("SELECT count(*) FROM t a JOIN t b ON a.id = b.id WHERE b.t = 'xx' AND a.id <> 700"));
+    // No row passes, or nobody asks for the texts.
+    CHECK(session.Sql("SELECT t FROM t WHERE id < 0").Collect().num_rows() == 0);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM t WHERE id <> 700").Collect()) == Damaged::kRows - 1);
+  }
+  sql::RowsWorthALook() = old;
 }
 }  // namespace
 
@@ -129,6 +250,7 @@ int main() {
   try {
     RUN(ManyThreads(runtime));
     RUN(Failures(runtime));
+    RUN(DamageInDroppedRows(runtime));
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
