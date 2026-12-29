@@ -35,9 +35,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
       valid_(resource),
       accumulators_(resource),
       hashes_(resource),
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource), ranges_(resource), intern_cache_(resource), sampled_(resource), append_text_(resource), text_added_(resource),
-#endif
       decimal_indices_(resource),
       decimal_sums_(resource) {
   const auto& aggregates = plan.values;
@@ -50,102 +48,6 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
   }
 }
 
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-void GroupState::Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-                     std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
-  if (hashes.empty()) return;
-  if (!lookup_) lookup_.emplace(resource_);
-  for (std::size_t begin = 0; begin < hashes.size();) {
-    const auto count = std::min<std::size_t>(SwissTable::kMiniBatchLength, hashes.size() - begin);
-    MapMinibatch(keys.subspan(begin * key_count_, count * key_count_),
-                 valid.subspan(begin * key_count_, count * key_count_),
-                 hashes.subspan(begin, count), ids.subspan(begin, count));
-    begin += count;
-  }
-}
-
-void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-                              std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
-  struct Input {
-    GroupState& groups;
-    std::span<const int64_t> keys;
-    std::span<const uint8_t> valid;
-    std::span<const uint32_t> hashes;
-  } input{*this, keys, valid, hashes};
-  static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
-      const uint32_t* ids, uint32_t* mismatches, uint16_t* output, void* context) {
-    const auto& in = *static_cast<const Input*>(context);
-    const auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    const auto* stored_keys = groups.keys_.data();
-    const auto* stored_valid = groups.valid_.data();
-    const auto* keys = in.keys.data();
-    const auto* valid = in.valid.data();
-    uint32_t out = 0;
-    auto compare = [&]<bool Selected>(auto matches) {
-      for (int i = 0; i < count; ++i) {
-        const auto row = Selected ? selected[i] : i;
-        if (!matches(row, ids[row])) output[out++] = row;
-      }
-    };
-    auto compare_rows = [&](auto matches) {
-      if (selected) compare.template operator()<true>(matches);
-      else compare.template operator()<false>(matches);
-    };
-    if (width == 1) {
-      compare_rows([&](int row, uint32_t id) {
-        return stored_keys[id] == keys[row] && stored_valid[id] == valid[row];
-      });
-    } else {
-      compare_rows([&](int row, uint32_t id) {
-        const auto key = keys + row * width;
-        const auto validity = valid + row * width;
-        const auto offset = id * width;
-        return std::equal(key, key + width, stored_keys + offset) &&
-               std::equal(validity, validity + width, stored_valid + offset);
-      });
-    }
-    *mismatches = out;
-  };
-  static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
-    if (!count) return;
-    const auto& in = *static_cast<const Input*>(context);
-    auto& groups = in.groups;
-    const auto width = groups.key_count_;
-    for (int i = 0; i < count; ++i) {
-      const auto row = selected[i];
-      const auto key = in.keys.subspan(row * width, width);
-      const auto valid = in.valid.subspan(row * width, width);
-      groups.keys_.insert(groups.keys_.end(), key.begin(), key.end());
-      groups.valid_.insert(groups.valid_.end(), valid.begin(), valid.end());
-      groups.hashes_.push_back(in.hashes[row]);
-    }
-    const auto size = groups.hashes_.size();
-    groups.accumulators_.resize(CheckedSize(size, groups.aggregate_count_));
-    if (groups.decimal_count_)
-      groups.decimal_sums_.resize(CheckedSize(size, groups.decimal_count_));
-  };
-
-  std::array<uint8_t, SwissTable::kMiniBatchLength / 8> matches;
-  std::array<uint8_t, SwissTable::kMiniBatchLength> slots;
-  auto& table = lookup_->table;
-  auto& temp = lookup_->temp;
-  const auto count = static_cast<int>(hashes.size());
-  std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
-  int num_missing;
-  if (key_count_ == 1) {
-    num_missing = table.find_one_batch(count, hashes.data(), keys.data(), valid.data(),
-        keys_.data(), valid_.data(), slots.data(), ids.data(), missing.data());
-  } else {
-    table.early_filter(count, hashes.data(), matches.data(), slots.data());
-    table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
-    swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
-  }
-  if (!num_missing) return;
-  table.map_new_keys(num_missing, missing.data(), hashes.data(), slots.data(), ids.data(), &temp, equal, append,
-                     &input);
-}
-#else
 namespace {
 // Leave the suffix a full 32-bit lane. The preceding fields are often
 // dictionary IDs or small integer categories. The general merge handles
@@ -394,6 +296,7 @@ void GroupState::StartDense(size_t words, bool blocks) {
   }
   if (keys_.empty()) return;
   AddToDense(*this);
+  scratch.small_keys.Forget();
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);
@@ -1467,7 +1370,6 @@ uint32_t GroupState::Append(std::span<const int64_t> key, std::span<const uint8_
   hashes_.push_back(hash);
   return id;
 }
-#endif
 
 // Decimal SUM and AVG keep exactly the same wide sum and non-null count.
 bool GroupState::ReuseDecimalColumn(const BoundPlan& accumulating, size_t aggregate) {
@@ -1594,7 +1496,6 @@ uint32_t GroupState::PartitionHash(std::span<const int64_t> keys, std::span<cons
 
 void GroupState::SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uint32_t>& hashes) const {
   for (size_t i = 0; i < size(); i += step) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (i >= hashes_.size()) {
       std::array<int64_t, 4> keys;
       std::array<uint8_t, 4> valid;
@@ -1603,7 +1504,6 @@ void GroupState::SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uin
       hashes.push_back(PartitionHash(std::span(keys).first(prefix), std::span(valid).first(prefix)));
       continue;
     }
-#endif
     hashes.push_back(PartitionHash(Key(i).first(prefix), Valid(i).first(prefix)));
   }
 }
@@ -1651,7 +1551,6 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
         bucket.push_back(static_cast<uint32_t>(++i));
     }
   }
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (begin + count > hashes_.size()) {
     const PackedLayout layout(key_count_);
     const unsigned suffix = prefix ? layout.shifts[prefix - 1] : 0;
@@ -1679,18 +1578,14 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       while (i < begin + count && (packed_rows_[i - hashes_.size()] >> suffix) == (word >> suffix));
     }
   }
-#endif
 }
 
 void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count,
                        std::span<const uint32_t> selected) {
   if (!count) return;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   MaterializeDistinct();
-#endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return InternedGroupKey(key->type); });
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Probe several incoming numeric groups together. A payload ID remains
   // valid if an insertion grows the slot array before the tile is consumed.
   if (key_count_ == 1 && !remap && count >= 64 && other.hashes_.size() == other.size()) {
@@ -1714,7 +1609,6 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     }
     return;
   }
-#endif
   // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
   // Cache the translation only for this source and destination.
   std::array<int64_t, 256> translated;
@@ -1731,52 +1625,10 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
           key[c] = mapped;
         }
       }
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto part = HashNumericGroupKey(key[c], valid[c]);
-      hash = c == 0 ? part : CombineGroupHashes(hash, part);
-#else
       hash = HashGroupKey(hash, key[c], valid[c]);
-#endif
     }
     return hash;
   };
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  scratch.ids.resize(count);
-  for (std::size_t offset = 0; offset < count;) {
-    const auto n = std::min<std::size_t>(SwissTable::kMiniBatchLength, count - offset);
-    const auto first = begin + offset;
-    auto valid = std::span(other.valid_).subspan(first * key_count_, n * key_count_);
-    auto keys = std::span(other.keys_).subspan(first * key_count_, n * key_count_);
-    auto hashes = std::span(other.hashes_).subspan(first, n);
-    if (!selected.empty()) {
-      scratch.keys.resize(n * key_count_);
-      scratch.valid.resize(n * key_count_);
-      scratch.hashes.resize(n);
-      for (size_t r = 0; r < n; ++r) {
-        const auto id = selected[offset + r];
-        std::ranges::copy(other.Key(id), scratch.keys.begin() + r * key_count_);
-        std::ranges::copy(other.Valid(id), scratch.valid.begin() + r * key_count_);
-        scratch.hashes[r] = other.hashes_[id];
-      }
-      keys = scratch.keys;
-      valid = scratch.valid;
-      hashes = scratch.hashes;
-    }
-    if (remap) {
-      if (selected.empty()) scratch.keys.assign(keys.begin(), keys.end());
-      scratch.hashes.resize(n);
-      for (std::size_t r = 0; r < n; ++r) {
-        scratch.hashes[r] = remap_strings(std::span(scratch.keys).subspan(r * key_count_, key_count_),
-                            valid.subspan(r * key_count_, key_count_));
-      }
-      keys = scratch.keys;
-      hashes = scratch.hashes;
-    }
-    Map(keys, valid, hashes, std::span(scratch.ids).subspan(offset, n));
-    offset += n;
-  }
-#endif
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Starts the loads that interning the string keys of a later row will wait
   // for: first the source pool's entries, then, once those have arrived, the
   // strings' bytes and their slots in this pool.
@@ -1793,12 +1645,8 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       else strings.PrefetchIntern(other.strings, static_cast<size_t>(key[c]));
     }
   };
-#endif
   for (std::size_t row = 0; row < count; ++row) {
     const size_t i = selected.empty() ? begin + row : selected[row];
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    const auto id = scratch.ids[row];
-#else
     if (remap) {
       prefetch(row + kEntriesAhead, true);
       prefetch(row + kStringsAhead, false);
@@ -1826,7 +1674,6 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       }
     }
     const auto id = FindOrInsert(key, valid, hash);
-#endif
     MergeRow(id, other, i);
   }
 }
@@ -1847,18 +1694,12 @@ void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> ro
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key[c] = strings.Intern(other.strings, static_cast<size_t>(key[c]));
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto part = HashNumericGroupKey(key[c], valid[c]);
-      hash = c == 0 ? part : CombineGroupHashes(hash, part);
-#else
       hash = HashGroupKey(hash, key[c], valid[c]);
-#endif
     }
     ids[r] = FindOrInsert(key, valid, hash);
   }
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
 // A string append can copy both operands. A group crossing another boundary also
 // carries the bytes it received at the last one. Account for all of them before
@@ -1946,10 +1787,8 @@ bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint6
   std::erase_if(slices, [](const auto& slice) { return slice.begin == slice.end; });
   return true;
 }
-#endif
 
 void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_ && other.compact_sums_) {
     auto& target = accumulators_[id];
     if (other.accumulators_[i].count > UINT64_MAX - target.count)
@@ -1970,7 +1809,6 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
     Decimal(id, 0).Add(other.OrderedSum(i));
     return;
   }
-#endif
   for (std::size_t c = 0; c < aggregate_count_; ++c) {
     auto& target = accumulators_[std::size_t(id) * aggregate_count_ + c];
     const auto& source = other.accumulators_[i * aggregate_count_ + c];
@@ -2079,9 +1917,7 @@ bool PutShortPartial(Record& record, const GroupState& group, size_t row, std::s
     out.Put(static_cast<uint32_t>(acc.count));
     if (expr.op == Op::Count || expr.op == Op::CountRows) continue;
     bool wide = WideAggregate(expr);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (group.compact_sums()) wide = false;
-#endif
     if (wide) {
       const auto& sum = group.Decimal(row, c);
       const auto value = static_cast<int32_t>(sum.low);
@@ -2114,14 +1950,12 @@ void PutPartial(Record& record, const GroupState& group, size_t row, bool try_sh
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count)
       record.PutText(group.aggregate_storage.strings[acc.sum]);
     if (WideAggregate(expr)) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       if (group.compact_sums()) {
         DecimalSum sum;
         sum.Add(group.OrderedSum(row));
         record.Put(sum);
         continue;
       }
-#endif
       record.Put(group.Decimal(row, c));
     }
   }
@@ -2327,17 +2161,13 @@ const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
 }
 
 size_t GroupState::SpillExtent() const {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!distinct_bits_.empty()) return distinct_bits_.size() * 64;
-#endif
   return size();
 }
 
 Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   CountReader reader(*this);
-#endif
   const auto short_bytes = ShortPartialBytes(plan);
   const auto width = frame_schema.fields.front().type.offset_width();
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
@@ -2347,7 +2177,6 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     Accumulator dense;
     std::array<int64_t, 4> decoded;
     std::array<uint8_t, 4> presence;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (!distinct_bits_.empty()) {
       if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
       decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
@@ -2362,7 +2191,6 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       keys = k;
       valid = v;
     } else
-#endif
     {
       keys = Key(row);
       valid = Valid(row);
@@ -2418,7 +2246,6 @@ size_t GroupState::EncodePartial(size_t row, std::byte* destination, uint8_t wid
   std::span<const uint8_t> valid;
   std::array<int64_t, 4> decoded;
   std::array<uint8_t, 4> presence;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_) {
     keys = Key(row);
   } else if (!partition_indexed_ && row >= hashes_.size()) {
@@ -2428,7 +2255,6 @@ size_t GroupState::EncodePartial(size_t row, std::byte* destination, uint8_t wid
     keys = k;
     valid = v;
   } else
-#endif
   {
     keys = Key(row);
     valid = Valid(row);
@@ -2494,7 +2320,6 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
   std::array<uint8_t, 4> presence;
   std::span<const int64_t> key;
   std::span<const uint8_t> valid;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!partition_indexed_ && !compact_sums_ && id >= hashes_.size()) {
     auto k = std::span(decoded).first(key_count_);
     auto v = std::span(presence).first(key_count_);
@@ -2502,7 +2327,6 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     key = k;
     valid = v;
   } else
-#endif
   {
     key = Key(id);
     valid = Valid(id);
@@ -2524,9 +2348,7 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
                                   std::span<const int64_t> keys, std::span<const uint8_t> valid,
                                   std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
   if (hashes.empty()) return;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   partition_indexed_ = true;
-#endif
   struct Input {
     GroupState& groups;
     KeyRows rows;
@@ -2534,6 +2356,16 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
   static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected,
       const uint32_t* gids, uint32_t* mismatches, uint16_t* output, void* context) {
     const auto& [groups, rows] = *static_cast<const Input*>(context);
+    // The table has identified the candidate groups. For a large key
+    // array, start their scattered loads together before comparing rows.
+    constexpr size_t kLargeKeyBytes = 128 << 10;
+    if (count >= 32 && groups.key_count_ > 1 && groups.keys_.size() >= kLargeKeyBytes / sizeof(int64_t)) {
+      for (int i = 0; i < count; ++i) {
+        const auto offset = groups.key_count_ * gids[selected ? selected[i] : i];
+        __builtin_prefetch(groups.keys_.data() + offset);
+        __builtin_prefetch(groups.valid_.data() + offset);
+      }
+    }
     *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
   };
   static const SwissTable::AppendImpl append = [](int count, const uint16_t* selected, void* context) {
@@ -2648,7 +2480,6 @@ void GroupState::MergePartialsWithSwiss(const Batch& batch, SwissTable& table,
   }
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 void GroupState::MergePartialsTextKey(const Batch& batch, uint32_t& null_group) {
   const auto single_bytes = SingleRowBytes(plan);
   const auto short_bytes = ShortPartialBytes(plan);
@@ -2671,7 +2502,6 @@ void GroupState::MergePartialsTextKey(const Batch& batch, uint32_t& null_group) 
     MergePartialPayload(id, record, width, single_bytes, short_bytes, full);
   }
 }
-#endif
 
 void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& buckets) {
   std::pmr::string seeded(buckets.get_allocator().resource());
@@ -2698,16 +2528,12 @@ void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
       std::ranges::any_of(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); })) return;
   const size_t row_bytes = key_count_ * (sizeof(int64_t) + sizeof(uint8_t)) +
       aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   const auto slots = std::bit_ceil(rows * 2);  // Grow keeps the table at most half full.
   if (slots > bytes / sizeof(uint32_t)) return;
   bytes -= slots * sizeof(uint32_t);
   if (rows > bytes / (row_bytes + sizeof(GroupHash))) return;
   slots_.resize(slots);
   hashes_.reserve(rows);
-#else
-  if (rows > bytes / row_bytes) return;
-#endif
   keys_.reserve(rows * key_count_);
   valid_.reserve(rows * key_count_);
   accumulators_.reserve(rows * aggregate_count_);
@@ -2767,27 +2593,17 @@ void GroupState::MergePartials(const Batch& batch) {
       int64_t value = 0;
       if (present && InternedGroupKey(plan.keys[c]->type)) {
         if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        value = strings.Intern(TakeText(key, width));
-#else
         value = InternKey(TakeText(key, width));
-#endif
       } else if (tag == 1) value = Take<int32_t>(key);
       else if (tag == 2) value = Take<int64_t>(key);
       else if (present) throw EngineError(ErrorCode::IO, "invalid grouped spill integer tag");
       keys[c] = value;
       valid[c] = present;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto part = HashNumericGroupKey(value, present);
-      hash = c ? CombineGroupHashes(hash, part) : part;
-#else
       hash = HashGroupKey(hash, value, present);
-#endif
     }
     if (!key.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
     return record;
   };
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Prefetch the initial probes together. They are hints only: collisions,
   // duplicate keys in this tile and table growth still use the current slots.
   if (short_bytes && key_count_ <= 2 && !slots_.empty() &&
@@ -2818,18 +2634,12 @@ void GroupState::MergePartials(const Batch& batch) {
     }
     return;
   }
-#endif
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
   for (size_t r = 0; r < batch.num_rows(); ++r) {
     GroupHash hash;
     auto record = decode(r, scratch.keys, scratch.valid, hash);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    uint32_t id;
-    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
-#else
     const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
-#endif
     MergePartialPayload(id, record, width, single_bytes, short_bytes, full);
   }
 }
@@ -2842,13 +2652,11 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
   if (counts.empty()) return;
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Match MapFixedKeys's 32-bit hash function whenever MapFixedKeys owns this table's hashes_.
   const bool fixed_int_hash = key_count_ <= 2 && std::ranges::all_of(plan.keys, [](const auto& key) {
     return key->op == Op::Column &&
            (key->type == Type::Int32 || key->type == Type::Int64 || key->type == Type::Date32);
   });
-#endif
   end = std::min(end, counts.size());
   for (size_t r = begin; r < end; ++r) {
     const size_t base = r * key_count_;
@@ -2859,28 +2667,15 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
       if (present) {
         if (InternedGroupKey(plan.keys[c]->type)) {
           const auto sv = summary.strings.Get(keys[base + c]);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-          value = strings.Intern(sv);
-#else
           value = InternKey(sv);
-#endif
         } else {
           value = keys[base + c];
         }
       }
       scratch.keys[c] = value;
       scratch.valid[c] = present;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto part = HashNumericGroupKey(value, present);
-      hash = c ? CombineGroupHashes(hash, part) : part;
-#else
       if (!fixed_int_hash) hash = HashGroupKey(hash, value, present);
-#endif
     }
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    uint32_t id = 0;
-    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
-#else
     if (fixed_int_hash) {
       const uint32_t h0 = HashNumericGroupKey(scratch.keys[0], scratch.valid[0] != 0);
       if (key_count_ == 2) {
@@ -2891,7 +2686,6 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
       }
     }
     const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
-#endif
     for (size_t j = 0; j < reductions.size(); ++j) {
       const auto& reduction = *reductions[j].reduction;
       const size_t slot = reductions[j].slot;
@@ -3068,35 +2862,28 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
 void GroupState::DropLookup() {
   top_cursor_ = 0;
   top_output_ = SIZE_MAX;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  lookup_.reset();
-  std::pmr::vector<GroupHash>(resource_).swap(hashes_);
-#else
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
   unindexed_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
   std::pmr::vector<KeyRange>(resource_).swap(ranges_);
   std::pmr::vector<InternEntry>(resource_).swap(intern_cache_);
-#endif
   scratch = GroupScratch(resource_);
 }
 
 void GroupState::Reset() {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   appending_ = appended_ = false;
   std::pmr::vector<uint8_t>(resource_).swap(sampled_);
   std::ranges::fill(append_text_, 0);
   std::ranges::fill(text_added_, 0);
   sample_runs_ = window_runs_ = 0;
-#endif
   strings = StringPool(resource_, resource_);
   aggregate_storage = AggregateStorage(resource_);
   kept_strings = KeptStrings(resource_);
+  scratch.small_keys.Forget();
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);
   std::pmr::vector<DecimalSum>(resource_).swap(decimal_sums_);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
   std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
@@ -3105,7 +2892,6 @@ void GroupState::Reset() {
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
   partition_indexed_ = false;
-#endif
   DropLookup();
 }
 
@@ -3149,17 +2935,13 @@ std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budge
   size_t matches = 0;
   const auto type = group.plan.values[0]->type;
   bool compact = false;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   compact = group.compact_sums();
-#endif
   bool dense = false;
   for (size_t id = begin; id < begin + count; ++id) {
     if (!group.accumulators()[id].count) continue;
     Int128 value;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (compact) value = group.OrderedSum(id);
     else
-#endif
     if (!group.Decimal(id, 0).Get(type, value))
       throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
     if (!Accepts(value)) continue;
@@ -3185,12 +2967,10 @@ std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budge
   }
   for (size_t i = 0; i < matches; ++i) {
     const auto id = dense ? begin + i : selected[i];
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (dense) {
       const Int128 value = group.OrderedSum(id);
       std::memcpy(totals.data() + i * sizeof(value), &value, sizeof(value));
     }
-#endif
     const auto key = group.Key(id).front();
     if (width == 8) std::memcpy(keys.data() + i * 8, &key, 8);
     else {

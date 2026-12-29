@@ -40,7 +40,7 @@ bool HasColumns(const BatchSource& source);
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns);
 void WriteArray(const Batch& batch, ArrowArray* out);
 // String/binary views, fixed-size binary, float16 and dictionary columns import as
-// utf8, binary, float32 and the dictionary's value type (normalize.cc).
+// utf8, binary, float32 and the dictionary's value type, and fixed-size lists as lists (normalize.cc).
 bool NeedsNormalize(const ArrowSchema* schema);
 void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out);
 // Bounds on one NormalizeArray call: bytes of converted storage it may allocate, and

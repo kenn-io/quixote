@@ -465,15 +465,17 @@ void FailsAtTheZero(Session& session, const std::string& sql) {
   throw std::runtime_error("no error: " + sql);
 }
 
-// The last row group has the zero, and none of the first rows.
+// The last row group has the zero, and none of the first rows. The error counts if the order or the condition needs the value.
 void AnErrorInARowThatLoses() {
   Folder folder;
   Session session(MakeTestRuntime({1, 1, 1 << 30}));
   WriteParquet(session.Sql("SELECT range AS k, lpad(range::VARCHAR, 5, '0') AS s, CASE WHEN range = 2047 THEN 0 ELSE 1 END AS d FROM range(2048)"), folder / "t.parquet",
                {.row_group_rows = 256, .page_rows = 64});
   session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
-  for (const std::string sql : {"SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2", "SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2", "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2"})
+  for (const std::string sql : {"SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2", "SELECT k, 100 % d AS m FROM t ORDER BY m, k LIMIT 2", "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2"})
     FailsAtTheZero(session, sql);
+  const auto result = session.Sql("SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2").Collect();
+  CHECK(Values(result) == (std::vector<Cell>{0, 1}) && Values(result, 1) == (std::vector<Cell>{0, 0}));
 }
 
 // A second pass fetches the other columns of the first rows, if it can leave out most pages.
@@ -517,7 +519,8 @@ void ASecondPassFetchesTheOtherColumns() {
       // A join has its own filter for the scan.
       {"SELECT t.k, t.txt, d FROM t JOIN (SELECT range * 10 AS k, range AS d FROM range(300)) AS dim ON t.k = dim.k ORDER BY t.k DESC LIMIT 10", 0, false}});
   // The row that loses divides by zero.
-  FailsAtTheZero(session, "SELECT k, 100 % p AS m FROM t ORDER BY k DESC LIMIT 5");
+  FailsAtTheZero(session, "SELECT k, 100 % p AS m FROM t ORDER BY m DESC LIMIT 5");
+  CHECK(Values(session.Sql("SELECT k, 100 % p AS m FROM t ORDER BY k DESC LIMIT 2").Collect(), 1) == (std::vector<Cell>{100, 100}));
 
   // The footer says how many pages there are, in the page index or in counts for each encoding.
   for (const uint32_t page : {50, 10'000})

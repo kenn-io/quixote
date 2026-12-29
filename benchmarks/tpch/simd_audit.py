@@ -97,9 +97,6 @@ NEON_INSN_RE = re.compile(
 # Every *_avx2.cc in src/ must have a paired ARM64 NEON implementation in src/.
 NEON_SOURCE_MARKERS = ("<arm_neon.h>", "__aarch64__")
 
-# Optional experimental AVX2 translation units not always compiled into quixote_core.
-OPTIONAL_AVX2_SOURCES = frozenset({"swiss_table_avx2.cc", "group_hash_avx2.cc"})
-
 CORE_ADD_LIBRARY_RE = re.compile(
     r"add_library\(\s*quixote_core\s+STATIC\s+([^)]+)\)",
     re.MULTILINE,
@@ -254,7 +251,6 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
         cache = build_dir / "CMakeCache.txt"
         options = cache.read_text() if cache.exists() else ""
         parquet = _cmake_option_enabled(options, "QUIXOTE_BUILD_PARQUET")
-        grouping = _cmake_option_enabled(options, "QUIXOTE_EXPERIMENTAL_ACERO_GROUPING")
         roots = [core_obj_dir]
         if parquet:
             roots.append(build_dir / "CMakeFiles" / "quixote_parquet.dir" / "src")
@@ -269,8 +265,6 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
 
         required_neon_objects: set[str] = set()
         for avx2_rel, neon_src in neon_pairs.items():
-            if avx2_rel in OPTIONAL_AVX2_SOURCES and not grouping:
-                continue
             if avx2_rel.startswith("parquet/") and not parquet:
                 continue
             if arch in ("x86_64", "amd64"):

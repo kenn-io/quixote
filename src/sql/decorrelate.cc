@@ -1156,6 +1156,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::Week:
     case Op::Quarter:
     case Op::Epoch:
+    case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strftime:
@@ -2687,6 +2688,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   };
 
   Expr raw_win = RowNumber();
+  std::optional<Expr> computed_default, has_row;  // Of lag and lead: a default that reads the row, and TRUE from the row that they read.
   Type result_type = Type::Int64;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
@@ -2805,7 +2807,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       } else if (!ContainsColumnRef(fb_node) && !val.type.is_nested()) {
         fallback = FoldConstant(st.session, std::move(fb.expr), val.type);
       } else {
-        fallback = std::move(fb.expr);
+        computed_default = std::move(fb.expr);
       }
     } else if (val.is_untyped_null) {
       if (expected_type) {
@@ -2820,6 +2822,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     const bool lag = (fn == "lag") == (offset >= 0);
     if (offset < 0) offset = NegateIntervalCount(offset, ast.args[1].pos);
     raw_win = lag ? val.expr.Lag(offset, fallback, ignore_nulls) : val.expr.Lead(offset, fallback, ignore_nulls);
+    if (!offset) computed_default.reset();  // A row always finds itself, also with a NULL that IGNORE NULLS would pass over.
+    if (computed_default) has_row = lag ? Lit(true).Lag(offset) : Lit(true).Lead(offset);
     result_type = val.type;
   } else if (reads_row) {
     const bool nth = fn == "nth_value";
@@ -2898,27 +2902,42 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }
 
-  std::string phys = st.FreshCol("__win");
-  Expr aliased = raw_win.Alias(phys);
-  Schema sc;
-  sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
-  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
-  if (group_env) {
-    for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
-  }
-  result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
-  st.whole_parts = whole;
-  ExprAst key = ast;
-  if (!defer_type) {
-    for (const auto& existing : windows) {
-      if (!existing.untyped_null && existing.result_type == result_type &&
-          AstStructurallyEqual(existing.key_ast, key)) {
-        return {Col(existing.physical), existing.result_type, false, nullptr};
+  // The column with the result of `raw`. A call that was written as `key` before has one already.
+  const auto add = [&](const Expr& raw, ExprAst key) -> BoundVal {
+    std::string phys = st.FreshCol("__win");
+    Expr aliased = raw.Alias(phys);
+    Schema sc;
+    sc.fields.reserve(cols.size() + (group_env ? group_env->aggs.size() : 0));
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    if (group_env) {
+      for (const auto& a : group_env->aggs) sc.fields.push_back({a.physical, a.result_type, !a.is_count, {}});
+    }
+    result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+    if (!defer_type) {
+      for (const auto& existing : windows) {
+        if (!existing.untyped_null && existing.result_type == result_type && AstStructurallyEqual(existing.key_ast, key))
+          return {Col(existing.physical), existing.result_type, false, nullptr};
       }
     }
+    windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
+    return {Col(phys), result_type, defer_type, nullptr, untyped_params};
+  };
+  st.whole_parts = whole;
+  if (!computed_default) return add(raw_win, ast);
+  // lag(x, n, y) is lag(x, n) where that row is there, and y of this row elsewhere. A window passes on a TRUE only from a row
+  // that is there. With IGNORE NULLS, it finds no NULL.
+  ExprAst key = ast;
+  key.args.pop_back();
+  auto value = add(raw_win, key);
+  auto found = value.expr;
+  if (!ignore_nulls) {
+    key.args.front() = {};
+    key.args.front().kind = ExprKind::Boolean;
+    key.args.front().flag = true;
+    found = add(*has_row, std::move(key)).expr;
   }
-  windows.push_back({std::move(key), phys, std::move(aliased), result_type, ast.window, defer_type, whole});
-  return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
+  value.expr = IfElse(found.IsNull(), std::move(*computed_default), std::move(value.expr));
+  return value;
 }
 
 // One end of a frame as a signed literal offset, or unbounded.
