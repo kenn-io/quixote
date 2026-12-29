@@ -3008,13 +3008,14 @@ void PartitionsCollectRowsForAPass() {
   const Schema schema{{{"k", Type::Utf8, false, {}}, {"n", Type::Int64, false, {}}}, {}}, numbers{{{"n", Type::Int64, false, {}}}, {}};
   constexpr size_t partitions = 4, chunk_rows = 64, batch_rows = 2000, rows = 10 * batch_rows;
   // The most rows that wait after a batch of new keys, which spread evenly.
-  const auto most = [&](const char* key, size_t group_bytes, size_t held_bytes, bool hand_over = false) {
+  const auto most = [&](const char* key, size_t group_bytes, size_t held_bytes, bool hand_over = false, bool input_ends = false) {
     const auto plan = BindGroupBy(BindInput(schema), {Col(key)}, {CountRows()});
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
     const auto held = MutableBuffer::Allocate(budget, held_bytes);
-    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 8 << 20, group_bytes);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, input_ends ? 64 << 10 : 8 << 20, group_bytes);
+    if (input_ends) radix.InputEnds();
     GroupContext own;
     const size_t padding = std::string_view(key) == "k" ? 200 : 0;
     size_t waiting = 0, groups = 0;
@@ -3049,6 +3050,13 @@ void PartitionsCollectRowsForAPass() {
   CHECK(most("n", 320, 40 << 20) <= few);  // and what is left here fewer still.
   CHECK(most("k", 64, 0) <= few);  // As many texts of 200 bytes fill 768 KiB.
   CHECK(most("n", 64, 0, true) <= few);  // Groups that a context handed over do not wait for more rows.
+  // Once nobody can begin to read more, all rows wait for the contexts that are done, even if the queues are full. But not
+  // if they need more than their share of the memory.
+  CHECK(most("n", 64, 0, false, true) == rows);
+  CHECK(most("k", 64, 0, false, true) == rows);
+  CHECK(most("n", 640, 0, false, true) < rows);
+  CHECK(most("k", 64, 40 << 20, false, true) < rows);
+  CHECK(most("n", 64, 0, true, true) < rows);
 }
 
 // One context at a time groups a partition's queued rows. A context that

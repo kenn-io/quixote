@@ -332,6 +332,8 @@ class RadixGroupState {
   const RadixGroupLayout& layout() const { return layout_; }
   size_t queued_bytes() const { return queued_bytes_.load(std::memory_order_relaxed); }
 
+  // No context can begin to read another part of the input. Some still read their last one, which can be a whole row group.
+  void InputEnds() { input_ends_.store(true, std::memory_order_relaxed); }
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
@@ -448,6 +450,7 @@ class RadixGroupState {
           drain_partials(r), drain_chunks(r) {}
   };
 
+  bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
   uint64_t FreeBytes() const;
   bool EnoughForAPass(size_t rows, size_t bytes) const;
   // The rows of a chunk with their text, without the room that is left in it.
@@ -498,7 +501,7 @@ class RadixGroupState {
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
   std::atomic<size_t> partial_bytes_{0};
-  std::atomic<bool> deferring_{false};
+  std::atomic<bool> deferring_{false}, input_ends_{false};
   size_t block_bytes_ = 0;
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.

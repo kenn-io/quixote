@@ -1388,6 +1388,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (!active_ && spillable && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
+            if (radix_) radix_->InputEnds();
             if (++finished_inputs_ == locals_.size()) eof_ = true;
           }
           if (eof_ && !active_) wake_all = true;
@@ -1745,6 +1746,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
             if (rows_wait) radix_->Defer();
+            if (finished_inputs_) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);
           }
         }
