@@ -5263,7 +5263,7 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
         if (!rows) continue;
         if (state->seen + rows > 1) {
           state->row.reset();
-          throw EngineError(ErrorCode::Invalid, "scalar subquery returned more than one row");
+          ThrowAt(plan->single_row_place, ErrorCode::Invalid, "scalar subquery returned more than one row");
         }
         state->seen = 1;
         const auto budget = query.budget();
@@ -6624,9 +6624,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   auto stops = output->may_stop;
   std::vector<bool> stage_order;
   std::vector<uint8_t> stage_stops;
-  // Only the rows of a scan, a table or a stream have places that mean something. Others come in any order. What
-  // several parts of the query share is kept in the order of its own input.
-  const bool has_places = input->scan || input->table || input->source || input->shared;
+  // Only the rows of a scan, a table or a stream have places that mean something, and those of a join that keeps an order.
+  // Others come in any order. What several parts of the query share is kept in the order of its own input.
+  const bool has_places = input->scan || input->table || input->source || input->shared || (input->join && input->join->KeepsLeftOrder());
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
@@ -6741,6 +6741,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
+    // Of a limit right above the join, which can have the choice of columns between them.
+    const bool chooses = plans.size() > 1 && IsProjection(*plans.back()) && plans.back()->distinct == BoundPlan::Distinct::None;
+    joined->wanted_rows = FirstRowsRead(**(plans.end() - (chooses ? 2 : 1)));
     left->ordered_output = ordered;
     joined->may_stop = stops;
     // These need all probe rows before their first result.

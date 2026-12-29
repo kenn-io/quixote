@@ -57,10 +57,10 @@ bool IsIdentChar(unsigned char c) {
   return std::isalnum(c) || c == '_' || c == '$';
 }
 
-std::vector<Token> Tokenize(std::string_view input) {
+std::vector<Token> Tokenize(std::string_view input, const ViewText* view = nullptr) {
   std::vector<Token> tokens;
   size_t i = 0;
-  size_t line = 1, col = 1;
+  uint32_t line = 1, col = 1;
   auto advance = [&]() {
     if (input[i] == '\n') { ++line; col = 1; } else { ++col; }
     ++i;
@@ -73,7 +73,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       continue;
     }
     if (c == '/' && i + 1 < input.size() && input[i + 1] == '*') {
-      const Position start{line, col};
+      const Position start{line, col, view};
       int depth = 1;
       advance(); advance();
       while (i < input.size() && depth > 0) {
@@ -88,7 +88,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       if (depth > 0) Fail(start, "unterminated block comment");
       continue;
     }
-    const Position pos{line, col};
+    const Position pos{line, col, view};
     const size_t start = i;
     if (c == '\'') {
       advance();
@@ -225,7 +225,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     Fail(pos, std::string("unexpected character: '") + static_cast<char>(c) + "'");
   }
-  tokens.push_back({TokKind::Eof, {}, {}, {line, col}, input.size(), input.size()});
+  tokens.push_back({TokKind::Eof, {}, {}, {line, col, view}, input.size(), input.size()});
   return tokens;
 }
 
@@ -2858,8 +2858,8 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits) {
-  Parser parser(sql, Tokenize(sql), std::move(host_aggregates), limits);
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits, const ViewText* view) {
+  Parser parser(sql, Tokenize(sql, view), std::move(host_aggregates), limits);
   return parser.ParseSingle();
 }
 

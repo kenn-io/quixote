@@ -24,6 +24,9 @@ def ask(file, name, pattern, rewrite="-", group=0):
              "r": f"regexp_replace(s, '{pattern}', '{rewrite}')", "g": f"regexp_replace(s, '{pattern}', '{rewrite}', 'g')",
              # Of a text that the query computes, beside another one.
              "c": f"regexp_replace(s || 'b', '{pattern}', '{rewrite}', 'g') || replace(s, 'a', 'bb')"}
+    # As plain text a pattern has no groups.
+    options = file.random.choice(["i", "s", "is", "ic", "sn", *(["l", "il", "ls"] if not group and "\\" not in rewrite else [])])
+    calls["o"] = f"regexp_replace(s, '{pattern}', '{rewrite}', 'g{options}') || regexp_matches(s, '{pattern}', '{options}') || regexp_extract(s, '{pattern}', {group}, '{options}')"
     # Now and then without some rows, so that the others are not beside each other.
     where = file.random.choice(["", "", " WHERE i % 5 <> 2", " WHERE i % 7 = 3"])
     file.query(f"SELECT count(*) FILTER (WHERE regexp_matches(s, '{pattern}')) AS n, "

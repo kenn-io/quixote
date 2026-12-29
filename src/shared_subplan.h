@@ -51,6 +51,7 @@ struct QueryData {
   // by evaluating it once in full, even under a LIMIT or in one arm of a UNION ALL, where another
   // reader could stop early or give its first rows sooner.
   bool read_whole = false;
+  std::shared_ptr<const SourceTexts> texts = JoinTexts(left ? left->texts : nullptr, right ? right->texts : nullptr);
   // A recursion has its seed on the left, no right side and nothing to bind.
   bool IsRecursion() const { return left && !right && !bind; }
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);

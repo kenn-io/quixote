@@ -1,0 +1,101 @@
+statement ok
+CREATE TABLE x (t TIMESTAMPTZ)
+
+statement ok
+INSERT INTO x VALUES (TIMESTAMPTZ '2024-07-01 02:00Z')
+
+# With a time zone, buckets of days, weeks, months and years begin at midnight there.
+query
+SELECT w, start FROM (SELECT 1 AS i, 'day' AS w, time_bucket(INTERVAL 1 DAY, t, 'America/New_York') AS start FROM x UNION ALL SELECT 2, 'week', time_bucket(INTERVAL 1 WEEK, t, 'America/New_York') FROM x
+  UNION ALL SELECT 3, '2 days', time_bucket(INTERVAL 2 DAY, t, 'America/New_York') FROM x UNION ALL SELECT 4, 'month', time_bucket(INTERVAL 1 MONTH, t, 'america/new_york') FROM x
+  UNION ALL SELECT 5, 'year', time_bucket(INTERVAL 1 YEAR, t, 'America/New_York') FROM x) AS u ORDER BY i
+----
+w utf8  start timestamp(us, UTC)
+day     2024-06-30 04:00:00+00
+week    2024-06-24 04:00:00+00
+2 days  2024-06-29 04:00:00+00
+month   2024-06-01 04:00:00+00
+year    2024-01-01 05:00:00+00
+
+# The shorter ones count from midnight of 3 January 2000 there, so 24 hours are not a day where the clocks change.
+query
+SELECT time_bucket(INTERVAL 1 HOUR, t, 'Asia/Kathmandu') AS hour, time_bucket(INTERVAL 45 MINUTE, t, 'America/New_York') AS minutes, time_bucket(INTERVAL 24 HOUR, t, 'America/New_York') AS hours FROM x
+----
+hour timestamp(us, UTC)  minutes timestamp(us, UTC)  hours timestamp(us, UTC)
+2024-07-01 01:15:00+00   2024-07-01 02:00:00+00      2024-06-30 05:00:00+00
+
+# Days with 23, 24 and 25 hours.
+query
+SELECT time_bucket(INTERVAL 1 DAY, t, 'America/New_York') AS day, count(*) AS hours, min(t) AS first
+FROM generate_series(TIMESTAMPTZ '2024-11-02 04:00Z', TIMESTAMPTZ '2024-11-05 04:00Z', INTERVAL 1 HOUR) AS s(t) GROUP BY day ORDER BY day
+----
+day timestamp(us, UTC)  hours int64  first timestamp(us, UTC)
+2024-11-02 04:00:00+00  24           2024-11-02 04:00:00+00
+2024-11-03 04:00:00+00  25           2024-11-03 04:00:00+00
+2024-11-04 05:00:00+00  24           2024-11-04 05:00:00+00
+
+query
+SELECT time_bucket(INTERVAL 1 DAY, t, 'Europe/Berlin') AS day, count(*) AS hours
+FROM generate_series(TIMESTAMPTZ '2024-03-29 23:00Z', TIMESTAMPTZ '2024-04-01 21:00Z', INTERVAL 1 HOUR) AS s(t) GROUP BY day ORDER BY day
+----
+day timestamp(us, UTC)  hours int64
+2024-03-29 23:00:00+00  24
+2024-03-30 23:00:00+00  23
+2024-03-31 22:00:00+00  24
+
+# Where midnight is skipped the day begins an hour later, and where it comes twice, with the first one. DuckDB counts the
+# hour between the two to the day before, but for months to the new one.
+skipif duckdb
+query
+SELECT t, time_bucket(INTERVAL 1 DAY, t, 'America/Havana') AS havana, time_bucket(INTERVAL 1 DAY, t, 'America/Sao_Paulo') AS sao_paulo
+FROM (VALUES (TIMESTAMPTZ '2024-11-03 03:59Z'), (TIMESTAMPTZ '2024-11-03 04:30Z'), (TIMESTAMPTZ '2024-11-03 05:00Z'), (TIMESTAMPTZ '2018-11-04 02:59Z'), (TIMESTAMPTZ '2018-11-04 03:00Z'), (NULL)) AS v(t) ORDER BY t
+----
+t timestamp(us, UTC)    havana timestamp(us, UTC)  sao_paulo timestamp(us, UTC)
+2018-11-04 02:59:00+00  2018-11-03 04:00:00+00     2018-11-03 03:00:00+00
+2018-11-04 03:00:00+00  2018-11-03 04:00:00+00     2018-11-04 03:00:00+00
+2024-11-03 03:59:00+00  2024-11-02 04:00:00+00     2024-11-03 03:00:00+00
+2024-11-03 04:30:00+00  2024-11-03 04:00:00+00     2024-11-03 03:00:00+00
+2024-11-03 05:00:00+00  2024-11-03 04:00:00+00     2024-11-03 03:00:00+00
+NULL                    NULL                       NULL
+
+# So the date of the bucket is the local date of each time in it, which it is not in DuckDB for that hour.
+skipif duckdb
+query
+SELECT zone, count(*) AS times, count(*) FILTER (WHERE (start AT TIME ZONE 'America/Havana')::DATE = (t AT TIME ZONE 'America/Havana')::DATE AND start <= t) AS same
+FROM (SELECT 'Havana' AS zone, t, time_bucket(INTERVAL 1 DAY, t, 'America/Havana') AS start FROM generate_series(TIMESTAMPTZ '1969-06-01 00:30Z', TIMESTAMPTZ '2030-06-01 00:30Z', INTERVAL 1 HOUR) AS s(t)) GROUP BY zone
+----
+zone utf8  times int64  same int64
+Havana     534721       534721
+
+query
+SELECT time_bucket(INTERVAL 1 DAY, t, NULL) AS no_zone, time_bucket(NULL, t, 'UTC') AS no_width, time_bucket(INTERVAL 1 DAY, NULL::TIMESTAMPTZ, 'UTC') AS no_time FROM x
+----
+no_zone timestamp(us, UTC)  no_width timestamp(us, UTC)  no_time timestamp(us, UTC)
+NULL                        NULL                         NULL
+
+statement error Invalid
+SELECT time_bucket(INTERVAL 1 DAY, t, 'New York') FROM x
+----
+unknown time zone 'New York'; did you mean 'America/New_York'?
+
+statement error Type
+SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMP '2024-07-01', 'UTC')
+----
+time_bucket with a time zone requires a TIMESTAMPTZ
+
+statement error NotImplemented
+SELECT time_bucket(INTERVAL '1 day 1 hour', t, 'UTC') FROM x
+----
+time_bucket with a time zone cannot mix months, days and time
+
+statement error Invalid
+SELECT time_bucket(INTERVAL 0 DAY, t, 'UTC') FROM x
+----
+time_bucket requires a positive interval
+
+# DuckDB has this.
+skipif duckdb
+statement error NotImplemented
+SELECT time_bucket(INTERVAL 1 DAY, t, INTERVAL 5 HOUR) FROM x
+----
+time_bucket with an origin or offset is not supported

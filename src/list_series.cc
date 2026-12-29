@@ -17,7 +17,7 @@ std::string NameOf(const BoundExpr& series) { return series.value & 1 ? "generat
 // Fails for a step of zero where the statement does not allow it.
 void CheckStep(const BoundExpr& series, int64_t step) {
   if (!step && !series.length && (series.value & ExprAccess::kStrictStep))
-    throw EngineError(ErrorCode::Invalid, NameOf(series) + " requires a step other than zero");
+    ThrowAt(series.place, ErrorCode::Invalid, NameOf(series) + " requires a step other than zero");
 }
 
 struct Series {
@@ -116,7 +116,7 @@ Vector MakeSeriesLists(KernelScratch& scratch, size_t slot, const BoundExpr& exp
       if (months) AddMonthly(series, months, with_stop, out.values, stop);
       const auto size = months ? out.values.size() - total : SeriesLength(series.start, series.stop, series.step, with_stop);
       if (size > INT32_MAX)
-        throw EngineError(ErrorCode::ResourceLimit, NameOf(expr) + " makes a list of " + std::to_string(size) +
+        ThrowAt(expr.place, ErrorCode::ResourceLimit, NameOf(expr) + " makes a list of " + std::to_string(size) +
                                                         " elements, but a list can have at most " + std::to_string(INT32_MAX));
       list.row = total;
       list.size = size;
@@ -174,7 +174,7 @@ Column PackSeriesParts(KernelScratch& scratch, const std::shared_ptr<QueryBudget
     if (valid) CheckStep(expr, step[i]);
     const auto size = valid ? SeriesLength(start[i], static_cast<int64_t>(ReadLane(parts[1], row)), step[i], expr.value & 1) : 0;
     if (size > INT64_MAX - total)
-      throw EngineError(ErrorCode::Invalid, NameOf(expr) + " has too many rows");
+      ThrowAt(expr.place, ErrorCode::Invalid, NameOf(expr) + " has too many rows");
     ends[i + 1] = static_cast<int64_t>(total += size);
   }
   Column out;
