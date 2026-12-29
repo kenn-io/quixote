@@ -84,6 +84,20 @@ void TheLineIsBelowTheMessage() {
         "\nLINE 1: SELECT /* ?? */ nope FROM words\n                        ^");
 }
 
+// Another language can plan with the tables of SQL. It says where its text names one by a line and a column.
+void AnotherLanguageShowsItsOwnLine() {
+  WithWords words;
+  const auto table = words.session.Sql("SELECT 1.5 AS price");
+  const auto error = ErrorOf([&] {
+    (void)words.session.Sancho("-- \u00e4\ninput trades\n  price : float\n\ntable result: each row of trades\n  keep price\n",
+                               {{"trades", table}, {"TRADES", table}});
+  });
+  CHECK(error == "SQL error at line 2, column 7: ambiguous per-call table name: trades\nLINE 2: input trades\n              ^");
+  const sql::SqlText text("a\n\u00e4b\n");
+  CHECK(text.At(1, 1).offset == 0 && text.At(2, 1).offset == 2 && text.At(2, 2).offset == 4 && text.At(2, 9).offset == 5);
+  CHECK(text.At(3, 1).offset == 6 && text.At(9, 9).offset == 6);
+}
+
 // Of a long line, which programs write, the error has a part with the place in it.
 void ALongLineIsCut() {
   WithWords words;
@@ -207,6 +221,7 @@ void WhatTheHostMakesHasNothingOfTheStatement() {
 int main() {
   RUN(TheLineIsBelowTheMessage());
   RUN(ALongLineIsCut());
+  RUN(AnotherLanguageShowsItsOwnLine());
   RUN(APlaceInAnotherStatementSaysSo());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
   RUN(ANameReachesTheTextsBelowOnce());

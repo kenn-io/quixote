@@ -263,8 +263,10 @@ struct PlannedSelect;
 struct StatementState {
   // `ast` is null if nobody wrote the statement. `time_us` is its time, or now.
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
+  // For a text in another language that is planned as a whole.
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
-      : StatementState(active, ast, std::move(catalog), {}) {}
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
@@ -299,8 +301,8 @@ struct StatementState {
   std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<detail::ScanPlan>> file_scans;
 
  private:
-  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog,
-                 std::optional<int64_t> time_us);
+  StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
+                 detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
   const detail::TextScope text_scope_{&texts};
   const bool given_time_;
   detail::StatementReads own_reads_;
@@ -692,6 +694,8 @@ std::optional<LookupInput> MatchLookupInput(const Relation& inner, const Relatio
 // Query planner (implemented in planner.cc):
 Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggregate_parent = nullptr);
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+// The table or view that a query of the session reads by this name, if there is one.
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos);
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);

@@ -1,0 +1,185 @@
+# AT TIME ZONE gives the local time of an instant, and the instant of a local time.
+query
+SELECT TIMESTAMPTZ '2024-07-01 12:00Z' AT TIME ZONE 'America/New_York' AS local, TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'America/New_York' AS instant,
+  timezone('Asia/Kolkata', TIMESTAMPTZ '2024-07-01 12:00Z') AS same_as_function, DATE '2024-07-01' AT TIME ZONE 'Asia/Tokyo' AS midnight
+----
+local timestamp(us)  instant timestamp(us, UTC)  same_as_function timestamp(us)  midnight timestamp(us, UTC)
+2024-07-01 08:00:00  2024-07-01 16:00:00+00      2024-07-01 17:30:00             2024-06-30 15:00:00+00
+
+query
+SELECT i, t AT TIME ZONE 'Europe/Berlin' AS berlin, t AT TIME ZONE 'Etc/GMT+5' AS behind, t AT TIME ZONE 'utc' AS utc
+FROM (VALUES (1, TIMESTAMPTZ '2024-03-31 00:59:59.999999Z'), (2, TIMESTAMPTZ '2024-03-31 01:00Z'), (3, NULL), (4, TIMESTAMPTZ '2024-10-27 00:59:59.999999Z'), (5, TIMESTAMPTZ '2024-10-27 01:00Z')) AS v(i, t) ORDER BY i
+----
+i int64  berlin timestamp(us)        behind timestamp(us)        utc timestamp(us)
+1        2024-03-31 01:59:59.999999  2024-03-30 19:59:59.999999  2024-03-31 00:59:59.999999
+2        2024-03-31 03:00:00         2024-03-30 20:00:00         2024-03-31 01:00:00
+3        NULL                        NULL                        NULL
+4        2024-10-27 02:59:59.999999  2024-10-26 19:59:59.999999  2024-10-27 00:59:59.999999
+5        2024-10-27 02:00:00         2024-10-26 20:00:00         2024-10-27 01:00:00
+
+# An hour that the clocks skip counts with the offset before, and one that comes twice is the later one. Some places do this
+# at midnight, and Samoa left out a whole day.
+query
+SELECT TIMESTAMP '2024-03-10 01:59:59' AT TIME ZONE 'America/New_York' AS before, TIMESTAMP '2024-03-10 02:30' AT TIME ZONE 'America/New_York' AS skipped,
+  TIMESTAMP '2024-03-10 03:00' AT TIME ZONE 'America/New_York' AS after, TIMESTAMP '2024-11-03 01:30' AT TIME ZONE 'America/New_York' AS twice, TIMESTAMP '2024-11-03 00:59:59' AT TIME ZONE 'America/New_York' AS once
+----
+before timestamp(us, UTC)  skipped timestamp(us, UTC)  after timestamp(us, UTC)  twice timestamp(us, UTC)  once timestamp(us, UTC)
+2024-03-10 06:59:59+00     2024-03-10 07:30:00+00      2024-03-10 07:00:00+00    2024-11-03 06:30:00+00    2024-11-03 04:59:59+00
+
+query
+SELECT TIMESTAMP '2018-11-04 00:00' AT TIME ZONE 'America/Sao_Paulo' AS sao_paulo, TIMESTAMP '2024-11-03 00:00' AT TIME ZONE 'America/Havana' AS havana,
+  TIMESTAMP '2011-12-30 12:00' AT TIME ZONE 'Pacific/Apia' AS apia, TIMESTAMP '2024-04-07 01:45' AT TIME ZONE 'Australia/Lord_Howe' AS half_an_hour
+----
+sao_paulo timestamp(us, UTC)  havana timestamp(us, UTC)  apia timestamp(us, UTC)  half_an_hour timestamp(us, UTC)
+2018-11-04 03:00:00+00        2024-11-03 05:00:00+00     2011-12-30 22:00:00+00   2024-04-06 15:15:00+00
+
+# The last second with one offset and the first one with the next, in both orders.
+query
+SELECT t AT TIME ZONE 'Europe/Berlin' AS berlin FROM generate_series(TIMESTAMPTZ '2024-03-31 00:59:59Z', TIMESTAMPTZ '2024-03-31 01:00:00Z', INTERVAL 1 SECOND) AS s(t) ORDER BY t
+----
+berlin timestamp(us)
+2024-03-31 01:59:59
+2024-03-31 03:00:00
+
+query
+SELECT t AT TIME ZONE 'Europe/Berlin' AS berlin FROM generate_series(TIMESTAMPTZ '2024-03-31 01:00:00Z', TIMESTAMPTZ '2024-03-31 00:59:59Z', INTERVAL '-1' SECOND) AS s(t) ORDER BY t
+----
+berlin timestamp(us)
+2024-03-31 01:59:59
+2024-03-31 03:00:00
+
+query
+SELECT t AT TIME ZONE 'Europe/Berlin' AS instant FROM generate_series(TIMESTAMP '2024-10-27 01:59:59', TIMESTAMP '2024-10-27 02:00:00', INTERVAL 1 SECOND) AS s(t) ORDER BY t
+----
+instant timestamp(us, UTC)
+2024-10-26 23:59:59+00
+2024-10-27 01:00:00+00
+
+query
+SELECT t AT TIME ZONE 'Europe/Berlin' AS instant FROM generate_series(TIMESTAMP '2024-10-27 02:00:00', TIMESTAMP '2024-10-27 01:59:59', INTERVAL '-1' SECOND) AS s(t) ORDER BY t
+----
+instant timestamp(us, UTC)
+2024-10-26 23:59:59+00
+2024-10-27 01:00:00+00
+
+# Lithuania had no summer time from 2000 to 2002, and Norfolk Island from 2016 to 2018. The rules of today began later.
+query
+SELECT TIMESTAMPTZ '1998-07-01 12:00Z' AT TIME ZONE 'Europe/Vilnius' AS in_1998, TIMESTAMPTZ '2001-07-01 12:00Z' AT TIME ZONE 'Europe/Vilnius' AS in_2001, TIMESTAMPTZ '2003-07-01 12:00Z' AT TIME ZONE 'Europe/Vilnius' AS in_2003,
+  TIMESTAMPTZ '2017-01-01 12:00Z' AT TIME ZONE 'Pacific/Norfolk' AS in_2017, TIMESTAMPTZ '2020-01-01 12:00Z' AT TIME ZONE 'Pacific/Norfolk' AS in_2020
+----
+in_1998 timestamp(us)  in_2001 timestamp(us)  in_2003 timestamp(us)  in_2017 timestamp(us)  in_2020 timestamp(us)
+1998-07-01 14:00:00    2001-07-01 14:00:00    2003-07-01 15:00:00    2017-01-01 23:00:00    2020-01-02 00:00:00
+
+# Before the first law the mean time of the place, and after the last one what it says for each year, also with weekdays that
+# repeat after 400 years.
+query
+SELECT i, t AT TIME ZONE 'America/New_York' AT TIME ZONE 'UTC' AS instant, t AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York' AS local
+FROM (VALUES (1, TIMESTAMP '1700-07-01 12:00'), (2, TIMESTAMP '1883-11-18 11:59'), (3, TIMESTAMP '1883-11-18 12:05'), (4, TIMESTAMP '1943-07-01 12:00'), (5, TIMESTAMP '1974-01-15 12:00'),
+  (6, TIMESTAMP '2050-07-01 12:00'), (7, TIMESTAMP '2426-03-08 12:00'), (8, TIMESTAMP '2500-03-14 05:00'), (9, TIMESTAMP '9999-07-04 12:00')) AS v(i, t) ORDER BY i
+----
+i int64  instant timestamp(us)  local timestamp(us)
+1        1700-07-01 16:56:02    1700-07-01 07:03:58
+2        1883-11-18 16:55:02    1883-11-18 07:02:58
+3        1883-11-18 17:05:00    1883-11-18 07:08:58
+4        1943-07-01 16:00:00    1943-07-01 08:00:00
+5        1974-01-15 16:00:00    1974-01-15 08:00:00
+6        2050-07-01 16:00:00    2050-07-01 08:00:00
+7        2426-03-08 16:00:00    2426-03-08 08:00:00
+8        2500-03-14 09:00:00    2500-03-14 00:00:00
+9        9999-07-04 16:00:00    9999-07-04 08:00:00
+
+# Amsterdam had its own time, twenty minutes from London, until 1937.
+skipif duckdb
+query
+SELECT TIMESTAMPTZ '1930-01-01 00:00Z' AT TIME ZONE 'Europe/Amsterdam' AS amsterdam, TIMESTAMPTZ '1930-01-01 00:00Z' AT TIME ZONE 'Europe/Brussels' AS brussels
+----
+amsterdam timestamp(us)  brussels timestamp(us)
+1930-01-01 00:19:32      1930-01-01 00:00:00
+
+# A timestamp keeps its unit.
+skipif duckdb
+query
+SELECT TIMESTAMP_S '2024-07-01 12:00:01' AT TIME ZONE 'Asia/Kathmandu' AS s, TIMESTAMP_MS '1969-12-31 23:59:59.999' AT TIME ZONE 'Asia/Kathmandu' AS ms,
+  TIMESTAMP_NS '1969-12-31 23:59:59.999999999' AT TIME ZONE 'Asia/Kathmandu' AS ns
+----
+s timestamp(s, UTC)     ms timestamp(ms, UTC)       ns timestamp(ns, UTC)
+2024-07-01 06:15:01+00  1969-12-31 18:29:59.999+00  1969-12-31 18:29:59.999999999+00
+
+# The hours of the local days of a year.
+query
+SELECT hours, count(*) AS days, min(day) AS first, max(day) AS last
+FROM (SELECT (t AT TIME ZONE 'America/New_York')::DATE AS day, count(*) AS hours FROM generate_series(TIMESTAMPTZ '2024-01-01 05:00Z', TIMESTAMPTZ '2025-01-01 04:00Z', INTERVAL 1 HOUR) AS s(t) GROUP BY day)
+GROUP BY hours ORDER BY hours
+----
+hours int64  days int64  first date32  last date32
+23           1           2024-03-10    2024-03-10
+24           364         2024-01-01    2024-12-31
+25           1           2024-11-03    2024-11-03
+
+# There and back again, for times in any order. Only the first of two hours with the same local time gives another one.
+query
+SELECT zone, count(*) AS times, count(*) FILTER (WHERE back <> t) AS moved, min(date_diff('minute', back, t)) AS least, max(date_diff('minute', back, t)) AS most
+FROM (SELECT 'London' AS zone, t, t AT TIME ZONE 'Europe/London' AT TIME ZONE 'Europe/London' AS back FROM (SELECT to_timestamp(3600 * (i * 7919 % 700000) - 315617400) AS t FROM range(100000) AS r(i))
+  UNION ALL SELECT 'Tokyo', t, t AT TIME ZONE 'Asia/Tokyo' AT TIME ZONE 'Asia/Tokyo' FROM (SELECT to_timestamp(3600 * (i * 7919 % 700000) - 315617400) AS t FROM range(100000) AS r(i)))
+GROUP BY zone ORDER BY zone
+----
+zone utf8  times int64  moved int64  least int64  most int64
+London     100000       13           -60          0
+Tokyo      100000       0            0            0
+
+# It binds stronger than the operators, and the zone can have a cast.
+query
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'Asia/Tokyo' AS from_new_york_to_tokyo,
+  TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'UTC' + INTERVAL 1 HOUR AS later, '2024-07-01 12:00'::TIMESTAMP AT TIME ZONE 'Asia/Tokyo'::VARCHAR AS casts,
+  extract(hour FROM TIMESTAMPTZ '2024-07-01 12:00Z' AT TIME ZONE 'Asia/Tokyo') AS hour
+----
+from_new_york_to_tokyo timestamp(us)  later timestamp(us, UTC)  casts timestamp(us, UTC)  hour int64
+2024-07-02 01:00:00                   2024-07-01 13:00:00+00    2024-07-01 03:00:00+00    21
+
+query
+SELECT "at" AT TIME ZONE 'Asia/Tokyo' AS tokyo, TIMESTAMP '2024-07-01 12:00' AT TIME ZONE NULL AS no_zone, NULL::TIMESTAMP AT TIME ZONE 'UTC' AS no_time
+FROM (SELECT TIMESTAMPTZ '2024-07-01 12:00Z' AS "at") WHERE "at" AT TIME ZONE 'Asia/Tokyo' > TIMESTAMP '2024-07-01 20:00'
+----
+tokyo timestamp(us)  no_zone timestamp(us, UTC)  no_time timestamp(us, UTC)
+2024-07-01 21:00:00  NULL                        NULL
+
+statement error Invalid
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'Tokyo'
+----
+unknown time zone 'Tokyo'; did you mean 'Asia/Tokyo'?
+
+statement error Invalid
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE '+02:00'
+----
+unknown time zone '+02:00'; write a name of the IANA database, such as 'Europe/Paris'
+
+statement error Type
+SELECT '2024-07-01 12:00' AT TIME ZONE 'UTC'
+----
+a string does not say whether its time is local; write TIMESTAMP '...' or TIMESTAMPTZ '...' before AT TIME ZONE
+
+statement error Type
+SELECT 1 AT TIME ZONE 'UTC'
+----
+AT TIME ZONE requires a DATE or TIMESTAMP
+
+# DuckDB can take the name from a column.
+skipif duckdb
+statement error NotImplemented
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE z FROM (VALUES ('UTC')) AS v(z)
+----
+AT TIME ZONE requires a constant name; a time zone from a column is not supported
+
+# Only a row that needs the value can fail.
+query
+SELECT i, CASE WHEN i = 1 THEN t AT TIME ZONE 'America/New_York' END AS instant
+FROM (VALUES (1, TIMESTAMP '2024-07-01 12:00'), (2, TIMESTAMP '294247-01-10 04:00:54')) AS v(i, t) ORDER BY i
+----
+i int64  instant timestamp(us, UTC)
+1        2024-07-01 16:00:00+00
+2        NULL
+
+statement error Invalid
+SELECT TIMESTAMPTZ '294247-01-10 04:00:54Z' AT TIME ZONE 'Asia/Tokyo'
+----
+a timestamp in the time zone 'Asia/Tokyo' is out of range

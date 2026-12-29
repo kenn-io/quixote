@@ -39,11 +39,11 @@ Int128 TickNanos(const Type& key) {
 // The months or the nanoseconds of an interval beside an order key of this type.
 struct Interval { Int128 months, nanos; };
 Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
-  struct Unit { std::string_view name; int64_t months, micros; };
-  constexpr int64_t kDay = 86'400'000'000;
+  struct Unit { std::string_view name; int64_t months, nanos; };
+  constexpr int64_t kDay = 86'400'000'000'000;
   constexpr Unit units[]{{"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay},
-                         {"day", 0, kDay}, {"hour", 0, kDay / 24}, {"minute", 0, 60'000'000},
-                         {"second", 0, 1'000'000}, {"millisecond", 0, 1000}, {"microsecond", 0, 1}};
+                         {"day", 0, kDay}, {"hour", 0, kDay / 24}, {"minute", 0, 60'000'000'000},
+                         {"second", 0, 1'000'000'000}, {"millisecond", 0, 1'000'000}, {"microsecond", 0, 1000}, {"nanosecond", 0, 1}};
   const auto it = std::ranges::find(units, unit, &Unit::name);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid interval unit: " + unit);
   if (!key.is_date() && !key.is_time() && key.id() != TypeId::Timestamp)
@@ -52,7 +52,7 @@ Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
     if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
     return {SaturatingMultiply(count, it->months), 0};
   }
-  return {0, Int128(count) * it->micros * 1000};
+  return {0, Int128(count) * it->nanos};
 }
 
 FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, bool start) {

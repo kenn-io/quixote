@@ -38,9 +38,13 @@ struct SmallKeys {
   RunGauge gauge{64};
   bool Paid() const { return first_rows * 3 < rows && groups.size() <= 4 * rows; }
   void GiveUp() {
+    Forget();
+    gauge.Miss();
+  }
+  // Whoever takes the groups away or gives them other numbers has to call this.
+  void Forget() noexcept {
     for (auto* v : {&groups, &added, &first, &ids}) std::pmr::vector<uint32_t>(v->get_allocator()).swap(*v);
     rows = first_rows = 0;
-    gauge.Miss();
   }
 };
 

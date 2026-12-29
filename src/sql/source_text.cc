@@ -80,6 +80,15 @@ size_t SqlText::Line(size_t offset) const {
   return 1 + static_cast<size_t>(std::count(sql_.begin(), sql_.begin() + static_cast<ptrdiff_t>(offset), '\n'));
 }
 
+Position SqlText::At(size_t line, size_t column) const {
+  size_t at = 0;
+  for (; line > 1 && at < sql_.size(); ++at) line -= sql_[at] == '\n';
+  for (; column > 1 && at < sql_.size() && sql_[at] != '\n'; --column) {
+    do ++at; while (at < sql_.size() && Continues(sql_[at]));
+  }
+  return {at, this};
+}
+
 std::string SqlText::Describe(uint64_t at, const std::string& message) const {
   const auto text = std::string_view(sql_);
   const auto offset = std::min<size_t>(at, text.size());

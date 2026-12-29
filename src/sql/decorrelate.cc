@@ -1156,6 +1156,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::Week:
     case Op::Quarter:
     case Op::Epoch:
+    case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strftime:

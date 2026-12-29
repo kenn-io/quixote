@@ -22,12 +22,15 @@ namespace quixote::sql {
 
 // The text of a statement, of a script, or of the query of a view. The syntax tree points into it, and so do the places of
 // errors.
+struct Position;
 class SqlText final : public detail::SourceText {
  public:
   explicit SqlText(std::string sql, std::string view = {}) : sql_(std::move(sql)), view_(std::move(view)) {}
   const std::string& sql() const noexcept { return sql_; }
   // The number of the line, from 1, that the byte `offset` is in.
   size_t Line(size_t offset) const;
+  // The character `column` of a line, both from 1, for a language that counts them itself.
+  Position At(size_t line, size_t column) const;
   // The error, and below it the line with a mark at the place. Of a long line, only the part around it.
   std::string Describe(uint64_t at, const std::string& message) const override;
   void ReadAs(const std::string& name) const override;

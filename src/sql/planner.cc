@@ -177,13 +177,17 @@ int64_t TimeFor(const detail::ActiveStatement& active) {
 }  // namespace
 
 StatementState::StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us)
-    : StatementState(active, ast, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
+    : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0,
+                     detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
 
-StatementState::StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog,
-                               std::optional<int64_t> time_us)
-    : active(active), text_size(ast ? ast->source_text.size() : 0), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+StatementState::StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text)
+    : StatementState(active, text, text->sql().size(), detail::CatalogAccess::Get(active.session())->Snapshot(), {}) {}
+
+StatementState::StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
+                               detail::CatalogSnapshot catalog, std::optional<int64_t> time_us)
+    : active(active), text_size(text_size), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
       reads(active.Reads() ? active.Reads() : &own_reads_), given_time_(time_us.has_value()), own_reads_{this->time_us} {
-  if (ast) texts->Add(ast->text);
+  if (text) texts->Add(std::move(text));
   reads->hosts.push_back(this->catalog.hosts);
   previous_reads_ = active.SetReads(reads);
 }
@@ -947,6 +951,12 @@ void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
 
 }  // namespace
 
+std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos) {
+  const bool given = std::ranges::any_of(st.per_call_tables, [&](const auto& table) { return detail::FoldAscii(table.first) == detail::FoldAscii(name); });
+  if (!given && !st.catalog.FindTemp(name) && !st.catalog.FindMain("", name)) return {};
+  return ResolveNamedTable(st, {.pos = pos, .name = name});
+}
+
 // Determine which leaf indices (0..leaves.size()-1) an expression references.
 void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps) {
   if (ast.kind == ExprKind::Column) {
@@ -1613,7 +1623,7 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
     case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
     case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
     case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
-    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::DateAddDays: case Op::DateDiffDays:
+    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::TimeBucket: case Op::LastDay: case Op::AtTimeZone: case Op::DateAddDays: case Op::DateDiffDays:
       return is_null(left) || is_null(right) ? kNull : Outcomes{};
     default: return {};
   }

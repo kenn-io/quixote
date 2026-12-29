@@ -437,6 +437,19 @@ void NestedExpressionTest() {
   }
 }
 
+// A program can join the queries of statements in a loop. A statement that reads the result by a name tells it to the text of
+// each of them, before anything looks at the stack. That took few bytes for each step, so there are many.
+void LongUnionTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  auto query = session.Sql("SELECT 1 AS x");
+  const auto other = session.Sql("SELECT 2 AS x");
+  for (int i = 0; i < 300'000; ++i) query = query.UnionAll(other);
+  std::string error;
+  try { (void)session.Sql("SELECT count(*) AS n FROM many", {}, {{"many", query}}); }
+  catch (const EngineError& e) { error = e.what(); }
+  CHECK(error.empty() || IsDepthError(error));
+}
+
 // Once a query has read a file of the application, each query looks through its plan for more of them. Steps that become
 // one, such as these, can be there in any number.
 void LongChainTest() {
@@ -446,6 +459,44 @@ void LongChainTest() {
   for (int i = 0; i < 20'000; ++i) query = query.Select({Col("x")});
   CHECK(query.Collect().num_rows() == 1);
   detail::host_files_seen = false;
+}
+
+// Programs in Sancho have a parser and a checker of their own.
+void SanchoTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  (void)session.Execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x");
+  const auto run = [&](const std::string& program) -> std::string {
+    try { (void)session.Sancho(program).Collect(); }
+    catch (const EngineError& e) { return e.what(); }
+    return {};
+  };
+  const std::string input = "input t\n  series s : text\n  time ts : instant\n  x : float\n\n";
+  const auto row = [&](const std::string& value) { return input + "table r: each row of t\n  y = " + value + "\n"; };
+  const auto last = [&](const std::string& value) { return row("last(" + value + ").x"); };
+  RunForms("sancho", {
+      {"sum", [&](size_t n) { return row("x" + Repeat(" + x", n)); }, 150},
+      {"sum of whole numbers", [&](size_t n) { return row("x" + Repeat(" * 1", n)); }, 150},
+      {"brackets", [&](size_t n) { return row(Repeat("(", n) + "x" + Repeat(")", n)); }, 60},
+      {"sums in brackets", [&](size_t n) { return row(Repeat("x - (", n) + "x" + Repeat(")", n)); }, 60},
+      {"minus signs", [&](size_t n) { return row(Repeat("- ", n) + "x"); }, 60},
+      {"calls", [&](size_t n) { return row(Repeat("float(", n) + "x" + Repeat(")", n)); }, 60},
+      {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
+      {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
+      {"lookups", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = last(t of s through ts).x"; })); }, 40, 200},
+  }, run);
+  // These are refused at every size, and only a stack that is too small for them would end the program.
+  const auto refused = [&](const char* name, const std::function<std::string(size_t)>& program) {
+    std::fprintf(stderr, "sancho, refused %s\n", name);
+    for (const size_t size : {2, 40, 128, 499, 500, 501, 999, 1000, 1001, 100'000}) CHECK(!run(program(size)).empty());
+  };
+  refused("rows of rows", [&](size_t n) { return last(Repeat("t of ", n) + "s through ts"); });
+  refused("rows of rows in brackets", [&](size_t n) { return last(Repeat("t of (", n) + "s" + Repeat(")", n) + " through ts"); });
+  refused("rows up to rows", [&](size_t n) { return last(Repeat("t of s through last(", n) + "t of s through ts" + Repeat(").ts", n)); });
+  refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
+  refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
+  refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through "})
+    refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 
 void AdbcTest() {
@@ -638,7 +689,9 @@ int main() {
   OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);
+  OnSmallStack(LongUnionTest);
   OnSmallStack(LongChainTest);
+  OnSmallStack(SanchoTest);
   OnSmallStack(AdbcTest);
   return 0;
 }

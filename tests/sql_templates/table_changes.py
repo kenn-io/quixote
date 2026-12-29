@@ -76,9 +76,9 @@ MERGES = [(JOIN + clauses, *rest) for clauses, *rest in [
 TWICE, ALONE = "column assigned twice in UPDATE: V", "has no value in WHEN NOT MATCHED"
 CALLS = "cannot use aggregate or window functions or unnest"
 REFUSED = [
-    ("UPDATE t: invalid cast: a string cannot be converted to int32", "UPDATE t SET v = CAST(note AS INTEGER) WHERE k = 1"),
-    ("DELETE from t: invalid cast: a string cannot be converted to int32", "DELETE FROM t WHERE CAST(note AS INTEGER) = 1"),
-    ("UPDATE t: scalar subquery returned more than one row", "UPDATE t SET v = (SELECT v FROM t)"),
+    ("UPDATE t: SQL error at line 1, column 18: invalid cast: a string cannot be converted to int32", "UPDATE t SET v = CAST(note AS INTEGER) WHERE k = 1"),
+    ("DELETE from t: SQL error at line 1, column 21: invalid cast: a string cannot be converted to int32", "DELETE FROM t WHERE CAST(note AS INTEGER) = 1"),
+    ("UPDATE t: SQL error at line 1, column 18: scalar subquery returned more than one row", "UPDATE t SET v = (SELECT v FROM t)"),
     ("unknown column in UPDATE: nope", "UPDATE t SET nope = 1"), (TWICE, "UPDATE t SET v = 1, V = 2"), (CALLS, "UPDATE t SET v = sum(v)"), (CALLS, "UPDATE t SET v = row_number() OVER ()"),
     ("unknown column: other.v", "UPDATE t SET v = other.v"), ("table does not exist: nope", "UPDATE nope SET v = 1"), ("cannot DELETE from seen: it is not a stored table", "DELETE FROM seen"),
     # Names of our own are none of the user's.
