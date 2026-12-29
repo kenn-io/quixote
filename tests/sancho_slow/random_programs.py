@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import later_data, random_days  # noqa: E402
+from sancho_slow import later_data, random_anywhere, random_days  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -820,6 +820,14 @@ def with_parameters(random, program):
     return "\n".join([*given, *([""] if given else []), *lines])
 
 
+def ends_the_process(sqltest, path, programs, head):
+    """The programs at which the test program does not refuse, answer or fail, but ends. Each is tried by itself if one of them does."""
+    def ends(chosen):
+        path.write_text("\n".join([*head, *(f"program error Invalid\n{program}\n----\n?\n" for program in chosen)]), encoding="utf-8")
+        return any(subprocess.run([sqltest, *more, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode not in (0, 1) for more in (["--list"], []))
+    return {program for program in programs if ends([program])} if ends(programs) else set()
+
+
 def cores(sqltest, path):
     """What the checker says of each program of a file, or nothing where it refuses one."""
     listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
@@ -856,7 +864,7 @@ def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
     inputs, lines = [], []
-    late, days = path.stem.startswith("early_or_late"), path.stem.startswith("days")
+    late, days, anywhere = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere"))
     if days:
         place, inputs, programs = random_days.day_programs(random, count)
         for table in inputs:
@@ -864,17 +872,19 @@ def write_file(sqltest, path, seed, count, counts):
             file.insert(table.name, zip(*table.values.values()))
     else:
         for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-            table, text = make_input(file, name, timed=late)
+            table, text = make_input(file, name, timed=late or anywhere)
             inputs.append(table)
             lines += [*text, ""]
-        programs = [(make_early_or_late if late else make_program)(random, inputs, lines) for _ in range(count)]
+        make = make_early_or_late if late else random_anywhere.a_program if anywhere else make_program
+        programs = [make(random, inputs, lines) for _ in range(count)]
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()
-    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
-    listed, wrong = cores(sqltest, path), {}
+    wrong = dict.fromkeys(ends_the_process(sqltest, path, programs, file.parts), "the process ends")
+    path.write_text("\n".join([*file.parts, *(f"program error Invalid\n{program if program not in wrong else 'It ends the process.'}\n----\n?\n" for program in programs)]), encoding="utf-8")
+    listed = cores(sqltest, path)
 
     def answers(asked=lambda core: core):
         found = []
@@ -889,7 +899,7 @@ def write_file(sqltest, path, seed, count, counts):
     before = answers()
     write_answers(file, programs, before)
     counts["answers"] += (answered := sum(result is not None for result in before[:count]))
-    counts["ordinary"] += answered if not (late or days) else 0
+    counts["ordinary"] += answered if not (late or days or anywhere) else 0
     for chosen, all_columns in zip(whole, range(count, len(programs)), strict=True):
         a, b = before[chosen], before[all_columns]
         counts["with and without `keep only`"] += a is not None and b is not None
@@ -918,6 +928,9 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere"]  # Of the files.
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sqltest", help="the test program")
@@ -932,12 +945,12 @@ def main():
             sys.exit(f"{old} is not from here, so this folder is for something else")
         old.unlink()
     counts = Counter()
-    wrong = sum(write_file(arguments.sqltest, arguments.folder / f"{('early_or_late', 'programs', 'days', 'programs')[number % 4]}_{number}.test", arguments.seed, arguments.programs, counts) for number in range(arguments.files))
+    wrong = sum(write_file(arguments.sqltest, arguments.folder / f"{KINDS[number % len(KINDS)]}_{number}.test", arguments.seed, arguments.programs, counts) for number in range(arguments.files))
     answered, ordinary = counts.pop("answers"), counts.pop("ordinary")
     print(f"{answered} programs with an answer, of {arguments.files * arguments.programs}. With other data after a moment: {dict(counts)}")
     if wrong:
-        sys.exit(f"{wrong} programs look ahead, change with `keep only`, or miss a value that is never missing")
-    if ordinary < arguments.files // 2 * arguments.programs / 2:  # In the other half of the files many are refused on purpose.
+        sys.exit(f"{wrong} programs look ahead, change with `keep only`, miss a value that is never missing, or end the process")
+    if ordinary < arguments.files // len(KINDS) * KINDS.count("programs") * arguments.programs / 2:  # In the other files many are refused on purpose.
         sys.exit("most programs are refused, so this tests little")
 
 
