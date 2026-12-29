@@ -522,6 +522,11 @@ html {
   border-top: none;
 }
 
+/* A name such as `QUIXOTE_BUILD_ADBC` stays whole, and the column gets the room for it. */
+.md-typeset table:not([class]) td code {
+  word-break: normal;
+}
+
 .md-typeset table:not([class]) tbody tr + tr td {
   border-top: 1px solid var(--qx-border);
 }
