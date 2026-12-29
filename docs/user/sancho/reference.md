@@ -64,8 +64,9 @@ is rounded or converted from text.
 - **A BIGINT is an `int`.** Beside a `float` it can be used as it is, as in `price * size`. Between
   two ints, write `float(size)`.
 - **A DECIMAL, a DATE or a TIMESTAMP without a zone fits no type yet.** Make a view first:
-  `CAST(price AS DOUBLE)`, and
-  `CAST(ts AS TIMESTAMP WITH TIME ZONE)`, which reads the time as UTC.
+  `CAST(price AS DOUBLE)`,
+  `CAST(ts AS TIMESTAMP WITH TIME ZONE)` for a time that is UTC, and
+  `ts AT TIME ZONE 'America/New_York'` for one that is local.
 - **`?` behind a type says that values can be missing**, as in `int?`. Without it, a missing
   value is an error when the program runs, but only if the result needs that column.
 - An `int` above 9223372036854775807 and an instant outside of the years 1677 to 2262 are
@@ -254,7 +255,7 @@ the repair.
 | `the series of 'quotes' are sym, and here are 2 values` | Give one value for each series, in their order. |
 | `data.word is a utf8 in the data, which is no int` | Declare the type that the data has, or convert it in a view. |
 | `wide.e is a uint64 in the data, which is no float` | Declare it as `int`, and write `float(e)` where you calculate. |
-| `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `CAST(local AS TIMESTAMP WITH TIME ZONE)`, which reads the time as UTC. |
+| `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `CAST(local AS TIMESTAMP WITH TIME ZONE)` if the time is UTC, or `local AT TIME ZONE 'America/New_York'` if it is local there. |
 | `a value of numbers.y is missing, and its type allows none` | Write a `?` behind the type in the `input`. |
 | `arithmetic without a float is not supported yet` | Write `float(size) * 2`. Between two numbers, write one with an exponent: `1 - 0.25e0`. |
 | `a tab` | Indent with spaces. |
