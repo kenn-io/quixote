@@ -49,7 +49,10 @@ interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-man
            "tzdata==2026.6; sys_platform == 'win32'"]
 release = ["cibuildwheel==4.4.0", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
-docs = ["zensical==0.1.1"]
+docs = ["zensical==0.1.1", "quixote-sancho-lexer"]
+
+[tool.uv.sources]
+quixote-sancho-lexer = { path = "docs/sancho-lexer", editable = true }
 
 [tool.scikit-build]
 minimum-version = "1.1.1"
@@ -72,7 +75,7 @@ sdist.include = [
   "/scripts/windows_wheels.py",
   "/scripts/wheel_manifest.py",
   "/scripts/release_bundle.py", "/docs/release-bundle.md",
-  "/zensical.toml", "/docs/user/**",
+  "/zensical.toml", "/docs/user/**", "/docs/sancho-lexer/**",
 ]
 sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 
