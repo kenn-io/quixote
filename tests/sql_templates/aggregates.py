@@ -87,7 +87,7 @@ WORDS = {"any": ["count", "min", "max", "any_value"], "number": ["sum", "avg", "
 UNREAD = {"1": "number whole", "-2 + 5": "number whole", "2.5": "number", "NULL::BIGINT": "number whole", "CASE WHEN 1 > 2 THEN 7 END": "number whole", "true": "boolean", "NOT NULL::BOOLEAN": "boolean",
           "'x'": "text", "upper('ab')": "text", "NULL::VARCHAR": "text", "DATE '2024-02-29'": "", "NULL": ""}
 NO_DISTINCT, NO_WINDOW = {"min", "max", "any_value", "stddev_samp", "bit_and", "bit_xor"}, {"median", "bit_and", "bit_xor", "string_agg"}
-FORMS = ["{}({})", "{}(DISTINCT {})", "{}({}) FILTER (WHERE k > 1)", "{}(DISTINCT {}) FILTER (WHERE k < 0)", "{}({}) OVER ()", "{}(DISTINCT {}) OVER (PARTITION BY k)",
+FORMS = ["{}({})", "{}(DISTINCT {})", "{}({}) FILTER (WHERE k > 1)", "{}(DISTINCT {}) FILTER (WHERE k > 1)", "{}(DISTINCT {}) FILTER (WHERE k < 0)", "{}({}) OVER ()", "{}(DISTINCT {}) OVER (PARTITION BY k)",
          "{}({}) OVER (ORDER BY nr ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", "{}({}) FILTER (WHERE s = 'a') OVER (PARTITION BY k ORDER BY nr)"]
 
 
