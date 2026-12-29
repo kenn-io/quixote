@@ -20,6 +20,7 @@
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "sql/ast.h"
+#include "sql/types.h"
 
 using namespace quixote;
 
@@ -205,6 +206,28 @@ void ANameReachesTheTextsBelowOnce() {
   CHECK(text->Describe(0, "x").find(" of the statement behind 'all': x") != std::string::npos);
 }
 
+// The planner computes constants early if it can, and drops the error if not. Looking for the place of each such error in a
+// long statement took longer than all the rest.
+void ADroppedErrorLooksForNoPlace() {
+  struct Counted : detail::SourceText {
+    std::string Describe(uint64_t at, const std::string& message) const override {
+      ++asked;
+      return std::to_string(at) + ": " + message;
+    }
+    void ReadAs(const std::string&) const override {}
+    mutable int asked = 0;
+  } text;
+  const Session session{MakeTestRuntime({1, 1, 64 << 20}), 16 << 20};
+  const auto cast = [&] {
+    const detail::PlaceScope here({&text, 7});
+    return Lit("two").Cast(Type::Int32);
+  }();
+  CHECK(!sql::TryFoldConstant(session, cast, Type::Int32));
+  CHECK(text.asked == 0);
+  CHECK(ErrorOf([&] { (void)sql::FoldConstant(session, cast, Type::Int32); }) == std::string("7: ") + kFails);
+  CHECK(text.asked == 1);
+}
+
 // A function of the host can keep what it makes while a statement is planned. The statement takes its text along when it goes.
 void WhatTheHostMakesHasNothingOfTheStatement() {
   WithWords words;
@@ -231,6 +254,7 @@ int main() {
   RUN(APlaceInAnotherStatementSaysSo());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
   RUN(ANameReachesTheTextsBelowOnce());
+  RUN(ADroppedErrorLooksForNoPlace());
   RUN(WhatTheHostMakesHasNothingOfTheStatement());
   std::cout << "sql_places_test passed\n";
 }

@@ -540,6 +540,7 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 }
 
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
   } catch (const EngineError&) {
@@ -548,6 +549,7 @@ std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type targ
 }
 
 std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, {}, true);
   } catch (const EngineError&) {
