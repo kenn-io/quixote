@@ -10,7 +10,7 @@ published to PyPI.
 
 ## 0.7.0
 
-<small>2026-12-30</small>
+<small>2026-12-29</small>
 
 Adds [Sancho](sancho/index.md), an experimental language for time series, and packages for Linux on ARM. SQL can work with
 time zones, moving medians and vectors. Fixes `regexp_replace`, which ignored some of its options without an error.
