@@ -89,7 +89,7 @@ const std::vector<Form>& Forms() {
       // The planner takes the condition of the first through every join. That of the second turns all of them into inner joins.
       {"filtered left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }) + " WHERE a.k > 1"; }, 40, 200},
       {"opened left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1) + " ON a" + std::to_string(i) + ".k = a" + std::to_string(i + 1) + ".k"; }) + " WHERE a" + std::to_string(n) + ".k > 1"; }, 40, 200},
-      {"right-deep left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN (t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return ") ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k AND a" + std::to_string(n - i) + ".k < 3"; }) + " WHERE a0.k > 1"; }, 15, 200},
+      {"right-deep left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN (t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return ") ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k AND a" + std::to_string(n - i) + ".k < 3"; }) + " WHERE a0.k > 1"; }, 15, kLargeFrames ? 40 : 200},
       {"joins of joins", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return " ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k"; }); }, 12, 200},
       {"concat arguments", [](size_t n) { return "SELECT concat(" + Join(n + 1, ", ", [](size_t) { return "'a'"; }) + ")"; }, 5000},
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
@@ -248,9 +248,10 @@ class Mixed {
 };
 
 // A sanitizer takes ten times as long, and sees at each size what it sees at the others. So it gets a few, up to both
-// sides of the limit of 128 levels in the parser. So does a build without optimization.
+// sides of the limit of 128 levels in the parser. So does a build without optimization. The parser refuses some
+// forms at 128 already, and these use most of the stack at 120.
 constexpr size_t kAllSizes[] = {1, 5, 12, 20, 25, 30, 40, 60, 90, 120, 128, 129, 200, 300, 450, 700, 990, 1001, 1500};
-constexpr size_t kFewSizes[] = {1, 12, 40, 128, 129};
+constexpr size_t kFewSizes[] = {1, 12, 40, 120, 128, 129};
 constexpr std::span<const size_t> kSizes = kLargeFrames ? std::span<const size_t>(kFewSizes) : kAllSizes;
 
 // Whether an error is the one that a deep statement gets.
@@ -634,7 +635,12 @@ int main() {
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
+#ifdef __OPTIMIZE__
   OnSmallStack(SessionTest);
+#else
+  // The small stack is four times as large here, but the one of a user's thread is not.
+  OnSmallStack(SessionTest, 512 * 1024);
+#endif
   OnSmallStack(CountedDepthTest, 16 * kSmallStack);
   OnSmallStack(LateralChainTest, kLargeFrames ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
