@@ -726,7 +726,7 @@ def make_early_or_late(random, inputs, input_lines):
     for number in range(pick([0, 1, 1])):
         if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):
             text.append(f"  a{number} = {value[0]}")
-    marked = chance() < 0.2
+    marked = chance() < 0.35
     if marked:
         table, found = lines.lookup(early=False)
         text.append(f"  hindsight later_on = {found}.{pick(sorted(table.columns))}")

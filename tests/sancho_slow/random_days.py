@@ -155,6 +155,10 @@ class Program:
         lines = [line for number_ in range(pick([1, 1, 2, 3])) for line in self.lookup(number_)]
         asked = ["  where flag is present"] if any("if flag" in line for line in lines) and chance() < 0.7 else []
         self.text += [f"table result: each row of {name}", *asked, *lines]
+        if chance() < 0.25:
+            other, time, days, columns = pick(self.tables)
+            here = self.time if days == self.of_days else f"date({self.time}, {self.zone})" if days else f"midnight({self.time}, {self.zone})"
+            self.text.append(f"  hindsight later_on = last({other} of sym from {here}).{pick(columns)}")
         if chance() < 0.1:
             self.text.append(f"  same = count(this within ({pick(['sym, ', ''])}{self.time}))")
         return "\n".join(self.text)
