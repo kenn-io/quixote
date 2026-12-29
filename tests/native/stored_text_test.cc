@@ -15,6 +15,7 @@
 #include "parquet_answers.h"
 #include "pipeline.h"
 #include "query.h"
+#include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -157,7 +158,7 @@ void SameAnswersAfterEachStatement(const std::string& file, RuntimeOptions optio
 void NumbersForAGrouping(const std::string& file) {
   Tables tables(file, {1, 1, uint64_t{1} << 30}, 256 << 20);
   const auto table = tables.Stored("numbered");
-  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 24);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 40);
   BudgetResource scratch(budget);
   std::vector<Needed> needed(table.schema().fields.size(), Needed::AsGroupKey);
   needed[kEmpty] = Needed::Yes;
@@ -173,6 +174,10 @@ void NumbersForAGrouping(const std::string& file) {
     for (const auto& column : columns) REQUIRE(!TextEntriesOf(column));
     for (uint64_t row = 0; row < rows; ++row) REQUIRE(StringAt(columns[kEmpty], row) == StringAt(Columns(batch)[kEmpty], row));
   }
+  // A query with little memory gets the texts, which take none of it.
+  const auto little = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 * rows - 1);
+  BudgetResource small(little);
+  REQUIRE(!Dictionary(Columns(ImportBatch(little, &small, batch, false, needed, 1))[kFew]));
   // Each of so many threads would see only one batch of the 4,000 rows with a dictionary.
   REQUIRE(Dictionary(Columns(one)[kMany]) && !Dictionary(Columns(many)[kMany]));
 }
@@ -213,6 +218,34 @@ void DeletedTextsGo(const std::string& file) {
   sql::rewrite_piece_rows = usual;
   // Other texts take the place of most.
   REQUIRE(!left("i % 4000 = 1", "UPDATE t SET t = 'other ' || i WHERE i % 4000 >= 1000"));
+}
+
+// The numbers take room in the query, and the texts of a table do not. So a grouping that has just enough memory without
+// numbers must not need more with them.
+void TightLimits(const std::string& file, const std::string& spill) {
+  for (const bool on_disk : {false, true}) {
+    RuntimeOptions options{1, 1, uint64_t{1} << 30};
+    if (on_disk) options.spill_directory = spill;
+    const auto runtime = MakeTestRuntime(options);
+    Session session(runtime, 256 << 20);
+    if (!on_disk) (void)WriteParquet(session.Sql("SELECT i, 'key ' || i * 31 % 19 AS few, 'n' || i * 7919 % 300 AS many, i * 271 % 1009 AS v FROM range(20000) t(i)"), file);
+    session.RegisterQuery("file", ScanParquet(session, file));
+    (void)session.Execute("CREATE TABLE numbered AS SELECT * FROM file; CREATE TABLE plain AS SELECT * FROM numbered");
+    // This makes large batches of the small ones that the scan has left.
+    for (const auto* name : {"numbered", "plain"}) (void)session.Execute(With("DELETE FROM {} WHERE i = 7", name));
+    const auto numbered = std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", "numbered")->payload).table;
+    REQUIRE(Numbered(numbered, 1) == numbered.batches().size() && numbered.batches().front().num_rows() > 15000);
+    const std::string query = on_disk ? "SELECT few, count(*) AS n FROM {} GROUP BY few" : "SELECT few, many, sum(v) AS a FROM {} GROUP BY few, many";
+    const auto works = [&](const std::string& table, uint64_t limit) {
+      try { return session.Sql(With(query, table)).Collect({.memory_limit = limit}).num_rows() > 0; }
+      catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; }
+      return false;
+    };
+    uint64_t limit = 32 << 10;
+    while (!works("plain", 2 * limit)) limit *= 2;
+    while (!works("plain", limit)) limit += limit / 16;
+    if (!works("numbered", limit)) throw std::runtime_error("with " + std::to_string(limit) + " bytes a grouping works only without numbers\n" + query);
+  }
 }
 
 // Threads read a row group in parts, and each decodes the dictionary. The table keeps one of them for each row group.
@@ -266,6 +299,7 @@ int main() {
     Memory(file);
     PartsOfARowGroup(file);
     DeletedTextsGo((folder.path / "long.parquet").string());
+    TightLimits((folder.path / "tight.parquet").string(), folder.path.string());
     joined_batch_bytes = 10000;
     SameAnswersAfterEachStatement(file, {8, 2, uint64_t{1} << 30}, 256 << 20);
     SameAnswersAfterEachStatement(file, {4, 2, uint64_t{1} << 30, folder.path}, 64 << 20);

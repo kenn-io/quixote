@@ -671,9 +671,13 @@ namespace {
   return true;
 }
 
-bool PaysAsNumbers(const Column& column, uint64_t rows, size_t threads) {
+bool PaysAsNumbers(const QueryBudget& budget, const Column& column, uint64_t rows, size_t threads) {
   const auto* entries = TextEntriesOf(column);
-  return entries && TextEntries::Pays(entries->dictionary->length, std::max(rows, entries->dictionary_rows / threads));
+  if (!entries || !TextEntries::Pays(entries->dictionary->length, std::max(rows, entries->dictionary_rows / threads))) return false;
+  // The texts take no room in the query, because they stay in the table. So they have to do where all threads together
+  // would need more than a sixteenth of the limit for one column of numbers, or where the query needs its memory already.
+  const auto& memory = *budget.state();
+  return (column.offset + rows) * sizeof(uint32_t) <= memory.limit / threads / 16 && memory.Used() <= memory.limit / 2;
 }
 
 // The column as the readers of group keys want it: see Dictionary in utf8.h. The dictionary stays that of the table.
@@ -716,7 +720,7 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
       data->columns.emplace_back();
       continue;
     }
-    if (!needed.empty() && needed[i] == Needed::AsGroupKey && PaysAsNumbers(Columns(input)[i], input.num_rows(), threads)) {
+    if (!needed.empty() && needed[i] == Needed::AsGroupKey && PaysAsNumbers(*budget, Columns(input)[i], input.num_rows(), threads)) {
       const auto& column = Columns(input)[i];
       data->columns.push_back(Numbers(budget, column, column.validity.ImportInto(budget->state()->ledger, owners), input.num_rows()));
       continue;
