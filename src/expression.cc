@@ -3763,9 +3763,6 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
 
 std::vector<size_t> TextKeySlots(const BoundPlan& plan) {
   std::vector<size_t> slots;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  return slots;  // That grouping reads its keys as text.
-#endif
   if (!plan.aggregate) return slots;
   std::vector<bool> needs_text;
   const auto mark = [&](size_t slot) {

@@ -782,7 +782,8 @@ in input order. An offset at or beyond the end returns an empty result.
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
 The expressions of the select list right before a limit are computed after it, so
-a row that the limit or its offset leaves out raises no error there either. DuckDB
+a row that the limit or its offset leaves out raises no error there either. That is
+also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.

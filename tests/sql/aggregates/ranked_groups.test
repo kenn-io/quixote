@@ -69,18 +69,43 @@ SELECT DISTINCT city, code, count(*) AS n FROM shops JOIN sales ON id = shop GRO
 ----
 city utf8  code utf8  n int64
 
-statement error Invalid
+# A value that fails for a group counts only if the order needs it. The LIMIT leaves that group out.
+# DuckDB computes it for every group here.
+skipif duckdb
+query
 SELECT id, label, city, CAST(id AS TINYINT) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int8  total int64
+1         1           west       1             2
+
+statement error Invalid
+SELECT id, label, city, CAST(id AS TINYINT) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
 ----
 overflow
 
-statement error Invalid
+# DuckDB computes this for every group, too.
+skipif duckdb
+query
 SELECT id, label, city, 10 // id AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int64  total int64
+1         1           west       10             2
+
+statement error Invalid
+SELECT id, label, city, 10 // id AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
 ----
 division by zero
 
-statement error Invalid
+# DuckDB computes this for every group, too.
+skipif duckdb
+query
 SELECT id, label, city, CAST(code AS INTEGER) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int32  total int64
+1         1           west       1              2
+
+statement error Invalid
+SELECT id, label, city, CAST(code AS INTEGER) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
 ----
 invalid cast
 
