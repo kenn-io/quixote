@@ -550,3 +550,13 @@ table result: each row of deals
 ----
 line 14, column 7: these are many rows, and one value is needed
     write one of its columns, such as `last(bids of (code, place) through done).code`
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = result of 2.0
+----
+line 5, column 7: the table 'result' looks into itself
+    a table can only look into tables above it

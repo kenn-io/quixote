@@ -235,6 +235,13 @@ class TableChecker {
     Unknown(name, place);
   }
 
+  // The place of the table whose rows these are. The parser knows the name, but it can be that of this table.
+  std::size_t Above(const Node& rows) const {
+    const auto table = places_.find(rows.text);
+    if (table == places_.end()) Refuse(rows.place, "the table '" + rows.text + "' looks into itself", "a table can only look into tables above it");
+    return table->second;
+  }
+
   // How a program writes a name or a column of a row, or nothing for all else.
   static std::string Written(const Node& node) {
     if (node.kind == Node::Kind::Name) return node.text;
@@ -267,8 +274,7 @@ class TableChecker {
     if (in_aggregate_) NotYet(node.place, "a lookup inside of an aggregate");
     if (Grouped()) NotYet(node.place, "a lookup in a table of groups");
     const auto& rows = *node.parts[0];
-    if (!places_.contains(rows.text)) Refuse(rows.place, "the table '" + rows.text + "' looks into itself", "a table can only look into tables above it");
-    const auto place = places_.at(rows.text);
+    const auto place = Above(rows);
     const auto& other = above_[place];
     if (other.kind != TableCore::Kind::Input) NotYet(rows.place, "a lookup into a table that is no input");
     if (!other.time) NotYet(rows.place, "a lookup into an input without a time");
@@ -354,7 +360,7 @@ class TableChecker {
       case Node::Kind::Call: return Call(node);
       case Node::Kind::Rows:
         Refuse(node.place, "these are many rows, and one value is needed",
-               "write one of its columns, such as `" + Example(above_[places_.at(node.text)], &node) + "." + above_[places_.at(node.text)].columns.front().name + "`");
+               "write one of its columns, such as `" + Example(above_[Above(node)], &node) + "." + above_[Above(node)].columns.front().name + "`");
     }
     Refuse(node.place, "this has no value");
   }

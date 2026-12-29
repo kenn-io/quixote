@@ -297,15 +297,19 @@ class Parser {
       ++at_;
       return Finish(Make(kind, t.place, text));
     };
-    std::string digits(t.text);
-    std::erase(digits, '_');
-    if (t.kind == Token::Kind::Int) return literal(Node::Kind::Int, digits);
-    if (t.kind == Token::Kind::Decimal) return literal(Node::Kind::Decimal, digits);
-    if (t.kind == Token::Kind::Float) return literal(Node::Kind::Float, digits);
+    const std::string word(t.text);
+    const auto number = [&](Node::Kind kind) {
+      auto digits = word;
+      std::erase(digits, '_');
+      return literal(kind, std::move(digits));
+    };
+    if (t.kind == Token::Kind::Int) return number(Node::Kind::Int);
+    if (t.kind == Token::Kind::Decimal) return number(Node::Kind::Decimal);
+    if (t.kind == Token::Kind::Float) return number(Node::Kind::Float);
     if (t.kind == Token::Kind::Text) return literal(Node::Kind::Text, Unquote(t.text));
     if (t.kind == Token::Kind::Moment) NotYet(t.place, "a date or time that is written out");
-    if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, digits);
-    if (Sees("missing") || Sees("not")) NotYet(t.place, "`" + digits + "`");
+    if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
+    if (Sees("missing") || Sees("not")) NotYet(t.place, "`" + word + "`");
     if (Take("(")) {
       // They are no levels of the tree, but the parser calls itself for each.
       if (++brackets_ > kMostBrackets) Refuse(t.place, "more than " + std::to_string(kMostBrackets) + " brackets inside of one another", "give a part of it a name with `let`");
@@ -316,13 +320,13 @@ class Parser {
     }
     if (SeesName()) {
       const bool picks = Sees("last") || Sees("next") || Sees("history");
-      if (picks && (token(1).kind == Token::Kind::Int || Sees("of", 1) || Sees("up", 1))) NotYet(t.place, "a window such as `" + digits + " … of`");
+      if (picks && (token(1).kind == Token::Kind::Int || Sees("of", 1) || Sees("up", 1))) NotYet(t.place, "a window such as `" + word + " … of`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
       if (Sees("(", 1)) return Call();
       if (Sees("[", 1) || Sees("of", 1))
-        Refuse(t.place, "there is no table '" + digits + "' above", "a table can only look into tables above it");
+        Refuse(t.place, "there is no table '" + word + "' above", "a table can only look into tables above it");
       ++at_;
-      return Finish(Make(Node::Kind::Name, t.place, digits));
+      return Finish(Make(Node::Kind::Name, t.place, word));
     }
     Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
   }

@@ -172,3 +172,29 @@ table result: each row of large
   y = float("1.5")
 ----
 line 5, column 7: `float` of a text is not supported yet
+
+# Every name can have letters of both sizes, digits and underscores, and most words of the language are names too.
+statement ok
+CREATE TABLE named AS SELECT 'A' AS _sym_1, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS "timeOf_Day", 1.5::DOUBLE AS bid_price, 2.0::DOUBLE AS "last", 3.0::DOUBLE AS "Open2"
+
+program
+input named
+  series _sym_1 : text
+  time timeOf_Day : instant
+  bid_price : float
+  last : float
+  Open2 : float
+
+table by_symbol_2: each row of named
+  let half_of_it = bid_price * 0.5
+  let row_before = last(named of _sym_1 through timeOf_Day)
+  a_b   = half_of_it + 1_000
+  first = last * Open2
+  _     = named.bid_price + row_before.bid_price
+
+table result: each group of by_symbol_2 by _sym_1
+  max_of_a_b = max(a_b + _)
+  key        = max(first)
+----
+_sym_1 utf8  max_of_a_b float64?  key float64
+A            1003.75              6.0
