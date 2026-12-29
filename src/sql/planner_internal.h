@@ -938,6 +938,10 @@ void RestoreEmptyGroups(PlannerState& st, Relation& rel, const DomainRows& rows,
 // LIMIT and OFFSET that count the rows of one domain row.
 Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
                      std::vector<SortKey> order, std::optional<uint64_t> limit, uint64_t offset);
+// LIMIT 1 for each domain row, with these columns of the row that is first in the order. It keeps one row for each of them
+// in memory, where LimitForDomain keeps all rows. That one is faster if there are few. Nothing if an aggregate cannot do it.
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order);
 
 // A subquery's rows for each distinct combination of the outer columns it reads. `query` selects
 // them by equality with columns added to the outer relation, a form that every kind of subquery
