@@ -874,7 +874,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     const uint64_t eval_count = selection ? count : tile_n;
     Selection tile_sel;
     if (selection) tile_sel = selection->subspan(tile_start, tile_n);
-    const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), eval_begin, eval_count, tile_sel);
+    ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), eval_begin, eval_count, tile_sel);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
     // The place in the batch of a row of the tile, as a selection gives it to the caller.
     auto batch_row = [&](size_t r) -> uint32_t {
@@ -883,11 +883,12 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
 
     std::byte* rows_base = w.tile_rows.data();
     // From here on, `n` staged rows of the tile, each for the row `row_at` or for the run that starts there.
-    const size_t runs = layout_.foldable && w.run_gauge.Look()
-        ? FoldRuns(w, scratch, input, eval_begin, eval_count, tile_sel, tile_n) : 0;
+    const bool search = layout_.foldable && w.run_gauge.Look();
+    const size_t runs = search ? FoldRuns(w, scratch, input, eval_begin, eval_count, tile_sel, tile_n) : 0;
     const size_t n = runs ? runs : tile_n;
     if (runs) tile_sel = Selection(std::span(w.run_rows).first(runs));
     else std::memset(rows_base, 0, n * stride);
+    if (search) reuse.MoveTo(eval_begin, eval_count, tile_sel);  // The search has read the keys.
     uint64_t* h64 = w.tile_h64.data();
     std::memset(h64, 0, n * sizeof(uint64_t));
     if (text_count != 0) {
