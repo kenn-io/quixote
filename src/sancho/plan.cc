@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -166,28 +167,32 @@ class Planner {
     if (!found) Refuse(input.place, "there is no table '" + input.name + "'", "register it in the session, or give it with the call");
     const auto visible = [](const sql::ColumnRef& column) { return !column.hidden && !column.second_name; };
     std::vector<Expr> checks, columns;
+    std::map<std::string_view, std::vector<const sql::ColumnRef*>> by_name;
+    for (const auto& column : found->columns)
+      if (visible(column)) by_name[column.name].push_back(&column);
     Rows out{found->query, Names(input.columns.size())};
     for (std::size_t c = 0; c < input.columns.size(); ++c) {
       const auto& column = input.columns[c];
       const auto shown = input.name + "." + column.name;
-      const auto same = [&](const sql::ColumnRef& other) { return visible(other) && other.name == column.name; };
-      const auto at = std::ranges::find_if(found->columns, same);
-      if (at == found->columns.end()) {
-        std::string all;
+      const auto same = by_name.find(column.name);
+      if (same == by_name.end()) {
+        Names all;
         for (const auto& other : found->columns)
-          if (visible(other)) all += (all.empty() ? "" : ", ") + other.name;
-        Refuse(column.place, "the table '" + input.name + "' has no column '" + column.name + "'", "it has " + all);
+          if (visible(other)) all.push_back(other.name);
+        Refuse(column.place, "the table '" + input.name + "' has no column '" + column.name + "'", "it has " + List(all));
       }
-      if (std::find_if(at + 1, found->columns.end(), same) != found->columns.end())
+      if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
+      const auto* const at = same->second.front();
       if (at->unreadable) Refuse(column.place, *at->unreadable, {}, ErrorCode::NotImplemented);
       if (!Fits(at->type, column, shown))
         Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type.kind), OtherType(at->type, column), ErrorCode::Type);
       if (!needs.columns[c]) continue;
       auto value = Col(at->physical);
+      const bool needed = input.time == c || std::ranges::find(input.keys, c) != input.keys.end();  // Then the type cannot say otherwise.
       if (at->nullable && !column.type.optional)
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
-                                                                             column.name == TimeName(input) ? "" : "write `" + Name(column.type.kind) + "?`")));
+                                                                             needed ? "" : "write `" + Name(column.type.kind) + "?`")));
       if (column.type.kind == Kind::Int && at->type == quixote::Type::UInt64)
         checks.push_back(detail::ExprAccess::Assert(value.IsNull().Or(value.LessEqual(Lit(std::numeric_limits<int64_t>::max()))),
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
@@ -195,12 +200,10 @@ class Planner {
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));
     }
-    for (auto& check : checks) out.query = out.query.Filter(std::move(check));
+    if (!checks.empty()) out.query = out.query.Filter(sql::FoldBalanced(std::move(checks), &Expr::And));
     out.query = out.query.Select(OrOne(std::move(columns), Fresh()));
     return out;
   }
-
-  static std::string TimeName(const TableCore& table) { return table.time ? table.columns[*table.time].name : ""; }
 
   // The rows of one table while its steps are computed.
   struct Work {

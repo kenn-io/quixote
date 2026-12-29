@@ -77,6 +77,9 @@ struct TableCore {
 // The tables stand below all that they read. The last one is the result.
 using Core = std::vector<TableCore>;
 
+// For a message: the names with commas. A table can have thousands, so it shows the first ones and how many there are.
+std::string List(const std::vector<std::string>& names);
+
 // The nearest number of a literal, whatever the locale. Infinite if there is none.
 double NearestFloat(const std::string& text);
 

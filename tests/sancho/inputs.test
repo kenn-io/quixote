@@ -253,3 +253,41 @@ input daily
 table result: each row of daily
 ----
 line 4, column 8: 'day' is both a series and the time
+
+# The type of a key cannot allow missing values, so there is no hint to write one that does.
+statement ok
+CREATE TABLE holes AS SELECT * FROM (VALUES ('a', 1.5::DOUBLE), (NULL, 2.5)) AS t(name, x)
+
+program error Invalid
+input holes
+  name : text
+  x : float
+
+table result: each row of holes
+  keep name
+----
+line 2, column 3: a value of holes.name is missing, and its type allows none
+    write `text?`
+
+program error Invalid
+input holes
+  key name : text
+  x : float
+
+table result: each row of holes
+----
+line 2, column 7: a value of holes.name is missing, and its type allows none
+
+# A message names the first columns of a wide table.
+statement ok
+CREATE TABLE broad AS SELECT 1 AS c01, 2 AS c02, 3 AS c03, 4 AS c04, 5 AS c05, 6 AS c06, 7 AS c07, 8 AS c08, 9 AS c09, 10 AS c10, 11 AS c11, 12 AS c12, 13 AS c13, 14 AS c14, 15 AS c15, 16 AS c16,
+  17 AS c17, 18 AS c18, 19 AS c19, 20 AS c20, 21 AS c21, 22 AS c22, 23 AS c23, 24 AS c24, 25 AS c25, 26 AS c26, 27 AS c27, 28 AS c28, 29 AS c29, 30 AS c30, 31 AS c31, 32 AS c32
+
+program error Invalid
+input broad
+  c : int
+
+table result: each row of broad
+  keep c
+----
+c28, c29, c30, and 2 more

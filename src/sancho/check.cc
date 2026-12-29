@@ -24,6 +24,13 @@ std::string Name(Type::Kind kind) {
   return {};
 }
 
+std::string List(const std::vector<std::string>& names) {
+  constexpr std::size_t kShown = 30;
+  std::string out;
+  for (std::size_t i = 0; i < std::min(names.size(), kShown); ++i) out += (i ? ", " : "") + names[i];
+  return names.size() > kShown ? out + ", and " + std::to_string(names.size() - kShown) + " more" : out;
+}
+
 double NearestFloat(const std::string& text) { return detail::CNumericLocale::Get().ToDouble(text.c_str(), nullptr); }
 
 namespace {
@@ -35,9 +42,9 @@ bool Number(Kind kind) { return kind == Kind::Int || kind == Kind::Float || kind
 ValuePtr Make(Value value) { return std::make_shared<const Value>(std::move(value)); }
 
 std::string List(const std::vector<Column>& columns) {
-  std::string out;
-  for (const auto& c : columns) out += (out.empty() ? "" : ", ") + c.name;
-  return out;
+  std::vector<std::string> names;
+  for (const auto& c : columns) names.push_back(c.name);
+  return sancho::List(names);
 }
 
 std::optional<std::size_t> Find(const std::vector<Column>& columns, std::string_view name) {

@@ -1,5 +1,6 @@
 """Sancho from Python and through ADBC. What a program answers is tested in tests/sancho."""
 import datetime
+import os
 
 import pyarrow as pa
 import pytest
@@ -51,6 +52,17 @@ def test_inputs_are_tables_of_the_session_or_of_the_call(session):
         session.sancho(PROGRAM)
     assert pa.table(session.sancho(PROGRAM, tables={"quotes": QUOTES}).collect()).equals(ANSWER)
     assert session.tables() == ["trades"]  # What a call brings does not stay.
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_inputs_can_be_files(session, tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
+    for name, table in (("trades", TRADES), ("quotes", QUOTES)):
+        # What the program does not name is not read, also if its type means nothing to it.
+        pq.write_table(table.append_column("other", pa.array([b"x"] * len(table))), tmp_path / f"{name}.parquet", row_group_size=1)
+    session.register("trades", tmp_path / "trades.parquet")
+    result = session.sancho(PROGRAM, tables={"quotes": session.scan_parquet(tmp_path / "quotes.parquet")})
+    assert pa.table(result.collect()).equals(ANSWER)
 
 
 def test_the_result_is_a_query_like_any_other(session):
