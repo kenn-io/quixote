@@ -154,11 +154,12 @@ std::optional<Batch> RestoredOrder::Merge(QueryState& query, std::span<Run> runs
     heap_.push_back(at);
     std::push_heap(heap_.begin(), heap_.end(), later);
   };
+  if (given_ >= wanted_) return {};
   if (due_) {
     advance(*due_);
     due_.reset();
   }
-  if (heap_.empty() || given_ >= wanted_) return {};
+  if (heap_.empty()) return {};
   // The heads that rows come from. Those that have ended stay until the rows are copied.
   std::pmr::vector<Batch> batches(resource_.get());
   std::pmr::vector<SortRow> rows(resource_.get());
