@@ -638,6 +638,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
+- `regexp_matches`, `regexp_extract` and `regexp_replace` take options as a constant at the
+  end, as in DuckDB: `i` ignores case, `s` lets `.` match a newline too, `l` looks for the
+  pattern as plain text, and `g` in `regexp_replace` changes every match, as in
+  `regexp_replace(s, 'colou?r', 'color', 'gi')`. `c`, `m`, `n` and `p` ask for what holds
+  without them. Any other letter is an error.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
   full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
