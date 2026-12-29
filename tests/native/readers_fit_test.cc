@@ -180,6 +180,22 @@ void AFetchCountsOnlyItsRows(const std::string& path) {
   }
 }
 
+// By the estimate there is room for one reader. The first one takes less than that, but where its row lies decides about it, so the
+// next one can take more. The others wait on.
+void AFetchBelievesItsEstimate(const std::string& path) {
+  bool came_back = false;
+  Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
+    if (self.Rests(query, index)) return InvokeResult::Waiting;
+    if (!came_back && index) return InvokeResult::Ready;
+    const bool back = !came_back && self.batches[0];
+    const auto status = self.Next(query, index);
+    came_back |= back;
+    if (back) CHECK(self.Rests(query, 1));
+    return Go(self, status);
+  }, 4, 400 << 10, kGroupRows, {5, 20'005, 40'005, 60'005});
+  CHECK(came_back);
+}
+
 // A file of the application.
 struct InMemory : RandomAccessFile {
   explicit InMemory(const std::string& path) {
@@ -374,6 +390,7 @@ int main(int argc, char** argv) {
   RUN(RoomComesBack(uneven));
   RUN(OldPartsDoNotCount(uneven));
   RUN(AFetchCountsOnlyItsRows(path));
+  RUN(AFetchBelievesItsEstimate(path));
   // Numbers that need all of their 64 bits. So each row group has about a twelfth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 250'000;
   const auto large = (dir / "large.parquet").string();

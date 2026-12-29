@@ -2163,7 +2163,9 @@ void State::Measure(QueryState& query, Context& context) {
   } while (!measured_.compare_exchange_weak(before, all, std::memory_order_acq_rel, std::memory_order_relaxed));
   const auto& state = *budget_->state();
   const auto most = std::max({state.most_used.load(std::memory_order_relaxed), state.Used(), uint64_t{1}});
-  const auto fits = static_cast<uint16_t>(std::min(double(MostContexts()), all.contexts * (0.75 * double(state.limit)) / double(most)));
+  // What the reader of a fetch takes depends on where its rows lie. So one that took less than its estimate says nothing.
+  const auto each = std::max(double(most) / all.contexts, plan_.positions ? 1024.0 * all.kib : 0);
+  const auto fits = static_cast<uint16_t>(std::min(double(MostContexts()), 0.75 * double(state.limit) / each));
   // Each change wakes all that wait, so a small one is not worth it.
   if (fits >= now.contexts + (now.contexts + 3) / 4) {
     if (fitting_.compare_exchange_strong(now, {all.kib, fits, now.round}, std::memory_order_seq_cst)) query.Wake();
