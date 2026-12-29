@@ -2699,6 +2699,25 @@ std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const 
   return node.value;
 }
 
+// The type with parts that can all be null, except for the keys of a map.
+Type WithNullableParts(const Type& type) {
+  detail::CheckStack();
+  const auto part = [](Field field, bool nullable) {
+    field.type = WithNullableParts(field.type);
+    field.nullable = field.nullable || nullable;
+    return field;
+  };
+  if (type.is_list()) {
+    auto item = part(type.value_field(), true);
+    return type.offset_width() == 8 ? Type::LargeList(std::move(item)) : Type::List(std::move(item));
+  }
+  if (type.id() == TypeId::kMap) return Type::Map(part(type.key_field(), false), part(type.item_field(), true), type.keys_sorted());
+  if (type.id() != TypeId::kStruct) return type;
+  std::vector<Field> fields;
+  for (const auto& field : type.fields()) fields.push_back(part(field, true));
+  return Type::Struct(std::move(fields));
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
@@ -2821,6 +2840,10 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
                          val.is_untyped_null ? expected_type : std::optional<Type>(val.type));
       if (!val.is_untyped_null) {
+        // The result has the type of the value, as in DuckDB. But a default can have a NULL where no value has one, such as
+        // in a list beside map_keys(m).
+        if (val.type.is_nested() && !fb.is_untyped_null && fb.type != val.type)
+          val = CoerceTo(st, std::move(val), WithNullableParts(val.type), ast.args[0].pos);
         fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
       } else if (!fb.is_untyped_null) {
         whole = fb.whole;
