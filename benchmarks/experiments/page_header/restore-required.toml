@@ -1,4 +1,0 @@
-[[build]]
-name = "restore-required-validation"
-cwd = "$source"
-argv = ["patch", "--batch", "--reverse", "-p1", "-i", "$source/benchmarks/experiments/page_header/required-fault.patch"]

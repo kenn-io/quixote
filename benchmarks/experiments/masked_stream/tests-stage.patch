@@ -1,8 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -397,3 +397,5 @@
-   set_source_files_properties(benchmarks/experiments/masked_projection/masked_projection_avx2.cc
-     PROPERTIES COMPILE_OPTIONS "-mavx2;-mpopcnt")
- endif()
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/masked_stream/tests.cmake")

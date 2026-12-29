@@ -52,7 +52,7 @@ A query has to give the same answer under all of them, and a file needs nothing 
 | Condition | What it does | Runs as |
 |---|---|---|
 | `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
-| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
+| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. The template `shapes_on_disk.py` has queries that write to disk and still have an answer. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
 | Arrow layouts | Reads each table from Arrow batches of 0 to 500 rows: from values that begin later in their buffers and at odd addresses, from types with 64-bit offsets, and from texts in a dictionary that has a NULL. | `check_sql_tests.py quixote-arrow` in CI |
 
@@ -190,6 +190,24 @@ true
 
 endloop
 ```
+
+**`answers with N KiB`** is for a query that must not begin to need more memory. With `--little-memory` any other query may say
+that it needs more, so a change that makes it give up earlier would pass. This one has to answer with so much memory, on one
+thread, because the need of several depends on which of them is faster. It may write to disk. The line stands above a `query`
+that has its answer in the file, and a `skipif` can stand before or after it.
+
+```text
+answers with 96 KiB
+query
+SELECT sum(r * i) AS total FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(5000) AS n(i))
+----
+total int64
+31409365786
+```
+
+To find the number, run the query alone with `sqltest --threads 1 --memory N FILE:LINE` and other values of N. The last line of
+the output says whether it needed more. Write down about half as much again as the smallest N that is enough, because other
+standard libraries let their arrays grow in other steps. If a change is meant to need more, raise the number in the same way.
 
 **`skipif duckdb`** marks a test to which DuckDB gives another answer. The comment above it says why.
 

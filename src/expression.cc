@@ -436,46 +436,22 @@ Expr Expr::DayOfYear() const { return detail::ExprAccess::Make({detail::Op::DayO
 Expr Expr::Week() const { return detail::ExprAccess::Make({detail::Op::Week, {}, 0, Type::Int64, node_}); }
 Expr Expr::Quarter() const { return detail::ExprAccess::Make({detail::Op::Quarter, {}, 0, Type::Int64, node_}); }
 Expr Expr::Epoch() const { return detail::ExprAccess::Make({detail::Op::Epoch, {}, 0, Type::Float64, node_}); }
-Expr Coalesce(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "coalesce requires at least two arguments");
+Expr detail::ExprAccess::Fold(Op op, const char* name, std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, std::string(name) + " requires at least two arguments");
   // Keep the evaluation stack shallow while preserving left-to-right precedence.
   while (expressions.size() > 1) {
     size_t count = 0;
     for (size_t i = 0; i < expressions.size(); i += 2) {
       if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Coalesce, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+      else expressions[count++] = Make({op, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
     }
     expressions.erase(expressions.begin() + count, expressions.end());
   }
   return expressions.front();
 }
-Expr Greatest(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "greatest requires at least two arguments");
-  while (expressions.size() > 1) {
-    size_t count = 0;
-    for (size_t i = 0; i < expressions.size(); i += 2) {
-      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Greatest, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
-    }
-    expressions.erase(expressions.begin() + count, expressions.end());
-  }
-  return expressions.front();
-}
-Expr Least(std::vector<Expr> expressions) {
-  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "least requires at least two arguments");
-  while (expressions.size() > 1) {
-    size_t count = 0;
-    for (size_t i = 0; i < expressions.size(); i += 2) {
-      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
-      else expressions[count++] = detail::ExprAccess::Make({
-          detail::Op::Least, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
-    }
-    expressions.erase(expressions.begin() + count, expressions.end());
-  }
-  return expressions.front();
-}
+Expr Coalesce(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Coalesce, "coalesce", std::move(expressions)); }
+Expr Greatest(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Greatest, "greatest", std::move(expressions)); }
+Expr Least(std::vector<Expr> expressions) { return detail::ExprAccess::Fold(detail::Op::Least, "least", std::move(expressions)); }
 Expr Expr::Month() const {
   return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int64, node_});
 }
@@ -758,6 +734,23 @@ void Widen(Binding& operand, Type target) {
   operand.expr = std::move(cast);
 }
 
+// An integer as a decimal, with as many digits as its type can need, or as a literal has. False for other types.
+bool ToDecimal(Binding& x) {
+  if (x.field.type.id() == TypeId::Decimal128) return true;
+  if (!x.field.type.integer_bits()) return false;
+  if (x.expr->op == Op::Literal) {
+    auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+    auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+    bound->decimal = lit.value;
+    x.expr = std::move(bound);
+    x.field.type = lit.type;
+    return true;
+  }
+  const int bits = x.field.type.integer_bits();
+  Widen(x, Type::Decimal128(bits == 64 ? (x.field.type.is_unsigned_integer() ? 20 : 19) : bits == 32 ? 10 : 5, 0));
+  return true;
+}
+
 Type CommonInteger(Type a, Type b, bool comparison = false) {
   if (a.is_unsigned_integer() == b.is_unsigned_integer())
     return a.integer_bits() >= b.integer_bits() ? a : b;
@@ -788,12 +781,28 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
   Widen(right, target);
 }
 
+// As Promote, for a comparison, which also takes an integer beside a decimal.
+void PromoteForCompare(Binding& a, Binding& b) {
+  Promote(a, b, true);
+  if (a.field.type == b.field.type || (a.field.type.id() != TypeId::Decimal128 && b.field.type.id() != TypeId::Decimal128)) return;
+  ToDecimal(a);
+  ToDecimal(b);
+}
+
 // C Data field names are NUL-terminated. Keep literal bytes intact in the
 // bound expression and escape embedded NUL only in its display name.
 std::string LiteralName(std::string name) {
-  for (auto pos = name.find('\0'); pos != name.npos; pos = name.find('\0', pos + 2))
-    name.replace(pos, 1, "\\0");
-  return name;
+  const auto first = name.find('\0');
+  if (first == name.npos) return name;
+  const auto nuls = static_cast<size_t>(std::count(name.begin() + static_cast<std::ptrdiff_t>(first), name.end(), '\0'));
+  std::string out;
+  out.reserve(name.size() + nuls);
+  out.append(name, 0, first);
+  for (size_t i = first; i < name.size(); ++i) {
+    if (name[i] == '\0') out.append("\\0", 2);
+    else out.push_back(name[i]);
+  }
+  return out;
 }
 
 // Conditional branches can disagree about child nullability. Names, metadata,
@@ -1375,33 +1384,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       ChargePlanWork(SaturatingNodes(*between));
       return {std::move(between), inside};
     }
-    auto unify = [&](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return true;
-          if (!x.field.type.integer_bits()) return false;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return true;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-          return true;
-        };
-        if (to_decimal(a) && to_decimal(b)) return;
-      }
-    };
-    unify(left, low);
-    unify(left, high);
-    unify(low, high);
-    unify(left, low);
+    PromoteForCompare(left, low);
+    PromoteForCompare(left, high);
+    PromoteForCompare(low, high);
+    PromoteForCompare(left, low);
     const bool decimals = left.field.type.id() == TypeId::Decimal128 &&
                           low.field.type.id() == TypeId::Decimal128 &&
                           high.field.type.id() == TypeId::Decimal128;
@@ -1429,32 +1415,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Binding> items;
     items.reserve(node.fields.size());
     for (const auto& f : node.fields) items.push_back(Bind(*f.second, input, false, extract));
-    auto unify = [&](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return true;
-          if (!x.field.type.integer_bits()) return false;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return true;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-          return true;
-        };
-        to_decimal(a);
-        to_decimal(b);
-      }
-    };
-    for (auto& item : items) unify(left, item);
-    for (auto& item : items) unify(left, item);
+    for (auto& item : items) PromoteForCompare(left, item);
+    for (auto& item : items) PromoteForCompare(left, item);
     bool nullable = left.field.nullable;
     for (const auto& item : items) {
       nullable |= item.field.nullable;
@@ -1497,27 +1459,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::IsDistinctFrom) {
     auto right = Bind(*node.right, input, false, extract);
-    Promote(left, right, true);
-    if (left.field.type != right.field.type &&
-        (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
-      auto to_decimal = [](Binding& x) {
-        if (x.field.type.id() == TypeId::Decimal128) return;
-        if (!x.field.type.integer_bits()) return;
-        if (x.expr->op == Op::Literal) {
-          auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-          auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-          bound->decimal = lit.value;
-          x.expr = std::move(bound);
-          x.field.type = lit.type;
-          return;
-        }
-        const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-            : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-        Widen(x, Type::Decimal128(digits, 0));
-      };
-      to_decimal(left);
-      to_decimal(right);
-    }
+    PromoteForCompare(left, right);
     const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool ok = decimals || left.field.type == right.field.type;
     if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, right.field.type); ok = true; }
@@ -1542,31 +1484,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       thens.push_back(Bind(*node.fields[2 * k + 1].second, input, false, extract));
     }
     auto else_b = Bind(*node.otherwise, input, false, extract);
-    auto unify_cmp = [](Binding& a, Binding& b) {
-      Promote(a, b, true);
-      if (a.field.type != b.field.type &&
-          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
-        auto to_decimal = [](Binding& x) {
-          if (x.field.type.id() == TypeId::Decimal128) return;
-          if (!x.field.type.integer_bits()) return;
-          if (x.expr->op == Op::Literal) {
-            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
-            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
-            bound->decimal = lit.value;
-            x.expr = std::move(bound);
-            x.field.type = lit.type;
-            return;
-          }
-          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
-              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
-          Widen(x, Type::Decimal128(digits, 0));
-        };
-        to_decimal(a);
-        to_decimal(b);
-      }
-    };
-    for (auto& w : whens) unify_cmp(left, w);
-    for (auto& w : whens) unify_cmp(left, w);
+    for (auto& w : whens) PromoteForCompare(left, w);
+    for (auto& w : whens) PromoteForCompare(left, w);
     for (const auto& w : whens) {
       const bool decimals = left.field.type.id() == TypeId::Decimal128 && w.field.type.id() == TypeId::Decimal128;
       bool ok = decimals || left.field.type == w.field.type;

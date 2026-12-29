@@ -1,5 +1,0 @@
-[[check]]
-name = "request-export-contracts"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest",
-  "$repo/tests/tools/test_io_trace.py", "-q", "--tb=short"]

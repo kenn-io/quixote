@@ -363,6 +363,27 @@ void ParserAndDepthTests() {
 
   // Mixing ? and $1 rejected
   ExpectThrows([&] { (void)s.Sql("SELECT ? + $1"); }, ErrorCode::Invalid, "cannot mix");
+
+  // Duplicate STRUCT field names are rejected case-insensitively, and wide STRUCT types parse linearly.
+  ExpectThrows([&] { (void)s.Sql("SELECT CAST(NULL AS STRUCT(a INT, A INT))"); },
+               ErrorCode::Invalid, "two fields of the struct have the name 'A'");
+  std::string wide = "SELECT CAST(NULL AS STRUCT(";
+  for (int i = 0; i < 2000; ++i) {
+    if (i) wide += ',';
+    wide += "f" + std::to_string(i) + " INT";
+  }
+  wide += ")) AS s";
+  CHECK(s.Sql(wide).schema().fields[0].type.fields().size() == 2000);
+
+  // Embedded NUL bytes in a text literal are escaped in its display name without altering its value.
+  const std::string mixed("a\0\0b\0", 5);
+  const auto q_mixed = s.FromTable(IntTable("x", {1})).Select({LitUtf8(mixed)});
+  CHECK(q_mixed.schema().fields[0].name == "a\\0\\0b\\0");
+  CHECK(StringValues(q_mixed.Collect(), 0) == (std::vector<std::optional<std::string>>{mixed}));
+  const std::string many_nuls(4096, '\0');
+  const auto q_nuls = s.FromTable(IntTable("x", {1})).Select({LitUtf8(many_nuls)});
+  CHECK(q_nuls.schema().fields[0].name.size() == 8192);
+  CHECK(q_nuls.schema().fields[0].name.substr(0, 4) == "\\0\\0");
 }
 
 void GroupingLimitTests() {
@@ -1457,6 +1478,12 @@ void ReviewRegressionTests() {
       composed = std::move(next);
     }
     ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
+
+    // Comparing tuples adds few levels to a value that is nearly as deep as is allowed, however many values they have.
+    std::string deep = "0", ones;
+    for (int i = 0; i < 980; ++i) deep += " + 1";
+    for (int i = 0; i < 31; ++i) ones += ", 1";
+    CHECK(Values(s.Sql("SELECT (" + deep + ones + ") = (980" + ones + ")").Collect()) == (std::vector<Cell>{true}));
 
     std::string from_composed = "t a0";
     for (int wrap = 0; wrap < 3; ++wrap) {

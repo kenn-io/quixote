@@ -198,6 +198,17 @@ void TestMistakes() {
   Fails(good + "# Why.\nskipif sqlite\n" + good, 8, "only `skipif duckdb` is known");
   Fails(good + "# Why.\nskipif duckdb\n\n" + good, 9, "has to follow `skipif`");
   Fails(good + "# Why.\nskipif duckdb\n", 8, "has to follow `skipif`");
+
+  const std::string limit = "answers with 64 KiB\n", needs = "a query with its answer has to follow `answers with`";
+  Passes(limit + good);
+  Passes("# Why.\n" + limit + "skipif duckdb\n" + good + "# Why.\nskipif duckdb\n" + limit + good);
+  Fails(good + limit + "skipif duckdb\n" + good, 8, "say why DuckDB differs");
+  Fails(good + limit + limit + good, 8, "the query already has a line `answers with`");
+  for (const std::string words : {"", " with", " with KiB", " with 0 KiB", " with 1.5 KiB", " with -1 KiB", " with 64", " with 64 MiB", " with 64 KiB more"})
+    Fails(good + "answers" + words + "\n" + good, 7, "write it like this, with a whole number: `answers with 160 KiB`");
+  for (const auto& next : Words{"statement ok\nCREATE TABLE t (x BIGINT)\n", "statement error Invalid\nSELECT 1\n----\nx\n", "query same\nSELECT 1 AS x\n", "\nquery" + sql, "foreach x a b\n"})
+    Fails(good + limit + next, 8, needs);
+  Fails(good + limit, 7, needs);
 }
 
 void TestLoops() {
@@ -513,7 +524,7 @@ void TestPage() {
     if (line.starts_with("```")) inside = line == "```text", examples += "\n";
     else if (inside) examples += line + "\n";
   }
-  for (const std::string word : {"statement ok", "statement count", "statement error", "query\n", "query rowsort", "foreach", "skipif"})
+  for (const std::string word : {"statement ok", "statement count", "statement error", "query\n", "query rowsort", "foreach", "skipif", "answers with"})
     CHECK(Contains(examples, "\n" + word));
   Passes(examples);
 }
@@ -610,6 +621,24 @@ void TestLittleMemory() {
   }
   const auto none = Call({"--memory", "1", sort});
   Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
+
+  // The same sort has to answer. Only one thread is asked, and only with so much memory.
+  const auto enough = Write("enough.test", "answers with 256 KiB\n" + sorts), little = Write("little.test", sorts + "\n# Why.\nanswers with 1 KiB\n" + sorts);
+  for (const Words& arguments : {Words{"--little-memory", enough}, {"--threads", "2", "--memory", "1", little}, {"--stress", "--little-memory", little}, {little}}) {
+    const auto passes = Call(arguments);
+    Expect(passes.code == 0, "a query that has to answer does, or it is not asked", passes);
+  }
+  // With less than that it may still say that it needs more.
+  const auto less = Call({"--threads", "1", "--memory", "1", enough});
+  Expect(less.code == 0 && Contains(less.out, "0 queries wrote to disk and 1 needed more memory"), "a query that has to answer, with less memory", less);
+  const auto numbers = Call({"--little-memory", enough});
+  Expect(Contains(numbers.out, "1 query and 0 statements in 1 file passed, with --little-memory. In 4 runs,"), "the numbers are those of the four runs", numbers);
+  for (const Words& arguments : {Words{"--little-memory", little}, {"--threads", "1", "--memory", "1", little}, {"--threads", "1", "--memory", "2", little}}) {
+    const auto fails = Call(arguments);
+    Expect(fails.code == 1 && Contains(fails.out, "1 failed") && Contains(fails.out, "little.test:9") &&
+               Contains(fails.out, "this has to answer with 1 KiB, and it needed more memory. If the change is meant to need more, raise the number") && Contains(fails.out, "again: sqltest --threads 1 --memory "),
+           "a query that has to answer and does not", fails);
+  }
 
   const auto wrong = Call({"--little-memory", Write("wrong.test", "statement ok\nCREATE TABLE t AS SELECT i FROM range(20000) AS r(i)\n\nquery\nSELECT 1 AS x\n----\nx int64\n2\n")});
   Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 256)") && Contains(wrong.out, "again: sqltest --memory 256 "), "a wrong answer with little memory", wrong);
