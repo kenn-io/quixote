@@ -3064,14 +3064,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query));
   }
 
-  struct GroupSlice {
-    size_t source, begin, end;
-    // The range counts bitmap words of dense counts, not group IDs. It is one block, or the second half of one, and has so
-    // many keys.
-    bool dense_words = false;
-    uint32_t dense_rows = 0;
-  };
-
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // Group IDs are dense in insertion order. A morsel whose integer prefix
   // range misses every other morsel can publish its new groups directly.
@@ -3132,49 +3124,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return true;
   }
 
-  // Plan contiguous output slices without copying the group payloads. Abort
-  // before combining any rows if interleaved ranges would make tiny batches.
   bool PrepareOrderedGroups(size_t to_merge) {
-    if (std::ranges::any_of(plan_->values, [](const auto& expr) {
-          return ExtendedAggregate(*expr);
-        })) return false;
-    for (const auto& group : groups_)
-      if (group.state->OrderedKeys().size() != group.state->size()) return false;
-    auto* resource = resource_.get();
-    struct Cursor { size_t source, begin; int64_t key; };
-    std::pmr::vector<Cursor> cursors(resource);
-    for (size_t i = 0; i < groups_.size(); ++i) {
-      const auto keys = groups_[i].state->OrderedKeys();
-      if (!keys.empty()) cursors.push_back({i, 0, keys.front()});
-    }
-    const auto later = [](const Cursor& a, const Cursor& b) { return a.key > b.key; };
-    std::make_heap(cursors.begin(), cursors.end(), later);
-    std::pmr::vector<GroupSlice> slices(resource);
+    // Leave the spill decision unchanged for variable-size groups.
+    if (spill_ && has_variable_groups_ &&
+        MergeExceedsHeadroom(to_merge + groups_[*merge_target_].state->size(), true, *merge_target_)) return false;
+    std::pmr::vector<GroupSlice> slices(resource_.get());
     const auto max_slices = std::min<size_t>(4096, groups_.size() + to_merge / 256);
-    while (!cursors.empty()) {
-      if (slices.size() == max_slices) return false;
-      std::pop_heap(cursors.begin(), cursors.end(), later);
-      const auto cursor = cursors.back();
-      cursors.pop_back();
-      const auto keys = groups_[cursor.source].state->OrderedKeys();
-      const size_t end = cursors.empty() ? keys.size() :
-          std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
-      slices.push_back({cursor.source, cursor.begin, end});
-      if (end < keys.size()) {
-        cursors.push_back({cursor.source, end, keys[end]});
-        std::push_heap(cursors.begin(), cursors.end(), later);
-      }
-    }
-    // Adjacent slices can share exactly their boundary key. Fold left to
-    // right so a key split across three or more contexts is emitted once.
-    for (size_t i = 1; i < slices.size(); ++i) {
-      auto& prev = slices[i - 1];
-      const auto& next = slices[i];
-      auto& a = *groups_[prev.source].state;
-      auto& b = *groups_[next.source].state;
-      if (a.Key(prev.end - 1)[0] == b.Key(next.begin)[0])
-        b.MergeRow(next.begin, a, --prev.end);
-    }
+    // At most one quantum of 64-bit values while other contexts wait. Leave room for growth and output.
+    const auto max_bytes = std::min<uint64_t>(32768 * sizeof(int64_t), GroupHeadroom() / 8);
+    if (!MergeOrderedGroups(groups_, max_slices, max_bytes, slices)) return false;
     std::reverse(slices.begin(), slices.end());
     group_slices_.swap(slices);
     CountUnpublished();
@@ -6493,6 +6451,99 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
   }
 }
 
+// Computes a select list after the ORDER BY with a LIMIT that is above it, and so for the rows that are left. An error in
+// another row is not reported. The sort then carries the columns that the list reads, which costs next to nothing as long as
+// they stay where they are. `plans` go from the consumer to the source, and `at` is the place of the LIMIT.
+void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& source, size_t at) {
+  const auto limit = plans[at], sort = plans[at + 1], select = plans[at + 2];
+  const auto plain = [](const BoundPlan& plan) {
+    return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && !plan.emit_row_position && plan.distinct == BoundPlan::Distinct::None;
+  };
+  if (!limit->row_limit || !plain(*limit) || !limit->order.empty() || !limit->predicates.empty() || !IsPassThroughValues(*limit, sort->schema) ||
+      sort->order.empty() || sort->row_limit || !plain(*sort) || !sort->predicates.empty() || !IsPassThroughValues(*sort, select->schema) ||
+      !plain(*select) || !select->order.empty() || select->row_limit) return;
+  const bool first = at + 3 == plans.size();
+  const auto& input = (first ? source.schema : plans[at + 3]->schema).fields;
+  std::vector<bool> moves(select->values.size());
+  for (size_t v = 0; v < moves.size(); ++v) {
+    const auto& value = *select->values[v];
+    if (value.op == Op::Column || value.op == Op::Literal || value.op == Op::TypedNull ||
+        std::ranges::any_of(sort->order, [&](const auto& key) { return key.column == v; })) continue;
+    // A text or a list can be far larger than what is computed from it. And a scan gets the columns of many winners later,
+    // from many places of the file.
+    bool wide = first && source.scan && *limit->row_limit + limit->row_offset > kLateTopKMaxRows;
+    VisitColumnRefs(value, [&](size_t c) { wide = wide || input[c].type.has_byte_offsets() || input[c].type.is_nested(); });
+    moves[v] = !wide || CanFailOnAnyRow(value);
+  }
+  if (std::ranges::none_of(moves, std::identity{})) return;
+
+  const auto column = [](const Field& field, size_t c) { return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}); };
+  BoundPlan below{{{}, select->schema.metadata}, {}, select->predicates};
+  below.upstream = select->upstream;
+  const auto add = [&](Field field, std::shared_ptr<const BoundExpr> value) {
+    below.schema.fields.push_back(std::move(field));
+    below.values.push_back(std::move(value));
+    return below.values.size() - 1;
+  };
+  std::vector<std::shared_ptr<const BoundExpr>> list(moves.size()), inputs(input.size());
+  std::vector<size_t> kept(moves.size());
+  for (size_t v = 0; v < moves.size(); ++v) {
+    if (moves[v]) continue;
+    const auto& value = select->values[v];
+    kept[v] = add(select->schema.fields[v], value);
+    list[v] = column(select->schema.fields[v], kept[v]);
+    if (value->op == Op::Column && !inputs[value->column]) inputs[value->column] = column(input[value->column], kept[v]);
+  }
+  for (size_t v = 0; v < moves.size(); ++v) {
+    if (!moves[v]) continue;
+    VisitColumnRefs(*select->values[v], [&](size_t c) {
+      if (inputs[c]) return;
+      const auto& field = input[c];
+      // No user can write such a name.
+      inputs[c] = column(field, add({std::string("\0read", 5) + std::to_string(c), field.type, field.nullable, {}}, column(field, c)));
+    });
+    ExprCopies copies;
+    list[v] = ReplaceColumns(select->values[v], inputs, false, copies);
+  }
+  // Without any column there is nothing to sort or count.
+  auto sorted = std::make_shared<BoundPlan>(BoundPlan{below.schema});
+  for (size_t c = 0; c < below.values.size(); ++c) sorted->values.push_back(column(below.schema.fields[c], c));
+  auto page = std::make_shared<BoundPlan>(*sorted);
+  for (auto key : sort->order) {
+    key.column = kept[key.column];
+    sorted->order.push_back(key);
+  }
+  page->row_limit = limit->row_limit;
+  page->row_offset = limit->row_offset;
+  sorted->upstream = std::make_shared<BoundPlan>(std::move(below));
+  page->upstream = sorted;
+  plans[at + 2] = sorted->upstream;
+  plans[at + 1] = sorted;
+  plans[at] = page;
+  // A select that follows anyway, as after an ORDER BY that nobody sees, computes the list. Otherwise there is one more. That
+  // is also so if the select leaves out a value that can fail: its error counts for a row that is left.
+  const auto leaves_out = [&](size_t v) {
+    return moves[v] && CanFailOnAnyRow(*select->values[v]) && std::ranges::none_of(plans[at - 1]->values, [&](const auto& value) { return value->column == v; });
+  };
+  if (at && plain(*plans[at - 1]) && plans[at - 1]->order.empty() && !plans[at - 1]->row_limit && plans[at - 1]->predicates.empty() &&
+      std::ranges::all_of(plans[at - 1]->values, [](const auto& value) { return value->op == Op::Column; }) &&
+      std::ranges::none_of(std::views::iota(size_t{0}, moves.size()), leaves_out)) {
+    auto top = std::make_shared<BoundPlan>(*plans[at - 1]);
+    for (auto& value : top->values) value = list[value->column];
+    plans[at - 1] = top;
+  } else {
+    auto top = std::make_shared<BoundPlan>(BoundPlan{limit->schema});
+    top->values = std::move(list);
+    plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), top);
+    ++at;
+  }
+  for (size_t p = at; p-- > 0;) {
+    auto above = std::make_shared<BoundPlan>(*plans[p]);
+    above->upstream = plans[p + 1];
+    plans[p] = above;
+  }
+}
+
 // Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
 // computes such a column. An unnest makes several rows of one, in the order of the elements.
 bool KeepsRows(const BoundPlan& plan) {
@@ -6508,6 +6559,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   LimitBeforeSelect(plans, input->schema);
+  for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An

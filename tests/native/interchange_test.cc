@@ -1560,6 +1560,243 @@ void NestedNormalizationAndRollback() {
   norm_schema.release(&norm_schema);
 }
 
+// A fixed-size list imports as a list. Its items are not copied, and a slice of a large array only gets offsets for its
+// own rows.
+struct FixedSizeLists {
+  static void ReleaseTree(ArrowArray* a) {
+    for (int64_t i = 0; i < a->n_children; ++i)
+      if (a->children[i]->release) a->children[i]->release(a->children[i]);
+    a->release = nullptr;
+  }
+  // Twelve rows of three numbers behind one that belongs to no row. Row 10 is null, and so is the last number of row 11.
+  int32_t numbers[37];
+  uint8_t valid_rows[2] = {0xff, 0b1011};
+  uint8_t valid_numbers[5] = {0xff, 0xff, 0xff, 0xff, 0b01111};
+  const void* number_buffers[2] = {valid_numbers, numbers};
+  const void* row_buffers[1] = {valid_rows};
+  ArrowSchema number{"i", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* fields[1] = {&number};
+  ArrowSchema schema{"+w:3", "v", nullptr, ARROW_FLAG_NULLABLE, 1, fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray items{36, 1, 1, 2, 0, number_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* children[1] = {&items};
+  ArrowArray array{3, 1, 9, 1, 1, row_buffers, children, nullptr, ReleaseTree, nullptr};
+  FixedSizeLists() {
+    for (int32_t i = 0; i < 37; ++i) numbers[i] = i - 1;
+  }
+};
+
+void FixedSizeListsBecomeLists() {
+  FixedSizeLists in;
+  const auto batch = ImportArray(&in.schema, &in.array);
+  CHECK(!in.array.release && in.items.release);  // The batch keeps the numbers.
+  CHECK(batch.num_rows() == 3 && batch.schema().fields[0].type == Type::List(Field{"item", Type::Int32}));
+  ArrowSchema schema{};
+  ArrowArray out{};
+  ExportArray(batch, &schema, &out);
+  const auto& lists = *out.children[0];
+  const auto& items = *lists.children[0];
+  CHECK(items.buffers[1] == in.numbers);
+  CHECK(lists.offset < 8);
+  const auto* offsets = static_cast<const int32_t*>(lists.buffers[1]) + lists.offset;
+  CHECK(offsets[0] == 0 && offsets[1] == 3 && offsets[2] == 6 && offsets[3] == 9);
+  CHECK(in.numbers[items.offset + offsets[0]] == 27 && in.numbers[items.offset + offsets[2]] == 33);
+  schema.release(&schema);
+  out.release(&out);
+
+  auto runtime = MakeTestRuntime({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  const auto result = session.FromTable(Table::FromBatches(batch.schema(), {batch}))
+      .Select({Col("v").ListLength().Alias("n"), Col("v").ListElement(0).Alias("first"), Col("v").ListElement(2).Alias("last")})
+      .Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{3, {}, 3}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{27, {}, 33}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{29, {}, {}}));
+}
+
+void EmptyFixedSizeLists() {
+  FixedSizeLists none;
+  none.schema.format = "+w:0";
+  none.items.length = none.items.null_count = 0;
+  const auto empty = ImportArray(&none.schema, &none.array);
+  auto runtime = MakeTestRuntime({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  const auto lengths = session.FromTable(Table::FromBatches(empty.schema(), {empty})).Select({Col("v").ListLength()}).Collect();
+  CHECK(Values(lengths, 0) == (std::vector<Cell>{0, {}, 0}));
+
+  FixedSizeLists rows;
+  rows.array.length = rows.array.null_count = 0;
+  CHECK(ImportArray(&rows.schema, &rows.array).num_rows() == 0);
+}
+
+// Only the items of the rows are converted, and the source of the converted items can go early.
+void FixedSizeListsConvertTheirItems() {
+  static int releases = 0;
+  static const char payload[] = "twenty bytes of text";
+  alignas(16) uint8_t views[64] = {};
+  const int32_t two = 2, twenty = 20, broken = 7;
+  std::memcpy(views, &twenty, 4);      // Refers to a buffer that does not exist, but no row has this view.
+  std::memcpy(views + 8, &broken, 4);
+  std::memcpy(views + 16, &twenty, 4);
+  std::memcpy(views + 32, &two, 4);
+  std::memcpy(views + 36, "hi", 2);
+  std::memcpy(views + 48, &two, 4);
+  std::memcpy(views + 52, "yo", 2);
+  int64_t sizes[1] = {20};
+  const void* view_buffers[4] = {nullptr, views, payload, sizes};
+  const void* no_nulls[1] = {nullptr};
+  ArrowSchema text{"vu", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* texts[1] = {&text};
+  ArrowSchema inner{"+w:1", "item", nullptr, 0, 1, texts, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* inners[1] = {&inner};
+  ArrowSchema outer{"+w:3", "v", nullptr, 0, 1, inners, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* columns[1] = {&outer};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray views_array{4, 0, 0, 4, 0, view_buffers, nullptr, nullptr, [](ArrowArray* a) { ++releases; a->release = nullptr; }, nullptr};
+  ArrowArray* view_children[1] = {&views_array};
+  ArrowArray inner_array{3, 0, 1, 1, 1, no_nulls, view_children, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* inner_children[1] = {&inner_array};
+  ArrowArray outer_array{1, 0, 0, 1, 1, no_nulls, inner_children, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* outer_children[1] = {&outer_array};
+  ArrowArray root{1, 0, 0, 1, 1, no_nulls, outer_children, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&schema, &normalized_schema);
+  CHECK(!detail::interop::NeedsNormalize(&normalized_schema));
+  ArrowArray normalized{};
+  bool limited = false;
+  try {
+    (void)detail::interop::NormalizeArray(&schema, &normalized_schema, &root, &normalized, {.max_bytes = 23});
+  } catch (const EngineError& e) {
+    limited = e.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(limited && root.release && !normalized.release && releases == 0);
+  (void)detail::interop::NormalizeArray(&schema, &normalized_schema, &root, &normalized);
+  detail::interop::ReleaseConvertedSources(&normalized);
+  CHECK(releases == 1);
+  {
+    const auto batch = detail::interop::ReadArray(&normalized_schema, &normalized);
+    CHECK(batch.schema().fields[0].type == Type::List(Field{"item", Type::List(Field{"item", Type::Utf8}), false}));
+    ArrowSchema out_schema{};
+    ArrowArray out{};
+    ExportArray(batch, &out_schema, &out);
+    const auto& items = *out.children[0]->children[0]->children[0];
+    const auto* offsets = static_cast<const int32_t*>(items.buffers[1]) + items.offset;
+    CHECK(items.length == 3);
+    CHECK(std::string(static_cast<const char*>(items.buffers[2]) + offsets[0], offsets[3] - offsets[0]) == "twenty bytes of texthiyo");
+    out_schema.release(&out_schema);
+    out.release(&out);
+  }
+  CHECK(releases == 1 && !root.release);
+  normalized_schema.release(&normalized_schema);
+}
+
+// A slice of records converts only its own values, also inside a fixed-size list.
+void SlicesOfRecordsConvertTheirValues() {
+  // Forty records of a byte and a number, two in each list. Record 21 is null.
+  char bytes[40];
+  int32_t numbers[40];
+  for (int32_t i = 0; i < 40; ++i) {
+    bytes[i] = static_cast<char>('A' + i);
+    numbers[i] = i;
+  }
+  const uint8_t valid[5] = {0xff, 0xff, 0b11011111, 0xff, 0xff};
+  const void* byte_buffers[2] = {nullptr, bytes};
+  const void* number_buffers[2] = {nullptr, numbers};
+  const void* record_buffers[1] = {valid};
+  const void* no_nulls[1] = {nullptr};
+  ArrowSchema byte{"w:1", "b", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema number{"i", "n", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* fields[2] = {&byte, &number};
+  ArrowSchema record{"+s", "item", nullptr, ARROW_FLAG_NULLABLE, 2, fields, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* items[1] = {&record};
+  ArrowSchema list{"+w:2", "v", nullptr, 0, 1, items, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* columns[1] = {&list};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+  ArrowArray byte_array{40, 0, 0, 2, 0, byte_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray number_array{40, 0, 0, 2, 0, number_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+  ArrowArray* field_arrays[2] = {&byte_array, &number_array};
+  ArrowArray records{40, 1, 0, 1, 2, record_buffers, field_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* item_arrays[1] = {&records};
+  ArrowArray lists{2, 0, 10, 1, 1, no_nulls, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+  ArrowArray* column_arrays[1] = {&lists};
+  ArrowArray root{2, 0, 0, 1, 1, no_nulls, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&schema, &normalized_schema);
+  ArrowArray normalized{};
+  // Five offsets of the lists, and eight strings of one byte. All forty strings need more than 200 bytes.
+  CHECK(detail::interop::NormalizeArray(&schema, &normalized_schema, &root, &normalized, {.max_bytes = 66}) == 66);
+  const auto batch = detail::interop::ReadArray(&normalized_schema, &normalized);
+  normalized_schema.release(&normalized_schema);
+  auto runtime = MakeTestRuntime({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  const auto result = session.FromTable(Table::FromBatches(batch.schema(), {batch}))
+      .Select({Col("v").ListElement(0).StructField("b").Alias("b0"), Col("v").ListElement(0).StructField("n").Alias("n0"),
+               Col("v").ListElement(1).StructField("b").Alias("b1"), Col("v").ListElement(1).StructField("n").Alias("n1")})
+      .Collect();
+  CHECK(result.batches().size() == 1);
+  CHECK(Strings(result.batches()[0], 0) == (std::vector<std::string>{"U", "W"}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{20, 22}));
+  CHECK(Strings(result.batches()[0], 2).back() == "X");
+  CHECK(Values(result, 3) == (std::vector<Cell>{{}, 23}));
+}
+
+// A cancel is seen before each array, and while the offsets of a long one are written.
+void FixedSizeListsStopOnACancel() {
+  FixedSizeLists in;
+  in.schema.format = "+w:0";
+  in.array.offset = in.array.null_count = 0;
+  in.array.length = 100'000;
+  in.row_buffers[0] = nullptr;
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&in.schema, &normalized_schema);
+  for (const int allowed : {0, 1}) {
+    int looks = 0;
+    ArrowArray normalized{};
+    bool cancelled = false;
+    try {
+      (void)detail::interop::NormalizeArray(&in.schema, &normalized_schema, &in.array, &normalized,
+                                            {.cancelled = [&] { return looks++ == allowed; }});
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(cancelled && in.array.release && !normalized.release);
+  }
+  normalized_schema.release(&normalized_schema);
+}
+
+void WrongFixedSizeLists() {
+  const auto rejects = [](auto change, std::string_view message) {
+    FixedSizeLists in;
+    change(in);
+    std::string error;
+    try {
+      (void)ImportArray(&in.schema, &in.array);
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Invalid) error = e.what();
+    }
+    CHECK(error.find(message) != std::string::npos);
+    CHECK(in.array.release && in.schema.release);
+  };
+  rejects([](auto& in) { in.items.length = 35; }, "fewer items than its rows need");
+  rejects([](auto& in) { in.schema.format = "+w:4"; }, "fewer items than its rows need");
+  rejects([](auto& in) { in.array.offset = INT64_MAX / 2; }, "fewer items than its rows need");
+  rejects([](auto& in) { in.array.offset = -1; }, "negative or overflowing length or offset");
+  rejects([](auto& in) { in.schema.format = "+w:-1"; }, "invalid size of a fixed-size list");
+  rejects([](auto& in) { in.schema.format = "+w:3x"; }, "invalid size of a fixed-size list");
+  rejects([](auto& in) { in.schema.format = "+w:"; }, "invalid size of a fixed-size list");
+  rejects([](auto& in) { in.schema.n_children = 0; }, "needs one child");
+  rejects([](auto& in) { in.array.n_children = 0; }, "missing or released child");
+  rejects([](auto& in) { in.items.release = nullptr; }, "missing or released child");
+  rejects([](auto& in) { in.array.n_buffers = 2; }, "needs one buffer");
+  // Offsets of 32 bits cannot count these items.
+  rejects([](auto& in) {
+    in.array.offset = in.array.null_count = 0;
+    in.array.length = 715'827'883;
+    in.items.length = in.array.length * 3;
+  }, "use batches with fewer rows");
+}
+
 void MapDictionaryKeyNullability() {
   // Dictionary values: ["k1", "k2", null] with nullable dictionary schema.
   static const int32_t dict_offsets[4] = {0, 2, 4, 4};
@@ -1637,6 +1874,12 @@ int main() {
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
+  converted::FixedSizeListsBecomeLists();
+  converted::EmptyFixedSizeLists();
+  converted::FixedSizeListsConvertTheirItems();
+  converted::SlicesOfRecordsConvertTheirValues();
+  converted::FixedSizeListsStopOnACancel();
+  converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
         RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());

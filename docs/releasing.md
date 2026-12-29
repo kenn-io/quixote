@@ -153,7 +153,7 @@ does not establish that it ran against an installed artifact.
 
 | Public workflow | Behavioral checks |
 | --- | --- |
-| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_boolean.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
+| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_arrow_types.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
 | Aggregation followed by filter/project/limit | `tests/python/test_stages.py`, `test_limit.py`; installed `tests/consumer/query.cc` |
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |

@@ -1,9 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -51,5 +51,5 @@
-   InvokeResult Invoke(QueryState& query, std::size_t index) {
-     uint64_t remaining = 32768;
--    std::size_t available_bytes = 128U << 10;
-+    std::size_t available_bytes = 512U << 10;
-     InvokeResult result;
-     do {

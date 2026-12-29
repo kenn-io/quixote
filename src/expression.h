@@ -388,6 +388,8 @@ struct ExprAccess {
   static Expr Assert(Expr condition, std::string message);
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
+  // One of the operators that take any number of values, as a balanced tree of two each.
+  static Expr Fold(Op op, const char* name, std::vector<Expr> expressions);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   // IntDivide() for whole numbers in decimals of one type without a scale. SQL has them where 64 bits do not hold a
   // number, or both of a UBIGINT and a BIGINT. Other decimals divide as Float64.

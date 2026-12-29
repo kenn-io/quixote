@@ -1,8 +1,0 @@
-[[check]]
-name = "unregistered-workers"
-cwd = "$work"
-argv = ["$work/sampler-probe", "$output/calibration.prof"]
-expect_nonzero = true
-stderr_contains = "sampler did not attribute CPU across busy workers"
-[check.environment]
-CPUPROFILE_PER_THREAD_TIMERS = "1"

@@ -468,7 +468,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
     foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages
-        row_filters entry_filters settled_conditions fixed_bytes types unread_columns utf8 damaged_dictionary long_texts)
+        row_filters entry_filters settled_conditions fixed_bytes types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
       target_link_libraries(parquet_${name}_test PRIVATE Quixote::parquet)
@@ -1489,10 +1489,6 @@ if(QUIXOTE_BUILD_BENCHMARKS)
     message(FATAL_ERROR "Benchmarks require Parquet, Arrow adapter and TBB components")
   endif()
   add_subdirectory(benchmarks)
-endif()
-
-if(DEFINED QUIXOTE_WRITER_PORT_SOURCE)
-  include(benchmarks/experiments/writer_compose/native-port.cmake)
 endif()
 
 if(QUIXOTE_DEVELOPER_MODE)

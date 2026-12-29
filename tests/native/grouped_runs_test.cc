@@ -9,6 +9,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "radix_group.h"
+#include <array>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -58,6 +59,27 @@ Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::ve
 
 const Schema kSchema{{{"k", Type::Int64, true}, {"m", Type::Int32, true}, {"v", Type::Int64, true}, {"d", Type::Decimal128(18, 0), true}}};
 int64_t Bits(double value) { return std::bit_cast<int64_t>(value); }
+
+// Exercise both ends of a staged row. In particular 32-bit keys can put the
+// last value halfway through a word, right before the next row's header.
+void RowsOfDifferentWidths() {
+  const std::vector<std::vector<Cell>> columns{
+      {INT64_MIN, 7, INT64_MIN, 7, {}}, {3, {}, 3, 0, -7}, {0, 11, 0, -2, 4}, {1, 2, 1, 3, 4}};
+  for (const auto& keys : std::vector<std::vector<size_t>>{
+           {1}, {0}, {0, 1}, {0, 2}, {0, 1, 2}, {0, 2, 3}, {0, 1, 2, 3}}) {
+    std::vector<Expr> by;
+    for (const auto k : keys) by.push_back(Col(kSchema.fields[k].name));
+    const auto plan = BindGroupBy(BindInput(kSchema), by, {CountRows()});
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t r = 0; r < columns[0].size(); ++r) {
+      std::vector<Cell> key;
+      for (const auto k : keys) key.push_back(columns[k][r]);
+      auto& count = expected.try_emplace(key, std::vector<Cell>{0}).first->second[0];
+      ++*count;
+    }
+    CHECK(Partition(plan, kSchema, columns).groups == expected);
+  }
+}
 
 // Every aggregate that a staged row can carry for a run, against a plain loop over the rows.
 void RunsAndNulls() {
@@ -216,6 +238,43 @@ void RunsAreFoundAgain() {
   for (int64_t i = 0; i < 16'384; ++i) for (auto& column : columns) column.push_back(i < 4096 ? i : i / 8);
   // 4,096 single rows and 1,536 runs of eight. A few thousand rows may pass before the next look.
   CHECK(Partition(plan, kSchema, columns).staged < 8192);
+}
+
+// Key 2 crosses two runs and key 5 crosses three. A refusal at the second
+// boundary must leave even the first one available to the ordinary merge.
+void QuantilesAcrossRuns() {
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}, {"m", Type::Int32, true}}};
+  const auto output = BindGroupBy(BindInput(schema), {Col("k")},
+      {Col("v").Median().Alias("middle"), Col("m").QuantileCont(0.25).Alias("lo"), CountRows()});
+  const auto& plan = *output.upstream;
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  std::array<GroupContext, 3> groups;
+  const auto add = [&](size_t i, const std::vector<std::vector<Cell>>& rows) {
+    const auto batch = FixtureBatch(schema, rows);
+    std::vector<Column> input(Columns(batch).begin(), Columns(batch).end());
+    input[0].validity = {};  // The non-null key column has no bitmap.
+    groups[i].Init(&memory.resource, plan);
+    AccumulateGroups(scratch, plan, input, 0, batch.num_rows(), {}, *groups[i].state);
+  };
+  add(0, {{5, 5, 6}, {4, 10, {}}, {20, 30, {}}});
+  add(1, {{1, 2, 2, 5}, {1, 10, {}, 1}, {1, 2, 3, 12}});
+  add(2, {{2, 2, 3, 5}, {20, 30, 99, 7}, {4, 5, {}, 4}});
+
+  std::pmr::vector<GroupSlice> slices(&memory.resource);
+  CHECK(!MergeOrderedGroups(groups, 16, 64, slices));
+  CHECK(MergeOrderedGroups(groups, 16, 1024, slices));
+  std::vector<Batch> batches;
+  for (const auto& slice : slices) {
+    const auto& state = *groups[slice.source].state;
+    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, state, slice.begin, slice.end - slice.begin);
+    batches.push_back(Project(memory.budget, &memory.resource, scratch, output, Columns(batch), 0, batch.num_rows(), {}));
+  }
+  const auto table = Table::FromBatches(output.schema, std::move(batches));
+  CHECK(Values(table) == (std::vector<Cell>{1, 2, 3, 5, 6}));
+  CHECK(Values(table, 1) == (std::vector<Cell>{Bits(1), Bits(20), Bits(99), Bits(5.5), {}}));
+  CHECK(Values(table, 2) == (std::vector<Cell>{Bits(1), Bits(2.75), {}, Bits(10), {}}));
+  CHECK(Values(table, 3) == (std::vector<Cell>{1, 4, 1, 4, 1}));
 }
 
 // Of rows with equal ranks in one run the first stays, for the least and for the greatest.
@@ -466,6 +525,7 @@ void DecimalRunsBeyond64Bits() {
 int main() {
   try {
     RUN(ARunIsOneStagedRow());
+    RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());
@@ -475,6 +535,7 @@ int main() {
     RUN(RowsOfARunStillJoin());
     RUN(LongRunsAtTheStartOfEachBatch());
     RUN(RunsAreFoundAgain());
+    RUN(QuantilesAcrossRuns());
     RUN(EqualRanksKeepTheFirstOfARun());
     RUN(RowsOfARunAreHandedBack());
     RUN(ErrorsAreThoseOfSingleRows());

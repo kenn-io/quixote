@@ -1,9 +1,0 @@
-[[build]]
-name = "workspace"
-cwd = "$repo"
-argv = ["$uv", "run", "--no-project", "--python", "$python", "python", "$repo/scripts/workspace.py", "check"]
-
-[[build]]
-name = "native"
-cwd = "$work"
-argv = ["$cmake", "--build", "$native_build", "--parallel", "4", "--target", "projection_scaling_probe"]

@@ -21,6 +21,7 @@ from pathlib import Path
 import random
 import re
 import sys
+import traceback
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -182,12 +183,18 @@ class File:
 
 
 def write_file(module, name, seed, with_duckdb, folder):
-    """Writes one file, in any process: nothing in it depends on the files before it. Gives the number of its queries."""
+    """Writes one file, in any process: nothing in it depends on the files before it. Gives the number of its queries, and what went wrong.
+    Then there is no file, and the others are written all the same."""
     path = folder / module / name
-    file = File(f"{module}/{name}", seed, importlib.import_module("duckdb") if with_duckdb else None, path)
-    importlib.import_module(module).FILES[name](file)
+    try:
+        file = File(f"{module}/{name}", seed, importlib.import_module("duckdb") if with_duckdb else None, path)
+        importlib.import_module(module).FILES[name](file)
+    except Exception:
+        for table in path.parent.glob(f"{name}.*.parquet"):
+            table.unlink()
+        return 0, f"{module}/{name}, seed {seed}:\n{traceback.format_exc()}"
     path.with_suffix(".test").write_text("\n".join(file.parts), encoding="utf-8")
-    return sum(part.startswith("query") for part in file.parts)
+    return sum(part.startswith("query") for part in file.parts), None
 
 
 def main():
@@ -197,6 +204,8 @@ def main():
     parser.add_argument("--no-duckdb", action="store_true", help="for a machine without it")
     parser.add_argument("--processes", type=int, default=min(8, os.cpu_count() or 1), help="how many write files at the same time (default: %(default)s)")
     arguments = parser.parse_args()
+    if not arguments.no_duckdb:
+        importlib.import_module("duckdb")  # Without it no file can be written, which one error says.
     for old in arguments.folder.rglob("*.test"):
         if not old.read_text(encoding="utf-8").startswith(MARK):
             sys.exit(f"{old} is not from a template, so this folder is for something else")
@@ -208,12 +217,15 @@ def main():
         (folder / module).mkdir(parents=True, exist_ok=True)
     tasks = zip(*((module, name, arguments.seed, not arguments.no_duckdb, folder) for module, name in files))
     if arguments.processes == 1:
-        queries = [*map(write_file, *tasks)]
+        written = [*map(write_file, *tasks)]
     else:
         # Not by a fork, as DuckDB and PyArrow have threads.
         with ProcessPoolExecutor(arguments.processes, multiprocessing.get_context("spawn")) as processes:
-            queries = [*processes.map(write_file, *tasks)]
-    print(f"{sum(queries)} queries in {len(files)} files")
+            written = [*processes.map(write_file, *tasks)]
+    failures = [failure for _, failure in written if failure]
+    print(f"{sum(queries for queries, _ in written)} queries in {len(files) - len(failures)} files")
+    if failures:
+        sys.exit("\n".join([*failures, f"{len(failures)} files are missing, and the others are complete."]))
 
 
 if __name__ == "__main__":

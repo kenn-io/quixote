@@ -49,8 +49,9 @@ every path is a `.vortex` file or a directory holding `.vortex` files and no
   Vortex would interpret it as a glob pattern.
 - **Types.** Every supported column type round-trips except the large forms.
   `LargeUtf8`, `LargeBinary`, and `LargeList` read back as `Utf8`, `Binary`, and
-  `List`, because Vortex does not distinguish them. Types the engine lacks, such
-  as fixed-size lists, fail at planning and name the column. Other columns of
+  `List`, because Vortex does not distinguish them. Fixed-size lists read as
+  `List`. Types the engine lacks, such as decimals of 256 bits, fail at planning
+  and name the column. Other columns of
   the file stay readable.
 - **Nested writes.** The writer refuses nested columns (struct, list, map) that
   contain string or binary values. Vortex returns those values as Arrow views,
