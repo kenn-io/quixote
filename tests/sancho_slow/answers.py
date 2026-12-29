@@ -126,7 +126,7 @@ class Reader:
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
         made.having = [self.expr(e, whose) for e in printed.get("having", [])]
         made.sort = [(self.expr(e, whose), down) for e, down in printed.get("sort", [])]
-        made.sorted = "sorted" in printed
+        made.sorted, made.timed = "sorted" in printed, "time" in printed
         if "first" in printed:
             made.first = printed["first"], [name[i] for i in printed["for_each"]]
         steps = []

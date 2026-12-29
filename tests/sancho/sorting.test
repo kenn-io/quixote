@@ -150,6 +150,75 @@ table result: one group of ordered
 largest utf8?  least utf8?
 B              A
 
+# A table of rows comes in the order that `sort by` gave its source, also through several tables. The largest one is the first.
+program
+input trades
+  sym : text
+  size : int
+
+table totals: each group of trades by sym
+  total = sum(size)
+  sort by total down
+
+table shares: each row of totals
+  keep total
+  twice = total * 2
+
+table result: each row of shares
+  keep twice
+  first 2 rows
+----
+sym utf8  twice int64
+B         14
+A         12
+
+# So do rows that are the same for a new `sort by`, and the first ones for each value.
+program
+input trades
+  sym : text
+  size : int
+
+table ordered: each row of trades
+  keep all
+  sort by size down
+
+table evens: each row of ordered
+  keep all
+  even = size == 2
+  sort by even
+
+table result: each row of evens
+  keep all
+  first 2 rows for each even
+----
+sym utf8  size int64  even boolean
+B         7           false
+A         3           false
+A         2           true
+C         2           true
+
+# In a table with a time, too. `prior` still goes by the time, and rows of one time stand as the source gives them.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table ordered: each row of trades
+  keep size
+  sort by size down
+
+table result: each row of ordered
+  keep size
+  former = prior(size)
+----
+sym utf8  ts timestamp(ns, UTC)   size int64  former int64?
+B         2026-01-05 14:30:10+00  7           NULL
+A         2026-01-05 14:30:10+00  3           1
+A         2026-01-05 14:30:10+00  2           3
+C         2026-01-05 14:31:00+00  2           NULL
+A         2026-01-05 14:30:00+00  1           NULL
+
 # The order of a table without a time goes on into the table below.
 program
 input trades

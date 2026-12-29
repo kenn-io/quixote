@@ -474,23 +474,25 @@ class Planner {
     KeepPlace(work, each);
     std::vector<SortKey> order;
     for (const auto& key : table.sort) order.push_back({*Plain(work, *key.value), key.down});
-    for (const auto column : OrderOf(table)) order.push_back({OfTable(work, column)});
+    if (!table.follows)
+      for (const auto column : OrderOf(table)) order.push_back({OfTable(work, column)});
     order.insert(order.end(), work.place.begin(), work.place.end());
     if (table.first && table.for_each.empty()) {
       const auto rows = order.empty() ? work.query : work.query.Sort(order);
       work.query = rows.Limit(static_cast<uint64_t>(*table.first));
-      ForgetPlace(work);
-      return;
+      if (!table.sorted) ForgetPlace(work);
     } else if (table.first) {
       const auto number = Fresh();
       work.query = work.query.Window(std::move(each), order, {RowNumber().Alias(number)}).Filter(Col(number).LessEqual(Lit(*table.first)));
     }
-    if (table.sort.empty()) return;
+    if (!table.sorted) return;
     work.place = std::move(order);
     if (work.place.size() <= kMostKeys) return;
     // Tables that are sorted one after the other would take more and more columns along.
-    work.query = work.query.Sort(work.place);
-    ForgetPlace(work);
+    const auto number = Fresh();
+    work.query = work.query.Window({}, work.place, {RowNumber().Alias(number)});
+    work.place = {{number}};
+    work.numbered = true;
   }
 
   // Before a window puts the rows with the same values in `together` side by side. For rows that are the same in all that puts them in
@@ -672,7 +674,9 @@ class Planner {
     for (auto& [step, other] : work.others) JoinOther(work, step, other);
     work.others.clear();
     Names order, inside;  // Inside of a series the first columns are the same.
-    if (!work.passes.empty()) {  // The members of a group have none, and not the columns of the table either.
+    // The members of a group have no passes, and not the columns of the table either. Without a time the rows stand as they come.
+    const bool follows = work.table.follows;
+    if (!work.passes.empty() && (!follows || work.table.time)) {
       for (const auto column : OrderOf(work.table)) order.push_back(OfTable(work, column));
       inside.assign(order.begin() + static_cast<std::ptrdiff_t>(work.table.series.size()), order.end());
     }
@@ -683,15 +687,16 @@ class Planner {
       detail::ChargePlanWork(4 * (work.query.schema().fields.size() + pass.calls.size()));
       KeepPlace(work, pass.together);
       // A length of time goes by the time alone.
-      if (pass.series && !work.place.empty() && std::ranges::any_of(pass.calls, [](const auto& call) { return call.frame.exclude != WindowFrame::Exclude::None; }))
-        work.query = work.query.Sort(work.place), ForgetPlace(work);
+      const bool lengths = std::ranges::any_of(pass.calls, [](const auto& call) { return call.frame.exclude != WindowFrame::Exclude::None; });
+      const bool placed = pass.series && !work.place.empty() && lengths;
+      if (placed) work.query = work.query.Sort(work.place);
       std::vector<SortKey> keys;
       if (pass.ordered) {
         for (const auto& name : pass.series ? inside : order) keys.push_back({name});
-        keys.insert(keys.end(), work.place.begin(), work.place.end());
+        if (!placed) keys.insert(keys.end(), work.place.begin(), work.place.end());
       }
       work.query = detail::QueryAccess::Window(work.query, std::move(pass.together), std::move(keys), std::move(pass.calls));
-      if (pass.series) ForgetPlace(work);
+      if (pass.series && !follows) ForgetPlace(work);  // Else they are given out in another order than they stand in now.
     }
     Compute(work, work.after);
     work.passes.clear();

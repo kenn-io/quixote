@@ -86,10 +86,12 @@ class Making:
             for row in rows:
                 row.values[name] = self.value(e, row, {})
         self.must_be_unique(rows)
-        if not table.sorted:
-            rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
-        put_in_lines(series_of(rows, self.series_values) if table.lines.series or table.lines.order else [rows])
         self.rows = rows
+        if table.timed or not table.sorted:
+            self.rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
+        put_in_lines(series_of(self.rows, self.series_values) if table.lines.series or table.lines.order else [self.rows])
+        if not table.sorted:
+            rows = self.rows
         for name, e in table.equations:
             self.look_along(e)
             for row, value in [(row, self.value(e, row, {})) for row in rows]:

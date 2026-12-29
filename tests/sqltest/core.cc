@@ -133,7 +133,7 @@ std::string Show(const TableCore& table) {
                           ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); }) +
                           (table.having.empty() ? "" : ", \"having\": " + List<TableCore::End>(table.having, [](const auto& end) { return Show(end.value); })) +
                           (table.sort.empty() ? "" : ", \"sort\": " + List<TableCore::End>(table.sort, [](const auto& end) { return "[" + Show(end.value) + ", " + (end.down ? "true" : "false") + "]"; })) +
-                          (table.sorted && table.sort.empty() ? ", \"sorted\": true" : "") +
+                          (table.follows ? ", \"sorted\": true" : "") +
                           (table.first ? ", \"first\": " + std::to_string(*table.first) + ", \"for_each\": " + Places(table.for_each) : "")) + "}";
 }
 }  // namespace

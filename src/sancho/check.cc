@@ -278,7 +278,7 @@ class TableChecker {
   // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
   // the same order.
   static TableCore Only(const TableCore& of, std::size_t source, const Line& line) {
-    TableCore out{.kind = TableCore::Kind::Rows, .name = of.name, .place = of.place, .at_most_one = of.at_most_one, .exactly_one = of.exactly_one, .source = source, .sorted = of.sorted};
+    TableCore out{.kind = TableCore::Kind::Rows, .name = of.name, .place = of.place, .at_most_one = of.at_most_one, .exactly_one = of.exactly_one, .source = source, .sorted = of.sorted, .follows = of.sorted};
     const auto kept = [&](const std::vector<std::size_t>& columns) { return std::ranges::all_of(columns, [&](auto c) { return out.Find(of.columns[c].name).has_value(); }); };
     const auto places = [&](const std::vector<std::size_t>& columns) {
       std::vector<std::size_t> in;
@@ -471,6 +471,7 @@ class TableChecker {
     for (const auto t : source_.ties) out_.ties.push_back(Take(t));
     out_.clock = source_.clock;
     out_.delay = source_.delay;
+    out_.sorted = out_.follows = source_.sorted;
     inherited_ = out_.columns.size();
   }
 
@@ -1044,9 +1045,9 @@ class TableChecker {
       if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + List(other.columns));
       return *column;
     };
-    if (of.kind == Node::Kind::Name && alias_ && of.text == alias_->first) return OfWalked(alias_->second, in(alias_->second));
     if (of.kind == Node::Kind::Name && beyond_ && of.text == *beyond_ && !(alias_ && of.text == alias_->first))
       Refuse(node.place, "'" + of.text + "' is a row of another table, and `prior`, `next` and windows go along the rows of this one", "calculate this in the other table first, as a column of its own, and read that one here");
+    if (of.kind == Node::Kind::Name && alias_ && of.text == alias_->first) return OfWalked(alias_->second, in(alias_->second));
     if (const auto many = Many(of)) {
       if (walking_ != many) Refuse(node.place, "these are many rows, and one value is needed", "write for example `max(" + (of.kind == Node::Kind::Name ? of.text : "rows") + "." + node.text + ")`, with a name for the rows by `let`");
       return OfWalked(*many, in(*many));
@@ -1279,8 +1280,8 @@ class TableChecker {
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
   std::optional<std::pair<std::string, std::size_t>> alias_;  // The row that a condition is about.
-  std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::optional<std::string> beyond_;                         // Its name, where a look along this table hides it.
+  std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   Scope scope_ = Scope::Line;
   bool choosing_ = false;       // Whether this is the `where` of a table of rows.
