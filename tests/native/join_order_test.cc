@@ -127,6 +127,10 @@ void LimitsTakeTheFirstRows(size_t threads) {
     for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftAnti})
       CHECK(SameOrder("limit " + std::to_string(rows), [=](const Tables& t, bool keep) {
         return Join(t.Of(t.left), t.Of(t.right), "k", "k", type, keep).Limit(rows, offset); }, threads) >= 2);
+  // Only one or two partitions have rows, so what one of them leaves out no other has.
+  CHECK(SameOrder("limit with two keys", [](const Tables& t, bool keep) {
+    const auto left = t.Of(t.left).Select({Col("n"), Col("a"), Col("n").Modulo(Lit(int64_t{2})).Alias("k")});
+    return Join(left, t.Of(t.right), "k", "k", JoinType::Inner, keep).Limit(3000); }, threads) >= 2);
 }
 
 // Each partition has a few of the long texts beside many short ones. In their order the long ones stand together, and no batch may
