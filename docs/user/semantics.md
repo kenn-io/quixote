@@ -102,14 +102,14 @@ A value that fails is an error only if a row needs it. Within one `SELECT` you c
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
 - The conditions in `WHERE` on the same table can stand in any order.
+- A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
   window or a subquery in it.
 
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
-  or if nobody reads the column
+- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger

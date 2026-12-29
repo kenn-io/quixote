@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "column_pruning.h"
 #include "collected.h"
-#include "scan_predicate.h"
 #include "window.h"
 #include "iterate.h"
 #include "host_aggregate.h"
@@ -24,12 +23,11 @@ bool RightOnly(JoinType type) {
   return type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 
-bool IsNonThrowingAggregate(const BoundExpr& expr) {
-  if (expr.op == Op::CountRows) return true;
-  if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
-      StoresBytes(expr.op) || expr.op == Op::KeepNumber || IsBitwiseAggregate(expr.op))
-    return expr.left && IsNonThrowingScanExpr(*expr.left, Overflow::MayHide);
-  return false;
+// Whether a scalar subquery is checked for a second row. That is an error even if nobody reads the value, as in DuckDB.
+bool HasAssert(const BoundExpr& e) {
+  CheckStack();
+  const auto has = [](const auto& part) { return part && HasAssert(*part); };
+  return e.op == Op::Assert || has(e.left) || has(e.right) || has(e.otherwise) || std::ranges::any_of(e.fields, has);
 }
 
 bool WindowFunctionHasInput(Op op) {
@@ -91,18 +89,24 @@ void CollectRefs(const std::vector<std::shared_ptr<const BoundExpr>>& exprs, Col
   for (const auto& e : exprs) VisitColumnRefs(*e, [&](size_t c) { need[c] = 1; });
 }
 
+// Whether anybody reads a function of the window. Without that it only hands on its input.
+bool ReadsWindow(const BoundPlan& stage, const ColMask& out) {
+  return std::any_of(out.end() - static_cast<ptrdiff_t>(stage.window->functions.size()), out.end(), [](uint8_t v) { return v != 0; });
+}
+
 struct StageRequirement {
   ColMask kept_out;
   ColMask in_needed;
 };
 
-StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const ColMask& out_needed) {
+// `idle_sort`: the stage is a sort whose order nobody needs.
+StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const ColMask& out_needed, bool idle_sort) {
   const auto kind = Classify(stage);
   ColMask kept = out_needed;
   ColMask in(in_width, 0);
   switch (kind) {
     case StageKind::Sort:
-      for (const auto& k : stage.order) kept[k.column] = 1;
+      if (!idle_sort) for (const auto& k : stage.order) kept[k.column] = 1;
       in = kept;
       break;
     case StageKind::SingleRow:
@@ -113,15 +117,9 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       const auto& spec = *stage.window;
       const size_t nfns = spec.functions.size();
       const size_t orig = stage.schema.fields.size() - nfns;
-      bool any_fn = false;
-      for (size_t f = 0; f < nfns; ++f) {
-        const auto base = BaseAggregateOp(spec.functions[f].op);
-        if (base == Op::Sum || base == Op::Avg) kept[orig + f] = 1;
-        any_fn |= kept[orig + f] != 0;
-      }
-      if (!any_fn && nfns) kept[orig] = 1;
       for (size_t c = 0; c < orig; ++c)
         if (kept[c]) in[c] = 1;
+      if (!ReadsWindow(stage, kept)) break;
       for (const auto& k : spec.keys) in[k.column] = 1;
       for (size_t f = 0; f < nfns; ++f)
         if (kept[orig + f] && WindowFunctionHasInput(spec.functions[f].op))
@@ -165,17 +163,14 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       for (size_t k = 0; k < nkeys; ++k) kept[k] = 1;
       CollectRefs(stage.predicates, in);
       CollectRefs(stage.keys, in);
-      for (size_t j = 0; j < stage.values.size(); ++j) {
-        if (!kept[nkeys + j] && !IsNonThrowingAggregate(*stage.values[j])) kept[nkeys + j] = 1;
+      for (size_t j = 0; j < stage.values.size(); ++j)
         if (kept[nkeys + j]) VisitColumnRefs(*stage.values[j], [&](size_t c) { in[c] = 1; });
-      }
       break;
     }
     case StageKind::Project: {
       CollectRefs(stage.predicates, in);
       for (size_t i = 0; i < stage.values.size(); ++i) {
-        // Reading keys fails only if the values are too many for one batch, which matters only if they are read.
-        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i], Overflow::MayHide)) kept[i] = 1;
+        if (!kept[i]) kept[i] = HasAssert(*stage.values[i]);
         if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
       }
       break;
@@ -189,6 +184,23 @@ std::vector<const BoundPlan*> FlattenStages(const BoundPlan& top) {
   for (const BoundPlan* s = &top; s; s = s->upstream.get()) stages.push_back(s);
   std::reverse(stages.begin(), stages.end());
   return stages;
+}
+
+struct StageRequirements {
+  std::vector<ColMask> kept_out;
+  ColMask in_needed;             // of the first stage
+  std::vector<bool> idle_sorts;  // the sorts below a window that nobody reads. BindWindow has put them there for it
+};
+StageRequirements RequireForStages(const std::vector<const BoundPlan*>& stages, size_t in_width, const ColMask& out_needed) {
+  StageRequirements out{std::vector<ColMask>(stages.size()), out_needed, std::vector<bool>(stages.size())};
+  for (size_t i = stages.size(); i-- > 0;) {
+    auto stage = RequireForStage(*stages[i], i ? stages[i - 1]->schema.fields.size() : in_width, out.in_needed, out.idle_sorts[i]);
+    if (Classify(*stages[i]) == StageKind::Window && !stages[i]->window->keys.empty() && !ReadsWindow(*stages[i], stage.kept_out))
+      out.idle_sorts[i - 1] = Classify(*stages[i - 1]) == StageKind::Sort && !stages[i - 1]->row_limit;
+    out.kept_out[i] = std::move(stage.kept_out);
+    out.in_needed = std::move(stage.in_needed);
+  }
+  return out;
 }
 
 // An inner join emits only matched pairs. Gather a key once from the probe
@@ -361,14 +373,7 @@ ColMask CommonColumns(const SetPlan& set_op, ColMask needed, Analysis& analysis)
 ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analysis& analysis) {
   auto& demand = analysis.demand;
   const auto stages = FlattenStages(*child.plan);
-  std::vector<ColMask> stage_kept(stages.size());
-  ColMask cur = out_needed;
-  for (size_t i = stages.size(); i-- > 0;) {
-    const size_t in_w = i ? stages[i - 1]->schema.fields.size() : child.input->schema.fields.size();
-    auto req = RequireForStage(*stages[i], in_w, cur);
-    stage_kept[i] = std::move(req.kept_out);
-    cur = std::move(req.in_needed);
-  }
+  auto [stage_kept, cur, idle_sorts] = RequireForStages(stages, child.input->schema.fields.size(), out_needed);
 
   ColMask input_kept;
   if (child.input->shared) {
@@ -445,7 +450,7 @@ struct PrunedChild {
 std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
                                               std::shared_ptr<const BoundPlan> pruned_upstream,
                                               const ColMask& up_kept, const SlotMap& up_map,
-                                              const ColMask& wanted_out, ColMask& actual_out) {
+                                              const ColMask& wanted_out, ColMask& actual_out, bool idle_sort) {
   const auto kind = Classify(stage);
   auto remap = [&](const std::shared_ptr<const BoundExpr>& expr) {
     return RemapColumns(expr, [&](size_t c) { return up_map.slots[c]; });
@@ -468,7 +473,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
       out->values.push_back(std::move(copy));
     }
     out->order.reserve(stage.order.size());
-    for (const auto& k : stage.order)
+    if (!idle_sort) for (const auto& k : stage.order)
       out->order.push_back({up_map.slots[k.column], k.descending, k.nulls_first});
     return out;
   }
@@ -481,6 +486,15 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     auto out = std::make_shared<BoundPlan>();
     out->schema.metadata = stage.schema.metadata;
     out->upstream = std::move(pruned_upstream);
+    if (!ReadsWindow(stage, actual_out)) {
+      for (size_t c = 0; c < orig; ++c) {
+        if (!actual_out[c]) continue;
+        const auto& field = stage.schema.fields[c];
+        out->schema.fields.push_back(field);
+        out->values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, up_map.slots[c]}));
+      }
+      return out;
+    }
     auto win = std::make_shared<WindowPlan>();
     win->partition_keys = spec.partition_keys;
     win->keys.reserve(spec.keys.size());
@@ -624,14 +638,7 @@ void PruneProducers(std::span<SharedProducer> producers, const Demand& demand, R
 PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const Remaps& remaps, Analysis& analysis) {
   CheckStack();
   const auto stages = FlattenStages(*child.plan);
-  std::vector<ColMask> stage_kept(stages.size());
-  ColMask cur = out_needed;
-  for (size_t i = stages.size(); i-- > 0;) {
-    const size_t in_w = i ? stages[i - 1]->schema.fields.size() : child.input->schema.fields.size();
-    auto req = RequireForStage(*stages[i], in_w, cur);
-    stage_kept[i] = std::move(req.kept_out);
-    cur = std::move(req.in_needed);
-  }
+  auto [stage_kept, cur, idle_sorts] = RequireForStages(stages, child.input->schema.fields.size(), out_needed);
 
   std::shared_ptr<Input> pruned_input = child.input;
   ColMask input_kept;
@@ -758,7 +765,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
   SlotMap prev_map = input_map;
   bool changed = input_changed;
   for (size_t i = 0; i < stages.size(); ++i) {
-    const bool stage_prunes = !AllSet(stage_kept[i]);
+    const bool stage_prunes = !AllSet(stage_kept[i]) || idle_sorts[i];
     if (!changed && !stage_prunes) {
       prev_plan = nullptr;  // Re-anchor below only if a later stage changes.
       prev_kept.assign(stages[i]->schema.fields.size(), 1);
@@ -768,7 +775,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
     // Materialize original upstream pointer when transitioning from unchanged to changed.
     if (!changed && i > 0) prev_plan = stages[i]->upstream;
     ColMask actual_out;
-    prev_plan = RewriteStage(*stages[i], std::move(prev_plan), prev_kept, prev_map, stage_kept[i], actual_out);
+    prev_plan = RewriteStage(*stages[i], std::move(prev_plan), prev_kept, prev_map, stage_kept[i], actual_out, idle_sorts[i]);
     prev_kept = std::move(actual_out);
     prev_map = BuildSlots(prev_kept);
     changed = true;
