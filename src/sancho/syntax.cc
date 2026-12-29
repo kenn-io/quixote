@@ -23,7 +23,7 @@ void NotYet(Place place, const std::string& what, const std::string& hint) {
 }
 
 namespace {
-constexpr uint32_t kMostLevels = 1000;
+constexpr uint32_t kMostLevels = 1000, kMostBrackets = 500;
 
 struct Token {
   enum class Kind : uint8_t { Name, Int, Decimal, Float, Text, Moment, Sign, End };
@@ -307,7 +307,10 @@ class Parser {
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, digits);
     if (Sees("missing") || Sees("not")) NotYet(t.place, "`" + digits + "`");
     if (Take("(")) {
+      // They are no levels of the tree, but the parser calls itself for each.
+      if (++brackets_ > kMostBrackets) Refuse(t.place, "more than " + std::to_string(kMostBrackets) + " brackets inside of one another", "give a part of it a name with `let`");
       auto value = Expression();
+      --brackets_;
       Need(")");
       return value;
     }
@@ -381,6 +384,7 @@ class Parser {
   Tokens tokens_;
   const std::set<std::string, std::less<>>& tables_;
   std::size_t at_ = 0;
+  uint32_t brackets_ = 0;
 };
 
 TypeName ParseType(Parser& in) {
