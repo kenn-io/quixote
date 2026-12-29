@@ -608,7 +608,7 @@ void TestStress() {
   Call({path});
   CHECK(usual > 1 && rows == usual && usual_heaps > 1 && heaps == usual_heaps && steps.output == usual_steps.output);
   const auto outcome = Call({"--stress", path});
-  Expect(outcome.code == 0 && rows == 1 && heaps == 1 && steps.output < 10 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
+  Expect(outcome.code == 0 && rows == 1 && heaps == 1 && steps.output < usual_steps.output && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
   rows = usual, heaps = usual_heaps, steps = usual_steps;
 }
 

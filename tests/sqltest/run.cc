@@ -65,7 +65,7 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   options.memory_limit = 4 * kMuch;
   // What the engine does only for many rows or with much memory. A window gets its rows in batches of `output`, and each
   // thread takes a few of them.
-  quixote::detail::sort_step_rows.output = 5;
+  quixote::detail::sort_step_rows.output = 50;  // Fewer find no more, and take far longer.
   quixote::detail::HeapsBytes() = 1;
   return MakeTestRuntime(options);
 }
