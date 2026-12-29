@@ -465,11 +465,16 @@ Expr AddDays(const Expr& day, const std::string& period, int sign) {
 
 Expr LastEndedDay(const Expr& at, const std::string& zone) {
   const auto day = LocalTime(at, zone).Cast(quixote::Type::Date32);
-  const auto before = day.DateAddDays(Lit(int64_t{-1}));
-  if (!LengthsOfDays(zone).back) return before;
-  // The day before can come back after this moment. The one before that has ended.
-  const auto end = detail::ExprAccess::InstantOf(day.Cast(quixote::Type::Timestamp(TimeUnit::Nano)), zone, detail::InstantRule::Over).Cast(kMoment);
-  return IfElse(end.LessEqual(at), before, day.DateAddDays(Lit(int64_t{-2})));
+  auto last = day.DateAddDays(Lit(int64_t{-1}));
+  if (LengthsOfDays(zone).back) {
+    // The day before can come back after this moment. The one before that has ended.
+    const auto end = detail::ExprAccess::InstantOf(day.Cast(quixote::Type::Timestamp(TimeUnit::Nano)), zone, detail::InstantRule::Over).Cast(kMoment);
+    last = IfElse(end.LessEqual(at), last, day.DateAddDays(Lit(int64_t{-2})));
+  }
+  // A moment can lie before all days, such as one that stands for none, less the delay of the table. In other years than those of the
+  // rules a day counts when it has ended everywhere, so it can be known late, but not too early.
+  const auto everywhere = detail::ExprAccess::AtTimeZone(at, "UTC").Cast(quixote::Type::Date32).DateAddDays(Lit(int64_t{-2}));
+  return IfElse(at.GreaterEqual(LitTicks(kFirstZoneDay * kDay, kMoment)).And(at.Less(LitTicks(kEndOfZoneDays * kDay, kMoment))), last, everywhere);
 }
 
 const Function* FindFunction(std::string_view name) {

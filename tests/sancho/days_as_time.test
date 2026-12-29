@@ -898,3 +898,37 @@ table result: each row of trades
 ----
 line 11, column 3: 'low' is not known yet when its row is (at ts): 'days' is complete only at the end of the data
     write `hindsight low = …` if that is meant
+
+# A trade without a time often has the time 0. It finds nothing, and is no error for the others. Then the delay of a table goes back to
+# a moment before all days that a time zone is known for.
+statement ok
+CREATE TABLE prices AS SELECT * FROM (VALUES ('A', DATE '1970-01-01', 0.5::DOUBLE), ('A', DATE '2024-01-31', 1.0), ('A', DATE '2024-02-29', 2.0)) AS t(sym, day, close)
+
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES (1::BIGINT, 'A', TIMESTAMPTZ '1970-01-01 00:00:00Z'), (2, 'A', TIMESTAMPTZ '1970-01-20 15:00:00Z'), (3, 'A', TIMESTAMPTZ '2024-03-10 16:00:00Z')) AS t(id, sym, ts)
+
+program
+input prices
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+  known day + 2 h
+
+input orders
+  key id : int
+  series sym : text
+  time ts : instant
+
+table monthly: each group of prices by sym, month = floor(day, 1 month)
+  total = sum(close)
+
+table result: each row of orders
+  keep id
+  close = last(prices of sym known by ts).close
+  month = last(monthly of sym known by ts).total
+  keep only id, close, month
+----
+id int64  close float64?  month float64?
+1         NULL            NULL
+2         0.5             NULL
+3         2.0             2.0
