@@ -1196,7 +1196,7 @@ void DenseCountsNeedEnoughGroups() {
       CHECK(!add(sparse, two));
     }
     CHECK(sparse.size() == 2 && ledger->stats().peak_working_bytes < 1 << 20);
-    // A thousand new keys in each batch, in a range that needs nearly two thousand. It also needs 23,000 rows with counters
+    // A thousand new keys in each batch, in a range that needs nearly two thousand. It also needs 7,700 rows with counters
     // and 7,500 without. If each key comes once, there are 5,000.
     std::vector<bool> arrays;
     for (int64_t batch = 0; batch < 5; ++batch) {
@@ -1215,8 +1215,16 @@ void DenseCountsNeedEnoughGroups() {
       GroupState groups(&resource, plan, &resource);
       return add(groups, keys, input_rows, contexts);
     };
-    CHECK(count ? !at_once(23'000, 1) && at_once(24'000, 1) : !at_once(7'000, 1) && at_once(8'000, 1));
+    CHECK(!at_once(7'000, 1) && at_once(8'000, 1));
+    CHECK(!count || (!at_once(20'000, 16) && at_once(21'000, 16)));
     CHECK(at_once(0, 17) == count);
+    // The same promise is worth nothing if the keys come in turn: the next batch lies beyond the range.
+    for (const int64_t stride : {1237, 1}) {
+      keys.clear();
+      for (int64_t i = 0; i < 4096; ++i) keys.push_back(i * stride % 4096 * (count ? 1000 : 8000));
+      CHECK(at_once(10'000'000, 1) == (stride != 1));
+    }
+    keys.resize(1000);
     // Two rows promise nothing, whatever is to come. Arrays for the range between them would be too small for the rest.
     GroupState late(&resource, plan, &resource);
     CHECK(!add(late, {304'000, 600'000}, 1'000'000) && add(late, keys, 1'000'000) && late.size() == 1000);
@@ -1398,14 +1406,14 @@ void DenseDistinctAcrossWideBatches() {
 void DenseBatchesFollowTheKeys() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
-  // 40,000 keys in a row, and then one in 100 up to a million.
+  // 40,000 keys in a row, and then one in 100 up to a million. The rows have them in no order.
   std::vector<int64_t> expected;
   for (int64_t k = 0; k < 40'000; ++k) expected.push_back(k);
   for (int64_t k = 40'000; k < 1'000'000; k += 100) expected.push_back(k);
   std::vector<Batch> batches;
   for (size_t first = 0; first < 4; ++first) {
     std::vector<Cell> keys;
-    for (size_t i = first; i < expected.size(); i += 4) keys.push_back(expected[expected.size() - 1 - i]);
+    for (size_t i = first; i < expected.size(); i += 4) keys.push_back(expected[i * 7919 % expected.size()]);
     const auto fixture = FixtureBatch(schema, {keys});
     auto column = Columns(fixture)[0];
     column.validity = {};
