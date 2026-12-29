@@ -168,11 +168,13 @@ id int64  a int64  b int64  c int64?  d float64  e float64?          f decimal12
 4         1        4        3         1.0        2.0                 4                   true
 5         1        5        2         1.0        2.23606797749979    5                   true
 
+# Only one row has an error here, as it is open which one of several is reported.
 program error Invalid
 input numbers
+  key id : int
   x : float?
 
-table result: each row of numbers
+table result: each row of numbers where id == 1
   n = int(x)
 ----
 `int` is for whole numbers. Write `round(x)` for the nearest one
