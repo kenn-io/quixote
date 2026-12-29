@@ -7,14 +7,14 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T10:30:00Z" }
 
 # Sancho: what a program means
 
-**Experimental, and ahead of the program.** The language can still change in ways that break programs. This page has
-all of it that is decided. What runs today is in the [reference](../user/sancho/reference.md), and the checker refuses the rest with
-"is not supported yet".
+**Experimental, and ahead of the program.** The language can still change in ways that break programs.
+This page has all of it that is decided. What runs today is in the
+[reference](../user/sancho/reference.md), and the checker refuses the rest with "is not supported yet".
 
-The reference is for people who write programs. It has every word, the grammar and the messages. This page is for those who change the language or the engine under it. It
-says what a program means where one could read it in two ways, which programs are refused because they
-look ahead, and why the others cannot. The [last section](#decisions) has the choices that one could
-have made otherwise.
+The reference is for people who write programs. It has every word, the grammar and the messages. This
+page is for those who change the language or the engine under it. It says what a program means where
+one could read it in two ways, which programs are refused because they look ahead, and why the others
+cannot. The [last section](#decisions) has the choices that one could have made otherwise.
 
 | | |
 | --- | --- |
@@ -75,7 +75,7 @@ Most functions mean what they do everywhere. These are the ones where one could 
 | `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
 | `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
-| `int(t)`, `float(t)` of a text | missing if the whole text is no number as a program writes it |
+| `int(t)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999` |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
 | `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
 | `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
@@ -200,6 +200,16 @@ could be sure what `sum(volume)` adds up.
   `through ts` finds the last of them in the order of the data.
 - A lookup never changes the number of rows.
 
+**Many rows** of another table have no value by themselves. An aggregate goes over them, and a `let` can give them a name:
+
+- `trades of sym from ts - 5 min before ts` are all rows of a series in the cut. They are the rows from which `last(…)` takes one.
+- `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names the row that is asked about. Everything else is the
+  current row. The condition can be of any kind. Without an equality each row is compared with all rows of the other table, which takes long for two
+  large ones.
+- In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes over one such name. `count(many)` counts the rows, and
+  `exists(…)` is true if there is one.
+- They stand in the order of their table, so `first` and `last` go by that.
+
 ### Rows of this table
 
 - `prior(e, n)` is `e` in the row `n` places before, in the same series. `next(e, n)` goes the other way. Both
@@ -312,6 +322,7 @@ never lets one look ahead.
 | `next(e)` | always |
 | a row of a constant table, and every column of it | the largest one of its keys and bounds |
 | a row of a timed table `U`, and every column of it | the same, and at least the **end of its cut** |
+| an aggregate over many rows of `U` | the same, and that of the condition behind `where` |
 
 The end of a cut into `U`, whose delay is `d`, is the smallest number that applies:
 
@@ -401,7 +412,8 @@ in the same place among the due rows of their table.
 - *A row of a timed table `U`.* The keys and bounds are the same. A row `u` that passes the cut is known by `m`. For `through b`: its time
   is at most `b`, so it is known at most at `b` plus the delay of `U`, and that is at most the time of our row plus the end of the cut. For
   `before b` on a grid the time is at most `b - w`. For `known by c` it is known by `c`, by definition. So all rows that could be found
-  are due in their run. The due rows of `U` match, by induction over the tables, and stand in the same order. So the same row is found.
+  are due in their run. The due rows of `U` match, by induction over the tables, and stand in the same order. So the same row is found, or
+  the same rows: the condition behind `where` reads only the current row and theirs. An aggregate is a function of the rows that it gets, in their order.
 - *Rows before the current one.* They have no later time, so they are due as well. Their matching rows are those before the other current
   row, because one more would be due and would match. Along `within k` with the time among the `k`, all rows have the time of the current one.
 
