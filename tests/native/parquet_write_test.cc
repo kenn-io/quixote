@@ -258,8 +258,8 @@ void AdaptiveEncoding(const std::filesystem::path& dir) {
 void DictionaryFallback(const std::filesystem::path& dir) {
   const Schema schema{{{"x", Type::UInt16, false, {}}}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-  // Three pages, with the other value in the second one. With fewer rows a dictionary saves less than the two thirds that it
-  // has to for numbers that a reader could copy.
+  // Three pages, with the other value in the second one. Because it comes after the first page, a dictionary has to save two
+  // thirds of what a reader could copy, and with fewer rows it does not.
   uint16_t keys[24];
   std::ranges::fill(keys, uint16_t{7});
   keys[14] = 65535;
