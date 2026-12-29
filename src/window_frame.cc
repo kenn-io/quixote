@@ -1378,8 +1378,13 @@ class QuantileInFrame : public PickedRow {
  private:
   void Number(RowRange rows, ColumnCursor& column, const Interrupt& interrupt) {
     const auto values = numbers_.Assign(rows, column, interrupt, [&](size_t row) -> Key {
-      if constexpr (std::is_same_v<Key, uint64_t>) return FloatWord(column.Get<double>(row));
-      else return column.Get<Key>(row);
+      if constexpr (std::is_same_v<Key, uint64_t>) {
+        // The word before that of 0.0 is free, and -0.0 has to be a value of its own: another row can be outside of the frame.
+        const auto value = column.Get<double>(row);
+        return FloatWord(value) - (value == 0 && std::signbit(value));
+      } else {
+        return column.Get<Key>(row);
+      }
     });
     base_ = rows.begin;
     row_of_.assign(values, 0);

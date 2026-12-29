@@ -90,6 +90,17 @@ SELECT count(*) AS n, count(*) FILTER (WHERE below <= 50 AND above <= 50) AS mid
 n int64  middle int64  many boolean
 724      724           false
 
+# The two zeros are equal, but each frame has its own.
+query
+SELECT i, CAST(median(v) OVER (ORDER BY i ROWS CURRENT ROW) AS VARCHAR) AS m, CAST(quantile_disc(v, 0.5) OVER (ORDER BY i ROWS CURRENT ROW) AS VARCHAR) AS d
+FROM (VALUES (1, '-0.0'::DOUBLE), (2, 0.0), (3, '-0.0'::DOUBLE), (4, -1.0)) AS v(i, v) ORDER BY i
+----
+i int64  m utf8  d utf8
+1        -0.0    -0.0
+2        0.0     0.0
+3        -0.0    -0.0
+4        -1.0    -1.0
+
 statement ok
 CREATE TABLE far AS SELECT k, DATE '1970-01-01' + n AS d FROM (VALUES (1, 200000000), (2, 200000000), (3, -200000000)) AS v(k, n)
 
