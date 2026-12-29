@@ -12,6 +12,7 @@ namespace quixote::detail {
 namespace {
 // More would leave a merge with frames of a few rows.
 constexpr size_t kMostRuns = 256;
+constexpr size_t kFileRuns = 64;
 
 Schema WithNumber(Schema schema) {
   std::string name = "__row";
@@ -55,7 +56,15 @@ uint64_t RestoredOrder::RowBytes(const Batch& batch, uint64_t row) const {
 }
 
 void RestoredOrder::Write(Run& run, const Batch& batch, uint64_t rows) {
-  if (!run.file) run.file.emplace(resource_->ledger());
+  if (!run.file) {
+    auto& file = files_[run.number % 2];
+    if (!file || file_runs_[run.number % 2]++ == kFileRuns) {
+      file = std::make_shared<SpillFile>(resource_->ledger());
+      file_runs_[run.number % 2] = 1;
+    }
+    run.file = file;
+    run.begin = file->size();
+  }
   const auto step = std::clamp<uint64_t>(batch.num_rows() * frame_bytes_ / Bytes(batch), 1, rows);
   for (uint64_t begin = 0; begin < rows; begin += step) {
     std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
@@ -64,6 +73,7 @@ void RestoredOrder::Write(Run& run, const Batch& batch, uint64_t rows) {
     SpillWriter::Write(*run.file, MakeSinkBatch(budget_, numbered_, std::min(step, rows - begin), columns), budget_);
     largest_frame_ = std::max(largest_frame_, run.file->size() - start);
   }
+  run.end = run.file->size();
 }
 
 void RestoredOrder::Keep(const Batch& batch, uint64_t number) {
@@ -96,20 +106,21 @@ bool RestoredOrder::Advance(Run& run) {
   run.head.reset();
   run.row = 0;
   if (run.next < run.batches.size()) run.head.emplace(run.batches[run.next++]);
-  else if (run.file) run.head = run.reader.Next(*run.file, numbered_, budget_);
+  else if (run.reader.offset() < run.end) run.head = run.reader.Next(*run.file, numbered_, budget_);
   return run.head.has_value();
 }
 
 bool RestoredOrder::Open(std::span<Run> runs) {
   heap_.clear();
   try {
-    for (uint32_t i = 0; i < runs.size(); ++i)
+    for (uint32_t i = 0; i < runs.size(); ++i) {
+      runs[i].reader = SpillReader(runs[i].begin);
       if (Advance(runs[i])) heap_.push_back(i);
+    }
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit || runs.size() <= 2) throw;
     for (auto& run : runs) {
       run.head.reset();
-      run.reader = {};
       run.next = 0;
     }
     return false;
@@ -162,13 +173,14 @@ void RestoredOrder::Reduce(QueryState& query) {
     }
     // Neighbors, so that rows with the same number stay in their order.
     std::pmr::vector<Run> larger(resource_.get());
+    files_ = {};
     for (size_t begin = 0; begin < runs_.size() && !query.IsTerminal();) {
       const auto group = std::span(runs_).subspan(begin, std::min(most, runs_.size() - begin));
       if (!Open(group)) {
         most = std::max<size_t>(group.size() / 2, 2);
         continue;
       }
-      auto& run = larger.emplace_back(begin, resource_.get());
+      auto& run = larger.emplace_back(0, resource_.get());
       while (const auto batch = Merge(query, group, numbered_)) Write(run, *batch, batch->num_rows());
       for (auto& done : group) done = Run(done.number, resource_.get());
       begin += group.size();

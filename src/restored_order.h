@@ -36,8 +36,10 @@ class RestoredOrder {
   struct Run {
     explicit Run(uint64_t number, std::pmr::memory_resource* resource) : number(number), batches(resource) {}
     uint64_t number, rows = 0;
-    std::pmr::vector<Batch> batches;  // before those in the file
-    std::optional<SpillFile> file;
+    std::pmr::vector<Batch> batches;
+    // Or a part of a file, which other runs can share.
+    std::shared_ptr<SpillFile> file;
+    uint64_t begin = 0, end = 0;
     // Where the merge is.
     std::optional<Batch> head;
     SpillReader reader;
@@ -74,6 +76,10 @@ class RestoredOrder {
   std::atomic<bool> merging_{false};
   std::pmr::vector<Run> runs_;
   std::array<size_t, 2> open_{SIZE_MAX, SIZE_MAX};  // the runs that grow
+  // The files that the runs that grow go to, and how many runs each has. A file for each run would be too many, and a single one
+  // would keep its space on the disk until all of its runs are merged.
+  std::array<std::shared_ptr<SpillFile>, 2> files_;
+  std::array<size_t, 2> file_runs_{};
   uint64_t held_ = 0, largest_frame_ = 1;
   bool on_disk_ = false;
 

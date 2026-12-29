@@ -9,6 +9,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 #include "check.h"
 #include "nested.h"
@@ -147,6 +150,29 @@ void LongRowsStandTogether() {
   CHECK(outcome->largest <= (512 << 10) / 16 / 4);
 }
 
+#if !defined(_WIN32)
+// A split join has hundreds of parts, and each of them is sorted for itself. They must not need a file each.
+void ManyPartsNeedFewFiles() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({1, 1, 1 << 30, directory.path});
+  const Tables tables(runtime);
+  const auto wide = tables.session.Sql("SELECT i AS m, i * 104729 % 2800 AS k, repeat('r', 2000) || i AS b FROM generate_series(0, 3999) AS g(i)").Collect();
+  rlimit before;
+  CHECK(::getrlimit(RLIMIT_NOFILE, &before) == 0);
+  auto low = before;
+  low.rlim_cur = 120;
+  CHECK(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+  std::optional<Outcome> outcome;
+  std::string error;
+  try {
+    outcome = Run(Join(tables.Of(tables.left), tables.Of(wide), "k", "k", JoinType::Left, true), 512 << 10, *runtime);
+  } catch (const EngineError& failed) { error = failed.what(); }
+  CHECK(::setrlimit(RLIMIT_NOFILE, &before) == 0);
+  if (!error.empty()) throw std::runtime_error(error);
+  CHECK(outcome && outcome->spilled && outcome->grows);
+}
+#endif
+
 // Who does not look at the order does not pay for it: the join writes as much as one without the promise.
 void NobodyPaysWithoutNeed() {
   const Directory directory;
@@ -173,5 +199,8 @@ int main() {
     RUN(LimitsTakeTheFirstRows(threads));
   }
   RUN(LongRowsStandTogether());
+#if !defined(_WIN32)
+  RUN(ManyPartsNeedFewFiles());
+#endif
   RUN(NobodyPaysWithoutNeed());
 }
