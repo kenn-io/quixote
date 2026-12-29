@@ -27,6 +27,13 @@ $ build/dev/sqltest --stress build/generated-sancho
 The first one computes the answers in `tests/sancho` again. The second one writes random programs with the answers of the interpreter, and
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
+## What is where
+
+`answers.py` reads the printed core and Arrow tables. `core.py` has the forms that it makes of them, and `tables.py` computes these. They are
+those of the whole language, which are more than the checker prints today: a new form of the core needs a few lines in `answers.py`, and
+the table below. `lines.py` finds the rows that an aggregate looks at, and `aggregates.py`, `functions.py`, `zones.py` and `values.py`
+compute with single values. Numbers are exact fractions until the end, so a sum of floats is rounded once.
+
 ## The core
 
 `sqltest --list FILE` prints each test of a file as one line of JSON. A program that the checker accepts has a field `core` with the list of its
