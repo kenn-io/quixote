@@ -521,12 +521,11 @@ These belong to the language, and the message for them ends with `is not support
 
 ## Together with SQL
 
-Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone, a column with a space in its
-name, or a list:
+Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone or a column with a space in its
+name, and calculate what it cannot do yet, such as a median:
 
-```python
-session.execute("""CREATE VIEW fills AS SELECT "Trade Price" AS price, sym, local AT TIME ZONE 'America/New_York' AS ts FROM trades""")
-session.execute("CREATE VIEW middles AS SELECT sym, median(price) AS middle FROM trades GROUP BY sym")
+```sql
+--8<-- "examples/sancho/views.sql"
 ```
 
 For the other direction, `session.register("result", session.sancho(program))` lets SQL read the result.
