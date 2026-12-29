@@ -180,6 +180,7 @@ brackets for another order.
 | `min(x)`, `max(x)` | the type of `x` | skipped. Missing if no value is left. |
 | `float(x)` | `float`, the nearest one to an `int` or `float` | stays missing |
 
+- There are no sums and means yet. Take them from a [view in SQL](#not-supported-yet).
 - `count`, `min` and `max` go over the rows of a group, so they stand only in tables with
   `each group of` or `one group of`. `x` can be calculated: `max(price * 2)`. It has to read a
   column of the source, and cannot use a line above in the same table.
@@ -267,14 +268,16 @@ These belong to the language, and the message for them ends with `is not support
   than that of the current table
 - **Windows:** `prior`, `next`, `last 20 rows of`, `within`
 
-**Until then, do that part in SQL.** A view can filter, divide, round a time down to the hour,
-or convert a type before the program reads it:
+**Until then, do that part in [SQL](../sql.md).** A view can filter, divide, average, or round a
+time down before the program reads it:
 
 ```python
 session.execute("CREATE VIEW large AS SELECT * FROM trades WHERE size >= 200")
+session.execute("CREATE VIEW hourly AS SELECT sym, date_trunc('hour', ts) AS hour, price FROM trades")
+session.execute("CREATE VIEW means AS SELECT sym, avg(price) AS mean_price FROM trades GROUP BY sym")
 ```
 
-The program then has `input large`. For the other direction, such as sorting,
+The program then has `input large`, and so on. For the other direction, such as sorting,
 `session.register("result", session.sancho(program))` lets SQL read the result.
 
 ## Grammar
