@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/pipeline.cc" = "9970817c132c6252d4a02e837962f66c19797e51d2d6504cb92a776d974fe852"
-"$source/benchmarks/experiments/context_collect/context_collect.cc" = "b06ef51cabf88efc4d30e6d495f03f03d94d5ee2eb9d95e91df9b3ccb8dfacb1"
-
-[[build]]
-name = "compact-stream-projection"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/masked_stream/stage.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

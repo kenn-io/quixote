@@ -1,0 +1,70 @@
+# A select list is computed for the rows that ORDER BY and LIMIT leave. So an error in another row does not count.
+statement ok
+CREATE TABLE t AS SELECT i, i % 7 AS k, CASE WHEN i < 100 THEN i ELSE 9223372036854775807 END AS x, CASE WHEN i < 100 THEN '7' ELSE 'none' END AS s,
+  CASE WHEN i % 5 > 0 THEN i END AS n FROM range(3000) AS r(i)
+
+foreach value "x + 1" "CAST(s AS BIGINT)" "abs(-x - 2)"
+
+query
+SELECT count(*) AS n, count(y) AS y FROM (SELECT ${value} AS y FROM t ORDER BY i LIMIT 50 OFFSET 20) AS q
+----
+n int64  y int64
+50       50
+
+query
+SELECT ${value} > 0 AS good, i FROM t WHERE k = 3 ORDER BY i LIMIT 2
+----
+good boolean  i int64
+true          3
+true          10
+
+
+endloop
+
+# The same above a grouping, a window and another LIMIT. DuckDB computes these for every row that gets there.
+skipif duckdb
+query
+SELECT g, 10 // g AS q, n FROM (SELECT i % 5 AS g, count(*) + i % 5 AS n FROM t GROUP BY i % 5) AS s ORDER BY n DESC LIMIT 2
+----
+g int64  q int64  n int64
+4        2        604
+3        3        603
+
+# DuckDB computes this for every row, too.
+skipif duckdb
+query
+SELECT i, 10 // (r - 3000) AS q FROM (SELECT i, row_number() OVER (ORDER BY i) AS r FROM t LIMIT 5000) AS s ORDER BY i LIMIT 2
+----
+i int64  q int64
+0        0
+1        0
+
+# For a row that is left, the error counts although nobody reads the value. DuckDB leaves it out.
+skipif duckdb
+statement error Invalid
+SELECT i FROM (SELECT i, 10 // i AS q FROM t ORDER BY i LIMIT 3) AS s
+----
+division by zero
+
+query
+SELECT i FROM (SELECT i, 10 // (i - 2999) AS q FROM t ORDER BY i LIMIT 3) AS s ORDER BY i
+----
+i int64
+0
+1
+2
+
+# As the key it is needed for every row.
+statement error Invalid
+SELECT x + 1 AS y FROM t ORDER BY y LIMIT 2
+----
+overflow
+
+# Names, types, NULLs and the order of equal keys stay as they are.
+query
+SELECT n + 1 AS a, k, n IS NULL AS b, i / 2 AS c, [n, k] AS l, upper(s) AS u, n FROM t ORDER BY k DESC, i LIMIT 3 OFFSET 1
+----
+a int64  k int64  b boolean  c float64  l list<item: int64>  u utf8  n int64
+14       6        false      6.5                  [13, 6]        7       13
+NULL     6        true       10.0                 [NULL, 6]      7       NULL
+28       6        false      13.5                 [27, 6]        7       27

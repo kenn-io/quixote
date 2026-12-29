@@ -129,7 +129,6 @@ class DatabaseCatalog {
 
   Version Current() const;
   std::optional<StoredCatalogObject> Find(const Version& version, std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List(const Version& version) const;
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
   // Publishes the object again with `columns` as its declared primary key. Returns
@@ -168,8 +167,6 @@ class DatabaseCatalog {
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
   bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
   std::optional<StoredCatalogObject> Lookup(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
-  void Clear();
 
  private:
   friend class SessionCatalog;
@@ -177,7 +174,7 @@ class DatabaseCatalog {
   // Pure builders: a new version derived from `base`; nothing is published.
   Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload,
                std::vector<std::string> primary_key = {}) const;
-  Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
+  Version Without(const Version& base, std::string_view name) const;
   std::string default_catalog_;
   std::string default_schema_;
   mutable std::mutex mutex_;
@@ -235,7 +232,6 @@ struct CatalogSnapshot {
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
 };
 
 // Per-session catalog container stored on SessionState: the session's temporary
@@ -364,12 +360,12 @@ struct CatalogAccess {
 }  // namespace quixote::detail
 
 namespace quixote::sql {
-// Resolves the live schema of a catalog object against one snapshot (re-binding views
-// so metadata agrees with query output after base table replacement).
 // Fails unless a host can register a function by this name, for the SELECT list or for FROM.
 void CheckFunctionName(const Session& session, const std::string& name);
 // Fails unless SQL could call `function`, apart from its name.
 void CheckTableFunction(const std::string& name, const TableFunction& function);
+// Resolves the live schema of a catalog object against one snapshot (re-binding views
+// so metadata agrees with query output after base table replacement).
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement, detail::CatalogSnapshot snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp);
 // The same for a list of tables, which must not ask the host. A view that reads a host catalog or a table

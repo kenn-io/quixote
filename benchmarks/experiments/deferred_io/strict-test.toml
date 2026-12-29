@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/experiments/read_continuation/contracts_test.cc" = "a54b16e0bd942534b904912b7b3b636d1429148c96154acd39889715e843f6c4"
-"$repo/benchmarks/experiments/deferred_io/strict-test.patch" = "0e0426d4d43f924082ab1024e0eaa736ab93d0c2f5bd48086b78c661d64378e4"
-
-[[build]]
-name = "assert-rejection-at-the-call"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/deferred_io/strict-test.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

@@ -1,8 +1,0 @@
-[inputs]
-"$source/tests/native/executor_test.cc" = "40e3f17bcfcb2feb262dee924211596aa0850afae0e00e1ab4094ca6626cd156"
-"$repo/tests/native/executor_test.cc" = "33a3a2f5052605813d6607affc03aa00df71d4ada15b5a1db08eb90b8bdd4771"
-
-[[build]]
-name = "stage-close-contract"
-cwd = "$work"
-argv = ["$cmake", "-E", "copy", "$repo/tests/native/executor_test.cc", "$source/tests/native/executor_test.cc"]

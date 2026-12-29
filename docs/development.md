@@ -423,7 +423,7 @@ application selection is always the explicit API argument.
 ## Optional Parquet reader and writer
 
 The Parquet component builds two private PIC static codecs from vendored sources:
-Zstandard 1.5.7, and the Brotli decoder. No system package, external codec prefix
+Zstandard 1.6.0, and the Brotli decoder. No system package, external codec prefix
 or download is needed. Their upstream archives and file hashes are in
 `third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
 archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary
@@ -532,7 +532,7 @@ The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.6.0.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
@@ -560,7 +560,7 @@ Python installation is needed. For one runtime:
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.6.0.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```

@@ -121,10 +121,10 @@ jobs:
             uv run --no-sync pytest tests/python -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs --junitxml=build/parquet/python-checks.xml
           uv run --no-sync python scripts/wheel_manifest.py \
             --validate-checks build/parquet/python-checks.xml --platform linux
-          uv run --no-sync python scripts/check_sql_tests.py duckdb build/parquet/sqltest tests/sql
-          uv run --no-sync python scripts/check_sql_tests.py quixote build/parquet/sqltest tests/sql
-          uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/parquet/sqltest tests/sql
-          uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/parquet/sqltest tests/sql
+          uv run --no-sync python scripts/check_sql_tests.py duckdb build/parquet/sqltest tests/sql tests/sancho
+          uv run --no-sync python scripts/check_sql_tests.py quixote build/parquet/sqltest tests/sql tests/sancho
+          uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/parquet/sqltest tests/sql tests/sancho
+          uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/parquet/sqltest tests/sql tests/sancho
           uv run --no-sync python tests/sql_templates/generate.py build/parquet/generated-sql
           build/parquet/sqltest build/parquet/generated-sql
           build/parquet/sqltest --stress build/parquet/generated-sql

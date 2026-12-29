@@ -298,7 +298,7 @@ dictionary pages remain immutable budgeted leases; their data pointer is resolve
 once per batch. The unpacker uses fixed-width word blocks and, on x86-64, SSE2
 widening for byte-aligned indices. Apple qualification remains separate.
 
-Zstandard 1.5.7 is linked statically. The reader's temporary codec
+Zstandard 1.6.0 is linked statically. The reader's temporary codec
 workspace remains outside the budget ledger; page outputs stay budgeted.
 
 Brotli 1.2.1 is linked statically for reading. Its window, prefix-code tables

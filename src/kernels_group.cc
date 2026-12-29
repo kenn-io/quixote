@@ -6,6 +6,7 @@
 #include "kernels_output.h"
 #include "grouping.h"
 #include "string_ops_view.h"
+#include <cassert>
 
 namespace quixote::detail {
 namespace {
@@ -38,7 +39,6 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
 }
 }  // namespace
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
 // Of a large grouping, load the slot of a later row, and a little later the group it names.
 constexpr size_t kSlotAhead = 32, kGroupAhead = 16;
@@ -350,17 +350,39 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   if (observe) groups.ObserveLookups(std::span(work.ids).first(rows), groups_before, strings_before);
 }
 
-// One integer column is looked up about as fast as anything else can be done with it.
 bool OneInteger(const BoundPlan& plan) {
   const auto& key = *plan.keys.front();
   return plan.keys.size() == 1 && key.op == Op::Column &&
       (key.type == Type::Int32 || key.type == Type::Int64 || key.type == Type::Date32);
 }
 
+// Whether the only key is an integer column without NULLs whose first rows rise. A context appends such keys to its
+// groups without a lookup, as long as no batch comes out of order. That is faster than anything else.
+bool Rises(const BoundPlan& plan, std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  if (!OneInteger(plan)) return false;
+  const auto& column = input[plan.keys.front()->column];
+  if (column.validity.size()) return false;
+  // Keys in no order fall within a few rows.
+  const auto rows = std::min<size_t>(selection ? selection->size() : count, 64);
+  const auto rise = [&]<class T>() {
+    const auto value = [&](size_t i) {
+      T key;
+      const uint64_t row = column.offset + begin + (selection ? (*selection)[i] : i);
+      std::memcpy(&key, column.values.data() + row * sizeof(T), sizeof(T));
+      return key;
+    };
+    for (size_t i = 1; i < rows; ++i) if (value(i) < value(i - 1)) return false;
+    return true;
+  };
+  return plan.keys.front()->type == Type::Int64 ? rise.template operator()<int64_t>() : rise.template operator()<int32_t>();
+}
+
 // The group of each row, in the first of `work.ids`.
 void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
              uint64_t count, Selection selection, GroupState& groups) {
-  if (OneInteger(plan) || groups.Appending() ||
+  // Groups that moved to arrays over the range of the keys come back with other numbers. See SmallKeys::Forget().
+  assert(groups.scratch.small_keys.groups.empty() || !groups.DistinctWords());
+  if (groups.Appending() || Rises(plan, input, begin, count, selection) ||
       !MapSmallKeys(scratch, plan, input, begin, count, selection, groups, LookUp))
     return LookUp(scratch, plan, input, begin, count, selection, groups);
   groups.scratch.fast_pairs = true;
@@ -445,7 +467,6 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 }
 }  // namespace
 
-#endif
 
 // Not inlined: what stands around so small a loop must not decide how it is compiled.
 [[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
@@ -461,59 +482,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   auto& work = groups.scratch;
   work.ids.resize(rows);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  if (keys == 1) {
-    const auto capacity = std::min<uint64_t>(rows, SwissTable::kMiniBatchLength);
-    work.keys.resize(capacity);
-    work.valid.resize(capacity);
-    work.hashes.resize(capacity);
-    auto* key_data = work.keys.data();
-    auto* validity = work.valid.data();
-    auto* hashes = work.hashes.data();
-    auto* group_ids = work.ids.data();
-    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
-        for (uint64_t first = 0; first < rows; first += capacity) {
-          const auto n = std::min(capacity, rows - first);
-          for (uint64_t r = 0; r < n; ++r) {
-            const auto row = index(first + r);
-            const bool present = valid(row);
-            const int64_t value = present ? get(row) : 0;
-            key_data[r] = value;
-            validity[r] = present;
-          }
-          HashGroupKeys(key_data, n, hashes);
-          groups.Map({key_data, n}, {validity, n}, {hashes, n}, {group_ids + first, n});
-        }
-      });
-    });
-  } else {
-    work.keys.resize(CheckedSize(rows, keys));
-    work.valid.resize(work.keys.size());
-    work.hashes.resize(rows);
-    auto* key_data = work.keys.data();
-    auto* validity = work.valid.data();
-    auto* hashes = work.hashes.data();
-    for (std::size_t c = 0; c < keys; ++c) {
-      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
-          for (std::size_t r = 0; r < rows; ++r) {
-            const auto row = index(r);
-            const bool present = valid(row);
-            const int64_t value = present ? get(row) : 0;
-            key_data[r * keys + c] = value;
-            validity[r * keys + c] = present;
-            const auto hash = HashNumericGroupKey(value, present);
-            hashes[r] = c == 0 ? hash : CombineGroupHashes(hashes[r], hash);
-          }
-        });
-      });
-    }
-    groups.Map(work.keys, work.valid, work.hashes, work.ids);
-  }
-#else
   MapGroups(scratch, plan, input, begin, count, selection, groups);
-#endif
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {

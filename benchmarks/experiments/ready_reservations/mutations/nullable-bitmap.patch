@@ -1,5 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -75 +75 @@
--      if (field.nullable) { total.Add(rows / 8); total.Add(batches.bytes()); }
-+      if (field.nullable) { total.Add(0); total.Add(batches.bytes()); }

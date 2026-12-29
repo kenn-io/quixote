@@ -1,5 +1,0 @@
-[[build]]
-name = "narrow-admission-snapshot"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$repo/benchmarks/experiments/query_budget/admission.patch"]

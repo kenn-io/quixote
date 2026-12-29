@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "544edff1d28cc5d3a4876f835d5ecadb7a880000a23a1be6dd2726d0c034dc3d"
-"$repo/benchmarks/experiments/completion_pump/retire.patch" = "dcc8b284c38b40c313dec1269cc64f63ac4858b4936ddeb14b00eb1654d4f14e"
-
-[[build]]
-name = "pump-at-callback-retirement"
-cwd = "$source"
-argv = ["git", "apply", "--unidiff-zero", "$repo/benchmarks/experiments/completion_pump/retire.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

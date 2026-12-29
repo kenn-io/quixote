@@ -72,13 +72,6 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Find(const Version& version,
   return it->second;
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List(const Version& version) const {
-  std::vector<CatalogEntry> out;
-  out.reserve(version->size());
-  for (const auto& [_, obj] : *version) out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), obj.table_schema()});
-  return out;
-}
-
 DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::string name, SharedCatalogPayload payload,
                                                   bool replace) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
@@ -135,16 +128,10 @@ DatabaseCatalog::Version DatabaseCatalog::With(const Version& base, std::string 
   return next;
 }
 
-DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name,
-                                                  std::optional<CatalogObjectKind> expected_kind) const {
+DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name) const {
   const auto key = MakeKey(default_schema_, name);
   auto it = base->find(key);
   if (it == base->end()) return base;
-  if (expected_kind && it->second.kind() != *expected_kind) {
-    throw EngineError(ErrorCode::Invalid,
-        std::string("catalog object ") + std::string(name) + " is not a " +
-        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
-  }
   auto next = std::make_shared<Entries>(*base);
   next->erase(key);
   return next;
@@ -307,23 +294,12 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Lookup(std::string_view sche
   return Find(Current(), schema, name);
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List() const { return List(Current()); }
-
-void DatabaseCatalog::Clear() { (void)TakeAll(); }
-
 std::optional<StoredCatalogObject> CatalogSnapshot::FindTemp(std::string_view name) const {
   return temp_catalog->Find(temp, temp_catalog->default_schema(), name);
 }
 
 std::optional<StoredCatalogObject> CatalogSnapshot::FindMain(std::string_view schema, std::string_view name) const {
   return main_catalog->Find(main, schema, name);
-}
-
-std::vector<CatalogEntry> CatalogSnapshot::List() const {
-  auto out = main_catalog->List(main);
-  auto temps = temp_catalog->List(temp);
-  out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  return out;
 }
 
 SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database, std::shared_ptr<MemoryLedger> ledger)
@@ -430,10 +406,10 @@ void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPay
   DatabaseCatalog::Version next_temp, next_main;
   if (temporary) {
     // A shared main schema belongs to other sessions too; there the temporary name shadows it.
-    next_main = owns_database_ ? database->Without(database->entries_, name, std::nullopt) : database->entries_;
+    next_main = owns_database_ ? database->Without(database->entries_, name) : database->entries_;
     next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload, std::move(key));
   } else {
-    next_temp = temp->Without(temp->entries_, name, std::nullopt);
+    next_temp = temp->Without(temp->entries_, name);
     next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload, std::move(key));
   }
   previous_temp = std::exchange(temp->entries_, std::move(next_temp));

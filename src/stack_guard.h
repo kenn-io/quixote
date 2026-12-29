@@ -20,13 +20,14 @@
 // program starts has 512 KiB.
 namespace quixote::detail {
 
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#if !defined(__OPTIMIZE__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define QUIXOTE_LARGE_FRAMES 1
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
 #define QUIXOTE_LARGE_FRAMES 1
 #endif
 #endif
+// Sanitizers put more on the stack, and so does a compiler that does not optimize.
 #ifdef QUIXOTE_LARGE_FRAMES
 inline constexpr size_t kFrameScale = 4;
 #else
