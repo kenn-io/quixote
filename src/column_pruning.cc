@@ -197,7 +197,7 @@ StageRequirements RequireForStages(const std::vector<const BoundPlan*>& stages, 
   StageRequirements out{std::vector<ColMask>(stages.size()), out_needed, std::vector<bool>(stages.size())};
   for (size_t i = stages.size(); i-- > 0;) {
     auto stage = RequireForStage(*stages[i], i ? stages[i - 1]->schema.fields.size() : in_width, out.in_needed, out.idle_sorts[i]);
-    if (Classify(*stages[i]) == StageKind::Window && !stages[i]->window->keys.empty() && !ReadsWindow(*stages[i], stage.kept_out))
+    if (i && Classify(*stages[i]) == StageKind::Window && !stages[i]->window->keys.empty() && !ReadsWindow(*stages[i], stage.kept_out))
       out.idle_sorts[i - 1] = Classify(*stages[i - 1]) == StageKind::Sort && !stages[i - 1]->row_limit;
     out.kept_out[i] = std::move(stage.kept_out);
     out.in_needed = std::move(stage.in_needed);

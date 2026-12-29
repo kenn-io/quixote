@@ -145,12 +145,18 @@ void APlaceInAnotherStatementSaysSo() {
   // The place in the statement itself needs no name.
   CHECK(Error(session.Sql("SELECT CAST(id || 'x' AS INTEGER) AS m FROM given", {}, {{"given", numbers}})) == At(8));
   // Through a second statement, and with other steps on top.
-  const auto more = session.Sql("SELECT n + 1 AS m FROM inner_one", {}, {{"inner_one", numbers}}).Filter(Col("m").Greater(Lit(int64_t{0})));
+  const auto more = session.Sql("SELECT n + 1 AS m FROM inner_one", {}, {{"inner_one", session.Sql(kNumbers)}}).Filter(Col("m").Greater(Lit(int64_t{0})));
   CHECK(Error(session.Sql("SELECT m FROM outer_one", {}, {{"outer_one", more}})) == At(12, " of the statement behind 'inner_one'"));
   // No statement joins these two, so both go by the name of what they are part of.
   const auto both = session.Sql(kNumbers).UnionAll(session.Sql(kNumbers));
   CHECK(Error(both) == At(12));
   CHECK(Error(session.Sql("SELECT n FROM both_of_them", {}, {{"both_of_them", both}})) == At(12, " of the statement behind 'both_of_them'"));
+  // Two statements read this one by different names. An error cannot tell which of them runs, so it gives no name.
+  const auto shared = session.Sql(kNumbers);
+  const auto first = session.Sql("SELECT n + 1 AS m FROM one", {}, {{"one", shared}});
+  CHECK(Error(first) == At(12, " of the statement behind 'one'") && Error(first) == Error(session.Sql("SELECT max(n) AS m FROM one", {}, {{"one", shared}})));
+  const auto second = session.Sql("SELECT n + 2 AS m FROM two", {}, {{"two", shared}});
+  CHECK(Error(first) == At(12, " of another statement") && Error(second) == Error(first));
   // A view has a name of its own.
   (void)session.Execute("CREATE VIEW v AS SELECT CAST(s AS INTEGER) AS n FROM words");
   const auto reader = session.Sql("SELECT n FROM v");
@@ -174,6 +180,21 @@ class LateRows : public BatchSource {
   const Schema schema_;
   std::optional<Batch> rows_;
 };
+
+// The rows of a part that is evaluated once come in the place of that part, and what reads them is bound again.
+void ASubqueryOverASharedPartKeepsItsPlace() {
+  WithWords words;
+  auto& session = words.session;
+  const auto error = [&](const std::string& sql) {
+    const auto source = std::make_shared<LateRows>(session.Sql("SELECT id FROM words").Collect());
+    source->open.count_down();
+    return Error(session.Sql(sql, {}, {{"stream", session.FromSource(source)}}));
+  };
+  const auto at = [](int column) { return "SQL error at line 1, column " + std::to_string(column) + ": scalar subquery returned more than one row"; };
+  CHECK(error("SELECT (SELECT id FROM words) AS a") == at(8));
+  CHECK(error("SELECT (SELECT id FROM stream) AS a, (SELECT max(id) FROM stream) AS b") == at(8));
+  CHECK(error("SELECT (SELECT max(id) FROM stream) AS a, (SELECT id FROM stream) AS b") == at(43));
+}
 
 // Places point to texts that belong to the queries of a statement and to their runs.
 void AnErrorCanComeAfterTheStatementIsGone() {
@@ -252,6 +273,7 @@ int main() {
   RUN(ALongLineIsCut());
   RUN(AnotherLanguageShowsItsOwnLine());
   RUN(APlaceInAnotherStatementSaysSo());
+  RUN(ASubqueryOverASharedPartKeepsItsPlace());
   RUN(AnErrorCanComeAfterTheStatementIsGone());
   RUN(ANameReachesTheTextsBelowOnce());
   RUN(ADroppedErrorLooksForNoPlace());
