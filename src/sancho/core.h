@@ -53,6 +53,7 @@ struct Value {
     IsMissing, Not, And, Or,  // `and` and `or` stop at a part that settles them.
     If,       // parts[1] if parts[0] is true, or parts[2]. Only that one is computed.
     Otherwise,  // parts[0], or parts[1] if it is missing.
+    Function,   // `text` names it, see functions.h.
     // Over the members of the group for which the part is there. A Count without a part counts them all. Without any, a Count and a Sum
     // are 0, and the others are missing. A Mean is a float.
     Count, Sum, Mean, Min, Max,

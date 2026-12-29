@@ -78,6 +78,7 @@ std::string Show(const ValuePtr& value) {
     case Op::Or: op = "or"; break;
     case Op::If: op = "if"; break;
     case Op::Otherwise: op = "otherwise"; break;
+    case Op::Function: op = value->text; break;
   }
   if (!value->parts.empty()) more += ", \"parts\": " + List<ValuePtr>(value->parts, Show);
   return "{\"op\": " + Json(op) + ", " + OfType(value->type) + more + "}";

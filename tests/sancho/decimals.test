@@ -148,3 +148,20 @@ table result: each row of bills
   keep amount
 ----
 line 2, column 23: expected a number from 0 to 2, found '9'
+
+# A calculation of numbers that are written out is a number that is written out, also with a name for the whole program. So it fits beside a
+# float and a decimal, as each of them alone.
+program
+let fee = 0.25
+
+input bills
+  amount : decimal(9, 2)?
+
+table result: one group of bills where amount is present and amount > 1 - fee
+  net   = max(float(amount) * (1 - fee))
+  exact = max(amount * (1 - fee))
+  none  = max(1.05 - 1.05)
+  small = max(-0.5 * 0.1)
+----
+net float64?  exact decimal128(38, 4)?  none decimal128(2, 2)?  small decimal128(2, 2)?
+9.375         9.3750                    0.00                    -0.05

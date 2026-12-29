@@ -18,6 +18,7 @@
 #include "expression.h"
 #include "plan_work.h"
 #include "query.h"
+#include "sancho/functions.h"
 #include "scan.h"
 #include "stack_guard.h"
 
@@ -458,6 +459,11 @@ class Planner {
       case Op::Or: return part(0).Or(part(1));
       case Op::If: return IfElse(part(0), part(1), part(2));
       case Op::Otherwise: return Coalesce({part(0), part(1)});
+      case Op::Function: {
+        std::vector<Expr> parts;
+        for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
+        return FindFunction(value.text)->plan(value, std::move(parts));
+      }
       case Op::Sum: return Coalesce({Col(work.aggregates.at(&value)), Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
       case Op::Missing: return LitNull(TypeOf(value.type));
       default: throw EngineError(ErrorCode::Internal, "Sancho has planned a value before what it reads");

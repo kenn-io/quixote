@@ -35,11 +35,11 @@ inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one",
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
     "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for", "at", "known"});
 
-inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "last", "float"});
+inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "last", "abs", "float", "greatest", "least"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
     "median", "quantile", "arg_min", "arg_max", "first", "single", "std", "corr", "any", "every", "rank", "place",
-    "decayed_mean", "exists", "prior", "next", "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least",
-    "greatest", "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
+    "decayed_mean", "exists", "prior", "next", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10",
+    "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
     "starts_with", "ends_with", "contains", "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 
 template <class Words>

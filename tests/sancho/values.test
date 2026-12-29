@@ -153,7 +153,7 @@ input large
 table result: each row of large
   y = float(true)
 ----
-line 5, column 7: `float` is for numbers, and this is bool
+line 5, column 13: `float` is for numbers, and this is bool
 
 program error NotImplemented
 input large

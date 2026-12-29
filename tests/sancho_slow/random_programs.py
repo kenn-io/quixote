@@ -36,6 +36,15 @@ VALUES = {
     "decimal": {"DECIMAL(9, 2)": [0.5, -12.25, 1234567.89, 3], "DECIMAL(4, 1)": [0.1, -0.3, 999.9], "SMALLINT": [1, -2, 300]},
 }
 WRITTEN = {"decimal": "decimal(9, 2)"}  # In an input, where a type is not written as it is called here.
+# Functions of one row: for each type of a result the name and the types of the arguments. The result can be missing if one of these can,
+# or with "all" only if all can.
+FUNCTIONS = {
+    "int": [("abs", ["int"], any), ("least", ["int", "int"], all), ("greatest", ["int", "int", "int"], all)],
+    "decimal": [("abs", ["decimal"], any), ("greatest", ["decimal", "int"], all)],
+    "float": [("abs", ["float"], any), ("least", ["float", "float"], all), ("greatest", ["int", "float"], all)],
+    "text": [("least", ["text", "text"], all), ("greatest", ["text", "text"], all)],
+    "instant": [("least", ["instant", "instant"], all)],
+}
 NAMES = ["low", "a", "b_1", "twice", "x_y", "key", "last", "price", "size", "note", "first"]
 
 
@@ -132,6 +141,8 @@ class Lines:
             return pick([*there, *there, *((text, kind) for text in written)])
         if chance < 0.55 and (made := self.chosen(kind, depth + 1)):
             return made
+        if chance < 0.62 and (made := self.called(kind, depth + 1)):
+            return made
         if kind == "bool":
             return self.condition(depth + 1)
         if kind in ("text", "instant"):
@@ -152,6 +163,16 @@ class Lines:
         sides = [a, b]
         self.random.shuffle(sides)
         return f"({sides[0][0]} {pick('+-*')} {sides[1][0]})", kind + missing(a, b)
+
+    def called(self, kind, depth):
+        """A function of one row."""
+        if kind not in FUNCTIONS:
+            return None
+        name, kinds, which = self.random.choice(FUNCTIONS[kind])
+        values = [self.value(own, depth) for own in kinds]
+        if None in values:
+            return None
+        return f"{name}({', '.join(text for text, _ in values)})", kind + "?" * which(own.endswith("?") for _, own in values)
 
     def chosen(self, kind, depth):
         """One of two values."""
