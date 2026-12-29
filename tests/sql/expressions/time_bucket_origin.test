@@ -38,11 +38,11 @@ days date32  hours date32  from_a_timestamp timestamp(us)  shifted date32  sunda
 2024-07-02   2024-07-02    2024-07-02 06:00:00             2024-07-02      2024-06-30
 
 query
-SELECT time_bucket(INTERVAL 7 DAY, TIMESTAMPTZ '2024-07-03 10:20Z', TIMESTAMPTZ '2024-01-02 05:00Z') AS zoned, time_bucket(INTERVAL 7 DAY, t, NULL::TIMESTAMP) AS no_origin, time_bucket(NULL, t, DATE '2024-01-02') AS no_width
+SELECT time_bucket(INTERVAL 7 DAY, TIMESTAMPTZ '2024-07-03 10:20Z', TIMESTAMPTZ '2024-01-02 05:00Z') AS zoned, time_bucket(INTERVAL 7 DAY, t, NULL::TIMESTAMP) AS no_origin, time_bucket(INTERVAL 7 DAY, t, NULL) AS nothing, time_bucket(NULL, t, DATE '2024-01-02') AS no_width
 FROM (SELECT TIMESTAMP '2024-07-03' AS t)
 ----
-zoned timestamp(us, UTC)  no_origin timestamp(us)  no_width timestamp(us)
-2024-07-02 05:00:00+00    NULL                     NULL
+zoned timestamp(us, UTC)  no_origin timestamp(us)  nothing timestamp(us)  no_width timestamp(us)
+2024-07-02 05:00:00+00    NULL                     NULL                   NULL
 
 # Each bucket begins a whole number of widths from the origin, and holds its times.
 query

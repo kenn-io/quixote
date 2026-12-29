@@ -231,8 +231,13 @@ class DateFunctionBinder {
     if (ast_.args.size() == 3) {
       const auto& third = ast_.args[2];
       if (IsInterval(third)) return TimeBucketWithOffset();
-      const auto v = Argument(2, Type::Utf8);
-      return !v.type.is_text() && !v.is_untyped_null ? TimeBucketFromOrigin(v) : TimeBucketInZone();
+      auto v = BindExpr(st_, third, cols_, group_env_, windows_);
+      if (!v.is_untyped_null) return v.type.is_text() ? TimeBucketInZone() : TimeBucketFromOrigin(DateOrTime(), v);
+      // A NULL, or a parameter without a value yet. Only a TIMESTAMPTZ can have a zone.
+      auto value = DateOrTime();
+      if (value.type.id() == TypeId::Timestamp && !value.type.timezone().empty()) return TimeBucketInZone(std::move(value));
+      const auto type = value.type;
+      return TimeBucketFromOrigin(std::move(value), Typed(2, std::move(v), type));
     }
     Arguments(2, "an interval and a date, and at most an origin, an offset or the name of a time zone");
     auto v = Temporal(1, Type::TimestampUs());
@@ -263,9 +268,9 @@ class DateFunctionBinder {
 
   // With a zone, buckets of days or months begin at midnight there, and the shorter ones count from midnight of
   // 3 January 2000.
-  BoundVal TimeBucketInZone() {
+  BoundVal TimeBucketInZone(std::optional<BoundVal> value = {}) {
     const auto& width = ast_.args[0];
-    auto v = Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
+    auto v = value ? std::move(*value) : Argument(1, Type::Timestamp(TimeUnit::Micro, "UTC"));
     if (v.type.id() != TypeId::Timestamp || v.type.timezone().empty())
       Fail(ast_.args[1].pos, "time_bucket with a time zone requires a TIMESTAMPTZ, got " + v.type.ToString(), ErrorCode::Type);
     const auto zone = ZoneName(2, "time_bucket");
@@ -339,13 +344,12 @@ class DateFunctionBinder {
   }
 
   // One bucket begins at the origin, or for months with its month.
-  BoundVal TimeBucketFromOrigin(const BoundVal& origin) {
-    auto v = DateOrTime();
+  BoundVal TimeBucketFromOrigin(BoundVal v, const BoundVal& origin) {
     const auto pos = ast_.args[2].pos;
     if (!IsTemporal(origin.type)) Fail(pos, "time_bucket takes an origin, an offset or the name of a time zone, not " + origin.type.ToString(), ErrorCode::Type);
     // A date with a timestamp as the origin gives timestamps, as in DuckDB.
     if (v.type.is_date() && !origin.type.is_date()) v = CoerceTo(st_, std::move(v), Type::TimestampUs(), ast_.args[1].pos);
-    const auto from = SqlCast(origin.expr, origin.type, Type::TimestampUs(), pos);
+    const auto from = origin.type.is_date() ? SqlCast(AsDate(origin), Type::Date32, Type::TimestampUs(), pos) : SqlCast(origin.expr, origin.type, Type::TimestampUs(), pos);
     if (origin.has_param && st_.inferred_params && st_.params.empty()) return Value(LitNull(v.type), v.type);
     if (!IsStandaloneExpr(ast_.args[2], true)) Fail(pos, "time_bucket requires a constant origin", ErrorCode::NotImplemented);
     const auto constant = FoldConstant(st_.session, from, Type::TimestampUs());
