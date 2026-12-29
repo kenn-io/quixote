@@ -4,20 +4,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
+#include "batch.h"
 #include "expression.h"
 #include "grouping.h"
 #include "host_aggregate.h"
 #include "iterate.h"
 #include "join.h"
+#include "kernels.h"
 #include "list_unnest.h"
 #include "query.h"
 #include "scan.h"
+#include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "window.h"
 
@@ -611,11 +616,120 @@ const QueryStats* FindEstimate(const Map& map, const typename Map::key_type& key
 }
 
 struct EstimateMemo {
+  bool look = false;  // at rows of tables in memory
   std::unordered_map<PlanMemoKey, Estimate, PlanMemoKeyHash> plans;
   std::unordered_map<const Input*, Estimate> compound_inputs;
 };
 
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo);
+
+// What a few rows tell about a table in memory.
+struct FewRows {
+  detail::ScanFilterEstimate stats;  // the number of rows and the bounds of columns, as a file has them
+  std::optional<double> share;       // of the rows that pass the conditions which were tried
+  double error = 0.0;                // how far off the share can easily be
+  std::vector<const BoundExpr*> tried, untried;
+};
+
+template <typename T>
+void AddBounds(const detail::Column& column, uint64_t row, uint64_t rows, ScanColumnStats& bounds) {
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  for (row += column.offset; rows; --rows, ++row) {
+    if (valid && !(valid[row / 8] >> (row % 8) & 1)) continue;
+    T value;
+    std::memcpy(&value, column.values.data() + row * sizeof(T), sizeof(T));
+    if (!bounds.has_int_bounds) bounds.min_int = bounds.max_int = value;
+    bounds.has_int_bounds = true;
+    bounds.min_int = std::min<int64_t>(bounds.min_int, value);
+    bounds.max_int = std::max<int64_t>(bounds.max_int, value);
+  }
+}
+
+uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
+  const auto offset = [&](uint64_t at) -> uint64_t {
+    uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
+    std::memcpy(&value, column.offsets.data() + (column.offset + at) * column.offset_width, column.offset_width);
+    return value;
+  };
+  return offset(row + rows) - offset(row);
+}
+
+// Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
+// where it matters how sure this is.
+FewRows LookAt(const Table& table, const BoundPlan& plan, const Columns& bounds) {
+  constexpr uint64_t kPieces = 64, kPieceRows = 16;
+  constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
+  const auto& fields = table.schema().fields;
+  const uint64_t all = table.num_rows();
+  FewRows out;
+  out.stats.total_rows = out.stats.surviving_rows = all;
+  out.stats.columns.resize(fields.size());
+  std::pmr::monotonic_buffer_resource memory;
+  detail::KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  BoundPlan test;
+  Columns texts;
+  for (const auto& predicate : plan.predicates) {
+    const bool safe = detail::IsNonThrowingScanExpr(*predicate);
+    FlattenAnd(*predicate, safe ? out.tried : out.untried);
+    if (!safe) continue;
+    test.predicates.push_back(predicate);
+    detail::VisitColumnRefs(*predicate, [&](size_t c) {
+      if (fields[c].type.has_byte_offsets()) Mark(texts, c);
+    });
+  }
+  bool trying = !test.predicates.empty();
+  uint64_t text = 0, seen = 0;
+  const uint64_t pieces = std::min(kPieces, (all + kPieceRows - 1) / kPieceRows);
+  double sum = 0.0, squares = 0.0;
+  uint64_t first = 0, piece = 0;
+  for (const auto& batch : table.batches()) {
+    const auto columns = detail::Columns(batch);
+    for (; piece < pieces; ++piece) {
+      // The last piece ends with the table.
+      const uint64_t begin = pieces == 1 ? 0 : (all - std::min(all, kPieceRows)) * piece / (pieces - 1);
+      if (begin >= first + batch.num_rows()) break;
+      const uint64_t row = begin - first, rows = std::min(kPieceRows, batch.num_rows() - row);
+      for (size_t c = 0; c < texts.size(); ++c)
+        if (texts[c]) text += TextBytes(columns[c], row, rows);
+      trying = trying && text <= kMostText;
+      if (trying) {
+        try {
+          const double passed = static_cast<double>(detail::SelectRows(scratch, test, columns, row, rows, selection, nullptr).size()) / rows;
+          sum += passed;
+          squares += passed * passed;
+        } catch (const EngineError&) {
+          trying = false;  // If it matters, the query fails when it runs.
+        }
+      }
+      seen += rows;
+      for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
+        if (!bounds[c]) continue;
+        switch (fields[c].type.id()) {
+          case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
+          case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
+          case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
+          case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
+          default: break;
+        }
+      }
+    }
+    first += batch.num_rows();
+  }
+  for (auto& c : out.stats.columns) {
+    c.has_total_bounds = c.has_int_bounds;
+    c.total_min_int = c.min_int;
+    c.total_max_int = c.max_int;
+  }
+  if (trying && pieces) {
+    const double share = sum / pieces, spread = std::sqrt(std::max(0.0, squares / pieces - share * share) / pieces);
+    // If no row passed, or all of them did, that can still be different for some of the others.
+    const double least = 1.0 / static_cast<double>(seen + 1);
+    out.share = std::clamp(share, least, 1.0 - least);
+    out.error = std::max(2.0 * spread, share > 0.0 ? 0.0 : 3.0 / pieces);
+  }
+  return out;
+}
 
 // The columns whose NDV a stage needs from its input, to give that of the `wanted` columns
 // and its number of rows.
@@ -654,6 +768,20 @@ std::optional<double> NdvOfBoth(const QueryStats& left, const QueryStats& right,
   return std::sqrt((left.base_rows + right.base_rows) / std::max(1.0, rows_per_value) * (*a + *b));
 }
 
+void AddRanges(const Input& input, const detail::ScanFilterEstimate& scan, QueryStats& stats) {
+  const size_t ncols = input.schema.fields.size();
+  stats.col_range.resize(ncols);
+  for (size_t c = 0; c < ncols && c < scan.columns.size(); ++c) {
+    const auto& cs = scan.columns[c];
+    if (!cs.has_total_bounds || stats.base_rows <= 0.0) continue;
+    const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
+    stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
+    const Type type = input.schema.fields[c].type;
+    if (type.integer_bits() || type == Type::Date32)
+      stats.col_range[c].emplace(static_cast<double>(cs.total_min_int), static_cast<double>(cs.total_max_int));
+  }
+}
+
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
@@ -663,6 +791,10 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   if (input.table) {
     stats.rows = static_cast<double>(input.table->num_rows());
     stats.base_rows = stats.rows;
+    if (scan) {
+      stats.looked_at = true;
+      AddRanges(input, *scan, stats);
+    }
     return stats;
   }
 
@@ -677,17 +809,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     if (scan) {
       stats.base_rows = static_cast<double>(scan->total_rows);
       stats.rows = static_cast<double>(scan->surviving_rows);
-      stats.col_range.resize(ncols);
-      for (size_t c = 0; c < ncols && c < scan->columns.size(); ++c) {
-        const auto& cs = scan->columns[c];
-        if (cs.has_total_bounds && stats.base_rows > 0.0) {
-          const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
-          stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
-          const Type type = input.schema.fields[c].type;
-          if (type.integer_bits() || type == Type::Date32)
-            stats.col_range[c].emplace(static_cast<double>(cs.total_min_int), static_cast<double>(cs.total_max_int));
-        }
-      }
+      AddRanges(input, *scan, stats);
       return stats;
     }
     if (auto est_rows = input.scan->EstimatedRows()) {
@@ -889,6 +1011,14 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
   Columns needed = wanted;
   for (const auto* stage : stages) needed = NeededFromInput(*stage, needed);
   std::optional<detail::ScanFilterEstimate> scan;
+  std::optional<FewRows> seen;
+  if (input.table && memo.look) {
+    auto bounds = needed;
+    for (const auto& predicate : bottom->predicates)
+      detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
+    seen = LookAt(*input.table, *bottom, bounds);
+    scan = seen->stats;
+  }
   if (input.scan) {
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
@@ -913,14 +1043,25 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     const bool is_bottom = (rev == stages.size() - 1);
 
     const auto& columns = is_bottom && scan ? scan->columns : unknown;
+    const double before = stats.rows;
     ApplyPredicates(stats.rows, stage.predicates, columns);
+    if (is_bottom && seen && before > 0.0) {
+      // The estimate stays unless the rows speak against it. For a few days of a calendar it is better than they are.
+      const double guess = EstimatePredicateSelectivity(seen->tried, before, columns);
+      if (seen->share && std::abs(guess - *seen->share) > seen->error)
+        stats.rows = before * *seen->share * EstimatePredicateSelectivity(seen->untried, before, columns);
+      // The bounds are those of a few rows, so there can be others outside of them.
+      stats.rows = ClampPositive(stats.rows, before);
+    }
     if (having_cap) {
       stats.rows = std::min(stats.rows, *having_cap);
       having_cap.reset();
     }
 
-    if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty())
+    if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty()) {
       stats.col_range.clear();
+      stats.looked_at = false;
+    }
 
     if (stage.single_row) {
       stats.rows = 1.0;
@@ -1101,7 +1242,7 @@ JoinCardEstimate EstimateEquiJoinCardinality(
   return {out_rows, out_base};
 }
 
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns) {
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns, bool look) {
   const auto& data = detail::QueryAccess::Data(query);
   const auto& fields = data.plan->schema.fields;
   Columns wanted;
@@ -1109,7 +1250,13 @@ QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> c
     if (const auto field = std::ranges::find(fields, name, &Field::name); field != fields.end())
       Mark(wanted, field - fields.begin());
   EstimateMemo memo;
+  memo.look = look;
   return EstimatePlan(*data.input, *data.plan, std::move(wanted), memo);
+}
+
+std::atomic<uint64_t>& RowsWorthALook() {
+  static std::atomic<uint64_t> rows{1000000};
+  return rows;
 }
 
 double EstimateCardinality(const Query& query) {
