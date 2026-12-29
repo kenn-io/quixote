@@ -264,7 +264,7 @@ class Reader:
                 for names in split(rest):
                     self.add(made, names[0])
             elif word == "sort":
-                made.sort, made.sorted = [part[-1] == "down" and len(part) > 1 and (part[-2][0] in '")]' or part[-2][0].isalnum() and part[-2] not in WORDS) for part in split(rest[1:])], True
+                made.sort, made.sorted = [part[-1] == "down" and len(part) > 1 and re.match(r'[\w")\]]', part[-2]) is not None and part[-2] not in WORDS for part in split(rest[1:])], True
             elif word == "first":
                 rows = next(at for at, token in enumerate(rest) if at and token in ("row", "rows"))
                 made.first = self.number(rest[:rows], source)

@@ -173,6 +173,22 @@ sym utf8  twice int64
 B         14
 A         12
 
+# A name can begin with an underscore, and `down` can be one.
+program
+input trades
+  sym : text
+  size : int
+
+table result: each group of trades by sym
+  _rank = max(size)
+  down = min(size)
+  sort by -down, _rank down
+----
+sym utf8  _rank int64  down int64
+B         7            7
+C         2            2
+A         3            1
+
 # The number of rows can have a name, and be made of others.
 program
 let one = 1

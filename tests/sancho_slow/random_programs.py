@@ -18,6 +18,7 @@ import json
 import math
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -826,11 +827,30 @@ def with_other_letters(random, program):
     return re.sub(r'"[A-Z]\w+/\w+"', lambda zone: random.choice([zone[0], zone[0].lower(), zone[0].upper()]), program)
 
 
+SHOWN = 10  # So many failures of a file the test program shows.
+
+
 def ends_the_process(sqltest, path, programs, head):
-    """The programs that the test program does not refuse, answer or fail with an error of the engine, because it ends or something in it goes wrong."""
-    path.write_text("\n".join([*head, *(f"program error Invalid\n{program}\n----\n?\n" for program in programs)]), encoding="utf-8")
-    runs = (subprocess.run([sqltest, *more, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for more in (["--list"], []))
-    if not any(run.returncode not in (0, 1) or b"the test program failed" in run.stdout or b"This is a fault of Quixote" in run.stdout for run in runs):
+    """The programs that the test program does not refuse, answer or fail with an ordinary error, because it ends or something in it goes wrong. The file at
+    `path` has all of them afterwards."""
+    def run(*arguments):
+        ran = subprocess.run([sqltest, *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return ran.stdout, ran.returncode not in (0, 1) or any(text in ran.stdout for text in (b"the test program failed", b", got Internal", b"This is a fault of Quixote"))
+
+    def written(chosen):
+        return "\n".join([*head, *(f"program error Invalid\n{program}\n----\n?\n" for program in chosen)])
+
+    path.write_text(written(programs), encoding="utf-8")
+    listed, wrong = run("--list", path)
+    if not wrong:  # A program that is refused goes no further. Each file of the others is so short that nothing of it is left out.
+        accepted = [program for program, test in zip(programs, (test for test in map(json.loads, listed.splitlines()) if "program" in test), strict=True) if "core" in test]
+        folder = path.with_suffix("")
+        folder.mkdir()
+        for at in range(0, len(accepted), SHOWN):
+            (folder / f"{at}.test").write_text(written(accepted[at:at + SHOWN]), encoding="utf-8")
+        wrong = accepted and run("-j", "2", folder)[1]
+        shutil.rmtree(folder)
+    if not wrong:
         return []
     half = len(programs) // 2
     return programs if not half else [program for part in (programs[:half], programs[half:]) for program in ends_the_process(sqltest, path, part, head)]

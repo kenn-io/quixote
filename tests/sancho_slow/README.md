@@ -55,8 +55,8 @@ both sides. The second command stops if the test program ends or something in it
 as many programs as stand in the files.
 
 `every_place.py` has a list of all places where a value can stand, and one of all that a value can read. `places_*.test` puts some of them together. The
-script itself tries each value in each place that stands inside of each other place, which are 1.7 million programs. **Whoever adds a place or something new to read adds
-a line there,** and runs it once. With `--part 0/8` to `--part 7/8` that takes about ten minutes on 8 cores.
+script itself tries each value in each place that stands inside of each other place, which are 6.6 million programs. **Whoever adds a place or something new to read adds
+a line there,** and runs it once, in several processes: `--part 0/8` is the first of eight parts.
 
 ```console
 $ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/sqltest build/every-place

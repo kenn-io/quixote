@@ -49,7 +49,7 @@ def by_key(expressions: list[Expr]):
     """Every lookup by key in them. Each is made for every row or member, also where nobody asks for its value."""
     for e in expressions:
         line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
-        yield from by_key([*e.parts, *([part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else [])])
+        yield from by_key([*e.parts, *([e.info.condition] if line and e.info.condition else []), *([part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else [])])
         if e.op == "pick" and e.info.way == "key":
             yield e.info
 
@@ -150,7 +150,7 @@ class Making:
                 self.value(e, row, {})
             return
         inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
-        inner += line.within if isinstance(line, Own) else [part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else []
+        inner += line.within if isinstance(line, Own) else [*(part for _, part in (*line.keys, *line.cut)), *([line.condition] if line.condition else [])] if isinstance(line, Rows) else []
         for part in inner:
             self.look_along(part)
         for row in self.rows if e.op in ("shift", "aggregate", "line") or e.op == "pick" and e.info.way == "key" else ():

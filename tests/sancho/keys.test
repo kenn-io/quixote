@@ -56,6 +56,21 @@ table result: each row of orders
 line 9, column 10: 'customers' has several rows with this key
     `key id` in the input says that there is only one
 
+# Nor where only a condition about the rows of another table asks for it, and is settled without it.
+program error Invalid
+input orders
+  key id : int
+
+input customers
+  key id : int
+  region : text
+
+table result: each row of orders
+  let same = customers[30]
+  n = count(customers as c where c.id > 0 or c.region == same.region)
+----
+line 9, column 14: 'customers' has several rows with this key
+
 # In a group key, too, where no row needs the one that is there twice.
 program error Invalid
 input orders

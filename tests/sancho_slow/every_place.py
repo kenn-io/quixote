@@ -5,7 +5,8 @@ of a row of another table, of many rows, of the row that a condition is about. A
 
     uv run --no-sync python tests/sancho_slow/every_place.py build/dev/sqltest build/every-place
 
-That says which programs end the process. `random_programs.py` writes some of them, with up to four places inside of one another, into its files `places_*.test`."""
+That says at which programs the process ends or the engine reports a fault of its own. `random_programs.py` writes some of them, with up to four places inside
+of one another, into its files `places_*.test`."""
 from __future__ import annotations
 
 import argparse
@@ -190,16 +191,16 @@ def main():
     part, parts = map(int, arguments.part.split("/"))
     head = [f"statement ok\n{statement}\n" for table in inputs(random.Random(1)) for statement in (f"CREATE {table.create}", insert(table.name, zip(*table.values.values(), strict=True)))]
     arguments.folder.mkdir(parents=True, exist_ok=True)
-    every = (((inner, outer, read), line, context) for outer in (None, *PLACES) for inner in PLACES for read in READS for line in LINES[:arguments.lines] for context in CONTEXTS)
+    every = itertools.product((None, *PLACES), PLACES, READS, KINDS, LINES[:arguments.lines], CONTEXTS)
     count, bad = 0, 0
     mine = (one for at, one in enumerate(every) if at % parts == part)
     while chosen := list(itertools.islice(mine, 500)):
-        programs = [program(context, line, [place for place in (outer, inner) if place], read, KINDS[(count + at) % 4]) for at, ((inner, outer, read), line, context) in enumerate(chosen)]
+        programs = [program(context, line, [place for place in (outer, inner) if place], read, kind) for outer, inner, read, kind, line, context in chosen]
         count += len(programs)
         for wrong in ends_the_process(arguments.sqltest, arguments.folder / f"every_{part}.test", programs, head):
             bad += 1
-            print("The process ends:\n" + wrong[len(INPUTS) + 2:] + "\n", flush=True)
-    print(f"{count} programs, {bad} end the process")
+            print("The process ends, or the engine is at fault:\n" + wrong[len(INPUTS) + 2:] + "\n", flush=True)
+    print(f"{count} programs, {bad} end the process or show a fault of the engine")
     sys.exit(bad > 0)
 
 
