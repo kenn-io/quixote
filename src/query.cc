@@ -532,6 +532,15 @@ Query detail::QueryAccess::ReadWhole(const Query& query) {
   return Query(std::move(data));
 }
 
+Query detail::QueryAccess::KeepOrder(const Query& query) {
+  if (!query.data_->input->join) throw EngineError(ErrorCode::Internal, "only a join keeps an order");
+  auto join = std::make_shared<JoinPlan>(*query.data_->input->join);
+  join->keeps_order = true;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->input = std::make_shared<Input>(join->schema, join);
+  return Query(std::move(data));
+}
+
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
   return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;
 }

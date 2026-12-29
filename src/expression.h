@@ -6,6 +6,7 @@
 #include "quixote/expression.h"
 #include "quixote/query.h"
 #include "decimal.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::detail {
@@ -129,7 +130,9 @@ enum class Op {
   Week,
   Quarter,
   Epoch,
-  AtTimeZone,  // An instant as the local time in the zone `name`, or a timestamp without a zone as the instant with that local time.
+  // An instant as the local time in the zone `name`, or a timestamp without a zone as the instant with that local time, by the
+  // InstantRule in `value`.
+  AtTimeZone,
   DateAddInterval,
   DateDiff,
   Strftime,
@@ -216,6 +219,7 @@ constexpr int64_t kCastTries = 2;      // gives null in place of an error
 constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
 constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
+inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -344,9 +348,14 @@ struct ExprNode {
   int64_t length = 0;
   std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
   std::shared_ptr<const HostAggregate> host;
+  Place place{};
 };
+enum class InstantRule : int64_t;
 struct ExprAccess {
-  static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static Expr Make(ExprNode node) {
+    if (!IsLeaf(node.op) && node.op != Op::Alias && !node.place.text) node.place = current_place;
+    return Expr(std::make_shared<ExprNode>(std::move(node)));
+  }
   static Expr Share(const TreePtr<const ExprNode>& node) { return Expr(node); }
   static void AddField(ExprNode& node, std::string name, Expr value) {
     node.fields.emplace_back(std::move(name), std::move(value.node_));
@@ -404,6 +413,7 @@ struct ExprAccess {
   static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr AtTimeZone(Expr timestamp, std::string zone);  // See Op::AtTimeZone.
+  static Expr InstantOf(Expr local_time, std::string zone, InstantRule rule);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
@@ -467,6 +477,7 @@ struct BoundExpr {
   bool exact_sum = false;
   // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
   bool can_overflow = false;
+  Place place{};  // Without one, that of the nearest operator above which has one.
 };
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
@@ -533,6 +544,7 @@ struct BoundPlan {
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
   bool single_row = false;
+  Place single_row_place{};  // for the error if there is a second one
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;

@@ -63,6 +63,7 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* scan_op = nullptr;

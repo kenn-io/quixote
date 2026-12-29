@@ -463,6 +463,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     out->row_limit = stage.row_limit;
     out->row_offset = stage.row_offset;
     out->single_row = stage.single_row;
+    out->single_row_place = stage.single_row_place;
     out->values.reserve(cols.size());
     for (size_t new_i = 0; new_i < cols.size(); ++new_i) {
       auto copy = std::make_shared<BoundExpr>(*stage.values[cols[new_i]]);
@@ -669,6 +670,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
     const size_t new_nright = rmap.cols.size();
 
     auto new_join = std::make_shared<JoinPlan>(std::move(pl.child), std::move(pr.child), join.type);
+    new_join->keeps_order = join.keeps_order;
     new_join->left_keys.reserve(join.left_keys.size());
     for (auto k : join.left_keys) new_join->left_keys.push_back(lmap.slots[k]);
     new_join->right_keys.reserve(join.right_keys.size());

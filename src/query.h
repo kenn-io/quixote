@@ -80,6 +80,9 @@ struct QueryAccess {
   static Query WithSchema(const Query& query, Schema schema);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
+  // The same rows. If the last step of `query` is a join that keeps left rows, they come out in the order in which they came,
+  // and the matches of each stand together, in memory and on disk.
+  static Query KeepOrder(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
