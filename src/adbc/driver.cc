@@ -18,7 +18,7 @@
 #include "interchange/internal.h"
 #include "nanoarrow/nanoarrow.h"
 #include "query.h"
-#include "sancho/core.h"
+#include "sancho/plan.h"
 #include "quixote/adbc.h"
 #include "quixote/interchange.h"
 #include "quixote/sql.h"
@@ -1053,6 +1053,17 @@ const std::string& SanchoProgram(const StatementState& st) {
   return *st.sql;
 }
 
+// Refuses a program that no table can make right. A large one takes a while.
+void CheckSancho(StatementState& st) {
+  const auto& program = SanchoProgram(st);
+  const Operation operation(st, st.executing);
+  detail::PlanWork work{detail::PlanWorkFor(program.size()), [&] {
+    if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+  }};
+  const detail::PlanWorkScope scope(work);
+  (void)sancho::Read(program, work);
+}
+
 // Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
 // and a function can give something else each time.
 bool IsPlainValue(const sql::ExprAst& value) {
@@ -1695,7 +1706,7 @@ AdbcStatusCode QxStatementPrepare(AdbcStatement* statement, AdbcError* error) {
     st->InvalidateActive();
     if (st->target_table) return;
     st->prepared.reset();
-    if (st->sancho) (void)sancho::Check(sancho::Parse(SanchoProgram(*st)));
+    if (st->sancho) CheckSancho(*st);
     else (void)Parsed(*st);
   });
 }
