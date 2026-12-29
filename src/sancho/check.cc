@@ -323,7 +323,7 @@ class TableChecker {
         const auto& of = *node.parts[0];
         const auto row = Row(of);
         // The time of a row that is there is there, too.
-        const auto value = row ? OfFound(*row, *Seen(*row).time) : Bind(of);
+        const auto value = row ? OfFound(*row, *Seen(*row).time) : Finished(Bind(of), of.place);
         (node.kind == Node::Kind::IsPresent ? asked.yes : asked.no) = row ? Facts{RowThere(*row)} : There(value);
         auto missing = Make({.op = Op::IsMissing, .type = {Kind::Bool, false}, .parts = {value}});
         return node.kind == Node::Kind::IsMissing ? missing : Make({.op = Op::Not, .type = {Kind::Bool, false}, .parts = {std::move(missing)}});

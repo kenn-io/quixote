@@ -101,9 +101,6 @@ def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
     with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
         session.sancho(PROGRAM.replace("count()", "(" * 600 + "1" + ")" * 600), tables={"trades": TRADES, "quotes": QUOTES})
-    # It would end the text of the message, or change the color of a terminal.
-    with pytest.raises(ValueError, match="line 1, column 7: a control character, number 0"):
-        session.sancho("input \0")
     # A missing value where the program allows none is found when the rows are read.
     query = session.sancho(PROGRAM, tables={"trades": TRADES, "quotes": QUOTES.set_column(2, "mid", pa.array([10.0, None]))})
     with pytest.raises(ValueError, match="line 10, column 3: a value of quotes.mid is missing"):
@@ -144,6 +141,26 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     assert message in str(raised.value)
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
+
+
+def test_mistakes_are_data_for_a_program_that_repairs_them(session):
+    tables = {"trades": TRADES, "quotes": QUOTES}
+    assert session.check_sancho(PROGRAM, tables=tables) == []
+    # Columns count characters, and not bytes.
+    assert session.check_sancho('input trades\n  sym : text\n\ntable result: each group of trades by sym\n  above = max("é" + 1.0)\n') == [
+        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`"}]
+    mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
+    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
+    mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})
+    assert mistake["kind"] == "type" and PROGRAM.splitlines()[mistake["line"] - 1][mistake["column"] - 1:mistake["end_column"] - 1] == "price"
+    assert session.check_sancho(GIVEN.format("int"), params={"value": 2}, tables={"t": pa.table({"x": [1]})}) == []
+    mistake, = session.check_sancho(GIVEN.format("int"), params={"value": 2.5})
+    assert (mistake["kind"], mistake["line"], mistake["column"]) == ("type", 2, 11)
+    # It would end the text of an exception, or change the color of a terminal.
+    assert session.check_sancho("input \0")[0]["message"] == "a control character, number 0"
+    session.close()
+    with pytest.raises(ValueError, match="session is closed"):
+        session.check_sancho(PROGRAM)
 
 
 def test_adbc_statement_has_a_language():

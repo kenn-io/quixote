@@ -947,6 +947,34 @@ void Bind(nb::module_& module) {
        "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
        "sql() finds by the same names. params has a value for each parameter of the program by its name,\n"
        "and tables maps extra names to sources for this program only.")
+    .def("check_sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
+      const auto extra = SqlTables(self, tables);
+      const auto params = NamedParams(values);
+      std::vector<SanchoMistake> mistakes;
+      {
+        WithoutGil unlock;
+        mistakes = self.value->CheckSancho(program, params, extra);
+      }
+      nb::list out;
+      for (const auto& mistake : mistakes) {
+        nb::dict one;
+        one["kind"] = mistake.kind == ErrorCode::NotImplemented ? "not_supported" : mistake.kind == ErrorCode::Type ? "type" : "invalid";
+        one["line"] = mistake.line;
+        one["column"] = mistake.column;
+        one["end_line"] = mistake.end_line;
+        one["end_column"] = mistake.end_column;
+        one["message"] = mistake.message;
+        one["hint"] = mistake.hint;
+        out.append(one);
+      }
+      return out;
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
+       "EXPERIMENTAL: the mistakes for which sancho() would refuse a program, for an editor or an agent.\n"
+       "The list is empty if it would not, and for now has only the first mistake. The words that are\n"
+       "wrong stand from line and column to before end_line and end_column. All count from 1, and\n"
+       "columns count characters. hint is what to write instead, or empty. kind is one of three:\n"
+       "invalid, type for a column or a parameter whose data do not fit the type in the program, and\n"
+       "not_supported for what the language has and Quixote has not yet.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();

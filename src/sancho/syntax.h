@@ -12,11 +12,22 @@
 #include <vector>
 
 #include "quixote/error.h"
+#include "quixote/runtime.h"
 
 namespace quixote::sancho {
 // Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
 struct Place {
   std::size_t line = 1, column = 1, length = 0;
+};
+
+// What Refuse() throws.
+class Mistake final : public EngineError {
+ public:
+  explicit Mistake(SanchoMistake what);
+  const SanchoMistake& parts() const { return *parts_; }
+
+ private:
+  std::shared_ptr<const SanchoMistake> parts_;  // Shared, as the text of every error is.
 };
 
 // What is wrong, where, and what to write instead.

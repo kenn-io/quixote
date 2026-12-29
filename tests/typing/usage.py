@@ -72,6 +72,11 @@ def inspect_query(input: object, output: Path) -> None:
                     assert_type(batch.schema, qe.Schema)
             selected.sink_parquet(output, compression="zstd")
             assert_type(session.scan_parquet(output, columns=["x"]), qe.Query)
+            program = "input t\n  x : int\n\ntable result: each row of t\n  keep x\n"
+            assert_type(session.sancho(program, params={"least": 1}, tables={"t": query}), qe.Query)
+            for mistake in session.check_sancho(program, tables={"t": query}):
+                assert_type(mistake["line"], int)
+                assert_type(mistake["hint"], str)
             summary = query.group_by("x").agg(qe.count_rows().alias("rows"))
             summary = summary.filter(qe.col("rows") > 0).select("x", (qe.col("rows") + 1).alias("n"))
             assert_type(summary, qe.Query)

@@ -19,4 +19,14 @@ Query Session::Sancho(std::string_view program, const std::map<std::string, Valu
     return sancho::Plan(catalog, *text, sancho::Read(program, params, catalog.plan_work));
   });
 }
+
+std::vector<SanchoMistake> Session::CheckSancho(std::string_view program, const std::map<std::string, Value>& params,
+                                                const std::map<std::string, Query>& tables) const {
+  try {
+    (void)Sancho(program, params, tables);
+  } catch (const sancho::Mistake& mistake) {
+    return {mistake.parts()};
+  }
+  return {};
+}
 }  // namespace quixote

@@ -17,12 +17,15 @@
 #include "utf8_check.h"
 
 namespace quixote::sancho {
+Mistake::Mistake(SanchoMistake what)
+    : EngineError(what.kind, Message({what.line, what.column}, what.message, what.hint)), parts_(std::make_shared<const SanchoMistake>(std::move(what))) {}
+
 std::string Message(Place place, const std::string& message, const std::string& hint) {
   return "Sancho error at line " + std::to_string(place.line) + ", column " + std::to_string(place.column) + ": " + message +
          (hint.empty() ? "" : "\n    " + hint);
 }
 void Refuse(Place place, const std::string& message, const std::string& hint, ErrorCode code) {
-  throw EngineError(code, Message(place, message, hint));
+  throw Mistake({.kind = code, .line = place.line, .column = place.column, .end_line = place.line, .end_column = place.column + place.length, .message = message, .hint = hint});
 }
 void NotYet(Place place, const std::string& what, const std::string& hint) {
   Refuse(place, what + " is not supported yet", hint, ErrorCode::NotImplemented);
