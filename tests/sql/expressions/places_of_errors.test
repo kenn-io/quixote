@@ -120,16 +120,22 @@ SQL error at line 1, column 52: scalar subquery returned more than one row
 statement ok
 CREATE TABLE large AS SELECT id, 4611686018427387904 AS n, CAST('6' || repeat('0', 37) AS DECIMAL(38, 0)) AS d FROM a
 
+# DuckDB returns HUGEINT.
+skipif duckdb
 statement error Invalid
 SELECT sum(id), sum(n) FROM large
 ----
 SQL error at line 1, column 17: a sum of integers does not fit into 64 bits
 
+# DuckDB returns HUGEINT.
+skipif duckdb
 statement error Invalid
 SELECT id % 1 AS k, sum(id), sum(n) FROM large GROUP BY k
 ----
 SQL error at line 1, column 30: a sum of integers does not fit into 64 bits
 
+# DuckDB returns HUGEINT.
+skipif duckdb
 statement error Invalid
 SELECT sum(id) OVER (ORDER BY id), sum(n) OVER (ORDER BY id) FROM large
 ----
@@ -145,18 +151,10 @@ SELECT sum(d * 1), sum(d * 2) FROM large
 ----
 SQL error at line 1, column 26: decimal arithmetic overflow
 
-# The query of a view is another text.
-statement ok
-CREATE VIEW v AS SELECT id, CAST(good AS INTEGER) AS g,
-  CAST(bad AS INTEGER) AS x FROM a
-
+# A place in the statement, beside a view that has a text of its own. A place in a view is in sql_places_test, because some
+# runs of these files copy each view into a table.
 statement ok
 CREATE VIEW w AS SELECT id, CAST(good AS INTEGER) AS g FROM a
-
-statement error Invalid
-SELECT id, g, CAST(id AS VARCHAR), x + 1 FROM v WHERE g > 0
-----
-SQL error at line 2, column 3 of view 'v': invalid cast
 
 statement error Invalid
 SELECT CAST(b.bad AS INTEGER) FROM b JOIN w ON w.id = b.id AND w.g > 0
