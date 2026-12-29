@@ -1370,7 +1370,7 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
         }
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
         wo.local_rows += valid_count;
-        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
+        if (contexts_ >= 2 && tbl.size() > partition_threshold) {
           // Of the last rows, what comes after this tile does not count yet.
           const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
           const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);

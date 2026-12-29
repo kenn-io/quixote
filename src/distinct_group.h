@@ -179,6 +179,7 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
+  inline static thread_local size_t partition_threshold = kPartitionThreshold;
   // A context adds the rows of a partition to its table once so many wait there. With more partitions than usual, that is
   // as many as the table has values, up to the most. The smaller the tables, the more often one is loaded again, and a
   // pass has to be worth that. But if a table stays small because values repeat, more waiting rows only fill the cache.

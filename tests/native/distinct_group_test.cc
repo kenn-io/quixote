@@ -209,36 +209,54 @@ void LocalFlushChecksRowTextLimit() {
   const auto storage = DistinctStoragePlan(plan);
   const auto operands = DistinctOperands(*plan, *storage);
 
-  // Worker 0 ingests one 20-byte text row into its local table; worker 1 ingests enough short distinct
-  // rows to activate partitioned mode so FinishWorkerFlush(0) runs FlushWorkerLocalToPartitions.
-  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
-  Session session(runtime, 32 << 20);
-  const auto wide_table = session.Sql("SELECT 'aaaaaaaaaa' AS k, 'bbbbbbbbbb' AS v").Collect();
-  constexpr size_t promote_rows = DistinctState::kPartitionThreshold + 64;
-  const auto promote_table =
-      session.Sql("SELECT 'k' || CAST(r AS VARCHAR) AS k, 'v' AS v FROM range(" + std::to_string(promote_rows) + ") t(r)")
-          .Collect();
+  // Build small Utf8 batches directly without SQL. Worker 0 ingests one 20-byte text row into its local
+  // table; worker 1 ingests three short distinct rows past a lowered promotion threshold so
+  // FinishWorkerFlush(0) runs FlushWorkerLocalToPartitions.
+  const auto utf8_batch = [&](const std::vector<std::string>& ks, const std::vector<std::string>& vs) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    auto make_col = [&](const std::vector<std::string>& items) {
+      auto offsets = std::make_shared<std::vector<int32_t>>(items.size() + 1, 0);
+      std::string joined;
+      for (size_t i = 0; i < items.size(); ++i) {
+        joined += items[i];
+        (*offsets)[i + 1] = static_cast<int32_t>(joined.size());
+      }
+      auto bytes = std::make_shared<std::vector<std::byte>>(joined.size());
+      if (!joined.empty()) std::memcpy(bytes->data(), joined.data(), joined.size());
+      return Column(Buffer::Import(ledger, bytes, *bytes), {}, 0, 0,
+                    Buffer::Import(ledger, offsets, std::as_bytes(std::span(*offsets))), 4);
+    };
+    const std::array cols{make_col(ks), make_col(vs)};
+    return MakeBatch(budget, schema, ks.size(), cols);
+  };
+  const auto wide_batch = utf8_batch({"aaaaaaaaaa"}, {"bbbbbbbbbb"});
+  const auto promote_batch = utf8_batch({"k0", "k1", "k2"}, {"v", "v", "v"});
 
   struct LimitGuard {
-    uint32_t saved = DistinctState::max_row_text;
-    explicit LimitGuard(uint32_t limit) { DistinctState::max_row_text = limit; }
-    ~LimitGuard() { DistinctState::max_row_text = saved; }
+    uint32_t saved_text = DistinctState::max_row_text;
+    size_t saved_threshold = DistinctState::partition_threshold;
+    LimitGuard(uint32_t limit, size_t threshold) {
+      DistinctState::max_row_text = limit;
+      DistinctState::partition_threshold = threshold;
+    }
+    ~LimitGuard() {
+      DistinctState::max_row_text = saved_text;
+      DistinctState::partition_threshold = saved_threshold;
+    }
   };
 
   const auto run_flush = [&](uint32_t limit) {
-    LimitGuard guard(limit);
+    LimitGuard guard(limit, 2);
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
-    DistinctState state(&resource, budget, *plan, operands, 2, promote_rows + 1);
+    DistinctState state(&resource, budget, *plan, operands, 2, 4);
     KernelScratch scratch(&resource);
-    for (const auto& b : wide_table.batches()) {
-      state.CountInput(0, b.num_rows());
-      state.IngestBatch(0, scratch, Columns(b), 0, b.num_rows(), {});
-    }
-    for (const auto& b : promote_table.batches()) {
-      state.CountInput(1, b.num_rows());
-      state.IngestBatch(1, scratch, Columns(b), 0, b.num_rows(), {});
-    }
+    state.CountInput(0, wide_batch.num_rows());
+    state.IngestBatch(0, scratch, Columns(wide_batch), 0, wide_batch.num_rows(), {});
+    state.CountInput(1, promote_batch.num_rows());
+    state.IngestBatch(1, scratch, Columns(promote_batch), 0, promote_batch.num_rows(), {});
+    CHECK(state.NumPartitions(0) > 0);
     while (!state.FinishWorkerFlush(0)) {}
   };
 
