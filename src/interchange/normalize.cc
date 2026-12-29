@@ -152,9 +152,30 @@ bool CopyFlags(const uint8_t* views, int64_t rows, ArrowBuffer* data) {
   return !different;
 }
 
+// The record array that has a column as a field, and the one that has that record as a field.
+struct Records {
+  const ArrowArray* array;
+  const Records* outer;
+};
+
+// Whether no row can show value `row` of a field: a record around it is null, or it is outside of the rows of the record
+// array. Producers leave any index in such a field. Nobody has checked the record arrays yet.
+bool IsHidden(const Records* records, int64_t row) {
+  for (; records; records = records->outer) {
+    const ArrowArray& array = *records->array;
+    if (array.offset < 0 || array.length < 0 || array.n_buffers != 1 || !array.buffers) return false;
+    if (row < array.offset || row - array.offset >= array.length) return true;
+    // The import does not read the bitmap either if there are no nulls.
+    const auto* validity = array.null_count ? static_cast<const uint8_t*>(array.buffers[0]) : nullptr;
+    if (validity && !(validity[row / 8] & (1u << (row % 8)))) return true;
+    row -= array.offset;
+  }
+  return false;
+}
+
 // Appends every value of `array` (described by `field`) to a new array of `target`.
 uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const ArrowSchema* target, ArrowArray* out,
-                       const NormalizeLimits& limits) {
+                       const NormalizeLimits& limits, const Records* records) {
   if (!array || !array->release) Malformed("released or missing column");
   if (static_cast<bool>(field->dictionary) != static_cast<bool>(array->dictionary))
     Malformed("dictionary present in only one of schema and array");
@@ -171,7 +192,11 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     null = indexes->IsNull(row);
     if (null) return 0;
     const int64_t j = indexes->Integer(row);
-    if (j < 0 || j >= values.length()) Malformed("dictionary index out of range");
+    if (j < 0 || j >= values.length()) {
+      if (!IsHidden(records, row)) Malformed("dictionary index out of range");
+      null = true;
+      return 0;
+    }
     null = values.IsNull(j);
     return j;
   };
@@ -392,11 +417,11 @@ void NormalizeSchemaNode(const ArrowSchema* orig, ArrowSchema* dest, bool is_map
 
 ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* array,
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
-                          ArrowArray* root_out) {
+                          ArrowArray* root_out, const Records* outer = nullptr) {
   if (!array || !array->release) Malformed("released or missing array");
   if (!TargetFormat(schema).empty()) {
     ArrowArray& built = wrapper.converted.emplace_back();
-    const uint64_t bytes = ConvertColumn(schema, array, normalized, &built, remaining);
+    const uint64_t bytes = ConvertColumn(schema, array, normalized, &built, remaining, outer);
     total_converted += bytes;
     remaining.max_bytes -= bytes;
     if (root_out) {
@@ -418,12 +443,15 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
   }
   if (array->n_children != schema->n_children || (array->n_children && !array->children))
     Malformed("child count differs from schema");
+  // The items of a list are not at the rows of the records around it.
+  const Records records{array, outer};
+  const Records* around = std::string_view(schema->format) == "+s" ? &records : nullptr;
   auto& children = wrapper.child_lists.emplace_back();
   children.reserve(static_cast<size_t>(array->n_children));
   for (int64_t i = 0; i < array->n_children; ++i) {
     if (!array->children[i] || !array->children[i]->release) Malformed("missing or released child array");
     children.push_back(NormalizeNode(schema->children[i], normalized->children[i], array->children[i],
-                                     wrapper, remaining, total_converted, nullptr));
+                                     wrapper, remaining, total_converted, nullptr, around));
   }
   if (root_out) {
     *root_out = *array;
