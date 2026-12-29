@@ -230,7 +230,7 @@ class DateFunctionBinder {
   BoundVal TimeBucket() {
     if (ast_.args.size() == 3) {
       const auto& third = ast_.args[2];
-      if (third.kind == ExprKind::Interval) return TimeBucketWithOffset();
+      if (IsInterval(third)) return TimeBucketWithOffset();
       const auto v = Argument(2, Type::Utf8);
       return !v.type.is_text() && !v.is_untyped_null ? TimeBucketFromOrigin(v) : TimeBucketInZone();
     }

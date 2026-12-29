@@ -20,11 +20,11 @@ NULL                 NULL                 NULL                       NULL
 
 query
 SELECT time_bucket(INTERVAL 7 MINUTE, t, INTERVAL 2 MINUTE) AS minutes, time_bucket(INTERVAL 1 DAY, t, INTERVAL 9 HOUR) AS from_nine, time_bucket(INTERVAL 1 DAY, t, INTERVAL '-3 hours') AS earlier,
-  time_bucket(INTERVAL 1 MONTH, t, INTERVAL 5 DAY) AS from_the_sixth, time_bucket(INTERVAL 1 WEEK, t, INTERVAL '-1 day') AS sunday
+  time_bucket(INTERVAL 1 MONTH, t, INTERVAL 5 DAY) AS from_the_sixth, time_bucket(INTERVAL 1 WEEK, t, INTERVAL '-1 day') AS sunday, time_bucket(INTERVAL 1 WEEK, t, -INTERVAL 1 DAY) AS negated
 FROM (SELECT TIMESTAMP '2024-07-03 08:20:30' AS t)
 ----
-minutes timestamp(us)  from_nine timestamp(us)  earlier timestamp(us)  from_the_sixth timestamp(us)  sunday timestamp(us)
-2024-07-03 08:16:00    2024-07-02 09:00:00      2024-07-02 21:00:00    2024-06-06 00:00:00           2024-06-30 00:00:00
+minutes timestamp(us)  from_nine timestamp(us)  earlier timestamp(us)  from_the_sixth timestamp(us)  sunday timestamp(us)  negated timestamp(us)
+2024-07-03 08:16:00    2024-07-02 09:00:00      2024-07-02 21:00:00    2024-06-06 00:00:00           2024-06-30 00:00:00   2024-06-30 00:00:00
 
 # Dates stay dates, but not with a timestamp as the origin.
 query
