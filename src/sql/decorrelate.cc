@@ -146,6 +146,35 @@ std::string RequireConstString(const ExprAst& ast, std::string_view what, ErrorC
   Fail(ast.pos, std::string(what) + " requires a constant string literal", code);
 }
 
+// The constant pattern of a function, with its options, if any, as DuckDB has them. `all` is for the option g.
+std::string RegexWithOptions(const ExprAst& pattern, const ExprAst* options, const std::string& fn, bool* all = nullptr) {
+  auto text = RequireConstString(pattern, fn + " pattern");
+  if (!options) return text;
+  bool any_case = false, newlines = false, literal = false;
+  for (const char option : RequireConstString(*options, fn + " options argument")) {
+    if (option == 'g' && !all) Fail(options->pos, "the option 'g' is only for regexp_replace");
+    switch (option) {
+      case 'c': case 'i': any_case = option == 'i'; break;
+      case 's': newlines = true; break;
+      case 'm': case 'n': case 'p': newlines = false; break;  // This is so without them.
+      case 'l': literal = true; break;
+      case 'g': *all = true; break;
+      case ' ': case '\t': case '\n': break;
+      default:
+        Fail(options->pos, "unknown option in '" + options->text + "'; a regular expression takes c, i, l, m, n, p and s, and g in regexp_replace");
+    }
+  }
+  if (literal) {
+    std::string escaped;
+    for (const char c : text) {
+      if (std::string_view("\\.+*?()|[]{}^$").find(c) != std::string_view::npos) escaped += '\\';
+      escaped += c;
+    }
+    text = std::move(escaped);
+  }
+  return (any_case ? newlines ? "(?is)" : "(?i)" : newlines ? "(?s)" : "") + text;
+}
+
 int64_t NegateIntervalCount(int64_t cnt, Position pos) {
   if (cnt == std::numeric_limits<int64_t>::min()) Fail(pos, "interval arithmetic overflow");
   return -cnt;
@@ -4590,28 +4619,28 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {s.expr.Translate(std::move(from.expr), std::move(to.expr)), out_t, false, nullptr};
       }();
       if (fn == "regexp_matches" || fn == "regexp_like") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.RegexpLike(RequireConstString(ast.args[1], fn + " pattern")), Type::Boolean, false, nullptr};
+        const auto* options = ast.args.size() == 3 ? &ast.args[2] : nullptr;
+        return {s.expr.RegexpLike(RegexWithOptions(ast.args[1], options, fn)), Type::Boolean, false, nullptr};
       }();
       if (fn == "regexp_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, "REGEXP_EXTRACT requires 2 or 3 arguments");
+        if (ast.args.size() < 2 || ast.args.size() > 4) Fail(ast.pos, "REGEXP_EXTRACT requires 2 to 4 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        const int64_t grp = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "REGEXP_EXTRACT group") : 0;
-        return {s.expr.RegexpExtract(RequireConstString(ast.args[1], "REGEXP_EXTRACT pattern"), grp), s.type, false, nullptr};
+        // The options can follow the pattern or the group.
+        const bool no_group = ast.args.size() == 3 && ast.args[2].kind == ExprKind::String;
+        const int64_t grp = ast.args.size() > 2 && !no_group ? RequireConstInt(ast.args[2], "REGEXP_EXTRACT group") : 0;
+        const auto* options = no_group || ast.args.size() == 4 ? &ast.args.back() : nullptr;
+        return {s.expr.RegexpExtract(RegexWithOptions(ast.args[1], options, "REGEXP_EXTRACT"), grp), s.type, false, nullptr};
       }();
       if (fn == "regexp_replace") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3 && ast.args.size() != 4) Fail(ast.pos, "REGEXP_REPLACE requires 3 or 4 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
         bool all = false;
-        if (ast.args.size() == 4) {
-          if (ast.args[3].kind == ExprKind::Boolean) all = ast.args[3].flag;
-          else if (ast.args[3].kind == ExprKind::String) all = ast.args[3].text.find('g') != std::string::npos;
-          else Fail(ast.args[3].pos, "REGEXP_REPLACE 4th argument must be boolean or flags string");
-        }
-        return {s.expr.RegexpReplace(RequireConstString(ast.args[1], "REGEXP_REPLACE pattern"),
-                                     RequireConstString(ast.args[2], "REGEXP_REPLACE replacement"), all),
-                s.type, false, nullptr};
+        const auto* options = ast.args.size() == 4 ? &ast.args[3] : nullptr;
+        if (options && options->kind == ExprKind::Boolean) all = std::exchange(options, nullptr)->flag;
+        const auto pattern = RegexWithOptions(ast.args[1], options, "REGEXP_REPLACE", &all);
+        return {s.expr.RegexpReplace(pattern, RequireConstString(ast.args[2], "REGEXP_REPLACE replacement"), all), s.type, false, nullptr};
       }();
 
       // Nested functions

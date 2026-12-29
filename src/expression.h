@@ -130,7 +130,9 @@ enum class Op {
   Week,
   Quarter,
   Epoch,
-  AtTimeZone,  // An instant as the local time in the zone `name`, or a timestamp without a zone as the instant with that local time.
+  // An instant as the local time in the zone `name`, or a timestamp without a zone as the instant with that local time, by the
+  // InstantRule in `value`.
+  AtTimeZone,
   DateAddInterval,
   DateDiff,
   Strftime,
@@ -348,6 +350,7 @@ struct ExprNode {
   std::shared_ptr<const HostAggregate> host;
   Place place{};
 };
+enum class InstantRule : int64_t;
 struct ExprAccess {
   static Expr Make(ExprNode node) {
     if (!IsLeaf(node.op) && node.op != Op::Alias && !node.place.text) node.place = current_place;
@@ -410,6 +413,7 @@ struct ExprAccess {
   static Expr SqlCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr AtTimeZone(Expr timestamp, std::string zone);  // See Op::AtTimeZone.
+  static Expr InstantOf(Expr local_time, std::string zone, InstantRule rule);
   static Expr TimeBucket(Expr value, int64_t width);  // See Op::TimeBucket. Expr::TimeBucket takes any width.
   // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
   // One that has no equal of their type, such as 2.5 among integers, is not found.
