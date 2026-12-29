@@ -2288,6 +2288,14 @@ size_t GroupState::FitPartials(size_t begin, size_t end, size_t max_bytes) const
   return row;
 }
 
+size_t GroupState::PartialBytes() const {
+  const auto width = SpillSchema(plan).fields.front().type.offset_width();
+  const bool brief = ShortPartialBytes(plan) != 0;
+  for (auto row = SpillExtent(); row-- > 0;)  // A bitmap has places without a group.
+    if (const auto bytes = EncodePartial(row, nullptr, width, brief)) return bytes + width;
+  return 0;
+}
+
 Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema,
                                          std::span<const uint32_t> rows) const {
   const bool brief = ShortPartialBytes(plan) != 0;

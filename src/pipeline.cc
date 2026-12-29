@@ -524,7 +524,7 @@ struct GroupSpill {
   bool files_chosen = false;
   size_t usual_files = 0;  // If there are more now.
   struct Sample {
-    uint64_t groups = 0, rows = 0, key_text = 0;
+    uint64_t groups = 0, rows = 0, key_text = 0, partial_bytes = 0;
   } sample;
   std::pmr::vector<uint64_t> grouped_rows;
   // Sets oversized_keys if a key is longer. Zero does not look.
@@ -1099,6 +1099,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto add = [&](const GroupState& state) {
         sample.groups += state.size();
         sample.key_text = std::max<uint64_t>(sample.key_text, state.KeyTextBytes());
+        sample.partial_bytes = std::max<uint64_t>(sample.partial_bytes, state.PartialBytes());
       };
       if (groups_[context].state) add(*groups_[context].state);
       if (spill.deferred_bitmaps[context]) add(*spill.deferred_bitmaps[context]);
@@ -1114,9 +1115,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t frame = spill.parallel_flush ? ParallelFlushFrameBytes() : SerialFlushFrameBytes();
     auto files = FilesNeeded(groups);
     if (files > std::min<uint64_t>(GroupSpill::most_files, frame / 1024)) return;
-    // With a table for each context in the memory, they can merge at the same time.
-    if (spill.parallel_flush)
-      files = std::max(files, std::min<uint64_t>({GroupSpill::most_files, frame / 4096, FilesNeeded(groups * static_cast<double>(groups_.size()))}));
+    // With smaller files, several contexts can merge at the same time. That is worth it only if StartReplays will let two
+    // of them begin. A row that has met no equal one yet goes to disk as a group.
+    if (spill.parallel_flush) {
+      const auto more = std::min<uint64_t>({GroupSpill::most_files, frame / 4096, FilesNeeded(groups * static_cast<double>(groups_.size()))});
+      const auto written = static_cast<double>(rows) * static_cast<double>(sample.groups) / static_cast<double>(sample.rows) *
+          static_cast<double>(sample.partial_bytes);
+      const auto two_tables = 2 * written * static_cast<double>(spill.replay_expansion);
+      if (two_tables <= static_cast<double>(more) * static_cast<double>(budget_->state()->limit) / 3 * 2) files = std::max(files, more);
+    }
     if (files <= spill.partitions.size()) return;
     spill.usual_files = spill.partitions.size();
     try {
@@ -1856,7 +1863,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q, 2 * GroupRowBytes());
-            if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes()};
+            if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), g.PartialBytes()};
             if (rows_wait) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
