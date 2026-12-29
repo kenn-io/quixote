@@ -413,7 +413,10 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
       return part;
     };
     auto schema = first->schema();
-    return make(session.value->FromSource(std::move(schema), std::move(open)));
+    // A table in memory knows its number of rows, which helps to order joins. A stream does not.
+    SourceOptions options;
+    if (again.is_valid()) options.estimated_rows = nb::len(again);
+    return make(session.value->FromSource(std::move(schema), std::move(open), options));
   }
   throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
 }
