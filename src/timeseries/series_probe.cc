@@ -6,14 +6,17 @@ namespace quixote::detail {
 SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
                          const JoinPlan& plan, SeriesColumns right, size_t contexts, SeriesStepRows steps)
     : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-      probe_rows_(std::max<size_t>(1, steps.probe)), arrived_(resource_.get()), locals_(contexts, resource_.get()),
+      probe_rows_(std::max<size_t>(1, steps.probe)), spill_early_(steps.spill), arrived_(resource_.get()), locals_(contexts, resource_.get()),
       window_(contexts * 2, resource_.get()) {
   index_.emplace(resource_, plan.right.plan->schema, std::move(right), std::max<size_t>(1, steps.build));
 }
 
 InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right,
                                  OutputState& output, std::atomic<bool>& built) {
-  if (!built.load(std::memory_order_acquire)) return Build(query, right, output, built);
+  // In this order: a spill also sets `built`, but later.
+  const bool ready = built.load(std::memory_order_acquire);
+  if (spilled_.load(std::memory_order_acquire)) return spill_->Invoke(query, context, left, right, output, built);
+  if (!ready) return Build(query, right, output, built);
   return Probe(query, context, left, output);
 }
 
@@ -26,10 +29,40 @@ InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputSta
   {
     ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
     if (preparing_) Prepare(available - 1);
-    else index_->RunTask(available - 1, [&] { return query.IsTerminal(); });
+    else TryIndex([&] { index_->RunTask(available - 1, [&] { return query.IsTerminal() || failed_; }); });
   }
   if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) return InvokeResult::Ready;
   return Advance(query, output, built);
+}
+
+bool SeriesProbe::ShortOfMemory() const {
+  auto& state = *budget_->state();
+  // The results that wait take up to an eighth of the memory, see AsofJoin::Prepared, and each context looks up series.
+  return spill_early_ || state.Available() < std::max(state.limit / 4, state.limit / 8 + locals_.size() * (128 << 10));
+}
+
+template <class Work>
+void SeriesProbe::TryIndex(Work&& work) {
+  try {
+    work();
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit || !CanSpill()) throw;
+    failed_ = true;
+  }
+}
+
+// Leaves the join to a SeriesSpill, if there is one. Only a context that has the index to itself comes here.
+bool SeriesProbe::Spill(QueryState& query, bool ordered) {
+  auto spill = MakeSpill(ordered);
+  if (!spill) return false;
+  for (const auto& batch : index_->batches()) spill->Add(0, batch);
+  for (auto& [place, batch] : arrived_) spill->Add(place, std::move(*batch));
+  arrived_.clear();
+  index_.reset();
+  spill_ = std::move(spill);
+  spilled_.store(true, std::memory_order_release);
+  query.Wake();
+  return true;
 }
 
 // One context at a time takes rows. The index gets them in their order, at the end if they do not come in it.
@@ -53,6 +86,7 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       if (output.op) output.op->BuildInput(batch->num_rows());
       if (right.ordered_output) index_->Append(budget_, std::move(*batch));
       else arrived_.emplace_back(place, std::move(*batch));
+      if (ShortOfMemory() && Spill(query, right.ordered_output)) return InvokeResult::Ready;
     }
     if (finished && !arrived_.empty()) {
       std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
@@ -74,8 +108,10 @@ InvokeResult SeriesProbe::Advance(QueryState& query, OutputState& output, std::a
   size_t tasks = 0;
   {
     ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
-    if (!preparing_) tasks = index_->NextPhase([&] { return query.IsTerminal(); });
+    if (!preparing_ && !failed_) TryIndex([&] { tasks = index_->NextPhase([&] { return query.IsTerminal(); }); });
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    // All right rows are there, and in their order.
+    if (!tasks && !preparing_ && (failed_ || ShortOfMemory()) && Spill(query, true)) return InvokeResult::Ready;
     if (!tasks && !preparing_) {
       preparing_ = true;
       tasks = PrepareTasks();

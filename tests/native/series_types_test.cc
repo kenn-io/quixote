@@ -3,6 +3,7 @@
 // an ordinary join in SQL with an inequality, which has no code in common with them.
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -13,13 +14,13 @@
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "sort.h"
+#include "test_platform.h"
 #include "timeseries/series_probe.h"
 #include "window_frame.h"
 #ifdef QUIXOTE_TEST_PARQUET
-#include <filesystem>
 #include <functional>
 #include "quixote/parquet.h"
-#include "test_platform.h"
 #endif
 
 using namespace quixote;
@@ -324,6 +325,21 @@ int main() {
     detail::series_step_rows = {};
     RUN(NarrowDecimalsDoNotStay());
 #endif
+    // As if an as-of join had no memory for its index.
+    const auto folder = MakeTestDirectory("quixote-series-types");
+    {
+      Session small(MakeTestRuntime({4, 1, 128 << 20, folder}), 64 << 20);
+      detail::series_step_rows = {.probe = 7, .build = 5, .spill = true};
+      detail::sort_step_rows.output = 7;
+      RUN(KeysOfEveryType(small));
+      RUN(TimesOfEveryType(small));
+      RUN(ValuesOfEveryType(small));
+      RUN(AmongOtherSteps(small));
+#ifdef QUIXOTE_TEST_PARQUET
+      RUN(RowsFromFiles(small));
+#endif
+    }
+    std::filesystem::remove(folder);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

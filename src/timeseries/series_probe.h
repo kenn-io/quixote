@@ -9,8 +9,20 @@ struct SeriesStepRows {
   size_t probe = 32768, build = 65536;
   // With more series than this, a context remembers only where the last match of the current one was.
   size_t hints = 65536;
+  // Whether to act as if there were no memory for the index.
+  bool spill = false;
 };
 inline thread_local SeriesStepRows series_step_rows;
+
+// What takes over from a SeriesProbe if there is no memory for its index.
+class SeriesSpill {
+ public:
+  virtual ~SeriesSpill() = default;
+  // The right rows so far, before the first Invoke. A place counts if the rows do not come in their order.
+  virtual void Add(uint64_t place, Batch batch) = 0;
+  virtual InvokeResult Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right, OutputState& output,
+                              std::atomic<bool>& built) = 0;
+};
 
 // A stage that indexes all rows of its right input by series and time and then computes one row for each
 // row of its left input. That one streams past in any order, and the output keeps its order.
@@ -36,6 +48,9 @@ class SeriesProbe {
     SeriesIndex::Lookup lookup;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
+  // Null if this kind of join has to have its index in memory.
+  virtual bool CanSpill() const { return false; }
+  virtual std::unique_ptr<SeriesSpill> MakeSpill(bool /*ordered*/) { return {}; }
   // More work on the finished index, in one phase of tasks. Prepared() runs once, after all of them.
   virtual size_t PrepareTasks() { return 0; }
   virtual void Prepare(size_t /*task*/) {}
@@ -67,6 +82,7 @@ class SeriesProbe {
   const std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
   std::optional<SeriesIndex> index_;
+  size_t probe_rows_;  // of a Range, at most
 
  private:
   InvokeResult Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
@@ -75,8 +91,17 @@ class SeriesProbe {
   InvokeResult Probe(QueryState& query, size_t context, OutputState& left, OutputState& output);
   bool Publish(OutputState& output);
   InvokeResult Finish(OutputState& output);
+  // Whether too little memory is left for the index and for the rest of the query.
+  bool ShortOfMemory() const;
+  // Builds a part of the index. If there is no memory for it, and the join can do without, it takes note of that.
+  template <class Work>
+  void TryIndex(Work&& work);
+  bool Spill(QueryState& query, bool ordered);
 
-  const size_t probe_rows_;
+  const bool spill_early_;
+  std::unique_ptr<SeriesSpill> spill_;  // Set before the flag.
+  std::atomic<bool> spilled_{false};
+  std::atomic<bool> failed_{false};  // A task of the index had no memory.
   // Whether a context may take rows of the right input.
   std::atomic<bool> collecting_{true};
   // Batches of the right input that came out of order, with their place in it.

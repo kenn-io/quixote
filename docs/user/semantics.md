@@ -712,8 +712,11 @@ a timestamp, date, time of day or integer of the same type on both sides. Keys c
 be integers, strings, bytes, booleans, dates, timestamps and times, but not
 floating-point numbers or decimals.
 
-The right input is held in memory and cannot spill to disk. It is fastest if the
-rows of each series lie together in the order of time, because it is then not sorted.
+The right input is held in memory. That is fastest if the rows of each series lie
+together in the order of time, because they are then not sorted. If the right input
+does not fit, the join uses the disk when the runtime has a [spill directory](#disk-spilling).
+The rows and their order stay the same, but it takes several times as long, because the
+join then sorts both inputs and the result.
 
 ### Aggregates around a time
 
@@ -734,7 +737,8 @@ takes the five minutes before the news and leaves out trades at its own time.
 It takes the aggregates of [window functions](#window-functions), and also
 `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types. Without rows a sum is null and a count zero.
-Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
+into memory. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
 For windows with many rows, sort the left rows by time first:
@@ -896,6 +900,6 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 ## Disk spilling
 
-Sorts, the sorts of [windows](#window-functions), hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

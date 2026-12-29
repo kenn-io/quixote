@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <filesystem>
 #include <random>
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "show_row.h"
+#include "sort.h"
+#include "test_platform.h"
 #include "timeseries/series_probe.h"
 
 using namespace quixote;
@@ -23,6 +29,10 @@ struct SmallSteps {
 Schema Series(bool nullable = true) {
   return {{{"sym", Type::Int64, nullable, {}}, {"ts", Type::Int64, nullable, {}}, {"v", Type::Int64, nullable, {}}}, {}};
 }
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-asof-join");
+};
 // The columns as a source with batches of at most `size` rows.
 Query Source(Session& session, const Schema& schema, const Rows& columns, size_t size) {
   std::vector<Batch> batches;
@@ -38,13 +48,26 @@ Query Source(Session& session, const Schema& schema, const Rows& columns, size_t
 }
 std::vector<Cell> Matches(const Rows& left, const Rows& right, AsofOptions options, size_t batch_rows = 2,
                           size_t contexts = 4) {
-  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
-  auto result = Source(session, Series(), left, batch_rows)
-      .AsofJoin(Source(session, Series(), right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", std::move(options))
-      .Collect({.max_contexts = contexts});
-  // The left rows come back unchanged and in their order.
-  for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
-  return Values(result, 5);
+  static const Directory directory;
+  static const auto runtime = MakeTestRuntime({4, 1, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  std::vector<Cell> matches;
+  // With an index, and by sorting.
+  for (const bool spill : {false, true}) {
+    const auto before = std::pair(detail::series_step_rows, detail::sort_step_rows);
+    detail::series_step_rows.spill = spill;
+    if (spill) detail::sort_step_rows = {.order = 7, .output = detail::series_step_rows.probe};
+    auto result = Source(session, Series(), left, batch_rows)
+        .AsofJoin(Source(session, Series(), right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", options)
+        .Collect({.max_contexts = contexts});
+    std::tie(detail::series_step_rows, detail::sort_step_rows) = before;
+    // The left rows come back unchanged and in their order.
+    for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
+    auto found = Values(result, 5);
+    CHECK(!spill || found == matches);
+    matches = std::move(found);
+  }
+  return matches;
 }
 
 void PicksOneRow() {
@@ -271,6 +294,113 @@ void MemoryLimit() {
   CHECK(failed > 0 && failed < 8);
 }
 
+// The left rows have a number that grows. Some keys are missing on the right, and some keys and times are NULL.
+struct Tables {
+  explicit Tables(const std::shared_ptr<Runtime>& runtime, size_t rows, size_t text) : session(runtime, 256 << 20) {
+    const auto n = std::to_string(rows), half = std::to_string(rows / 2);
+    left.emplace(session.Sql("SELECT i AS n, CASE WHEN i % 97 > 0 THEN 'key ' || i * 7919 % 40 END AS sym, i * 31 % 50 AS k, CASE WHEN i % 89 > 0 THEN i * 104729 % " + n +
+                             " END AS ts, 'left ' || i AS a FROM generate_series(0, " + n + " - 1) AS g(i)").Collect());
+    right.emplace(session.Sql("SELECT 'key ' || i * 13 % 37 AS sym, i * 17 % 50 AS k, i * 7919 % " + n + " AS ts, i AS m, repeat('r', " + std::to_string(text) +
+                              " + i % 100) || i AS b FROM generate_series(0, " + half + " - 1) AS g(i)").Collect());
+  }
+  Query Join(std::vector<std::string> by, AsofOptions options) const {
+    // Computed texts count toward the limit, as those from a file do.
+    const auto quotes = session.FromTable(*right).Select({Col("sym"), Col("k"), Col("ts"), Col("m"), Col("b").Upper().Alias("b")});
+    return session.FromTable(*left).AsofJoin(quotes, by, by, "ts", "ts", std::move(options));
+  }
+  Session session;
+  std::optional<Table> left, right;
+};
+struct Outcome {
+  detail::RowSums rows;
+  bool grows = true;
+  uint64_t spilled = 0;
+};
+std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime) {
+  Outcome outcome;
+  const auto before = runtime.stats().total_spilled_bytes;
+  int64_t last = -1;
+  try {
+    auto stream = query.Stream({.memory_limit = limit});
+    while (const auto batch = stream.Next()) {
+      outcome.rows.Add(*batch);
+      const auto& column = detail::Columns(*batch)[0];
+      const auto* numbers = reinterpret_cast<const int64_t*>(column.values.data()) + column.offset;
+      outcome.grows &= last < numbers[0] && std::is_sorted(numbers, numbers + batch->num_rows());
+      last = numbers[batch->num_rows() - 1];
+    }
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return {};
+  }
+  outcome.spilled = runtime.stats().total_spilled_bytes - before;
+  return outcome;
+}
+// With less and less memory the same rows in the same order as with much.
+void SameRowsWithLessMemory(size_t threads) {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({threads, 2, 1 << 30, directory.path});
+  const Tables tables(runtime, 8000, 200);
+  for (const auto& by : std::vector<std::vector<std::string>>{{}, {"sym"}, {"sym", "k"}})
+    for (const bool forward : {false, true}) {
+      const auto query = tables.Join(by, {.forward = forward, .strict = by.size() == 1, .within = by.size() == 2 ? FrameBound{4000} : FrameBound{}});
+      const auto want = Run(query, 256 << 20, *runtime);
+      CHECK(want && want->rows.rows == 8000 && want->grows && !want->spilled);
+      for (const uint64_t kib : {2800, 1400, 700, 350}) {
+        const auto got = Run(query, kib << 10, *runtime);
+        CHECK(got && (kib > 2000 || got->spilled));
+        CHECK(got->grows && got->rows.rows == want->rows.rows && got->rows.sum == want->rows.sum && got->rows.ordered == want->rows.ordered);
+      }
+    }
+}
+
+// A limit, a reader that has enough and a cancelled query leave nothing behind.
+void StopsEarlyOnDisk() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({4, 2, 1 << 30, directory.path});
+  const Tables tables(runtime, 8000, 200);
+  const auto query = tables.Join({"sym"}, {});
+  const auto want = Run(query.Limit(10), 256 << 20, *runtime), got = Run(query.Limit(10), 700 << 10, *runtime);
+  CHECK(want && got && !want->spilled && got->spilled && got->rows.rows == 10 && got->rows.ordered == want->rows.ordered);
+  for (const bool cancel : {false, true}) {
+    auto stream = query.Stream({.memory_limit = 700 << 10});
+    CHECK(stream.Next());
+    if (cancel) detail::QueryAccess::CancelHandle(stream)();
+  }
+  CHECK(!runtime->stats().spilled_bytes && !runtime->stats().working_live_bytes && std::filesystem::is_empty(directory.path));
+}
+
+// The right rows lie in a table that the query only borrows, so all that needs memory is the index.
+void NoMemoryForTheIndex() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({4, 2, 1 << 30, directory.path});
+  const Session session(runtime, 256 << 20);
+  const auto rows = [&](const std::string& count, const std::string& time) {
+    return session.Sql("SELECT i AS n, i % 7 AS sym, " + time + " AS ts FROM generate_series(0, " + count + " - 1) AS g(i)").Collect();
+  };
+  const auto left = rows("5000", "i * 7919 % 60000"), right = rows("60000", "i * 104729 % 60000");
+  const auto query = session.FromTable(left).AsofJoin(session.FromTable(right), {"sym"}, {"sym"}, "ts", "ts");
+  const auto want = Run(query, 256 << 20, *runtime);
+  CHECK(want && want->rows.rows == 5000 && !want->spilled);
+  for (const uint64_t kib : {1200, 1000}) {
+    const auto got = Run(query, kib << 10, *runtime);
+    CHECK(got && got->spilled && got->grows && got->rows.ordered == want->rows.ordered);
+  }
+}
+
+// Each match goes to many left rows, which together are far larger than the memory.
+void LongMatches() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({4, 2, 1 << 30, directory.path});
+  const Session session(runtime, 256 << 20);
+  const auto left = session.Sql("SELECT i AS n, i // 100 AS ts FROM generate_series(0, 2999) AS g(i)").Collect();
+  const auto right = session.Sql("SELECT i AS ts, repeat('r', 10000) || i AS b FROM generate_series(0, 29) AS g(i)").Collect();
+  detail::series_step_rows.spill = true;
+  const auto got = Run(session.FromTable(left).AsofJoin(session.FromTable(right), {}, {}, "ts", "ts"), 2 << 20, *runtime);
+  detail::series_step_rows = {};
+  CHECK(got && got->spilled && got->grows && got->rows.rows == 3000);
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Schema other{{{"sym", Type::Date32, true, {}}, {"ts", Type::Float64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
@@ -304,5 +434,9 @@ int main() {
   RUN(ReaderStopsEarly());
   RUN(ErrorWhileCollecting());
   RUN(MemoryLimit());
+  for (const size_t threads : {1, 3, 8}) RUN(SameRowsWithLessMemory(threads));
+  RUN(StopsEarlyOnDisk());
+  RUN(NoMemoryForTheIndex());
+  RUN(LongMatches());
   RUN(Rejects());
 }

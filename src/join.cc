@@ -130,19 +130,6 @@ uint64_t LongestFit(uint64_t most, uint64_t bytes, Size&& size) {
   return fits;
 }
 
-Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
-  const auto bitmap = (count + 7) / 8;
-  auto zeros = [&](size_t bytes) {
-    auto buffer = MutableBuffer::Allocate(budget, bytes);
-    std::memset(buffer.data(), 0, bytes);
-    return std::move(buffer).Freeze();
-  };
-  if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });
-  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros(CheckedSize(count + 1, type.offset_width())), type.offset_width()};
-  const auto width = ValueBitWidth(type) / 8;
-  return {zeros(width ? width * count : bitmap), zeros(bitmap)};
-}
-
 std::size_t KeyIndex(const Schema& schema, const std::string& name) {
   auto field = std::ranges::find(schema.fields, name, &Field::name);
   if (field == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown join key: " + name);

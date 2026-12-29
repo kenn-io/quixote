@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "asof_join.h"
+#include "../nested.h"
 #include "../vendor/arrow/bit_util.h"
 #include "../window_frame.h"
+#include "asof_spill.h"
 #include "series_probe.h"
 
 namespace quixote::detail {
@@ -9,9 +11,9 @@ namespace {
 class AsofJoin final : public SeriesProbe {
  public:
   AsofJoin(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
-           size_t contexts, SeriesStepRows steps)
+           size_t contexts, SeriesStepRows steps, SortStepRows sorts)
       : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
-        match_(*plan.asof), max_hints_(steps.hints) {}
+        match_(*plan.asof), max_hints_(steps.hints), contexts_(contexts), sorts_(sorts) {}
 
  private:
   struct Hints final : Local {
@@ -20,6 +22,27 @@ class AsofJoin final : public SeriesProbe {
   };
   std::shared_ptr<Local> MakeLocal() override {
     return std::allocate_shared<Hints>(ResourceAllocator<Hints>(resource_), resource_.get());
+  }
+
+  bool CanSpill() const override { return resource_->ledger()->spill != nullptr; }
+  std::unique_ptr<SeriesSpill> MakeSpill(bool ordered) override {
+    if (!CanSpill()) return {};
+    return std::make_unique<AsofSpill>(resource_, budget_, plan_, contexts_, sorts_, ordered);
+  }
+
+  // Contexts can hold two results each. Together they may take an eighth of the memory. The left rows are not copied.
+  void Prepared() override {
+    uint64_t bytes = 0, rows = 0;
+    for (const auto& batch : index_->batches()) rows += batch.num_rows();
+    const auto& right = plan_.right.plan->schema.fields;
+    const auto left = plan_.left.plan->schema.fields.size();
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < left) continue;
+      for (const auto& batch : index_->batches())
+        bytes += ColumnRangeBytes(right[source - left].type, Columns(batch)[source - left], 0, batch.num_rows());
+    }
+    if (bytes) probe_rows_ = std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts_ / (bytes / rows + 1), 1, probe_rows_);
   }
 
   Batch Compute(const Range& range, Local& local, const QueryState&) const override {
@@ -83,7 +106,8 @@ class AsofJoin final : public SeriesProbe {
   }
 
   const AsofMatch match_;
-  const size_t max_hints_;
+  const size_t max_hints_, contexts_;
+  const SortStepRows sorts_;
 };
 }  // namespace
 
@@ -120,9 +144,9 @@ std::shared_ptr<const JoinPlan> BindAsofJoin(JoinChild left, JoinChild right,
 Invocation MakeAsofPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, size_t contexts) {
-  auto make = [plan = std::move(plan), contexts, steps = series_step_rows](std::shared_ptr<BudgetResource> resource,
+  auto make = [plan = std::move(plan), contexts, steps = series_step_rows, sorts = sort_step_rows](std::shared_ptr<BudgetResource> resource,
                                                                          std::shared_ptr<QueryBudget> budget) {
-    return std::allocate_shared<AsofJoin>(ResourceAllocator<AsofJoin>(resource), resource, budget, *plan, contexts, steps);
+    return std::allocate_shared<AsofJoin>(ResourceAllocator<AsofJoin>(resource), resource, budget, *plan, contexts, steps, sorts);
   };
   return RunSeriesProbe(std::move(make), std::move(left), std::move(right), std::move(output), std::move(built));
 }
