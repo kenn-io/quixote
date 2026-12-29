@@ -43,7 +43,7 @@ def shared(file):
     tables(file)
     whole = "SELECT i, k, s, t, w, few FROM a"
     parts = [whole + " WHERE few <> 7", "SELECT a.i, a.k, a.s, b.t, a.w, b.few FROM a JOIN b ON a.k = b.k", whole + " UNION ALL SELECT i, k, s, t, w, few FROM b WHERE i % 2 = 0", whole + " ORDER BY t, i LIMIT 1700",
-             "SELECT i, k, s, t, w, few, row_number() OVER (ORDER BY t, i) AS n FROM a", "SELECT min(i) AS i, k, s, max(t) AS t, sum(w) AS w, min(few) AS few FROM a GROUP BY k, s"]
+             "SELECT i, k, s, t, w, few FROM (SELECT *, row_number() OVER (ORDER BY t, i) AS n FROM a) AS q WHERE n > 0", "SELECT min(i) AS i, k, s, max(t) AS t, sum(w) AS w, min(few) AS few FROM a GROUP BY k, s"]
     readers = ["SELECT count(*) AS n, sum(x.i * (y.i % 7)) AS h, max(x.t) AS t FROM p AS x JOIN p AS y ON x.i = y.k AND y.few < 20",
                "SELECT count(*) AS n, sum(length(t) * (i % 5)) AS t FROM p WHERE w > (SELECT avg(w) FROM p WHERE few = 3)",
                "SELECT count(*) AS n, sum(i) AS h, sum(length(t) * (i % 3)) AS t FROM p WHERE i IN (SELECT k FROM p WHERE few < 20)",

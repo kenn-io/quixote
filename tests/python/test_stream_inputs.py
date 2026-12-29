@@ -41,7 +41,7 @@ def test_rows_that_are_ready_do_not_wait_for_a_stream(workers):
             # A part that numbers its rows runs once for both of its readers, in front of the rest of the query.
             union = session.sql(
                 "WITH c AS (SELECT n, row_number() OVER () AS i FROM events) "
-                "SELECT n FROM s UNION ALL SELECT x.n FROM c x JOIN c y ON x.n = y.n", tables=tables)
+                "SELECT n FROM s UNION ALL SELECT x.n FROM c x JOIN c y ON x.n = y.n WHERE x.i > 0", tables=tables)
             with union.join(session.sql("SELECT n FROM many"), on="n").limit(rows).stream() as stream:
                 for batch in stream:
                     got += batch.num_rows

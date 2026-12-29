@@ -46,9 +46,9 @@ def test_two_groupings_that_share_a_stream():
     batches = pa.Table.from_batches(pa.Table.from_pylist(rows).to_batches(max_chunksize=4))
     key = "[g + length(replace(repeat(s, 20), 'y', 'ab')) * 0]"
     arm = f"(SELECT {key} AS k, max(g) AS g, first(v ORDER BY t) AS a, last(v ORDER BY t) AS b, max({{function}}(s)) AS m FROM c GROUP BY {key})"
-    statement = f"SELECT x.g, x.a, x.b, y.a AS c, y.b AS d FROM {arm.format(function='upper')} AS x JOIN {arm.format(function='lower')} AS y ON x.g = y.g ORDER BY x.g"
+    statement = f"SELECT x.g, x.a, x.b, x.m, y.a AS c, y.b AS d, y.m AS n FROM {arm.format(function='upper')} AS x JOIN {arm.format(function='lower')} AS y ON x.g = y.g ORDER BY x.g"
     session = qe.Session(qe.Runtime(cpu_threads=8))
     for _ in range(5):
         session.register("c", session.from_arrow(batches).filter(qe.col("v") > 1))
         assert session.sql(statement).collect().to_arrow().to_pylist() == [
-            {"g": 0, "a": 2, "b": 94, "c": 2, "d": 94}, {"g": 1, "a": 3, "b": 95, "c": 3, "d": 95}]
+            {"g": 0, "a": 2, "b": 94, "m": "Z", "c": 2, "d": 94, "n": "z"}, {"g": 1, "a": 3, "b": 95, "m": "Z", "c": 3, "d": 95, "n": "z"}]
