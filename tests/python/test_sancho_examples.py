@@ -5,7 +5,8 @@ import sys
 
 import pytest
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "examples/sancho"
+# The checks of an installed package run a copy of the tests, with the examples in a folder above. Without them this fails here.
+EXAMPLES = next(path for folder in Path(__file__).resolve().parents if (path := folder / "examples/sancho").is_dir())
 PROGRAMS = sorted(EXAMPLES.glob("*.sancho"))
 
 
