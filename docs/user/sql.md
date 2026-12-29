@@ -611,7 +611,10 @@ is special about some of them.
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
   its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
   smaller unit is supported in the text form, and one of a month or longer is
-  not. `INTERVAL (expr) DAY` with a column is not supported yet.
+  not.
+- The number of units can come from a column: `ts + n * INTERVAL 1 DAY`,
+  `ts + INTERVAL (n) DAY` and `ts + to_days(n)` are the same, for all ten units
+  (`to_months`, `to_hours`, ...). `n` is a whole number; DuckDB also takes fractions.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
