@@ -16,6 +16,7 @@
 #include "program.h"
 #include "running.h"
 #include "runtime_factory.h"
+#include "sort.h"
 #ifndef _WIN32
 #include <csignal>
 #include <cstdlib>
@@ -599,13 +600,16 @@ void TestLastWords() {
 
 void TestStress() {
   auto& rows = quixote::detail::RowsPerContext();
-  const auto usual = rows.load();
+  auto& heaps = quixote::detail::HeapsBytes();
+  auto& steps = quixote::detail::sort_step_rows;
+  const auto usual = rows.load(), usual_heaps = heaps.load();
+  const auto usual_steps = steps;
   const auto path = Write("stress.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n");
   Call({path});
-  CHECK(usual > 1 && rows == usual);
+  CHECK(usual > 1 && rows == usual && usual_heaps > 1 && heaps == usual_heaps && steps.output == usual_steps.output);
   const auto outcome = Call({"--stress", path});
-  Expect(outcome.code == 0 && rows == 1 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
-  rows = usual;
+  Expect(outcome.code == 0 && rows == 1 && heaps == 1 && steps.output < usual_steps.output && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
+  rows = usual, heaps = usual_heaps, steps = usual_steps;
 }
 
 // A query with little memory is right, or says that it needs more. Everything else is a failure.

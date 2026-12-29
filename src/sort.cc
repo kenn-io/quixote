@@ -4551,7 +4551,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
           *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 20, lazy->steps.heap, lazy->steps.heaps) &&
           (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
-        const uint64_t k = *plan->row_limit;
+        const uint64_t k = *plan->row_limit, heaps_bytes = HeapsBytes();
         bool fixed_only = true;
         bool has_nested = false;
         WorkingBound fixed_row_bound(limit_bytes);
@@ -4573,7 +4573,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
         // serial SortState there. For small non-nested top-K on ample budgets,
         // ParallelTopKState compacts batches and transitions to spill-capable
         // SortState under memory pressure.
-        const bool allow_variable_with_spill = !has_nested && k <= 1024 && limit_bytes >= (64U << 20);
+        const bool allow_variable_with_spill = !has_nested && k <= 1024 && limit_bytes >= 4 * heaps_bytes;
         if (fixed_only || !spill_enabled || allow_variable_with_spill) {
           WorkingBound per_worker_bound(limit_bytes);
           if (fixed_only) {
@@ -4585,7 +4585,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
             per_worker_bound.Add(fixed_row_bound.bytes(), 2);
             per_worker_bound.Add(k, spill_enabled ? 4096 : 256);
           }
-          const uint64_t min_budget = spill_enabled ? (fixed_only ? (16U << 20) : (64U << 20)) : (1U << 20);
+          const uint64_t min_budget = spill_enabled ? (fixed_only ? 1 : 4) * heaps_bytes : (1U << 20);
           if (limit_bytes >= min_budget && fixed_row_bound.bytes() < limit_bytes &&
               per_worker_bound.bytes() > 0 && per_worker_bound.bytes() < limit_bytes) {
             const uint64_t usable = limit_bytes / (spill_enabled ? 8 : 4);

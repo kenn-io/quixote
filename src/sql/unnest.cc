@@ -284,6 +284,46 @@ SelectItemAst Item(ExprAst expr, std::string alias) {
 
 }  // namespace
 
+std::vector<std::pair<ExprAst, ExprAst>> KeysWithNulls(const ExprAst& a, const ColumnRef* column_a, const ExprAst& b, const ColumnRef* column_b) {
+  if (!column_a || !column_b || column_a->untyped_null || column_b->untyped_null) return {};
+  const Type &type_a = column_a->type, &type_b = column_b->type;
+  // The value that stands for NULL has to be the same one after a conversion to the type of both.
+  const auto number = [](const Type& type) { return type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128; };
+  if (!(type_a == type_b || (number(type_a) && number(type_b))) || !DecimalCommonFits(type_a, type_b) || !NullPlaceholder(type_a)) return {};
+  if (!column_a->nullable || !column_b->nullable) return {{a, b}};
+  const auto value = [](const ExprAst& column) {
+    auto out = Node(ExprKind::Call, column.pos, std::string(kNullAsValue));
+    out.extra = "key";  // The parser makes no call with this.
+    out.args = {column};
+    SetNesting(out);
+    return out;
+  };
+  const auto is_null = [](const ExprAst& column) {
+    auto out = Node(ExprKind::IsNull, column.pos);
+    out.args = {column};
+    SetNesting(out);
+    return out;
+  };
+  return {{value(a), value(b)}, {is_null(a), is_null(b)}};
+}
+
+std::vector<std::pair<ExprAst, ExprAst>> TakeKeysWithNulls(std::vector<ExprAst>& conditions, const FindColumn& left, const FindColumn& right) {
+  std::vector<std::pair<ExprAst, ExprAst>> keys;
+  std::erase_if(conditions, [&](const ExprAst& c) {
+    if (c.kind != ExprKind::Binary || c.text != "is_not_distinct_from") return false;
+    auto own = KeysWithNulls(c.args[0], left(c.args[0]), c.args[1], right(c.args[1]));
+    if (own.empty()) own = KeysWithNulls(c.args[1], left(c.args[1]), c.args[0], right(c.args[0]));
+    std::ranges::move(own, std::back_inserter(keys));
+    return !own.empty();
+  });
+  return keys;
+}
+
+BoundVal NullAsValue(BoundVal column) {
+  const auto type = column.type;
+  return {Coalesce({std::move(column.expr), *NullPlaceholder(type)}), type, false, nullptr};
+}
+
 void KeepOuterRows(Relation& rel) {
   if (!rel.added || !SameQuery(rel.query, rel.added->after)) rel.added = {rel.query, rel.query};
 }

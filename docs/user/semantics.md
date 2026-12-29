@@ -111,6 +111,8 @@ Do not rely on it for anything else, even where it works:
 - a condition beside one that reads another table or has a subquery
 - what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
+  `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
 type. If `s` is a number only where `g = 0`, then

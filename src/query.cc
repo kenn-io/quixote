@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "list_unnest.h"
 #include "shared_subplan.h"
+#include "sort.h"
 #include "task_trace.h"
 #include "utf8.h"
 #include "timeseries/asof_join.h"
@@ -365,6 +366,10 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool 
 std::atomic<uint64_t>& RowsPerContext() {
   static std::atomic<uint64_t> rows = kRowsPerContext;
   return rows;
+}
+std::atomic<uint64_t>& HeapsBytes() {
+  static std::atomic<uint64_t> bytes = 16 << 20;
+  return bytes;
 }
 
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides

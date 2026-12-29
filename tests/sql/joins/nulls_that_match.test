@@ -1,0 +1,203 @@
+# IS NOT DISTINCT FROM between two tables: a NULL matches a NULL and nothing else, not the 0 that stands for it in a key.
+statement ok
+CREATE TABLE asks AS SELECT * FROM (VALUES (1, 0, 5), (2, NULL, 5), (3, 7, NULL), (4, NULL, NULL), (5, 9, 5), (6, 7, 0)) AS v(id, a, b)
+
+statement ok
+CREATE TABLE offers AS SELECT * FROM (VALUES (10, 0, 5), (20, NULL, 5), (30, 7, NULL), (40, NULL, NULL), (50, 7, 0), (60, 3, 5), (70, NULL, 5)) AS v(no, a, b)
+
+query
+SELECT id, no FROM asks JOIN offers ON asks.a IS NOT DISTINCT FROM offers.a ORDER BY ALL
+----
+id int64  no int64
+1         10
+2         20
+2         40
+2         70
+3         30
+3         50
+4         20
+4         40
+4         70
+6         30
+6         50
+
+query
+SELECT id, no FROM asks JOIN offers ON asks.a IS NOT DISTINCT FROM offers.a AND offers.b IS NOT DISTINCT FROM asks.b ORDER BY ALL
+----
+id int64  no int64
+1         10
+2         20
+2         70
+3         30
+4         40
+6         50
+
+# With an equality beside it.
+query
+SELECT id, no FROM asks JOIN offers ON asks.a = offers.a AND asks.b IS NOT DISTINCT FROM offers.b ORDER BY ALL
+----
+id int64  no int64
+1         10
+3         30
+6         50
+
+query
+SELECT id, no FROM asks LEFT JOIN offers ON asks.a IS NOT DISTINCT FROM offers.a AND asks.b IS NOT DISTINCT FROM offers.b ORDER BY ALL
+----
+id int64  no int64
+1         10
+2         20
+2         70
+3         30
+4         40
+5         NULL
+6         50
+
+query
+SELECT id, no FROM asks RIGHT JOIN offers ON asks.a IS NOT DISTINCT FROM offers.a AND asks.id < 3 ORDER BY ALL
+----
+id int64  no int64
+1         10
+2         20
+2         40
+2         70
+NULL      30
+NULL      50
+NULL      60
+
+query
+SELECT id, no FROM asks FULL JOIN offers ON offers.b IS NOT DISTINCT FROM asks.b AND offers.a IS NOT DISTINCT FROM asks.a ORDER BY ALL
+----
+id int64  no int64
+1         10
+2         20
+2         70
+3         30
+4         40
+5         NULL
+6         50
+NULL      60
+
+# Three tables. Equalities connect the first two, and only the NULLs of a the third one.
+query
+SELECT x.id, y.no, z.no AS third FROM asks AS x, offers AS y, offers AS z WHERE x.b = y.b AND y.a IS NOT DISTINCT FROM z.a AND x.a IS NOT DISTINCT FROM z.a AND z.no > 10 ORDER BY ALL
+----
+id int64  no int64  third int64
+2         20        20
+2         20        40
+2         20        70
+2         70        20
+2         70        40
+2         70        70
+6         50        30
+6         50        50
+
+foreach exists "EXISTS (SELECT 1 FROM offers WHERE offers.a IS NOT DISTINCT FROM asks.a AND asks.b IS NOT DISTINCT FROM offers.b)" "(SELECT count(*) FROM offers WHERE offers.a IS NOT DISTINCT FROM asks.a AND asks.b IS NOT DISTINCT FROM offers.b) > 0" "asks.id IN (SELECT asks.id FROM offers WHERE offers.a IS NOT DISTINCT FROM asks.a AND asks.b IS NOT DISTINCT FROM offers.b)"
+
+query
+SELECT id FROM asks WHERE ${exists} ORDER BY ALL
+----
+id int64
+1
+2
+3
+4
+6
+
+query
+SELECT id FROM asks WHERE NOT ${exists} ORDER BY ALL
+----
+id int64
+5
+
+query
+SELECT id, ${exists} AS found FROM asks ORDER BY ALL
+----
+id int64  found boolean
+1         true
+2         true
+3         true
+4         true
+5         false
+6         true
+
+endloop
+
+query
+SELECT id, (SELECT CAST(sum(no) AS BIGINT) FROM offers WHERE offers.a IS NOT DISTINCT FROM asks.a) AS total, (SELECT count(*) FROM offers WHERE offers.b IS NOT DISTINCT FROM asks.b) AS n FROM asks ORDER BY ALL
+----
+id int64  total int64  n int64
+1         10           4
+2         130          4
+3         80           2
+4         130          2
+5         NULL         4
+6         80           1
+
+# A name in the subquery hides the one outside, so this compares a column with itself.
+query
+SELECT id FROM asks WHERE EXISTS (SELECT 1 FROM offers WHERE a IS NOT DISTINCT FROM offers.a AND no = 60) ORDER BY ALL
+----
+id int64
+1
+2
+3
+4
+5
+6
+
+# The value that stands for NULL is one that the column has too. In two columns of different types it is the same one.
+foreach values "CAST(0 AS INTEGER) AS l, CAST(0 AS BIGINT) AS r, CAST(NULL AS INTEGER) AS nl, CAST(NULL AS BIGINT) AS nr" "CAST(0 AS SMALLINT) AS l, CAST(0 AS DOUBLE) AS r, CAST(NULL AS SMALLINT) AS nl, CAST(NULL AS DOUBLE) AS nr" "CAST(0 AS DECIMAL(10, 2)) AS l, CAST(0 AS DECIMAL(20, 4)) AS r, CAST(NULL AS DECIMAL(10, 2)) AS nl, CAST(NULL AS DECIMAL(20, 4)) AS nr" "CAST('' AS VARCHAR) AS l, CAST('' AS VARCHAR) AS r, CAST(NULL AS VARCHAR) AS nl, CAST(NULL AS VARCHAR) AS nr" "CAST(false AS BOOLEAN) AS l, CAST(false AS BOOLEAN) AS r, CAST(NULL AS BOOLEAN) AS nl, CAST(NULL AS BOOLEAN) AS nr" "CAST('1970-01-01' AS DATE) AS l, CAST('1970-01-01' AS DATE) AS r, CAST(NULL AS DATE) AS nl, CAST(NULL AS DATE) AS nr" "CAST('1970-01-01' AS TIMESTAMP) AS l, CAST('1970-01-01' AS TIMESTAMP) AS r, CAST(NULL AS TIMESTAMP) AS nl, CAST(NULL AS TIMESTAMP) AS nr" "CAST('1970-01-01' AS DATE) AS l, CAST('1970-01-01' AS TIMESTAMP) AS r, CAST(NULL AS DATE) AS nl, CAST(NULL AS TIMESTAMP) AS nr" "CAST('00:00:00' AS TIME) AS l, CAST('00:00:00' AS TIME) AS r, CAST(NULL AS TIME) AS nl, CAST(NULL AS TIME) AS nr" "CAST('' AS BLOB) AS l, CAST('' AS BLOB) AS r, CAST(NULL AS BLOB) AS nl, CAST(NULL AS BLOB) AS nr"
+
+query
+SELECT x.i, y.i AS j FROM (SELECT i, CASE WHEN i = 1 THEN l ELSE nl END AS k FROM (SELECT ${values}), range(3) AS n(i)) AS x JOIN (SELECT i, CASE WHEN i = 1 THEN r ELSE nr END AS k FROM (SELECT ${values}), range(1, 3) AS n(i)) AS y ON x.k IS NOT DISTINCT FROM y.k ORDER BY ALL
+----
+i int64  j int64
+0        2
+1        1
+2        2
+
+endloop
+
+# There is no DECIMAL for the values of both, but they can be compared.
+statement ok
+CREATE TABLE wide AS SELECT i AS id, CAST(nullif(i, 2) AS DECIMAL(38, 0)) AS a, CAST(nullif(i, 2) AS DECIMAL(38, 1)) AS b FROM range(1, 4) AS t(i)
+
+query
+SELECT x.id, y.id AS other FROM wide AS x JOIN wide AS y ON x.a IS NOT DISTINCT FROM y.b ORDER BY ALL
+----
+id int64  other int64
+1         1
+2         2
+3         3
+
+query
+SELECT id FROM wide AS x WHERE EXISTS (SELECT 1 FROM wide AS y WHERE y.b IS NOT DISTINCT FROM x.a AND y.id > 1) ORDER BY ALL
+----
+id int64
+2
+3
+
+# The numbers of range() are never NULL.
+query
+SELECT id, i FROM asks LEFT JOIN range(9) AS n(i) ON n.i IS NOT DISTINCT FROM asks.a ORDER BY ALL
+----
+id int64  i int64
+1         0
+2         NULL
+3         7
+4         NULL
+5         NULL
+6         7
+
+query
+SELECT i FROM range(9) AS n(i) WHERE NOT EXISTS (SELECT 1 FROM asks WHERE asks.a IS NOT DISTINCT FROM n.i) ORDER BY ALL
+----
+i int64
+1
+2
+3
+4
+5
+6
+8

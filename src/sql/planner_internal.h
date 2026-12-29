@@ -988,6 +988,19 @@ void ForEachClause(Select& sel, Orders& order_by, const F& f) {
   for (auto& e : sel.distinct_on) f(e);
   for (auto& o : order_by) f(o.expr);
 }
+// The column that a plain column reference names, or null for anything else.
+const ColumnRef* PlainColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast);
+// The keys that are equal just where `a IS NOT DISTINCT FROM b` is true, for two columns. A join looks up equal keys, and would
+// test the condition on every pair of rows. Empty without a column, and for types that have no such keys. Where two inputs have
+// an ordinary equality, it is faster to look that up alone and to test the rest.
+std::vector<std::pair<ExprAst, ExprAst>> KeysWithNulls(const ExprAst& a, const ColumnRef* column_a, const ExprAst& b, const ColumnRef* column_b);
+// Takes the conditions that give such keys out of `conditions`. `left` and `right` find the column of an input that an
+// expression is, or give null.
+using FindColumn = std::function<const ColumnRef*(const ExprAst&)>;
+std::vector<std::pair<ExprAst, ExprAst>> TakeKeysWithNulls(std::vector<ExprAst>& conditions, const FindColumn& left, const FindColumn& right);
+// Such a key while it is bound: the column with a value in the place of NULL. The other key tells the two apart.
+inline constexpr std::string_view kNullAsValue = "__null_as_value";
+BoundVal NullAsValue(BoundVal column);
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);

@@ -303,6 +303,35 @@ void JoinsWithoutExtraSteps(const std::shared_ptr<Runtime>& runtime) {
       Check(session, {{"SELECT i, j FROM few " + kind + " JOIN many ON " + on, {{swapped, 1}}}, {"SELECT i, j FROM many " + kind + " JOIN few ON " + on, {{kept, 1}}}});
 }
 
+// `IS NOT DISTINCT FROM` between two columns gives a join keys to look up, as `=` does. Without them it tests every pair of rows.
+void JoinsWhereNullsMatch(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE a AS SELECT i AS id, nullif(i % 50, 0) AS k, nullif(i % 7, 0) AS m, [i % 3] AS l FROM range(200) AS t(i)", "CREATE TABLE b AS SELECT * FROM a WHERE id < 100",
+                "CREATE TABLE c AS SELECT * FROM a WHERE id < 60"});
+  const std::string same = "a.k IS NOT DISTINCT FROM b.k", all = "SELECT count(*) FROM a ";
+  // Each of these conditions gives two keys, which are columns with names of their own in both inputs. An equality is faster to
+  // look up alone. Between the columns of tables, it needs no other names in an inner join.
+  for (const std::string kind : {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
+    const int names = kind == "JOIN" ? 0 : 2;
+    Check(session, {{all + kind + " b ON " + same, {{"cross join", 0}, {"__jk", 4}}},
+                    {all + kind + " b ON b.m IS NOT DISTINCT FROM a.m AND a.id < b.id + 9 AND " + same, {{"cross join", 0}, {"__jk", 8}}},
+                    {all + kind + " b ON a.id = b.id AND " + same, {{"cross join", 0}, {"__jk", names}}}});
+  }
+  // An equality counts between the inputs that it connects, also through another one.
+  Check(session, {{"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND " + same + " AND b.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 4}}},
+                  {"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND b.m = c.m AND a.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 0}}}});
+  // One that reads both inputs on one side is no key between them.
+  Check(session, {{all + "JOIN b ON a.m + b.m = a.id + b.id AND " + same, {{"cross join", 0}, {"__jk", 4}}},
+                  {"SELECT count(*) FROM a, b, c WHERE a.m + b.m = c.m AND " + same, {{"cross join", 0}}}});
+  for (const std::string condition : {"EXISTS (SELECT 1 FROM b WHERE {same})", "NOT EXISTS (SELECT 1 FROM b WHERE {same} AND b.id > a.id)", "EXISTS (SELECT 1 FROM b WHERE {same}) OR id = 5",
+                                      "id IN (SELECT id FROM b WHERE {same})", "id NOT IN (SELECT id FROM b WHERE {same})", "id > (SELECT max(id) FROM b WHERE {same})"})
+    Check(session, {{all + "WHERE " + Fill(condition, {{"same", same}}), {{"cross join", 0}}}});
+  // The numbers of range() are never NULL, so this is an equality. A list is no key of a join.
+  Check(session, {{.sql = all + "JOIN range(9) AS n(i) ON a.k IS NOT DISTINCT FROM n.i", .same_as = all + "JOIN range(9) AS n(i) ON a.k = n.i"},
+                  {.sql = all + "WHERE EXISTS (SELECT 1 FROM range(9) AS n(i) WHERE n.i IS NOT DISTINCT FROM a.k)", .same_as = all + "WHERE EXISTS (SELECT 1 FROM range(9) AS n(i) WHERE n.i = a.k)"},
+                  {all + "JOIN b ON a.l IS NOT DISTINCT FROM b.l", {{"cross join", 1}}}});
+}
+
 // Set operations look for the rows of one side in the other, and a chain of them removes duplicates once.
 void SetOperations(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -518,6 +547,7 @@ int main() {
   RUN(SubqueriesReadOnce(runtime));
   RUN(KeysThatSubqueriesNeed(runtime));
   RUN(JoinsWithoutExtraSteps(runtime));
+  RUN(JoinsWhereNullsMatch(runtime));
   RUN(SetOperations(runtime));
   RUN(WorkThatGrows(runtime));
   // Some threads have 1 MiB of stack, which is not enough for all of these.
