@@ -2412,24 +2412,35 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
 
 // DistinctState can skip adjacent equal (key, value) pairs for these
 // integer columns. Text tuples are cheaper to deduplicate separately.
-bool PreferSingleStageDistinctCount(const Query& input, const GroupEnv& group) {
+// So are pairs with very many keys: each thread has a part of nearly every group then, and to put these together takes
+// longer than a step of its own.
+bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) {
   using detail::Op;
   if (group.aggs.size() != 1 || group.keys.size() > 1) return false;
   const auto& count = detail::ExprAccess::Get(group.aggs.front().agg_expr).left;  // beneath Alias
   if (!count || count->op != Op::CountDistinct || count->left->op != Op::Column) return false;
-  const auto& fields = input.schema().fields;
+  const auto& fields = rel.query.schema().fields;
   const auto value = std::ranges::find(fields, count->left->name, &Field::name);
   if (value == fields.end() || value->type != Type::Int64) return false;
+  // The most values that a column can have, and the rows of the input. No number if nobody knows.
+  const auto count_values = [&](const std::string& name) {
+    const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
+    const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
+    return std::pair(column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows);
+  };
   if (!group.keys.empty()) {
     const auto& key = group.keys.front();
-    return key.ast->kind == ExprKind::Column && (key.type == Type::Int32 || key.type == Type::Int64);
+    const auto* column = GroupKeyColumn(rel, *key.ast);
+    if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return false;
+    constexpr double kFewKeys = 1.0 / 256;  // For each row. The step of its own was faster with 1 / 100, also for sorted rows.
+    const auto [keys, rows] = count_values(column->physical);
+    return keys && *keys <= rows * kFewKeys;
   }
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto stats = EstimateQueryStats(input, std::span(&value->name, 1));
-  const size_t column = value - fields.begin();
-  return column >= stats.col_ndv.size() || !stats.col_ndv[column] || *stats.col_ndv[column] >= stats.base_rows;
+  const auto [values, rows] = count_values(value->name);
+  return !values || *values >= rows;
 }
 
 // Compare only the keys that can split a group. Give bare columns their input
@@ -3609,7 +3620,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       // GroupBy binds a lone distinct aggregate in two stages. A companion
       // row count selects its native distinct plan. No projection reads the
       // count, so column pruning drops it before execution.
-      if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel.query, genv)) {
+      if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
         gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
       }
       rel.query = GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
