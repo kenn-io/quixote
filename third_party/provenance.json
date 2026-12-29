@@ -865,6 +865,19 @@
     ]
   },
   {
+    "component": "IANA time zone database",
+    "version": "2026f",
+    "source": "https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz",
+    "archive_sha256": "01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d",
+    "generator": "scripts/make_time_zones.py",
+    "copy": "src/time_zones.inc",
+    "sha256": "f94c4c2d775bc92ef23d3082d506d0629367dc6b98a5e311146186ccc94fdd85",
+    "edits": [
+      "Compiled by zic with the whole history of each zone (PACKRATDATA=backzone, PACKRATLIST=zone.tab). Only the offsets from UTC, the times when they change and the yearly rules are kept, without abbreviations."
+    ],
+    "license": "Public domain"
+  },
+  {
     "component": "Apache Arrow ADBC C API header",
     "version": "ADBC API 1.1.0 (apache-arrow-adbc-25)",
     "commit": "1f9f5540dbcb695c540dfcdafeea421c7d94adb1",

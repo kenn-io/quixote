@@ -2,6 +2,7 @@
 #include "expression.h"
 #include "plan_work.h"
 #include "time_format.h"
+#include "time_zone.h"
 #include "regex_engine.h"
 #include "window_frame.h"
 #include "host_aggregate.h"
@@ -163,6 +164,9 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   node.fields.reserve(when_then.size());
   for (auto& e : when_then) AddField(node, {}, std::move(e));
   return Make(std::move(node));
+}
+Expr detail::ExprAccess::AtTimeZone(Expr timestamp, std::string zone) {
+  return Make({Op::AtTimeZone, std::move(zone), 0, Type::TimestampUs(), timestamp.node_});
 }
 Expr detail::ExprAccess::LastDay(Expr date) { return Make({Op::LastDay, {}, 0, Type::Date32, date.node_}); }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
@@ -1653,6 +1657,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (!type.is_date() && type.id() != TypeId::Timestamp && !type.is_time())
           throw EngineError(ErrorCode::Type, "epoch requires Date32, Date64, Timestamp or Time");
         break;
+      case Op::AtTimeZone:
+        name = "timezone";
+        if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, "a time zone requires Timestamp");
+        result->time_zone = TimeZone::Find(node.name);
+        if (!result->time_zone) throw EngineError(ErrorCode::Invalid, "unknown time zone '" + node.name + "'");
+        result->type = Type::Timestamp(type.unit(), type.timezone().empty() ? "UTC" : "");
+        break;
       case Op::DateAddInterval: {
         name = "date_add_interval";
         if (!type.is_date() && type.id() != TypeId::Timestamp)
@@ -1802,7 +1813,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
-        node.op == Op::Strptime)
+        node.op == Op::Strptime || node.op == Op::AtTimeZone)
       arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {

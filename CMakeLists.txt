@@ -91,7 +91,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
-  src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -1421,6 +1421,11 @@ if(BUILD_TESTING)
   target_link_libraries(expression_blocks_test PRIVATE Quixote::core)
   add_test(NAME expression_blocks COMMAND expression_blocks_test)
   set_tests_properties(expression_blocks PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 2)
+  add_executable(time_zone_test tests/native/time_zone_test.cc)
+  target_include_directories(time_zone_test PRIVATE src tests/support)
+  target_link_libraries(time_zone_test PRIVATE Quixote::core)
+  add_test(NAME time_zone COMMAND time_zone_test)
+  set_tests_properties(time_zone PROPERTIES LABELS core)
   add_executable(text_blocks_test tests/native/text_blocks_test.cc)
   target_include_directories(text_blocks_test PRIVATE src tests/support)
   target_link_libraries(text_blocks_test PRIVATE Quixote::core)
