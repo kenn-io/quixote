@@ -879,8 +879,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, double probe_rows) {
         if (!keys || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
         const double places = keys->second - keys->first + 1.0;
-        // With as many rows as places, no key is likely to be there twice. The rest is what the join asks.
-        const bool array = kept.base_rows >= 0.9 * places &&
+        // With as many rows as places, hardly any key is there twice. The rest is what the join asks.
+        const bool array = kept.base_rows >= 0.9 * places && kept.base_rows <= 1.1 * places &&
                            (places <= 2.0 * kept.rows || 4.0 * places <= std::min(probe_rows, kMaxArrayBytes));
         return array ? kArrayBuildCost : kBuildCost;
       };

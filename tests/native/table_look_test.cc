@@ -86,6 +86,8 @@ void ConsecutiveKeys(const std::shared_ptr<Runtime>& runtime) {
   MakeTables(session);
   Check(session, {{.sql = "SELECT sum(till) AS n FROM sales, receipts WHERE sales.receipt = receipts.receipt AND price < 38", .built = std::vector<uint64_t>{20000}},
                   {.sql = "SELECT sum(till) AS n FROM sales, receipts WHERE sales.receipt = receipts.receipt AND price < 5", .built = std::vector<uint64_t>{1000}},
+                  // Each item is in 20 sales, which have to form a list for it.
+                  {.sql = "SELECT sum(size) AS n FROM sales, items WHERE sales.item = items.item AND receipt < 700", .built = std::vector<uint64_t>{1000}},
                   {.sql = "SELECT sum(till) AS n FROM sales, far_receipts AS r WHERE sales.receipt * 100003 = r.receipt AND price < 38", .built = std::vector<uint64_t>{7600}}});
 }
 
