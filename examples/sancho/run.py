@@ -4,7 +4,9 @@ from pathlib import Path
 
 import quixote as qe
 
-TYPES = {"string": "text", "timestamp[ns, tz=UTC]": "instant", "double": "float", "int64": "int", "bool": "bool"}
+TYPES = {"string": "text", "timestamp[ns, tz=UTC]": "instant", "double": "float", "int64": "int", "bool": "bool", "date32[day]": "date",
+         "time64[ns]": "time_of_day"}
+WORDS = {"None": "missing", "True": "true", "False": "false"}
 
 
 def run(program: str) -> str:
@@ -12,9 +14,9 @@ def run(program: str) -> str:
     with qe.Session() as session:
         session.execute(Path(__file__).with_name("tables.sql").read_text())
         table = session.sancho(program).to_arrow()
-    rows = [table.column_names, [TYPES[str(field.type)] + "?" * field.nullable for field in table.schema]]
+    rows = [table.column_names, [TYPES.get(str(field.type), str(field.type).replace("decimal128", "decimal")) + "?" * field.nullable for field in table.schema]]
     for row in table.to_pylist():
-        rows.append(["missing" if value is None else str(value).removesuffix("+00:00") for value in row.values()])
+        rows.append([WORDS.get(str(value), str(value).removesuffix("+00:00")) for value in row.values()])
     widths = [max(map(len, column)) for column in zip(*rows)]
     return "\n".join("  ".join(map(str.ljust, row, widths)).rstrip() for row in rows)
 

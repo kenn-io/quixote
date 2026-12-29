@@ -1,0 +1,8 @@
+sym   size  share
+text  int   float?
+AAPL  100   0.133
+AAPL  300   0.4
+AAPL  200   0.267
+AAPL  150   0.2
+MSFT  50    0.167
+MSFT  250   0.833

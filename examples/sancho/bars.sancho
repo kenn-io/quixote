@@ -1,0 +1,13 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table bars: each group of trades by sym, start = floor(ts, 5 min)
+  open   = first(price)
+  high   = max(price)
+  low    = min(price)
+  close  = last(price)
+  volume = sum(size)
+  vwap   = round(sum(price * size) / volume, 2)

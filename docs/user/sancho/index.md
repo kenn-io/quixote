@@ -7,8 +7,7 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 
 # Sancho
 
-**Experimental.** The language and its calls can still change in every release,
-and today only a [first part of it](#what-works-today) runs.
+**Experimental.** The language and its calls can still change in every release.
 
 !!! note "Not in the latest release yet"
 
@@ -80,9 +79,9 @@ that values can be missing. Sancho finds that out before it reads any data.
 ### Build a table on a table
 
 A table can use every table above it. The last one is the result. The marked
-lines ask which symbol paid the most:
+lines ask what this cost for each symbol:
 
-```sancho hl_lines="17-21"
+```sancho hl_lines="18-22"
 --8<-- "examples/sancho/costs.sancho"
 ```
 
@@ -91,30 +90,82 @@ lines ask which symbol paid the most:
 ```
 
 `count()` counts the rows of a group, and `count(over)` those in which `over` is not
-missing.
+missing. `sum` and `mean` leave out what is missing. `paid` multiplies by the size, so a
+trade of 300 shares counts three times as much as one of 100.
+
+### Make bars
+
+A group can also go by a calculated value. `floor(ts, 5 min)` is the beginning of the five
+minutes in which a trade happened:
+
+```sancho
+--8<-- "examples/sancho/bars.sancho"
+```
+
+```text
+--8<-- "examples/sancho/bars.txt"
+```
+
+`first` and `last` go by the time of the trades. A name from a line above can be used
+further down, as `volume` is for `vwap`. Five minutes without a trade have no bar.
+
+### Look along the rows
+
+Each trade can look back at those before it in its own series:
+
+```sancho
+--8<-- "examples/sancho/windows.sancho"
+```
+
+```text
+--8<-- "examples/sancho/windows.txt"
+```
+
+- **`prior(price)`** is the price of the trade before, and missing for the first one.
+- **`last 2 rows of price`** are this trade and the one before it. If there are not yet two,
+  the mean is missing, so that nobody takes a mean of one value for a mean of two. Write
+  `last up to 2 rows of price` to take what is there.
+- **`history of price`** goes from the first trade to this one.
+- **`last 5 min of size`** goes by time. The trade at 14:35:20 leaves out the one at 14:30:10.
+
+### Choose rows, and ask for values that can be missing
+
+```sancho
+--8<-- "examples/sancho/conditions.sancho"
+```
+
+```text
+--8<-- "examples/sancho/conditions.txt"
+```
+
+- **`where`** keeps the rows for which a condition is true, in the header or on a line of
+  its own.
+- **`where quote is present`** drops the trades without a quote. Below that line Sancho knows
+  that there is one, so `side` cannot be missing. Without the question it refuses the `if`: with
+  a missing price, neither "buyer" nor "seller" would be right.
+- **`parameter`** is a value that the caller can replace, by name:
+  `session.sancho(program, params={"least": 200})`.
 
 ## Nothing from the future
 
-Leave out `through ts`, and the program asks for the last quote of the whole day. For
-a trade in the morning that is a quote from the evening, which nobody knew yet:
+A bar has the time at which it begins, but its highest price is known only when it is over.
+This program forgets that:
 
 ```sancho
---8<-- "examples/sancho/future.sancho"
+--8<-- "examples/sancho/early_bar.sancho"
 ```
 
-Sancho refuses this program before it reads a row, and says what to write:
+A trade at 14:31:40 would find the bar of 14:30, which also has the trades of the next three
+minutes. In SQL the same join runs, and the result looks too good. Sancho refuses the program
+before it reads a row, and says what to write:
 
 ```text
---8<-- "examples/sancho/future.txt"
+--8<-- "examples/sancho/early_bar.txt"
 ```
 
-Every message has a line and a column. Most have a second line with the repair.
-
-`through ts` counts a quote that has the very same time as the trade. Write
-`before ts` if you do not want that.
-
-Sancho takes your word for the `time` of an input, and it cannot look into a view in SQL.
-[What to watch there](reference.md#not-supported-yet) is in the reference.
+With `known by ts`, each trade gets the last bar that was over. If you want to know what came
+later, for example to see how good a signal was, mark the column with the word `hindsight`.
+[Time and look-ahead](time.md) explains both.
 
 ## Run a program
 
@@ -130,18 +181,32 @@ In C++, call `session.Sancho(program)`. To pass tables for one call only, use
 `tables={"trades": trades}` in Python, or the second argument in C++. A program only
 reads: it never changes a table, and never opens a file.
 
-## What works today
+### Find mistakes before there are data
 
-- Inputs with columns of the types `bool`, `int`, `float`, `text` and `instant`
+`session.check_sancho(program)` returns the mistake as data, with its place and the repair, or an
+empty list. The tables need no rows, so an editor or an agent can test a program first:
+
+```python
+--8<-- "examples/sancho/check.py"
+```
+
+```text
+--8<-- "examples/sancho/check.txt"
+```
+
+## What it can do
+
 - A row for each row of a table, for each group, or one for the whole table
-- The last row of an input up to the time of the current row
-- `+`, `-` and `*` where one side is a `float`
-- `count`, `min` and `max`
+- [Look into another table](reference.md#look-into-another-table): the last row up to a time, a
+  row by its key, or a total over many rows
+- [Look along the rows](reference.md#look-along-the-rows): the row before, the last 20 rows, the last
+  5 minutes
+- [Days, weeks and months](time.md#days-and-time-zones) of a time zone
+- Conditions, and exact answers about values that can be missing
+- [Functions](functions.md) for numbers, texts and times
+- Sorting, and the first rows of a result
 
-Sums and means, filters, bars of five minutes, windows such as the last 20 rows, lookups
-by key, totals over the rows of another table, and sorting come next. Functions of your
-own, sessions, unions and pairs of rows come later. Until then the message for them ends
-with `is not supported yet`.
+Functions of your own, sessions, unions and pairs of rows come later.
 
-The [reference](reference.md) has every rule on one page, also for an agent that
-writes programs.
+The [reference](reference.md) and the [functions](functions.md) have every rule, also for an agent
+that writes programs.
