@@ -131,6 +131,8 @@ in its own line a name means the column of the source, and below it the new one:
 
 `trades.price` is the column of the source in any case. No name can be defined twice in
 one table. `keep price` together with `price = …` is refused, `keep all` with `price = …` is not.
+The columns of the result stand in the order of the lines. A column with a line of its own stands
+there, and not at the place of `keep all`.
 
 ## Look into another table
 
@@ -189,8 +191,8 @@ brackets for another order.
 
 - There are no sums and means yet. Take them from a [view in SQL](#not-supported-yet).
 - `count`, `min` and `max` go over the rows of a group, so they stand only in tables with
-  `each group of` or `one group of`. `x` can be calculated: `max(price * 2)`. It has to read a
-  column of the source, and cannot use a line above in the same table.
+  `each group of` or `one group of`. `x` can be calculated: `max(price * 2)`. It cannot use a
+  line above in the same table.
 - `min` and `max` work for every type. `false` is less than `true`, texts are compared by their
   characters, and `NaN` is the largest number.
 - The type of `min(x)` and `max(x)` has a `?` if `x` has one. In `one group of` it always has
