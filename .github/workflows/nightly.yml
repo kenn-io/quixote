@@ -3,7 +3,7 @@ name: Nightly
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
 # request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock. A job of its own
-# builds with the oldest compiler that the guide names.
+# builds with the oldest compiler that the guide names, and runs several clients with as little memory as a small container.
 on:
   workflow_dispatch:
   schedule:
@@ -126,3 +126,8 @@ jobs:
           uv venv prefix/oldest --managed-python --python 3.14.4
           uv pip install --python prefix/oldest . pyarrow
           uv run --no-project --python prefix/oldest python -I examples/getting_started.py
+      - name: Run several clients with 512 MiB for all
+        run: |
+          # As in a container of this size. If the process takes more, the system kills it, and the step ends with 137.
+          sudo systemd-run --quiet --scope --uid="$(id -u)" -p MemoryMax=512M -p MemorySwapMax=0 \
+            prefix/oldest/bin/python -I tests/qualification/small_container.py 120
