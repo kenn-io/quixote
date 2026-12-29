@@ -158,6 +158,7 @@ std::optional<Batch> RestoredOrder::Merge(QueryState& query, std::span<Run> runs
     advance(*due_);
     due_.reset();
   }
+  if (heap_.empty() || given_ >= wanted_) return {};
   // The heads that rows come from. Those that have ended stay until the rows are copied.
   std::pmr::vector<Batch> batches(resource_.get());
   std::pmr::vector<SortRow> rows(resource_.get());
@@ -195,7 +196,6 @@ std::optional<Batch> RestoredOrder::Merge(QueryState& query, std::span<Run> runs
       break;
     }
   }
-  if (rows.empty()) return {};
   reserve = {};
   return MaterializeRows(budget_, resource_.get(), schema, batches, rows, true);
 }
