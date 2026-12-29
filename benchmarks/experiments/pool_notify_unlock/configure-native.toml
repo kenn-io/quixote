@@ -1,6 +1,0 @@
-[inputs]
-"$repo/benchmarks/experiments/pool_notify_unlock/candidate_thread_pool.cc" = "10796b224bc5dc3e8936bfe2269deaa94d787805d7c0a0b3987737a465d20f38"
-[[build]]
-name = "configure-candidate-pool"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo/benchmarks/experiments/pool_notify_unlock", "-B", "$work/pool-notify-native", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -g0 -DNDEBUG", "-DCMAKE_CXX_COMPILER=$cxx", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache;max_size=8GiB;compiler_check=content", "-DCMAKE_EXE_LINKER_FLAGS=$strip_flags", "-DQUIXOTE_REPO=$repo", "-DQUIXOTE_SOURCE=$source", "-DQUIXOTE_ARCHIVES=$work/native", "-DQUIXOTE_POOL_SOURCE=$repo/benchmarks/experiments/pool_notify_unlock/candidate_thread_pool.cc", "-DTBB_DIR=$sdk/lib/cmake/TBB", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]

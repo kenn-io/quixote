@@ -1,8 +1,0 @@
---- a/src/parquet/scan.cc
-+++ b/src/parquet/scan.cc
-@@ -198 +198 @@
--    bool pending = false, blocked = false;
-+    bool pending = false, blocked = complete_ranges_;
-@@ -201 +201 @@
--      if (available_bytes) {
-+      if (!complete_ranges_ && available_bytes) {

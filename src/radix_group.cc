@@ -362,12 +362,10 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     return true;
   }
   auto& state = *local_ctx.state;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (w.flush_pos == 0) {
     state.MaterializeDistinct();
     state.ExpandOrderedSums();
   }
-#endif
   // Hash and encode one range of the groups a call, so that the hashing is
   // within the call's limit as well as the encoding.
   const size_t n = state.size();
@@ -1203,7 +1201,18 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       }
       if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
       auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-      std::memcpy(dst, rows_base + r * stride, stride);
+      // The header alone takes at least eight bytes. A fixed-size copy
+      // at each end covers a short row, possibly writing the middle twice.
+      const auto* src = rows_base + r * stride;
+      if (stride <= 16) {
+        std::memcpy(dst, src, 8);
+        std::memcpy(dst + stride - 8, src + stride - 8, 8);
+      } else if (stride <= 32) {
+        std::memcpy(dst, src, 16);
+        std::memcpy(dst + stride - 16, src + stride - 16, 16);
+      } else {
+        std::memcpy(dst, src, stride);
+      }
       // Store the start of every field, including NULL. The next offset
       // also terminates the first key, whose slot holds its hash.
       for (size_t ts = 0; ts < text_count; ++ts) {
@@ -1283,7 +1292,6 @@ size_t RadixGroupState::PendingBytes() const {
   return bytes;
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // Single-text-key partitions intern each non-null key exactly once. The
 // first NULL leaves a gap in pool order. Both staged rows and worker
 // partials reach this method in the order their keys were interned.
@@ -1299,14 +1307,11 @@ uint32_t GroupState::MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid
   if (decimal_count_) decimal_sums_.resize(CheckedSize(keys_.size(), decimal_count_));
   return id;
 }
-#endif
 
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
   if (!targets_[p].state) targets_[p].Init(table_resource_, plan_);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text) return;
-#endif
   if (!part.swiss) {
     part.swiss.emplace(table_resource_);
     part.temp.emplace(table_resource_, 8 * SwissTable::kMiniBatchLength);
@@ -1316,14 +1321,12 @@ void RadixGroupState::EnsurePartitionInitialized(size_t p) {
 void RadixGroupState::MergePartitionPartials(size_t p, const Batch& batch) {
   auto& part = partitions_[p];
   auto& state = *targets_[p].state;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
     // Decode single-text-key handover records directly into the partition's
     // string pool and accumulators without building a temporary GroupState.
     state.MergePartialsTextKey(batch, part.null_group);
     return;
   }
-#endif
   state.MergePartialsWithSwiss(batch, *part.swiss, *part.temp);
 }
 
@@ -1408,22 +1411,16 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     } else {
       each([&](size_t, const std::byte* from) -> int64_t {
         const std::string_view bytes(reinterpret_cast<const char*>(from), sizeof(Int128));
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         return state.InternKey(bytes);
-#else
-        return state.strings.Intern(bytes);
-#endif
       });
     }
   }
 
   const size_t known = state.size();
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (!part.swiss) {
     for (size_t r = 0; r < n; ++r)
       gids[r] = state.MapTextKey(part.null_group, kbuf[r], vbuf[r]);
   } else
-#endif
   {
     state.MapKeysWithSwiss(*part.swiss, *part.temp, kbuf, vbuf, hbuf, gids);
   }
@@ -1803,7 +1800,6 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
 }
 
 bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   auto& part = partitions_[p];
   auto& target = targets_[p];
   if (!target.state || !target.state->size()) return true;
@@ -1833,7 +1829,6 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
     target.state->DropLookup();
   }
   part.counts.reset();
-#endif
   return true;
 }
 

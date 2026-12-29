@@ -286,7 +286,7 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const std::map<std::string, Query> tables;
   const std::vector<BoundParam> params;
   const detail::ActiveStatement active(session);
-  StatementState statement(active);
+  StatementState statement(active, 0);
   PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
   st.catalog.aggregates = nullptr;

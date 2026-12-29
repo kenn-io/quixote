@@ -1,4 +1,0 @@
-[[check]]
-name = "native-fused-instructions"
-cwd = "$work"
-argv = ["otool", "-tvV", "$native_build/quixote/CMakeFiles/quixote_core.dir/benchmarks/experiments/fused_projection/fused_kernel.cc.o"]

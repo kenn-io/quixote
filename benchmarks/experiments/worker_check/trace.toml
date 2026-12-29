@@ -1,8 +1,0 @@
-[inputs]
-"$check_parent"="$check_parent_sha256"
-[[check]]
-name="parent-zero-wait-futex"
-cwd="$work"
-timeout=120
-argv=["$strace","-f","-k","-e","trace=futex","-o","$output/futex.log","$check_parent","--engine=quixote","--input=memory","--mode=sum","--rows=4096","--iterations=8","--cpu=1","--io=1","--contexts=1","--clients=1","--query-mib=8"]
-stdout_contains='"result_sum":1571840'

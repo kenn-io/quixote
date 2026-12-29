@@ -1,9 +1,0 @@
-[[build]]
-name = "caller-calibration"
-cwd = "$repo"
-argv = ["$cmake", "--build", "$native_build", "--parallel", "2", "--target", "writer_caller_calibration"]
-[[check]]
-name = "caller-counters"
-cwd = "$repo"
-argv = ["taskset", "-c", "4", "$native_build/writer_caller_calibration"]
-stdout_contains = '"calibrated":1'

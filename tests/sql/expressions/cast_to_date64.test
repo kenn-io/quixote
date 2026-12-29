@@ -71,3 +71,42 @@ SELECT s::TIMESTAMP_S::DATE64::BIGINT AS day, TRY_CAST((s + 86400)::TIMESTAMP_S 
 ----
 day int64            next date64
 9223372036828800000  NULL
+
+# Days are added in milliseconds. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT i, t::DATE64 + 1 AS next, t::DATE64 - i AS before, (t::DATE64 + 60)::BIGINT AS ms, t::DATE64 + INTERVAL 1 MONTH AS moment, t::DATE64 - DATE '1970-01-01' AS days, date_trunc('month', t::DATE64) AS month, year(t::DATE64) AS y FROM moments ORDER BY i
+----
+i int32  next date64  before date64  ms int64       moment date64  days int64  month date64  y int64
+0        2024-03-02   2024-03-01     1714435200000  2024-04-01     19783       2024-03-01    2024
+1        1970-01-02   1969-12-31     5184000000     1970-02-01     0           1970-01-01    1970
+2        1970-01-01   1969-12-29     5097600000     1970-01-31     -1          1969-12-01    1969
+3        1969-12-31   1969-12-27     5011200000     1970-01-30     -2          1969-12-01    1969
+4        NULL         NULL           NULL           NULL           NULL        NULL          NULL
+
+statement error Invalid
+SELECT 9223372036828800000::DATE64 + i FROM moments WHERE i = 1
+----
+overflow
+
+# As a key, in an order and in windows. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT d, count(*) AS n, min(i) AS i, max(d) AS most FROM (SELECT i, t::DATE64 AS d FROM moments UNION ALL SELECT 9, '1969-12-31'::DATE64) AS q GROUP BY d ORDER BY d DESC NULLS LAST LIMIT 3
+----
+d date64    n int64  i int64  most date64
+2024-03-01  1        0        2024-03-01
+1970-01-01  1        1        1970-01-01
+1969-12-31  2        2        1969-12-31
+
+# DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT i, lag(d) OVER (ORDER BY i) AS before, max(d) OVER (ORDER BY i DESC) AS most, d IN (DATE '1969-12-31', NULL) AS found, coalesce(d, DATE '2000-01-01') AS some, d > DATE '1970-01-01' AS late FROM (SELECT i, t::DATE64 AS d FROM moments) AS q ORDER BY i
+----
+i int32  before date64  most date64  found boolean  some date64  late boolean
+0        NULL           2024-03-01   NULL           2024-03-01   true
+1        2024-03-01     1970-01-01   NULL           1970-01-01   false
+2        1970-01-01     1969-12-31   true           1969-12-31   false
+3        1969-12-31     1969-12-30   NULL           1969-12-30   false
+4        1969-12-30     NULL         NULL           2000-01-01   NULL
