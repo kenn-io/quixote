@@ -11,6 +11,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 mention is refused, most often with a message that ends with `is not supported yet`
 ([list](#not-supported-yet)). For an introduction, read [Sancho](index.md).
 
+!!! note "Not in the latest release yet"
+
+    Release 0.6.0 has no `session.sancho`. To use Sancho today,
+    [build Quixote from source](../installation.md#python-from-source).
+
 A complete program, and its result on the tables of the introduction:
 
 ```sancho
