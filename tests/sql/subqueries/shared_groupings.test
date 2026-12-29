@@ -56,3 +56,42 @@ statement error Invalid
 WITH s AS (SELECT sum(CAST(g AS BIGINT)) AS n FROM t) SELECT 1 AS n UNION ALL SELECT n FROM s UNION ALL SELECT n + 1 FROM s
 ----
 cannot be converted to int64
+
+# An arm that is not needed cannot fail the query with a column that only it reads. DuckDB computes the column.
+skipif duckdb
+query
+WITH s AS (SELECT count(*) AS n, max(9000000000000000000 * id) AS m FROM t) SELECT n FROM s UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+6
+
+# The first arm reads all groups. DuckDB computes the column here too.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(9000000000000000000 * id) AS m FROM t GROUP BY g) SELECT max(n) AS n FROM s UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+2
+
+# It sorts them. DuckDB computes the column here too.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(9000000000000000000 * id) AS m FROM t GROUP BY g) (SELECT n FROM s ORDER BY n, g LIMIT 1) UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+1
+
+statement error Invalid
+WITH s AS (SELECT count(*) AS n, max(9000000000000000000 * id) AS m FROM t) SELECT n FROM s UNION ALL SELECT m FROM s
+----
+integer overflow
+
+# The rows that a list in a group becomes are not kept.
+answers with 96 KiB
+query
+WITH u AS (SELECT unnest(range(n * 100000)) AS x FROM (SELECT count(*) AS n FROM t) AS s) SELECT count(*) AS n FROM u UNION ALL SELECT max(x) FROM u UNION ALL SELECT sum(x)::BIGINT FROM u ORDER BY n
+----
+n int64
+599999
+600000
+179999700000
