@@ -256,9 +256,15 @@ ends the program, **if the result needs the value**. So these cause no error:
 - the branch of an `if` that is not taken, the right side of an `and` that is settled, and the second value of an
   `otherwise` that is not needed.
 
-Some values decide about other rows, and count for every row: the condition of a `having`, the values of `sort by`,
-and all that a window goes along. So `prior(x * y, 7)` is an error if `x * y` does not fit in any row of the table,
-also in its last 7, and also in a branch of an `if` that is not taken.
+Some values are computed for every row, whether this row needs them or not, because they are about other rows, too:
+
+- the condition of a `having`, and the values of `sort by`;
+- **all that a window goes along**, also if the window is still too short. So `prior(x * y, 7)` is an error if `x * y` does not
+  fit in one row of the table, even in one of the last 7;
+- **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So `sum(x) if count() > 1 else 0` is
+  an error if the sum of any group does not fit.
+
+But if nobody reads the column at all, none of this counts.
 
 If there are several errors, it is open which one is reported. If a row causes an error in one `where` and is dropped
 by a later one, it is open whether the program ends.
