@@ -435,6 +435,36 @@ struct GroupSpill {
     WriteParts(query, budget, files, context, std::move(parts));
   }
 
+  // The same for several frames, last first, so that the parts of a partition become one frame. False if there is no memory
+  // for that; then nothing has happened.
+  bool WriteTogether(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
+                     std::pmr::vector<Batch>& from, unsigned level, BudgetResource* resource) {
+    std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
+    try {
+      std::pmr::vector<GroupState::Buckets> buckets(resource);
+      for (const auto& frame : from) {
+        buckets.emplace_back(files.size());
+        GroupState::PartitionPartials(frame, level, buckets.back());
+      }
+      std::pmr::vector<std::pair<const Column*, uint32_t>> rows(resource);
+      for (size_t p = 0; p < files.size(); ++p) {
+        rows.clear();
+        for (size_t f = from.size(); f-- > 0;)
+          for (const auto row : buckets[f][p]) rows.emplace_back(&Columns(from[f])[0], row);
+        if (rows.empty()) continue;
+        const auto column = MakeStrings(budget, rows.size(), frame_schema.fields[0].type.offset_width(),
+                                        [&](size_t i) { return StringAt(*rows[i].first, rows[i].second); });
+        parts.emplace_back(p, MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1}));
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+    from.clear();
+    WriteParts(query, budget, files, 0, std::move(parts));
+    return true;
+  }
+
   void WriteParts(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
                   size_t context, std::pmr::vector<std::pair<size_t, Batch>> parts) {
     query.StartIO(context, [this, &files, budget, context, parts = std::move(parts)] {
@@ -1491,7 +1521,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!reduced) {
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
                                          output_->filter_op);
-        if (!plan_->predicates.empty()) selection = selected;
+        // Without a list for a batch that keeps every row, the loops over its values are quicker.
+        if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
       }
     }
     if (output_->op) {
@@ -3333,6 +3364,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return state.limit > used ? state.limit - used : 0;
   }
 
+  // What to read at once of a partition that is split. There is no table then, so there is room for many frames, which make a
+  // few larger ones for each new partition.
+  uint64_t SplitReadBytes() const { return std::clamp<uint64_t>(GroupHeadroom() / 8, 1, 4 << 20); }
+
   bool DistinctMemoryPressure() const {
     const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
@@ -3493,19 +3528,28 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // How many keys a batch from the arrays may get, except that a step of 512 words is always allowed. With more, a small
-  // result would give fewer batches than there are threads. All contexts together take an eighth of the free memory for it.
+  // How many keys a batch from the arrays may get, except that a step of DenseStep() words is always allowed. With more,
+  // a small result would give fewer batches than there are threads. All contexts together take an eighth of the free
+  // memory for it.
+  static constexpr size_t kDenseBatchRows = 16384;
   size_t DenseBatchRows(size_t publishers) const {
     constexpr size_t kRowBytes = sizeof(int64_t) + sizeof(uint64_t);  // a key and its count
-    return std::min<uint64_t>(16384, GroupHeadroom() / (publishers * 8 * kRowBytes));
+    return std::min<uint64_t>(kDenseBatchRows, GroupHeadroom() / (publishers * 8 * kRowBytes));
   }
 
-  // Takes the words of the next batch: half a block if it has too many keys, or else as many blocks as fit.
+  // The words of the smallest batch, which can all be full. Where so many keys would take too much of the free memory,
+  // the batches get smaller: the arrays leave little to the next stage as it is.
+  static size_t DenseStep(size_t most) {
+    constexpr size_t kStep = GroupState::kDenseBlockWords / 2;
+    return most == kDenseBatchRows ? kStep : std::clamp<size_t>(most / 64, 1, kStep);
+  }
+
+  // Takes the words of the next batch: a step of a block if it has too many keys, or else as many blocks as fit.
   GroupSlice TakeDenseSlice() {
-    const auto most = DenseBatchRows(locals_.size());
+    const auto most = DenseBatchRows(locals_.size()), step = DenseStep(most);
     auto slice = group_slices_.back();
-    if (slice.dense_rows > most && slice.end - slice.begin == GroupState::kDenseBlockWords) {
-      slice.end = group_slices_.back().begin += GroupState::kDenseBlockWords / 2;
+    if (slice.dense_rows > most && slice.end - slice.begin > step) {
+      slice.end = group_slices_.back().begin += step;
       return slice;
     }
     group_slices_.pop_back();
@@ -4423,11 +4467,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       spill.phase = Phase::DistinctConsume;
       ProfileScope read(output_->op, "GroupBy.Spill");
-      query.StartIO(0, [&spill, d, budget = budget_] {
+      query.StartIO(0, [&spill, d, bytes = spill.splitting ? SplitReadBytes() : 0, budget = budget_] {
         // Keep the file through reduction. A set can fit even when the
         // running totals of its groups need another split.
         const auto& file = spill.distinct_runs[d].back().file;
-        spill.distinct_frame = spill.reader.Next(*file, spill.frame_schema, budget);
+        if (bytes) {
+          spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
+          std::ranges::reverse(spill.frames);
+        } else {
+          spill.distinct_frame = spill.reader.Next(*file, spill.frame_schema, budget);
+        }
       });
       return InvokeResult::Ready;
     }
@@ -4437,6 +4486,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       auto& runs = spill.distinct_runs[d];
       const unsigned level = runs.back().level;
       auto frame = std::exchange(spill.distinct_frame, std::nullopt);
+      if (spill.splitting && spill.frames.size() > 1) {
+        ProfileScope split_frames(output_->op, "GroupBy.Spill");
+        if (spill.WriteTogether(query, budget_, spill.distinct_files[d], spill.frames, level, resource_.get())) {
+          spill.phase = Phase::DistinctRead;
+          return InvokeResult::Ready;
+        }
+      }
+      if (!spill.frames.empty()) {
+        frame = std::move(spill.frames.back());
+        spill.frames.pop_back();
+      }
       if (spill.splitting) {
         if (frame) {
           ProfileScope split_frame(output_->op, "GroupBy.Spill");
@@ -4447,7 +4507,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           GroupSpill::PushTo(spill.distinct_files[d], runs, level + 1);
           spill.splitting = false;
         }
-        spill.phase = Phase::DistinctRead;
+        if (spill.frames.empty()) spill.phase = Phase::DistinctRead;
         return InvokeResult::Ready;
       }
 
@@ -4593,9 +4653,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!group.state && !spill.splitting) group.Init(&spill.memory, plan);
       spill.phase = Phase::Consume;
       ProfileScope read(output_->op, "GroupBy.Spill");
-      query.StartIO(0, [&spill, budget = budget_] {
+      const auto bytes = spill.splitting ? SplitReadBytes() : spill.one_frame ? 0 : spill.read_bytes;
+      query.StartIO(0, [&spill, bytes, budget = budget_] {
         auto& file = spill.runs.back().file;
-        spill.reader.Next(*file, spill.frame_schema, budget, spill.one_frame ? 0 : spill.read_bytes, spill.frames);
+        spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
         if (spill.frames.empty()) file.reset();
         std::ranges::reverse(spill.frames);
       });
@@ -4604,6 +4665,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
     if (spill.phase == Phase::Consume) {
       const unsigned level = spill.runs.back().level;
+      if (spill.splitting && spill.frames.size() > 1) {
+        ProfileScope split_frames(output_->op, "GroupBy.Spill");
+        if (spill.WriteTogether(query, budget_, spill.partitions, spill.frames, level, resource_.get())) {
+          spill.phase = Phase::Read;
+          return InvokeResult::Ready;
+        }
+      }
       if (!spill.frames.empty()) {
         std::optional<Batch> frame(spill.frames.back());
         spill.frames.pop_back();
@@ -4613,13 +4681,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           ProfileScope split_frame(output_->op, "GroupBy.Spill");
           spill.Write(query, budget_, spill.partitions, frame, level, resource_.get());
         } else {
-          bool split;
+          bool split, short_alone = false;
           const bool can_split = group.state->size() || frame->num_rows() > 1;
           try {
             ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
             group.state->MergePartials(*frame);
             if (output_->op) merge.rows = frame->num_rows();
             split = GroupMemoryPressure(*group.state) && group.state->size() > 1;
+            if (split && read_ahead) {
+              frame.reset();
+              spill.frames.clear();
+              short_alone = GroupMemoryPressure(*group.state);
+            }
           } catch (const EngineError& error) {
             // An oversized row can exhaust the budget before the pressure
             // check. A single row in an empty table cannot be split further.
@@ -4632,12 +4705,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             // Replay the parent from its first frame, one frame per read. This
             // avoids serializing the growing merge table while memory is
             // tight. A merge that ran short beside frames read ahead is first
-            // tried again without them; only that replay splits the partition.
+            // tried again without them, unless it is short without them too.
             group.Reset();
             spill.reader = SpillReader{};
             spill.frames.clear();
             spill.one_frame = true;
-            spill.splitting = !read_ahead;
+            spill.splitting = !read_ahead || short_alone;
           }
         }
         if (spill.frames.empty()) spill.phase = Phase::Read;
@@ -4752,10 +4825,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       end = target.DistinctWords();
       // As in TakeDenseSlice, but nobody has counted the keys before.
       const auto last = std::min(end, group_output_ + GroupState::kDenseStepWords);
-      const auto most = DenseBatchRows(1);
+      const auto most = DenseBatchRows(1), step = DenseStep(most);
       size_t words = 0, rows = 0;
       while (group_output_ + words < last) {
-        const auto more = std::min<size_t>(512, last - group_output_ - words);
+        const auto more = std::min(step, last - group_output_ - words);
         const auto keys = target.DistinctRows(group_output_ + words, more);
         if (words && rows + keys > most) break;
         words += more;

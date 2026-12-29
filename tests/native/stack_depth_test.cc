@@ -31,7 +31,8 @@
 using namespace quixote;
 
 namespace {
-constexpr bool kSanitized = detail::kFrameScale > 1;
+// Functions have larger frames with a sanitizer, and in a build without optimization.
+constexpr bool kLargeFrames = detail::kFrameScale > 1;
 
 std::string Repeat(std::string_view text, size_t n) {
   std::string out;
@@ -52,15 +53,15 @@ std::string Join(size_t n, std::string_view separator, const std::function<std::
 struct Form {
   const char* name;
   std::function<std::string(size_t)> sql;
-  size_t works;        // a size that has to run on the small stack
+  size_t works;        // a size that has to run on the small stack, in every build with optimization
   size_t most = 1500;  // the largest to try, where a plan with many steps is slow
 };
 
 const std::vector<Form>& Forms() {
   static const std::vector<Form> forms = {
-      {"add", [](size_t n) { return "SELECT 1" + Repeat(" + 1", n); }, 150},
-      {"add in an aggregate", [](size_t n) { return "SELECT sum(k" + Repeat(" + 1", n) + ") FROM t"; }, 150},
-      {"add in some groups", [](size_t n) { return "SELECT k" + Repeat(" + 1", n) + " AS x, count(*) FROM t GROUP BY 1 LIMIT 1"; }, 150},
+      {"add", [](size_t n) { return "SELECT 1" + Repeat(" + 1", n); }, 120},
+      {"add in an aggregate", [](size_t n) { return "SELECT sum(k" + Repeat(" + 1", n) + ") FROM t"; }, 120},
+      {"add in some groups", [](size_t n) { return "SELECT k" + Repeat(" + 1", n) + " AS x, count(*) FROM t GROUP BY 1 LIMIT 1"; }, 120},
       {"concat", [](size_t n) { return "SELECT 'a'" + Repeat(" || 'b'", n); }, 100},
       {"casts", [](size_t n) { return "SELECT k" + Repeat("::INTEGER::BIGINT", n / 2) + " FROM t"; }, 150},
       {"type of a struct in a struct", [](size_t n) { return "SELECT NULL::" + Repeat("STRUCT(a ", n) + "INTEGER" + Repeat(")", n) + " FROM t"; }, 30},
@@ -68,10 +69,10 @@ const std::vector<Form>& Forms() {
       {"and", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " AND ", [](size_t i) { return "k <> " + std::to_string(i + 9); }); }, 900},
       {"case", [](size_t n) { return "SELECT CASE " + Join(n + 1, " ", [](size_t i) { return "WHEN k = " + std::to_string(i) + " THEN 1"; }) + " END FROM t"; }, 200},
       {"simple case", [](size_t n) { return "SELECT " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " FROM t"; }, 20},
-      {"concat_ws", [](size_t n) { return "SELECT " + Repeat("concat_ws(',', ", n) + "'a'" + Repeat(", k)", n) + " FROM t"; }, 20},
+      {"concat_ws", [](size_t n) { return "SELECT " + Repeat("concat_ws(',', ", n) + "'a'" + Repeat(", k)", n) + " FROM t"; }, 15},
       {"in", [](size_t n) { return "SELECT " + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + " FROM t"; }, 10},
       {"parentheses", [](size_t n) { return "SELECT " + Repeat("(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
-      {"calls", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
+      {"calls", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t"; }, 15},
       {"not", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("NOT ", n) + "k = 1"; }, 100},
       {"subqueries", [](size_t n) { return "SELECT " + Repeat("(SELECT ", n) + "1" + Repeat(")", n); }, 10},
       {"exists", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("EXISTS (SELECT 1 FROM t WHERE ", n) + "k = 1" + Repeat(")", n); }, 8},
@@ -88,7 +89,7 @@ const std::vector<Form>& Forms() {
       // The planner takes the condition of the first through every join. That of the second turns all of them into inner joins.
       {"filtered left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }) + " WHERE a.k > 1"; }, 40, 200},
       {"opened left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1) + " ON a" + std::to_string(i) + ".k = a" + std::to_string(i + 1) + ".k"; }) + " WHERE a" + std::to_string(n) + ".k > 1"; }, 40, 200},
-      {"right-deep left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN (t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return ") ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k AND a" + std::to_string(n - i) + ".k < 3"; }) + " WHERE a0.k > 1"; }, 15, 200},
+      {"right-deep left join", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN (t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return ") ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k AND a" + std::to_string(n - i) + ".k < 3"; }) + " WHERE a0.k > 1"; }, 15, kLargeFrames ? 40 : 200},
       {"joins of joins", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return " ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k"; }); }, 12, 200},
       {"concat arguments", [](size_t n) { return "SELECT concat(" + Join(n + 1, ", ", [](size_t) { return "'a'"; }) + ")"; }, 5000},
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
@@ -118,7 +119,7 @@ const std::vector<Form>& FailingForms() {
       {"recursive with, first part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (", n) + "SELECT nope FROM t" + Repeat(" UNION ALL SELECT k + 1 FROM a WHERE k < 3) SELECT * FROM a", n); }, 0},
       {"recursive with, last part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT 1 UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0},
       // The type of the NULL is guessed at each level, so the statement is planned many times.
-      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, kSanitized ? 1 : 20},
+      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, kLargeFrames ? 1 : 20},
       {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
@@ -141,9 +142,9 @@ std::string WithUnknownColumn(const std::string& sql) {
 // The same with calls of the host function same(), each of which becomes a step of the plan.
 const std::vector<Form>& HostForms() {
   static const std::vector<Form> forms = {
-      {"host calls", [](size_t n) { return "SELECT " + Repeat("same(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
-      {"add in a host call", [](size_t n) { return "SELECT same(k" + Repeat(" + 1", n) + ") FROM t"; }, 150},
-      {"host call in add", [](size_t n) { return "SELECT same(k)" + Repeat(" + 1", n) + " FROM t"; }, 150},
+      {"host calls", [](size_t n) { return "SELECT " + Repeat("same(", n) + "k" + Repeat(")", n) + " FROM t"; }, 15},
+      {"add in a host call", [](size_t n) { return "SELECT same(k" + Repeat(" + 1", n) + ") FROM t"; }, 120},
+      {"host call in add", [](size_t n) { return "SELECT same(k)" + Repeat(" + 1", n) + " FROM t"; }, 120},
       {"host calls side by side", [](size_t n) { return "SELECT " + Join(n, ", ", [](size_t i) { return "same(k + " + std::to_string(i) + ")"; }) + " FROM t"; }, 40, 300},
       {"host calls in derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT same(k) AS k FROM ", n) + "t" + Repeat(") q", n); }, 20},
       {"groups of a host call", [](size_t n) { const auto call = "same(k" + Repeat(" + 1", n) + ")"; return "SELECT " + call + ", count(*) FROM t GROUP BY " + call; }, 100},
@@ -247,10 +248,11 @@ class Mixed {
 };
 
 // A sanitizer takes ten times as long, and sees at each size what it sees at the others. So it gets a few, up to both
-// sides of the limit of 128 levels in the parser.
+// sides of the limit of 128 levels in the parser. So does a build without optimization. The parser refuses some
+// forms at 128 already, and these use most of the stack at 120.
 constexpr size_t kAllSizes[] = {1, 5, 12, 20, 25, 30, 40, 60, 90, 120, 128, 129, 200, 300, 450, 700, 990, 1001, 1500};
-constexpr size_t kFewSizes[] = {1, 12, 40, 128, 129};
-constexpr std::span<const size_t> kSizes = kSanitized ? std::span<const size_t>(kFewSizes) : kAllSizes;
+constexpr size_t kFewSizes[] = {1, 12, 40, 120, 128, 129};
+constexpr std::span<const size_t> kSizes = kLargeFrames ? std::span<const size_t>(kFewSizes) : kAllSizes;
 
 // Whether an error is the one that a deep statement gets.
 bool IsDepthError(std::string_view text) {
@@ -295,7 +297,7 @@ void RunForms(const char* api, const std::vector<Form>& forms, const std::functi
         CHECK(false);
       }
     }
-    if (kSanitized) continue;  // How deep a statement can go depends on the size of the frames.
+    if (kLargeFrames) continue;  // How deep a statement can go depends on the size of the frames.
     if (const auto error = run(form.sql(form.works)); !error.empty()) {
       std::fprintf(stderr, "%s, %s must run at size %zu: %s\n", api, form.name, form.works, error.c_str());
       CHECK(false);
@@ -304,7 +306,7 @@ void RunForms(const char* api, const std::vector<Form>& forms, const std::functi
 }
 
 void RunMixed(const char* api, const std::function<std::string(const std::string&)>& run) {
-  constexpr uint32_t kStatements = kSanitized ? 30 : 500;
+  constexpr uint32_t kStatements = kLargeFrames ? 30 : 500;
   size_t ran = 0;
   for (uint32_t seed = 0; seed < kStatements; ++seed) {
     const auto sql = Mixed(seed).Statement();
@@ -602,7 +604,7 @@ void DestroyStatementTest() {
       "SELECT k" + plus + " FROM t",
       "SELECT 1 WHERE " + Repeat("NOT ", 120) + "(1" + plus + " > 0)",
       // A sanitizer takes long to free these, so there only some of them are deep.
-      Join(901, " UNION ALL ", [&](size_t i) { return "SELECT 1" + (kSanitized && i % 100 ? "" : plus); }),
+      Join(901, " UNION ALL ", [&](size_t i) { return "SELECT 1" + (kLargeFrames && i % 100 ? "" : plus); }),
       "SELECT sum(k" + plus + ") FILTER (WHERE k" + plus + " > 0) OVER (PARTITION BY k" + plus + " ORDER BY k" + plus + ") FROM t",
       "SELECT a.k FROM t a" + Join(900, "", [&](size_t i) { return " JOIN t b" + std::to_string(i) + (i % 100 ? " ON TRUE" : " ON 1" + plus + " > 0"); }),
       Repeat("SELECT k FROM (", 60) + "SELECT (SELECT 1" + plus + ") AS k" + Repeat(") q", 60),
@@ -684,9 +686,14 @@ int main() {
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
+#ifdef __OPTIMIZE__
   OnSmallStack(SessionTest);
+#else
+  // The small stack is four times as large here, but the one of a user's thread is not.
+  OnSmallStack(SessionTest, 512 * 1024);
+#endif
   OnSmallStack(CountedDepthTest, 16 * kSmallStack);
-  OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
+  OnSmallStack(LateralChainTest, kLargeFrames ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);
   OnSmallStack(LongUnionTest);

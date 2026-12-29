@@ -107,6 +107,9 @@ Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
 - a string parameter: `FROM read_parquet(?)`
+- `binary_as_string => true` after the path, for files that
+  [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
+  `binary_as_string = true` means the same.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -773,9 +776,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
-subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg` and
+`list` with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -947,8 +949,8 @@ all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
-- **Large constants.** An argument of `range` or `generate_series` and the
-  default of `lag` or `lead` are computed while SQL plans the statement. That can
+- **Large constants.** An argument of `range` or `generate_series` and a
+  constant default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million
   characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The

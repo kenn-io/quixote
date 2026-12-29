@@ -1,5 +1,5 @@
-"""Aliases with parameters, in plans, and at the limit on nesting. The answers are in tests/sql_templates/names.py and
-tests/sql/names/aliases.test."""
+"""Aliases with parameters, in plans, and at the limit on nesting, and columns without a name. The answers are in
+tests/sql_templates/names.py and tests/sql/names/aliases.test."""
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -31,6 +31,12 @@ def test_sql_alias_takes_a_parameter():
 def test_sql_where_on_an_alias_is_pushed_down(session):
     aliased = session.sql("SELECT t.k AS a, w FROM t JOIN u ON t.k = u.k WHERE a > 1 AND w > 100").explain()
     assert aliased == session.sql("SELECT t.k AS a, w FROM t JOIN u ON t.k = u.k WHERE t.k > 1 AND w > 100").explain()
+
+
+def test_the_first_row_of_a_subquery_can_have_a_column_without_a_name(session):
+    session.register("days", pa.table({"day": range(400), "": range(1000, 1400), "x": range(400)}))
+    first = "SELECT k, d.* FROM u, LATERAL (SELECT * FROM days WHERE day > u.w ORDER BY day LIMIT 1) d ORDER BY k"
+    assert pa.table(session.sql(first).collect()).to_pydict() == {"k": [1, 2], "day": [101, 201], "": [1101, 1201], "x": [101, 201]}
 
 
 def on_a_large_stack(work):

@@ -24,6 +24,13 @@ reads the footer and exposes those fields in that order. Include fields used by
 filters as well as outputs. Omit `columns` to select every field. Use
 `columns=[]` to count rows without reading value columns.
 
+Some older programs wrote texts without a note in the file that they are text. Such a
+column is a `BLOB`. `qe.scan_parquet(path, binary_as_string=True)` reads each of them as
+text, and so do `read_parquet('path', binary_as_string => true)` in SQL and
+`ParquetScanOptions::binary_as_string` in C++. A query fails if it returns one of these
+texts and it is not valid UTF-8. For a single column, `decode(column)` in SQL gives the
+same text, but more slowly.
+
 Pass a single file, a directory of `.parquet` files, a glob pattern (`*`, `?`,
 `[...]`, `**`), or a nonempty iterable of them to scan several files in order.
 Glob matches and directory entries are sorted by path. Each path can be a string

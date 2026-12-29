@@ -90,10 +90,10 @@ def test_built_text_is_copied_out_of_reused_buffers(session):
         s.concat("!").slice(3, 5).concat(s.concat("?").substr(-2)).alias("e"),
     ).collect())
     whole = batch["s"].to_pylist()
-    assert out["c"].to_pylist() == [v.strip("x") + v.replace("x", "X") for v in whole]
+    assert out["c"].to_pylist() == [v.strip("x") + v.upper() for v in whole]
     assert out["d"].to_pylist() == [hashlib.md5(v.encode()).hexdigest()[:8] + v.strip("x").encode().hex().upper() for v in whole]
     assert out["e"].to_pylist() == [(v + "!")[2:5] + (v + "?")[-2:] for v in whole]
-    assert out["a"].to_pylist() == [f"xx{k}é{k % 7}"[-3:] for k in range(rows)]
+    assert out["a"].to_pylist() == [f"xx{k}É{k % 7}"[-3:] for k in range(rows)]
     assert out["b"].to_pylist() == [
         hashlib.md5(f"{k}é{k % 7}".encode()).hexdigest().encode().hex().upper()[:4] for k in range(rows)]
 

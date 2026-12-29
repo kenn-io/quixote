@@ -109,10 +109,8 @@ def test_every_program_of_the_repository_is_read_whole(program: str, refused: bo
 
 
 def test_the_words_are_those_of_the_parser():
-    header = ROOT / "src/sancho/words.h"
-    if not header.exists():
-        pytest.skip("this branch has no parser for Sancho")
-    lists = dict(re.findall(r"auto (k\w+) = std::to_array<std::string_view>\(\{(.*?)\}\)", header.read_text(encoding="utf-8"), re.DOTALL))
+    header = (ROOT / "src/sancho/words.h").read_text(encoding="utf-8")
+    lists = dict(re.findall(r"auto (k\w+) = std::to_array<std::string_view>\(\{(.*?)\}\)", header, re.DOTALL))
     # The lexer shows whatever stands before a bracket as a function.
     parser = {word for name, words in lists.items() if not name.startswith("kFunctions") for word in re.findall(r'"(\w+)"', words)}
     shown = re.findall(r"(?:word|row|role|time|hindsight|missing|type|length)<([^>]+)>", show(ALL_WORDS))
