@@ -599,8 +599,8 @@ void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
 // that does not fit any more, and each such step stops all other threads that touch new memory at that moment.
 // A grouping can ask for 1 GB in small blocks, and with 192 threads the first one of a process spent more than half
 // of its time in these steps. A larger block that goes back at once enlarges the heap for many blocks in one step.
-// Nobody writes to it, so it uses no memory and no budget counts it. The setting for larger heaps, M_TOP_PAD, is
-// not for a library to change: it holds for the whole process.
+// Nobody writes to it, so its pages take no memory before blocks use them, and the budget counts those blocks. The
+// setting for larger heaps, M_TOP_PAD, is not for a library to change: it holds for the whole process.
 void EnlargeHeapInLargeSteps([[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__GLIBC__)
   constexpr std::size_t kStep = std::size_t{1} << 20;
