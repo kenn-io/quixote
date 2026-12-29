@@ -1724,13 +1724,16 @@ struct BatchPerContext : quixote::detail::ScanPlan {
     const BatchPerContext& input;
     std::vector<uint64_t> positions;
     std::vector<std::vector<quixote::detail::Column>> columns;
-    explicit State(const BatchPerContext& input)
-        : input(input), positions(input.batches.size()), columns(input.batches.size()) {}
+    const std::vector<size_t> outputs;  // the columns to hand out, in this order
+    State(const BatchPerContext& input, std::vector<size_t> outputs)
+        : input(input), positions(input.batches.size()), columns(input.batches.size()), outputs(std::move(outputs)) {}
     std::optional<std::span<const quixote::detail::Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
     quixote::detail::ScanResult Take(std::size_t index, uint64_t rows) {
-      const auto all = quixote::detail::Columns(input.batches[index]);
-      columns[index].assign(all.begin(), all.end());
-      for (auto& column : columns[index]) column.offset += positions[index];
+      columns[index].clear();
+      for (const auto c : outputs) {
+        columns[index].push_back(quixote::detail::Columns(input.batches[index])[c]);
+        columns[index].back().offset += positions[index];
+      }
       const auto first = std::exchange(positions[index], positions[index] + rows);
       return {quixote::detail::ScanStatus::Ready, columns[index], rows, (index << 32) + first};
     }
@@ -1747,10 +1750,10 @@ struct BatchPerContext : quixote::detail::ScanPlan {
     }
   };
   std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
-      const quixote::detail::ScanProjection&, std::size_t contexts,
+      const quixote::detail::ScanProjection& projection, std::size_t contexts,
       std::span<const quixote::detail::ScanKeyFilter>) const override {
     CHECK(contexts == batches.size());
-    return std::make_unique<State>(*this);
+    return std::make_unique<State>(*this, projection.outputs);
   }
 };
 
@@ -1830,7 +1833,8 @@ struct LateKeys : BatchPerContext {
   struct State : BatchPerContext::State {
     const LateKeys& keys;
     std::vector<size_t> calls;
-    explicit State(const LateKeys& input) : BatchPerContext::State(input), keys(input), calls(input.batches.size()) {}
+    State(const LateKeys& input, std::vector<size_t> outputs)
+        : BatchPerContext::State(input, std::move(outputs)), keys(input), calls(input.batches.size()) {}
     quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows,
                                      quixote::detail::ScanWork&) override {
       using namespace quixote::detail;
@@ -1846,10 +1850,10 @@ struct LateKeys : BatchPerContext {
     }
   };
   std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
-      const quixote::detail::ScanProjection&, std::size_t contexts,
+      const quixote::detail::ScanProjection& projection, std::size_t contexts,
       std::span<const quixote::detail::ScanKeyFilter>) const override {
     CHECK(contexts == batches.size());
-    return std::make_unique<State>(*this);
+    return std::make_unique<State>(*this, projection.outputs);
   }
 };
 
