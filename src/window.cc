@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "window.h"
 #include "window_frame.h"
+#include "collected.h"
 #include "nested.h"
 #include "sort.h"
 
@@ -510,7 +511,7 @@ Type TypeOf(const Schema& input, const WindowFunction& function) {
 bool RepeatsText(const Schema& input, const WindowFunction& function) {
   if (!TypeOf(input, function).has_byte_offsets()) return false;
   switch (function.op) {
-    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: return true;
+    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: case Op::FirstKept: return true;
     case Op::Lag: case Op::Lead: return function.ignore_nulls;
     default: return false;
   }
@@ -2321,6 +2322,8 @@ bool HasFlatColumns(const Schema& input, const BoundPlan& plan) {
   return std::ranges::all_of(input.fields, flat) && std::ranges::all_of(plan.schema.fields, flat);
 }
 }  // namespace
+
+bool HasSecondColumn(Op op) { return op == Op::FirstKept || IsPairStatistic(op); }
 
 bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
   switch (function.op) {

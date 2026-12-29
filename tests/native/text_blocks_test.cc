@@ -195,9 +195,17 @@ std::string Join(const Letters& letters, size_t first = 0, size_t count = SIZE_M
   for (size_t i = first; i < letters.size() && i - first < count; ++i) all += letters[i];
   return all;
 }
-std::string Change(std::string text, int (*change)(int)) {  // Of ASCII letters only.
-  for (auto& c : text) if (static_cast<unsigned char>(c) < 128) c = static_cast<char>(change(c));
-  return text;
+// Outside ASCII it knows the letters that this test has.
+std::string Change(const std::string& text, int (*change)(int)) {
+  static const std::map<std::string, std::string> upper{{"\u017f", "S"}, {"\u00e9", "\u00c9"}, {"\u044f", "\u042f"}, {"\u00ff", "\u0178"}},
+      lower{{"\u212a", "k"}, {"\u00c9", "\u00e9"}, {"\u042f", "\u044f"}, {"\u0394", "\u03b4"}};
+  const auto& others = change('a') == 'A' ? upper : lower;
+  std::string all;
+  for (const auto& letter : Split(text)) {
+    const auto other = others.find(letter);
+    all += other != others.end() ? other->second : letter.size() == 1 ? std::string(1, static_cast<char>(change(letter[0]))) : letter;
+  }
+  return all;
 }
 // U+017F matches s, and U+212A matches k. No other character outside ASCII matches an ASCII letter, but some match each other.
 std::string Fold(const std::string& letter) {

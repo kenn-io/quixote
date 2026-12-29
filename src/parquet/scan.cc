@@ -921,10 +921,11 @@ std::vector<Footer> ReadHostFooters(const std::vector<ScanFile>& inputs, const S
 
 struct BoundMetadata {
   BoundMetadata(const File& file, const std::shared_ptr<MemoryLedger>& ledger,
-                const std::optional<std::vector<std::string>>& columns, const Share& share)
-      : data(ReadMetadata(file, columns, ledger, share)) {}
+                const std::optional<std::vector<std::string>>& columns, const Share& share, bool binary_as_string)
+      : data(ReadMetadata(file, columns, ledger, share, binary_as_string)) {}
   BoundMetadata(const std::vector<ScanFile>& inputs, const std::shared_ptr<MemoryLedger>& ledger,
-                std::optional<std::vector<std::string>> columns, const Share& share, const TableColumns* table)
+                std::optional<std::vector<std::string>> columns, const Share& share, const TableColumns* table,
+                bool binary_as_string)
       : data{} {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
     FileQueue queue(inputs);
@@ -947,7 +948,7 @@ struct BoundMetadata {
     std::vector<TableFile> table_files;
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
-    auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files);
+    auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files, binary_as_string);
     parts.reserve(inputs.size());
     if (table) data.schema = table->schema();
     uint64_t ordinal = 0;
@@ -1002,11 +1003,11 @@ constexpr size_t kUnindexedReaders = 8;
 class Plan final : public ScanPlan {
  public:
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
-       const std::optional<std::vector<std::string>>& columns, const Share& share)
-      : Plan(input, std::make_shared<BoundMetadata>(*input, ledger, columns, share)) {}
+       const std::optional<std::vector<std::string>>& columns, const Share& share, bool binary_as_string)
+      : Plan(input, std::make_shared<BoundMetadata>(*input, ledger, columns, share, binary_as_string)) {}
   Plan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
-       std::optional<std::vector<std::string>> columns, const Share& share, const TableColumns* table = nullptr)
-      : bound(std::make_shared<BoundMetadata>(files, ledger, std::move(columns), share, table)),
+       std::optional<std::vector<std::string>> columns, const Share& share, const TableColumns* table, bool binary_as_string)
+      : bound(std::make_shared<BoundMetadata>(files, ledger, std::move(columns), share, table, binary_as_string)),
         metadata(bound->data) {}
   // Over metadata that was read before. A scan of several files has no file here.
   Plan(std::shared_ptr<File> input, std::shared_ptr<const BoundMetadata> bound)
@@ -4160,14 +4161,15 @@ std::shared_ptr<File> OpenFile(const std::string& path) {
   return std::make_shared<LocalFile>(path);
 }
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<MemoryLedger> ledger,
-    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share) {
-  auto plan = std::make_shared<Plan>(std::move(file), std::move(ledger), columns, share);
+    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share, bool binary_as_string) {
+  auto plan = std::make_shared<Plan>(std::move(file), std::move(ledger), columns, share, binary_as_string);
   if (!range_rows) throw EngineError(ErrorCode::Invalid, "Parquet range size must be positive");
   plan->range_rows = range_rows;
   return plan;
 }
 std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
-    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share, const TableColumns* table) {
+    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share, const TableColumns* table,
+    bool binary_as_string) {
   const auto& path = files.front().path;
   const auto& file = files.front().file;
   if (!table && std::ranges::any_of(files, [](const auto& f) { return !f.values.empty(); }))
@@ -4175,8 +4177,8 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shar
   if (!(table && table->by_id()) && std::ranges::any_of(files, [](const auto& f) { return f.field_ids != nullptr; }))
     throw EngineError(ErrorCode::Invalid, "ParquetFile::field_ids needs ParquetColumn::field_ids in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
-  const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table) :
-      std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share);
+  const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, binary_as_string) :
+      std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share, binary_as_string);
   plan->range_rows = range_rows;
   size_t ranges = 0;
   for (const auto& f : files) ranges += f.hidden.size();
@@ -4250,7 +4252,8 @@ enum class Reader { Sql, Other };
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<detail::parquet_scan::ScanFile>& files,
                                               std::optional<std::vector<std::string>> columns,
-                                              const detail::parquet_scan::TableColumns* table = nullptr, Reader reader = Reader::Other) {
+                                              const detail::parquet_scan::TableColumns* table = nullptr, bool binary_as_string = false,
+                                              Reader reader = Reader::Other) {
   if (files.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one file");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
@@ -4262,24 +4265,27 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
   share.run_waiting = [&](size_t helpers, const std::function<void()>& work) {
     detail::RuntimeAccess::ShareWaiting(binding, helpers, work);
   };
-  auto scan = detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table);
+  auto scan = detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share, table,
+                                             binary_as_string);
   if (const auto unread = scan->unread(); unread && reader != Reader::Sql)
     throw EngineError(ErrorCode::NotImplemented, unread->front().why + ". Choose the columns to read, without this one");
   return scan;
 }
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& paths,
-                                              std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
+                                              std::optional<std::vector<std::string>> columns, bool binary_as_string,
+                                              Reader reader = Reader::Other) {
   std::vector<detail::parquet_scan::ScanFile> files;
   files.reserve(paths.size());
   for (const auto& path : paths) files.push_back({.path = path});
-  return OpenParquet(session, files, std::move(columns), nullptr, reader);
+  return OpenParquet(session, files, std::move(columns), nullptr, binary_as_string, reader);
 }
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
-                          std::optional<std::vector<std::string>> columns, Reader reader = Reader::Other) {
+                          std::optional<std::vector<std::string>> columns, bool binary_as_string = false,
+                          Reader reader = Reader::Other) {
   return detail::QueryAccess::Make(
-      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), reader)));
+      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), binary_as_string, reader)));
 }
 
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
@@ -4287,7 +4293,7 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
                              const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto scan = OpenParquet(session, expanded, std::nullopt, Reader::Sql);
+  const auto scan = OpenParquet(session, expanded, std::nullopt, false, Reader::Sql);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
   detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
@@ -4308,6 +4314,10 @@ Query ScanParquet(const Session& session, const std::string& path,
 }
 Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns) {
+  return detail::parquet_scan::ScanParquetPaths(session, paths, std::move(columns), false);
+}
+Query detail::parquet_scan::ScanParquetPaths(const Session& session, const std::vector<std::string>& paths,
+                                             std::optional<std::vector<std::string>> columns, bool binary_as_string) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
   std::vector<std::string> expanded;
   expanded.reserve(paths.size());
@@ -4315,7 +4325,7 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  return ScanExpandedParquet(session, expanded, std::move(columns));
+  return ScanExpandedParquet(session, expanded, std::move(columns), binary_as_string);
 }
 // `cancel` is for the footers.
 static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session, std::vector<ParquetFile> files,
@@ -4366,16 +4376,20 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
 }
 
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options) {
+  const bool binary_as_string = options.binary_as_string;
   if (options.columns.empty()) {
     if (!options.file_number_column.empty() || !options.row_number_column.empty())
       throw EngineError(ErrorCode::Invalid, "the numbers of files and rows need the list of columns in ParquetScanOptions");
-    return ScanParquet(session, std::move(files), std::nullopt);
+    return PlanFiles(session, files, [&](const CancelToken& cancel) {
+      return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
+          OpenParquet(session, Inputs(session, std::move(files), cancel), std::nullopt, nullptr, binary_as_string)));
+    });
   }
   const detail::parquet_scan::TableColumns table(std::move(options), detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)));
   if (files.empty()) return session.FromTable(Table::FromBatches(table.schema(), {}));
   return PlanFiles(session, files, [&](const CancelToken& cancel) {
     return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
-        OpenParquet(session, Inputs(session, std::move(files), cancel), std::nullopt, &table)));
+        OpenParquet(session, Inputs(session, std::move(files), cancel), std::nullopt, &table, binary_as_string)));
   });
 }
 
@@ -4390,15 +4404,15 @@ void EnableParquetSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths,
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options,
                   const std::shared_ptr<const detail::OpenedFiles>& opened) {
     if (opened)
       if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
         return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
-    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql);
+    return ScanExpandedParquet(s, paths, std::nullopt, options.binary_as_string, Reader::Sql);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
-    return ScanExpandedParquet(s, paths, std::nullopt, Reader::Sql).schema();
+    return ScanExpandedParquet(s, paths, std::nullopt, false, Reader::Sql).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
                    std::optional<int> compression_level, bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {

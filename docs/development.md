@@ -591,7 +591,8 @@ every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
 the ADBC validation suite. The native tests also run on the optional TBB executor,
 with the oldest oneTBB that it accepts. The Python module of this job is built
-without TBB, like the wheels.
+without TBB, like the wheels. A second job compiles the library with GCC on an ARM
+machine, and runs nothing.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that

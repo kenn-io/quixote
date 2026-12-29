@@ -125,10 +125,12 @@ jobs:
           uv run --no-sync python scripts/check_sql_tests.py quixote build/parquet/sqltest tests/sql tests/sancho
           uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/parquet/sqltest tests/sql tests/sancho
           uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/parquet/sqltest tests/sql tests/sancho
+          uv run --no-sync python scripts/check_sql_tests.py sancho build/parquet/sqltest tests/sancho
           uv run --no-sync python tests/sql_templates/generate.py build/parquet/generated-sql
-          build/parquet/sqltest build/parquet/generated-sql
-          build/parquet/sqltest --stress build/parquet/generated-sql
-          build/parquet/sqltest --little-memory build/parquet/generated-sql
+          uv run --no-sync python tests/sancho_slow/random_programs.py build/parquet/sqltest build/parquet/generated-sancho
+          build/parquet/sqltest build/parquet/generated-sql build/parquet/generated-sancho
+          build/parquet/sqltest --stress build/parquet/generated-sql build/parquet/generated-sancho
+          build/parquet/sqltest --little-memory build/parquet/generated-sql build/parquet/generated-sancho
           QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/parquet" \
             uv run --no-sync pytest tests/tools -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs
       - name: Run the ADBC validation suite
@@ -157,3 +159,17 @@ jobs:
         with:
           path: prefix/ccache-store
           key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
+
+  linux-arm:
+    # Clang compiles the NEON code for the Mac, and GCC takes less than Clang. Only the library, and without optimization: this
+    # looks for code that GCC does not compile for ARM.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Compile the library with GCC for ARM
+        run: |
+          g++ --version | head -n 1
+          cmake -S . -B build/arm -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF \
+            -DCMAKE_C_FLAGS_DEBUG=-O0 -DCMAKE_CXX_FLAGS_DEBUG=-O0 \
+            -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_ADBC=ON
+          cmake --build build/arm

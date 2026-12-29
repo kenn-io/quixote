@@ -92,6 +92,9 @@ struct ParquetScanOptions {
   // its file. So they say which row it is, whatever a query leaves out. Both count from 0, and hidden rows count too. They
   // are Int64 and not nullable, and never come from a file, whatever its columns are called. Only with `columns`.
   std::string file_number_column = {}, row_number_column = {};
+  // Read bytes as text where a file does not say what they are. Old writers left that out for texts. A query fails if it
+  // reads such a text that is not valid UTF-8. In `columns`, only those with the type of a text are read so.
+  bool binary_as_string = false;
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);
