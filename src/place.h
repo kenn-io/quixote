@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -59,9 +58,10 @@ class PlaceScope {
 class SourceTexts {
  public:
   void Add(std::shared_ptr<const SourceText> text) { texts_.push_back(std::move(text)); }
-  // Those of a query that this one reads.
+  // Those of a query that this one reads. Steps on top of it come here again and again. Looking further back than to the last
+  // one would take long for thousands of queries, and one that is here twice does no harm.
   void Add(const std::shared_ptr<const SourceTexts>& others) {
-    if (others && others.get() != this && std::ranges::find(others_, others) == others_.end()) others_.push_back(others);
+    if (others && others.get() != this && (others_.empty() || others_.back() != others)) others_.push_back(others);
   }
   // Another text reads the query as `name`. Where nobody wrote a text that joins others, the name goes to each of those. There
   // can be a long chain of them, and one can be part of many.
