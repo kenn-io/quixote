@@ -87,6 +87,14 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// For tests with few rows: the rows of a buffer, and the bytes that may wait in all queues, if not zero. And what the step
+// after the input has grouped: how many rows, and a bit for each context that had some of them.
+struct PartitionTestHooks {
+  std::atomic<size_t> chunk_rows{0}, queue_bytes{0};
+  std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
+};
+PartitionTestHooks& PartitionHooks();
+
 // Counts the groups that all contexts of a grouping have met so far, while each
 // still has a table of its own. If there are many, the partitions can start long
 // before one context holds kActivateGroups of them.
@@ -332,6 +340,8 @@ class RadixGroupState {
   const RadixGroupLayout& layout() const { return layout_; }
   size_t queued_bytes() const { return queued_bytes_.load(std::memory_order_relaxed); }
 
+  // No context can begin to read another part of the input, and few of them still read their last one.
+  void InputEnds() { input_ends_.store(true, std::memory_order_relaxed); }
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
@@ -356,6 +366,7 @@ class RadixGroupState {
   // chunks and what the workers hold for the partitions. Each of these rows
   // can become a group at end of input. Call only while no context runs a batch.
   size_t PendingRows() const;
+  size_t QueuedRows(size_t p) const { return partitions_[p].queued_rows.load(std::memory_order_relaxed); }
   size_t PendingBytes() const;
   // Set under the pipeline's lock by the first context at end of input.
   bool finalize_started = false;
@@ -448,6 +459,7 @@ class RadixGroupState {
           drain_partials(r), drain_chunks(r) {}
   };
 
+  bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
   uint64_t FreeBytes() const;
   bool EnoughForAPass(size_t rows, size_t bytes) const;
   // The rows of a chunk with their text, without the room that is left in it.
@@ -498,7 +510,7 @@ class RadixGroupState {
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
   std::atomic<size_t> partial_bytes_{0};
-  std::atomic<bool> deferring_{false};
+  std::atomic<bool> deferring_{false}, input_ends_{false};
   size_t block_bytes_ = 0;
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.

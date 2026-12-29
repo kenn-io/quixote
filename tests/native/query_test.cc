@@ -1520,6 +1520,10 @@ struct SharedStream {
   static Query Semi(const Query& left, const Query& right) {
     return left.Join(right, {"x"}, {"x"}, JoinType::LeftSemi);
   }
+  // The same rows, for which all of them are read and sorted first. Without a condition on the numbers nothing would sort them.
+  static Query Numbered(const Query& rows) {
+    return rows.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Filter(Col("n").Greater(Lit(int64_t{0}))).Select({Col("x")});
+  }
   // Two rows that need nothing of `part`, then two that need it twice, on the right side of joins. So `part`
   // runs once, in front of the query. The join above keeps the union from counting the rows itself.
   Query FirstRowsThen(const Query& part) const { return Semi(rows->UnionAll(Semi(Semi(*rows, part), part)), *rows); }
@@ -1806,7 +1810,7 @@ void RowsArriveWhileASharedPartReads(std::size_t workers) {
       s.schema, {FixtureBatch(s.schema, {std::vector<Cell>(40000, Cell{2})})}));
   for (int run = 0; run < 100; ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch, std::nullopt, 1 + run % 5);
-    const auto part = s.session.FromSource(source).Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+    const auto part = SharedStream::Numbered(s.session.FromSource(source));
     const auto rows = s.rows->UnionAll(SharedStream::Semi(SharedStream::Semi(*s.rows, part), part));
     auto result = rows.Join(many, {"x"}, {"x"}, JoinType::Inner).Limit(40000).Stream();
     CHECK(Drain(result) == std::vector<Cell>(40000, Cell{2}));
@@ -1818,9 +1822,6 @@ void RowsArriveWhileASharedPartReads(std::size_t workers) {
 // gives them only after the limit is met, and nothing may cancel it before.
 void LimitLeavesWhatOthersRead(std::size_t workers) {
   SharedStream s(workers);
-  const auto window = [](const Query& q) {
-    return q.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
-  };
   const auto group = [](const Query& q) {
     return q.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
   };
@@ -1828,7 +1829,7 @@ void LimitLeavesWhatOthersRead(std::size_t workers) {
     auto source = std::make_shared<WaitingSource>(s.batch);
     const auto stream = s.session.FromSource(source);
     // What the limited side reads: the stream, a window or a grouping over it, each shared as well.
-    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? window(stream) : group(stream);
+    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? SharedStream::Numbered(stream) : group(stream);
     const auto limited = s.FirstRowsThen(part).Limit(2);
     // The other reader: one that starts after the limit, one beside it, and one under a limit of its own that
     // needs the stream to be met.

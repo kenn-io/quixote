@@ -6,12 +6,14 @@
 #include <charconv>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
 
+#include "decimal.h"
 #include "plan_work.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
@@ -695,26 +697,22 @@ class Parser {
     const auto text = token().text;
     const auto unit = units.find(token(1).text);
     if (unit == units.end()) return Period();
-    // One digit after the other. Behind the point each of them stands for a tenth of the unit before.
-    int64_t total = 0, worth = unit->second;
-    bool fits = true, behind = false;
-    for (const char c : text) {
-      if (c == '_') continue;
-      if (c == '.') {
-        behind = true;
-        continue;
-      }
-      int64_t part = 0;
-      if (behind) {
-        if (worth % 10 && c != '0') Refuse(start, "a length of time is a whole number of nanoseconds");
-        worth /= 10;
-        fits = fits && !__builtin_mul_overflow(int64_t{c - '0'}, worth, &part);
-      } else {
-        fits = fits && !__builtin_mul_overflow(total, int64_t{10}, &total) && !__builtin_mul_overflow(int64_t{c - '0'}, worth, &part);
-      }
-      fits = fits && !__builtin_add_overflow(total, part, &total);
+    // All digits as one whole number, in units that are smaller by a power of ten.
+    std::string digits(text);
+    std::erase(digits, '_');
+    const auto point = std::min(digits.find('.'), digits.size());
+    if (point < digits.size()) digits.erase(digits.find_last_not_of('0') + 1);
+    detail::Int128 many = 0;
+    bool fits = true;
+    for (const char c : digits)
+      if (c != '.') fits = fits && !__builtin_mul_overflow(many, detail::Int128{10}, &many) && !__builtin_add_overflow(many, detail::Int128{c - '0'}, &many);
+    fits = fits && !__builtin_mul_overflow(many, detail::Int128{unit->second}, &many);
+    for (auto behind = digits.size() - std::min(point + 1, digits.size()); fits && behind > 0; --behind) {
+      if (many % 10) Refuse(start, "a length of time is a whole number of nanoseconds");
+      many /= 10;
     }
-    if (!fits) Refuse(start, "this length of time does not fit", "the longest one has about 292 years");
+    if (!fits || many > std::numeric_limits<int64_t>::max()) Refuse(start, "this length of time does not fit", "the longest one has about 292 years");
+    const auto total = static_cast<int64_t>(many);
     auto node = Make(Node::Kind::Duration, start, std::to_string(total));
     at_ += 2;
     return Finish(std::move(node));

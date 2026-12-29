@@ -1483,7 +1483,7 @@ void FiltersBecomeHints() {
   // These count or number rows that the outer filter drops.
   expect("SELECT count(*) FROM (SELECT * FROM t LIMIT 5) WHERE i64 > 5", "");
   expect("SELECT count(*) FROM (SELECT * FROM t OFFSET 2) WHERE i64 > 5", "");
-  expect("SELECT count(*) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
+  expect("SELECT sum(r) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
   expect("SELECT i8 FROM t WHERE i64 > 5 GROUP BY i8 HAVING max(i32) < 3", "2:6..");
   // The filter on the outer join sees rows without a match. The one in ON does not.
   expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.i32 IS NULL OR t.i32 > 5", "");

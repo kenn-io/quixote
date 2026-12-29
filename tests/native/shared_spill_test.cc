@@ -339,11 +339,11 @@ void RowsOfTheApplicationDoNotPileUp() {
   constexpr int64_t kTexts = LargeTexts::kBatches * LargeTexts::kEach;
   const std::function<Query(Session&, const Query&)> steps[]{
       [](Session&, const Query& q) { return q.Limit(kTexts - 1); },
-      [](Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
+      [](Session&, const Query& q) { return q.Select({Col("x").Add(Col("t").Substr(1, 2).Upper().Length()).Alias("x"), Col("t")}).Limit(kTexts - 1); },
       [](Session& s, const Query& q) {
         return q.AsofJoin(Numbers(s, 100, 100).Select({Col("x").Alias("at"), Col("x").Alias("y")}), {}, {}, "x", "at");
       },
-      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
+      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}).Select({Col("x").Add(Col("n")).Alias("x"), Col("t")}); },
       [](Session& s, const Query& q) {
         s.RegisterQuery("texts", q);
         return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");

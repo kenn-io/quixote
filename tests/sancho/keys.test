@@ -276,3 +276,21 @@ table result: each row of levels
   x = levels[12345].name
 ----
 line 6, column 14: a lookup in decimal(6, 2) for a value of the type int, which has more digits, is not supported yet
+
+# The same lookup twice, once where its key is there for sure. The other one still finds the group of the rows without a symbol.
+program
+input trades
+  sym : text?
+
+table counts: each group of trades by sym
+  trades = count()
+
+table result: each row of trades
+  keep sym
+  named = counts[sym].trades if sym is present else 0
+  same  = counts[sym].trades
+----
+sym utf8?  named int64?  same int64?
+NULL       0             2
+A          1             1
+NULL       0             2

@@ -228,6 +228,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   return layout;
 }
 
+PartitionTestHooks& PartitionHooks() {
+  static PartitionTestHooks hooks;
+  return hooks;
+}
+
 std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   static std::atomic<size_t> groups{0};
   return groups;
@@ -524,6 +529,15 @@ bool RadixGroupState::EnoughForAPass(size_t rows, size_t bytes) const {
          (bytes >= pass_bytes_ || (rows * group_bytes_ + bytes) * num_partitions_ >= FreeBytes() / 8);
 }
 
+// Whether the waiting rows of a partition can stay until all contexts group what is left. At the end of input, the contexts
+// that still read would otherwise group what all others have queued, and these have nothing to do meanwhile. As for a
+// pass, the rows and their groups may take an eighth of the free memory.
+bool RadixGroupState::CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const {
+  if (!input_ends_.load(std::memory_order_relaxed)) return false;
+  const auto share = FreeBytes() / 8;
+  return queued_bytes < share && (rows * group_bytes_ + bytes) * num_partitions_ < share;
+}
+
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   auto& st = w.staging[p];
   if (!st.count) return;
@@ -556,6 +570,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
       part.free_chunks.pop_back();
     }
   }
+  if (!deferring && !groups_wait && CanWaitForTheEnd(p_rows, p_bytes, total_q)) return;
   const bool enough = deferring && p == kSampledPartition ? p_rows >= kSampleRows
                                                           : EnoughForAPass(p_rows, groups_wait ? SIZE_MAX : p_bytes);
   if (enough || (!deferring && total_q >= max_queued_bytes_)) {
