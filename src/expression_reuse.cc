@@ -9,7 +9,7 @@
 
 namespace quixote::detail {
 namespace {
-bool IsLeaf(const BoundExpr& e) { return e.op == Op::Column || e.op == Op::Literal || e.op == Op::TypedNull; }
+bool IsLeaf(const BoundExpr& e) { return IsLeaf(e.op); }
 
 // The work of one operator, without its operands. A plain addition or comparison of whole numbers
 // is one tight loop, and its consumer often takes it into its own. Reading such a result back from

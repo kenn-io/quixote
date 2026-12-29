@@ -537,8 +537,9 @@ uv run --no-sync python scripts/build_wheels.py \
 ```
 
 The Linux runner mounts the existing local ccache/mold tools and shared compiler
-cache into the digest-pinned manylinux image. The cache stays capped at 8 GiB;
-four compilation jobs and baseline x86-64 flags are explicit. The host root is
+cache into the digest-pinned manylinux image of its own processor, x86-64 or
+aarch64. The cache stays capped at 8 GiB; four compilation jobs and the flags of
+the oldest processor (`x86-64`, `armv8-a`) are explicit. The host root is
 not mounted. Container cache writes use the host's group and a writable group
 mask. Each repaired wheel runs `tests/wheel/run.py` outside the source checkout.
 It checks bare Parquet/value/lifetimes before installing locked test consumers,
@@ -552,8 +553,8 @@ installed module and actual Arrow libraries. The loader audit records the
 interpreter baseline before importing Quixote; Python itself can load Zstd.
 Omit `--only` to run all five Linux cells. The runner does not upload artifacts.
 
-The configuration selects CPython 3.11–3.15 for Linux x86-64 and native macOS
-arm64. On a native Apple machine, the same entry point uses uv and the locked
+The configuration selects CPython 3.11–3.15 for Linux x86-64, Linux aarch64 and
+native macOS arm64. On a native Apple machine, the same entry point uses uv and the locked
 delocate dependency. Supply local interpreters explicitly; no system framework
 Python installation is needed. For one runtime:
 
@@ -590,7 +591,8 @@ every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
 the ADBC validation suite. The native tests also run on the optional TBB executor,
 with the oldest oneTBB that it accepts. The Python module of this job is built
-without TBB, like the wheels.
+without TBB, like the wheels. A second job compiles the library with GCC on an ARM
+machine, and runs nothing.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that
@@ -605,8 +607,9 @@ request that changes no engine code. Start the workflow by hand there.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
 sdist, then one repaired and tested wheel for each supported version of Python
-on each of Linux, macOS, and Windows (`EXPECTED_CELLS` in
-`scripts/wheel_manifest.py`), plus Linux and macOS standalone SDKs. A final job
+on each of Linux x86-64, Linux aarch64, macOS, and Windows (`EXPECTED_CELLS` in
+`scripts/wheel_manifest.py`), plus Linux and macOS standalone SDKs. Each platform
+has a machine of its own, and nothing is emulated. A final job
 runs `scripts/wheel_manifest.py` to reject missing/extra cells, wrong source
 identities, failed receipts, changed module payloads and inconsistent
 metadata/tags/notices. Source, candidate and manifest artifacts are retained for

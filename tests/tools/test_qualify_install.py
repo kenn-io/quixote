@@ -31,6 +31,16 @@ def test_qualification_rejects_invalid_external_paths_before_building(tmp_path, 
     assert not (tmp_path / "output").exists()
 
 
+def test_every_exported_requirement_has_a_hash(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / 'scripts'))
+    import qualify_install
+    exported = subprocess.run(qualify_install.EXPORT_REQUIREMENTS, cwd=root, capture_output=True, text=True, check=True).stdout
+    # Its hashes follow on the next lines.
+    requirements = [line for line in exported.splitlines() if line and line[0] not in ' #']
+    assert 'pyarrow' in exported and [line for line in requirements if not line.endswith('\\')] == []
+
+
 def test_native_capsule_retires_only_ordinary_passing_images(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'scripts'))

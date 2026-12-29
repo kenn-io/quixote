@@ -57,14 +57,12 @@ bool IsIdentChar(unsigned char c) {
   return std::isalnum(c) || c == '_' || c == '$';
 }
 
-std::vector<Token> Tokenize(std::string_view input) {
+// The tokens of the bytes from `begin` to `end`.
+std::vector<Token> Tokenize(const SqlText& text, size_t begin = 0, size_t end = std::string::npos) {
+  const auto input = std::string_view(text.sql()).substr(0, end);
   std::vector<Token> tokens;
-  size_t i = 0;
-  size_t line = 1, col = 1;
-  auto advance = [&]() {
-    if (input[i] == '\n') { ++line; col = 1; } else { ++col; }
-    ++i;
-  };
+  size_t i = begin;
+  const auto advance = [&] { ++i; };
   while (i < input.size()) {
     const unsigned char c = static_cast<unsigned char>(input[i]);
     if (std::isspace(c)) { advance(); continue; }
@@ -73,7 +71,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       continue;
     }
     if (c == '/' && i + 1 < input.size() && input[i + 1] == '*') {
-      const Position start{line, col};
+      const Position start{i, &text};
       int depth = 1;
       advance(); advance();
       while (i < input.size() && depth > 0) {
@@ -88,7 +86,7 @@ std::vector<Token> Tokenize(std::string_view input) {
       if (depth > 0) Fail(start, "unterminated block comment");
       continue;
     }
-    const Position pos{line, col};
+    const Position pos{i, &text};
     const size_t start = i;
     if (c == '\'') {
       advance();
@@ -223,9 +221,14 @@ std::vector<Token> Tokenize(std::string_view input) {
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
     }
-    Fail(pos, std::string("unexpected character: '") + static_cast<char>(c) + "'");
+    // All bytes of it, or who reads the error may refuse it as text.
+    size_t rest = i + 1;
+    while (rest < input.size() && (static_cast<unsigned char>(input[rest]) & 0xC0) == 0x80) ++rest;
+    Fail(pos, "unexpected character: '" + (c < 0x80 || rest > i + 1 ? std::string(input.substr(i, rest - i)) : "?") + "'");
   }
-  tokens.push_back({TokKind::Eof, {}, {}, {line, col}, input.size(), input.size()});
+  // Empty lines and comments may follow. What is missing is missing before them.
+  const Position last{tokens.empty() ? begin : tokens.back().end, &text};
+  tokens.push_back({TokKind::Eof, {}, {}, last, input.size(), input.size()});
   return tokens;
 }
 
@@ -238,8 +241,8 @@ void SetArgs(ExprAst& expr, auto&&... operands) {
 
 class Parser {
  public:
-  Parser(std::string_view source, std::vector<Token> tokens, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
-      : source_(source), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)), limits_(limits) {}
+  Parser(std::shared_ptr<const SqlText> text, std::vector<Token> tokens, HostAggregateNames host_aggregates, const LimitValues* limits = nullptr)
+      : text_(std::move(text)), source_(text_->sql()), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)), limits_(limits) {}
 
   std::vector<StatementAst> ParseAll() {
     std::vector<StatementAst> stmts;
@@ -256,19 +259,19 @@ class Parser {
       stmt.numbered_params = seen_numbered_;
       stmt.source_pos = stmt_pos;
       stmt.limit_params = limit_params_;
-      if (stmt_end >= stmt_start && stmt_end <= source_.size())
-        stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
+      stmt.text = text_;
+      if (stmt_end >= stmt_start && stmt_end <= source_.size()) stmt.source_text = source_.substr(stmt_start, stmt_end - stmt_start);
       stmts.push_back(std::move(stmt));
       if (!AtEof() && !MatchSym(";"))
         Fail(Peek().pos, "unexpected token after statement: " + Describe(Peek()));
     }
-    if (stmts.empty()) Fail({1, 1}, "empty SQL statement");
+    if (stmts.empty()) Fail({0, text_.get()}, "empty SQL statement");
     return stmts;
   }
 
   StatementAst ParseSingle() {
     while (MatchSym(";")) {}
-    if (AtEof()) Fail({1, 1}, "empty SQL statement");
+    if (AtEof()) Fail({0, text_.get()}, "empty SQL statement");
     const size_t stmt_start = Peek().begin;
     const Position stmt_pos = Peek().pos;
     ResetParams();
@@ -282,8 +285,8 @@ class Parser {
     stmt.numbered_params = seen_numbered_;
     stmt.source_pos = stmt_pos;
     stmt.limit_params = limit_params_;
-    if (stmt_end >= stmt_start && stmt_end <= source_.size())
-      stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
+    stmt.text = text_;
+    if (stmt_end >= stmt_start && stmt_end <= source_.size()) stmt.source_text = source_.substr(stmt_start, stmt_end - stmt_start);
     return stmt;
   }
 
@@ -463,9 +466,10 @@ class Parser {
   }
 
   // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
-  std::string ParseArgumentName() {
+  // With `equals`, also over `name =`, as DuckDB writes it. Elsewhere that compares.
+  std::string ParseArgumentName(bool equals = false) {
     if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
-    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1) && !(equals && AtSym("=", 1))) return {};
     auto name = Advance().text;
     Advance();
     return name;
@@ -1541,7 +1545,7 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto pos = Peek().pos;
-          if (auto name = ParseArgumentName(); !name.empty()) {
+          if (auto name = ParseArgumentName(ref->name == "read_parquet"); !name.empty()) {
             ref->arg_names.resize(ref->func_args.size());
             ref->arg_names.push_back({std::move(name), pos});
           } else if (!ref->arg_names.empty()) {
@@ -1782,7 +1786,8 @@ class Parser {
       }
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
-        if (MatchKw("null")) {
+        // A condition that is neither true nor false is null.
+        if (MatchKw("null") || MatchKw("unknown")) {
           auto e = Node(ExprKind::IsNull, p);
           e.flag = neg;
           Finish(e, std::move(left));
@@ -1806,7 +1811,7 @@ class Parser {
           left = std::move(e);
           continue;
         }
-        Fail(Peek().pos, "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS");
+        Fail(Peek().pos, "expected NULL, UNKNOWN, TRUE, FALSE, or DISTINCT FROM after IS");
       }
 
       const bool negated = AtKw("not") &&
@@ -2797,6 +2802,7 @@ class Parser {
     return bound;
   }
 
+  std::shared_ptr<const SqlText> text_;
   std::string_view source_;
   std::vector<Token> tokens_;
   HostAggregateNames host_aggregates_;
@@ -2856,14 +2862,25 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates, const LimitValues* limits) {
-  Parser parser(sql, Tokenize(sql), std::move(host_aggregates), limits);
-  return parser.ParseSingle();
+StatementAst ParseStatement(std::shared_ptr<const SqlText> text, HostAggregateNames host_aggregates) {
+  auto tokens = Tokenize(*text);
+  return Parser(std::move(text), std::move(tokens), std::move(host_aggregates)).ParseSingle();
+}
+
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates) {
+  return ParseStatement(std::make_shared<const SqlText>(std::string(sql)), std::move(host_aggregates));
+}
+
+StatementAst ParseAgain(const StatementAst& statement, HostAggregateNames host_aggregates, const LimitValues& limits) {
+  const auto begin = statement.source_pos.offset;
+  return Parser(statement.text, Tokenize(*statement.text, begin, begin + statement.source_text.size()), std::move(host_aggregates),
+                &limits).ParseSingle();
 }
 
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates) {
-  Parser parser(script, Tokenize(script), std::move(host_aggregates));
-  return parser.ParseAll();
+  auto text = std::make_shared<const SqlText>(std::string(script));
+  auto tokens = Tokenize(*text);
+  return Parser(std::move(text), std::move(tokens), std::move(host_aggregates)).ParseAll();
 }
 
 }  // namespace quixote::sql

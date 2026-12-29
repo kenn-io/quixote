@@ -319,6 +319,40 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
   return ranked;
 }
 
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order) {
+  std::vector<Expr> groups, out, first;
+  for (const auto& key : keys) {
+    groups.push_back(Col(key));
+    out.push_back(Col(key));
+  }
+  try {
+    // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
+    // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower
+    // for two columns and one sort key, and up to four times faster for more.
+    if (order.empty() || columns.size() + order.size() <= 3) {
+      for (const auto& column : columns) {
+        first.push_back(Col(column).First(order).Alias(column));
+        out.push_back(Col(column));
+      }
+    } else {
+      const std::string row = st.FreshCol("__first");
+      std::vector<std::pair<std::string, Expr>> fields;
+      for (const auto& column : columns) {
+        const auto field = std::to_string(fields.size());  // a column can have no name, and a field needs one
+        fields.emplace_back(field, Col(column));
+        out.push_back(Col(row).StructField(field).Alias(column));
+      }
+      first.push_back(StructPack(std::move(fields)).First(order).Alias(row));
+    }
+    auto found = query.GroupBy(std::move(groups), std::move(first)).Select(std::move(out));
+    (void)found.schema();
+    return found;
+  } catch (const EngineError&) {  // A window takes more: an order by a list or by many keys, or a value of the deepest type.
+    return {};
+  }
+}
+
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
   const Domain domain = MakeDomain(st, outer, reads.columns);
   Rows rows = PlanRows(st, sub, reads, domain);
@@ -491,7 +525,7 @@ bool NamesOuter(const PlannerState& st, const QueryAst& query, const std::vector
 // Whether a derived table or an arm of a set operation reads the outer query: planned on its own, it fails because of
 // that. Its names alone do not tell. DuckDB takes some for an alias in the same query, and that is what planning does.
 bool PartReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& part, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({part->pos.line, part->pos.column})) return true;
+  if (st.reads.further_in.contains(part->pos.offset)) return true;
   if (!NamesOuter(st, *part, outer)) return false;
   auto& known = st.FactsOf(part).reads_outer;
   if (known) return *known;
@@ -791,7 +825,7 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
 }
 
 bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({query->pos.line, query->pos.column})) return true;
+  if (st.reads.further_in.contains(query->pos.offset)) return true;
   if (!NamesOuter(st, *query, outer)) return false;
   if (!std::holds_alternative<SelectAst>(query->body)) return PartsReadOuter(st, query, outer, false);
   auto& facts = st.FactsOf(query);

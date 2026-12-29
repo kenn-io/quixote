@@ -51,12 +51,27 @@ In the plan it is a left join with the time as a property of its own,
 side which keys can match. For the time that would be wrong, because the match
 of a row can lie far from it.
 
-The right input must fit into the memory limit of the query. It cannot spill yet.
-Imported Arrow data does not count towards the limit, as in other joins.
+Imported Arrow data does not count towards the memory limit, as in other joins.
+
+If less than a quarter of the memory is left for the rest of the query, if the threads
+could not all look for matches at once, or if there is no memory for the index,
+`AsofSpill` takes over. It puts the rows of both inputs into
+one sort by series and time. After that sort the match of a left row is the last
+right row above it, so one pass finds all matches, and it holds a single right row at
+a time. A second sort by the number of the left row restores their order. Both sorts
+go to disk by themselves. Unlike partitions by the keys, this needs no keys at all,
+and one series with most of the rows does no harm.
+
+The rows of both inputs share the columns for the keys and the time. The other columns
+of one input are null in the rows of the other one. The number of the left row is part
+of the sort, and right rows have -1 there. So a right row comes before the left rows of
+its time, or after them with `strict`, where it must not match them. A forward join
+sorts the times downward and is otherwise the same.
 
 ## Window join
 
-`Query::WindowJoin` uses the same index and the same schedule, `SeriesProbe`. For
+`Query::WindowJoin` uses the same index and the same schedule, `SeriesProbe`, but it
+cannot go to disk. For
 each left row it searches two positions instead of one, the start and the end of a
 range. The functions are those of `ORDER BY` windows with a frame:
 `RangeFunctions` hands them these ranges in place of frames. So each range costs

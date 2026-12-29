@@ -38,11 +38,17 @@ struct OpenedFiles {
 };
 using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
 
+// The arguments of read_<format>(path, name => value) that have a name. Only Parquet has some.
+struct FileScanOptions {
+  bool binary_as_string = false;  // See ParquetScanOptions.
+  auto operator<=>(const FileScanOptions&) const = default;
+};
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
-  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
+  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
                               std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
@@ -347,7 +353,9 @@ struct CatalogAccess {
   static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
-  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail

@@ -133,7 +133,8 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
-  much of it is free at the moment does not matter
+  much of it is free at the moment does not matter. In a container below 480 MiB it is less,
+  because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
   all of it while they run, also while a stream waits
 
@@ -269,7 +270,7 @@ would then see others of the same moment that come after it. Pass
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 

@@ -164,9 +164,12 @@ uv run --no-project --python .venv/bin/python sales.py
 On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
 Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
-(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See the
+(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. The next
+release adds Linux on ARM (`aarch64`). See the
 [installation guide](https://quixote.sh/installation/) for source builds and the
-C++20 SDK.
+C++20 SDK. The documentation describes the `main` branch, which can do more than
+the release. The release has
+[its own guide](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
 
 ## Links
 

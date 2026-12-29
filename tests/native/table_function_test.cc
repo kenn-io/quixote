@@ -323,7 +323,7 @@ void ArgumentsBecomeValues() {
   }
   CHECK(value("f64", "CAST(9007199254740993 AS DOUBLE)") == "9007199254740992.0" && value("dec", "CAST('0.125' AS DECIMAL(5, 2))") == "0.13");
   // An argument that cannot be computed.
-  FAILS_WITH("table function 'acme_i64': invalid integer division", f.session.Sql("SELECT 1 FROM acme_i64(1 // 0)"));
+  FAILS_WITH("line 1, column 26: invalid integer division", f.session.Sql("SELECT 1 FROM acme_i64(1 // 0)"));
   FAILS_WITH("line 1, column 24", f.session.Sql("SELECT 1 FROM acme_i64(CAST('a' AS BIGINT))"));
   // Or that takes much memory, which the runtime does not see while a statement is planned.
   Session large(f.runtime, 64 << 20);
@@ -426,8 +426,9 @@ void NamesThatDoNotFit() {
 
   // A name must never be read as a position.
   for (const std::string from : {"range(stop => 3)", "range(1, stop => 3)", "generate_series(stop => 1, start => 3)",
-                                 "read_parquet(path => 'none.parquet')", "read_vortex(path => 'none.vortex')"})
+                                 "read_vortex(path => 'none.vortex')"})
     fails(ErrorCode::NotImplemented, "takes its arguments by position only", from);
+  fails(ErrorCode::Invalid, "read_parquet has no option 'path', only: binary_as_string", "read_parquet(path => 'none.parquet')");
   fails(ErrorCode::NotImplemented, "unknown table function: acme_none", "acme_none(a => 3)");
   FAILS_WITH("only a table function takes arguments by name", f.session.Sql("SELECT abs(x => 3)"));
   FAILS_WITH("only a table function takes arguments by name", f.session.Sql("SELECT abs(\"x\" := 3)"));

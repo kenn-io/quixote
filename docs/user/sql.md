@@ -107,6 +107,9 @@ Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
 - a string parameter: `FROM read_parquet(?)`
+- `binary_as_string => true` after the path, for files that
+  [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
+  `binary_as_string = true` means the same.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -593,7 +596,12 @@ is special about some of them.
   timestamp to the nearest millisecond.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
-  3 January 2000. A third argument for the origin is not supported.
+  3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
+  local time of a zone: buckets of days, weeks, months and years begin at midnight there,
+  so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
+  `TIMESTAMPTZ`. Where midnight comes twice, a day begins with the first one, so each time
+  is in the bucket of its local date; DuckDB can count that hour to the day before. An
+  origin as the third argument is not supported.
 - `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
   and constants. The text form takes several parts and the usual abbreviations:
   `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
@@ -638,6 +646,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
+- `regexp_matches`, `regexp_extract` and `regexp_replace` take options as a constant at the
+  end, as in DuckDB: `i` ignores case, `s` lets `.` match a newline too, `l` looks for the
+  pattern as plain text, and `g` in `regexp_replace` changes every match, as in
+  `regexp_replace(s, 'colou?r', 'color', 'gi')`. `c`, `m`, `n` and `p` ask for what holds
+  without them. Any other letter is an error.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
   full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
@@ -773,9 +786,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
-subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
+`DISTINCT` values with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 

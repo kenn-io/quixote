@@ -220,6 +220,25 @@ def test_sql_compound_interval_keeps_a_date_without_a_time_unit(session):
     assert folded == session.sql("SELECT d FROM t WHERE d < DATE '2024-01-31'").explain()
 
 
+def test_time_buckets_keep_the_zone_of_their_column():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    instant = dt.datetime(2024, 7, 1, 2, tzinfo=dt.UTC)
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn, conn.cursor() as cur:
+        for kind in (pa.timestamp("us", "Asia/Tokyo"), pa.timestamp("ms", "America/New_York"), pa.timestamp("us", "UTC")):
+            cur.adbc_ingest("zoned", pa.table({"ts": pa.array([instant], kind)}), mode="replace")
+            for width, start in (("1 DAY", dt.datetime(2024, 6, 30, 4, tzinfo=dt.UTC)), ("1 MONTH", dt.datetime(2024, 6, 1, 4, tzinfo=dt.UTC)),
+                                 ("45 MINUTE", dt.datetime(2024, 7, 1, 2, tzinfo=dt.UTC))):
+                bucket = f"time_bucket(INTERVAL {width}, ts, 'America/New_York')"
+                for sql in (f"SELECT {bucket} AS b FROM zoned", f"SELECT coalesce({bucket}, ts) AS b FROM zoned", f"SELECT CASE WHEN ts > now() THEN ts ELSE {bucket} END AS b FROM zoned",
+                            f"SELECT {bucket} AS b FROM zoned UNION SELECT {bucket} FROM zoned"):
+                    cur.execute(sql)
+                    table = cur.fetch_arrow_table()
+                    assert table.schema.field("b").type == kind, sql
+                    assert table["b"].cast(pa.timestamp("us", "UTC")).to_pylist() == [start], sql
+
+
 def test_sql_date_functions_take_parameters():
     pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc

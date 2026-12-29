@@ -1,0 +1,10 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+table changes: each row of trades
+  let earlier = last(trades of sym before ts)
+  keep price
+  previous = earlier.price
+  change   = price - earlier.price

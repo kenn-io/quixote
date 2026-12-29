@@ -305,7 +305,7 @@ void FramesAcrossPartitionRanges() {
   Session session(runtime, 384 << 20);
   for (const auto& [start, end, exclude] : {std::tuple<int64_t, int64_t, bool>{-2, 0, false}, {-1, 1, false}, {-9, -1, false}, {1, 6, false},
                                             {-100, 100, false}, {0, 100, false}, {-9, 6, true}, {-100, 100, true}}) {
-    std::vector<Cell> count, sum, low, high, distinct, first;
+    std::vector<Cell> count, sum, low, high, distinct, first, middle;
     for (size_t row = 0; row < values.size(); ++row) {
       std::vector<int64_t> frame;
       Cell leading;
@@ -328,6 +328,8 @@ void FramesAcrossPartitionRanges() {
       sum.push_back(total);
       low.push_back(least);
       high.push_back(most);
+      std::ranges::sort(frame);
+      middle.push_back(frame.empty() ? Cell{} : Cell{frame[(frame.size() - 1) / 2]});
     }
     const auto v = Col("v");
     // The order key counts the rows of a partition, so a distance in it is as many rows.
@@ -335,10 +337,10 @@ void FramesAcrossPartitionRanges() {
       auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({"p"}, {{"o"}},
                   {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
-                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
+                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first"), v.QuantileDisc(0.5).Alias("mid")},
                   {unit, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
           .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
-                   Col("d"), Col("first")})
+                   Col("d"), Col("first"), Col("mid")})
           .Collect({.profile = true});
       CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
       CHECK(Values(result, 2) == count);
@@ -348,6 +350,7 @@ void FramesAcrossPartitionRanges() {
       CHECK(Values(result, 6) == high);
       CHECK(Values(result, 7) == distinct);
       CHECK(Values(result, 8) == first);
+      CHECK(Values(result, 9) == middle);
       // The ranges did run apart.
       CHECK(HasSpan(result.profile(), "Window.Partition"));
     }
@@ -377,10 +380,10 @@ void FramesAcrossRowRanges() {
     }
     const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {positions, values}, 3, true)});
     for (const auto& [start, end] : {std::pair<int64_t, int64_t>{-2, 0}, {-1, 1}, {-5, -1}, {1, 4}, {0, 0}, {-3, -3}, {2, 1}}) {
-      std::vector<Cell> count, sum, least, first, number, lag, lead;
+      std::vector<Cell> count, sum, least, first, number, lag, lead, best;
       for (int64_t row = 0; row < rows; ++row) {
         int64_t present = 0;
-        Cell total, low, leading;
+        Cell total, low, leading, high, greatest;
         const auto from = std::max<int64_t>(0, row + start), to = std::min(rows - 1, row + end);
         for (auto other = from; other <= to; ++other) {
           const auto value = values[other];
@@ -389,7 +392,9 @@ void FramesAcrossRowRanges() {
           ++present;
           total = total.value_or(0) + *value;
           low = std::min(low.value_or(*value), *value);
+          if (!high || *value > *high) high = value, greatest = other;
         }
+        best.push_back(greatest);
         count.push_back(present);
         sum.push_back(total);
         least.push_back(low);
@@ -400,7 +405,7 @@ void FramesAcrossRowRanges() {
       }
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({}, {{"o"}}, {v.Count().Alias("n"), v.Sum().Alias("s"), v.Min().Alias("lo"), v.FirstValue().Alias("first"),
-                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead")},
+                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead"), Col("o").ArgMax(v).Alias("best")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.profile = true});
       CHECK(EvaluatedByRows(result.profile()));
@@ -412,6 +417,7 @@ void FramesAcrossRowRanges() {
       CHECK(Values(result, 6) == number);
       CHECK(Values(result, 7) == lag);
       CHECK(Values(result, 8) == lead);
+      CHECK(Values(result, 9) == best);
     }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
@@ -950,10 +956,15 @@ void TextAcrossRanges() {
     const auto two = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({}, {{"o"}}, {t.FirstValue().Alias("first")}, {WindowFrame::Unit::Rows, -1, 0})
         .Collect({.profile = true});
-    CHECK(!EvaluatedByRows(two.profile()));
+    const auto latest = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"o"}}, {t.ArgMax(Col("o")).Alias("last")}, {WindowFrame::Unit::Rows, -1, 0})
+        .Collect({.profile = true});
+    CHECK(!EvaluatedByRows(two.profile()) && !EvaluatedByRows(latest.profile()));
     std::vector<Text> before{values[0]};
     before.insert(before.end(), values.begin(), values.end() - 1);
     CHECK(texts(two, 3) == before);
+    for (size_t row = 0; row < rows; ++row) if (values[row]) before[row] = values[row];
+    CHECK(texts(latest, 3) == before);
 
     // The first string can go into every row too. The last one up to a row is that of the row itself.
     const auto so_far = [&](const Expr& function) {
@@ -988,11 +999,14 @@ void RowRangesKeepFloatingPointBits() {
     const auto run = [&](size_t range, size_t contexts) {
       Scoped steps(sort_step_rows, SortStepRows{.output = range});
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo")},
+          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo"),
+                                v.CovarPop(Col("o")).Alias("c"), Col("o").RegrSlope(v).Alias("slope"), Col("o").ArgMin(v).Alias("least")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.max_contexts = contexts, .profile = true});
       CHECK(EvaluatedByRows(result.profile()));
-      return std::array{Values(result, 0), Values(result, 2), Values(result, 3), Values(result, 4), Values(result, 5)};
+      std::array<std::vector<Cell>, 8> columns;
+      for (size_t c = 0; c < columns.size(); ++c) columns[c] = Values(result, c ? c + 1 : 0);
+      return columns;
     };
     const auto whole = run(1000, 1);
     for (const size_t range : {11, 16, 40}) CHECK(run(range, 4) == whole);

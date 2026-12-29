@@ -633,13 +633,16 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
                              std::shared_ptr<QueryBudget> budget,
                              const BoundPlan& plan,
                              std::span<const DistinctOperand> operands,
-                             size_t contexts, uint64_t input_rows, size_t cache_bytes)
+                             size_t contexts, uint64_t input_rows, size_t cache_bytes,
+                             uint32_t max_row_text, size_t partition_threshold)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       contexts_(contexts),
       input_rows_(input_rows),
       cache_bytes_(cache_bytes),
+      max_row_text_(max_row_text),
+      partition_threshold_(partition_threshold),
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
@@ -820,6 +823,7 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
   const size_t n = at_eof ? std::min(tbl.size(), ws.eof_row + DistinctReducer::kStepRows) : tbl.size();
   const size_t width = tbl.width();
   const size_t stride = op.layout.row_stride;
+  const uint32_t max_row_text = max_row_text_;
   ws.row_scratch.resize(stride);
 
   for (size_t r = ws.eof_row; r < n; ++r) {
@@ -834,8 +838,9 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
         if (tbl.ValidAt(r * width + c) && op.layout.tuple_types[c].has_byte_offsets())
           row_text += tbl.GetText(tbl.KeyAt(r * width + c)).size();
       }
+      if (row_text > max_row_text) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
       if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
-                           st.text.size() > UINT32_MAX - row_text)) {
+                           st.text.size() > max_row_text - row_text)) {
         FlushChunkToPartition(d, wo, p, !at_eof);
       }
     }
@@ -1369,7 +1374,7 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
         }
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
         wo.local_rows += valid_count;
-        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
+        if (contexts_ >= 2 && tbl.size() > partition_threshold_) {
           // Of the last rows, what comes after this tile does not count yet.
           const double read = double(w.rows_read) - double(w.last_read) * (1 - double(tile_start + n) / double(total_rows));
           const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
@@ -1449,6 +1454,7 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           if (++st.count == op.chunk_rows) FlushChunkToPartition(d, wo, p, true);
         }
       } else {
+        const uint32_t max_row_text = max_row_text_;
         for (size_t r = 0; r < n; ++r) {
           if (!w.tile_val_valid[r]) continue;
           const size_t p = static_cast<size_t>(w.tile_h64[r] >> shift);
@@ -1457,9 +1463,9 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           for (size_t ts = 0; ts < key_text_count_; ++ts)
             row_text += w.tile_key_strs[r * key_text_count_ + ts].length;
           if (vkind == LaneKind::Text) row_text += w.tile_val_strs[r].length;
-          if (row_text > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
+          if (row_text > max_row_text) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
           if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
-                               st.text.size() > UINT32_MAX - row_text)) {
+                               st.text.size() > max_row_text - row_text)) {
             FlushChunkToPartition(d, wo, p, true);
           }
           if (st.rows.empty()) st.rows.resize(op.chunk_rows * stride);

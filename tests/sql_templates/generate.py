@@ -91,6 +91,9 @@ class File:
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
+        self.insert(name, rows)
+
+    def insert(self, name, rows):
         self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
 
     def key(self, table, *columns):

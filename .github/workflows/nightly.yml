@@ -52,14 +52,18 @@ jobs:
         run: |
           uv run --no-sync python scripts/workspace.py check
           cmake --preset parquet -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build --preset parquet --target sqltest
+          cmake --build --preset parquet --target sqltest join_order_test
       - name: Run generated files with a new seed
         run: |
           echo "The seed is $GITHUB_RUN_ID."
           # A template or a mode that fails does not keep the others from being run.
           failed=0
           uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql || failed=1
-          for mode in "" --stress --little-memory; do build/parquet/sqltest $mode build/generated-sql || failed=1; done
+          uv run --no-sync python tests/sancho_slow/random_programs.py --seed "$GITHUB_RUN_ID" --files 300 build/parquet/sqltest build/generated-sancho || failed=1
+          for mode in "" --stress --little-memory; do
+            build/parquet/sqltest $mode build/generated-sql || failed=1
+            build/parquet/sqltest $mode build/generated-sancho || failed=1
+          done
           exit $failed
       - name: Repeat all files with small limits
         if: always() && steps.build.outcome == 'success'
@@ -81,6 +85,9 @@ jobs:
           repeat --stress 20 || failed=1
           repeat --little-memory 10 || failed=1
           exit $failed
+      - name: Try the order of joins on disk with every limit
+        if: always() && steps.build.outcome == 'success'
+        run: build/parquet/join_order_test all
       - name: Build with ThreadSanitizer
         id: tsan
         if: always() && steps.build.outcome == 'success'
@@ -89,7 +96,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
           cmake --build build/tsan --target sqltest query_test sort_test window_frame_test window_join_test topk_cutoff_test \
-            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test
+            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test
           # The limits of the tests are for a build that is many times faster.
           sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
           # ThreadSanitizer cannot place its own memory if the system spreads addresses more than this.
@@ -98,11 +105,11 @@ jobs:
         if: always() && steps.tsan.outcome == 'success'
         run: |
           ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
-            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows)$'
+            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order)$'
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
-        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql
+        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql build/generated-sancho
 
   oldest-compiler:
     # Installs from source, as the guide says it. All other jobs have a newer compiler.

@@ -1216,18 +1216,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       }
       if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
       auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-      // The header alone takes at least eight bytes. A fixed-size copy
-      // at each end covers a short row, possibly writing the middle twice.
-      const auto* src = rows_base + r * stride;
-      if (stride <= 16) {
-        std::memcpy(dst, src, 8);
-        std::memcpy(dst + stride - 8, src + stride - 8, 8);
-      } else if (stride <= 32) {
-        std::memcpy(dst, src, 16);
-        std::memcpy(dst + stride - 16, src + stride - 16, 16);
-      } else {
-        std::memcpy(dst, src, stride);
-      }
+      std::memcpy(dst, rows_base + r * stride, stride);
       // Store the start of every field, including NULL. The next offset
       // also terminates the first key, whose slot holds its hash.
       for (size_t ts = 0; ts < text_count; ++ts) {

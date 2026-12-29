@@ -4,6 +4,8 @@
 // to fail is dropped by a filter, stands under a null, and is taken alone. The same program is built a second time with
 // QUIXOTE_ROWS_FROM_PARQUET, where a file is between the rows and the query. Then decimals come in 4 or 8 bytes.
 #include "block_rows.h"
+#include "expression.h"
+#include "time_zone.h"
 
 namespace blocks {
 namespace {
@@ -411,6 +413,14 @@ int64_t InNepal(int64_t second, bool local) {
   return second < kFirst + (local ? kIndian : 0) ? kMean : second < kSecond + (local ? kNow : 0) ? kIndian : kNow;
 }
 
+// The first instant in Nepal whose local time is not earlier than `ticks`, or the first one from which on none is. In 1920
+// the clocks went back by eleven minutes, and in 1986 forward by a quarter of an hour.
+int64_t InstantInNepal(int64_t ticks, int64_t second, bool first) {
+  const int64_t mean = 20476 * second, indian = 19800 * second, now = 20700 * second, back = -1577943676 * second, forward = 504901800 * second;
+  if (first) return ticks < back + mean ? ticks - mean : ticks < forward + indian ? ticks - indian : std::max(forward, ticks - now);
+  return ticks <= back + indian ? ticks - mean : ticks <= forward + now ? std::min(forward, ticks - indian) : ticks - now;
+}
+
 void Dates() {
   constexpr size_t count = 1300;
   constexpr int64_t kDay = 86400;
@@ -419,7 +429,7 @@ void Dates() {
   // rows has blocks with a few dates of other centuries.
   const std::vector<int64_t> edges{DayOf(1900, 1, 1), DayOf(2099, 12, 31), DayOf(1900, 2, 28), DayOf(1900, 3, 1), DayOf(2000, 2, 29),
                                    DayOf(2000, 12, 31), DayOf(2004, 12, 31), DayOf(2021, 1, 3), DayOf(2024, 1, 31), 0, -1,
-                                   DayOf(1999, 12, 31)};
+                                   DayOf(1999, 12, 31), DayOf(1986, 1, 1), DayOf(1919, 12, 31), DayOf(1986, 1, 1), DayOf(1920, 1, 1)};
   const std::vector<int64_t> outside{DayOf(1899, 12, 31), DayOf(2100, 1, 1), DayOf(2100, 2, 28), DayOf(2100, 12, 31), DayOf(2101, 1, 1),
                                      DayOf(1700, 3, 1), DayOf(2250, 6, 30)};
   struct Kind {
@@ -506,6 +516,11 @@ void Dates() {
           const auto t = rows.At(column, r);
           const auto second = date ? 1'000'000 : width / kDay, ticks = static_cast<int64_t>(t.number) * (date ? kDay * second / width : 1);
           return t.kind ? N(ticks + (local ? -second : second) * InNepal(Floor(ticks, second), local)) : null;
+        }});
+      for (const auto rule : {quixote::detail::InstantRule::First, quixote::detail::InstantRule::Over})
+        if (!type.is_date()) cases.push_back({quixote::detail::ExprAccess::InstantOf(x, "Asia/Kathmandu", rule), [=, &rows, width = width](size_t r) {
+          const auto t = rows.At(column, r);
+          return t.kind ? N(InstantInNepal(static_cast<int64_t>(t.number), width / kDay, rule == quixote::detail::InstantRule::First)) : null;
         }});
       for (const auto& [unit, length] : seconds) {
         // The time of day makes a timestamp of a date.

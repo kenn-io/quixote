@@ -12,10 +12,11 @@ sancho::Core sancho::Read(std::string_view program, detail::PlanWork& work) {
 
 Query Session::Sancho(std::string_view program, const std::map<std::string, Query>& tables) const {
   return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement& active) {
-    sql::StatementState statement(active, program.size());
+    const auto text = std::make_shared<const sql::SqlText>(std::string(program));
+    sql::StatementState statement(active, text);
     const std::vector<sql::BoundParam> parameters;
     sql::PlannerState catalog{*this, statement, tables, parameters};
-    return sancho::Plan(catalog, sancho::Read(program, catalog.plan_work));
+    return sancho::Plan(catalog, *text, sancho::Read(program, catalog.plan_work));
   });
 }
 }  // namespace quixote

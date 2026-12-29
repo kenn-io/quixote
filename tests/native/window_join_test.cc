@@ -51,7 +51,8 @@ std::vector<Expr> Everything() {
 // These look at the rows of a series before the first range, and only at those that the ranges need.
 std::vector<Expr> Prepared() {
   return {Col("v").CountDistinct().Alias("kinds"), detail::ExprAccess::SumDistinct(Col("v")).Alias("sum of kinds"),
-          Col("v").FirstValue(true).Alias("first value"), Col("v").LastValue(true).Alias("last value")};
+          Col("v").FirstValue(true).Alias("first value"), Col("v").LastValue(true).Alias("last value"),
+          Col("v").QuantileDisc(0.5).Alias("middle")};
 }
 // The aggregates of every left row, one column after the other.
 Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4,
@@ -112,7 +113,7 @@ void AgreesWithAllPairs() {
     if (from) range.start = *from;
     if (to) range.end = *to;
     range.include_start = pick(0, 1), range.include_end = pick(0, 1);
-    Rows expected(7), prepared(4);
+    Rows expected(7), prepared(5);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
       for (size_t j = 0; j < right[0].size(); ++j) {
@@ -143,6 +144,8 @@ void AgreesWithAllPairs() {
       prepared[1].push_back(kinds.empty() ? Cell{} : Cell{std::accumulate(kinds.begin(), kinds.end(), int64_t{0})});
       prepared[2].push_back(values.empty() ? Cell{} : Cell{values.front()});
       prepared[3].push_back(values.empty() ? Cell{} : Cell{values.back()});
+      std::ranges::sort(values);
+      prepared[4].push_back(values.empty() ? Cell{} : Cell{values[(values.size() - 1) / 2]});
     }
     const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
     CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
@@ -292,6 +295,8 @@ void Rejects() {
   CHECK(code({Col("v").AnyValue().Alias("x"), Col("v").NthValue(2).Alias("y")}, {-1, 0}) == std::nullopt);
   for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").EwmMean(0.5), Col("v").Add(Col("v")), Col("v")})
     CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
+  for (const auto& other : {Col("v").ArgMin(Col("ts")), Col("v").Corr(Col("ts")), Col("v").ListAgg()})
+    CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
 }
 }  // namespace

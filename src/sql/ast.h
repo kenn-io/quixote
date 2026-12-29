@@ -5,6 +5,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,16 +15,45 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/value.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::sql {
 
+// The text of a statement, of a script, or of the query of a view. The syntax tree points into it, and so do the places of
+// errors.
+struct Position;
+class SqlText final : public detail::SourceText {
+ public:
+  explicit SqlText(std::string sql, std::string view = {}) : sql_(std::move(sql)), view_(std::move(view)) {}
+  const std::string& sql() const noexcept { return sql_; }
+  // The number of the line, from 1, that the byte `offset` is in.
+  size_t Line(size_t offset) const;
+  // The character `column` of a line, both from 1, for a language that counts them itself.
+  Position At(size_t line, size_t column) const;
+  // The error, and below it the line with a mark at the place. Of a long line, only the part around it.
+  std::string Describe(uint64_t at, const std::string& message) const override;
+  void ReadAs(const std::string& name) const override;
+
+ private:
+  const std::string sql_;
+  const std::string view_;  // its name, or empty
+  mutable std::mutex mutex_;
+  mutable std::string read_as_;
+};
+
 struct Position {
-  size_t line = 1;
-  size_t column = 1;
+  size_t offset = 0;
+  const SqlText* text = nullptr;  // Without one, nobody wrote this.
 };
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
+bool NamesPlace(const EngineError& error);  // Whether its message begins with a place.
+// The text of an error with `more` at the end of its message. The line that it may show stays below that.
+std::string AddToMessage(std::string error, const std::string& more);
+// For the values that expressions from there compute. Nothing for the first place of a text: no expression begins there, but
+// ones that nobody wrote can have it.
+detail::Place PlaceOf(Position pos);
 
 // The tallest expression tree the recursive binder accepts: 1000 chained operators,
 // DuckDB's default max_expression_depth, have height 1001.
@@ -483,15 +513,19 @@ struct StatementAst {
   StatementBody body;
   size_t param_count = 0;
   bool numbered_params = false;
-  std::string source_text;
-  Position source_pos{1, 1};  // where that begins in the whole text
+  std::shared_ptr<const SqlText> text;  // which `body` points into. That of a whole script for each of its statements
+  std::string_view source_text;         // the part of it that is this statement
+  Position source_pos{};
   // If there are any, the queries of `body` lack these limits. The planner parses the text again with the values.
   std::vector<LimitParam> limit_params;
 };
 
 // Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
 using HostAggregateNames = std::function<bool(const std::string&)>;
-StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {}, const LimitValues* limits = nullptr);
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {});
+StatementAst ParseStatement(std::shared_ptr<const SqlText> text, HostAggregateNames host_aggregates);
+// The same statement with these limits.
+StatementAst ParseAgain(const StatementAst& statement, HostAggregateNames host_aggregates, const LimitValues& limits);
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement

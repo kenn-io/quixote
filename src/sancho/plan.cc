@@ -97,7 +97,8 @@ std::vector<Needs> FindNeeds(const Core& core) {
 
 class Planner {
  public:
-  Planner(sql::PlannerState& catalog, const Core& core) : catalog_(catalog), core_(core), needs_(FindNeeds(core)), done_(core.size()) {}
+  Planner(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core)
+      : catalog_(catalog), text_(text), core_(core), needs_(FindNeeds(core)), done_(core.size()) {}
 
   Query Run() {
     for (std::size_t t = 0; t < core_.size(); ++t) {
@@ -168,7 +169,7 @@ class Planner {
   }
 
   Rows ReadInput(const TableCore& input, const Needs& needs) {
-    const auto found = sql::FindNamedTable(catalog_, input.name, {input.place.line, input.place.column});
+    const auto found = sql::FindNamedTable(catalog_, input.name, text_.At(input.place.line, input.place.column));
     if (!found) Refuse(input.place, "there is no table '" + input.name + "'", "register it in the session, or give it with the call");
     const auto visible = [](const sql::ColumnRef& column) { return !column.hidden && !column.second_name; };
     std::vector<Expr> checks, columns;
@@ -371,6 +372,7 @@ class Planner {
   }
 
   sql::PlannerState& catalog_;
+  const sql::SqlText& text_;
   const Core& core_;
   const std::vector<Needs> needs_;
   std::vector<std::optional<Rows>> done_;
@@ -378,5 +380,5 @@ class Planner {
 };
 }  // namespace
 
-Query Plan(sql::PlannerState& catalog, const Core& core) { return Planner(catalog, core).Run(); }
+Query Plan(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core) { return Planner(catalog, text, core).Run(); }
 }  // namespace quixote::sancho
