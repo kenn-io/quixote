@@ -24,6 +24,9 @@ def test_query_typing():
      'invalid-argument-type'),
     ('qe.Session(qe.Runtime()).from_arrow(object()).limit("2")', 'invalid-argument-type'),
     ('qe.col("x").alias(12)', 'invalid-argument-type'),
+    ('qe.col("x").first()', 'missing-argument'),
+    ('qe.col("x").slice(1, 2)', 'missing-attribute'),
+    ('list(qe.col("x"))', 'invalid-argument-type'),
     ('qe.Session(qe.Runtime()).scan_parquet(b"data.parquet")', 'invalid-argument-type'),
 ])
 def test_query_typing_rejects_wrong_inputs(tmp_path, call, diagnostic):

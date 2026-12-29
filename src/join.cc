@@ -133,7 +133,7 @@ uint64_t LongestFit(uint64_t most, uint64_t bytes, Size&& size) {
 
 std::size_t KeyIndex(const Schema& schema, const std::string& name) {
   auto field = std::ranges::find(schema.fields, name, &Field::name);
-  if (field == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown join key: " + name);
+  if (field == schema.fields.end()) ThrowUnknown("unknown join key: ", schema.fields, name);
   return field - schema.fields.begin();
 }
 
@@ -4597,7 +4597,7 @@ JoinPartLimits& PartLimits() {
 
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
-    JoinType type, const std::optional<Expr>& filter, const std::string& suffix) {
+    JoinType type, const std::optional<Expr>& filter, const std::string& suffix, const std::vector<std::string>& right_key_names) {
   if (type > JoinType::RightAnti || left_keys.size() != right_keys.size() ||
       (type == JoinType::Cross && !left_keys.empty()))
     throw EngineError(ErrorCode::Invalid, "join type and key counts are incompatible");
@@ -4626,8 +4626,11 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
   plan->combined = a;
   if (KeepUnmatchedRight(type))
     for (auto& field : plan->combined.fields) field.nullable = true;
-  for (auto field : b.fields) {
-    if (std::ranges::find(a.fields, field.name, &Field::name) != a.fields.end()) field.name += suffix;
+  for (std::size_t i = 0; i < b.fields.size(); ++i) {
+    auto field = b.fields[i];
+    const auto key = static_cast<std::size_t>(std::ranges::find(plan->right_keys, i) - plan->right_keys.begin());
+    if (key < right_key_names.size()) field.name = right_key_names[key];
+    else if (std::ranges::find(a.fields, field.name, &Field::name) != a.fields.end()) field.name += suffix;
     if (KeepUnmatchedLeft(type)) field.nullable = true;
     plan->combined.fields.push_back(std::move(field));
   }

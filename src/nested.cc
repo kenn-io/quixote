@@ -617,7 +617,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
-// Leaves the elements `first` to `last` of a list. Positions count from one, or from the end if negative.
+// Leaves the elements `first` to `last` of a list, as SlicePositions() gives them.
 static void Narrow(NestedRow& list, Int128 first, Int128 last) {
   const Int128 size = ListSize(list);
   if (first < 0) first += size + 1;
@@ -1161,7 +1161,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         failed = positions && (error(b) || error(c));
         if (positions && !failed) {
           value = left;
-          Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          const auto [first, last] = SlicePositions(expr.value, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          Narrow(value.nested, first, last);
         }
       } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {

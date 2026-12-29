@@ -140,6 +140,11 @@ Expr detail::ExprAccess::WithType(const Expr& expr, Type type) {
 Expr detail::ExprAccess::SliceAt(Expr value, Expr position) {
   return Make({Op::Slice, {}, 0, Type::Utf8, value.node_, position.node_});
 }
+Expr detail::ExprAccess::SqlSlice(Expr value, Expr first, Expr last) {
+  ExprNode node{Op::Slice, {}, 0, Type::Utf8, value.node_, first.node_};
+  node.otherwise = last.node_;
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -227,6 +232,7 @@ Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::ListAgg, *this, OrderKeys(order_by));
 }
 Expr Expr::First(std::vector<SortKey> order_by) const {
+  if (order_by.empty()) throw EngineError(ErrorCode::Invalid, "first requires an order, because rows have none of their own; any_value gives any one of the values");
   return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
 }
 Expr Expr::Last(std::vector<SortKey> order_by) const {
@@ -659,9 +665,12 @@ Expr Expr::Substr(Expr start, std::optional<Expr> length) const {
   if (length) node.otherwise = length->node_;
   return detail::ExprAccess::Make(std::move(node));
 }
-Expr Expr::Slice(Expr first, std::optional<Expr> last) const {
-  detail::ExprNode node{detail::Op::Slice, {}, 0, Type::Utf8, node_, first.node_};
-  node.otherwise = last ? last->node_ : Lit(int64_t{-1}).node_;
+Expr Expr::SliceRange(int64_t begin, std::optional<int64_t> end) const {
+  return SliceRange(Lit(begin), end ? std::optional(Lit(*end)) : std::nullopt);
+}
+Expr Expr::SliceRange(Expr begin, std::optional<Expr> end) const {
+  detail::ExprNode node{detail::Op::Slice, {}, detail::kSliceFromZero | (end ? 0 : detail::kSliceToEnd), Type::Utf8, node_, begin.node_};
+  if (end) node.otherwise = end->node_;
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::Left(Expr count) const {
@@ -1029,7 +1038,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     for (std::size_t i = 0; i < input.schema.fields.size() - input.hidden; ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
     }
-    throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
+    ThrowUnknown("unknown field: ", std::span(input.schema.fields).first(input.schema.fields.size() - input.hidden), node.name);
   }
   if (node.op == Op::Alias) {
     auto bound = Bind(*node.left, input, reduction, extract);
@@ -1306,6 +1315,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::Slice && left.field.type.is_list()) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
+    result->value = node.value;
     result->type = left.field.type;
     result->nullable = left.field.nullable;
     auto name = "slice(" + left.field.name;
@@ -1322,6 +1332,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::ListLength || node.op == Op::ListElement || (node.op >= Op::ListContains && node.op <= Op::ListAny))
     return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    if (node.op == Op::ListElement && left.field.type.is_text())
+      throw EngineError(ErrorCode::Type, "one position gives an element of a list. For a character of a text take a part of it, such as name[0:1]");
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
     result->value = node.value;
@@ -2671,6 +2683,17 @@ static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const Boun
   return rows;
 }
 
+void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name) {
+  message += name;
+  constexpr std::string_view kSuffix = "_right";
+  if (name.ends_with(kSuffix)) {
+    const auto key = name.substr(0, name.size() - kSuffix.size());
+    if (std::ranges::find(fields, key, &Field::name) != fields.end())
+      message += ". A key that both sides of a join share is one column: write " + key + ". To keep both, give the keys of each side, in Python with left_on and right_on";
+  }
+  throw EngineError(ErrorCode::Invalid, std::move(message));
+}
+
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   const PlanWorkAllowance allowance(expressions.size());
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
@@ -2698,7 +2721,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
       auto column = std::ranges::find(next, columns.end(), named.name, &Field::name);
       if (column == columns.end()) {
         column = std::ranges::find(columns.begin(), next, named.name, &Field::name);
-        if (column == next) throw EngineError(ErrorCode::Invalid, "unknown field: " + named.name);
+        if (column == next) ThrowUnknown("unknown field: ", columns, named.name);
       }
       binding = {input.values[column - columns.begin()], *column};
       binding.field.name = node.name;
@@ -3319,7 +3342,7 @@ size_t WindowValueColumn(BoundPlan& projected, const Binding& value) { return Pr
 namespace {
 size_t SortColumn(const Schema& schema, const std::string& name) {
   const auto it = std::ranges::find(schema.fields, name, &Field::name);
-  if (it == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + name);
+  if (it == schema.fields.end()) ThrowUnknown("unknown field: ", schema.fields, name);
   return static_cast<size_t>(it - schema.fields.begin());
 }
 
