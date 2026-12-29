@@ -480,8 +480,11 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
-`lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
+`lower()` and `upper()` change the letters of all scripts, as Unicode 15.0 lists
+them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
+whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
+nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
+that stands inside a word. `initcap()` capitalizes the first ASCII letter of each
 word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
 lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
@@ -557,6 +560,9 @@ zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 current row and every one before it. So `range_between(-10, 0, exclude="following")`
 does not take later rows with the same key. Peers stand in input order. SQL has no
 words for these two.
+
+Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
+Quantiles, `string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
@@ -732,8 +738,8 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions), and also
-`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+It takes the aggregates of [window functions](#window-functions) that read one column, and
+also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types. Without rows a sum is null and a count zero.
 Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
@@ -815,8 +821,9 @@ Each query has a working memory budget. It covers execution state, temporary
 buffers and results that have not been handed to the caller.
 
 In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of the
-memory of the host, or of the container's cgroup if that is less (`R`). It does
-not depend on how much is free. An omitted `Session` `query_memory_limit`
+memory of the host, or of the container's cgroup if that is less (`R`). In a
+container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
+does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
 headroom for a nested `collect()` while a `stream()` is open. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
@@ -892,6 +899,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | A query never starts, and there is no message | Three or four streams or cursors have rows that you have not read, and each keeps the memory limit of its query. Read them to the end, close them, or lower the [limit of each query](adbc.md#several-open-cursors). |
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
+| Texts of a Parquet file come back as bytes | The file does not say that they are text. Read it with [`binary_as_string=True`](parquet.md). |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, and the one that it replaced is gone then, because Quixote does not wait until the disk has all of it. If that matters, sync the file and its folder after the write, in Python with `os.fsync`, or on macOS with `fcntl.F_FULLFSYNC`. |
 

@@ -870,6 +870,26 @@
     ]
   },
   {
+    "component": "Unicode simple case mappings",
+    "version": "15.0.0",
+    "source": "https://www.unicode.org/Public/15.0.0/ucd/UnicodeData.txt",
+    "source_sha256": "806e9aed65037197f1ec85e12be6e8cd870fc5608b4de0fffd990f689f376a73",
+    "generator": "scripts/make_letter_case.py",
+    "copy": "src/letter_case.inc",
+    "sha256": "5ca29d63e7fb1b5e5177faa091674b0ba4ff723aaa214f0e3fd3e8b5a7a34e4e",
+    "selected": [
+      "Simple_Uppercase_Mapping",
+      "Simple_Lowercase_Mapping"
+    ],
+    "edits": [
+      "Written as ranges of letters with the distance to the other case."
+    ],
+    "license": {
+      "copy": "third_party/licenses/unicode-LICENSE.txt",
+      "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+    }
+  },
+  {
     "component": "IANA time zone database",
     "version": "2026f",
     "source": "https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz",

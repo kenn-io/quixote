@@ -1,0 +1,8 @@
+sym   ts                   price   previous  change
+text  instant              float   float?    float?
+AAPL  2026-03-02 14:30:10  180.25  missing   missing
+AAPL  2026-03-02 14:31:40  180.25  180.25    0.0
+AAPL  2026-03-02 14:35:20  181.25  180.25    1.0
+AAPL  2026-03-02 14:36:10  180.75  181.25    -0.5
+MSFT  2026-03-02 14:30:15  420.25  missing   missing
+MSFT  2026-03-02 14:35:30  420.75  420.25    0.5

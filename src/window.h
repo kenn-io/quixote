@@ -29,7 +29,8 @@ struct Decay {
 };
 struct WindowFunction {
   Op op;
-  size_t column = 0;
+  // The input, and what an arg_min or arg_max compares, or the x of a statistic of two numbers.
+  size_t column = 0, by = 0;
   uint64_t offset = 0;
   std::shared_ptr<const BoundExpr> fallback, aggregate;
   // Null for the default frame, from the start of the partition through the current row's peers.
@@ -39,6 +40,8 @@ struct WindowFunction {
   bool ignore_nulls = false;
   std::shared_ptr<const Decay> decay{};
 };
+// Whether the function reads the column `by`. As a window function, FirstKept is arg_min or arg_max.
+bool HasSecondColumn(Op op);
 struct WindowPlan {
   std::vector<BoundPlan::OrderKey> keys;
   size_t partition_keys;

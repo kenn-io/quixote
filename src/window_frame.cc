@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "window_frame.h"
+#include "collected.h"
 #include "nested.h"
 #include "temporal.h"
 
@@ -640,7 +641,7 @@ struct FunctionContext {
   std::shared_ptr<BudgetResource> resource;
   std::shared_ptr<QueryBudget> budget;
   const WindowFunction& function;
-  Type input = Type::Int64;
+  Type input = Type::Int64, by = Type::Int64;
   unsigned block_bits = 0;
   // The first order key, for a mean that is weighted by it.
   size_t order_column = 0;
@@ -696,6 +697,7 @@ class FrameFunction {
   ColumnCursor Cursor(const FunctionInput& input) const {
     return {input.rows, context_.input, context_.function.column};
   }
+  ColumnCursor SecondCursor(const FunctionInput& input) const { return {input.rows, context_.by, context_.function.by}; }
   FunctionContext context_;
 
  private:
@@ -859,6 +861,37 @@ struct MomentsFold {
   static Value Lift(Lane lane) { return {{lane, 0}, 1}; }
 };
 
+// The row with the least or the greatest key, and the first one where some have the same.
+template <class Key, bool max>
+struct ExtremeRowFold {
+  struct Value {
+    Key key{};
+    size_t row = kNoRow;
+  };
+  static Value Identity() { return {}; }
+  static Value Fold(const Value& a, const Value& b) {
+    if (a.row == kNoRow || b.row == kNoRow) return a.row == kNoRow ? b : a;
+    return (max ? Less(a.key, b.key) : Less(b.key, a.key)) ? b : a;
+  }
+
+ private:
+  static bool Less(const Key& a, const Key& b) {
+    if constexpr (std::is_same_v<Key, double>) return FloatCompare(a, b) < 0;
+    else return a < b;
+  }
+};
+
+struct PairFold {
+  using Value = PairMoments;
+  static Value Identity() { return {}; }
+  static Value Fold(const Value& a, const Value& b) {
+    if (!a.count || !b.count) return a.count ? a : b;
+    auto both = a;
+    both.Merge(b);
+    return both;
+  }
+};
+
 template <class Fold>
 class FoldInFrame : public FrameFunction {
  public:
@@ -932,12 +965,112 @@ class FoldInFrame : public FrameFunction {
   std::array<CountWindow, 3> counts_;
 };
 
-// first_value, last_value and nth_value, and lag and lead where they pass over nulls.
-// Each picks a row, and the picked rows are then copied together.
-class ValueInFrame : public FrameFunction {
+// Folds two columns: `load` gives what a row adds.
+template <class Fold>
+class TwoColumnFold {
  public:
-  explicit ValueInFrame(FunctionContext context)
-      : FrameFunction(std::move(context)), picked_(context_.resource.get()), present_(context_.resource.get()) {}
+  explicit TwoColumnFold(const FunctionContext& context) : folds_{Make(context), Make(context), Make(context)} {}
+  void Restart(size_t row) { for (auto& fold : folds_) fold.Restart(row); }
+  template <class Load>
+  typename Fold::Value At(const FunctionInput& input, size_t i, Load load) {
+    auto value = folds_[0].Move(input.frames.ranges[0][i], input.interrupt, load);
+    for (size_t part = 1; part < input.frames.parts; ++part)
+      value = Fold::Fold(value, folds_[part].Move(input.frames.ranges[part][i], input.interrupt, load));
+    return value;
+  }
+
+ private:
+  static FoldWindow<Fold> Make(const FunctionContext& context) { return {context.resource.get(), context.block_bits}; }
+  std::array<FoldWindow<Fold>, 3> folds_;
+};
+
+// corr, covar_pop, covar_samp and regr_slope over the rows where both numbers are there.
+class PairsInFrame : public FrameFunction {
+ public:
+  explicit PairsInFrame(FunctionContext context) : FrameFunction(std::move(context)), fold_(context_) {}
+
+  Column Evaluate(const FunctionInput& input) override {
+    FixedOutput output(context_.budget, input.output, input.count);
+    auto y = Cursor(input), x = SecondCursor(input);
+    const auto load = [&](size_t row) {
+      if (!y.Valid(row) || !x.Valid(row)) return PairMoments{};
+      return PairMoments::Of(NumericValue(y.Get<Int128>(row), y.type()), NumericValue(x.Get<Int128>(row), x.type()));
+    };
+    ForEachRow(input, [&](RowRange rows) { fold_.Restart(rows.begin); }, [&](size_t i) {
+      const auto moments = fold_.At(input, i, load);
+      const auto value = moments.count ? Statistic(context_.function.op, moments) : std::nullopt;
+      if (value) output.Set(i, *value);
+      else output.SetNull(i);
+    });
+    return output.Finish();
+  }
+
+ private:
+  TwoColumnFold<PairFold> fold_;
+};
+
+// Functions that pick a row for each frame. The picked rows are then copied together.
+class PickedRow : public FrameFunction {
+ public:
+  explicit PickedRow(FunctionContext context) : FrameFunction(std::move(context)), picked_(context_.resource.get()) {}
+
+ protected:
+  Column Copy(const FunctionInput& input, ColumnCursor& column) const;
+  std::pmr::vector<size_t> picked_;
+};
+
+// Rows outside the frame or partition take the function's default, or null.
+Column PickedRow::Copy(const FunctionInput& input, ColumnCursor& column) const {
+  const auto type = context_.input;
+  const auto* fallback = context_.function.fallback.get();
+  if (type.is_nested()) {
+    return PackCells(context_.budget, type, input.count, [&](size_t i) {
+      return picked_[i] == kNoRow ? CellValue{} : column.Cell(picked_[i]);
+    }, &input.interrupt.query);
+  }
+  if (type.has_byte_offsets()) {
+    const StringValue missing = fallback ? StringValue(fallback->text) : std::nullopt;
+    return MakeStrings(context_.budget, input.count, type.offset_width(), [&](size_t i) -> StringValue {
+      if (picked_[i] == kNoRow) return missing;
+      if (!column.Valid(picked_[i])) return std::nullopt;
+      return column.Get<std::string_view>(picked_[i]);
+    });
+  }
+  FixedOutput output(context_.budget, type, input.count);
+  for (size_t i = 0; i < input.count; ++i) {
+    if (picked_[i] == kNoRow && fallback) output.Set(i, LiteralNumber(*fallback));
+    else if (picked_[i] == kNoRow || !column.Valid(picked_[i])) output.SetNull(i);
+    else output.Set(i, column.Get<Int128>(picked_[i]));
+  }
+  return output.Finish();
+}
+
+// arg_min and arg_max. Rows where the key or the value is null do not count.
+template <class Key, bool max>
+class ExtremeRowInFrame : public PickedRow {
+ public:
+  explicit ExtremeRowInFrame(FunctionContext context) : PickedRow(std::move(context)), fold_(context_) {}
+
+  Column Evaluate(const FunctionInput& input) override {
+    picked_.resize(input.count);
+    auto values = Cursor(input), keys = SecondCursor(input);
+    const auto load = [&](size_t row) -> typename Fold::Value {
+      if (!values.Valid(row) || !keys.Valid(row)) return {};
+      return {keys.template Get<Key>(row), row};
+    };
+    ForEachRow(input, [&](RowRange rows) { fold_.Restart(rows.begin); }, [&](size_t i) { picked_[i] = fold_.At(input, i, load).row; });
+    return Copy(input, values);
+  }
+
+ private:
+  using Fold = ExtremeRowFold<Key, max>;
+  TwoColumnFold<Fold> fold_;
+};
+
+// first_value, last_value and nth_value, and lag and lead where they pass over nulls.
+class ValueInFrame : public PickedRow {
+ public:
+  explicit ValueInFrame(FunctionContext context) : PickedRow(std::move(context)), present_(context_.resource.get()) {}
 
   Column Evaluate(const FunctionInput& input) override {
     const auto& function = context_.function;
@@ -997,33 +1130,6 @@ class ValueInFrame : public FrameFunction {
     return at != kNoRow && function.ignore_nulls ? present_[at] : at;
   }
 
-  // Rows outside the frame or partition take the function's default, or null.
-  Column Copy(const FunctionInput& input, ColumnCursor& column) const {
-    const auto type = context_.input;
-    const auto* fallback = context_.function.fallback.get();
-    if (type.is_nested()) {
-      return PackCells(context_.budget, type, input.count, [&](size_t i) {
-        return picked_[i] == kNoRow ? CellValue{} : column.Cell(picked_[i]);
-      }, &input.interrupt.query);
-    }
-    if (type.has_byte_offsets()) {
-      const StringValue missing = fallback ? StringValue(fallback->text) : std::nullopt;
-      return MakeStrings(context_.budget, input.count, type.offset_width(), [&](size_t i) -> StringValue {
-        if (picked_[i] == kNoRow) return missing;
-        if (!column.Valid(picked_[i])) return std::nullopt;
-        return column.Get<std::string_view>(picked_[i]);
-      });
-    }
-    FixedOutput output(context_.budget, type, input.count);
-    for (size_t i = 0; i < input.count; ++i) {
-      if (picked_[i] == kNoRow && fallback) output.Set(i, LiteralNumber(*fallback));
-      else if (picked_[i] == kNoRow || !column.Valid(picked_[i])) output.SetNull(i);
-      else output.Set(i, column.Get<Int128>(picked_[i]));
-    }
-    return output.Finish();
-  }
-
-  std::pmr::vector<size_t> picked_;
   std::pmr::vector<size_t> present_;  // The prepared rows with a value, to pass over nulls.
   std::array<size_t, 6> ranks_{};
 };
@@ -1222,6 +1328,15 @@ std::unique_ptr<FrameFunction> MakeExtremum(FunctionContext context) {
   return std::make_unique<FoldInFrame<ExtremumFold<int64_t, max>>>(std::move(context));
 }
 
+template <bool max>
+std::unique_ptr<FrameFunction> MakeExtremeRow(FunctionContext context) {
+  const auto type = context.by;
+  if (type.has_byte_offsets()) return std::make_unique<ExtremeRowInFrame<std::string_view, max>>(std::move(context));
+  if (type.is_floating()) return std::make_unique<ExtremeRowInFrame<double, max>>(std::move(context));
+  if (type.id() == TypeId::Decimal128 || type == Type::UInt64) return std::make_unique<ExtremeRowInFrame<Int128, max>>(std::move(context));
+  return std::make_unique<ExtremeRowInFrame<int64_t, max>>(std::move(context));
+}
+
 std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
   const auto type = context.input;
   switch (context.function.op) {
@@ -1237,6 +1352,13 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
     case Op::StddevPop:
     case Op::VarSamp:
     case Op::VarPop: return std::make_unique<FoldInFrame<MomentsFold>>(std::move(context));
+    case Op::Corr:
+    case Op::CovarPop:
+    case Op::CovarSamp:
+    case Op::RegrSlope: return std::make_unique<PairsInFrame>(std::move(context));
+    case Op::FirstKept:
+      // The order of its key, see collected.h.
+      return context.function.aggregate->decimal & 1 ? MakeExtremeRow<true>(std::move(context)) : MakeExtremeRow<false>(std::move(context));
     case Op::CountDistinct:
     case Op::SumDistinct:
     case Op::AvgDistinct:
@@ -1266,7 +1388,8 @@ class FramedFunctions {
       if (known == bounds_.end())
         bounds_.push_back(std::make_unique<FrameBounds>(resource.get(), function.frame, schema, window));
       FunctionContext context{resource, budget, function,
-          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type, block_bits};
+          function.op == Op::CountRows ? Type::Int64 : schema.fields[function.column].type,
+          HasSecondColumn(function.op) ? schema.fields[function.by].type : Type::Int64, block_bits};
       if (window.keys.size() > window.partition_keys) {
         context.order_column = window.keys[window.partition_keys].column;
         context.order = schema.fields[context.order_column].type;
@@ -1301,7 +1424,8 @@ RangeFunctions::RangeFunctions(std::shared_ptr<BudgetResource> resource, std::sh
     : state_(std::make_unique<State>(resource.get())) {
   for (const auto& function : functions)
     state_->functions.push_back(MakeFunction({resource, budget, function,
-        function.op == Op::CountRows ? Type::Int64 : input.fields[function.column].type, block_bits}));
+        function.op == Op::CountRows ? Type::Int64 : input.fields[function.column].type,
+        HasSecondColumn(function.op) ? input.fields[function.by].type : Type::Int64, block_bits}));
 }
 RangeFunctions::RangeFunctions(RangeFunctions&&) noexcept = default;
 RangeFunctions::~RangeFunctions() = default;
@@ -1359,7 +1483,7 @@ std::optional<FixedFrame> FixedRows(const WindowFunction& function, size_t limit
   return FixedFrame{*begin, *last + 1};
 }
 // Whether the bits of a result depend on where a fold of the frame was split.
-bool SplitMatters(Op op, Type input) { return IsVariance(op) || input.is_floating(); }
+bool SplitMatters(Op op, Type input) { return IsVariance(op) || IsPairStatistic(op) || (input.is_floating() && op != Op::FirstKept); }
 }  // namespace
 
 std::optional<RowReach> WindowFrames::Reach(const WindowFunction& function, Type input, size_t limit) {
@@ -1383,7 +1507,12 @@ std::optional<RowReach> WindowFrames::Reach(const WindowFunction& function, Type
     case Op::StddevSamp:
     case Op::StddevPop:
     case Op::VarSamp:
-    case Op::VarPop: break;
+    case Op::VarPop:
+    case Op::Corr:
+    case Op::CovarPop:
+    case Op::CovarSamp:
+    case Op::RegrSlope:
+    case Op::FirstKept: break;
     default: return {};
   }
   const auto frame = FixedRows(function, limit);
@@ -1408,9 +1537,12 @@ size_t WindowFrames::StartFor(const WindowFunction& function, Type input, size_t
 }
 
 void WindowFrames::AddWorking(WorkingBound& bound, const WindowPlan& window) {
-  const auto framed = std::ranges::count_if(window.functions, Handles);
-  // Frame bounds of the rows being evaluated, and a block of partial results.
-  bound.Add(framed * kInterruptRows, 3 * sizeof(RowRange) + 3 * 2 * sizeof(MomentsFold::Value));
+  for (const auto& function : window.functions) {
+    if (!Handles(function)) continue;
+    // Frame bounds of the rows being evaluated, and a block of partial results.
+    const auto result = IsPairStatistic(function.op) ? sizeof(PairFold::Value) : sizeof(MomentsFold::Value);
+    bound.Add(kInterruptRows, 3 * sizeof(RowRange) + 3 * 2 * std::max(result, function.op == Op::FirstKept ? sizeof(ExtremeRowFold<Int128, true>::Value) : 0));
+  }
 }
 
 size_t WindowFrames::BytesPerRow(const WindowFunction& function) {
