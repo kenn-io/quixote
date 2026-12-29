@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -2214,11 +2215,33 @@ void ParquetSqlTests() {
       ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "**" / "part-*.parquet").string() + "'"); },
                    ErrorCode::ResourceLimit, "matched more than 2 files");
     }
-    ExpectThrows([&] {
-      (void)detail::CatalogAccess::ExpandFilePath(
-          (root / "**" / "part-*.parquet").string(), "parquet",
-          [] { throw EngineError(ErrorCode::Cancelled, "cancelled"); });
-    }, ErrorCode::Cancelled);
+    // Stateful cancellation callbacks verify polling after discovery starts: once while opening queued
+    // empty subdirectories in a recursive glob, and once inside plain-directory expansion.
+    {
+      const auto empty_tree = root / "empty_tree";
+      for (int i = 0; i < 300; ++i) std::filesystem::create_directories(empty_tree / ("d" + std::to_string(i)));
+      int calls = 0;
+      ExpectThrows([&] {
+        (void)detail::CatalogAccess::ExpandFilePath(
+            (empty_tree / "**").string(), "parquet", [&] {
+              if (++calls >= 4) throw EngineError(ErrorCode::Cancelled, "cancelled");
+            });
+      }, ErrorCode::Cancelled);
+      CHECK(calls == 4);
+    }
+    {
+      const auto plain_dir = root / "plain_dir";
+      std::filesystem::create_directories(plain_dir);
+      for (int i = 0; i < 260; ++i) std::ofstream(plain_dir / ("f" + std::to_string(i) + ".parquet"));
+      int calls = 0;
+      ExpectThrows([&] {
+        (void)detail::CatalogAccess::ExpandFilePath(
+            plain_dir.string(), "parquet", [&] {
+              if (++calls >= 2) throw EngineError(ErrorCode::Cancelled, "cancelled");
+            });
+      }, ErrorCode::Cancelled);
+      CHECK(calls == 2);
+    }
   }
 
   std::filesystem::remove_all(root);

@@ -740,6 +740,7 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
     stack.pop_back();
     const size_t seg_idx = frame.seg_idx;
     if (seg_idx >= segs.size()) continue;
+    step();
 
     if (segs[seg_idx] == "**") {
       const bool terminal = (seg_idx + 1 == segs.size());
@@ -779,7 +780,6 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
     const std::string& seg = segs[seg_idx];
     const bool last = (seg_idx + 1 == segs.size());
     if (!HasGlob(seg)) {
-      step();
       const auto child = frame.dir / PathFromText(seg);
       std::error_code st_ec;
       const auto st = std::filesystem::status(child, st_ec);
