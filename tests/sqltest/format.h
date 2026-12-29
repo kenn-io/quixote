@@ -34,6 +34,7 @@ struct Record {
   // A query. `answer` is the number of lines before the first one of the answer. The first row has the names and types.
   bool rowsort = false, nosort = false;
   bool same = false;  // Without an answer in the file: that of a plain run is the right one.
+  std::size_t limit = 0;  // In KiB. One thread has to answer it with so much memory. 0 if the file does not say so.
   std::size_t answer = 0;
   std::vector<Row> expected{};
 
@@ -51,6 +52,7 @@ Lines AlignRows(const std::vector<Row>& rows);
 // Text as it is, or in quotes where SplitRow or a reader could take it for something else.
 std::string Quote(std::string_view text, bool always = false);
 std::size_t Width(std::string_view text);  // In characters.
+std::size_t Number(std::string_view text);  // 0 if this is not a whole number.
 
 // In a statement, an empty folder that each run of a file has for itself, and that is gone afterwards.
 inline constexpr std::string_view kRunFolder = "${folder}";

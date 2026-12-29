@@ -1,9 +1,0 @@
-[[build]]
-name = "apply-fused-projection"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i", "$source/benchmarks/experiments/fused_projection/pipeline.patch"]
-
-[[build]]
-name = "route-finite-projection"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i", "$source/benchmarks/experiments/fused_projection/route.patch"]

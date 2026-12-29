@@ -1,9 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -419,4 +419,6 @@
-     COMPILE_DEFINITIONS QUIXOTE_HAS_MASKED_REDUCE_AVX2=1)
-   set_source_files_properties(benchmarks/experiments/masked_reduce/masked_reduce_avx2.cc
-     PROPERTIES COMPILE_OPTIONS "-mavx2")
- endif()
-+
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/read_continuation/tests.cmake")

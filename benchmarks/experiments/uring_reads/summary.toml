@@ -1,5 +1,0 @@
-[[check]]
-name = "paired-read-cost"
-cwd = "$work"
-argv = ["jq", "-e", "def med: sort|.[(length/2|floor)]; (.stdout|split(\"\n\")|map(select(length>0)|fromjson)) as $$r | if (($$r|length)==18 and ($$r|map([.block,.depth,.mode])|unique|length)==18 and ($$r|map(.block)|unique)==[0,1,2] and ($$r|map(.depth)|unique)==[1,3,8] and ($$r|map(.mode)|unique)==[\"pread\",\"uring\"]) then $$r else error(\"incomplete replay matrix\") end | group_by([.depth,.block]) | map((map(select(.mode==\"pread\"))[0]) as $$p | (map(select(.mode==\"uring\"))[0]) as $$u | {depth:$$p.depth,block:$$p.block,speed:($$p.wall_seconds/$$u.wall_seconds),process_cpu:($$u.process_cpu_seconds/$$p.process_cpu_seconds),buffer_capacity:$$p.buffer_capacity,uring_seconds:$$u.wall_seconds,pread_seconds:$$p.wall_seconds}) | group_by(.depth) | map({depth:.[0].depth,speed_median:(map(.speed)|med),process_cpu_median:(map(.process_cpu)|med),buffer_capacity:.[0].buffer_capacity,pairs:.})",
-  "$work/uring-reads-mechanism-linux/bounded-request-replay.json"]

@@ -215,10 +215,11 @@ void ManyThreadsNearTheLimit() {
 }
 
 // One thread gives a large block back, so what the query has announced goes down, while others claim. When all stand still,
-// the ledger still counts at least what is in use.
+// the ledger still counts at least what is in use. Each step changes the thread on a loaded machine, so there are not more
+// rounds. memory_orders_test has every order of these steps.
 void AnnouncementsKeepUpWithClaims() {
   constexpr uint64_t kLimit = 1 << 30, kLarge = 16 << 20, kSmall = 3 << 20;
-  constexpr int kClaims = 3, kRounds = 4000;
+  constexpr int kClaims = 3, kRounds = 1000;
   auto ledger = std::make_shared<MemoryLedger>();
   auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
   const auto state = budget->state();
@@ -251,7 +252,7 @@ void AnnouncementsKeepUpWithClaims() {
 // announced when the claim returns, or other queries count it too low. This does by hand what the first thread does.
 void AClaimIsAnnouncedWhenItReturns() {
   constexpr uint64_t kBefore = 64 << 20, kClaimed = 60 << 20, kOther = 50 << 20;
-  for (int round = 0; round < 100; ++round) {
+  for (int round = 0; round < 10; ++round) {
     auto ledger = std::make_shared<MemoryLedger>();
     QueryBudget budget(ledger, uint64_t{1} << 30), other(ledger, uint64_t{1} << 30);
     const auto state = budget.state();

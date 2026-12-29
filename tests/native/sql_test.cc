@@ -363,6 +363,27 @@ void ParserAndDepthTests() {
 
   // Mixing ? and $1 rejected
   ExpectThrows([&] { (void)s.Sql("SELECT ? + $1"); }, ErrorCode::Invalid, "cannot mix");
+
+  // Duplicate STRUCT field names are rejected case-insensitively, and wide STRUCT types parse linearly.
+  ExpectThrows([&] { (void)s.Sql("SELECT CAST(NULL AS STRUCT(a INT, A INT))"); },
+               ErrorCode::Invalid, "two fields of the struct have the name 'A'");
+  std::string wide = "SELECT CAST(NULL AS STRUCT(";
+  for (int i = 0; i < 2000; ++i) {
+    if (i) wide += ',';
+    wide += "f" + std::to_string(i) + " INT";
+  }
+  wide += ")) AS s";
+  CHECK(s.Sql(wide).schema().fields[0].type.fields().size() == 2000);
+
+  // Embedded NUL bytes in a text literal are escaped in its display name without altering its value.
+  const std::string mixed("a\0\0b\0", 5);
+  const auto q_mixed = s.FromTable(IntTable("x", {1})).Select({LitUtf8(mixed)});
+  CHECK(q_mixed.schema().fields[0].name == "a\\0\\0b\\0");
+  CHECK(StringValues(q_mixed.Collect(), 0) == (std::vector<std::optional<std::string>>{mixed}));
+  const std::string many_nuls(4096, '\0');
+  const auto q_nuls = s.FromTable(IntTable("x", {1})).Select({LitUtf8(many_nuls)});
+  CHECK(q_nuls.schema().fields[0].name.size() == 8192);
+  CHECK(q_nuls.schema().fields[0].name.substr(0, 4) == "\\0\\0");
 }
 
 void GroupingLimitTests() {
@@ -469,8 +490,7 @@ void PlanWorkLimitTests() {
   // Each level wraps the last in a tuple IN whose probe is that level, which the expansion compares to
   // both items, so the previous level's tree appears twice in this one.
   const std::string from = " FROM range(2) t(r)";
-  const auto nest = [](int levels) {
-    std::string e = "r";
+  const auto nest = [](int levels, std::string e = "r") {
     for (int i = 0; i < levels; ++i)
       e = "(CASE WHEN ((" + e + ", 1) IN ((1, 1), (2, 1))) THEN 1 ELSE 0 END)";
     return e;
@@ -487,10 +507,27 @@ void PlanWorkLimitTests() {
     (void)s.Sql("SELECT " + nest(14) + " AS x" + from);
   }, ErrorCode::ResourceLimit, "too complex to plan");
 
+  // A constant that cannot be folded keeps the shared tree at each level too. The planner looks at it for something to
+  // fold before it binds it, which is one more walk that has to be charged.
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT " + nest(14, "CAST('x' AS INT)") + " AS x");
+  }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // Binding is charged as well, and would end the statement above too, but only after a look that doubles with each level.
+  // So this limit lies between what binding alone needs here, 388,000 units, and what both need, 501,000.
+  {
+    const CapGuard between_both(440'000);
+    const std::string constant = "SELECT " + nest(11, "CAST('x' AS INT)") + " AS x";
+    ExpectThrows([&] { (void)s.Sql(constant); }, ErrorCode::ResourceLimit, "too complex to plan");
+    detail::max_plan_work = 520'000;
+    (void)s.Sql(constant);  // planned, and an error only when it runs
+  }
+
   // The budget is for the whole planning pass, not reset per expression. One shallow nesting is under it,
-  // but many of them in one SELECT add up and cross it.
-  std::string many = "SELECT " + nest(5) + " AS c0";
-  for (int i = 1; i < 40; ++i) many += ", " + nest(5) + " AS c" + std::to_string(i);
+  // but many of them in one SELECT add up and cross it, although their text adds to it as well.
+  CHECK(s.Sql("SELECT " + nest(7) + " AS x" + from).Collect().num_rows() == 2);
+  std::string many = "SELECT " + nest(7) + " AS c0";
+  for (int i = 1; i < 40; ++i) many += ", " + nest(7) + " AS c" + std::to_string(i);
   ExpectThrows([&] { (void)s.Sql(many + from); }, ErrorCode::ResourceLimit, "too complex to plan");
 
   // A BETWEEN of nested types binds its probe once but shares it in two comparisons (four with
@@ -506,6 +543,67 @@ void PlanWorkLimitTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT (" + between(16) + ") IS NOT NULL AS x" + from);
   }, ErrorCode::ResourceLimit, "too complex to plan");
+}
+
+// The limit above is for trees that double with each level. A large statement that only is long, or reads wide tables, has
+// to be planned. Each of these fails if the limit does not grow with its text or with the expressions of an operator.
+void PlanWorkAllowanceTests() {
+  auto rt = MakeTestRuntime({1, 1, 32 << 20});
+  Session s(rt, 8 << 20);
+  const auto repeat = [](const std::string& part, int times, const std::string& between = ",") {
+    std::string all = part;
+    for (int i = 1; i < times; ++i) all += between + part;
+    return all;
+  };
+  const auto nest = [](int levels, std::string e = "r") {
+    for (int i = 0; i < levels; ++i) e = "(CASE WHEN ((" + e + ", 1) IN ((1, 1), (2, 1))) THEN 1 ELSE 0 END)";
+    return e;
+  };
+  (void)s.Execute("CREATE TABLE t AS SELECT r FROM range(2) t(r)");
+  (void)s.Execute("CREATE TABLE five (a INTEGER, b INTEGER, c INTEGER, d DECIMAL(9, 2), e DATE)");
+  std::string columns = "r";
+  for (int i = 0; i < 60; ++i) columns += ", r AS c" + std::to_string(i);
+  (void)s.Execute("CREATE TABLE wide AS SELECT " + columns + " FROM t");
+  const std::string pairs = repeat("(1,1)", 300);
+  (void)s.Execute("CREATE VIEW listed AS SELECT r FROM t WHERE (r, r) IN (" + pairs + ")");
+  struct CapGuard {
+    size_t saved = detail::max_plan_work;
+    explicit CapGuard(size_t v) { detail::max_plan_work = v; }
+    ~CapGuard() { detail::max_plan_work = saved; }
+  } cap(200);
+  const auto refused = [&](const std::string& statement) {
+    ExpectThrows([&] { (void)s.Sql(statement); }, ErrorCode::ResourceLimit, "too complex to plan");
+  };
+
+  // Work that comes from the text, also with parameters, and where a SELECT is planned again because of the subquery in it.
+  CHECK(s.Sql("SELECT r FROM t WHERE (r, r) IN (" + pairs + ")").Collect().num_rows() == 1);
+  CHECK(s.Sql("SELECT r FROM t WHERE (r, r, r) IN (" + repeat("(1,1,1)", 300) + ")").Collect().num_rows() == 1);
+  const std::vector<Value> ones(600, Value::Int64(1));
+  CHECK(s.Sql("SELECT r FROM t WHERE (r, r) IN (" + repeat("(?,?)", 300) + ")", ones).Collect().num_rows() == 1);
+  CHECK(s.Sql("SELECT r FROM t WHERE (r, r) IN (" + pairs + ") AND (SELECT EXISTS (SELECT 1 FROM wide w WHERE w.r = t.r))").Collect().num_rows() == 1);
+  CHECK(s.Execute("INSERT INTO five VALUES " + repeat("(1,1,1,1,'2024-01-01')", 300)).rows_affected == 300);
+  // Each term of a chain looks for constants in all terms before it.
+  std::string chains = "SELECT r";
+  for (int i = 0; i < 10; ++i) chains += ", r" + repeat("+1", 300, "") + " AS c" + std::to_string(i);
+  CHECK(s.Sql(chains + " FROM t").schema().fields.size() == 11);
+  // The text of a view counts each time that it is used, and that of a statement does not hold it.
+  CHECK(s.Sql("SELECT count(*) AS n FROM listed a, listed b, listed c, listed d, listed e").Collect().num_rows() == 1);
+
+  // Work that comes from the columns of the tables.
+  std::string joins = "SELECT * FROM wide w0";
+  for (int i = 1; i <= 10; ++i) joins += " LEFT JOIN wide w" + std::to_string(i) + " ON w" + std::to_string(i) + ".r = w0.r";
+  CHECK(s.Sql(joins).schema().fields.size() == 11 * 61);
+  std::string sums;
+  for (int i = 10; i < 40; ++i) sums += ", sum(c" + std::to_string(i) + ")";
+  CHECK(s.Sql("SELECT c0, c1, c2, c3, c4, c5" + sums + " FROM wide GROUP BY CUBE (c0, c1, c2, c3, c4, c5)").schema().fields.size() == 36);
+
+  // An allowance ends with its operator. That of the 121 columns of the join is mostly left, and the condition above them
+  // is bound next. It has some 1,900 units and needs more. With what the join has left it would have enough.
+  CHECK(s.Sql("SELECT r FROM wide WHERE " + nest(3) + " = 1").Collect().num_rows() == 1);
+  refused("SELECT a.r FROM wide a JOIN wide b USING (r) WHERE " + nest(6, "a.r") + " = 1");
+  refused("SELECT r FROM wide WHERE " + nest(7) + " = 1");
+  // Nor does a long text around it help an expression that doubles with each level.
+  refused("SELECT r FROM t WHERE (r, r) IN (" + pairs + ") OR " + nest(14) + " = 1");
 }
 
 void NestedTypeLimitTests() {
@@ -545,7 +643,6 @@ void NestedTypeLimitTests() {
   ExpectThrows([&] { (void)s.Sql("DESCRIBE " + chain(16, 2)); }, ErrorCode::ResourceLimit, "fields");
   ExpectThrows([&] { (void)s.Sql(chain(9, 4) + " LIMIT 0"); }, ErrorCode::ResourceLimit, "fields");
 }
-
 void ExpressionsAndTypedNullTests() {
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
@@ -1418,6 +1515,12 @@ void ReviewRegressionTests() {
       composed = std::move(next);
     }
     ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
+
+    // Comparing tuples adds few levels to a value that is nearly as deep as is allowed, however many values they have.
+    std::string deep = "0", ones;
+    for (int i = 0; i < 980; ++i) deep += " + 1";
+    for (int i = 0; i < 31; ++i) ones += ", 1";
+    CHECK(Values(s.Sql("SELECT (" + deep + ones + ") = (980" + ones + ")").Collect()) == (std::vector<Cell>{true}));
 
     std::string from_composed = "t a0";
     for (int wrap = 0; wrap < 3; ++wrap) {
@@ -3621,6 +3724,7 @@ int main() {
   RUN(GroupingLimitTests());
   RUN(StarExpansionLimitTests());
   RUN(PlanWorkLimitTests());
+  RUN(PlanWorkAllowanceTests());
   RUN(NestedTypeLimitTests());
   RUN(ExpressionsAndTypedNullTests());
   RUN(MapLiteralTests());

@@ -1,5 +1,78 @@
 # Query measurements
 
+## Repeat our measurements
+
+These steps give you the numbers behind one table of the
+[benchmark page](../docs/user/benchmarks.md), on your machine. You need
+[uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja and a C++20 compiler. On Linux, also
+install `numactl`, which binds every engine to the same cores. uv downloads Python and the engines.
+
+Begin with TPC-H at scale factor 1, which takes minutes. The steps are the same at every size.
+
+| Files | On disk, each set | While they are made |
+| --- | ---: | ---: |
+| TPC-H SF 1 | 0.25 GB | under 1 GB |
+| TPC-H SF 10 | 2.5 GB | 3 GB |
+| TPC-H SF 100 | 25 GB | 60 GB |
+| ClickBench | 12 GB | 26 GB |
+
+**1. Get the source of the commit that the page names.** It pins the version of every engine, and
+`engines.py` has their settings.
+
+```sh
+git clone https://github.com/kenn-io/quixote.git && cd quixote
+git switch --detach <commit>
+```
+
+**2. Build Quixote and make the `v1` files of TPC-H.** The command also runs a first, short comparison.
+
+```sh
+uv run benchmarks/tpch/run.py --scale 1 --threads 8
+```
+
+**3. Make the `v2` files** from them, with the same rows in the same order:
+
+```sh
+uv run --no-project benchmarks/prepare_parquet.py \
+  --data-dir build/tpch-data/sf1 --out-dir build/tpch-data/sf1-v2 --threads 8
+```
+
+**4. Get the client of ClickHouse** if you want to measure it. [Comparing engines](#comparing-engines) has
+the command. Everything else comes with uv.
+
+**5. Measure both conditions.** Use as many threads as one socket has cores, and an `--out-dir` for each condition, set of
+files and round:
+
+```sh
+uv run --no-sync python benchmarks/tpch/suite.py --condition warm-session \
+  --data-dir build/tpch-data/sf1 --out-dir build/repeat/warm-session/tpch-1-v1/round-1 --threads 8 \
+  --engines quixote-sql-open,duckdb-metadata-cache,clickhouse-local,chdb,datafusion-pushdown,polars
+uv run --no-sync python benchmarks/tpch/suite.py --condition first-run \
+  --data-dir build/tpch-data/sf1 --out-dir build/repeat/first-run/tpch-1-v1/round-1 --threads 8 \
+  --engines quixote-sql-open,duckdb-metadata-cache,clickhouse-local,chdb,datafusion-pushdown,polars
+```
+
+Do the same with the `v2` files. Measure two more rounds with the engines in another order, some time
+apart. On a machine that others use, add `--max-background-cpus 0.5`. The suite then waits until it is quiet.
+
+**6. ClickBench** has its own files and suite. Polars does not run it. The first command downloads 14 GB and keeps
+them in `raw`, which you can delete afterwards:
+
+```sh
+uv run --no-project benchmarks/clickbench/prepare.py build/clickbench-data/partitioned --download --threads 8
+uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session \
+  --data-dir build/clickbench-data/partitioned --out-dir build/repeat/warm-session/clickbench-v1/round-1 --threads 8 \
+  --engines quixote-sql-open,duckdb-metadata-cache,clickhouse-local,chdb,datafusion-pushdown
+```
+
+**7. Compare.** Each engine has one result file for a round. `median_ms` in it is the time of a query, and `samples_ms` has the
+single runs. Our times are in [`benchmarks.json`](../docs/user/assets/benchmarks.json) as `queries_ms`. They are
+medians over all runs of all rounds. Compare the ratio between two engines, and not their times,
+unless you have the same processor. If a ratio differs from ours by more than your rounds do, please
+[open an issue](https://github.com/kenn-io/quixote/issues) and attach your result files and `suite.json`.
+
+To measure all of it at once, see [Measuring a whole set](#measuring-a-whole-set).
+
 ## Comparing engines
 
 [How we benchmark](../docs/benchmarking.md) has the rules: what we measure, with which

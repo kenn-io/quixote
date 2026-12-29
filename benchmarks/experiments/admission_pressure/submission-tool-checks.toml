@@ -1,7 +1,0 @@
-[[check]]
-name="cohort-and-trace-tools"
-cwd="$work"
-timeout=180
-argv=["$uv", "run", "--no-project", "--python", "$python", "python", "-m", "pytest",
-  "$source/tests/tools/test_experiment.py", "$source/tests/tools/test_task_trace.py", "-q",
-  "--basetemp=$output/tmp", "--junitxml=$output/tools.xml"]

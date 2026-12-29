@@ -1,5 +1,0 @@
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -400 +400,2 @@
- include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/context_projection/tests.cmake")
-+include("${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/experiments/first_dispatch/tests.cmake")

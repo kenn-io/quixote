@@ -1858,6 +1858,96 @@ void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> ro
   }
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+namespace {
+// A string append can copy both operands. A group crossing another boundary also
+// carries the bytes it received at the last one. Account for all of them before
+// changing any state so a refusal can fall back to the parallel merge.
+bool CanMergeOrderedQuantiles(std::span<const GroupContext> groups, std::span<const GroupSlice> slices,
+                              size_t quantiles, uint64_t limit) {
+  WorkingBound bytes(limit);
+  const auto& values = groups.front().state->plan.values;
+  for (size_t c = 0; c < values.size(); ++c) {
+    if (values[c]->op != Op::Collect) continue;
+    uint64_t carried = 0;
+    for (size_t i = 1; i < slices.size(); ++i) {
+      const auto& prev = slices[i - 1];
+      const auto& next = slices[i];
+      const auto& a = *groups[prev.source].state;
+      const auto& b = *groups[next.source].state;
+      if (a.Key(prev.end - 1)[0] != b.Key(next.begin)[0]) {
+        carried = 0;
+        continue;
+      }
+      if (prev.end - prev.begin > 1) carried = 0;
+      const auto& from = a.accumulators()[(prev.end - 1) * values.size() + c];
+      if (from.count) carried += a.aggregate_storage.strings[from.sum].size();
+      if (!carried) continue;
+      bytes.Add(carried);
+      const auto& to = b.accumulators()[next.begin * values.size() + c];
+      const auto& strings = b.aggregate_storage.strings;
+      if (to.count) bytes.Add(strings[to.sum].size());
+      // An all-null partial needs a slot. Allow one per column and boundary
+      // so the merge never relocates the whole string vector under the lock.
+      else if ((strings.capacity() - strings.size()) / quantiles < slices.size() - 1) return false;
+      if (bytes.bytes() >= limit) return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
+                        std::pmr::vector<GroupSlice>& slices) {
+  slices.clear();
+  if (groups.empty()) return true;
+  size_t quantiles = 0;
+  for (const auto& expr : groups.front().state->plan.values) {
+    if (!ExtendedAggregate(*expr)) continue;
+    if (expr->op != Op::Collect || expr->left->type.is_nested() || expr->left->type.has_byte_offsets()) return false;
+    ++quantiles;
+  }
+  for (const auto& group : groups)
+    if (group.state->OrderedKeys().size() != group.state->size()) return false;
+  auto* resource = slices.get_allocator().resource();
+  struct Cursor { size_t source, begin; int64_t key; };
+  std::pmr::vector<Cursor> cursors(resource);
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const auto keys = groups[i].state->OrderedKeys();
+    if (!keys.empty()) cursors.push_back({i, 0, keys.front()});
+  }
+  const auto later = [](const Cursor& a, const Cursor& b) { return a.key > b.key; };
+  std::make_heap(cursors.begin(), cursors.end(), later);
+  while (!cursors.empty()) {
+    if (slices.size() == max_slices) return false;
+    std::pop_heap(cursors.begin(), cursors.end(), later);
+    const auto cursor = cursors.back();
+    cursors.pop_back();
+    const auto keys = groups[cursor.source].state->OrderedKeys();
+    const size_t end = cursors.empty() ? keys.size() :
+        std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
+    slices.push_back({cursor.source, cursor.begin, end});
+    if (end < keys.size()) {
+      cursors.push_back({cursor.source, end, keys[end]});
+      std::push_heap(cursors.begin(), cursors.end(), later);
+    }
+  }
+  if (quantiles && !CanMergeOrderedQuantiles(groups, slices, quantiles, max_copy_bytes)) return false;
+  // Adjacent slices can share exactly their boundary key. Fold left to
+  // right so a key split across three or more contexts is emitted once.
+  for (size_t i = 1; i < slices.size(); ++i) {
+    auto& prev = slices[i - 1];
+    const auto& next = slices[i];
+    auto& a = *groups[prev.source].state;
+    auto& b = *groups[next.source].state;
+    if (a.Key(prev.end - 1)[0] == b.Key(next.begin)[0])
+      b.MergeRow(next.begin, a, --prev.end);
+  }
+  std::erase_if(slices, [](const auto& slice) { return slice.begin == slice.end; });
+  return true;
+}
+#endif
+
 void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_ && other.compact_sums_) {

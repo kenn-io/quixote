@@ -1,7 +1,0 @@
---- a/src/runtime.cc
-+++ b/src/runtime.cc
-@@ -270,3 +270,3 @@
-     if (query.terminal_ || !CpuReady((*query.contexts_)[index]) ||
--        cpu_inflight >= cpu->capacity() || io_ready.first) return false;
-+        cpu_inflight >= cpu->capacity()) return false;
-     auto* next = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
