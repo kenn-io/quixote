@@ -161,6 +161,15 @@ class _RuntimeStats(TypedDict):
     imported_logical_bytes: int
     metadata_logical_bytes: int
 
+class _SanchoMistake(TypedDict):
+    kind: Literal["invalid", "type", "not_supported"]
+    line: int
+    column: int
+    end_line: int
+    end_column: int
+    message: str
+    hint: str
+
 class Runtime:
     def __init__(self, *, cpu_threads: int | None = None, io_threads: int | None = None,
                  memory_limit: _Bytes | None = None,
@@ -199,7 +208,10 @@ class Session:
     def sql(self, statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
             tables: Mapping[str, object] | None = None,
             python_tables: bool = False) -> Query: ...
-    def sancho(self, program: str, *, tables: Mapping[str, object] | None = None) -> Query: ...
+    def sancho(self, program: str, *, params: Mapping[str, _Scalar | Expr | None] | None = None,
+               tables: Mapping[str, object] | None = None) -> Query: ...
+    def check_sancho(self, program: str, *, params: Mapping[str, _Scalar | Expr | None] | None = None,
+                     tables: Mapping[str, object] | None = None) -> list[_SanchoMistake]: ...
     def execute(self, statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
                 tables: Mapping[str, object] | None = None,
                 memory_limit: _Bytes | None = None, max_contexts: int | None = None,

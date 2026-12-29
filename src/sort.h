@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -46,6 +47,9 @@ inline uint64_t SampledRow(uint64_t index, double stride) {
   return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
 }
 inline thread_local SortStepRows sort_step_rows;
+// The least memory of a query in which each context keeps a heap of its own, if the sort can use the disk. With texts it takes
+// four times as much, as nobody knows how long they are. Each sort reads it once. Tests set less.
+std::atomic<uint64_t>& HeapsBytes();
 
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,

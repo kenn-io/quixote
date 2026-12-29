@@ -66,7 +66,9 @@ class RestoredOrder {
   const std::shared_ptr<QueryBudget> budget_;
   const Schema& schema_;
   const Schema numbered_;
-  const uint64_t wanted_, frame_bytes_, batch_bytes_;
+  const uint64_t wanted_, frame_bytes_;
+  const uint64_t frame_overhead_;  // what a batch takes in memory beside its values, about
+  const uint64_t batch_bytes_;
   uint64_t fixed_bytes_ = 0;           // of a row, without the values of
   std::vector<size_t> varying_;        // these columns.
   const std::shared_ptr<OutputState> rows_ = std::make_shared<OutputState>();
@@ -87,6 +89,7 @@ class RestoredOrder {
   // Of the merge, which the first context does alone.
   bool opened_ = false, ended_ = false;
   std::pmr::vector<uint32_t> heap_;
+  std::optional<uint32_t> due_;  // A run whose next batch did not fit into memory. It comes before any other row.
   uint64_t given_ = 0;
   std::optional<Batch> next_;
 };

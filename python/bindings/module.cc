@@ -393,7 +393,7 @@ Query SqlSource(PySession& session, nb::handle source) {
     throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
   }
-  return *FromArrow(session, source)->value;
+  return *FromArrowForSql(session, source)->value;
 }
 std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   std::map<std::string, Query> out;
@@ -411,33 +411,49 @@ std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
   }
   return out;
 }
-// The values for the parameters of a statement. None is a NULL without a type.
+// None is a NULL without a type.
+std::optional<Value> Param(nb::handle value) {
+  if (value.is_none()) return {};
+  if (PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr())) {
+    int overflow = 0;
+    (void)PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (overflow > 0) {  // It can still be a UBIGINT.
+      const auto number = PyLong_AsUnsignedLongLong(value.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      return Value::UInt64(static_cast<uint64_t>(number));
+    }
+  }
+  const auto literal = Expression(value);
+  const auto op = detail::ExprAccess::Get(literal).op;
+  if (op != detail::Op::Literal && op != detail::Op::TypedNull)
+    throw nb::type_error("a parameter must be a value or a literal such as qe.lit_int8(1), not another expression");
+  return sql::ValueOf(literal);
+}
+// The values for the parameters of a program in Sancho, which have names.
+std::map<std::string, Value> NamedParams(nb::handle values) {
+  std::map<std::string, Value> params;
+  if (values.is_none()) return params;
+  if (!PyDict_Check(values.ptr()) && !nb::isinstance(values, nb::module_::import_("collections.abc").attr("Mapping")))
+    throw nb::type_error("params must be a mapping of names to values, such as params={\"least\": 10}");
+  const auto items = nb::steal<nb::list>(PyMapping_Items(values.ptr()));
+  if (!items.is_valid()) throw nb::python_error();
+  for (nb::handle item : items) {
+    auto [key, value] = nb::cast<std::pair<nb::object, nb::object>>(item);
+    if (!PyUnicode_Check(key.ptr())) throw nb::type_error("params must map names to values, and a name is a str");
+    // A moment in any time zone.
+    const auto datetime = nb::module_::import_("datetime");
+    if (nb::isinstance(value, datetime.attr("datetime")) && !value.attr("tzinfo").is_none()) value = value.attr("astimezone")(datetime.attr("timezone").attr("utc"));
+    params.insert_or_assign(nb::cast<std::string>(key), Param(value).value_or(Value::Null(Type::Boolean)));
+  }
+  return params;
+}
+// The values for the parameters of a statement.
 sql::ParamValues Params(nb::handle values) {
   sql::ParamValues params;
   if (values.is_none()) return params;
   if (!PySequence_Check(values.ptr()) || PyUnicode_Check(values.ptr()) || PyBytes_Check(values.ptr()))
     throw nb::type_error("params must be a list or tuple with a value for each parameter, such as params=(10,)");
-  for (nb::handle value : nb::iter(values)) {
-    if (value.is_none()) {
-      params.push_back(std::nullopt);
-      continue;
-    }
-    if (PyLong_Check(value.ptr()) && !PyBool_Check(value.ptr())) {
-      int overflow = 0;
-      (void)PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
-      if (overflow > 0) {  // It can still be a UBIGINT.
-        const auto number = PyLong_AsUnsignedLongLong(value.ptr());
-        if (PyErr_Occurred()) throw nb::python_error();
-        params.push_back(Value::UInt64(static_cast<uint64_t>(number)));
-        continue;
-      }
-    }
-    const auto literal = Expression(value);
-    const auto op = detail::ExprAccess::Get(literal).op;
-    if (op != detail::Op::Literal && op != detail::Op::TypedNull)
-      throw nb::type_error("a parameter must be a value or a literal such as qe.lit_int8(1), not another expression");
-    params.push_back(sql::ValueOf(literal));
-  }
+  for (nb::handle value : nb::iter(values)) params.push_back(Param(value));
   return params;
 }
 struct CallerScope {
@@ -505,7 +521,7 @@ std::optional<Query> ResolveCallerTable(PySession& session, const CallerScope& s
     return session.value->FromTable(Table::FromBatches(batch.schema(), {batch}));
   }
   if (nb::hasattr(obj, "__arrow_c_array__") || nb::hasattr(obj, "__arrow_c_stream__")) {
-    return *FromArrow(session, obj)->value;
+    return *FromArrowForSql(session, obj)->value;
   }
   if (IsPolarsLazyFrame(obj)) {
     throw nb::type_error(
@@ -561,12 +577,13 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
     Busy busy(stream);
     check_key(stream.value->schema());
   }
-  auto imported = FromArrow(session, source);
+  auto imported = FromArrowForSql(session, source);
   check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
+  auto unread = detail::QueryAccess::UnreadOf(*imported->value);
   imported.reset();
   WithoutGil unlock;
-  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key);
+  Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key, std::move(unread));
 }
 // The runtimes that Python has made, for the end of the program. Only used with the GIL.
 std::vector<std::weak_ptr<Runtime>>& Runtimes() {
@@ -920,14 +937,44 @@ void Bind(nb::module_& module) {
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
-    .def("sancho", [](PySession& self, std::string_view program, nb::handle tables) {
+    .def("sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
       const auto extra = SqlTables(self, tables);
+      const auto params = NamedParams(values);
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(self.value->Sancho(program, extra), self.value);
-    }, "program"_a, nb::kw_only(), "tables"_a = nb::none(),
+      return std::make_unique<PyQuery>(self.value->Sancho(program, params, extra), self.value);
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
        "EXPERIMENTAL: this and the language can still change. Plan a program in Sancho, a language for\n"
        "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
-       "sql() finds by the same names. tables maps extra names to sources for this program only.")
+       "sql() finds by the same names. params has a value for each parameter of the program by its name,\n"
+       "and tables maps extra names to sources for this program only.")
+    .def("check_sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
+      const auto extra = SqlTables(self, tables);
+      const auto params = NamedParams(values);
+      std::vector<SanchoMistake> mistakes;
+      {
+        WithoutGil unlock;
+        mistakes = self.value->CheckSancho(program, params, extra);
+      }
+      nb::list out;
+      for (const auto& mistake : mistakes) {
+        nb::dict one;
+        one["kind"] = mistake.kind == ErrorCode::NotImplemented ? "not_supported" : mistake.kind == ErrorCode::Type ? "type" : "invalid";
+        one["line"] = mistake.line;
+        one["column"] = mistake.column;
+        one["end_line"] = mistake.end_line;
+        one["end_column"] = mistake.end_column;
+        one["message"] = mistake.message;
+        one["hint"] = mistake.hint;
+        out.append(one);
+      }
+      return out;
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
+       "EXPERIMENTAL: the mistakes for which sancho() would refuse a program, for an editor or an agent.\n"
+       "The list is empty if it would not, and for now has only the first mistake. The words that are\n"
+       "wrong stand from line and column to before end_line and end_column. All count from 1, and\n"
+       "columns count characters. hint is what to write instead, or empty. kind is one of three:\n"
+       "invalid, type for a column or a parameter whose data do not fit the type in the program, and\n"
+       "not_supported for what the language has and Quixote has not yet.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
                        nb::handle contexts, bool profile, bool python_tables) -> nb::object {
       CheckSignals();

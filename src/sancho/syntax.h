@@ -12,11 +12,22 @@
 #include <vector>
 
 #include "quixote/error.h"
+#include "quixote/runtime.h"
 
 namespace quixote::sancho {
-// Counted from 1, the column in characters.
+// Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
 struct Place {
-  std::size_t line = 1, column = 1;
+  std::size_t line = 1, column = 1, length = 0;
+};
+
+// What Refuse() throws.
+class Mistake final : public EngineError {
+ public:
+  explicit Mistake(SanchoMistake what);
+  const SanchoMistake& parts() const { return *parts_; }
+
+ private:
+  std::shared_ptr<const SanchoMistake> parts_;  // Shared, as the text of every error is.
 };
 
 // What is wrong, where, and what to write instead.
@@ -30,7 +41,13 @@ std::string Message(Place place, const std::string& message, const std::string& 
 using Places = std::map<std::string, std::size_t, std::less<>>;
 
 struct Node;
-using NodePtr = std::unique_ptr<const Node>;
+using NodePtr = std::unique_ptr<Node>;
+
+// One way to read an `otherwise` that lacks brackets. It makes sense if one of `parts` can be missing.
+struct Reading {
+  std::vector<const Node*> parts;
+  std::string text;
+};
 
 // The part of a program that is one value, or one row.
 struct Node {
@@ -40,6 +57,16 @@ struct Node {
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
     Arithmetic,  // `text` is the operator between parts[0] and parts[1].
+    Missing,
+    Compare,     // `text` is the operator between parts[0] and parts[1].
+    Same,        // parts[0] `same as` parts[1]
+    Like,        // parts[0] `like` parts[1]
+    In,          // parts[0] `in` the others
+    Between,     // parts[0] and its bounds. `lower` and `upper` are their words, and an empty one has no part.
+    IsMissing, IsPresent, Not,  // of parts[0]
+    And, Or,     // of parts[0] and parts[1]
+    If,          // parts[0] is the condition, then come both values.
+    Otherwise,   // parts[0], or parts[1] if that is missing.
     Call,        // `text` is the function, and the parts are its arguments.
     Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
   };
@@ -49,8 +76,13 @@ struct Node {
   std::vector<NodePtr> parts = {};
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
+  std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
+  std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;
+  // For messages about brackets: the places of its first token, with its bracket, and of its operator in the line.
+  std::size_t first = 0, sign = 0;
+  bool bracketed = false;
 };
 
 enum class Role : uint8_t { Key, Series, Time };
@@ -59,6 +91,7 @@ struct TypeName {
   std::string name;
   Place place;
   bool optional = false;
+  int precision = 0, scale = 0;  // Of a decimal.
 };
 
 struct InputColumn {
@@ -83,7 +116,7 @@ struct Input {
 };
 
 struct Line {
-  enum class Kind : uint8_t { Let, Equation, Keep };
+  enum class Kind : uint8_t { Let, Equation, Keep, Where };
   Kind kind;
   Place place;
   std::string name = {};
@@ -100,10 +133,20 @@ struct Table {
   std::string source = {};
   Place source_place = {};
   std::vector<std::pair<std::string, Place>> keys = {};  // For Groups.
+  NodePtr where = {};  // At the end of the header.
   std::vector<Line> lines = {};
 };
 
+// A name for a value in the whole program below it: a `let` in the first column, or a parameter, which has a type.
+struct Constant {
+  std::string name;
+  Place place;
+  std::optional<TypeName> type = {};
+  NodePtr value = {};  // Of a parameter its default, or none.
+};
+
 struct Program {
+  std::vector<Constant> constants;
   std::vector<Input> inputs;
   std::vector<Table> tables;
 };

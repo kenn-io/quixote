@@ -1,0 +1,227 @@
+statement ok
+CREATE TABLE staff AS SELECT * FROM (VALUES
+  (1::BIGINT, 'Ada', 50.0::DOUBLE, NULL::DOUBLE, 'ops'),
+  (2, 'Bo', NULL, 3.0, NULL),
+  (3, NULL, 20.0, 1.0, 'lab')) AS t(id, name, salary, bonus, dept)
+
+# `otherwise` takes the place of what is missing, and an `if` computes only the side that it takes.
+program
+input staff
+  key id : int
+  name : text?
+  salary : float?
+  bonus : float?
+  dept : text?
+
+table result: each row of staff
+  who   = name otherwise "nobody"
+  extra = bonus otherwise 0
+  first = salary otherwise bonus otherwise 0
+  rate  = bonus / salary if salary is present else missing
+  size  = "low" if (salary < 30) otherwise false else "high"
+  safe  = salary + 1 if salary is present else 0
+  only  = salary if dept same as "ops" else missing
+----
+id int64  who utf8  extra float64  first float64  rate float64?  size utf8  safe float64  only float64?
+1         Ada       0.0            50.0           NULL           high       51.0          50.0
+2         Bo        3.0            3.0            NULL           high       0.0           NULL
+3         nobody    1.0            20.0           0.05           low        21.0          NULL
+
+query
+SELECT id, coalesce(name, 'nobody') AS who, coalesce(bonus, 0) AS extra, coalesce(salary, bonus, 0) AS first, bonus / salary AS rate,
+  CASE WHEN salary < 30 THEN 'low' ELSE 'high' END AS size, coalesce(salary + 1, 0) AS safe, CASE WHEN dept = 'ops' THEN salary END AS only
+FROM staff ORDER BY id
+----
+id int64  who utf8  extra float64  first float64  rate float64  size utf8  safe float64  only float64
+1         Ada       0.0            50.0           NULL          high       51.0          50.0
+2         Bo        3.0            3.0            NULL          high       0.0           NULL
+3         nobody    1.0            20.0           0.05          low        21.0          NULL
+
+# Whoever has asked for a value has it: to the right of an `and`, in a branch, and in all lines if a `where` has asked.
+program
+input staff
+  key id : int
+  name : text?
+  salary : float?
+  bonus : float?
+
+table result: each row of staff
+  let other = name
+  a = salary + bonus if salary is present and bonus is present else 0
+  b = 0 if salary is missing or bonus is missing else salary + bonus
+  c = true if not (salary is missing) and salary > 30 else false
+  where other is present
+  d = name
+----
+id int64  a float64  b float64  c boolean  d utf8
+1         0.0        0.0        true       Ada
+2         0.0        0.0        false      Bo
+
+# In an aggregate the names mean the rows of the group, about which the `if` around it has asked nothing.
+program
+input staff
+  name : text?
+  salary : float?
+  dept : text?
+
+table result: each group of staff by dept
+  most = max(salary) if dept is present else 0
+  dept_or = dept otherwise "none"
+----
+dept utf8?  most float64?  dept_or utf8
+lab         20.0           lab
+ops         50.0           ops
+NULL        0.0            none
+
+program error Invalid
+input staff
+  salary : float?
+  dept : text?
+
+table result: each group of staff by dept
+  most = max(bonus) if dept is present else 0
+----
+line 6, column 14: there is no 'bonus' here
+    staff has salary, dept
+
+# With a missing condition neither side would be right.
+program error Invalid
+input staff
+  salary : float?
+
+table result: each row of staff
+  size = "low" if salary < 40 else "mid"
+----
+line 5, column 26: this condition can be missing, and then neither side is right
+    write `(…) otherwise false`, or ask `is missing` first
+
+program error Invalid
+input staff
+  id : int
+
+table result: each row of staff
+  x = id otherwise 0
+----
+line 5, column 10: this is never missing, so `otherwise` has nothing to do
+    leave it out
+
+# Beside a sum or a product, `otherwise` could be read in two ways. The message shows those that make sense.
+program error Invalid
+input staff
+  salary : float?
+  bonus : float?
+
+table result: each row of staff
+  total = salary + bonus otherwise 0
+----
+line 6, column 26: `otherwise` can be read in two ways here
+    write `(salary + bonus) otherwise 0`, or `salary + (bonus otherwise 0)`
+
+program error Invalid
+input staff
+  id : int
+  bonus : float?
+
+table result: each row of staff
+  total = 2 * id / bonus otherwise 0
+----
+line 6, column 26: `otherwise` can be read in two ways here
+    write `(2 * id / bonus) otherwise 0`, or `2 * id / (bonus otherwise 0)`
+
+program error Invalid
+input staff
+  id : int
+  bonus : float?
+
+table result: each row of staff
+  total = bonus * id otherwise 0
+----
+line 6, column 22: `otherwise` can be read in two ways here
+    write `(bonus * id) otherwise 0`
+
+program error Invalid
+input staff
+  salary : float?
+  bonus : float?
+
+table result: each row of staff
+  total = salary otherwise bonus + 1
+----
+line 6, column 18: `otherwise` can be read in two ways here
+    write `salary otherwise (bonus + 1)`, or `(salary otherwise bonus) + 1`
+
+program error Invalid
+input staff
+  id : int
+  bonus : float?
+
+table result: each row of staff
+  total = bonus if id > 1 else bonus otherwise 0
+----
+line 6, column 38: `otherwise` can be read in two ways here
+    write `(bonus if id > 1 else bonus) otherwise 0`, or `bonus if id > 1 else (bonus otherwise 0)`
+
+program error Invalid
+input staff
+  bonus : float?
+
+table result: each row of staff
+  x = not bonus > 1 otherwise false
+----
+line 5, column 21: `otherwise` can be read in two ways here
+    write `(not bonus > 1) otherwise false`, or `not (bonus > 1 otherwise false)`
+
+# A negative number is one value, and a comparison needs no brackets.
+program
+input staff
+  key id : int
+  bonus : float?
+
+table result: each row of staff
+  x = bonus otherwise -1
+  y = bonus > 1 otherwise false
+----
+id int64  x float64  y boolean
+1         -1.0       false
+2         3.0        true
+3         1.0        false
+
+program error Invalid
+input staff
+  id : int
+
+table result: each row of staff
+  x = 1 if id > 1
+----
+line 5, column 18: expected 'else', found the end of the line
+    without another value write `else missing`
+
+program error Invalid
+input staff
+  id : int
+  name : text?
+
+table result: each row of staff
+  x = 1 if id > 1 else name
+----
+line 6, column 9: int and text have no type in common
+
+program error Invalid
+input staff
+  id : int
+
+table result: each row of staff
+  x = missing
+----
+line 5, column 7: nothing here says of which type this is
+    write it beside a value, as in `price if price > 0 else missing`
+
+# The word alone has no type, so there is nothing to ask.
+program error Invalid
+input staff
+  key id : int
+
+table result: each row of staff
+  one = 1 if missing is present else 2
+----
+line 5, column 14: nothing here says of which type this is

@@ -27,12 +27,17 @@ $ build/dev/sqltest --stress build/generated-sancho
 The first one computes the answers in `tests/sancho` again. The second one writes random programs with the answers of the interpreter, and
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
+**No program looks ahead.** A table with a time uses only rows up to its own time. The second command tries that, too: it changes all data
+that become known after a random moment, computes the answers again, and stops with `programs look ahead` if a row that was known by then is
+another one. The programs stand in the files twice, for both sets of data, so the engine has to give both answers.
+In a quarter of the files, `lookups_*.test`, each program shows what it finds in other tables. The other programs do that seldom.
+
 ## What is where
 
 `answers.py` reads the printed core and Arrow tables. `core.py` has the forms that it makes of them, and `tables.py` computes these. They are
 those of the whole language, which are more than the checker prints today: a new form of the core needs a few lines in `answers.py`, and
 the table below. `lines.py` finds the rows that an aggregate looks at, and `aggregates.py`, `functions.py`, `zones.py` and `values.py`
-compute with single values. Numbers are exact fractions until the end, so a sum of floats is rounded once.
+compute with single values. `later_data.py` changes the data after a moment, and compares. Numbers are exact fractions until the end, so a sum of floats is rounded once.
 
 ## The core
 
@@ -50,6 +55,7 @@ A table has
 | `keys` | no two rows have the same values in them. In a table of groups they are what the rows are grouped by |
 | `clock` | whether `time` is a moment at which the row is known, and not only an order |
 | `source` | the place of a table above |
+| `where` | conditions, or absent. A row of the source, or a member of a group, for which one of them is not true plays no part. They can read steps |
 | `steps` | what is computed for each row or group before its columns. Each step reads only those above it |
 
 A step is `{"value": EXPRESSION}` or `{"lookup": …}`. A lookup finds one row or none: the last one of the input `table`, in the order of that
@@ -60,13 +66,21 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `op` | Also | Value |
 |---|---|---|
 | `literal` | `text` | of a text without its quotes, of a number as the program writes it |
+| `missing` | | none |
 | `source` | `column` | a column of the source row; inside of an aggregate, of a member of the group |
 | `step` | `step` | what this step has computed |
 | `found` | `step`, `column` | a column of the row that the lookup has found, and missing without one |
-| `float`, `minus`, `+`, `-`, `*` | `parts` | arithmetic on floats, and the conversion of a whole number |
-| `count`, `min`, `max` | `parts` | over the members of the group. A `count` without a part counts them all |
+| `float`, `convert` | `parts` | the number as a float, and an int or a decimal as a decimal with more digits |
+| `minus`, `+`, `-`, `*`, `/` | `parts` | arithmetic on floats, or on ints and decimals. `/` is missing if the divisor is 0 |
+| `==`, `!=`, `<`, `<=`, `>`, `>=`, `like` | `parts` | of two values of one type |
+| `in` | `parts` | whether the first one equals one of the others |
+| `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
+| `not`, `and`, `or` | `parts` | with three values, as in SQL |
+| `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
+| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group. A `count` without a part counts them all. A `sum` of nothing is 0 |
 
-A type is `bool`, `int`, `float`, `text` or `instant`. An operation is missing if a part is, and an aggregate leaves out what is missing.
+A type is `bool`, `int`, `decimal(9, 2)` with other numbers, `float`, `text` or `instant`. If the table does not say otherwise, an operation is missing if a part is. An aggregate leaves out what is missing.
+A whole number that does not fit its type is an error, but only if the result needs the value.
 
 `tests/sqltest/core.cc` writes this, and `src/sancho/core.h` is where it comes from. Whoever adds a form there adds it here, in the
 table above and in the interpreter.

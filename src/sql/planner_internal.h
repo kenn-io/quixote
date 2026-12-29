@@ -64,9 +64,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
-  // For a column of a file whose type Quixote does not have: the error for a query that needs it. A name stands for it
+  // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
-  std::shared_ptr<const std::string> unreadable;
+  std::shared_ptr<const detail::UnreadColumn> unreadable;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -525,11 +525,10 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
 Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
                       size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
-// `unread` are columns that the files behind `q` have besides. They get their places among the others.
+// The columns of UnreadOf(q) get their places among the others.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
-                    const std::vector<std::string>* override_names = nullptr,
-                    const std::vector<detail::UnreadColumn>* unread = nullptr);
+                    const std::vector<std::string>* override_names = nullptr);
 // Whoever computes a column without BindExpr has to ask this first. Otherwise the query fails only when it runs.
 void RequireReadable(const ColumnRef& column, Position pos);
 
@@ -989,6 +988,19 @@ void ForEachClause(Select& sel, Orders& order_by, const F& f) {
   for (auto& e : sel.distinct_on) f(e);
   for (auto& o : order_by) f(o.expr);
 }
+// The column that a plain column reference names, or null for anything else.
+const ColumnRef* PlainColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast);
+// The keys that are equal just where `a IS NOT DISTINCT FROM b` is true, for two columns. A join looks up equal keys, and would
+// test the condition on every pair of rows. Empty without a column, and for types that have no such keys. Where two inputs have
+// an ordinary equality, it is faster to look that up alone and to test the rest.
+std::vector<std::pair<ExprAst, ExprAst>> KeysWithNulls(const ExprAst& a, const ColumnRef* column_a, const ExprAst& b, const ColumnRef* column_b);
+// Takes the conditions that give such keys out of `conditions`. `left` and `right` find the column of an input that an
+// expression is, or give null.
+using FindColumn = std::function<const ColumnRef*(const ExprAst&)>;
+std::vector<std::pair<ExprAst, ExprAst>> TakeKeysWithNulls(std::vector<ExprAst>& conditions, const FindColumn& left, const FindColumn& right);
+// Such a key while it is bound: the column with a value in the place of NULL. The other key tells the two apart.
+inline constexpr std::string_view kNullAsValue = "__null_as_value";
+BoundVal NullAsValue(BoundVal column);
 // Notes that what is added to `rel` from here on is only columns, until its rows change.
 void KeepOuterRows(Relation& rel);
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads);

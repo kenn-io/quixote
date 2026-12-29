@@ -105,16 +105,6 @@ y int64
 -9223372036854775808
 -9223372036854775808
 
-program error NotImplemented
-input numbers
-  i : int
-
-table result: each row of numbers
-  y = i + 1
-----
-line 5, column 9: arithmetic without a float is not supported yet
-    until then, `float(x)` makes a float of an int
-
 # `float` rounds an int to the nearest one. What is missing stays missing.
 statement ok
 CREATE TABLE large AS SELECT * FROM (VALUES (9007199254740993::BIGINT, 1.5::DOUBLE), (NULL, 2.5), (-3, -0.5)) AS t(i, x)
@@ -163,7 +153,7 @@ input large
 table result: each row of large
   y = float(true)
 ----
-line 5, column 7: `float` is for numbers, and this is bool
+line 5, column 13: `float` is for numbers, and this is bool
 
 program error NotImplemented
 input large

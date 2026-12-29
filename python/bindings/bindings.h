@@ -50,7 +50,10 @@ struct Busy {
   PyStream& stream;
 };
 bool IsPolarsLazyFrame(nb::handle input);
+// A column that cannot be read is an error. For SQL it is not, because SQL has names for the columns: the query knows of it
+// (QueryAccess::UnreadOf).
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input);
+std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input);
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input);
 // A Python producer's exception on its way through the engine, which may keep the
 // error and rethrow it on later calls. Copies share one holder, so restoring the Python

@@ -1,15 +1,17 @@
 """The answer to a program, from the core that the checker in C++ prints (README.md) and Arrow tables for its inputs."""
 from __future__ import annotations
 
+from decimal import Context, Decimal
 from fractions import Fraction
+import re
 
 import pyarrow as pa
 
 from .core import Aggregate, Expr, Lines, Members, Pick, Rows, Table
 from .tables import Program
-from .values import ProgramFails, Type, fits, to_float
+from .values import ProgramFails, Type, Unsettled, fits, to_float
 
-__all__ = ["ProgramFails", "answer"]
+__all__ = ["ProgramFails", "Unsettled", "answer"]
 
 ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC")}
 
@@ -17,16 +19,38 @@ ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": p
 def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
     """The rows of the last table of a program, or `ProgramFails`."""
     tables = read(core)
-    rows = Program({table.name: rows_of(table, data[table.name]) for table in tables if table.kind == "input"}).rows(tables[-1])
+    inputs = {table.name: data[table.name] for table in tables if table.kind == "input"}
+    for printed in core:
+        if printed["name"] in inputs:
+            must_fit(printed, inputs[printed["name"]])
+    rows = Program({table.name: rows_of(table, inputs[table.name]) for table in tables if table.kind == "input"}).rows(tables[-1])
     columns = tables[-1].columns
-    return pa.table([pa.array([row.values[name] for row in rows], pa.int64() if kind.name == "instant" else ARROW[kind.name]).cast(ARROW[kind.name])
-                     for name, kind in columns.items()], schema=pa.schema([pa.field(name, ARROW[kind.name], kind.optional) for name, kind in columns.items()]))
+    return pa.table([array([row.values[name] for row in rows], kind) for name, kind in columns.items()],
+                    schema=pa.schema([pa.field(name, arrow(kind), kind.optional) for name, kind in columns.items()]))
+
+
+def arrow(kind: Type) -> pa.DataType:
+    return pa.decimal128(kind.precision, kind.scale) if kind.name == "decimal" else ARROW[kind.name]
+
+
+def array(values: list, kind: Type) -> pa.Array:
+    if kind.name == "decimal":
+        values = [None if value is None else Decimal(int(value * 10**kind.scale)).scaleb(-kind.scale, Context(prec=40)) for value in values]
+    return pa.array(values, pa.int64() if kind.name == "instant" else arrow(kind)).cast(arrow(kind))
+
+
+def must_fit(printed: dict, data: pa.Table) -> None:
+    """Every column that the program declares has to be there with a type that fits, also if nobody reads it. Its values do not matter then."""
+    for column in printed["columns"]:
+        name, kind = column["name"], type_of(column)
+        if name not in data.column_names:
+            raise ProgramFails(f"the table {printed['name']} has no column {name}")
+        if not holds(kind, data.schema.field(name).type):
+            raise ProgramFails(f"{printed['name']}.{name} is {data.schema.field(name).type} in the data, which is no {kind}")
 
 
 def rows_of(table: Table, data: pa.Table) -> list[dict]:
     """The rows of an input, with the columns that the program reads."""
-    if missing := table.columns.keys() - data.column_names:
-        raise ProgramFails(f"the table {table.name} has no column {min(missing)}")
     found = {name: values(f"{table.name}.{name}", kind, data.column(name)) for name, kind in table.columns.items()}
     return [{name: column[at] for name, column in found.items()} for at in range(len(data))]
 
@@ -35,13 +59,16 @@ def holds(kind: Type, have: pa.DataType) -> bool:
     """Whether every value of a column has the same value in the type of the program. One that is too large is an error of its own."""
     if kind.name == "float":
         return pa.types.is_floating(have) or pa.types.is_integer(have) and have.bit_width <= 32
+    if kind.name == "decimal":
+        whole = kind.precision - kind.scale
+        if pa.types.is_integer(have):
+            return whole >= {8: 3, 16: 5, 32: 10, 64: 20 if pa.types.is_unsigned_integer(have) else 19}[have.bit_width]
+        return pa.types.is_decimal(have) and have.scale <= kind.scale and have.precision - have.scale <= whole
     return {"bool": pa.types.is_boolean, "int": pa.types.is_integer, "text": pa.types.is_string,
             "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None}[kind.name](have)
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
-    if not holds(kind, column.type):
-        raise ProgramFails(f"{name} is {column.type} in the data, which is no {kind}")
     if kind.name == "instant":
         ticks = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[column.type.unit]
         found = [None if value is None else value * ticks for value in column.cast(pa.int64()).to_pylist()]
@@ -49,7 +76,7 @@ def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
         found = column.to_pylist()
     if None in found and not kind.optional:
         raise ProgramFails(f"a value of {name} is missing")
-    return [None if value is None else to_float(value) if kind.name == "float" else fits(value, kind) for value in found]
+    return [None if value is None else to_float(value) if kind.name == "float" else fits(Fraction(value) if kind.name == "decimal" else value, kind) for value in found]
 
 
 def read(core: list[dict]) -> list[Table]:
@@ -70,6 +97,7 @@ class Reader:
         self.core, self.tables, self.needed, self.at = core, tables, needed, at
         self.printed, self.made = core[at], tables[at]
         self.steps: set[int] = set()
+        self.before_rows = False  # Whether an expression is computed before the steps are, as a condition is.
 
     def fill(self) -> None:
         printed, made = self.printed, self.made
@@ -84,6 +112,9 @@ class Reader:
         made.sources, made.key = [self.reads(printed["source"])], [name[i] for i in keys]
         made.keys = [(name[i], self.expr(printed["columns"][i]["value"], 0)) for i in keys]
         whose = None if made.kind in ("group", "one") else 0
+        self.before_rows = True
+        made.where = [self.expr(e, 0) for e in printed.get("where", [])]
+        self.before_rows = False
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
         steps = []
         for i in reversed(range(len(printed["steps"]))):
@@ -106,11 +137,15 @@ class Reader:
         op, kind = e["op"], type_of(e)
         if op == "literal":
             return Expr("value", kind, [], literal(e["text"], kind))
+        if op == "missing":
+            return Expr("value", kind)
         if op == "source":
             if whose is not None:
                 return self.column(e, self.printed["source"], whose)
             return Expr("pick", kind, [self.column(e, self.printed["source"], "member")], Pick("first", Members("member")))  # A key: all have it.
         if op == "step":
+            if self.before_rows:
+                return self.expr(self.printed["steps"][e["step"]]["value"], whose)
             self.steps.add(e["step"])
             return Expr("column", kind, [], ("own", f"step {e['step']}"))
         if op == "found":
@@ -120,21 +155,22 @@ class Reader:
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
                         [("through" if lookup["through"] else "before", self.expr(lookup["upper"], whose))])
             return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
-        if op in ("count", "min", "max"):
+        if op in ("count", "sum", "mean", "min", "max"):
             return Expr("aggregate", kind, [self.expr(part, "member") for part in e.get("parts", [])], Aggregate(op, Members("member")))
-        return Expr(op, kind, [self.expr(part, whose) for part in e["parts"]])
+        return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
 
 
 def type_of(printed: dict) -> Type:
-    return Type(printed["type"], printed["optional"])
+    name, *digits = re.findall(r"\w+", printed["type"])
+    return Type(name, printed["optional"], *map(int, digits))
 
 
 def literal(text: str, kind: Type):
     if kind.name == "bool":
         return text == "true"
-    if kind.name in ("int", "float"):
+    if kind.name in ("int", "decimal", "float", "instant"):
         number = Fraction(text.replace("_", ""))
-        return to_float(number) if kind.name == "float" else fits(int(number), kind)
+        return to_float(number) if kind.name == "float" else fits(int(number) if kind.name == "int" else number, kind)
     if kind.name == "text":
         return text
     raise NotImplementedError(f"a literal of the type {kind.name}")

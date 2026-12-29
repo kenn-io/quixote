@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "list_unnest.h"
 #include "shared_subplan.h"
+#include "sort.h"
 #include "task_trace.h"
 #include "utf8.h"
 #include "timeseries/asof_join.h"
@@ -366,6 +367,10 @@ std::atomic<uint64_t>& RowsPerContext() {
   static std::atomic<uint64_t> rows = kRowsPerContext;
   return rows;
 }
+std::atomic<uint64_t>& HeapsBytes() {
+  static std::atomic<uint64_t> bytes = 16 << 20;
+  return bytes;
+}
 
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
@@ -524,12 +529,34 @@ Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
     return out;
   }));
 }
+bool detail::QueryAccess::HasNoNulls(const Query& query, std::string_view column) {
+  const auto* stage = query.data_->plan.get();
+  const auto field = std::ranges::find(stage->schema.fields, column, &Field::name);
+  if (field == stage->schema.fields.end()) return false;
+  if (!field->nullable) return true;
+  for (size_t at = field - stage->schema.fields.begin();; stage = stage->upstream.get()) {
+    // Each stage that only drops, sorts or renames leaves the values as they are.
+    if (stage->aggregate || stage->ExtendsRows() || stage->single_row || at >= stage->values.size() || stage->values[at]->op != Op::Column) return false;
+    at = stage->values[at]->column;
+    if (stage->upstream) continue;
+    const auto& input = *query.data_->input;
+    if (input.scan) return at < input.schema.fields.size() && input.scan->HasNoNulls(at);
+    return input.table && std::ranges::all_of(input.table->batches(), [&](const auto& batch) { return !Columns(batch)[at].validity.size(); });
+  }
+}
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
   auto data = std::make_shared<QueryData>(*query.data_);
   data->read_whole = true;
   return Query(std::move(data));
 }
+Query detail::QueryAccess::WithUnread(const Query& query, std::shared_ptr<const UnreadColumns> unread) {
+  if (!unread) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->unread = std::move(unread);
+  return Query(std::move(data));
+}
+std::shared_ptr<const detail::UnreadColumns> detail::QueryAccess::UnreadOf(const Query& query) { return query.data_->unread; }
 
 Query detail::QueryAccess::KeepOrder(const Query& query) {
   if (!query.data_->input->join) throw EngineError(ErrorCode::Internal, "only a join keeps an order");

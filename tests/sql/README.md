@@ -44,6 +44,7 @@ build/dev/sqltest tests/sql                       # all files
 build/dev/sqltest tests/sql/joins/using.test:3    # the test on line 3, after all statements before it
 build/dev/sqltest --stress tests/sql              # all, with small parts
 build/dev/sqltest --little-memory tests/sql       # all, with small limits on memory
+build/dev/sqltest --stress --little-memory tests/sql  # all, with both
 ```
 
 Tables in tests are small, and small tables run in one piece on one thread. So the same files run under other conditions, too.
@@ -58,6 +59,10 @@ A query has to give the same answer under all of them, and a file needs nothing 
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
 AddressSanitizer is fine.
+
+**Run both together** for code in which several threads go to disk. Neither does that alone: with `--little-memory` a small table
+has only one thread, and with `--stress` a query has 1 GiB, because the engine does some things on several threads only if they
+have much memory. In CTest this is `sql_stress_memory/NAME`.
 
 If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 

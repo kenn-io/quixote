@@ -40,6 +40,9 @@ directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
 Quixote reads each footer when you build the query and schedules row groups
 across files when you run it. Selected fields must have the same names and
 types. If any file allows nulls in a field, the result allows nulls there.
+Files of several programs can stand in one folder. Some, such as Polars, note 64-bit offsets
+for text, bytes and lists. If one file does, the result has these types too, whatever the
+order of the files.
 
 Keep the files unchanged while their queries exist. A query raises an `OSError`
 if a file it needs was rewritten, replaced or deleted after you built the query,

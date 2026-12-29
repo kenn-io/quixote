@@ -834,8 +834,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
-- `ON` takes any comparison for every kind of join. Without an equality between
-  the two tables, a join tests every pair of rows, so its time grows with the
+- `ON` takes any comparison for every kind of join. An equality looks its rows up,
+  and so does `a.x IS NOT DISTINCT FROM b.x`, which also finds a `NULL` for a `NULL`,
+  except for `BLOB` and `TIME` columns, lists, structs and maps. Without one of them
+  between the two tables, a join tests every pair of rows, so its time grows with the
   product of their row counts. Comparisons of numbers, dates and times are much
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
@@ -928,10 +930,10 @@ order of the list says nothing about the order in which they happen:
   from Parquet row-group metadata and runs DPccp join enumeration to pick the
   join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries. A column that can fail, such as a cast from
-  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
-  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
-  number, although nobody reads `v`. Leave such a column out of the subquery.
+  joins, aggregates, and subqueries. What nobody reads is not computed, so it
+  cannot fail: `SELECT id FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` works
+  for a text that is no number. `DISTINCT`, and `UNION` without `ALL`, read all
+  columns of their input.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into

@@ -76,6 +76,11 @@ SELECT k, sum(CAST(v AS TINYINT)) AS x FROM t GROUP BY k ${order} LIMIT 1
 ----
 cast overflow
 
+endloop
+
+# Not without an order: if the groups are on disk, the page can be full before this one is read.
+foreach order "ORDER BY k" "ORDER BY count(*), k"
+
 statement error Invalid
 SELECT k, sum(d) AS x FROM t GROUP BY k ${order} LIMIT 1
 ----

@@ -97,7 +97,7 @@ void AnotherLanguageShowsItsOwnLine() {
   const auto table = words.session.Sql("SELECT 1.5 AS price");
   const auto error = ErrorOf([&] {
     (void)words.session.Sancho("-- \u00e4\ninput trades\n  price : float\n\ntable result: each row of trades\n  keep price\n",
-                               {{"trades", table}, {"TRADES", table}});
+                               {}, {{"trades", table}, {"TRADES", table}});
   });
   CHECK(error == "SQL error at line 2, column 7: ambiguous per-call table name: trades\nLINE 2: input trades\n              ^");
   const sql::SqlText text("a\n\u00e4b\n");

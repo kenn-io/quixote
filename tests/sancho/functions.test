@@ -1,0 +1,74 @@
+statement ok
+CREATE TABLE facts AS SELECT * FROM (VALUES
+  (1::BIGINT, -7::BIGINT, 2.5::DOUBLE, -12.50::DECIMAL(9, 2), 'b'), (2, NULL, -1.5, 3.00, 'a'), (3, 4, NULL, NULL, NULL)) AS t(id, n, x, cost, word)
+
+# `least` and `greatest` leave out what is missing, and have the type that all arguments have in common.
+program
+input facts
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+  word : text?
+
+table result: each row of facts
+  size  = abs(n)
+  far   = abs(x)
+  paid  = abs(cost)
+  low   = least(n, id)
+  high  = greatest(x, 0, 1.75)
+  most  = greatest(cost, n)
+  first = least(word, "aa")
+----
+id int64  size int64?  far float64?  paid decimal128(9, 2)?  low int64  high float64  most decimal128(21, 2)?  first utf8
+1         7            2.5           12.50                   -7         2.5           -7.00                    aa
+2         NULL         1.5           3.00                    2          1.75          3.00                     a
+3         4            NULL          NULL                    3          1.75          4.00                     aa
+
+query
+SELECT id, abs(n) AS size, abs(x) AS far, abs(cost) AS paid, least(n, id) AS low, greatest(x, 0, 1.75::DOUBLE) AS high, least(word, 'aa') AS first
+FROM facts ORDER BY id
+----
+id int64  size int64  far float64  paid decimal128(9, 2)  low int64  high float64  first utf8
+1         7           2.5          12.50                  -7         2.5           aa
+2         NULL        1.5          3.00                   2          1.75          a
+3         4           NULL         NULL                   3          1.75          aa
+
+program error Invalid
+input facts
+  word : text?
+
+table result: each row of facts
+  x = abs(word)
+----
+line 5, column 11: `abs` is for numbers, and this is text
+
+program error Invalid
+input facts
+  n : int?
+
+table result: each row of facts
+  x = abs(n, 2)
+----
+line 5, column 7: `abs` takes one value
+    write for example `abs(x)`
+
+program error Invalid
+input facts
+  n : int?
+  word : text?
+
+table result: each row of facts
+  x = least(n, word)
+----
+line 6, column 7: int and text have no type in common
+
+# The least int has no counterpart.
+program error Invalid
+input facts
+  id : int
+
+table result: each row of facts
+  x = abs(id * 0 - 9223372036854775807 - 1)
+----
+overflow

@@ -39,15 +39,9 @@ i int64  q int64
 0        0
 1        0
 
-# For a row that is left, the error counts although nobody reads the value. DuckDB leaves it out.
-skipif duckdb
-statement error Invalid
-SELECT i FROM (SELECT i, 10 // i AS q FROM t ORDER BY i LIMIT 3) AS s
-----
-division by zero
-
+# Nor does one in a row that is left, if nobody reads the value.
 query
-SELECT i FROM (SELECT i, 10 // (i - 2999) AS q FROM t ORDER BY i LIMIT 3) AS s ORDER BY i
+SELECT i FROM (SELECT i, 10 // i AS q FROM t ORDER BY i LIMIT 3) AS s ORDER BY i
 ----
 i int64
 0

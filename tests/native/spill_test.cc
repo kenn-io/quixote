@@ -638,14 +638,14 @@ void CheckGroupsThatStay(const std::filesystem::path& directory) {
   // The bytes of the keys.
   check(8, 7100 << 10, [&](const Query& input) {
     return input.GroupBy({Col("k").Cast(wide).Alias("k"), v.Cast(wide).Alias("l")}, {v.Sum().Alias("s"), w.Sum().Alias("a")})
-        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+        .Sort({{"s", true}}).Limit(10).Select({Col("s"), Col("a")});
   });
   // The moments of variances. At this limit they would just fit.
   check(8, 12000 << 10, [&](const Query& input) {
     return input.GroupBy({Col("k")}, {v.Sum().Alias("s"), v.VarSamp().Alias("a"), v.VarPop().Alias("b"), v.StddevSamp().Alias("c"),
                                       v.StddevPop().Alias("d"), w.VarSamp().Alias("e"), w.VarPop().Alias("f"),
                                       w.StddevSamp().Alias("g"), w.StddevPop().Alias("h")})
-        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+        .Sort({{"s", true}}).Limit(10).Select({Col("s"), Col("a"), Col("b"), Col("c"), Col("d"), Col("e"), Col("f"), Col("g"), Col("h")});
   });
 }
 

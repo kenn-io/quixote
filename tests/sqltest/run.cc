@@ -14,6 +14,7 @@
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "sort.h"
 #if defined(QUIXOTE_SQLTEST_PARQUET)
 #include "quixote/parquet.h"
 #endif
@@ -53,15 +54,24 @@ class Directory {
   fs::path path_;
 };
 
+// For a query. With so much for each thread, the engine computes windows on all of them.
+constexpr uint64_t kUsual = 128 << 20, kMuch = uint64_t{1} << 30;
+
 // The same on every machine, so not the defaults for a host, which has more threads or fewer.
 std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const std::optional<Directory>& spill) {
   quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
   if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
-  return settings.stress ? MakeTestRuntime(options) : quixote::Runtime::Make(options);
+  if (!settings.stress) return quixote::Runtime::Make(options);
+  options.memory_limit = 4 * kMuch;
+  // What the engine does only for many rows or with much memory. A window gets its rows in batches of `output`, and each
+  // thread takes a few of them.
+  quixote::detail::sort_step_rows.output = 50;  // Fewer find no more, and take far longer.
+  quixote::detail::HeapsBytes() = 1;
+  return MakeTestRuntime(options);
 }
 
-std::unique_ptr<quixote::Session> MakeSession(std::shared_ptr<quixote::Runtime> runtime) {
-  auto session = std::make_unique<quixote::Session>(std::move(runtime));
+std::unique_ptr<quixote::Session> MakeSession(std::shared_ptr<quixote::Runtime> runtime, uint64_t query_memory) {
+  auto session = std::make_unique<quixote::Session>(std::move(runtime), query_memory);
 #if defined(QUIXOTE_SQLTEST_PARQUET)
   quixote::EnableParquetSql(*session);
 #endif
@@ -171,7 +181,7 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
   if (std::ranges::none_of(records, &Record::same)) return failures;
   // One thread takes all rows, also after another file has set the small limits of --stress, which are those of the process.
   std::optional<Directory> folder;
-  const auto session = MakeSession(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}));
+  const auto session = MakeSession(quixote::Runtime::Make({.cpu_threads = 1, .memory_limit = uint64_t{1} << 30}), kUsual);
   for (auto& record : records) {
     if (record.query && !record.same) continue;
     at(record.line);
@@ -190,7 +200,7 @@ Result RunTests(std::vector<Record> records, std::size_t end, const Settings& se
   std::optional<Directory> spill, folder;
   if (settings.stress || settings.memory) spill.emplace();
   const auto runtime = MakeRuntime(settings, spill);
-  auto session = MakeSession(runtime);
+  auto session = MakeSession(runtime, settings.stress ? kMuch : kUsual);
   for (std::size_t i = 0; i < records.size(); ++i) {
     auto& record = records[i];
     at(record.line);

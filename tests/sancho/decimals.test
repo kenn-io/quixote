@@ -1,0 +1,167 @@
+statement ok
+CREATE TABLE bills AS SELECT id, amount, rate, pieces::SMALLINT AS pieces FROM (VALUES
+  (1::BIGINT, 12.50::DECIMAL(9, 2), 0.1::DECIMAL(3, 1), 3),
+  (2, 0.30, 0.3, 1),
+  (3, NULL, 0.0, 2)) AS t(id, amount, rate, pieces)
+
+# Decimals are exact: a sum or product has all its digits. A number with a point is a decimal, and beside a float it is a float.
+program
+input bills
+  key id : int
+  amount : decimal(9, 2)?
+  rate : decimal(3, 1)
+  pieces : decimal(5, 0)
+
+table result: each row of bills
+  fee   = amount * rate
+  sum   = amount + rate - 0.05
+  twice = pieces * 2
+  third = 0.3 / rate
+  half  = amount / 2
+  up    = float(amount) * 1.1
+----
+id int64  fee decimal128(38, 3)?  sum decimal128(38, 2)?  twice decimal128(38, 0)  third float64?  half float64?  up float64?
+1         1.250                   12.55                   6                        3.0             6.25           13.750000000000002
+2         0.090                   0.55                    2                        1.0             0.15           0.33
+3         NULL                    NULL                    4                        NULL            NULL           NULL
+
+query
+SELECT id, (amount * rate)::DECIMAL(38, 3) AS fee, (amount + rate - 0.05)::DECIMAL(38, 2) AS sum, (pieces * 2)::DECIMAL(38, 0) AS twice, amount / 2 AS half,
+  amount::DOUBLE * 1.1::DOUBLE AS up
+FROM bills ORDER BY id
+----
+id int64  fee decimal128(38, 3)  sum decimal128(38, 2)  twice decimal128(38, 0)  half float64  up float64
+1         1.250                  12.55                  6                        6.25          13.750000000000002
+2         0.090                  0.55                   2                        0.15          0.33
+3         NULL                   NULL                   4                        NULL          NULL
+
+# A sum or product has room for 38 digits, whatever stands in it, and so many can follow the point. Dividing it is as exact.
+program
+input bills
+  key id : int
+  amount : decimal(9, 2)?
+  rate : decimal(3, 1)
+
+table result: each row of bills
+  let paid = amount * 1
+  let tiny = amount * 0.00000000000000000001 * rate
+  parts = paid / 0.25
+  back  = paid / (rate * 1)
+  ratio = tiny / tiny
+  many  = 1 / (0.07 * rate)
+  whole = id * 1.00 / 3
+----
+id int64  parts float64?  back float64?  ratio float64?  many float64?       whole float64
+1         50.0            125.0          1.0             142.85714285714286  0.3333333333333333
+2         1.2             1.0            1.0             47.61904761904762   0.6666666666666666
+3         NULL            NULL           NULL            NULL                1.0
+
+# They compare with each other and with whole numbers by their exact value. Of two of them the result has the digits of both.
+program
+input bills
+  key id : int
+  amount : decimal(9, 2)?
+  rate : decimal(3, 1)
+
+table result: each row of bills
+  same  = amount == rate
+  more  = amount > id
+  few   = rate in (0.1, 0.30)
+  least = amount otherwise rate
+  zero  = amount otherwise 0
+  first = rate if id == 1 else missing
+----
+id int64  same boolean?  more boolean?  few boolean  least decimal128(9, 2)  zero decimal128(9, 2)  first decimal128(3, 1)?
+1         false          true           true         12.50                   12.50                  0.1
+2         true           false          true         0.30                    0.30                   NULL
+3         NULL           NULL           false        0.00                    0.00                   NULL
+
+program
+input bills
+  amount : decimal(9, 2)?
+  rate : decimal(3, 1)
+
+table result: one group of bills
+  total  = sum(amount)
+  middle = mean(amount)
+  most   = max(rate)
+----
+total decimal128(38, 2)  middle float64?  most decimal128(3, 1)?
+12.80                    6.4              0.3
+
+# Whoever mixes a decimal of a table and a float says which one is meant.
+program error Invalid
+input bills
+  id : int
+  amount : decimal(9, 2)?
+
+table result: each row of bills
+  x = amount * 1.5e0
+----
+line 6, column 14: a decimal and a float have no exact result together
+    write `float(x)` for the decimal
+
+program error Invalid
+input bills
+  amount : decimal(9, 2)?
+
+table result: each row of bills
+  x = amount * 99999999999999999999999999999999999.9
+----
+overflow
+
+program error Type
+input bills
+  amount : decimal(8, 2)?
+
+table result: each row of bills
+  keep amount
+----
+line 2, column 3: bills.amount is a decimal128(9, 2) in the data, which is no decimal(8, 2)
+    write `amount : decimal(9, 2)`
+
+program error Type
+input bills
+  id : decimal(9, 0)
+
+table result: each row of bills
+  keep id
+----
+line 2, column 3: bills.id is a int64 in the data, which is no decimal(9, 0)
+    write `id : int`
+
+program error Invalid
+input bills
+  amount : decimal
+
+table result: each row of bills
+  keep amount
+----
+line 2, column 19: expected '(', found the end of the line
+    write for example `decimal(9, 2)`: up to 9 digits, and 2 of them after the point
+
+program error Invalid
+input bills
+  amount : decimal(2, 9)
+
+table result: each row of bills
+  keep amount
+----
+line 2, column 23: expected a number from 0 to 2, found '9'
+
+# A calculation of numbers that are written out is a number that is written out, also with a name for the whole program. So it fits beside a
+# float and a decimal, as each of them alone.
+program
+let fee = 0.25
+
+input bills
+  amount : decimal(9, 2)?
+
+table result: one group of bills where amount is present and amount > 1 - fee
+  net   = max(float(amount) * (1 - fee))
+  exact = max(amount * (1 - fee))
+  none  = max(1.05 - 1.05)
+  small = max(-0.5 * 0.1)
+----
+net float64?  exact decimal128(38, 4)?  none decimal128(2, 2)?  small decimal128(2, 2)?
+9.375         9.3750                    0.00                    -0.05

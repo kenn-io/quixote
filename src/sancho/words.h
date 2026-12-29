@@ -16,30 +16,30 @@ inline constexpr auto kReserved = std::to_array<std::string_view>({
 inline constexpr auto kUnits = std::to_array<std::string_view>({
     "ns", "us", "ms", "s", "min", "h", "day", "days", "week", "weeks", "month", "months", "quarter", "quarters", "year", "years"});
 
-inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "float", "text", "instant"});
-inline constexpr auto kTypesLater = std::to_array<std::string_view>({"decimal", "date", "time_of_day", "duration", "period"});
+inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "decimal", "float", "text", "instant"});
+inline constexpr auto kTypesLater = std::to_array<std::string_view>({"date", "time_of_day", "duration", "period"});
 
 // At the beginning of a program's lines.
-inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table"});
-inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"let", "parameter", "function", "use", "hindsight"});
+inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter"});
+inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"function", "use", "hindsight"});
 
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});
 inline constexpr auto kRolesLater = std::to_array<std::string_view>({"order"});
-inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep"});
+inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where"});
 inline constexpr auto kLinesLater = std::to_array<std::string_view>({
-    "where", "having", "sort", "first", "known", "expect", "hindsight", "define", "measure"});
+    "having", "sort", "first", "known", "expect", "hindsight", "define", "measure"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
-inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except"});
+inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for", "at", "known", "same"});
+    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for", "at", "known"});
 
-inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "min", "max", "last", "float"});
+inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "last", "abs", "float", "greatest", "least"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
-    "sum", "mean", "median", "quantile", "arg_min", "arg_max", "first", "single", "std", "corr", "any", "every", "rank", "place",
-    "decayed_mean", "exists", "prior", "next", "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least",
-    "greatest", "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
+    "median", "quantile", "arg_min", "arg_max", "first", "single", "std", "corr", "any", "every", "rank", "place",
+    "decayed_mean", "exists", "prior", "next", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10",
+    "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
     "starts_with", "ends_with", "contains", "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 
 template <class Words>
