@@ -1061,7 +1061,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether at most a quarter of the contexts still reads a scan, each a part of it that can be a whole row group. While
   // more of them read, they can group what is queued as well as all contexts could later, and rows that wait take memory.
-  bool FewStillRead() const { return (locals_.size() - finished_inputs_) * 4 <= locals_.size(); }
+  // How many rows can wait depends on the number of parts that are still open, so that has a limit as well: with 48 of 192
+  // contexts, so many texts waited that a grouping by them took 3 to 12% longer.
+  bool FewStillRead() const {
+    constexpr size_t kMostReaders = 16;
+    return locals_.size() - finished_inputs_ <= std::min(kMostReaders, locals_.size() / 4);
+  }
 
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
