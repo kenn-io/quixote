@@ -478,6 +478,28 @@ void AColumnThatCannotBeRead() {
   CHECK(refused([&] { (void)ImportReadable(&alone.value, values, unread); }));
 }
 
+// Whoever describes a type goes down into it. With an extension type on the outside, that is the first thing that happens, so the
+// depth has to be checked before: of 1,000 lists in each other, and of a list whose item is the outermost struct again.
+void NoTypeIsDescribedWithoutAnEnd() {
+  using namespace quixote::detail::interop;
+  const auto release = [](ArrowSchema* schema) { schema->release = nullptr; };
+  for (const bool cycle : {false, true}) for (const bool marked : {false, true}) {
+    std::vector<ArrowSchema> levels(cycle ? 2 : 1'000);
+    std::vector<ArrowSchema*> children(levels.size());
+    for (size_t i = 0; i < levels.size(); ++i) {
+      const bool last = i + 1 == levels.size();
+      children[i] = &levels[last ? 0 : i + 1];
+      levels[i] = {i == 0 ? "+s" : last && !cycle ? "l" : "+l", "x", nullptr, 0, last && !cycle ? 0 : 1, &children[i], nullptr, release, nullptr};
+    }
+    if (marked) levels[0].metadata = "\x01\0\0\0\x14\0\0\0" "ARROW:extension:name" "\x01\0\0\0" "v";
+    detail::UnreadColumns unread;
+    std::string error;
+    try { (void)ReadSchema(&levels[0], &unread); }
+    catch (const EngineError& e) { error = e.what(); }
+    CHECK(error.find("exceeds 64 levels") != error.npos);
+  }
+}
+
 // A producer of batches with three texts that counts the release of each part. The second batch can have a wrong offset
 // in its last column.
 struct CountedParts {
@@ -2122,7 +2144,7 @@ int main() {
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
-  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
+  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
         RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }

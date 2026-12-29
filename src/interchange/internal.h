@@ -26,7 +26,9 @@ template <class T> struct Owned {
   void MoveTo(T* out) noexcept { *out = value; value.release = nullptr; }
 };
 void Check(int code, const ArrowError& error);
-// The error for a type that the engine does not have.
+// Fails if a schema or something inside of it is released, or more than 64 levels deep. Nothing else goes down into one before.
+void CheckSchemaTree(const ArrowSchema* schema);
+// The error for a type that the engine does not have, in a checked schema.
 [[noreturn]] void RefuseType(const ArrowSchema* schema);
 // A column by itself. Errors do not name it.
 Field ReadColumn(const ArrowSchema* schema);

@@ -230,6 +230,7 @@ Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
     if (column.name.empty()) column.name = "value";
     return result;
   }
+  CheckSchemaTree(schema);
   (void)View(schema);
   result.metadata = ReadMetadata(schema->metadata);
   std::unordered_set<std::string> names;
