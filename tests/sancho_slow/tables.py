@@ -122,7 +122,7 @@ class Making:
         self.for_all_rows = False
 
     def look_along(self, e: Expr) -> None:
-        """Computes every aggregate for every row or group, and what windows look along. So an error in it counts, also where no row looks at it,
+        """Computes every aggregate and every lookup by key for every row or group, and what windows look along. So an error in it counts, also where no row looks at it,
         or in the branch of an `if` that is not taken (6.6). The engine can also calculate a line that a condition reads before it looks at the condition."""
         line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
         if isinstance(line, Members):  # Whatever stands inside is about them.
@@ -133,8 +133,10 @@ class Making:
         inner += line.within if isinstance(line, Own) else [part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else []
         for part in inner:
             self.look_along(part)
-        for row in self.rows if e.op in ("shift", "aggregate", "line") else ():
-            if e.op != "aggregate":
+        for row in self.rows if e.op in ("shift", "aggregate", "line") or e.op == "pick" and e.info.way == "key" else ():
+            if e.op == "pick":
+                self.picked(e.info, row, {})
+            elif e.op != "aggregate":
                 self.value(e.parts[0], row, {})
             elif e.info.walks:
                 if e.info.condition is None or self.holds(e.info.condition, row, {}):

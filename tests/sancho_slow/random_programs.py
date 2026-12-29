@@ -119,7 +119,8 @@ def make_input(file, name, timed=False):
     for column in columns:
         values[column] = [new_value(column) for _ in range(count)]
         if column in keys:
-            kinds[column], values[column] = "BIGINT", file.random.sample(range(count), count)
+            # Nobody checks a key. If it stands there twice, that is an error for whoever asks for it.
+            kinds[column], values[column] = "BIGINT", file.random.sample(range(count), count) if chance() < 0.8 else [pick(range(count)) for _ in range(count)]
     create = f"TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in kinds.items())})"
     file.statement(f"CREATE {create}")
     if count:
