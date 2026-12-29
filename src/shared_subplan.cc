@@ -447,7 +447,9 @@ class SharedPlanner {
   // level of a query reads the one below twice, the work doubles with each of them. That ends
   // at a node that is `kRepeated` in a row with several readers, one node inside the other, if
   // one of them is sure to read it in full. Whatever comes of that, such as an error in its last row,
-  // then comes without sharing too. `whole` is whether the caller takes all rows of the query.
+  // then comes without sharing too. A grouping is shared as soon as one reader is sure to read it in full: it gives no row before
+  // it has all, and each reader that computes it again needs the memory for its groups. `whole` is whether the caller takes
+  // all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
@@ -462,7 +464,7 @@ class SharedPlanner {
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
-                         (use.repeated >= kRepeated && use.sure == Sure::Values))));
+                         (use.sure == Sure::Values && (use.repeated >= kRepeated || Groups(node))))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
       const size_t scope = use.runs ? use.scope : NewScope(use.scope);
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
@@ -479,7 +481,8 @@ class SharedPlanner {
         upstream.repeated = std::max(upstream.repeated, use.share ? size_t{0} : use.repeated);
         ++upstream.reads;
         // More than one row for `single_row` is an error, which ends the query.
-        const bool all = !StopsItsInput(node) && !node.plan->single_row && (in_full || ReadsAll(node, place));
+        const bool one_row = input.plan->aggregate && input.plan->keys.empty();
+        const bool all = !StopsItsInput(node) && !node.plan->single_row && (in_full || one_row || ReadsAll(node, place));
         Read(upstream, MayNotRun(node, place, in_full) ? NewScope(scope) : scope,
              !all ? Sure::Nothing : NeedsValues(node, input) ? Sure::Values : Sure::Rows);
         ++place;
@@ -582,6 +585,11 @@ class SharedPlanner {
     if (!node.right) return node.plan->row_limit && !*node.plan->row_limit;
     if (node.input->join) return place == 0;
     return node.input->set_op->kind == SetKind::UnionAll && place == 1 && !in_full;
+  }
+  static bool Groups(const QueryData& node) {
+    for (auto stage = node.plan.get(); stage; stage = stage->upstream.get())
+      if (stage->aggregate) return true;
+    return false;
   }
   // Whether a node takes all rows of the input at this place before it gives one.
   static bool ReadsAll(const QueryData& node, size_t place) {

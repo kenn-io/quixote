@@ -384,9 +384,12 @@ void WorkThatGrows(const std::shared_ptr<Runtime>& runtime) {
   // Side by side under a LIMIT: three times the part, and the two joins of them.
   CHECK(steps(part + "SELECT a.x FROM c a JOIN c b USING (x) JOIN c d USING (x) LIMIT 1", "HashJoin") == 5);
   // Seven parts inside each other. The right side of each join reads all rows, but may need little memory for that.
-  CHECK(steps(Fill(chain(first, "SELECT x, y FROM {c} WHERE y <= (SELECT max(y) FROM {c})", 7), {{"last", "*"}}) + " LIMIT 1", "HashJoin") == 255);
+  CHECK(steps(Fill(chain(first, "SELECT x, y FROM {c} WHERE y IN (SELECT y FROM {c})", 7), {{"last", "*"}}) + " LIMIT 1", "HashJoin") == 255);
   // Twelve would take 8191 joins, so some hold their rows.
-  CHECK(steps(Fill(chain(first, "SELECT x, y FROM {c} WHERE y <= (SELECT max(y) FROM {c})", 12), {{"last", "*"}}) + " LIMIT 1", "HashJoin") < 500);
+  CHECK(steps(Fill(chain(first, "SELECT x, y FROM {c} WHERE y IN (SELECT y FROM {c})", 12), {{"last", "*"}}) + " LIMIT 1", "HashJoin") < 500);
+  // The maximum of each part is there once. It is only one row, and no reader can use it before it is complete. So each part is
+  // evaluated for the one above it and for its maximum: 1 + 2 + ... + 8 joins.
+  CHECK(steps(Fill(chain(first, "SELECT x, y FROM {c} WHERE y <= (SELECT max(y) FROM {c})", 7), {{"last", "*"}}) + " LIMIT 1", "HashJoin") == 36);
   // The first rows are enough here, so nothing is evaluated for the others.
   CHECK(steps(Fill(chain(first, "SELECT * FROM {c} UNION ALL SELECT * FROM {c}", 6), {{"last", "*"}}) + " LIMIT 1", "HashJoin") == 64);
   // Rows of constants are one table. A branch for each made a statement take time that grew with the square of their number.
