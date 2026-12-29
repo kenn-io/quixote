@@ -63,7 +63,7 @@ driver.
 Quixote is also a research project. AI coding agents wrote most of its code
 under the rules in [AGENTS.md](https://github.com/kenn-io/quixote/blob/main/AGENTS.md). They ask for a failing test
 before each fix, a reference check of every benchmark answer, and a quiet
-machine for every timing run. Results that go badly stay in the record. A
+machine for every comparison with other engines. Results that go badly stay in the record. A
 maintainer decides what is built and released. An agent merges changes that
 pass every check and an automated review.
 
