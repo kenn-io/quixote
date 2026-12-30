@@ -288,10 +288,9 @@ class DistinctState {
   // What the rest of the work takes at most, if all rows that wait are different. First each context hands on the rows it has
   // for itself, in chunks. Then come the final tasks. Each lets a set grow, and lets go of it at its end.
   struct FinalWork {
-    uint64_t chunk_bytes = 0;  // All together.
-    size_t tasks = 0;
-    uint64_t tuples = 0;  // In all tasks.
-    uint64_t task_bytes = 0, task_tuples = 0;  // The most for one of them.
+    struct Task { uint64_t bytes, tuples; };
+    uint64_t chunk_bytes = 0, tuples = 0;  // All together.
+    std::vector<Task> tasks;
   };
   // Call both only while no context runs.
   FinalWork WorkToFinish() const;

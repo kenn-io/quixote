@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <list>
 #include <limits>
 #include <unordered_map>
@@ -3599,7 +3600,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // others by that.
   size_t ContextsToAddUp(uint64_t groups) const {
     const auto work = distinct_->WorkToFinish();
-    const uint64_t needed = work.chunk_bytes + distinct_->KeptFree() / 2, free = GroupHeadroom();
+    // The largest tasks at the same time, and nobody knows which contexts come first.
+    std::vector<uint64_t> tasks;
+    for (const auto& task : work.tasks) tasks.push_back(task.bytes + (groups_.empty() ? 0 : std::min(groups, task.tuples) * distinct_->SummaryBytes()));
+    std::ranges::sort(tasks, std::greater());
     std::vector<std::pair<uint64_t, uint64_t>> tables(locals_.size());  // What each takes for all groups, and what it has.
     for (size_t i = 0; i < groups_.size(); ++i) {
       const auto& state = groups_[i].state;
@@ -3607,14 +3611,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto arrays = state ? state->GrowthBytes(more) : std::nullopt;
       tables[i] = {arrays ? *arrays : 2 * more * GroupRowBytes(), spill_->context_memory[i].size()};
     }
-    std::ranges::sort(tables, std::greater());  // Nobody knows which contexts come first.
+    std::ranges::sort(tables, std::greater());
     // All of them together add no more groups than there are tuples. Each array doubles, with the one before beside it.
-    const uint64_t summary = groups_.empty() ? 0 : std::min(groups, work.task_tuples) * distinct_->SummaryBytes();
-    uint64_t grown = 0, doubled = groups_.empty() ? 0 : 3 * work.tuples * GroupRowBytes();
-    for (size_t n = 0; n < std::min(tables.size(), work.tasks); ++n) {
+    uint64_t needed = work.chunk_bytes + distinct_->KeptFree() / 2, grown = 0, doubled = groups_.empty() ? 0 : 3 * work.tuples * GroupRowBytes();
+    const auto free = GroupHeadroom();
+    for (size_t n = 0; n < std::min(tables.size(), tasks.size()); ++n) {
+      needed += tasks[n];
       grown += tables[n].first;
       doubled += tables[n].second / 4 * 9;
-      if (needed + (n + 1) * (work.task_bytes + summary) + std::min(grown, doubled) > free) return n;
+      if (needed + std::min(grown, doubled) > free) return n;
     }
     return tables.size();
   }

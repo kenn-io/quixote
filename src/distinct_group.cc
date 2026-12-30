@@ -1707,12 +1707,6 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
 DistinctState::FinalWork DistinctState::WorkToFinish() const {
   const auto free = FreeBytes();
   FinalWork work;
-  const auto task = [&](uint64_t bytes, uint64_t tuples) {
-    ++work.tasks;
-    work.tuples += tuples;
-    work.task_bytes = std::max(work.task_bytes, bytes);
-    work.task_tuples = std::max(work.task_tuples, tuples);
-  };
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     uint64_t own = 0;
@@ -1726,20 +1720,22 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
       // The first context gets what the others have.
       const auto& first = workers_[0].ops[d].local;
       const auto more = own - (first ? first->size() : 0);
-      task(first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own);
+      work.tuples += own;
+      work.tasks.push_back({first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own});
       continue;
     }
-    uint64_t few = 0;  // In partitions without a set. Several of them can be one task.
     for (size_t p = 0; p < op.num_partitions; ++p) {
       const auto& part = op.partitions[p];
       uint64_t rows = part.queued_rows.load(std::memory_order_relaxed) + (own + op.num_partitions - 1) / op.num_partitions;
       for (const auto& w : workers_) if (!w.ops[d].staging.empty()) rows += w.ops[d].staging[p].count;
-      if (part.table) task(part.table->GrowthBytes(rows, GrowsTight(op, *part.table, free)), part.table->size() + rows);
-      else task(DistinctTable::BytesFor(rows, key_count_ + 1), rows), few += rows;
+      work.tuples += rows + (part.table ? part.table->size() : 0);
+      if (part.table) {
+        work.tasks.push_back({part.table->GrowthBytes(rows, GrowsTight(op, *part.table, free)), part.table->size() + rows});
+      } else if (rows) {
+        rows = std::max<uint64_t>(rows, kSharedTaskRows);  // With those of the partitions after it.
+        work.tasks.push_back({DistinctTable::BytesFor(rows, key_count_ + 1), rows});
+      }
     }
-    few = std::min<uint64_t>(few, kSharedTaskRows);
-    work.task_bytes = std::max(work.task_bytes, DistinctTable::BytesFor(few, key_count_ + 1));
-    work.task_tuples = std::max(work.task_tuples, few);
   }
   return work;
 }
