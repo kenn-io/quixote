@@ -271,6 +271,7 @@ class Run {
   }
   // The test that takes the longest is the one that hangs, if one does.
   void Status() {
+    if (NamedRunning()) return;
     Clear();
     if (!alone_) out_ << ended_ << " of " << command_.targets.size() << " files";
     if (const auto longest = LongestRunning(); !longest.empty()) out_ << (alone_ ? "" : ", ") << longest;

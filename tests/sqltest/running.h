@@ -24,4 +24,6 @@ class Running {
 std::string LongestRunning();
 // From now on, a crash or an interrupt names all tests that have not ended, and then ends the program as it would have done.
 void NameRunningAtTheEnd();
+// Whether that has begun. Nothing should be written behind it.
+bool NamedRunning();
 }  // namespace sqltest
