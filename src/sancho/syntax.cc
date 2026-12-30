@@ -38,10 +38,11 @@ UsesScope::~UsesScope() { current_uses = previous_; }
 
 std::vector<SanchoMistake::Use> UsesOf(const Uses& uses, std::uint32_t use) {
   std::vector<SanchoMistake::Use> out;
-  for (; use && use < uses.size(); use = uses[use].place.use) {
-    const auto& [function, at] = uses[use];
-    out.push_back({function, at.line, at.column, at.line, at.column + at.length});
+  for (; use && use < uses.size(); use = uses[use].inside) {
+    const auto& at = uses[use].place;
+    out.push_back({*uses[use].function, at.line, at.column, at.line, at.column + at.length});
   }
+  std::ranges::reverse(out);
   return out;
 }
 std::string InFunctions(const std::vector<SanchoMistake::Use>& uses) {
@@ -845,7 +846,7 @@ class Parser {
   class WrittenOut {
    public:
     WrittenOut(const Parser& parser, const Function& function, const std::vector<NodePtr>& arguments, Use use)
-        : parser_(parser), function_(function), arguments_(arguments), uses_(parser.declared_.uses), use_(static_cast<std::uint32_t>(uses_.size())) {
+        : parser_(parser), function_(function), arguments_(arguments), uses_(parser.declared_.uses), use_(static_cast<std::uint32_t>(uses_.size())), moved_{{0, use_}} {
       uses_.push_back(std::move(use));
     }
     NodePtr Body() { return Copy(*function_.body, false); }
@@ -856,7 +857,7 @@ class Parser {
       detail::CheckStack();
       detail::ChargePlanWork();
       if (++written_ > kMostWritten)
-        Refuse(uses_[use_].place, "`" + uses_[use_].function + "` has more than " + std::to_string(kMostWritten) + " parts when it is written out",
+        Refuse(uses_[use_].place, "`" + *uses_[use_].function + "` has more than " + std::to_string(kMostWritten) + " parts when it is written out",
                "a function that uses another one twice is twice as long: give a part a name with `let` in a table");
       if (node.kind == Node::Kind::Parameter && !given) {
         const auto place = std::ranges::find(function_.parameters, node.text) - function_.parameters.begin();
@@ -885,18 +886,9 @@ class Parser {
     }
     // A place in the body. If a function that is written out there has brought it, then so did this one.
     Place Moved(Place place) {
-      if (!place.use) {
-        place.use = use_;
-      } else if (const auto known = moved_.find(place.use); known != moved_.end()) {
-        place.use = known->second;
-      } else {
-        auto use = uses_[place.use];
-        use.place = Moved(use.place);
-        uses_.push_back(std::move(use));
-        const auto to = static_cast<std::uint32_t>(uses_.size() - 1);
-        moved_.emplace(place.use, to);
-        place.use = to;
-      }
+      const auto [known, added] = moved_.try_emplace(place.use, static_cast<std::uint32_t>(uses_.size()));
+      if (added) uses_.push_back({uses_[use_].function, uses_[use_].place, place.use});
+      place.use = known->second;
       return place;
     }
 
@@ -937,7 +929,7 @@ class Parser {
     if (arguments.size() != function.parameters.size())
       Refuse(at, shown + " takes " + Count(function.parameters.size()) + ", and this gives " + (arguments.empty() ? "none" : std::to_string(arguments.size())),
              "line " + std::to_string(function.place.line) + " defines " + Written(function));
-    auto node = WrittenOut(*this, function, arguments, {name, at}).Body();
+    auto node = WrittenOut(*this, function, arguments, {std::make_shared<const std::string>(name), at}).Body();
     node->first = node->sign = first;
     node->bracketed = true;
     return node;

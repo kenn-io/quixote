@@ -22,10 +22,12 @@ struct Place {
   std::uint32_t use = 0;
 };
 
-// A use of a function. If it stands in the body of another one, its place has the use of that. Number 0 is none.
+// A use of a function. Number 0 is none. A place in the body may have its own use already, by a function that is written out there.
+// That is `inside`, so each function around it adds one use, however many there are inside.
 struct Use {
-  std::string function;
+  std::shared_ptr<const std::string> function;
   Place place;
+  std::uint32_t inside = 0;
 };
 using Uses = std::vector<Use>;
 
