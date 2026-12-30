@@ -4063,12 +4063,15 @@ class JoinState {
     const bool start = local.lane == 0 && local.next == missing;
     if (start && range_ && range_->ready() && plan_.right_keys.empty())
       if (const auto reading = range_->Read(index); reading && range_->IsInLongSort(reading, 0)) return InvokeResult::Waiting;
-    if (start) local.in_runs = InRuns() && !SearchesAll(index);
+    // Another context can have published an order since this one got its range. Then the range can have more rows than a lookup, and
+    // only ExpandRuns takes those.
+    if (start) local.in_runs = InRuns() && (local.count > kLookup || !SearchesAll(index));
     if (local.in_runs) {
       if (start) local.next = 0;
       const auto tests = ExpandRuns(local, query);
       // Such a test takes a fraction of the time of one in Expand.
-      if (range_) CountTests(index, 0, tests / 4, 0, query);
+      if (range_ && range_->ready()) CountKeyTests(index, 0, tests / 4, query);
+      else if (range_) CountTests(index, tests / 4, 0, query);
       return InvokeResult::Ready;
     }
     if (local.count && start) {
@@ -4089,7 +4092,7 @@ class JoinState {
     const auto first = local.lane;
     const bool expands = local.result.empty();
     Expand(local, query);
-    if (range_ && expands) CountTests(index, 0, local.candidates.size(), local.lane - first + 1, query);
+    if (range_ && expands) CountTests(index, local.candidates.size(), local.lane - first + 1, query);
     return InvokeResult::Ready;
   }
 
@@ -4527,11 +4530,13 @@ class JoinState {
     return reading && range_->HasOrder(reading, 0);
   }
 
-  // Counts rows that were tested one by one, of one key or, without an order, for so many probe rows.
-  void CountTests(size_t context, uint32_t head, uint64_t tests, uint32_t probes, QueryState& query) {
-    if (!range_->ready())
-      range_->Tested(context, tests, probes, store_->batches(), static_cast<uint32_t>(store_->row_count()), Free(), query);
-    else if (range_->TestedKey(context, head, static_cast<uint32_t>(std::min<uint64_t>(tests, UINT32_MAX)), query, [&](uint32_t row) { return store_->Next(row); }))
+  // Counts rows that were tested one by one for so many probe rows, as long as the join has no order.
+  void CountTests(size_t context, uint64_t tests, uint32_t probes, const QueryState& query) {
+    range_->Tested(context, tests, probes, store_->batches(), static_cast<uint32_t>(store_->row_count()), Free(), query);
+  }
+  // The same after that, for one key.
+  void CountKeyTests(size_t context, uint32_t head, uint64_t tests, QueryState& query) {
+    if (range_->TestedKey(context, head, static_cast<uint32_t>(std::min<uint64_t>(tests, UINT32_MAX)), query, [&](uint32_t row) { return store_->Next(row); }))
       query.Wake();
   }
 
@@ -4711,7 +4716,7 @@ class JoinState {
       r.enters = true;
     }
     for (const auto& visit : r.visits)
-      if (range_->ready()) CountTests(context, visit.head, visit.tests, 0, query);
+      if (range_->ready()) CountKeyTests(context, visit.head, visit.tests, query);
     return worked || !waits;
   }
 

@@ -251,6 +251,20 @@ void FewPairsFitIntoABatch() {
     }
 }
 
+// Without a key, a block of probe rows is large as long as the join tests all pairs, and small once it searches. The order comes while
+// the threads take their blocks.
+void TheOrderComesWhileThreadsTakeBlocks() {
+  Session session(MakeTestRuntime({.cpu_threads = 8, .memory_limit = 2 * kMuch}), kMuch);
+  session.Execute("CREATE TABLE p AS SELECT i, i * 7919 % 10000 AS t, i % 50 AS w FROM range(40000) AS r(i)");
+  session.Execute("CREATE TABLE b AS SELECT j, j * 104729 % 10000 AS t, j * 104729 % 10000 + 30 AS e, j % 50 AS x FROM range(500) AS r(j)");
+  for (const auto& sql : {Statement("p", "SEMI JOIN", "b", "b.t <= p.t AND b.e > p.t AND b.x > p.w"), Statement("p", "RIGHT JOIN", "b", "b.t <= p.t AND b.t > p.t - 40 AND b.x > p.w"),
+                          Statement("p", "JOIN", "b", "b.t <= p.t AND b.t > p.t - 40")}) {
+    const auto run = [&] { return PairsOf(session.Sql(sql).Stream()); };
+    const auto expected = OneByOne(run);
+    for (int i = 0; i < 400; ++i) if (run() != expected) throw std::runtime_error(sql + ", run " + std::to_string(i));
+  }
+}
+
 // The number of rows, or nothing if the limit is too small.
 std::optional<uint64_t> RowsWithin(const Query& query, uint64_t limit) {
   try {
@@ -349,6 +363,7 @@ int main() {
   RUN(TheMemoryCanGoAtAnyMoment(1));
   RUN(TheMemoryCanGoAtAnyMoment(4));
   RUN(FewPairsFitIntoABatch());
+  RUN(TheOrderComesWhileThreadsTakeBlocks());
   RUN(NoLimitFailsForTheOrder());
   std::size_t steps = 0;
   RUN(steps = StepsWhileOneSorts(false));
