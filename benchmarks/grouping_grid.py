@@ -3,8 +3,8 @@
 Run this for every change to that rule (GroupCensus, TablePays and PartitionLimit in the engine), against the last release
 too. A version that won everywhere else has taken twice the time and three times the memory in one of these cases, see #1232.
 
-    uv pip install --target old quixote==0.7.1 pyarrow
-    uv pip install --target new dist/quixote-*.whl pyarrow
+    uv pip install --target old quixote-engine==0.7.1 pyarrow
+    uv pip install --target new dist/quixote_engine-*.whl pyarrow
     uv run --no-sync python benchmarks/grouping_grid.py old new --threads 12 32
 
 Look at the peak and at the runs with partitions, not only at the time. Below 81,920 passing rows for each thread the rule
@@ -84,14 +84,17 @@ def main():
     parser.add_argument('new')
     parser.add_argument('--threads', type=int, nargs='+', default=[12, 32])
     parser.add_argument('--rounds', type=int, default=3)
-    parser.add_argument('--only', default='', help='cases whose name has this text, such as "last 1/10"')
+    parser.add_argument('--only', default='', help='cases whose name has this text, such as "last 1/10 memory"')
     args = parser.parse_args()
+    # The table pads the names, and somebody may copy one from there.
+    wanted = ' '.join(args.only.split())
+    cases = [case for case in CASES if wanted in '{} 1/{} {} {}'.format(*case)]
+    if not cases:
+        parser.error(f'no case has {wanted!r} in its name')
     with tempfile.TemporaryDirectory(prefix='grouping-grid-') as folder:
         for threads in args.threads:
-            for where, step, by, keys in CASES:
+            for where, step, by, keys in cases:
                 name = f'{where:6} 1/{step:<3} {by:10} {keys:6}'
-                if args.only not in name:
-                    continue
                 path = Path(folder) / f'{where}{step}.parquet'
                 if not path.exists():
                     write(path, where, step)

@@ -223,8 +223,8 @@ release too: a filter on the last part of a table has made such changes twice as
 shown it. It makes its own tables of 50 million rows, and all cases take about three minutes for each thread count.
 
 ```sh
-uv pip install --target build/old quixote==0.7.1 pyarrow
-uv pip install --target build/new dist/quixote-*.whl pyarrow
+uv pip install --target build/old quixote-engine==0.7.1 pyarrow
+uv pip install --target build/new dist/quixote_engine-*.whl pyarrow
 uv run --no-sync python benchmarks/grouping_grid.py build/old build/new --threads 12 32
 ```
 
