@@ -159,7 +159,11 @@ using Dropped = std::vector<std::shared_ptr<const NestedColumns>>;
 // entries: a look at the offsets, and a table in every context. Beside few rows that takes longer than their texts do.
 bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dropped& dropped) {
   constexpr uint64_t kEntriesPerRow = 32;
-  if (entries.length <= 0 || entries.length > UINT32_MAX) return false;
+  if (entries.length <= 0 || entries.length > UINT32_MAX) {
+    if (key.dictionary) dropped.push_back(std::move(key.dictionary));
+    key = {.column = key.column};
+    return false;
+  }
   if (entries.n_buffers != 3 || !entries.buffers) return true;  // ReadKey refuses it.
   const SourceKey::Entries found{entries.buffers[1], entries.buffers[2], entries.offset, entries.length};
   if (key.entries != found) {
