@@ -266,6 +266,7 @@ class DistinctState {
   void KeepFree(uint64_t bytes) {
     groups_room_.reset();
     room_.emplace(bytes);
+    groups_room_.emplace(*room_, 0);
     asks_ = true;
   }
   // Only partitions ask. The sets of the contexts before that are small, but if there is too little memory for partitions,
@@ -278,12 +279,8 @@ class DistinctState {
   // input comes.
   bool Full() const { return asks_ && room_->Refused(); }
   // The groups beside the sets cannot ask, as their rows cannot wait. This takes the room that they can need with the next
-  // batches, and keeps it until the next call. If there is none, the sets are full. One context at a time calls this.
-  bool KeepRoomForGroups(uint64_t bytes) {
-    groups_room_.reset();
-    if (auto room = room_->Take(*budget_->state(), bytes)) groups_room_.emplace(std::move(*room));
-    return groups_room_.has_value();
-  }
+  // batches, and keeps it until the next call. If it does not fit, the sets are full. One context at a time calls this.
+  bool KeepRoomForGroups(uint64_t bytes) { return room_->Change(*budget_->state(), *groups_room_, bytes); }
   // How many bytes it takes at most to add all rows that wait, if all are different. After that nobody asks any more. Call
   // both only while no context runs.
   uint64_t BytesToFinish() const;

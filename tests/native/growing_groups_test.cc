@@ -79,6 +79,29 @@ void TablesThatAskTogetherDoNotGetTheSameBytes() {
   }
 }
 
+// One changes what it has all the time, and nobody gets any of it meanwhile.
+void ChangedRoomIsNeverFree() {
+  constexpr uint64_t part = 1 << 20;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 * part);
+  const auto& state = *budget->state();
+  GrowthRoom room(2 * part);
+  GrowthRoom::Taken held(room, 0);
+  CHECK(room.Change(state, held, 10 * part));
+  std::atomic<bool> ends{false};
+  std::atomic<size_t> asked{0}, got{0};
+  std::thread other([&] {
+    while (!ends) got += room.Take(state, 5 * part).has_value(), ++asked;
+  });
+  // What the other one asks for counts for a moment, so a change can be refused. That does not matter here.
+  for (int i = 0; i < 200'000 || asked < 1000; ++i) (void)room.Change(state, held, (10 + i % 2) * part);
+  ends = true;
+  other.join();
+  CHECK(!got && room.Refused());
+  // It has the bytes also if they do not fit.
+  CHECK(!room.Change(state, held, 15 * part) && !room.Take(state, 1));
+  CHECK(room.Change(state, held, 0) && room.Take(state, 14 * part));
+}
+
 // Knows the most memory that was in use since the last Mark.
 class Measured final : public std::pmr::memory_resource {
  public:
@@ -547,6 +570,7 @@ void LaterRowsTakeMore(size_t threads, bool source) {
 int main() {
   try {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
+    RUN(ChangedRoomIsNeverFree());
     RUN(TablesAskForEnough());
     RUN(SetsAskForEnough());
     RUN(GroupsOfSeveralThreadsAreCounted());

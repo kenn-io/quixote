@@ -52,6 +52,7 @@ class GrowthRoom {
     Taken& operator=(Taken&&) = delete;
     ~Taken() { if (room_) room_->taken_.fetch_sub(bytes_, std::memory_order_acq_rel); }
    private:
+    friend GrowthRoom;
     GrowthRoom* room_ = nullptr;
     uint64_t bytes_ = 0;
   };
@@ -66,6 +67,15 @@ class GrowthRoom {
     if (const auto used = state.Used(); all + kept_ <= state.limit - std::min(state.limit, used)) return taken;
     refused_.store(true, std::memory_order_release);
     return std::nullopt;
+  }
+  // Changes what `taken` has, in one step, so that nobody else gets what it had before. It is for those who cannot wait, so it
+  // has the bytes also if they do not fit. Then this returns false, and that is remembered.
+  bool Change(const BudgetState& state, Taken& taken, uint64_t bytes) noexcept {
+    const auto more = bytes - std::exchange(taken.bytes_, bytes);  // Can wrap, and the sum wraps back.
+    const auto all = taken_.fetch_add(more, std::memory_order_acq_rel) + more;
+    if (const auto used = state.Used(); all + kept_ <= state.limit - std::min(state.limit, used)) return true;
+    refused_.store(true, std::memory_order_release);
+    return false;
   }
   bool Refused() const noexcept { return refused_.load(std::memory_order_acquire); }
 
