@@ -24,6 +24,7 @@
 #include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
+#include "some_rows.h"
 #include "window.h"
 
 namespace quixote::sql {
@@ -654,14 +655,13 @@ uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   return offset(row + rows) - offset(row);
 }
 
-constexpr uint64_t kPieces = 64, kPieceRows = 16;
-
 // Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
 // where it matters how sure this is.
-FewRows LookAt(const Table& table, const BoundPlan& plan, const Columns& bounds) {
+std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds) {
+  constexpr uint64_t kPieces = 64, kPieceRows = 16;
   constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
-  const auto& fields = table.schema().fields;
-  const uint64_t all = table.num_rows();
+  const auto& fields = input.schema.fields;
+  const uint64_t all = detail::RowsInMemory(input);
   FewRows out;
   out.stats.total_rows = out.stats.surviving_rows = all;
   out.stats.columns.resize(fields.size());
@@ -683,40 +683,35 @@ FewRows LookAt(const Table& table, const BoundPlan& plan, const Columns& bounds)
   uint64_t text = 0, seen = 0;
   const uint64_t pieces = std::min(kPieces, (all + kPieceRows - 1) / kPieceRows);
   double sum = 0.0, squares = 0.0;
-  uint64_t first = 0, piece = 0;
-  for (const auto& batch : table.batches()) {
-    const auto columns = detail::Columns(batch);
-    for (; piece < pieces; ++piece) {
-      // The last piece ends with the table.
-      const uint64_t begin = pieces == 1 ? 0 : (all - std::min(all, kPieceRows)) * piece / (pieces - 1);
-      if (begin >= first + batch.num_rows()) break;
-      const uint64_t row = begin - first, rows = std::min(kPieceRows, batch.num_rows() - row);
-      for (size_t c = 0; c < texts.size(); ++c)
-        if (texts[c]) text += TextBytes(columns[c], row, rows);
-      trying = trying && text <= kMostText;
-      if (trying) {
-        try {
-          const double passed = static_cast<double>(detail::SelectRows(scratch, test, columns, row, rows, selection, nullptr).size()) / rows;
-          sum += passed;
-          squares += passed * passed;
-        } catch (const EngineError&) {
-          trying = false;  // If it matters, the query fails when it runs.
-        }
-      }
-      seen += rows;
-      for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
-        if (!bounds[c]) continue;
-        switch (fields[c].type.id()) {
-          case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
-          case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
-          case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
-          case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
-          default: break;
-        }
+  std::vector<uint64_t> begins(pieces);
+  // The last piece ends with the table.
+  for (uint64_t piece = 1; piece < pieces; ++piece) begins[piece] = (all - std::min(all, kPieceRows)) * piece / (pieces - 1);
+  const bool looked = detail::VisitSomeRows(input, bounds, begins, kPieceRows, [&](std::span<const detail::Column> columns, uint64_t row, uint64_t rows) {
+    for (size_t c = 0; c < texts.size(); ++c)
+      if (texts[c]) text += TextBytes(columns[c], row, rows);
+    trying = trying && text <= kMostText;
+    if (trying) {
+      try {
+        const double passed = static_cast<double>(detail::SelectRows(scratch, test, columns, row, rows, selection, nullptr).size()) / rows;
+        sum += passed;
+        squares += passed * passed;
+      } catch (const EngineError&) {
+        trying = false;  // If it matters, the query fails when it runs.
       }
     }
-    first += batch.num_rows();
-  }
+    seen += rows;
+    for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
+      if (!bounds[c]) continue;
+      switch (fields[c].type.id()) {
+        case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        default: break;
+      }
+    }
+  });
+  if (!looked) return {};
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;
@@ -789,8 +784,8 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
 
-  if (input.table || (input.scan && input.scan->IsInMemory())) {
-    stats.rows = static_cast<double>(input.table ? input.table->num_rows() : input.scan->EstimatedRows().value_or(0));
+  if (detail::IsInMemory(input)) {
+    stats.rows = static_cast<double>(detail::RowsInMemory(input));
     stats.base_rows = stats.rows;
     if (scan) {
       stats.looked_at = true;
@@ -1013,17 +1008,12 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
   for (const auto* stage : stages) needed = NeededFromInput(*stage, needed);
   std::optional<detail::ScanFilterEstimate> scan;
   std::optional<FewRows> seen;
-  const bool in_memory = input.table || (input.scan && input.scan->IsInMemory());
+  const bool in_memory = detail::IsInMemory(input);
   if (in_memory && memo.look) {
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
       detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
-    if (input.table) {
-      seen = LookAt(*input.table, *bottom, bounds);
-    } else if (const auto rows = input.scan->SomeRows(bounds, kPieces, kPieceRows)) {
-      seen = LookAt(*rows, *bottom, bounds);
-      seen->stats.total_rows = seen->stats.surviving_rows = input.scan->EstimatedRows().value_or(0);
-    }
+    seen = LookAt(input, *bottom, bounds);
     if (seen) scan = seen->stats;
   }
   if (input.scan && !in_memory) {

@@ -269,13 +269,13 @@ class Plan final : public ScanPlan {
   bool IsInMemory() const override { return true; }
   // As for a registered table: the rows are memory of the application.
   std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
-  std::optional<Table> SomeRows(const std::vector<bool>& wanted, uint64_t pieces, uint64_t rows) const override {
+  std::optional<std::vector<Batch>> SomeRows(const std::vector<bool>& wanted, std::span<const uint64_t> begins, uint64_t rows) const override {
     std::vector<size_t> columns;
     for (size_t c = 0; c < wanted.size() && c < table_->schema.fields.size(); ++c)
       if (wanted[c]) columns.push_back(c);
-    if (columns.empty() || !table_->look) return {};
+    if (!table_->look) return {};
     try {
-      const auto batches = table_->look(columns, pieces, rows);
+      const auto batches = table_->look(columns, begins, rows);
       if (!batches) return {};
       CheckBatches(*batches);
       std::vector<size_t> places(columns.size());
@@ -283,27 +283,22 @@ class Plan final : public ScanPlan {
       const Selected selected(*batches, places);
       const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
       std::vector<Batch> out;
-      const auto add = [&](size_t index, uint64_t begin, uint64_t count) {
-        const auto batch = ReadRows(batches, selected, index, begin, count);
+      uint64_t first = 0, taken = 0;  // The first row of the batch, and those of the pieces before this one.
+      size_t i = 0;
+      for (const auto begin : begins) {
+        if (begin >= table_->rows) break;
+        const auto count = std::min(rows, table_->rows - begin);
+        const auto from = batches->pieces ? taken : begin;
+        taken += count;
+        for (; i < batches->arrays.size() && from >= first + static_cast<uint64_t>(batches->arrays[i].length); ++i)
+          first += static_cast<uint64_t>(batches->arrays[i].length);
+        if (i == batches->arrays.size()) return {};  // It has fewer rows than it said.
+        const auto batch = ReadRows(batches, selected, i, from - first, std::min(count, first + static_cast<uint64_t>(batches->arrays[i].length) - from));
         std::vector<Column> all(table_->schema.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
-        out.push_back(MakeUncheckedBatch(budget, table_->schema, count, all));
-      };
-      uint64_t total = 0;
-      for (const auto& array : batches->arrays) total += static_cast<uint64_t>(array.length);
-      const bool whole = total > pieces * rows;
-      uint64_t first = 0, piece = 0;
-      for (size_t i = 0; i < batches->arrays.size(); ++i) {
-        const auto length = static_cast<uint64_t>(batches->arrays[i].length);
-        if (!whole && length) add(i, 0, length);
-        for (; whole && piece < pieces; ++piece) {
-          const auto begin = (total - rows) * piece / (pieces - 1);
-          if (begin >= first + length) break;
-          add(i, begin - first, std::min(rows, first + length - begin));
-        }
-        first += length;
+        out.push_back(MakeUncheckedBatch(budget, table_->schema, batch.num_rows(), all));
       }
-      return Table::FromBatches(table_->schema, std::move(out));
+      return out;
     } catch (const EngineError&) {
       return {};  // If it matters, the query fails when it runs.
     }

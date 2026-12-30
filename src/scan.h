@@ -277,9 +277,10 @@ class ScanPlan {
   }
   // Whether the rows are in memory, like those of a table.
   virtual bool IsInMemory() const { return false; }
-  // At most so many pieces of so many rows each, spread evenly over all rows, or all of them if there are fewer. The table
-  // has the whole schema, but only the wanted columns have values. Nothing if the scan has none at hand.
-  virtual std::optional<Table> SomeRows(const std::vector<bool>& /*wanted*/, uint64_t /*pieces*/, uint64_t /*rows*/) const { return {}; }
+  // For each of `begins`, which increase, a batch with so many rows from there, or fewer if a batch of the source ends
+  // before. They have the whole schema, but only the wanted columns have values. Nothing if the scan has none at hand.
+  virtual std::optional<std::vector<Batch>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
+                                                     uint64_t /*rows*/) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

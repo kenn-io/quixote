@@ -4,6 +4,7 @@
 #include "kernels.h"
 #include "query.h"
 #include "scan_predicate.h"
+#include "some_rows.h"
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
@@ -84,26 +85,24 @@ std::optional<uint64_t> CostOf(const BoundExpr& expr) {
 struct RowCount { uint64_t all, passed; };
 
 // Among a few rows from all over the table.
-RowCount CountInSample(const Table& table, const std::vector<ExprPtr>& conditions) {
+std::optional<RowCount> CountInSample(const Input& input, const std::vector<ExprPtr>& conditions) {
   constexpr uint64_t kSlices = 8, kSliceRows = 128;
   BoundPlan test;
   test.predicates = conditions;
+  std::vector<bool> wanted(input.schema.fields.size());
+  for (const auto& expr : conditions) VisitColumnRefs(*expr, [&](size_t c) { wanted[c] = true; });
   std::pmr::monotonic_buffer_resource memory;
   KernelScratch scratch(&memory);
   std::pmr::vector<uint32_t> selection(&memory);
-  RowCount rows{0, 0};
-  uint64_t first = 0, slice = 0;
-  for (const auto& batch : table.batches()) {
-    for (; slice < kSlices; ++slice) {
-      const auto begin = table.num_rows() * slice / kSlices;
-      if (begin >= first + batch.num_rows()) break;
-      const auto count = std::min(kSliceRows, first + batch.num_rows() - begin);
-      rows.all += count;
-      rows.passed += SelectRows(scratch, test, Columns(batch), begin - first, count, selection, nullptr).size();
-    }
-    first += batch.num_rows();
-  }
-  return rows;
+  RowCount out{0, 0};
+  const auto all = RowsInMemory(input);
+  std::vector<uint64_t> begins;
+  for (uint64_t slice = 0; slice < kSlices; ++slice) begins.push_back(all * slice / kSlices);
+  const bool looked = VisitSomeRows(input, wanted, begins, kSliceRows, [&](std::span<const Column> columns, uint64_t row, uint64_t rows) {
+    out.all += rows;
+    out.passed += SelectRows(scratch, test, columns, row, rows, selection, nullptr).size();
+  });
+  return looked ? std::optional(out) : std::nullopt;
 }
 
 // The copies that save time where the rows come from. A condition itself is tested once for each group, and its copy
@@ -112,16 +111,10 @@ RowCount CountInSample(const Table& table, const std::vector<ExprPtr>& condition
 std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>& own, const Conditions& conditions, bool below_join) {
   constexpr int kMostLooks = 4;  // Small queries notice each of them.
   constexpr uint64_t kMostCostInCalendar = 16;
-  const bool in_memory = input.table || (input.scan && input.scan->IsInMemory());
+  const bool in_memory = IsInMemory(input);
   auto tested = own;
   const auto count = [&]() -> std::optional<RowCount> {
-    if (input.table) return CountInSample(*input.table, tested);
-    if (in_memory) {
-      std::vector<bool> wanted(input.schema.fields.size());
-      for (const auto& expr : tested) VisitColumnRefs(*expr, [&](size_t c) { wanted[c] = true; });
-      const auto rows = input.scan->SomeRows(wanted, 64, 16);
-      return rows ? std::optional(CountInSample(*rows, tested)) : std::nullopt;
-    }
+    if (in_memory) return CountInSample(input, tested);
     // Rows that the footers do not rule out may all pass.
     const auto estimate = input.scan->EstimateScan(tested, std::vector<bool>(input.schema.fields.size()));
     return estimate ? std::optional<RowCount>({estimate->total_rows, estimate->surviving_rows}) : std::nullopt;

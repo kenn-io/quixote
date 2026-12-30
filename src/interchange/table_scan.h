@@ -26,6 +26,7 @@ struct ForeignBatches {
   std::function<void(ForeignBatches&)> free;
   Owned<ArrowSchema> schema;
   std::vector<ArrowArray> arrays;
+  bool pieces = false;              // Only the rows that `look` was asked for, one piece after the other.
   std::vector<std::size_t> places;  // Where the columns that somebody asked for are among those of the batches.
 };
 
@@ -35,9 +36,8 @@ struct TableInMemory {
   uint64_t rows = 0;
   // All rows of these columns.
   std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns)> open;
-  // The same, or so many pieces of so many rows of them, spread evenly over the table, if that takes less time. Null if
-  // both take long, or it fails.
-  std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns, uint64_t pieces, uint64_t rows)> look;
+  // The same, or only `rows` rows from each of `begins`, up to the end of the table, if that takes less time. Null if it fails.
+  std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns, std::span<const uint64_t> begins, uint64_t rows)> look;
 };
 
 // Each thread checks and converts the rows that it reads, and of the columns only those that the query needs for them.

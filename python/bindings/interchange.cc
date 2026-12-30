@@ -392,19 +392,20 @@ std::shared_ptr<const detail::interop::TableInMemory> TableOf(nb::handle table, 
     error.Rethrow();
     return batches;
   };
-  out->look = [select, arrow, all = out->rows](std::span<const std::size_t> columns, uint64_t pieces, uint64_t rows) -> std::shared_ptr<const ForeignBatches> {
+  out->look = [select, arrow, all = out->rows](std::span<const std::size_t> columns, std::span<const uint64_t> begins, uint64_t rows) -> std::shared_ptr<const ForeignBatches> {
     auto batches = std::make_shared<ForeignBatches>();
     WithGil lock;
     if (!lock) return nullptr;
     try {
       auto from = select(columns, *batches);
       // It takes less time to get the addresses of a hundred batches than to make as many slices. Nobody reads the rows here.
-      const auto parts = arrow ? nb::cast<uint64_t>(from.attr("column")(0).attr("num_chunks")) : nb::cast<uint64_t>(from.attr("n_chunks")());
-      if (all > pieces * rows && parts > 128) {
-        if (!arrow) return nullptr;
+      const auto parts = columns.empty() ? 0 : arrow ? nb::cast<uint64_t>(from.attr("column")(0).attr("num_chunks")) : nb::cast<uint64_t>(from.attr("n_chunks")());
+      if (parts > 128) {
         nb::list slices;
-        for (uint64_t piece = 0; piece < pieces; ++piece) slices.append(from.attr("slice")((all - rows) * piece / (pieces - 1), rows));
-        from = nb::module_::import_("pyarrow").attr("concat_tables")(slices);
+        for (const auto begin : begins) if (begin < all) slices.append(from.attr("slice")(begin, std::min(rows, all - begin)));
+        from = arrow ? nb::module_::import_("pyarrow").attr("concat_tables")(slices)
+                     : nb::module_::import_("polars").attr("concat")(slices, nb::arg("rechunk") = false);
+        batches->pieces = true;
       }
       TakeBatches(from, *batches);
       return batches;

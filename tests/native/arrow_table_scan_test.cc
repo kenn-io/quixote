@@ -10,9 +10,12 @@
 
 #include "check.h"
 #include "interchange/table_scan.h"
+#include "query.h"
+#include "shared_subplan.h"
 #include "quixote/interchange.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "some_rows.h"
 #include "sql/cardinality.h"
 #include "test_platform.h"
 
@@ -51,8 +54,39 @@ struct Host {
         }
       return out;
     };
+    // All rows, or only the pieces that somebody asks for. A piece can lie in several batches.
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t count) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->pieces = gives_pieces;
+      const auto add = [&](const Batch& batch, uint64_t row, uint64_t length) {
+        interop::Owned<ArrowSchema> each;
+        ExportArray(batch, &each.value, &out->arrays.emplace_back());
+        out->arrays.back().offset += static_cast<int64_t>(row);
+        out->arrays.back().length = static_cast<int64_t>(length);
+        if (!out->schema.value.release) each.MoveTo(&out->schema.value);
+      };
+      const std::vector<uint64_t> from = gives_pieces ? std::vector<uint64_t>(begins.begin(), begins.end()) : std::vector<uint64_t>{0};
+      for (const auto begin : from) {
+        const auto end = gives_pieces ? std::min(begin + count, rows) : rows;
+        uint64_t first = 0;
+        for (const auto& part : parts)
+          for (const auto& batch : part.batches()) {
+            const auto low = std::max(begin, first), high = std::min(end, first + batch.num_rows());
+            if (low < high) add(batch, low - first, high - low);
+            first += batch.num_rows();
+          }
+      }
+      return out;
+    };
     return table;
   }
+  quixote::Table Registered() const {
+    std::vector<Batch> batches;
+    for (const auto& part : parts) batches.insert(batches.end(), part.batches().begin(), part.batches().end());
+    return quixote::Table::FromBatches(schema, batches);
+  }
+  bool gives_pieces = false;
   std::vector<uint64_t> sizes;
   std::vector<quixote::Table> parts;
   Schema schema;
@@ -95,6 +129,34 @@ void ManyThreads(const std::shared_ptr<Runtime>& runtime) {
       for (uint64_t row = 0; row < batch.num_rows(); ++row) CHECK(reinterpret_cast<const int64_t*>(id.values.data())[id.offset + row] == next++);
     }
     CHECK(next == rows);
+  }
+}
+
+// The planner sees the same rows as of a registered table with the same batches. Otherwise the two can get different plans.
+void ThePlannerSeesTheSameRows(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  const auto seen = [](const Query& query, std::span<const uint64_t> begins, uint64_t rows) {
+    std::vector<std::vector<int64_t>> out;
+    CHECK(detail::VisitSomeRows(*detail::QueryAccess::Data(query).input, {true, false, false}, begins, rows,
+                                [&](std::span<const detail::Column> columns, uint64_t row, uint64_t count) {
+      const auto* ids = reinterpret_cast<const int64_t*>(columns[0].values.data()) + columns[0].offset + row;
+      out.emplace_back(ids, ids + count);
+    }));
+    return out;
+  };
+  for (const auto& sizes : std::vector<std::vector<uint64_t>>{{5000}, {1}, {0, 7, 0, 3}, {1000, 1, 2000, 0, 15, 984}, std::vector<uint64_t>(40, 101), std::vector<uint64_t>(300, 5)}) {
+    Host host(session, sizes);
+    const auto registered = session.FromTable(host.Registered());
+    for (const uint64_t rows : {1, 16, 128}) {
+      std::vector<uint64_t> begins;
+      for (uint64_t piece = 0; piece < 64; ++piece) begins.push_back(host.rows * piece / 64);
+      const auto want = seen(registered, begins, rows);
+      CHECK(want.size() == 64 && want.back().front() == static_cast<int64_t>(begins.back()));
+      for (const bool pieces : {false, true}) {
+        host.gives_pieces = pieces;
+        CHECK(seen(interop::ScanTable(session, host.Table()), begins, rows) == want);
+      }
+    }
   }
 }
 
@@ -156,7 +218,7 @@ struct Damaged {
     table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"t", Type::Utf8, true, {}}}, {}};
     table->rows = kRows;
     table->open = [this](std::span<const size_t> columns) { return Batches(columns); };
-    table->look = [this](std::span<const size_t> columns, uint64_t, uint64_t) { return Batches(columns); };
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) { return Batches(columns); };
     return table;
   }
 
@@ -249,6 +311,7 @@ int main() {
   const auto runtime = MakeTestRuntime({4, 1, 512 << 20});
   try {
     RUN(ManyThreads(runtime));
+    RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
   } catch (const std::exception& e) {
