@@ -132,6 +132,11 @@ class WindowJoin final : public SeriesProbe {
   // each stretch in order, empty ones first, and `places` says where each left row has its result.
   void OrderRanges(std::pmr::vector<RowRange>& ranges, std::span<const RangeFunctions::Stretch> stretches,
                    std::pmr::vector<uint32_t>& places) const {
+    bool back = false;
+    for (const auto& stretch : stretches)
+      for (size_t i = stretch.first + 1; i < stretch.first + stretch.count; ++i)
+        back |= (ranges[i].begin < ranges[i - 1].begin) | (ranges[i].end < ranges[i - 1].end);
+    if (!back) return;  // Each end moves over the rows of a series once.
     const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
     uint64_t steps = 0, rows = ranges.size();
     for (const auto& stretch : stretches) {
@@ -139,7 +144,7 @@ class WindowJoin final : public SeriesProbe {
       for (size_t i = stretch.first + 1; i < stretch.first + stretch.count; ++i)
         steps += distance(ranges[i - 1].begin, ranges[i].begin) + distance(ranges[i - 1].end, ranges[i].end);
     }
-    if (steps <= 4 * rows) return;  // In order, each end moves over the rows of a series once.
+    if (steps <= 4 * rows) return;
     std::pmr::vector<uint32_t> order(ranges.size(), resource_.get());
     std::iota(order.begin(), order.end(), 0U);
     for (const auto& stretch : stretches) {
