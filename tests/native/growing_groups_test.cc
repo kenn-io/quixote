@@ -224,6 +224,48 @@ void SetsAskForEnough() {
     }
 }
 
+// The summary of a set has the numbers of each of its groups.
+void SummariesTakeWhatIsExpected() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  struct Case { std::vector<Expr> keys, values; };
+  for (const auto& [keys, values] : std::vector<Case>{{{Col("k")}, {Col("v").CountDistinct(), CountRows()}}, {{Col("t")}, {Col("v").CountDistinct(), CountRows()}},
+                                                      {{Col("k"), Col("t")}, {ExprAccess::SumDistinct(Col("v")), ExprAccess::AvgDistinct(Col("v")).Alias("a"), CountRows()}}}) {
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, values));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    CHECK(plan);
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    std::vector<Type> types;
+    for (const auto& key : plan->keys) types.push_back(key->type);
+    types.push_back(operands[0].expr->type);
+    for (const int64_t groups : {10'000, 45'000, 100'000}) {
+      Measured memory;
+      DistinctTable set(&memory, types, plan->keys.size());
+      std::vector<int64_t> tuples;
+      std::vector<uint32_t> hashes;
+      uint64_t text = 0;
+      for (int64_t i = 0; i < 100'000; ++i) {
+        const auto name = "group " + std::to_string(i % groups);
+        for (size_t c = 0; c < types.size(); ++c)
+          tuples.push_back(types[c] == Type::Utf8 ? set.InternKey(name) : c + 1 == types.size() ? i : i % groups);
+        if (i < groups) text += name.size();
+        hashes.push_back(static_cast<uint32_t>(i * 0x9e3779b97f4a7c15 >> 32));
+      }
+      set.InsertBatch(tuples, std::vector<uint8_t>(tuples.size(), 1), hashes);
+      set.DropLookup();
+      const auto before = memory.live();
+      memory.Mark();
+      DistinctReducer reducer;
+      while (!reducer.Step(&memory, set, operands[0].reductions, {}, {}, 8192)) {}
+      CHECK(reducer.summary->size() == size_t(groups));
+      const auto expected = groups * GroupDistinctSummary::BytesPerGroup(types, operands[0].reductions) + 2 * text + (64 << 10);
+      if (const auto took = memory.most() - before; took > expected)
+        throw std::runtime_error("a summary of " + std::to_string(groups) + " groups with " + std::to_string(plan->keys.size()) + " keys took " +
+                                 std::to_string(took) + " bytes and not " + std::to_string(expected));
+    }
+  }
+}
+
 // A lookup that grows several times with one batch, by one step or by two.
 void LookupsAskForEverySize() {
   for (const uint64_t memory : {0, 1 << 20, 1 << 30})
@@ -370,6 +412,8 @@ const std::string kDistinctBy = "SELECT sum(a), count(*), max(a) FROM (SELECT v 
 void SetsThatFitStayInMemory() {
   Rows rows(4, false, 400'000);
   CHECK(!rows.WrittenBy(kDistinct, 20 << 20) && !rows.WrittenBy(kDistinctBy, 32 << 20));
+  // All contexts have the same 40,000 groups. If each of them counted, the sums would not fit.
+  CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
 
 void SetsReachTheDisk(size_t threads, bool source) {
@@ -467,6 +511,7 @@ int main() {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(TablesAskForEnough());
     RUN(SetsAskForEnough());
+    RUN(SummariesTakeWhatIsExpected());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());

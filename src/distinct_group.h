@@ -161,6 +161,8 @@ struct GroupDistinctSummary {
 
   size_t size() const noexcept { return counts.size(); }
   bool empty() const noexcept { return counts.empty(); }
+  // What a group takes at most while a summary grows, without the bytes of its texts. `types` are those of the tuples.
+  static uint64_t BytesPerGroup(std::span<const Type> types, std::span<const DistinctReduction> reductions);
 };
 
 // A single owner reduces one deduplicated set, in memory or on replay.
@@ -289,8 +291,15 @@ class DistinctState {
   // both only while no context runs.
   uint64_t BytesToFinish() const;
   void StopAsking() { asks_ = false; }
-  // How many tuples there are at most, with those that wait.
-  uint64_t Tuples() const;
+  // How many tuples there are at most, with those that wait: in all partitions, and in the largest one.
+  struct TupleCounts { uint64_t all = 0, largest = 0; };
+  TupleCounts Tuples() const;
+  // What a group takes at most in the summary of a partition. See GroupDistinctSummary::BytesPerGroup.
+  uint64_t SummaryBytes() const {
+    uint64_t most = 0;
+    for (const auto& op : operands_) most = std::max(most, GroupDistinctSummary::BytesPerGroup(op.layout.tuple_types, op.layout.reductions));
+    return most;
+  }
   // Set under the lock of the pipeline by the first context at the end of the input.
   bool finalize_started = false;
 

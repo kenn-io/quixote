@@ -634,6 +634,20 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
 }
 }  // namespace
 
+uint64_t GroupDistinctSummary::BytesPerGroup(std::span<const Type> types, std::span<const DistinctReduction> reductions) {
+  const auto keys = types.first(types.size() - 1);
+  uint64_t arrays = 9 * keys.size() + sizeof(uint64_t), largest = sizeof(uint64_t) * std::max<size_t>(keys.size(), 1);
+  if (!std::ranges::all_of(reductions, [](const auto& r) { return r.reduction->op == Op::Count; })) {
+    arrays += reductions.size() * (sizeof(Accumulator) + sizeof(DecimalSum));
+    largest = std::max(largest, reductions.size() * std::max(sizeof(Accumulator), sizeof(DecimalSum)));
+  }
+  // An array ends below twice of what it needs, and while the last one of them moves, the one before stands beside it. A
+  // lookup has five bytes for each slot and four for a hash, and a new one is half empty. An entry of the pool has a place in
+  // a list and one in an index.
+  constexpr uint64_t lookup = 32, pooled = 80;
+  return 2 * arrays + largest + lookup + pooled * std::ranges::count_if(keys, [](Type type) { return InternedGroupKey(type); });
+}
+
 bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& table,
                            std::span<const DistinctReduction> reductions,
                            std::span<Accumulator> accumulators, std::span<DecimalSum> decimals, size_t max_rows) {
@@ -1701,18 +1715,22 @@ uint64_t DistinctState::BytesToFinish() const {
   return bytes;
 }
 
-uint64_t DistinctState::Tuples() const {
-  uint64_t tuples = 0;
+DistinctState::TupleCounts DistinctState::Tuples() const {
+  TupleCounts counts;
   for (size_t d = 0; d < operands_.size(); ++d) {
-    for (const auto& w : workers_) {
-      const auto& wo = w.ops[d];
-      if (wo.local) tuples += wo.local->size();
-      for (const auto& chunk : wo.staging) tuples += chunk.count;
+    const auto& op = operands_[d];
+    uint64_t local = 0;  // The hash divides them evenly.
+    for (const auto& w : workers_) if (w.ops[d].local) local += w.ops[d].local->size();
+    if (!op.num_partitions) counts.all += local, counts.largest = std::max(counts.largest, local);
+    for (size_t p = 0; p < op.num_partitions; ++p) {
+      const auto& part = op.partitions[p];
+      uint64_t rows = part.queued_rows.load(std::memory_order_relaxed) + (part.table ? part.table->size() : 0) + (local + op.num_partitions - 1) / op.num_partitions;
+      for (const auto& w : workers_) if (!w.ops[d].staging.empty()) rows += w.ops[d].staging[p].count;
+      counts.all += rows;
+      counts.largest = std::max(counts.largest, rows);
     }
-    for (const auto& part : operands_[d].partitions)
-      tuples += part.queued_rows.load(std::memory_order_relaxed) + (part.table ? part.table->size() : 0);
   }
-  return tuples;
+  return counts;
 }
 
 void DistinctState::DrainPartitionLoop(size_t d, size_t p) {

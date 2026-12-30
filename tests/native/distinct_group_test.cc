@@ -341,7 +341,7 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   const auto fills = [&](bool full) {
     CHECK(!state.Full() && !state.Asks());
     state.IngestBatch(0, scratch, Columns(input), 0, rows, {});
-    CHECK(state.Full() == full && state.Asks() && state.Tuples() == rows);
+    CHECK(state.Full() == full && state.Asks() && state.Tuples().all == rows);
     size_t written = 0;
     while (const auto frame = state.PopSpillKeyFrame(0, frames, 4096, 1 << 20)) written += frame->num_rows();
     CHECK(written == rows);
