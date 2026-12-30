@@ -205,7 +205,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
-  if (expr.op == Op::Round) return "round overflow: a result does not fit " + expr.type.ToString();
+  if (expr.op == Op::Round || expr.op == Op::RoundEven)
+    return std::string(expr.op == Op::Round ? "round" : "round_even") + " overflow: a result does not fit " + expr.type.ToString();
   if (expr.op == Op::LPad || expr.op == Op::RPad)
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";

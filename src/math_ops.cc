@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// ABS, FLOOR, CEIL, ROUND and TRUNC of decimals and floating-point numbers, and functions of one or two numbers
+// ABS, FLOOR, CEIL, ROUND, ROUND_EVEN and TRUNC of decimals and floating-point numbers, and functions of one or two numbers
 // that give a DOUBLE, in blocks. A loop that chooses the function and the type for each row took 2 to 8 times as long.
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
     if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
     output = value;
   } else {
-    const auto digits = (expr.op == Op::Round || expr.op == Op::Trunc) ? expr.value : 0;
+    const auto digits = TakesDigits(expr.op) ? expr.value : 0;
     const auto drop = expr.left->type.scale() - digits;
     if (drop <= 0) output = value;
     else if (drop > 38) output = 0;  // Nothing is left of any 128-bit number, however few digits its type has.
@@ -36,6 +36,10 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
         output += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
         if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
       } else {
+        if (expr.op == Op::RoundEven) {
+          const auto odd = output & 1;
+          output += (remainder + odd > divisor / 2) - (remainder - odd < -divisor / 2);
+        }
         if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
       }
     }
@@ -73,7 +77,8 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
                                      : std::pow(10.0, static_cast<double>(shift));
     return std::copysign(static_cast<Float>(std::trunc(ax / scale) * scale), x);
   }
-  if (digits == 0) return std::round(x);
+  const bool to_even = op == Op::RoundEven;
+  if (digits == 0) return to_even ? std::copysign(static_cast<Float>(RoundHalfToEven(std::abs(x))), x) : std::round(x);
   // At 324 places the decimal quantum is smaller than the least binary64 spacing.
   if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
   if (digits < -308) return std::copysign(0., x);
@@ -105,12 +110,16 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
     char* point = end - places - 1;
     std::memmove(point, point + 1, digits);
     end = point + digits;
+    if (round_up && to_even) round_up = (end[-1] - '0') % 2;
   } else {
     // Only the integer digits decide which multiple of ten is nearest.
     end = std::to_chars(first, std::end(text), std::trunc(magnitude), std::chars_format::fixed, 0).ptr;
     if (-digits > end - first) return std::copysign(0., x);
     end += digits;
     round_up = *end >= '5';
+    // In the middle there is nothing behind the five, neither before the point nor after it.
+    if (to_even && *end == '5' && std::trunc(magnitude) == magnitude && std::all_of(end + 1, end - digits, [](char c) { return c == '0'; }))
+      round_up = (end[-1] - '0') % 2;
   }
   if (round_up) {
     char* digit = end - 1;
@@ -177,8 +186,9 @@ void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Dou
 namespace {
 // The part of a number from 0 to below 2^52 before the point. A larger number has nothing behind it.
 constexpr double kNoFraction = 0x1p52;
+inline double NearestEven(double magnitude) { return magnitude + kNoFraction - kNoFraction; }
 inline double Whole(double magnitude) {
-  const double nearest = magnitude + kNoFraction - kNoFraction;
+  const double nearest = NearestEven(magnitude);
   return nearest - (nearest > magnitude ? 1. : 0.);
 }
 
@@ -193,12 +203,13 @@ template <Op op>
 void ToWhole(Doubles& values, uint64_t count) {
   ForAll(count, [&](uint64_t i) {
     const double x = values[i], magnitude = std::fabs(x), whole = Whole(magnitude);
-    const double moved = std::copysign(whole + (MovesAway<op>(x, magnitude - whole) ? 1. : 0.), x);
+    const double places = op == Op::RoundEven ? NearestEven(magnitude) : whole + (MovesAway<op>(x, magnitude - whole) ? 1. : 0.);
+    const double moved = std::copysign(places, x);
     values[i] = magnitude < kNoFraction ? moved : x;  // Not for a NaN either.
   });
 }
 
-// ROUND and TRUNC to `digits` places, from 1 to 22, whose power of ten is exact. As in FloatMath, a product that
+// ROUND, ROUND_EVEN and TRUNC to `digits` places, from 1 to 22, whose power of ten is exact. As in FloatMath, a product that
 // is a tie, or too large, does not decide. A FLOAT has so few bits that up to 12 digits its product is exact. Its
 // quotient is rounded twice, to a DOUBLE and to a FLOAT. A search of all FLOATs found none where that matters.
 template <class Float, Op op>
@@ -213,10 +224,10 @@ void ToPlaces(Doubles& values, uint64_t count, int64_t digits) {
     const bool stays = !(magnitude < kNoFraction) | (Whole(magnitude) == magnitude);
     const double scaled = magnitude * factor;
     const double whole = Whole(scaled), fraction = scaled - whole;
-    const double places = whole + (op == Op::Round && (narrow ? fraction >= .5 : fraction > .5) ? 1. : 0.);
+    const double places = op == Op::RoundEven ? NearestEven(scaled) : whole + (op == Op::Round && (narrow ? fraction >= .5 : fraction > .5) ? 1. : 0.);
     const double result = places / factor;
     bool sure = scaled < kNoFraction;
-    if constexpr (op == Op::Round && !narrow) sure &= fraction != .5;
+    if constexpr (op != Op::Trunc && !narrow) sure &= fraction != .5;
     values[i] = stays ? x : std::copysign(result, x);
     unsure[i] = !stays & !sure;
     undecided |= unsure[i];
@@ -228,14 +239,19 @@ void ToPlaces(Doubles& values, uint64_t count, int64_t digits) {
 
 template <class Float>
 void Round(const BoundExpr& expr, Doubles& values, uint64_t count) {
-  const auto digits = expr.op == Op::Round || expr.op == Op::Trunc ? expr.value : 0;
+  const auto digits = TakesDigits(expr.op) ? expr.value : 0;
+  constexpr int64_t most = std::is_same_v<Float, float> ? 12 : 22;
   switch (expr.op) {
     case Op::Abs: return ForAll(count, [&](uint64_t i) { values[i] = std::fabs(values[i]); });
     case Op::Floor: return ToWhole<Op::Floor>(values, count);
     case Op::Ceil: return ToWhole<Op::Ceil>(values, count);
     case Op::Round:
       if (!digits) return ToWhole<Op::Round>(values, count);
-      if (digits > 0 && digits <= (std::is_same_v<Float, float> ? 12 : 22)) return ToPlaces<Float, Op::Round>(values, count, digits);
+      if (digits > 0 && digits <= most) return ToPlaces<Float, Op::Round>(values, count, digits);
+      break;
+    case Op::RoundEven:
+      if (!digits) return ToWhole<Op::RoundEven>(values, count);
+      if (digits > 0 && digits <= most) return ToPlaces<Float, Op::RoundEven>(values, count, digits);
       break;
     default:
       if (!digits) return ToWhole<Op::Trunc>(values, count);
@@ -273,6 +289,7 @@ bool Round(LaneBlock& values, uint64_t count, int drop, int64_t digits, uint64_t
       result = tenths.Quotient(magnitude);
       const auto rest = magnitude - result * tenths.divisor;
       if constexpr (op == Op::Round) result += rest >= tenths.divisor / 2;
+      if constexpr (op == Op::RoundEven) result += rest + (result & 1) > tenths.divisor / 2;
       if constexpr (op == Op::Floor) result += (sign != 0) & (rest != 0);
       if constexpr (op == Op::Ceil) result += (sign == 0) & (rest != 0);
       result *= back;
@@ -287,6 +304,7 @@ bool Round(Op op, LaneBlock& values, uint64_t count, int drop, int64_t digits, u
     case Op::Floor: return Round<Op::Floor>(values, count, drop, digits, bound, results);
     case Op::Ceil: return Round<Op::Ceil>(values, count, drop, digits, bound, results);
     case Op::Round: return Round<Op::Round>(values, count, drop, digits, bound, results);
+    case Op::RoundEven: return Round<Op::RoundEven>(values, count, drop, digits, bound, results);
     default: return Round<Op::Trunc>(values, count, op == Op::Abs ? 0 : drop, digits, bound, results);
   }
 }
@@ -313,7 +331,7 @@ bool LoadDecimals(const Vector& from, const LaneRows& rows, LaneBlock& to) {
 
 bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right, uint64_t count, Selection selection,
                   KernelScratch::Slot& out, Vector& result) {
-  const bool rounds = expr.op == Op::Abs || expr.op == Op::Floor || expr.op == Op::Ceil || expr.op == Op::Round || expr.op == Op::Trunc;
+  const bool rounds = expr.op == Op::Abs || expr.op == Op::Floor || expr.op == Op::Ceil || TakesDigits(expr.op);
   const bool applies = expr.op == Op::Sqrt || expr.op == Op::Ln || expr.op == Op::Log10 || expr.op == Op::Log2 ||
                        expr.op == Op::Exp || expr.op == Op::MathFunction || expr.op == Op::Power || expr.op == Op::Atan2;
   const auto& type = expr.left->type;
@@ -330,7 +348,7 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
   const auto store = [&](uint64_t row, auto lane) { std::memcpy(to + row * sizeof(lane), &lane, sizeof(lane)); };
   result.kind = !decimal ? Vector::Integers : wide ? Vector::Decimal128 : Vector::Decimal64;
   result.values = to;
-  const int64_t digits = expr.op == Op::Round || expr.op == Op::Trunc ? expr.value : 0;
+  const int64_t digits = TakesDigits(expr.op) ? expr.value : 0;
   const int64_t drop = decimal && expr.op != Op::Abs ? type.scale() - digits : 0;
   const auto bound = !decimal || expr.type.precision() > 19 ? UINT64_MAX : static_cast<uint64_t>(DecimalPower(expr.type.precision()));
 
