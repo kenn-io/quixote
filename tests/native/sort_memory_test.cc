@@ -51,6 +51,9 @@ class Queries {
     main_.RegisterTable("w", main_.Sql("SELECT i, i * 37 % 60 AS k, repeat(chr(CAST(97 + i % 26 AS INTEGER)), CAST(200 + i % 6 * 30000 AS INTEGER)) AS p FROM range(60) AS q(i) ORDER BY i").Collect());
     sort_step_rows = {};
   }
+  void Register(Session& session) {
+    for (const auto* name : {"t", "one", "w"}) session.RegisterTable(name, main_.Sql(std::string("FROM ") + name).Collect());
+  }
   struct Outcome { RowSums rows; uint64_t written; };
   Outcome Run(const std::string& sql, size_t contexts, uint64_t limit, const std::filesystem::path& disk) {
     const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
@@ -58,7 +61,7 @@ class Queries {
     Outcome out{};
     {
       Session session(runtime, limit);
-      for (const auto* name : {"t", "one", "w"}) session.RegisterTable(name, main_.Sql(std::string("FROM ") + name).Collect());
+      Register(session);
       auto stream = session.Sql(sql).Stream();
       for (;;) {
         order->RunAll();
@@ -255,6 +258,30 @@ void LongRowsKeepTheirPlaces(const std::filesystem::path& disk) {
     CHECK(sort.Run() > 48 * 40'000);
   }
 }
+// A sorted table stands beside the rows that it is made of. The sort knows how large it will be.
+void ATableOfTheRows(Queries& queries, const std::filesystem::path& disk) {
+  const std::string sql = "SELECT k, x, i, y FROM " + made + " AS a ORDER BY k, x";
+  const auto expected = queries.Run(sql, 1, 64 << 20, disk);
+  for (const size_t contexts : {1, 4}) {
+    const Free free(contexts == 1 ? 4 << 10 : 32 << 10);
+    bool wrote = false;
+    for (uint64_t kib = 4000; kib >= 1100; kib = kib * 19 / 20) {
+      const auto runtime = MakeTestRuntime({contexts, 1, 256 << 20, disk});
+      Session session(runtime, kib << 10);
+      queries.Register(session);
+      RowSums got;
+      {
+        const auto table = session.Sql(sql).Collect();
+        for (const auto& batch : table.batches()) got.Add(batch);
+      }
+      CHECK(got.SameRows(expected.rows) && got.ordered == expected.rows.ordered);
+      const auto written = runtime->stats().total_spilled_bytes;
+      CHECK(kib < 2400 || !written);
+      wrote |= written != 0;
+    }
+    CHECK(wrote);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -291,5 +318,6 @@ int main(int argc, char** argv) {
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
+  RUN(ATableOfTheRows(queries, disk.path));
   RUN(MoreMemoryNeverFails(queries, disk.path));
 }

@@ -181,6 +181,8 @@ class KeyOrder {
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
   std::size_t slices() const { return active_; }
+  // Whether it has all the memory that it takes.
+  bool has_index() const { return compact_scratch_ || scratch_; }
   bool RunSlice(std::size_t slice);
 
  private:

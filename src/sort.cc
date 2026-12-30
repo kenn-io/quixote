@@ -789,7 +789,12 @@ class SortState {
       } catch (const EngineError& error) {
         // A wide imported column can fit in the row index but exceed the
         // working budget when copied into one output batch.
-        if (!external_ || count == 1 || error.code() != ErrorCode::ResourceLimit) throw;
+        if (!external_ || error.code() != ErrorCode::ResourceLimit) throw;
+        if (beyond_third_) {
+          WriteRest();
+          return InvokeResult::Ready;
+        }
+        if (count == 1) throw;
         external_->output_chunk_rows = count / 2;
         return InvokeResult::Ready;
       }
@@ -848,8 +853,8 @@ class SortState {
       if (!keys_) keys_.emplace(resource_.get(), order_keys_, RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
       const bool parallel = contexts_ > 1 && input_finished_ && (!external_ || !external_->flush);
       const auto status = keys_->Step(order_.rows, parallel);
+      if (keys_->has_index()) claims_.Needs(0);
       if (status == KeyOrder::Status::Parallel) {
-        claims_.Needs(0);  // It has all of its memory now.
         order_remaining_.store(keys_->slices(), std::memory_order_relaxed);
         order_available_.store(keys_->slices(), std::memory_order_release);
         query.Wake();
@@ -982,6 +987,7 @@ class SortState {
     // A sort above this one must not take these rows for its own.
     if (external_ && remaining) output_->Hold(resource_, claims_.has());
     used_before_output_ = budget_->state()->Used();
+    output_bytes_ = EstimateEmitChunkBytes(remaining);
     auto& chunk_rows = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
     // The next stage needs memory too. A window keeps such a batch and makes results that can be as large.
     const auto most = std::min(budget_->state()->limit / 8, beyond_third_ ? kept_free_ / 4 : UINT64_MAX);
@@ -1120,13 +1126,15 @@ class SortState {
   // Whether to write the rest of the rows to disk although it has its order. All rows take their memory until the last one is
   // out, and the stages above can need it, for example a window that keeps a large partition. They do not ask before: a list
   // that is full asks for twice its size at once. So as much has to be free as that would be if all that they have taken since
-  // the first row were one list. A sort that has a third of the memory or less never gives way.
+  // the first row were one list. If there is no stage above and the rows make a table, that needs room for the others of them.
+  // A sort that has a third of the memory or less never gives way.
   bool GivesWay() const {
     if (!beyond_third_) return false;
     const SortMemory memory{*budget_, input_->channel.get()};
-    const auto used = budget_->state()->Used();
+    const auto used = budget_->state()->Used(), kept = std::min(kept_free_, memory.Rest() / 8);
     const auto taken = used > used_before_output_ ? used - used_before_output_ : 0;
-    return memory.Free(claims_.OthersNeed()) < std::max(std::min(kept_free_, memory.Rest() / 8), 2 * taken);
+    const auto grows = collect_ ? kept + output_bytes_ - std::min(output_bytes_, taken) : std::max(kept, 2 * taken);
+    return memory.Free(claims_.OthersNeed()) < grows;
   }
 
   // They make a run like any other, and the last one. So it only has to be read.
@@ -2523,7 +2531,7 @@ class SortState {
   // Whether it has stayed in memory with more than a third of it. And what the query used when the output began.
   bool beyond_third_ = false;
   size_t run_batches_ = 0;  // How many of the batches the run has that goes to disk.
-  uint64_t used_before_output_ = 0;
+  uint64_t used_before_output_ = 0, output_bytes_ = 0;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
