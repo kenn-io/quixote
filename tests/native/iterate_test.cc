@@ -15,6 +15,7 @@
 
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "end_if_stuck.h"
 #include "iterate.h"
 #include "query.h"
 #include "quixote/error.h"
@@ -946,6 +947,7 @@ void TestExplainAndProfile(std::size_t workers) {
 }  // namespace
 
 int main() {
+  const EndIfStuck watch(std::chrono::seconds(60));
   try {
     // One worker, several of which one runs the small rounds, several in every round, and a number that
     // changes from round to round. Then with memory that the runtime keeps.

@@ -385,12 +385,12 @@ void GroupsGetOtherNumbers() {
     return keys;
   };
   // Two keys far apart refuse the arrays. The next batches have few keys, which come again and get a table.
-  CHECK(!add({16'000'000, 0}, false));
+  CHECK(!add({1'000'000, 0}, false));
   for (int batch = 0; batch < 3; ++batch) CHECK(!add(few(1000, false), false));
   CHECK(!groups.scratch.small_keys.groups.empty());
   // So many keys fill the range, and the arrays start with the groups of the hash table.
   std::vector<Cell> many;
-  for (int64_t r = 0; r < 60'000; ++r) many.push_back(r * 7919 % 60'000 * 250);
+  for (int64_t r = 0; r < 60'000; ++r) many.push_back(r * 7919 % 60'000 * 16);
   CHECK(add(many, false) && groups.DistinctWords());
   // Only keys that had a place in the table, but there can be a NULL among them.
   CHECK(!add(few(1000, false), true) && !groups.DistinctWords());

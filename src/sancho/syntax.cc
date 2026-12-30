@@ -37,6 +37,7 @@ void NotYet(Place place, const std::string& what, const std::string& hint) {
 
 namespace {
 constexpr std::size_t kMostLevels = 1000, kMostNested = 500;
+constexpr const char* kOtherTables = "a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time";
 
 struct Token {
   enum class Kind : uint8_t { Name, Int, Decimal, Float, Text, Moment, Sign, End };
@@ -215,7 +216,7 @@ class Parser {
     const auto word = token().text;
     if (word == "null" || word == "None" || word == "NULL") hint = "write `missing`";
     else if (word == "=" ) hint = "compare with `==`";
-    else if (word == "join") hint = "a row looks into other tables by itself: `last(quotes of sym through ts)`";
+    else if (word == "join" || token(1).text == "join") hint = kOtherTables;
     else if (word == "if" || word == "case" || word == "CASE" || word == "when" || word == "WHEN") hint = "write `a if price > 2 else b`";
     else if (word == "over") hint = "write `sum(size within sym)` or `sum(history of size)`";
     else if (word == ">" && at_ && tokens_[at_ - 1].text == "<") hint = "unequal is `!=`";
@@ -986,6 +987,9 @@ void ParseHeader(Parser& in, Table& table) {
   in.Need("of");
   std::tie(table.source, table.source_place) = in.TableName();
   if (in.Sees("or")) NotYet(in.place(), "a table made from several tables");
+  // Behind a comma can also be a name for points in time: `each row of trades, t from ts before ts + 1 h every 5 min`.
+  if (in.Sees("and") || (in.Sees(",") && !(in.SeesName(1) && in.Sees("from", 2)))) Refuse(in.place(), "a table goes along the rows of one table", kOtherTables);
+  if (in.Sees("as")) Refuse(in.place(), "the table keeps its name here", "its columns need none: `price` and `" + table.source + ".price` are the same");
   if (table.kind == Table::Kind::Groups) {
     in.Need("by");
     do {
