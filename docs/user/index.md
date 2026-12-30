@@ -453,7 +453,7 @@ component, it also reads and writes [Vortex files](vortex.md).
 
 ### Platforms
 
-Release `0.7.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+Release `0.7.1` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
 and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
 installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
 release later than PyPI. The C++20 SDK for Linux and macOS is
@@ -481,7 +481,7 @@ see how to [contribute](contribute.md).
 
 ## Status
 
-Quixote `0.7.0` is alpha software and runs on a single machine. The Python,
+Quixote `0.7.1` is alpha software and runs on a single machine. The Python,
 C++, and SQL APIs will change as development continues. Sancho is experimental,
 and its language and calls can change in every release.
 
