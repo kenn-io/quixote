@@ -91,7 +91,9 @@ BoundPlan BindComposedReductions(const BoundPlan& input, const std::vector<Expr>
   std::vector<const ExprNode*> columns;  // outside of all reductions
   const auto taken = [&](const std::string& prefix) {
     const auto has = [&](const Expr& e) { return ExprAccess::Get(e).name.starts_with(prefix); };
-    return std::ranges::any_of(expressions, has) || (keys && std::ranges::any_of(*keys, has));
+    // A key without an alias can have the name of a column, too: a cast to the type that it has already.
+    return std::ranges::any_of(input.schema.fields, [&](const Field& f) { return f.name.starts_with(prefix); }) ||
+           std::ranges::any_of(expressions, has) || (keys && std::ranges::any_of(*keys, has));
   };
   const auto parts = SplitReductions(expressions, first, IsReduction, taken, [&](const ExprNode& column) { columns.push_back(&column); });
   const auto reduced = keys ? BindGroupBy(input, *keys, parts.reductions) : BindSelect(input, parts.reductions);

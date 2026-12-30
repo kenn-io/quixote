@@ -87,6 +87,8 @@ def test_names(session):
     odd = session.from_arrow(TRADES.rename_columns(["__reduction0", "ts", "p", "s"]))
     assert rows(odd.group_by("__reduction0").agg((p.sum() / s.sum()).alias("x")).sort("x")) == [
         {"__reduction0": "B", "x": 1.25}, {"__reduction0": "A", "x": 15.75}]
+    assert rows(odd.group_by(qe.col("__reduction0").cast(qe.Type.utf8)).agg((p.sum() / s.sum()).alias("x")).sort("x")) == [
+        {"__reduction0": "B", "x": 1.25}, {"__reduction0": "A", "x": 15.75}]
 
 
 def test_refusals(session):
