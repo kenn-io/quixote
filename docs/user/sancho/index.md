@@ -1,147 +1,196 @@
 ---
 type: Guide
 title: "Sancho"
-description: "Ask questions about time series and tables, with a check that no row uses what was not known yet."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
+description: "A query language for agents and people, for relational queries and time series, with check-time guarantees before reading a row."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
 ---
 
 # Sancho
 
-**Experimental.** The language and its calls can still change in every release,
-and today only a [first part of it](#what-works-today) runs.
+**Experimental.** The language and its calls can still change in every release.
 
-!!! note "Not in the latest release yet"
+Sancho is a query language for agents and people, built for relational queries
+and time series on the same tables and engine as [SQL](../sql.md). A program is
+a list of tables: each table states what one row is and defines its columns
+from top to bottom. Before reading a row, Quixote checks column names, types,
+missing values, and time rules, and says where a mistake is and how to repair it. If you already know SQL, start with
+[Sancho for SQL users](from-sql.md).
 
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
+## Start with orders and customers
 
-Sancho is a query language for time series and tables. A program is a list of
-tables. For each table you say what one row of it is, and then you give each column
-a value.
+The examples below read two small tables:
 
-Before a program runs, Sancho checks its names, types and missing values. It also
-checks that no row uses what was not known yet at its time. In a study of prices or
-sensors this mistake is easy to make and hard to see, because the result only looks
-too good. SQL cannot warn you about it.
+<div class="qx-sample-tables" markdown>
 
-Use Sancho for questions that depend on time. For everything else, use
-[SQL](../sql.md). Both read the same tables.
+<div markdown>
 
-## From a question to an answer
+**`customers`**
 
-Here are some trades, and the prices at which others offered to buy (`bid`) and to
-sell (`ask`):
+| id | name | country |
+| ---: | --- | --- |
+| 1 | Ann | DE |
+| 2 | Bo | US |
+| 3 | Cy | US |
+| 4 | Di | NULL |
 
-| Trade | At | Price | Size |
-| --- | --- | ---: | ---: |
-| AAPL | 14:30:10 | 180.25 | 100 |
-| AAPL | 14:31:40 | 180.25 | 300 |
-| AAPL | 14:35:20 | 181.25 | 200 |
-| AAPL | 14:36:10 | 180.75 | 150 |
-| MSFT | 14:30:15 | 420.25 | 50 |
-| MSFT | 14:35:30 | 420.75 | 250 |
+</div>
 
-| Quote | At | Bid | Ask |
-| --- | --- | ---: | ---: |
-| AAPL | 14:30:05 | 180.00 | 180.25 |
-| AAPL | 14:31:35 | 180.25 | 180.50 |
-| AAPL | 14:35:15 | 180.75 | 181.00 |
-| AAPL | 14:36:25 | 181.00 | 181.25 |
-| MSFT | 14:30:20 | 420.00 | 420.50 |
-| MSFT | 14:35:25 | 420.50 | 420.75 |
+<div markdown>
 
-**How much more than the middle of the last quote did each trade pay?**
+**`orders`**
+
+| id | customer | day | amount | status |
+| ---: | ---: | --- | ---: | --- |
+| 10 | 1 | 2026-01-05 | 50.0 | paid |
+| 11 | 1 | 2026-01-20 | 70.0 | open |
+| 12 | 2 | 2026-02-03 | 20.0 | paid |
+| 13 | 3 | 2026-02-10 | 90.0 | paid |
+| 14 | 9 | 2026-02-11 | 5.0 | paid |
+
+</div>
+
+</div>
+
+### Filter and compute a column
 
 ```sancho
---8<-- "examples/sancho/last_quote.sancho"
+--8<-- "examples/sancho/from_sql/01_filter.sancho"
 ```
 
 ```text
---8<-- "examples/sancho/last_quote.txt"
+--8<-- "examples/sancho/from_sql/01_filter.txt"
 ```
 
 Read the program from top to bottom:
 
-- **`input`** names a table that you have, and the columns that you need from it.
-  `series sym` says that the rows of one symbol belong together. `time ts` puts them
-  in order, and says when each row was known.
-- **`table fills: each row of trades`** makes one row for each trade. That number
-  never changes: looking something up cannot multiply or drop rows, as a join can.
-- **`last(quotes of sym through ts)`** is the last quote of the same symbol, up to and
-  including the time of the trade. `let` gives it a name. It is no column of the result.
-- **`keep`** takes columns over. `sym` and `ts` stay by themselves, because they are
-  the series and the time.
-- **`over`** is a new column. The first trade of MSFT came before the first quote, so
-  there `over` is missing.
+- **`input orders`** declares the columns the program reads and their types.
+  `key id` says `id` identifies each row, so it stays in the result
+  automatically.
+- **`table result: each row of orders`** creates one row per surviving order.
+- **`where`** keeps rows matching the condition (`from 10 through 60` is
+  inclusive).
+- **`keep day`** carries `day` into the output; **`gross = ...`** computes a
+  new column.
 
-The second line of the output has the type of each column. The `?` in `float?` says
-that values can be missing. Sancho finds that out before it reads any data.
+The second line of the output shows the type of each column, inferred before
+reading any data. A `?` (such as `text?`) marks a column that can hold
+`missing`.
+
+### Group rows
+
+```sancho
+--8<-- "examples/sancho/from_sql/03_group_by.sancho"
+```
+
+```text
+--8<-- "examples/sancho/from_sql/03_group_by.txt"
+```
+
+`each group of orders by customer` produces one row per customer. `having`,
+`sort by`, and `first 2 rows` run after the columns, in that order.
+
+### Look up another table
+
+```sancho
+--8<-- "examples/sancho/from_sql/04_left_join.sancho"
+```
+
+```text
+--8<-- "examples/sancho/from_sql/04_left_join.txt"
+```
+
+`customers[customer].name` looks up the customer by its `key`. Order `14` has
+no matching customer, so `name` is `missing` and its column type is `text?`.
+Add `let c = customers[customer]` and `where c is present` for an inner join;
+below that line, `c.name` is `text` with no `?`.
 
 ### Build a table on a table
 
-A table can use every table above it. The last one is the result. The marked
-lines ask which symbol paid the most:
-
-```sancho hl_lines="17-21"
---8<-- "examples/sancho/costs.sancho"
-```
-
-```text
---8<-- "examples/sancho/costs.txt"
-```
-
-`count()` counts the rows of a group, and `count(over)` those in which `over` is not
-missing.
-
-## Nothing from the future
-
-Leave out `through ts`, and the program asks for the last quote of the whole day. For
-a trade in the morning that is a quote from the evening, which nobody knew yet:
+A table can read any table above it, and the last table is the result:
 
 ```sancho
---8<-- "examples/sancho/future.sancho"
+--8<-- "examples/sancho/from_sql/06_cte_join_group.sancho"
 ```
-
-Sancho refuses this program before it reads a row, and says what to write:
 
 ```text
---8<-- "examples/sancho/future.txt"
+--8<-- "examples/sancho/from_sql/06_cte_join_group.txt"
 ```
 
-Every message has a line and a column. Most have a second line with the repair.
+## Why not just SQL
 
-`through ts` counts a quote that has the very same time as the trade. Write
-`before ts` if you do not want that.
+Sancho refuses some mistakes that SQL runs without a word:
 
-Sancho takes your word for the `time` of an input, and it cannot look into a view in SQL.
-[What to watch there](reference.md#not-supported-yet) is in the reference.
+- **Missing values in conditions.** Customer `4` (`Di`) has a missing
+  `country`, so `country` is declared `text?`. In SQL,
+  `CASE WHEN country = 'US' THEN 'US' ELSE 'other' END` silently labels this
+  customer `'other'`. Sancho refuses the program and tells you how to fix it:
+
+```sancho
+--8<-- "examples/sancho/from_sql/mistake_missing_if.sancho"
+```
+
+<div class="qx-diagnostic" markdown>
+
+```text
+--8<-- "examples/sancho/from_sql/mistake_missing_if.txt"
+```
+
+</div>
+
+- **No silent row multiplication.** A lookup (`customers[customer]`) finds at
+  most one row. If the data have two rows for the key that it looks for, the
+  program ends with an error when it runs. It can never double an order's amount
+  by joining it to a table with several items per order.
+- **Nothing from the future.** In a table with a `time`, a row cannot use what was
+  not known yet. [More below](#time-series-and-look-ahead).
+
+SQL refuses misspelled names and types that do not go together as well. Sancho
+also gives such a mistake [as data](#find-mistakes-before-there-are-data), with its
+place and the repair, so an agent does not have to read it out of a message.
+
+## Time series and look-ahead
+
+When an input declares a `time`, and a `series` such as the symbol of a trade,
+Sancho adds point-in-time lookups (`last(quotes of sym through ts)`), time bars (`floor(ts, 5 min)`), rolling
+windows (`prior`, `last 20 rows of`, `last 5 min of`), and calendar days across
+time zones. It also tracks when each derived row becomes known and refuses any
+query that reads future data unless you mark the column `hindsight`.
+
+See [Time and look-ahead](time.md) for trades, quotes, bars, late data, and
+time zones.
 
 ## Run a program
 
-`session.sancho(program)` gives the same lazy query as `session.sql`. The inputs are
-the tables and views of the session, so register a table under the name that stands
-behind `input`. In ADBC, an option of the statement says that its text is Sancho.
+`session.sancho(program)` returns the same lazy `Query` as `session.sql`.
+Register tables under the names behind `input`, or pass them for one call with
+`tables={"orders": orders}`. In C++, call `session.Sancho(program)`. In ADBC,
+set the statement option `quixote.statement.language` to `sancho`. A program
+only reads: it never modifies a table or opens a file.
 
 ```python
 --8<-- "examples/sancho/connect.py"
 ```
 
-In C++, call `session.Sancho(program)`. To pass tables for one call only, use
-`tables={"trades": trades}` in Python, or the second argument in C++. A program only
-reads: it never changes a table, and never opens a file.
+### Find mistakes before there are data
 
-## What works today
+`session.check_sancho(program)` returns a mistake as data, with its line, columns,
+message, and repair hint, or an empty list. For now it gives only the first one.
+Empty tables are enough, so an editor or an agent can check a query before touching data:
 
-- Inputs with columns of the types `bool`, `int`, `float`, `text` and `instant`
-- A row for each row of a table, for each group, or one for the whole table
-- The last row of an input up to the time of the current row
-- `+`, `-` and `*` where one side is a `float`
-- `count`, `min` and `max`
+```python
+--8<-- "examples/sancho/check.py"
+```
 
-Sums and means, filters, bars of five minutes, windows such as the last 20 rows, lookups
-by key, totals over the rows of another table, and sorting come next. Functions of your
-own, sessions, unions and pairs of rows come later. Until then the message for them ends
-with `is not supported yet`.
+```text
+--8<-- "examples/sancho/check.txt"
+```
 
-The [reference](reference.md) has every rule on one page, also for an agent that
-writes programs.
+## What is missing
+
+Sancho does not replace SQL. Today it has no unions, no joins that return several
+matches for one row, no sessions, and no functions of your own. `median`,
+quantiles, and `rank` are missing too. Both languages read the same tables in the same
+session, so you can use SQL wherever you need those.
+
+Next: [Sancho for SQL users](from-sql.md), [Time and look-ahead](time.md),
+[Reference](reference.md), and [Functions](functions.md).

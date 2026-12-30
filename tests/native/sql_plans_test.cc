@@ -189,7 +189,9 @@ void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
   Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
   const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
   Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
-                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}}});
+                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}},
+                  // Without an order any row will do.
+                  {"SELECT * FROM t, LATERAL (SELECT u.a, u.b, u.a + u.b FROM many u WHERE u.a <= t.a LIMIT 1) l", {{"window", 0}, {"group [", 1}}}});
 }
 
 // EXPLAIN writes a part that a query reads in many places only once, and then its number. Otherwise its text would double with

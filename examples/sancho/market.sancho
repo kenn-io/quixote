@@ -1,0 +1,11 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table market: each group of trades by start = floor(ts, 5 min)
+  trades = count()
+  shares = sum(size)
+  symbol = last(sym)
+  price  = last(price)

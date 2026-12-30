@@ -1,0 +1,19 @@
+let NY = "America/New_York"
+
+input daily
+  series sym : text
+  time   day : date in "America/New_York"
+  shares : int
+
+input trades
+  series sym : text
+  time   ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  shares = sum(shares)
+
+table result: each row of trades where sym == "AAPL"
+  let this_month = floor(date(ts, NY), 1 month)
+  let last_month = daily of sym from floor(this_month - 1 day, 1 month) before this_month
+  late  = last(monthly of sym known by ts).shares
+  exact = sum(last_month.shares)

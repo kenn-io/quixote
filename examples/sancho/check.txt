@@ -1,0 +1,3 @@
+invalid, line 9, columns 3 to 9
+'change' is not known yet when its row is (at ts): `next` looks at rows that come after this one
+write `hindsight change = …` if that is meant

@@ -5,7 +5,7 @@ input trades
   size : int
 
 table doubled: each row of trades
-  price = price * 2                    -- the new price, from the old one
-  more  = price + 1                    -- reads the new one
-  paid  = trades.price * float(size)   -- reads the old one
+  price = price * 2              -- the new price, from the old one
+  more  = price + 1              -- reads the new one
+  paid  = trades.price * size    -- reads the old one
   keep all except size

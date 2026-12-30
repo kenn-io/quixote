@@ -1,0 +1,8 @@
+sym   price   size  dollars  half   dozens  rest  growth
+text  float   int   int      float  int     int   float?
+AAPL  180.25  100   18025    180.5  8       4     0.0014
+AAPL  180.25  300   54075    180.5  25      0     0.0014
+AAPL  181.25  200   36250    181.5  16      8     0.0069
+AAPL  180.75  150   27113    181.0  12      6     0.0042
+MSFT  420.25  50    21013    420.5  4       2     0.8479
+MSFT  420.75  250   105188   421.0  20      10    0.8491

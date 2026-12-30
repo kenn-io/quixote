@@ -221,6 +221,17 @@ constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does no
 constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
 inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
+// The value of an Op::Slice. Without any, its positions are those of SQL: they count from one, and the last is included.
+constexpr int64_t kSliceFromZero = 1;  // they count from zero, and the last is not included
+constexpr int64_t kSliceToEnd = 2;     // there is no last one, and the slice goes on to the end
+// The positions of an Op::Slice as SQL counts them: from one, or from the end if negative, with `last` included. `value`
+// is that of the operation, and `last` that of `first` for a slice of one position.
+inline std::pair<Int128, Int128> SlicePositions(int64_t value, Int128 first, Int128 last) {
+  if (value & kSliceFromZero) first += first >= 0, last -= last < 0;
+  if (value & kSliceToEnd) last = Int128{1} << 100;
+  return {first, last};
+}
+
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
@@ -398,6 +409,8 @@ struct ExprAccess {
   static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
   // The character at a position, as text, or a list of the element there: Slice(position, position).
   static Expr SliceAt(Expr value, Expr position);
+  // The same from position `first` to `last` as in SQL: they count from one, and both are included.
+  static Expr SqlSlice(Expr value, Expr first, Expr last);
   static Expr Assert(Expr condition, std::string message);
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
@@ -567,6 +580,8 @@ struct BoundPlan {
   size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
+// Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
+[[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);

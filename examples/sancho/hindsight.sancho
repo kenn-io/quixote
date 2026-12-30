@@ -1,0 +1,17 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table result: each row of trades
+  let now   = last(quotes of sym through ts)
+  let later = last(quotes of sym through ts + 5 min)
+  keep price
+  middle = (now.bid + now.ask) / 2
+  hindsight moved = (later.bid + later.ask) / 2 - middle

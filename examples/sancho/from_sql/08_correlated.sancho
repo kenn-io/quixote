@@ -1,0 +1,14 @@
+input customers
+  key id : int
+  name : text
+
+input orders
+  customer : int
+  amount : float
+
+table result: each row of customers
+  let mine = orders as o
+    where o.customer == id
+  keep name
+  spent = sum(mine.amount)
+  biggest = max(mine.amount)

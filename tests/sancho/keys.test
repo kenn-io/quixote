@@ -56,6 +56,35 @@ table result: each row of orders
 line 9, column 10: 'customers' has several rows with this key
     `key id` in the input says that there is only one
 
+# Nor where only a condition about the rows of another table asks for it, and is settled without it.
+program error Invalid
+input orders
+  key id : int
+
+input customers
+  key id : int
+  region : text
+
+table result: each row of orders
+  let same = customers[30]
+  n = count(customers as c where c.id > 0 or c.region == same.region)
+----
+line 9, column 14: 'customers' has several rows with this key
+
+# In a group key, too, where no row needs the one that is there twice.
+program error Invalid
+input orders
+  id : int
+
+input customers
+  key id : int
+  name : text?
+
+table result: each group of orders by who = (customers[30].name if id > 100 else "nobody")
+  n = count()
+----
+line 8, column 46: 'customers' has several rows with this key
+
 # Each member of a group can look for a row: for its key, for a condition and in an aggregate. A table of groups is found by its keys,
 # and a missing one is the same as a missing one. A table with one row needs no key.
 program

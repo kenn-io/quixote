@@ -69,7 +69,7 @@ def test_union_composes_and_replays_shared_source():
         assert pa.table(out.collect()).to_pydict() == {"v": [1, 2, 3], "n": [times, 2 * times, times], "r": [1, 2, 3]}
         a = session.from_arrow(pa.record_batch({"v": [1, 2]}))
         b = a.union_all(a.limit(1))
-        joined = b.join(b, "v").select("v_right").sort("v_right")
+        joined = b.join(b, left_on="v", right_on="v").select("v_right").sort("v_right")
         assert pa.table(joined.collect())[0].to_pylist() == [1, 1, 1, 1, 2]
 
 
@@ -87,7 +87,7 @@ def test_join_streams_repeated_union_branch_before_source_eof():
         q = session.from_arrow(reader).filter(qe.col("v") >= 0)
         right = session.from_arrow(pa.record_batch({"v": [-1, 7], "label": ["skip", "hit"]}))
         joined = q.union_all(q).join(right, "v")
-        expected = {"v": [7], "v_right": [7], "label": ["hit"]}
+        expected = {"v": [7], "label": ["hit"]}
         with joined.stream() as stream:
             try:
                 assert pa.record_batch(next(stream)).to_pydict() == expected

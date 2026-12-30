@@ -1,0 +1,14 @@
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  known ts + 10 s
+
+input trades
+  series sym : text
+  time   ts : instant
+
+table result: each row of trades
+  let quote = last(quotes of sym known by ts)
+  quoted = quote.ts
+  bid    = quote.bid

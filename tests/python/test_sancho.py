@@ -146,6 +146,31 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
 
 
+def test_a_caller_sets_the_width_of_a_bar_and_the_length_of_a_window(session):
+    program = """
+parameter minutes : int = 1
+let back = minutes * 1 min
+
+input t
+  time ts : instant
+  size : int
+
+table bars: each group of t by start = floor(ts, back)
+  volume = sum(size)
+
+table result: each row of t
+  recent = sum(last back of size)
+  bar    = last((bars as b known by ts).volume)
+"""
+    moments = [datetime.datetime(2026, 1, 5, 14, minute, tzinfo=datetime.timezone.utc) for minute in (30, 31, 35, 36)]
+    tables = {"t": pa.table({"ts": moments, "size": [1, 2, 4, 8]})}
+    def answer(**values):
+        table = pa.table(session.sancho(program, tables=tables, **values).collect())
+        return table["recent"].to_pylist(), table["bar"].to_pylist()
+    assert answer() == ([1, 2, 4, 8], [None, 1, 2, 4])
+    assert answer(params={"minutes": 5}) == ([1, 3, 6, 12], [None, None, 3, 3])
+
+
 def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     tables = {"trades": TRADES, "quotes": QUOTES}
     assert session.check_sancho(PROGRAM, tables=tables) == []

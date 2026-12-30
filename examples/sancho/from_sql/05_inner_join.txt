@@ -1,0 +1,6 @@
+id   amount  name
+int  float   text
+10   50.0    Ann
+11   70.0    Ann
+12   20.0    Bo
+13   90.0    Cy

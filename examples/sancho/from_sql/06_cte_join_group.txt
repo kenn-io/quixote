@@ -1,0 +1,5 @@
+country  total
+text?    float
+DE       120.0
+US       110.0
+missing  5.0

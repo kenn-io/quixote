@@ -44,14 +44,14 @@ SAME = [
     (qe.lit("2024-05-06").strptime("%Y-%m-%d"), "strptime('2024-05-06', '%Y-%m-%d')"), (s.try_strptime("%Y"), "try_strptime(s, '%Y')"),
     (qe.make_date(2024, u % 12 + 1, 1), "make_date(2024, u % 12 + 1, 1)"), (qe.make_time(1, 2, 3.5), "make_time(1, 2, 3.5)"), (qe.make_timestamp(2024, 2, 3, 4, 5, 6.5), "make_timestamp(2024, 2, 3, 4, 5, 6.5)"),
     (s.length(), "length(s)"), (s.byte_length(), "octet_length(s)"), (y.byte_length(), "octet_length(y)"), (s.lower(), "lower(s)"), (s.upper(), "upper(s)"), (s.trim(), "trim(s)"), (s.ltrim(" h"), "ltrim(s, ' h')"), (s.rtrim(p), "rtrim(s, p)"),
-    (s.concat(p), "s || p"), (s.starts_with("h"), "starts_with(s, 'h')"), (s.ends_with("b"), "ends_with(s, 'b')"), (s.contains("é"), "contains(s, 'é')"), (s.substr(2, 3), "substr(s, 2, 3)"), (s.substr(-2), "substr(s, -2)"), (s.slice(2, 4), "s[2:4]"),
+    (s.concat(p), "s || p"), (s.starts_with("h"), "starts_with(s, 'h')"), (s.ends_with("b"), "ends_with(s, 'b')"), (s.contains("é"), "contains(s, 'é')"), (s.substr(2, 3), "substr(s, 2, 3)"), (s.substr(-2), "substr(s, -2)"), (s[1:4], "s[2:4]"),
     (s.like(p), "s LIKE p"), (s.like(p, escape="!"), "s LIKE p ESCAPE '!'"), (s.like("a!%_", escape="!"), "s LIKE 'a!%_' ESCAPE '!'"), (s.ilike("HELLO%"), "s ILIKE 'HELLO%'"), (s.ilike(p, escape="!"), "s ILIKE p ESCAPE '!'"),
     (s.replace("l", "L"), "replace(s, 'l', 'L')"), (s.regexp_like("[a-c]"), "regexp_matches(s, '[a-c]')"), (s.regexp_extract("(o) (w)", 2), "regexp_extract(s, '(o) (w)', 2)"),
     (s.regexp_replace("l", "_"), "regexp_replace(s, 'l', '_')"), (s.regexp_replace("l", "_", replace_all=True), "regexp_replace(s, 'l', '_', 'g')"), (s.split_part(" ", 2), "split_part(s, ' ', 2)"),
     (s.left(n), "left(s, n)"), (s.right(2), "right(s, 2)"), (s.lpad(12), "lpad(s, 12, ' ')"), (s.lpad(3, "x"), "lpad(s, 3, 'x')"), (p.rpad(9, "🎉a"), "rpad(p, 9, '🎉a')"), (s.repeat(2), "repeat(s, 2)"), (s.reverse(), "reverse(s)"),
     (s.strpos("o"), "strpos(s, 'o')"), (s.strpos(p), "strpos(s, p)"), (s.initcap(), "initcap(s)"), (s.ascii(), "ascii(s)"), ((n.abs() + 60).chr(), "chr(abs(n) + 60)"), (s.hex(), "hex(s)"), (s.md5(), "md5(s)"), (s.translate("lo", "0"), "translate(s, 'lo', '0')"),
     (qe.coalesce(n, i, 5), "coalesce(n, i, 5)"), (qe.greatest(i, j), "greatest(i, j)"), (qe.least(m, w), "least(m, w)"), (qe.null_if(i, 7), "nullif(i, 7)"), (qe.if_else(b, i, x), "CASE WHEN b THEN i ELSE x END"), (qe.if_else(b, m, 1), "CASE WHEN b THEN m ELSE 1 END"), (qe.coalesce(f, i), "coalesce(f, i)::DOUBLE"), (qe.coalesce(n, x), "coalesce(n, x)"), (f + D("2.0"), "f::DOUBLE + 2.0"),
-    (qe.struct_(a=i, b=s), "{'a': i, 'b': s}"), (qe.struct_(a=i, b=s).struct_field("b"), "s"), (qe.list_(i, j), "[i, j]"), (qe.list_(i, j).list_length(), "len([i, j])"), (qe.list_(i, j).list_element(-1), "j"),
+    (qe.struct_(a=i, b=s), "{'a': i, 'b': s}"), (qe.struct_(a=i, b=s).struct_field("b"), "s"), (qe.list_(i, j), "[i, j]"), (qe.list_(i, j).list_length(), "len([i, j])"), (qe.list_(i, j)[-1], "j"),
     (qe.list_(i, j).list_contains(7), "list_contains([i, j], 7)"), (qe.greatest(qe.list_(i), qe.list_(j)), "greatest([i], [j])"),
 ]
 

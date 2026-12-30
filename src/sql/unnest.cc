@@ -372,7 +372,8 @@ std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const 
     // for two columns and one sort key, and up to four times faster for more.
     if (order.empty() || columns.size() + order.size() <= 3) {
       for (const auto& column : columns) {
-        first.push_back(Col(column).First(order).Alias(column));
+        // Without an order any row will do. Only here, as First() asks for one.
+        first.push_back((order.empty() ? detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, Col(column), {}, "first") : Col(column).First(order)).Alias(column));
         out.push_back(Col(column));
       }
     } else {

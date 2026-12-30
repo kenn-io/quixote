@@ -34,7 +34,7 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(angle.is_nan() | angle.is_infinite(), qe.Expr)
             assert_type(qe.col("i").bitwise_and(7).shift_left(1).bitwise_not().gcd(qe.col("i")), qe.Expr)
             assert_type(label.trim("x").ltrim(label).rtrim(), qe.Expr)
-            assert_type(label.slice(2, -2).substr(-1).substr(label.length(), 1), qe.Expr)
+            assert_type(label[1:-1].substr(-1).substr(label.length(), 1), qe.Expr)
             assert_type(label.hex().md5(), qe.Expr)
             cleaned = label.trim().ltrim().rtrim().lower().upper().concat("!")
             assert_type(cleaned.length() + label.byte_length(), qe.Expr)
@@ -95,7 +95,7 @@ def nested_schema_and_expr() -> None:
     items: qe.Type = record.fields[0].type.value_type
     field: qe.Field = qe.Type.large_list(items).value_field
     value = qe.struct_(values=qe.col(field.name)).struct_field("values")
-    assert_type(value.list_element(-1), qe.Expr)
+    assert_type(value[-1], qe.Expr)
     assert_type(value.list_length(), qe.Expr)
     assert_type(value.list_contains(2), qe.Expr)
     m = qe.Type.map_(qe.Type.utf8, items, keys_sorted=True)
@@ -104,4 +104,4 @@ def nested_schema_and_expr() -> None:
     assert_type(m.keys_sorted, bool)
     assert_type(value.map_get("a"), qe.Expr)
     assert_type(value.map_keys().list_length(), qe.Expr)
-    assert_type(value.map_values().list_element(0), qe.Expr)
+    assert_type(value.map_values()[0], qe.Expr)

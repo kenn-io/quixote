@@ -28,7 +28,7 @@ driver.
   <img src="https://raw.githubusercontent.com/kenn-io/quixote/d5df65f4c9c06d11002dbc2451b9e091a14032dd/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
-> **Alpha software.** Quixote is an alpha release (`0.6.0`), and its APIs will
+> **Alpha software.** Quixote is an alpha release (`0.7.0`), and its APIs will
 > change.
 
 ## What you can do
@@ -46,6 +46,10 @@ driver.
   or connect from external tools through the bundled ADBC 1.1 driver. The SQL
   planner runs cost-based join ordering, column pruning, and subquery scoping;
   see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
+- **Let agents query in Sancho.** This experimental language is for relational
+  queries and time series on the same tables as SQL. Quixote finds many mistakes
+  before a program runs, such as a row that uses what was not known at its time;
+  see the [introduction](https://quixote.sh/sancho/).
 - **Run the usual query operations.** Filters, computed columns, inner, outer,
   semi, anti and cross joins, grouped aggregates, window functions, set
   operations, sorting and top-K, with AVX2 and NEON versions of the inner loops.
@@ -60,7 +64,7 @@ driver.
 Quixote is also a research project. AI coding agents wrote most of its code
 under the rules in [AGENTS.md](https://github.com/kenn-io/quixote/blob/main/AGENTS.md). They ask for a failing test
 before each fix, a reference check of every benchmark answer, and a quiet
-machine for every timing run. Results that go badly stay in the record. A
+machine for every comparison with other engines. Results that go badly stay in the record. A
 maintainer decides what is built and released. An agent merges changes that
 pass every check and an automated review.
 
@@ -163,13 +167,10 @@ uv run --no-project --python .venv/bin/python sales.py
 
 On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
-Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
-(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. The next
-release adds Linux on ARM (`aarch64`). See the
+Release 0.7.0 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
+(`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See the
 [installation guide](https://quixote.sh/installation/) for source builds and the
-C++20 SDK. The documentation describes the `main` branch, which can do more than
-the release. The release has
-[its own guide](https://github.com/kenn-io/quixote/tree/v0.6.0/docs/user).
+C++20 SDK.
 
 ## Links
 

@@ -1,0 +1,14 @@
+input orders
+  key id : int
+  customer : int
+  amount : float
+
+input customers
+  key id : int
+  name : text
+
+table result: each row of orders
+  let c = customers[customer]
+  where c is present
+  keep amount
+  name = c.name
