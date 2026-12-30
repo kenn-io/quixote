@@ -327,6 +327,11 @@ program must not rely on either.
 - *A row has an error and only a later step leaves it out.* That step can be a second `where`,
   `having`, `first n rows`, a condition of a table further down, or a lookup that asks for other
   rows. A `where` above the calculation is the way to keep such a row out.
+  An aggregate over rows of another table is such a lookup. What depends on one of these rows alone
+  can be computed for all rows of that table, before anybody chooses some. That is `abs(o.size)` in
+  `sum(abs(o.size))`, a part of the condition behind `as o where`, or the `where` of the aggregate.
+  What also reads the current row, or stands behind a `where` or an `if` that is not true for the row,
+  is computed only for the rows that are asked for.
 - *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
   line can have been computed before the condition is.
 
