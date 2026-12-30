@@ -3302,8 +3302,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     for (auto& group : groups_) group.state->MaterializeDistinct();
     const bool together = appended || MergesTogether(to_merge, destination.size());
-    if (!prefix_ && !appended && !has_distinct_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
-    if (!prefix_ && !appended && !has_distinct_ && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
+    if (!prefix_ && !appended && !has_distinct_ && (to_merge == 0 || (together && PrepareOrderedGroups(to_merge)))) return;
+    if (!prefix_ && !appended && !has_distinct_ && together && PrepareRangeGroups(to_merge + destination.size())) return;
     uint64_t compact_expand_bytes = 0;
     const uint64_t expand_row = sizeof(uint8_t) + sizeof(GroupHash) + sizeof(DecimalSum);
     for (const auto& group : groups_) {

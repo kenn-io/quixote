@@ -38,7 +38,7 @@ Merge MergeOf(uint64_t groups, size_t contexts, const std::string& keys, uint64_
   session.RegisterQuery("t", session.FromTable(table));
   // The keys lie far apart, so there is a hash table and no array.
   const auto group = "i // " + std::to_string(kRows / groups);
-  auto stream = session.Sql("SELECT " + keys + ", sum(one) AS n FROM (SELECT (" + group + ") * 1000003 AS k, 'group ' || (" + group + ")::VARCHAR AS s, one FROM t) AS r GROUP BY " + keys).Stream({.profile = true});
+  auto stream = session.Sql("SELECT " + keys + ", sum(one) AS n FROM (SELECT (" + group + ") * 1000003 AS k, (" + group + ") * 7919 % 100003 * 1009 AS h, 'group ' || (" + group + ")::VARCHAR AS s, one FROM t) AS r GROUP BY " + keys).Stream({.profile = true});
   Merge out{0, 0};
   int64_t rows = 0;
   for (;;) {
@@ -59,7 +59,8 @@ Merge MergeOf(uint64_t groups, size_t contexts, const std::string& keys, uint64_
 }
 
 void SeveralContextsMergeSpreadGroups() {
-  for (const std::string keys : {"k", "k, s"}) {
+  // In the first two, the keys of each context ascend, and there is a quicker way for these. The third are scattered.
+  for (const std::string keys : {"k", "k, s", "h"}) {
     for (uint64_t seed = 0; seed < 5; ++seed) {
       for (const uint64_t groups : {16'384, 32'768}) {
         const auto merge = MergeOf(groups, 8, keys, 384 << 20, seed);
