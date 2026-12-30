@@ -330,6 +330,52 @@ void SummariesTakeWhatIsExpected() {
   }
 }
 
+// A context says what it takes with its next batch: first for a set of its own, and then for the chunks of rows that wait for
+// a partition. Here the sets of the partitions get no room, so nothing else takes any.
+void ContextsSayWhatTheyTakeNext() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  for (const auto& keys : {std::vector<Expr>{}, std::vector<Expr>{Col("k")}}) {
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, {Col("v").CountDistinct(), CountRows()}));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    CHECK(plan);
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    constexpr uint64_t limit = 64 << 20;
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+    Measured memory;
+    std::pmr::unsynchronized_pool_resource pool;
+    DistinctState state(&memory, budget, *plan, operands, 2);
+    state.KeepFree(limit);
+    KernelScratch scratch(&pool);
+    size_t alone = 0, divided = 0;
+    uint64_t asked_then = 0, live_then = 0;  // Since there are partitions.
+    for (int64_t step = 0; step < 40; ++step) {
+      constexpr int64_t rows = 1500;
+      std::vector<std::vector<Cell>> values(2);
+      for (int64_t i = step * rows; i < (step + 1) * rows; ++i) values[0].push_back(i % 100), values[1].push_back(i * 7919);
+      const auto batch = FixtureBatch(schema, values);
+      const auto partitions = state.NumPartitions(0);
+      const uint64_t asked = state.OwnGrowthBytes(0, rows), before = memory.live();
+      memory.Mark();
+      state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
+      const auto took = memory.most() - before;
+      // Nobody knows anything before the first batch, and who makes the partitions looks for room itself.
+      if (!step) continue;
+      if (partitions != state.NumPartitions(0)) {
+        live_then = memory.live();
+        continue;
+      }
+      ++(partitions ? divided : alone);
+      // One batch can fill many chunks at once, but all of them together only as many as they have rows for.
+      if (partitions) asked_then += asked;
+      if (partitions ? memory.live() > live_then + asked_then + (8 << 10) : took > asked + (8 << 10))
+        throw std::runtime_error("batch " + std::to_string(step) + " with " + std::to_string(keys.size()) + " keys and " + std::to_string(partitions) +
+                                 " partitions: asked for " + std::to_string(asked) + " bytes and took " + std::to_string(took));
+    }
+    CHECK(alone > 3 && divided > 10);
+  }
+}
+
 // A lookup that grows several times with one batch, by one step or by two.
 void LookupsAskForEverySize() {
   for (const uint64_t memory : {0, 1 << 20, 1 << 30})
@@ -505,6 +551,24 @@ void SetsAreAddedUpAtAnyLimit() {
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
 }
 
+// Each context that adds up sets can get most groups. So with little memory, only some of them do it at the same time: here
+// `most_contexts` is about one and a half times what there is room for.
+void FewContextsAddUpWithLittleMemory(size_t threads, uint64_t limit, int most_contexts) {
+  Rows rows(threads, false, threads * 12'500);
+  rows.session.RegisterQuery("t", rows.session.FromTable(*rows.stored));
+  const auto query = rows.session.Sql("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)");
+  for (int run = 0; run < 8; ++run) {
+    const auto result = query.Collect({.memory_limit = limit, .max_contexts = threads, .profile = true});
+    std::vector<std::pair<uint64_t, int>> changes;
+    for (const auto& span : result.profile()->spans)
+      if (span.name == "Distinct.Drain") changes.emplace_back(span.start_ns, 1), changes.emplace_back(span.end_ns, -1);
+    std::ranges::sort(changes);
+    int now = 0, most = 0;
+    for (const auto& change : changes) most = std::max(most, now += change.second);
+    CHECK(!rows.runtime->stats().total_spilled_bytes && most <= most_contexts);
+  }
+}
+
 void ASortLeavesWaitingRowsAlone() {
   const FewRowsWait wait;
   Rows rows(2, false, 400'000);
@@ -588,6 +652,7 @@ int main() {
     RUN(SetsAskForEnough());
     RUN(GroupsOfSeveralThreadsAreCounted());
     RUN(SummariesTakeWhatIsExpected());
+    RUN(ContextsSayWhatTheyTakeNext());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
@@ -600,6 +665,8 @@ int main() {
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreAddedUpAtAnyLimit());
+    RUN(FewContextsAddUpWithLittleMemory(8, 20 << 20, 6));
+    RUN(FewContextsAddUpWithLittleMemory(32, 108 << 20, 18));
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

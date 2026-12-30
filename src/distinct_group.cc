@@ -767,10 +767,10 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * op.layout.row_stride;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
-      // small share of the memory.
+      // Each operand makes its own, often at the same time. More than usual are only for speed, so these and the rows that
+      // wait in them may take just a small share of the memory.
       const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
-      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 * operands_.size() : (staging + per_part) * 3)) {
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 : (staging + per_part) * 3) * operands_.size()) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
