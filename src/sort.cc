@@ -793,12 +793,9 @@ class SortState {
         // A wide imported column can fit in the row index but exceed the
         // working budget when copied into one output batch.
         if (!external_ || error.code() != ErrorCode::ResourceLimit) throw;
-        if (beyond_third_) {
-          WriteRest();
-          return InvokeResult::Ready;
-        }
-        if (count == 1) throw;
-        external_->output_chunk_rows = count / 2;
+        if (count > 1) external_->output_chunk_rows = count / 2;
+        else if (beyond_third_) WriteRest();  // Without the other rows there may be room for this one.
+        else throw;
         return InvokeResult::Ready;
       }
       position_ += count;

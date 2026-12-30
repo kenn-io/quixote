@@ -135,18 +135,21 @@ struct Driver {
   std::filesystem::path disk;
   bool ordered = true;       // Batches in another order say where their rows belong. Then the runs hold the places.
   int64_t long_texts = 0;    // Then a batch has two rows with texts of this many bytes.
+  int64_t caller_texts = 0;  // Then the texts belong to the caller. Two of them, next to each other in the output, have this many bytes.
+  uint64_t limit = 1 << 20;
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
   int64_t given = 0, got = 0;  // batches in, rows out
   uint64_t most_held = 0;      // what the stage said that it holds
 
   uint64_t Run() {
-    const auto third = long_texts ? Type::Utf8 : Type::Int64;
+    const auto third = long_texts || caller_texts ? Type::Utf8 : Type::Int64;
+    const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
     const int64_t rows = long_texts ? 2 : kBatchRows, all = kBatches * rows;
     const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : 50); };  // Two long rows of a batch are equal.
     const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
-    Session session(runtime, 1 << 20);
+    Session session(runtime, limit);
     const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
     channel->ordered_output = ordered;
     std::vector<int64_t> order(kBatches);
@@ -165,7 +168,11 @@ struct Driver {
       numbers(key);
       numbers([](int64_t i) { return i; });
       const std::string text(long_texts, 'x');
-      if (long_texts) columns.push_back(MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(text); }));
+      if (caller_texts) {
+        const std::string large(caller_texts, 'x');
+        const auto value = [&](size_t row) { const auto i = first + int64_t(row); return std::string_view(i == all - 1 || i == all - 51 ? large : "x"); };
+        columns.push_back(MakeStrings(caller, rows, 4, [&](size_t row) { return StringValue(value(row)); }));
+      } else if (long_texts) columns.push_back(MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(text); }));
       else numbers([](int64_t i) { return i * 3; });
       return MakeSinkBatch(budget, schema, rows, columns);
     };
@@ -269,6 +276,18 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
   CHECK(written(64) > written(1) * 3 / 2);
 }
 
+// Texts of the caller take memory only in the output, and from disk twice: as read and as a copy.
+void LongTextsOfTheCaller(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  // There is room for one after the other, but not for both, and not for one of them twice.
+  Driver alone{.disk = disk, .caller_texts = 520 << 10};
+  CHECK(!alone.Run());
+  // The rows hold so much of the memory that there is no room for one, but without them there is for two.
+  Driver beside{.disk = disk, .caller_texts = 280 << 10, .limit = 640 << 10};
+  const auto rest = beside.Run();
+  CHECK(rest >= 560 << 10 && rest < (560 << 10) + kRowBytes / 2);  // Many rows were out before.
+}
+
 // Rows that are longer than a block of a run go to disk one by one, each with its place in the input.
 void LongRowsKeepTheirPlaces(const std::filesystem::path& disk) {
   const Free free(4 << 10);
@@ -336,6 +355,7 @@ int main(int argc, char** argv) {
   }
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
+  RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
   RUN(ATableOfTheRows(queries, disk.path));
   RUN(MoreMemoryNeverFails(queries, disk.path));
