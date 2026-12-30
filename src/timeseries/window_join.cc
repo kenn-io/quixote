@@ -12,7 +12,7 @@ class WindowJoin final : public SeriesProbe {
              size_t contexts, SeriesStepRows steps, unsigned block_bits)
       : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
         aggregates_(*plan.asof->aggregates), block_bits_(block_bits), chunk_rows_(std::max<size_t>(1, steps.build)), max_hints_(steps.hints),
-        ordered_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()) {
+        put_in_order_(steps.ordered), ordered_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()) {
     // The functions read only these columns.
     const auto& fields = plan.right.plan->schema.fields;
     inputs_.fields.assign(fields.begin(), fields.begin() + static_cast<std::ptrdiff_t>(aggregates_.functions.size()));
@@ -171,6 +171,7 @@ class WindowJoin final : public SeriesProbe {
       ordered[i] = ranges[order[i]];
       places[order[i]] = static_cast<uint32_t>(i);
     }
+    if (put_in_order_) *put_in_order_ += together.size();
     ranges.swap(ordered);
     stretches.swap(together);
   }
@@ -188,6 +189,7 @@ class WindowJoin final : public SeriesProbe {
   const RangeAggregates& aggregates_;
   const unsigned block_bits_;
   const size_t chunk_rows_, max_hints_;
+  std::atomic<size_t>* const put_in_order_;
   Schema inputs_;
   std::pmr::vector<std::optional<Batch>> ordered_;
   std::pmr::vector<Batch> batches_;  // By position, if that is not the source order.

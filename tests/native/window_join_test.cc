@@ -156,6 +156,32 @@ void AgreesWithAllPairs() {
   }
 }
 
+// The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
+// in the order of time stay as they are.
+void OrdersWindows() {
+  constexpr int64_t kLeft = 60, kRight = 300;
+  std::atomic<size_t> ordered{0};
+  const SmallSteps steps(kLeft, kRight, 3);
+  detail::series_step_rows.ordered = &ordered;
+  for (const int64_t series : {1, 2, 3})
+    for (const bool by_time : {false, true}) {
+      Rows left(3), right(3), expected(2);
+      for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
+      for (int64_t i = 0; i < kLeft; ++i) {
+        const auto sym = i % series, ts = by_time ? 5 * i : 5 * (i * 37 % kLeft);
+        left[0].push_back(sym), left[1].push_back(ts), left[2].push_back(i);
+        int64_t count = 0, sum = 0;
+        for (auto at = std::max<int64_t>(0, ts - 100); at <= ts; ++at)
+          if (at % series == sym) ++count, sum += at;
+        expected[0].push_back(count), expected[1].push_back(count ? Cell{sum} : Cell{});
+      }
+      ordered = 0;
+      const std::vector<Expr> aggregates{CountRows().Alias("n"), Col("v").Sum().Alias("sum")};
+      CHECK(Aggregates(left, right, {-100, 0}, kRight, 1, aggregates) == expected);
+      CHECK(ordered == (by_time ? 0 : size_t(series)));
+    }
+}
+
 // Each function reads a column of its own below the join. They must stay together when some are not needed.
 void PrunedFunctions() {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
@@ -308,6 +334,7 @@ int main() {
   AroundEvents();
   ExtremeTimes();
   AgreesWithAllPairs();
+  OrdersWindows();
   PrunedFunctions();
   PreparesFewRows();
   SharedInput();
