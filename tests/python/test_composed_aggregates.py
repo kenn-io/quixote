@@ -107,6 +107,11 @@ def test_refusals(session):
         (lambda: window((qe.col("price") + 1).alias("x")), "takes aggregates"),
         (lambda: trades.window(p - p.lag(), partition_by="sym", order_by="ts"), "require an alias"),
         (lambda: trades.window((qe.col("nobody") - p.lag()).alias("x"), order_by="ts"), "unknown field: nobody"),
+        # The engine has columns with such names inside, and nobody may read them.
+        (lambda: trades.window((qe.col("__reduction0") - p.lag()).alias("x"), order_by="ts"), "unknown field: __reduction0"),
+        (lambda: window((qe.col("__reduction0") + p.sum()).alias("x")), "'__reduction0' is no column of the left rows"),
+        (lambda: trades.group_by("sym").agg((qe.col("__reduction0") + p.sum()).alias("x")), "'__reduction0' is neither a key"),
+        (lambda: trades.select((qe.col("__reduction0") + p.sum()).alias("x")), "cannot mix reductions and row expressions"),
     ]:
         with pytest.raises(ValueError, match=message):
             call()
