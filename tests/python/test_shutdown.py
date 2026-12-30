@@ -22,9 +22,10 @@ import quixote as qe
 
 batch = pa.record_batch({"x": pa.array(range(1_000))})
 
+executor = os.environ.get("QUIXOTE_TEST_CPU_EXECUTOR", "thread_pool")
 # A source that does not return holds the only thread that reads. So each part of a program has a session and a runtime of its own.
 def new_runtime():
-    return qe.Runtime(cpu_executor=os.environ.get("QUIXOTE_TEST_CPU_EXECUTOR", "thread_pool"), cpu_threads=2, io_threads=1, memory_limit="64 MiB")
+    return qe.Runtime(cpu_executor=executor, cpu_threads=2, io_threads=1, memory_limit="64 MiB")
 def new_session(): return qe.Session(new_runtime())
 def reader(batches): return pa.RecordBatchReader.from_batches(batch.schema, batches)
 def stream(batches, session=None):
@@ -49,6 +50,9 @@ def in_daemon(function):
 def ends(child):
     if child == 0:
         signal.alarm(20)  # Ends a child that waits for a thread it does not have.
+        # oneTBB itself does so where its library ends: for a lock that a worker held when the process forked. So the child leaves before that,
+        # but after all that Quixote does at the end.
+        if executor == "tbb": after_exit.append(lambda: os._exit(0))
         sys.exit(0)
     assert os.waitpid(child, 0)[1] == 0
 '''
