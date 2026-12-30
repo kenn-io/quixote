@@ -32,11 +32,14 @@ def test_ties_take_the_place_of_the_row(tmp_path, source):
             assert result[column].to_pylist() == result[column[:-1] + "1"].to_pylist(), column
 
 
-def test_last_needs_an_order():
-    with pytest.raises(TypeError):
-        qe.col("v").last()
-    with pytest.raises(ValueError, match="last requires an order"):
-        qe.col("v").last(order_by=[])
+@pytest.mark.parametrize("end", ["first", "last"])
+def test_an_order_is_needed(end):
+    take = getattr(qe.col("v"), end)
+    for arguments in ({}, {"order_by": None}):
+        with pytest.raises(TypeError, match=rf"write {end}\(order_by=.*any_value\(\)"):
+            take(**arguments)
+    with pytest.raises(ValueError, match=f"{end} requires an order"):
+        take(order_by=[])
 
 
 def test_two_groupings_that_share_a_stream():

@@ -117,7 +117,7 @@ def test_top_level_convenience_workflow(tmp_path):
         left = qe.from_arrow(pa.record_batch({"k": [1, 2], "a": [10, 20]}))
         right = qe.from_arrow(pa.record_batch({"k": [2, 3], "b": [200, 300]}))
         joined = left.join(right, on="k").to_arrow()
-        assert joined.to_pydict() == {"k": [2], "a": [20], "k_right": [2], "b": [200]}
+        assert joined.to_pydict() == {"k": [2], "a": [20], "b": [200]}
 
         if os.environ.get("QUIXOTE_TEST_PARQUET"):
             path = tmp_path / "sample.parquet"

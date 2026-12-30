@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,6 +16,8 @@ struct QueryStats {
   double rows = 0.0;
   double base_rows = 0.0;
   bool has_parquet_probe = false;
+  // The rows are those of a table in memory, of which some may be filtered out, and the planner has looked at a few of them.
+  bool looked_at = false;
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
@@ -30,9 +34,13 @@ struct JoinCardEstimate {
 
 // Metadata-only cardinality and column-NDV estimation (performs no data I/O). It gives
 // the NDV of the output columns named in `columns`, and reads the bounds of no others,
-// apart from those that decide how many rows there are.
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {});
+// apart from those that decide how many rows there are. With `look`, it also looks at a few
+// rows of each table in memory, which has no metadata but its number of rows.
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
 double EstimateCardinality(const Query& query);
+// Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
+// less.
+std::atomic<uint64_t>& RowsWorthALook();
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(

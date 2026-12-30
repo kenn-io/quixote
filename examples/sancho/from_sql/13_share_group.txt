@@ -1,0 +1,7 @@
+id   status  share
+int  text    float?
+10   paid    0.303
+11   open    1.0
+12   paid    0.121
+13   paid    0.545
+14   paid    0.03

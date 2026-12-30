@@ -63,7 +63,7 @@ def test_sql_parameters_in_lists_and_structs(session):
 def test_python_list_values(session):
     query, t = session.sql("SELECT * FROM t ORDER BY i"), qe.Type
     got = pa.table(query.select(
-        qe.list_(qe.col("i"), 5).alias("a"), qe.list_(qe.col("i"), qe.col("f")).alias("b"), qe.list_().cast(t.list_(t.date32)).alias("c"), qe.list_(qe.list_(qe.col("s")), qe.list_().cast(t.list_(t.utf8))).list_element(0).alias("d"),
+        qe.list_(qe.col("i"), 5).alias("a"), qe.list_(qe.col("i"), qe.col("f")).alias("b"), qe.list_().cast(t.list_(t.date32)).alias("c"), qe.list_(qe.list_(qe.col("s")), qe.list_().cast(t.list_(t.utf8)))[0].alias("d"),
         qe.list_(qe.struct_(k=qe.col("i"))).list_length().alias("e"),
     ).collect())
     got.validate(full=True)
@@ -88,9 +88,9 @@ def test_slices_from_python(session):
     # Nothing starts at the front of its buffer.
     table = pa.table({"i": [0, 1, 2, -1, None, 9], "l": pa.array([[0], [1, 2, 3, 4], [5, None, 7], [], None, [8, 9]], pa.list_(pa.int32()))}).slice(1)
     result = pa.table(session.from_arrow(table).select(
-        qe.col("l").slice(2, -1).alias("rest"), qe.col("l").slice(qe.col("i"), qe.col("i")).list_element(0).alias("at")).collect())
+        qe.col("l")[1:].alias("rest"), qe.col("l")[qe.col("i"):][0].alias("at")).collect())
     assert result["rest"].to_pylist() == [[2, 3, 4], [None, 7], [], None, [9]]
-    assert result["at"].to_pylist() == [1, None, None, None, None]
+    assert result["at"].to_pylist() == [2, 7, None, None, None]
     assert result.schema.field("rest").type == pa.list_(pa.int32())
 
 

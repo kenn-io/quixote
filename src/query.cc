@@ -458,25 +458,76 @@ Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const
     return detail::BindGroupBy(plan, keys, aggregates);
   }));
 }
-Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
-                  JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
-  if (data_->binding.session != right.data_->binding.session)
+namespace {
+std::shared_ptr<const detail::QueryData> Joined(const std::shared_ptr<const detail::QueryData>& left, const std::shared_ptr<const detail::QueryData>& right,
+                                                const std::function<std::shared_ptr<const detail::JoinPlan>(detail::JoinChild, detail::JoinChild)>& bind) {
+  if (left->binding.session != right->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = detail::BindJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
-                               left_keys, right_keys, type, residual_filter, right_suffix);
+  auto join = bind({left->input, left->plan}, {right->input, right->plan});
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+  return std::make_shared<detail::QueryData>(left->binding, std::move(input), std::move(plan), left, right);
+}
+
+// Inside of a join by keys that both sides share, those of `right` have names that no other column has or gets.
+std::vector<std::string> PrivateNames(size_t keys, const std::vector<Field>& left, const std::vector<Field>& right, const std::string& suffix) {
+  std::string prefix = "key";
+  const auto taken = [&](const Field& field) { return field.name.starts_with(prefix) || (field.name + suffix).starts_with(prefix); };
+  while (std::ranges::any_of(left, taken) || std::ranges::any_of(right, taken)) prefix += '_';
+  std::vector<std::string> names;
+  for (size_t i = 0; i < keys; ++i) names.push_back(prefix + std::to_string(i));
+  return names;
+}
+
+// The columns of such a join, with each key once in its place among those of the left side.
+std::vector<Expr> SharedOnce(const Schema& joined, const Schema& left, const std::vector<std::string>& keys, const std::vector<std::string>& right_names, JoinType type) {
+  std::vector<Expr> result;
+  for (size_t i = 0; i < joined.fields.size(); ++i) {
+    const auto& name = joined.fields[i].name;
+    if (i >= left.fields.size()) {
+      if (std::ranges::find(right_names, name) == right_names.end()) result.push_back(Col(name));
+      continue;
+    }
+    const auto key = static_cast<size_t>(std::ranges::find(keys, name) - keys.begin());
+    if (key == keys.size() || (type != JoinType::Right && type != JoinType::Full)) result.push_back(Col(name));
+    else if (type == JoinType::Right) result.push_back(Col(right_names[key]).Alias(name));
+    else result.push_back(Coalesce({Col(name), Col(right_names[key])}).Alias(name));
+  }
+  return result;
+}
+}  // namespace
+
+Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                  JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
+  return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindJoin(std::move(a), std::move(b), left_keys, right_keys, type, residual_filter, right_suffix);
+  }));
+}
+Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type, std::optional<Expr> residual_filter,
+                       std::string right_suffix) const {
+  // The others have the columns of one side, or no keys.
+  if (keys.empty() || (type != JoinType::Inner && type != JoinType::Left && type != JoinType::Right && type != JoinType::Full))
+    return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
+  const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, right_suffix);
+  const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindJoin(std::move(a), std::move(b), keys, keys, type, residual_filter, right_suffix, names);
+  }));
+  return joined.Select(SharedOnce(joined.schema(), schema(), keys, names, type));
 }
 Query Query::AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                       std::string left_time, std::string right_time, AsofOptions options) const {
-  if (data_->binding.session != right.data_->binding.session)
-    throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = detail::BindAsofJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
-                                   std::move(left_keys), std::move(right_keys), left_time, right_time, options);
-  auto input = std::make_shared<detail::Input>(join->schema, join);
-  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+  return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindAsofJoin(std::move(a), std::move(b), std::move(left_keys), std::move(right_keys), left_time, right_time, options);
+  }));
+}
+Query Query::AsofJoinUsing(Query right, std::vector<std::string> keys, const std::string& left_time, const std::string& right_time,
+                           AsofOptions options) const {
+  if (keys.empty()) return AsofJoin(std::move(right), {}, {}, left_time, right_time, std::move(options));
+  const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, options.right_suffix);
+  const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindAsofJoin(std::move(a), std::move(b), keys, keys, left_time, right_time, options, names);
+  }));
+  return joined.Select(SharedOnce(joined.schema(), schema(), keys, names, JoinType::Left));
 }
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {

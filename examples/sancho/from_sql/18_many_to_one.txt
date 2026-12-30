@@ -1,0 +1,6 @@
+product  qty  day
+text     int  date?
+pen      2    2026-01-05
+ink      1    2026-01-05
+pen      5    2026-02-03
+cup      1    2026-02-10

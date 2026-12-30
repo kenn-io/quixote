@@ -1,0 +1,11 @@
+input orders
+  key id : int
+  day : date
+  amount : float
+  status : text
+
+table result: each row of orders
+  where status == "paid"
+    and amount from 10 through 60
+  keep day
+  gross = round(amount * 1.19, 2)

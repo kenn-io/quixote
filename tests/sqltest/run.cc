@@ -15,6 +15,7 @@
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "sort.h"
+#include "sql/cardinality.h"
 #if defined(QUIXOTE_SQLTEST_PARQUET)
 #include "quixote/parquet.h"
 #endif
@@ -67,6 +68,7 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   // thread takes a few of them.
   quixote::detail::sort_step_rows.output = 50;  // Fewer find no more, and take far longer.
   quixote::detail::HeapsBytes() = 1;
+  quixote::sql::RowsWorthALook() = 1;
   return MakeTestRuntime(options);
 }
 
