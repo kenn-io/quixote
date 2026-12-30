@@ -12,12 +12,8 @@ What they do not mention is refused, most often with a message that ends with `i
 ([list](#not-supported-yet)). For an introduction, read [Sancho](index.md). For the rule against later data and
 for days, read [Time and look-ahead](time.md).
 
-!!! note "Not in the latest release yet"
-
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
-
-A complete program, and its result on the tables of the introduction:
+A complete program, and its result on the tables of
+[trades and quotes](time.md#trades-quotes-and-bars):
 
 ```sancho
 --8<-- "examples/sancho/costs.sancho"
@@ -526,12 +522,11 @@ These belong to the language, and the message for them ends with `is not support
 
 ## Together with SQL
 
-Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone, a column with a space in its
-name, or a list:
+Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone or a column with a space in its
+name, and calculate what it cannot do yet, such as a median:
 
-```python
-session.execute("""CREATE VIEW fills AS SELECT "Trade Price" AS price, sym, local AT TIME ZONE 'America/New_York' AS ts FROM trades""")
-session.execute("CREATE VIEW middles AS SELECT sym, median(price) AS middle FROM trades GROUP BY sym")
+```sql
+--8<-- "examples/sancho/views.sql"
 ```
 
 For the other direction, `session.register("result", session.sancho(program))` lets SQL read the result.

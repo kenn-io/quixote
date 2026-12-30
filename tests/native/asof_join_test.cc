@@ -460,6 +460,22 @@ void LongMatches() {
   CHECK(got && got->spilled && got->grows && got->rows.rows == 3000);
 }
 
+void ASharedKeyIsOneColumn() {
+  Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
+  const Rows trades{{1, {}, 2}, {5, 5, 5}, {10, 11, 12}}, quotes{{1, 1, {}}, {3, 4, 5}, {20, 21, 22}};
+  const auto left = Source(session, Series(), trades, 2), right = Source(session, Series(), quotes, 2);
+  const auto names = [](const Schema& schema) {
+    std::vector<std::string> names;
+    for (const auto& field : schema.fields) names.push_back(field.name);
+    return names;
+  };
+  // Without keys there is none to share.
+  CHECK(names(left.AsofJoinUsing(right, {}, "ts", "ts").schema()) == names(left.AsofJoin(right, {}, {}, "ts", "ts").schema()));
+  const auto result = left.AsofJoinUsing(right, {"sym"}, "ts", "ts").Collect();
+  CHECK(names(result.schema()) == (std::vector<std::string>{"sym", "ts", "v", "ts_right", "v_right"}));
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, {}, 2}) && Values(result, 3) == (std::vector<Cell>{4, {}, {}}) && Values(result, 4) == (std::vector<Cell>{21, {}, {}}));
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Schema other{{{"sym", Type::Date32, true, {}}, {"ts", Type::Float64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
@@ -501,5 +517,6 @@ int main() {
   RUN(NamesOfTheUser());
   RUN(NothingToMatch());
   RUN(LongMatches());
+  RUN(ASharedKeyIsOneColumn());
   RUN(Rejects());
 }

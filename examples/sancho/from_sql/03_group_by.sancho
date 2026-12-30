@@ -1,0 +1,11 @@
+input orders
+  key id : int
+  customer : int
+  amount : float
+
+table result: each group of orders by customer
+  n = count()
+  total = sum(amount)
+  having total > 10
+  sort by total down
+  first 2 rows

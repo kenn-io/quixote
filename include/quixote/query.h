@@ -203,12 +203,19 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
+  // The same for keys that have one name in both queries, as JOIN ... USING in SQL. The result has each key once, in its
+  // place among the columns of this query: the value of the side that has the row, or of either in a full join.
+  Query JoinUsing(Query right, std::vector<std::string> keys, JoinType type = JoinType::Inner,
+                  std::optional<Expr> residual_filter = std::nullopt, std::string right_suffix = "_right") const;
   // Adds to each row the columns of the row of `right` with equal keys whose time is nearest, on the side
   // that `options` says, or nulls if there is none. Keeps all rows in their order. Of several rows with the
   // nearest time, takes the last one, or the first one if it looks forward. The keys can be empty.
   // `right` has to fit in memory, but needs no order.
   Query AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                  std::string left_time, std::string right_time, AsofOptions options = {}) const;
+  // The same for keys that have one name in both queries. The result has each key once, and both times.
+  Query AsofJoinUsing(Query right, std::vector<std::string> keys, const std::string& left_time, const std::string& right_time,
+                      AsofOptions options = {}) const;
   // Adds to each row named aggregates over the rows of `right` with equal keys whose time lies in `range`
   // around its own. Keeps all rows in their order. FirstValue() and LastValue() take rows in the order of
   // time. `right` has to fit in memory, but needs no order.

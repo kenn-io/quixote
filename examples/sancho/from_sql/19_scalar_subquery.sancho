@@ -1,0 +1,12 @@
+input orders
+  key id : int
+  amount : float
+  status : text
+
+table paid: one group of orders
+    where status == "paid"
+  average = mean(amount)
+
+table result: each row of orders
+  where amount > paid.average
+  keep amount

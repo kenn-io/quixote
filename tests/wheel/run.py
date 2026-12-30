@@ -75,6 +75,7 @@ def main():
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
         shutil.copytree(ROOT / "tests/sql_templates", "tests/sql_templates")  # Some tests run the queries of a template.
         shutil.copytree(ROOT / "examples/sancho", "examples/sancho")  # And one the programs of the guide.
+        shutil.copytree(ROOT / "examples/front_page", "examples/front_page")
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
         abi = f"cp{sys.version_info[0]}{sys.version_info[1]}"

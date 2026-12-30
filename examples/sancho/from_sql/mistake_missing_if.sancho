@@ -1,0 +1,8 @@
+input customers
+  key id : int
+  name : text
+  country : text?
+
+table result: each row of customers
+  keep name
+  region = "US" if country == "US" else "other"

@@ -70,7 +70,7 @@ def test_stream_large_cartesian_product(finish):
 def test_build_budget_failure_then_reuse_session():
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(pa.record_batch({"k": range(20000)}))
-        join = q.join(q, "k")
+        join = q.join(q, left_on="k", right_on="k")
         with pytest.raises(qe.ResourceLimitError):
             join.collect(memory_limit="256 KiB")
         assert runtime.stats()["active_reserved_bytes"] == 0
@@ -150,7 +150,7 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
                              [True, False, True]], schema=schema)
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(batch)
-        result = pa.table(q.join(q, ["d", "day"], how="left", suffix="_r").collect())
+        result = pa.table(q.join(q, left_on=["d", "day"], right_on=["d", "day"], how="left", suffix="_r").collect())
     assert result.schema.metadata == schema.metadata
     assert result.schema.field("v_r").metadata == schema.field("v").metadata
     assert result.schema.field("v_r").nullable
@@ -173,7 +173,7 @@ def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
                    use_dictionary=False, compression="zstd")
     with make_runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(source)
-        query = scan.join(scan, "k", how="left")
+        query = scan.join(scan, left_on="k", right_on="k", how="left")
         query.sink_parquet(dest)
         with query.stream() as stream:
             streamed = pa.RecordBatchReader.from_stream(stream).read_all()
@@ -664,7 +664,7 @@ def test_right_semi_anti_parquet_runtime_filter_and_nested_probe(tmp_path, how):
         })
         branch_a = shared_probe.join(s.from_arrow(build_a), on="k", how=how)
         branch_b = shared_probe.join(s.from_arrow(build_b), on="k", how=how)
-        joined = branch_a.join(branch_b, on="rv", how="full").collect(profile=True)
+        joined = branch_a.join(branch_b, left_on="rv", right_on="rv", how="full").collect(profile=True)
         got_shared = pa.table(joined).sort_by([("rv", "ascending"), ("rv_right", "ascending")])
         if how == "right_semi":
             assert got_shared.to_pydict() == {
