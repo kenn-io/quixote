@@ -61,8 +61,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   frame or a batch can run any number of times. One over a stream or a reader, such
   as a PyArrow `RecordBatchReader`, runs once, because the rows are gone after that;
   `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
-  A pandas `DataFrame` works too, if PyArrow is there. Do not change it in place while you
-  use a query over it or its result, because they can share its numbers.
+  A pandas `DataFrame` works too, if PyArrow is there. While you use a query or its result, do
+  not change the data that it reads in place: not a frame, and not a NumPy array or buffer that
+  a table or the batches of a stream use. Quixote does not copy them, so the answer can be
+  wrong or the program can crash.
 - An Arrow file that PyArrow has mapped into memory (`pa.memory_map()`) works like any other
   table. Open it once and keep the table: a new mapping has to load its pages again. The file
   must not get shorter or change meanwhile. If it gets shorter, the operating system ends

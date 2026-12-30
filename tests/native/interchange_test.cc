@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <thread>
@@ -272,6 +273,7 @@ void Streams() {
 struct LentStream {
   ArrowSchema* schema;
   std::vector<ArrowArray*> arrays;
+  std::function<void()> at_end{};  // Called instead of giving another array.
   size_t next = 0;
   ArrowArrayStream Open() {
     next = 0;
@@ -280,6 +282,7 @@ struct LentStream {
               auto& self = *static_cast<LentStream*>(s->private_data);
               *out = {};
               if (self.next < self.arrays.size()) *out = *self.arrays[self.next++];
+              else if (self.at_end) self.at_end();
               return 0;
             },
             [](ArrowArrayStream*) -> const char* { return nullptr; }, [](ArrowArrayStream* s) { s->release = nullptr; }, this};
@@ -311,7 +314,14 @@ void ArrowGroupKeys() {
   later_column.dictionary = &later_entries;
   ArrowArray* changed[] = {&later_column};
   later.children = changed;
-  LentStream stream{&schema, {&rows, &rows, &later}};
+  // Counts the releases of each batch.
+  std::array<int, 3> released{};
+  std::array<ArrowArray, 3> counted{rows, rows, later};
+  for (size_t i = 0; i < counted.size(); ++i) {
+    counted[i].private_data = &released[i];
+    counted[i].release = [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; };
+  }
+  LentStream stream{&schema, {&counted[0], &counted[1], &counted[2]}};
   auto input = stream.Open();
   auto source = ImportStream(&input);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
@@ -322,13 +332,13 @@ void ArrowGroupKeys() {
     CHECK(batch && read.bound && batch->num_rows() == 3);
     return *batch;
   };
-  const auto first = next(), second = next();
-  const auto& a = Columns(first)[0];
-  CHECK(Dictionary(a) && a.children == Columns(second)[0].children);
+  std::optional<Batch> first = next(), second = next();
+  const auto& a = Columns(*first)[0];
+  CHECK(Dictionary(a) && a.children == Columns(*second)[0].children);
   CHECK(a.values.data() + a.offset * 4 == numbers + 1 + 2 * 4);
   CHECK(Dictionary(a)->offsets.data() == ends + 1);
-  const auto third = next();
-  const auto& b = Columns(third)[0];
+  std::optional<Batch> third = next();
+  const auto& b = Columns(*third)[0];
   CHECK(Dictionary(b) && b.children != a.children);
   CHECK(!source->Next());
   source.reset();
@@ -338,9 +348,19 @@ void ArrowGroupKeys() {
   ArrowSchema out_schema{};
   ArrowArray out{};
   bool rejected = false;
-  try { ExportArray(first, &out_schema, &out); }
+  try { ExportArray(*first, &out_schema, &out); }
   catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
   CHECK(rejected && !out_schema.release && !out.release);
+  // The second batch still reads the dictionary of the first. The reader keeps that of the last one.
+  CHECK(released == (std::array{0, 0, 0}));
+  first.reset();
+  CHECK(released == (std::array{0, 0, 0}));
+  second.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  third.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  wanted = {0};
+  CHECK(released == (std::array{1, 1, 1}));
 
   // An unreferenced descending offset in the dictionary is ignored, while a referenced one fails.
   const int32_t broken_offsets[] = {0, 1, 5, 2, 6}, ok_codes[] = {0}, bad_codes[] = {2};
@@ -433,6 +453,88 @@ void ArrowGroupKeys() {
   }
   CHECK(group_keys == (std::vector<std::string>{"bb", "ccc"}));
   CHECK(Values(grouped, 1) == (std::vector<Cell>{int64_t{3}, int64_t{1}}));
+}
+
+// A dictionary takes work for each of its entries, so it is only used once enough rows have come with it.
+void LargeDictionariesNeedRows() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  constexpr int kEntries = 100;  // 32 of them for each row, so three rows.
+  std::array<int32_t, kEntries + 1> offsets, other_offsets;
+  std::iota(offsets.begin(), offsets.end(), 0);
+  other_offsets = offsets;
+  const std::string bytes(kEntries, 'x');
+  const int32_t code = 7;
+  const void *root[] = {nullptr}, *numbers[] = {nullptr, &code};
+  const void *strings[] = {nullptr, offsets.data(), bytes.data()}, *other_strings[] = {nullptr, other_offsets.data(), bytes.data()};
+  ArrowArray entries{kEntries, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, other_entries = entries;
+  other_entries.buffers = other_strings;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, other_column = column;
+  other_column.dictionary = &other_entries;
+  ArrowArray *children[] = {&column}, *other_children[] = {&other_column};
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr, free_array, nullptr}, other_row = row;
+  other_row.children = other_children;
+  LentStream stream{&schema, {&row, &row, &row, &row, &other_row, &row, &row, &row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  std::vector<bool> used;
+  for (size_t i = 0; i < stream.arrays.size(); ++i) {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    const auto batch = dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+    CHECK(batch && StringColumnView(Columns(*batch)[0]).Get(0) == "x");
+    used.push_back(Dictionary(Columns(*batch)[0]) != nullptr);
+  }
+  CHECK(used == (std::vector<bool>{false, false, true, true, false, false, false, true}));
+}
+
+// The reader keeps the batch that a dictionary came with. It lets go of it however the query ends.
+void KeptDictionariesAreReleased() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1, 3}, codes[] = {0, 1, 0}, bad_codes[] = {0, 1, 2};
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "abb"};
+  const void *numbers[] = {nullptr, codes}, *bad_numbers[] = {nullptr, bad_codes};
+  ArrowArray entries{2, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray column{3, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, bad_column = column;
+  bad_column.buffers = bad_numbers;
+  ArrowArray *children[] = {&column}, *bad_children[] = {&bad_column};
+  enum class End { Read, Limit, Damage, Cancel };
+  for (const auto end : {End::Read, End::Limit, End::Damage, End::Cancel}) {
+    std::array<std::atomic<int>, 3> released{};
+    std::array<ArrowArray, 3> batches;
+    for (size_t i = 0; i < batches.size(); ++i)
+      batches[i] = {3, 0, 0, 1, 1, root, end == End::Damage && i == 2 ? bad_children : children, nullptr,
+                    [](ArrowArray* a) { ++*static_cast<std::atomic<int>*>(a->private_data); a->release = nullptr; }, &released[i]};
+    LentStream stream{&schema, {&batches[0], &batches[1], &batches[2]}};
+    auto input = stream.Open();
+    const auto runtime = MakeTestRuntime({2, 1, 1 << 24});
+    {
+      Session session(runtime, 1 << 22);
+      if (end == End::Cancel) stream.at_end = [&] { session.Cancel(); };
+      const auto groups = session.FromSource(ImportStream(&input)).GroupBy({Col("key")}, {CountRows().Alias("n")});
+      std::optional<ErrorCode> failed;
+      try {
+        if (end == End::Limit) CHECK(groups.Limit(1).Collect().num_rows() == 1);
+        else CHECK(Values(groups.Sort({{"key"}}).Collect(), 1) == (std::vector<Cell>{int64_t{6}, int64_t{3}}));
+      } catch (const EngineError& error) { failed = error.code(); }
+      CHECK(failed == (end == End::Damage ? std::optional(ErrorCode::Invalid) : end == End::Cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+    }
+    runtime->Close();
+    CHECK(stream.next >= 1);
+    for (size_t i = 0; i < batches.size(); ++i) CHECK(released[i] == (i < stream.next ? 1 : 0));
+  }
 }
 
 // A query that hands all columns on leaves the check of a stream to its threads, each for the rows that it takes. Every
@@ -2360,7 +2462,7 @@ int main() {
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
-        RUN(ArrowGroupKeys()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
+        RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

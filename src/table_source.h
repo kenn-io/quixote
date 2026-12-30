@@ -29,12 +29,22 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
                                              std::shared_ptr<const OpenSource> open,
                                              std::shared_ptr<const SourceBounds> bounds = {});
 
-// The same positions as in the source after pruning. A dictionary can be reused while an earlier batch still has it.
 struct NestedColumns;
 class QueryBudget;
+// A text column of a source, by its position after pruning, and the dictionary that its last batch had.
 struct SourceKey {
+  // Where the application has the entries.
+  struct Entries {
+    const void *offsets = nullptr, *bytes = nullptr;
+    int64_t offset = 0, length = 0;
+    bool operator==(const Entries&) const = default;
+  };
   size_t column;
-  std::weak_ptr<const NestedColumns> dictionary{};
+  Entries entries{};
+  uint64_t rows = 0;  // That came with these entries while the query did not use them as a dictionary.
+  // Keeps the buffers of the first batch that had it. Otherwise the application could free them, and put other entries at
+  // the same addresses, before the next batch comes.
+  std::shared_ptr<const NestedColumns> dictionary{};
   bool offsets_checked = false;
 };
 struct SourceRead {

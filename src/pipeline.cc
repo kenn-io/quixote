@@ -2566,6 +2566,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       reading_ = more || error;
       if (std::exchange(came_in_vain_, false)) wake = true;
     }
+    // No batch comes after that.
+    if (error || source.ended) source_keys_.clear();
     if (error) std::rethrow_exception(error);
     if (wake) query.Wake();
     source.calls_ahead = ReadsAhead() && (query.OthersWork() || !limits.beside_others);

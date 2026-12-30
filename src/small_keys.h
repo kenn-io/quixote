@@ -48,6 +48,10 @@ struct SmallKeys {
   }
 };
 
+// Whether a table or list of so many numbers takes little of the memory that a query has left. One that only saves time is
+// not made otherwise: a query must not fail because of it, where the groups themselves would still fit.
+bool TakesLittle(const KernelScratch&, uint64_t numbers);
+
 // Finds the group of each row for keys that take few values, in the `ids` of the scratch. False if the keys take many,
 // or cannot be computed. The caller then looks up all rows. For the first row at each place this does so itself with
 // `look_up`, the same function, so every group is found and added in one way.

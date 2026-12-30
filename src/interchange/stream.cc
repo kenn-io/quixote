@@ -79,22 +79,16 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
   const auto* offsets = static_cast<const std::byte*>(entries.buffers[1]) + CheckedSize(entries.offset, width);
   const auto end_offset = StringOffset(offsets, entries.length, width);
   const auto* bytes = end_offset ? static_cast<const std::byte*>(entries.buffers[2]) : nullptr;
-  // Compare logical starts, including the slice of the dictionary. A weak pointer alone does not keep the
-  // buffers alive: once they go away, a producer can use the same addresses for entirely different values.
-  auto previous = key.dictionary.lock();
-  if (previous && previous->length == uint64_t(entries.length) &&
-      previous->columns.front().offsets.data() == offsets && previous->columns.front().values.data() == bytes) {
-    out.children = std::move(previous);
-  } else {
+  if (!key.dictionary) {
     Column values;
     values.offset_width = width;
     values.offsets = borrow(offsets, CheckedSize(entries.length + 1, width));
     if (bytes) values.values = borrow(bytes, end_offset);
-    out.children = NestedColumns::MakeDictionary(budget, target.type, entries.length, std::move(values));
-    key.dictionary = out.children;
+    key.dictionary = NestedColumns::MakeDictionary(budget, target.type, entries.length, std::move(values));
     key.offsets_checked = width == 8 ? MonotonicOffsets<int64_t>(offsets, entries.length)
                                      : MonotonicOffsets<int32_t>(offsets, entries.length);
   }
+  out.children = key.dictionary;
   const bool signed32 = indices.Type() == NANOARROW_TYPE_INT32;
   const bool unsigned32 = indices.Type() == NANOARROW_TYPE_UINT32;
   const bool direct = (signed32 || unsigned32) && !texts.has_validity();
@@ -158,12 +152,31 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
   return out;
 }
 
+// A dictionary that no batch uses any more. The application's release function for its batch must not run under a lock.
+using Dropped = std::vector<std::shared_ptr<const NestedColumns>>;
+
+// Whether the grouping should get the numbers of this batch and not its texts. A dictionary takes some work for each of its
+// entries: a look at the offsets, and a table in every context. Beside few rows that takes longer than their texts do.
+bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dropped& dropped) {
+  constexpr uint64_t kEntriesPerRow = 32;
+  if (entries.length <= 0 || entries.length > UINT32_MAX) return false;
+  if (entries.n_buffers != 3 || !entries.buffers) return true;  // ReadKey refuses it.
+  const SourceKey::Entries found{entries.buffers[1], entries.buffers[2], entries.offset, entries.length};
+  if (key.entries != found) {
+    if (key.dictionary) dropped.push_back(std::move(key.dictionary));
+    key = {.column = key.column, .entries = found};
+  }
+  if (key.dictionary) return true;
+  key.rows += static_cast<uint64_t>(rows);
+  return static_cast<uint64_t>(entries.length) / kEntriesPerRow <= key.rows;
+}
+
 // Read the other columns in the usual way. Even if there are none, ReadArray checks the record batch itself
 // and takes ownership of it. The key columns borrow from that same owner.
 std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& whole, Owned<ArrowArray>& part,
-                                const Schema& native, SourceRead& read, std::shared_ptr<void>& owner) {
+                                const Schema& native, SourceRead& read, std::shared_ptr<void>& owner, Dropped& dropped) {
   const auto all = whole.value;
-  if (!all.length || std::strcmp(schema.format, "+s") || all.n_children != schema.n_children || !all.children) return {};
+  if (all.length <= 0 || std::strcmp(schema.format, "+s") || all.n_children != schema.n_children || !all.children) return {};
   std::vector<SourceKey*> keys;
   for (auto& key : read.keys) {
     const auto* dictionary = schema.children[key.column]->dictionary;
@@ -171,7 +184,7 @@ std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& wh
     const std::string_view format = dictionary->format;
     if (format != "u" && format != "U" && format != "z" && format != "Z") continue;
     const auto* column = all.children[key.column];
-    if (!column || !column->dictionary || column->dictionary->length <= 0 || column->dictionary->length > UINT32_MAX) continue;
+    if (!column || !column->dictionary || !UsesDictionary(key, *column->dictionary, all.length, dropped)) continue;
     if (keys.empty()) keys.resize(native.fields.size());
     keys[key.column] = &key;
   }
@@ -232,6 +245,7 @@ class ImportedStream final : public BatchSource, public QueryReads {
     Detached detached;
     Owned<ArrowArray> next, part, other;
     std::shared_ptr<void> owner;
+    Dropped dropped;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -265,7 +279,7 @@ class ImportedStream final : public BatchSource, public QueryReads {
       }
       auto& array = columns_ ? part : next;
       if (read && !read->keys.empty())
-        if (auto batch = ReadGroups(part_schema, array, other, schema_, *read, owner)) return batch;
+        if (auto batch = ReadGroups(part_schema, array, other, schema_, *read, owner, dropped)) return batch;
       return ReadArray(&part_schema, &array.value, &owner, !read || !read->reader_checks);
     } catch (...) {
       error_ = std::current_exception();
