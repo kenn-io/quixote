@@ -19,6 +19,7 @@
 #include "grouping.h"
 #include "group_choice.h"
 #include "distinct_group.h"
+#include "distinct_steps.h"
 #include "radix_group.h"
 #include "spill.h"
 #include "state_lock.h"
@@ -6906,6 +6907,20 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
   }
 }
 
+void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input) {
+  for (size_t at = plans.size(); at-- > 0;) {
+    const auto steps = DistinctInTwoSteps(*plans[at], input);
+    if (steps.empty()) continue;
+    plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
+    plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), steps.begin(), steps.end());
+    for (size_t p = at; p-- > 0;) {
+      auto above = std::make_shared<BoundPlan>(*plans[p]);
+      above->upstream = plans[p + 1];
+      plans[p] = above;
+    }
+  }
+}
+
 // Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
 // computes such a column. An unnest makes several rows of one, in the order of the elements.
 bool KeepsRows(const BoundPlan& plan) {
@@ -6923,6 +6938,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   LimitBeforeSelect(plans, input->schema);
   for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
   for (size_t at = plans.size(); at-- > 0;) ExtremesBeforeSelect(plans, input->schema, at);
+  if (spill_enabled) SplitDistinctCounts(plans, *input);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An
@@ -7222,6 +7238,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   if (!plan->upstream) {
     std::vector plans{std::move(plan)};
     ExtremesBeforeSelect(plans, input->schema, 0);
+    if (spill_enabled) SplitDistinctCounts(plans, *input);
     plan = std::move(plans.front());
   }
   // A single stage sizes the memory reservation of its query. A round has none of its own.

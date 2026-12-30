@@ -560,9 +560,8 @@ struct BoundPlan {
   enum class Distinct { None, Rows };
   Distinct distinct = Distinct::None;
   std::vector<std::shared_ptr<const BoundExpr>> keys;
-  // The last key only divides the groups of the others. The stage above puts the parts of their aggregates together, so it can
-  // go if nobody reads it.
-  bool last_key_divides = false;
+  // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
+  bool many_groups = false;
   TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;

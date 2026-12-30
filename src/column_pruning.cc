@@ -9,7 +9,6 @@
 #include "timeseries/window_join.h"
 #include <algorithm>
 #include <cstdint>
-#include <ranges>
 #include <set>
 #include <unordered_map>
 
@@ -163,11 +162,9 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
     }
     case StageKind::Aggregate: {
       const size_t nkeys = stage.keys.size();
+      for (size_t k = 0; k < nkeys; ++k) kept[k] = 1;
       CollectRefs(stage.predicates, in);
-      for (size_t k = 0; k < nkeys; ++k) {
-        if (!kept[k]) kept[k] = !stage.last_key_divides || k + 1 < nkeys;
-        if (kept[k]) VisitColumnRefs(*stage.keys[k], [&](size_t c) { in[c] = 1; });
-      }
+      CollectRefs(stage.keys, in);
       for (size_t j = 0; j < stage.values.size(); ++j)
         if (kept[nkeys + j]) VisitColumnRefs(*stage.values[j], [&](size_t c) { in[c] = 1; });
       break;
@@ -596,33 +593,15 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     actual_out = wanted_out;
     auto out = std::make_shared<BoundPlan>();
     out->schema.metadata = stage.schema.metadata;
-    // If the key that divides the groups below is gone, each group has one row here, which is its own sum, least and greatest.
-    const bool one_row = stage.upstream && stage.upstream->last_key_divides && !pruned_upstream->last_key_divides &&
-        stage.predicates.empty() && stage.keys.size() + 1 == stage.upstream->keys.size() &&
-        std::ranges::all_of(stage.keys, [&](const auto& key) { return key->op == Op::Column && key->column < stage.keys.size(); });
     out->upstream = std::move(pruned_upstream);
-    const auto passes = [&](size_t j) {
-      const auto& value = *stage.values[j];
-      return !actual_out[stage.keys.size() + j] ||
-          ((value.op == Op::Sum || value.op == Op::Min || value.op == Op::Max) && value.left->op == Op::Column && value.left->type == value.type);
-    };
-    if (one_row && std::ranges::all_of(std::views::iota(size_t{0}, stage.values.size()), passes)) {
-      for (size_t i = 0; i < stage.schema.fields.size(); ++i) {
-        if (!actual_out[i]) continue;
-        out->values.push_back(remap(i < stage.keys.size() ? stage.keys[i] : stage.values[i - stage.keys.size()]->left));
-        out->schema.fields.push_back(stage.schema.fields[i]);
-      }
-      return out;
-    }
     out->aggregate = true;
+    out->many_groups = stage.many_groups;
     out->distinct = stage.distinct;
     out->predicates.reserve(stage.predicates.size());
     for (const auto& p : stage.predicates) out->predicates.push_back(remap(p));
     const size_t nkeys = stage.keys.size();
     out->keys.reserve(nkeys);
-    out->last_key_divides = stage.last_key_divides && actual_out[nkeys - 1];
     for (size_t k = 0; k < nkeys; ++k) {
-      if (!actual_out[k]) continue;
       out->keys.push_back(remap(stage.keys[k]));
       out->schema.fields.push_back(stage.schema.fields[k]);
     }

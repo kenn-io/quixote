@@ -3,6 +3,7 @@
 // Nobody knows them for a table in memory. So the same rows go both ways, and have to give the same.
 #include "parquet_answers.h"
 #include "check.h"
+#include "filter_pushdown.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 
@@ -15,99 +16,129 @@ struct Folder {
   const std::filesystem::path path = MakeTestDirectory("quixote-distinct-counts");
 };
 
-// 30,000 rows. 10,000 keys `many`, or 3 keys `few`. Some of the others are NULL.
+// 300 rows. The keys `k` have one to nine rows each, in any order, and one key is NULL. Each has up to five different `x`, some
+// of them in several rows, with other values beside them. `lot` is a key in order, and there is only one `one`.
 const std::string kRows =
-    "SELECT range * 7 % 10000 AS many, range % 3 AS few, (range * 7 % 10000)::VARCHAR AS text, CASE WHEN range % 5 > 0 THEN range % 4 END AS x, "
-    "CASE WHEN range % 7 > 0 THEN range % 100 END::SMALLINT AS a, range::BIGINT * 1000003 AS wide, range::DOUBLE / 4 AS d, "
-    "(range % 90)::DECIMAL(9, 2) AS price, (range - 15000)::INTEGER AS i FROM range(30000)";
+    "SELECT CASE WHEN r % 31 <> 4 THEN r * r % 97 END AS k, r // 3 AS lot, 1 AS one, CASE WHEN r % 7 > 0 THEN r * r % 5 + r // 200 END AS x, "
+    "CASE WHEN r % 5 > 0 THEN r % 100 - 50 END::SMALLINT AS a, (r * 7000000 - 1000000000)::INTEGER AS i, r * 1000003 AS wide, "
+    "(r % 90 - 30)::DECIMAL(9, 2) AS price, CASE WHEN r % 3 > 0 THEN 'text ' || (r % 11) END AS s, r::DOUBLE / 4 AS d, r % 2 = 0 AS b "
+    "FROM (SELECT range AS r FROM range(300)) q";
 
 class Tables {
  public:
-  Tables(const Folder& folder, bool disk) : session_(MakeTestRuntime({2, 1, 256 << 20, disk ? folder.path : std::filesystem::path()}), 64 << 20) {
+  Tables(const Folder& folder, bool disk) : session_(MakeTestRuntime({2, 1, 64 << 20, disk ? folder.path : std::filesystem::path()}), 32 << 20) {
     const auto rows = Make(kRows);
     const auto path = (folder.path / "rows.parquet").string();
-    if (!std::filesystem::exists(path)) WriteParquet(session_.FromTable(rows), path, {.row_group_rows = 5000, .page_rows = 1000});
+    if (!std::filesystem::exists(path)) WriteParquet(session_.FromTable(rows), path, {.row_group_rows = 30, .page_rows = 30});
     session_.RegisterQuery("file", ScanParquet(session_, path));
     session_.RegisterTable("memory", rows);
   }
 
-  // Whether the rows of the file are grouped twice. They have to give what those in memory give.
+  // Whether the rows of the file are grouped twice. They have to give what those in memory give, and more than one row.
   bool TwoSteps(const std::string& sql) {
-    const auto from_file = session_.Sql(With(sql, "file")).Collect({.profile = true}), from_memory = session_.Sql(With(sql, "memory")).Collect({.profile = true});
+    const auto from_file = Run(sql, "file"), from_memory = Run(sql, "memory");
     CHECK(from_file.schema().fields == from_memory.schema().fields);
     CHECK(Exact(from_file) == Exact(from_memory));
-    CHECK(Groupings(from_memory) == 1);
-    return Groupings(from_file) == 2;
+    CHECK(from_file.num_rows() > 0 && Groupings(from_memory) == 1);
+    const bool two = Groupings(from_file) == 2;
+    CHECK((session_.Sql(With(sql, "file")).Explain().find("group in two steps [") != std::string::npos) == two);
+    return two;
+  }
+
+  // How many rows all groupings read together.
+  uint64_t RowsGrouped(const std::string& sql) {
+    const auto from_file = Run(sql, "file");
+    CHECK(Exact(from_file) == Exact(Run(sql, "memory")));
+    const auto profile = *from_file.profile();
+    uint64_t rows = 0;
+    for (const auto& step : profile.operators) if (step.name == "GroupBy") rows += step.rows_in;
+    return rows;
   }
 
  private:
-  static int64_t Groupings(const Table& table) {
-    const auto profile = *table.profile();
-    return std::ranges::count(profile.operators, "GroupBy", &OperatorProfile::name);
-  }
+  Table Run(const std::string& sql, const std::string& table) { return session_.Sql(With(sql, table)).Collect({.profile = true}); }
+  static int64_t Groupings(const Table& table) { return std::ranges::count(table.profile()->operators, "GroupBy", &OperatorProfile::name); }
   Session session_;
 };
 
 void ManyKeysTakeTwoSteps(const Folder& folder) {
   Tables tables(folder, true);
-  CHECK(tables.TwoSteps("SELECT many, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY many ORDER BY many"));
-  CHECK(tables.TwoSteps("SELECT many, avg(a) AS aa, count(DISTINCT x) AS xs, sum(i) AS si, count(a) AS ca, min(d) AS lo, max(price) AS hi, sum(price) AS sp, avg(i) AS ai "
-                        "FROM {} GROUP BY many ORDER BY many"));
-  CHECK(tables.TwoSteps("SELECT many, count(DISTINCT x + 1) FILTER (WHERE a > 3) AS xs, sum(a) FILTER (WHERE x = 1) AS sa FROM {} GROUP BY many ORDER BY many"));
-  CHECK(tables.TwoSteps("SELECT many, count(DISTINCT text) AS xs, count(*) AS n FROM {} GROUP BY many ORDER BY many"));
-  CHECK(tables.TwoSteps("SELECT many, count(DISTINCT x) AS xs, max(text) AS t FROM {} WHERE few < 2 GROUP BY many HAVING count(DISTINCT x) > 1 ORDER BY t DESC LIMIT 7"));
+  const auto two_steps = [&](const std::string& values, const std::string& rest = "GROUP BY k") {
+    return tables.TwoSteps("SELECT k, " + values + " FROM {} " + rest + " ORDER BY k");
+  };
+  CHECK(two_steps("count(DISTINCT x) AS xs, count(*) AS n"));
+  CHECK(two_steps("sum(a) AS sa, avg(a) AS aa, count(DISTINCT x) AS xs, count(a) AS ca, count(x) AS cx, avg(i) AS ai, sum(i) AS si"));
+  CHECK(two_steps("min(a) AS la, max(a) AS ha, min(s) AS ls, max(s) AS hs, min(price) AS lp, max(b) AS hb, sum(price) AS sp, count(DISTINCT s) AS ss"));
+  CHECK(two_steps("sum(a) AS sa, count(DISTINCT k) AS ks, sum(a) AS again, count(DISTINCT k) + sum(a) AS both, max(k) AS hk"));
+  CHECK(two_steps("count(DISTINCT a + 1) FILTER (WHERE x > 1) AS xs, sum(a) FILTER (WHERE x = 1) AS sa, count(*) FILTER (WHERE b) AS n"));
+  CHECK(two_steps("count(DISTINCT [x, a]) AS xs, count(*) AS n") && two_steps("count(DISTINCT d) AS ds, count(d) AS n"));
+  CHECK(two_steps("count(DISTINCT x) AS xs, sum(a) AS sa", "WHERE b GROUP BY k HAVING count(DISTINCT x) > 1 AND count(*) > 2"));
+  CHECK(tables.TwoSteps("SELECT xs, n FROM (SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k) q ORDER BY n DESC, xs, k LIMIT 7"));
 }
 
-// No part of a sum may leave 64 bits. That depends on the values, by their types and literals, and on the rows of the file.
-void SumsHaveToFit(const Folder& folder) {
+// No part of a sum may leave 64 bits, and one for an average has to be exact as a DOUBLE. That depends on the values, by their
+// types and literals, and on the number of rows.
+void SumsHaveToBeExact(const Folder& folder) {
   Tables tables(folder, true);
   const auto two_steps = [&](const std::string& sum, const std::string& join = "") {
-    return tables.TwoSteps("SELECT many, count(DISTINCT x) AS xs, " + sum + " AS s FROM {}" + join + " GROUP BY many ORDER BY many");
+    return tables.TwoSteps("SELECT k, count(DISTINCT x) AS xs, " + sum + " AS s FROM {}" + join + " GROUP BY k ORDER BY k");
   };
   // Whole numbers in a query are BIGINT, but these are small.
-  CHECK(two_steps("sum(CASE WHEN a > 50 THEN 1 ELSE 0 END)") && two_steps("avg(CASE WHEN x = 1 THEN i ELSE -1 END)") && two_steps("sum(i * 1000)"));
-  CHECK(two_steps("sum(CASE WHEN x = 2 THEN 100000000000000 ELSE 0 END)") && !two_steps("sum(CASE WHEN x = 2 THEN 200000000000000 ELSE 0 END)"));
-  CHECK(!two_steps("sum(wide)") && !two_steps("avg(wide)") && !two_steps("sum(CASE WHEN a > 50 THEN wide ELSE 0 END)"));
-  // Nobody knows how many rows a join makes.
-  const std::string join = " JOIN (SELECT range % 3 AS third FROM range(6)) AS j ON few = third";
-  CHECK(two_steps("sum(a)", join) && two_steps("sum(CASE WHEN a > 50 THEN 1 ELSE 0 END)", join) && !two_steps("sum(i)", join) && !two_steps("avg(i)", join));
+  CHECK(two_steps("sum(CASE WHEN a > 0 THEN 1 ELSE 0 END)") && two_steps("avg(CASE WHEN x = 1 THEN i ELSE -1 END)") && two_steps("sum(i * 1000)"));
+  // 300 of them are less than 2^62 or 2^53, or more.
+  CHECK(two_steps("sum(CASE WHEN b THEN 15000000000000000 ELSE a END)") && !two_steps("sum(CASE WHEN b THEN 16000000000000000 ELSE a END)"));
+  CHECK(two_steps("avg(CASE WHEN b THEN 30000000000000 ELSE a END)") && !two_steps("avg(CASE WHEN b THEN 31000000000000 ELSE a END)"));
+  CHECK(!two_steps("sum(wide)") && !two_steps("avg(wide)") && !two_steps("sum(CASE WHEN b THEN wide ELSE 0 END)"));
+  // Nobody knows how many rows a join or a list makes.
+  for (const std::string more : {" JOIN (SELECT range % 2 AS one FROM range(4)) AS j USING (one)", ", unnest([a, i]) AS u(e)"})
+    CHECK(two_steps("sum(a)", more) && two_steps("sum(CASE WHEN a > 0 THEN 1 ELSE 0 END)", more) && !two_steps("sum(i)", more) && !two_steps("avg(a)", more));
 }
 
-// A set is faster for few keys. The others are not planned in two steps, or nobody knows how many keys there are.
+// A set is faster for few keys. The others could give something else in two steps, or nobody knows how many keys there are.
 void AllElseTakesOne(const Folder& folder) {
   Tables tables(folder, true);
-  for (const std::string sql : {"SELECT few, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY few ORDER BY few",
-                                "SELECT text, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY text ORDER BY text",
-                                "SELECT many + 1 AS k, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY many + 1 ORDER BY k",
-                                "SELECT many, few, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY many, few ORDER BY many, few",
-                                "SELECT many, count(DISTINCT x) AS xs, count(DISTINCT a) AS different, count(*) AS n FROM {} GROUP BY many ORDER BY many",
-                                // The order of the rows decides about the last digits.
-                                "SELECT many, count(DISTINCT x) AS xs, sum(d) AS s FROM {} GROUP BY many ORDER BY many",
-                                "SELECT many, count(DISTINCT x) AS xs, avg(d) AS s FROM {} GROUP BY many ORDER BY many",
-                                "SELECT many, count(DISTINCT x) AS xs, bit_xor(a) AS b FROM {} GROUP BY many ORDER BY many",
-                                "SELECT count(DISTINCT x) AS xs, count(*) AS n FROM {}"})
+  for (const std::string sql : {"SELECT one, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY one",
+                                "SELECT s, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY s ORDER BY s",
+                                "SELECT k + 1 AS k1, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k + 1 ORDER BY k1",
+                                "SELECT k, one, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k, one ORDER BY k",
+                                "SELECT count(DISTINCT x) AS xs, count(*) AS n FROM {}",
+                                "SELECT k, count(DISTINCT x) AS xs, count(DISTINCT a) AS different FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, bit_xor(a) AS v FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, sum(d) AS v FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, avg(d) AS v FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, avg(price) AS v FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, min(d) AS v FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, max([a])[1] AS v FROM {} GROUP BY k ORDER BY k"})
     CHECK(!tables.TwoSteps(sql));
   // The statistics can be wrong, and then the pairs of the first step take more memory than the sets.
-  CHECK(!Tables(folder, false).TwoSteps("SELECT many, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY many ORDER BY many"));
+  CHECK(!Tables(folder, false).TwoSteps("SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k ORDER BY k"));
 }
 
-// If nobody reads the distinct count, nothing is computed for its argument, and there is one grouping again.
-void AnUnreadCountCostsNothing(const Folder& folder) {
+// What the plan does with the grouping comes first: a count that nobody reads is not there, a condition above reaches the rows of
+// the file, and a number that does not fit is no error in a row that this condition drops.
+void ThePlanSeesOneGrouping(const Folder& folder) {
   Tables tables(folder, true);
-  const std::string groups = " FROM (SELECT many, count(DISTINCT x + 9223372036854775807) AS xs, count(*) AS n, avg(a) AS aa FROM {} GROUP BY many) q ORDER BY many";
-  CHECK(!tables.TwoSteps("SELECT many, n, aa" + groups) && !tables.TwoSteps("SELECT many" + groups));
-  bool fails = false;
-  try { tables.TwoSteps("SELECT many, xs" + groups); } catch (const EngineError&) { fails = true; }
-  CHECK(fails);
+  const auto groups = [](const std::string& values) { return "(SELECT lot, " + values + " FROM {} GROUP BY lot) AS q"; };
+  CHECK(tables.RowsGrouped("SELECT lot, n FROM " + groups("count(DISTINCT x) AS xs, count(*) AS n") + " ORDER BY lot") == 300);
+  CHECK(tables.TwoSteps("SELECT lot, xs FROM " + groups("count(DISTINCT x) AS xs, count(*) AS n") + " ORDER BY lot"));
+  for (const std::string value : {"count(*)", "count(a)", "sum(price)", "sum(i)", "avg(i)", "max(s)"}) {
+    const auto all = "SELECT * FROM " + groups("count(DISTINCT wide) AS xs, " + value + " AS v");
+    // Three rows of the file have this key, and three groups come from the first step.
+    CHECK(tables.RowsGrouped(all + " WHERE lot = 20") == 6);
+    CHECK(tables.RowsGrouped("SELECT * FROM (" + all + " UNION ALL " + all + ") AS u WHERE lot = 20") <= 12);
+  }
+  for (const std::string values : {"count(DISTINCT x + 9223372036854775807) AS xs, sum(price) AS v", "count(DISTINCT x) AS xs, max(x + 9223372036854775807) AS v"})
+    CHECK(tables.RowsGrouped("SELECT * FROM " + groups(values) + " WHERE lot = 200") == 0);
 }
 }  // namespace
 
 int main() try {
+  detail::RowsWorthFiltering() = 1;
   const Folder folder;
   ManyKeysTakeTwoSteps(folder);
-  SumsHaveToFit(folder);
+  SumsHaveToBeExact(folder);
   AllElseTakesOne(folder);
-  AnUnreadCountCostsNothing(folder);
+  ThePlanSeesOneGrouping(folder);
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());
   return 1;
