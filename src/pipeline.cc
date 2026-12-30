@@ -2544,6 +2544,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       quick = (std::chrono::steady_clock::now() - began).count() < limits.quick_call && ReleaseScope::Empty();
       next.front().bytes = BatchBytes(*next.front().batch, source.last_buffers);
     }
+    const bool last = error || !next.front().batch;
     bool more = false, wake = false;
     {
       StateLock lock(*this);
@@ -2566,8 +2567,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       reading_ = more || error;
       if (std::exchange(came_in_vain_, false)) wake = true;
     }
-    // No batch comes after that.
-    if (error || source.ended) source_keys_.clear();
+    // No other call comes then. After a batch, another thread can be in the next one already.
+    if (last) source_keys_.clear();
     if (error) std::rethrow_exception(error);
     if (wake) query.Wake();
     source.calls_ahead = ReadsAhead() && (query.OthersWork() || !limits.beside_others);
