@@ -763,9 +763,9 @@ Keys, times and nulls follow the rules of `asof_join`, but the right input has t
 into memory. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
-For windows with many rows, sort the left rows by time first:
-`news.sort("ts").window_join(...)`. In any other order, or with missing times between
-the others, such a join can take more than a hundred times as long.
+The left rows can be in any order. If they are many, it is quicker to sort them by time
+first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
+right rows again for each batch of left rows.
 
 ### Missing rows of a series
 
