@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include "window_join.h"
-#include <numeric>
 #include "../vendor/arrow/bit_util.h"
 #include "../window_frame.h"
 #include "series_probe.h"
@@ -127,27 +126,39 @@ class WindowJoin final : public SeriesProbe {
     const auto place = [](const RangeFunctions::Stretch& s) { return std::pair{s.rows.begin, s.first}; };
     if (!std::ranges::is_sorted(stretches, {}, place)) std::ranges::sort(stretches, {}, place);
   }
-  // A function steps through all rows that only one of two neighboring ranges has. If the left rows are not in the order
-  // of time, or some have no time, that can be most rows of the series for each of them. Then this puts the ranges of
-  // each stretch in order, empty ones first, and `places` says where each left row has its result.
-  void OrderRanges(std::pmr::vector<RowRange>& ranges, std::span<const RangeFunctions::Stretch> stretches,
+  // A function steps through all rows that only one of two neighboring ranges of a series has. If the left rows are not in
+  // the order of time, or some have no time, that can be most rows of the series for each of them. Then this puts the
+  // ranges of each series together and in order, empty ones first, and `places` says where each left row has its result.
+  void OrderRanges(std::pmr::vector<RowRange>& ranges, std::pmr::vector<RangeFunctions::Stretch>& stretches,
                    std::pmr::vector<uint32_t>& places) const {
+    // The stretches of a series stand side by side.
+    const auto begins = [&](size_t s) { return !s || stretches[s - 1].rows.begin != stretches[s].rows.begin; };
+    const auto for_neighbors = [&](auto visit) {
+      for (size_t s = 0; s < stretches.size(); ++s) {
+        const auto [first, count, rows] = stretches[s];
+        if (!begins(s)) visit(ranges[stretches[s - 1].first + stretches[s - 1].count - 1], ranges[first]);
+        for (size_t i = first + 1; i < first + count; ++i) visit(ranges[i - 1], ranges[i]);
+      }
+    };
     bool back = false;
-    for (const auto& stretch : stretches)
-      for (size_t i = stretch.first + 1; i < stretch.first + stretch.count; ++i)
-        back |= (ranges[i].begin < ranges[i - 1].begin) | (ranges[i].end < ranges[i - 1].end);
+    for_neighbors([&](const RowRange& a, const RowRange& b) { back |= (b.begin < a.begin) | (b.end < a.end); });
     if (!back) return;  // Each end moves over the rows of a series once.
     const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
     uint64_t steps = 0, rows = ranges.size();
-    for (const auto& stretch : stretches) {
-      rows += stretch.rows.end - stretch.rows.begin;
-      for (size_t i = stretch.first + 1; i < stretch.first + stretch.count; ++i)
-        steps += distance(ranges[i - 1].begin, ranges[i].begin) + distance(ranges[i - 1].end, ranges[i].end);
-    }
+    for_neighbors([&](const RowRange& a, const RowRange& b) { steps += distance(a.begin, b.begin) + distance(a.end, b.end); });
+    for (size_t s = 0; s < stretches.size(); ++s)
+      if (begins(s)) rows += stretches[s].rows.end - stretches[s].rows.begin;
     if (steps <= 4 * rows) return;
-    std::pmr::vector<uint32_t> order(ranges.size(), resource_.get());
-    std::iota(order.begin(), order.end(), 0U);
-    for (const auto& stretch : stretches) {
+    std::pmr::vector<uint32_t> order(resource_.get());
+    order.reserve(ranges.size());
+    std::pmr::vector<RangeFunctions::Stretch> together(resource_.get());
+    for (size_t s = 0; s < stretches.size(); ++s) {
+      const auto [first, count, rows] = stretches[s];
+      if (begins(s)) together.push_back({order.size(), 0, rows});
+      for (size_t i = first; i < first + count; ++i) order.push_back(static_cast<uint32_t>(i));
+      together.back().count += count;
+    }
+    for (const auto& stretch : together) {
       const auto first = order.begin() + static_cast<std::ptrdiff_t>(stretch.first);
       std::ranges::sort(first, first + static_cast<std::ptrdiff_t>(stretch.count), {}, [&](uint32_t i) {
         const auto [begin, end] = ranges[i];
@@ -161,6 +172,7 @@ class WindowJoin final : public SeriesProbe {
       places[order[i]] = static_cast<uint32_t>(i);
     }
     ranges.swap(ordered);
+    stretches.swap(together);
   }
 
   // The first position after `time`, or the first one at it if `at` is set.
