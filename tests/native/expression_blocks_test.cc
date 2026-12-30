@@ -671,6 +671,55 @@ void Ranges() {
   rows.Check(cases);
 }
 
+// A time is stored as a number of ticks since 1970. As a BIGINT and in another zone it is the same number, and in another unit it
+// is not. The rule for a row is the conversion of a single number, which the loop for single rows uses.
+void Moments() {
+  std::mt19937_64 random(8);
+  const std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, -300, -1, 0, 1, 299, INT64_MAX - 1, INT64_MAX};
+  std::vector<Type> types{Type::Int64};
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+    for (const auto* zone : {"", "America/New_York"}) types.push_back(Type::Timestamp(unit, zone));
+  // None, one, and the numbers of rows around the end of a block.
+  for (const size_t count : {0, 1, 255, 256, 257, 1300})
+    for (const auto& type : types) {
+      const bool moment = type.id() == TypeId::Timestamp;
+      // Our files take no seconds that large, and no zone but UTC.
+      if (kFromParquet && (!count || (moment && (type.unit() == TimeUnit::Second || !type.timezone().empty())))) continue;
+      Rows rows(count);
+      rows.Add("x", type, [&](size_t r) { return N(r % 2 && r < 1200 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random()))); });
+      rows.Add("y", type, [&](size_t r) { return N(edges[r / 20 % edges.size()]); });
+      rows.Hide("n", "x", [](size_t r) { return r % 5 == 3; });
+      std::vector<Case> cases;
+      for (const auto& to : types) {
+        const bool same = type == Type::Int64 || to == Type::Int64 || type.unit() == to.unit();
+        for (const std::string column : {"x", "n"}) {
+          const Rule value = [=, &rows](size_t r) {
+            const auto from = rows.At(column, r);
+            Int128 number = 0;
+            if (!from.kind) return null;
+            const bool fits = detail::ConvertNumeric(from.number, type, to, number);
+            if (same && (!fits || number != from.number)) throw std::runtime_error("a conversion that keeps the number has changed it");
+            return fits ? N(number) : fails;
+          };
+          const std::string error = same ? "" : "cast overflow";
+          cases.push_back({Col(column).Cast(to), value, error});
+          cases.push_back({Col(column).TryCast(to), [value](size_t r) { return NullIfFails(value(r)); }});
+        }
+      }
+      // What a length of time taken from a moment is made of, and the time between two moments.
+      const auto ticks = [](const char* column) { return Col(column).Cast(Type::Int64); };
+      const auto minus = [&](const char* column, const std::function<Int128(size_t)>& by) {
+        return [&rows, column, by](size_t r) { const auto v = rows.At(column, r); return v.kind ? Range(Type::Int64).Fits(v.number - by(r)) : null; };
+      };
+      const auto other = [&](size_t r) { return rows.At("y", r).number; };
+      for (const char* column : {"x", "n"}) {
+        cases.push_back({ticks(column).Subtract(Lit(int64_t{300})).Cast(type), minus(column, [](size_t) { return 300; }), "integer overflow: a result of -"});
+        cases.push_back({ticks(column).Subtract(ticks("y")), minus(column, other), "integer overflow: a result of -"});
+      }
+      rows.Check(cases);
+    }
+}
+
 // Days between dates, and dates plus days.
 void DaysBetween() {
   constexpr size_t count = 1100;
@@ -1116,7 +1165,7 @@ int main(int argc, char** argv) {
   using namespace blocks;
   const std::pair<const char*, void (*)()> parts[]{
       {"Integers", Integers}, {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
-      {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
+      {"Moments", Moments}, {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
       {"LongLists", LongLists}};
   int failed = 0;
   for (const auto& [name, test] : parts) {

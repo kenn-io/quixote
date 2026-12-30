@@ -1046,6 +1046,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                 RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
+  // Whether this context should go on with its own table although there are many groups. All groups so far would have to move
+  // to the partitions, which takes longer than to merge the tables at the end, and only the rows that still come gain from
+  // it. After half of the input they are too few. And before that, a table of moderate size is as good if it makes
+  // one group of several rows: the keys of real data often come in clusters, and then each context meets others.
+  // `expected` is how many groups the table will have if the rest of the input is like the rows so far. Keys in random order
+  // give fewer. The tables may take a quarter of the free memory for them. If more rows came than were expected, nobody
+  // knows how many will. Call it with the lock.
+  bool TablePays(size_t index) const {
+    if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
+    uint64_t read = 0;  // By all contexts, since the last ones that read can take more than their share.
+    for (const auto& context : groups_) read += context.input_rows;
+    if (read > input_rows_) return false;
+    const auto groups = static_cast<double>(groups_[index].state->size()), rows = static_cast<double>(groups_[index].input_rows);
+    const double expected = groups * static_cast<double>(input_rows_) / static_cast<double>(read);
+    if (expected > 2 * groups && (rows < 2.5 * groups || expected > static_cast<double>(RadixGroupState::kActivateGroups))) return false;
+    return (expected - groups) * static_cast<double>(groups_.size() * GroupRowBytes()) <= static_cast<double>(GroupHeadroom()) / 4;
+  }
+
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
   // wait for a context to reach its limit. Call it without the lock: it hashes the groups.
   bool CountGroups(std::size_t index, uint64_t rows) {
@@ -1757,7 +1775,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+            (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablePays(index) &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
