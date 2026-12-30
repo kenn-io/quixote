@@ -332,7 +332,7 @@ bool RangeSearch::Sort(uint32_t place, uint32_t count, const QueryState& query) 
   const auto low = static_cast<uint64_t>(*least), span = static_cast<uint64_t>(*most) - low;
   // One byte at a time, from the lowest, as far as the times differ.
   bool there = true;
-  for (int shift = 0; shift < std::bit_width(span) && !Stops(query); shift += 8) {
+  for (int shift = 0; shift < static_cast<int>(std::bit_width(span)) && !Stops(query); shift += 8) {
     std::array<uint32_t, 256> begins{};
     const auto digit = [&](int64_t time) { return ((static_cast<uint64_t>(time) - low) >> shift) & 255; };
     for (uint32_t i = 0; i < count; ++i) ++begins[digit(times[i])];

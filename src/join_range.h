@@ -167,7 +167,7 @@ class RangeSearch {
  private:
   static constexpr uint32_t kPlaced = uint32_t{1} << 31, kLongSort = kPlaced - 1, kWorking = kPlaced - 2, kExact = kPlaced;
   // How many tests a sort of so many rows is worth.
-  static uint64_t SortCost(uint32_t rows) noexcept { return uint64_t{rows} * std::max(1, std::bit_width(rows) / 4); }
+  static uint64_t SortCost(uint32_t rows) noexcept { return uint64_t{rows} * std::max(1, static_cast<int>(std::bit_width(rows)) / 4); }
 
   std::atomic_ref<uint32_t> State(uint32_t head) const noexcept { return std::atomic_ref<uint32_t>(state_[head]); }
   bool IsAbsent(uint32_t row) const noexcept { return has_absent_ && (absent_[row / 64] >> (row % 64) & 1); }
