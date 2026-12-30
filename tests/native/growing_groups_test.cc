@@ -19,6 +19,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "distinct_group.h"
 #include "grouping.h"
 #include "growth_room.h"
 #include "pipeline.h"
@@ -183,6 +184,46 @@ void TablesAskForEnough() {
     }
 }
 
+// The same for the sets of distinct aggregates: a number, a number in each group, one that can be missing, and a text.
+void SetsAskForEnough() {
+  struct Case { std::vector<Type> types; bool missing; };
+  for (const auto& [types, missing] : std::vector<Case>{{{Type::Int64}, false}, {{Type::Int64, Type::Int64}, false}, {{Type::Int64, Type::Int64}, true}, {{Type::Utf8}, false},
+                                                         {{Type::Utf8, Type::Int64}, false}})
+    for (const bool tight : {false, true}) {
+      Measured memory;
+      DistinctTable set(&memory, types, types.size() - 1);
+      size_t tuples = 0;
+      for (size_t step = 0; tuples < 100'000; ++step) {
+        const size_t rows = step % 3 ? 256 : 1500;
+        std::vector<int64_t> keys;
+        std::vector<uint8_t> valid;
+        std::vector<uint32_t> hashes;
+        std::vector<std::string> texts;
+        size_t text_bytes = 0;
+        for (size_t i = 0; i < rows; ++i) text_bytes += texts.emplace_back(tuples % 7000 == 77 ? 30'000 : tuples % 30, 'x').append(std::to_string(tuples + i)).size();
+        const uint64_t asked = set.GrowthBytes(rows, tight) + text_bytes, before = memory.live();
+        memory.Mark();
+        if (tight) set.ReserveMore(rows);
+        for (size_t i = 0; i < rows; ++i) {
+          for (size_t c = 0; c < types.size(); ++c) {
+            const bool text = types[c] == Type::Utf8;
+            keys.push_back(text ? set.InternKey(texts[i]) : c + 1 == types.size() ? int64_t(tuples + i) : int64_t((tuples + i) % 100));
+            // The first missing key comes when the set is large.
+            valid.push_back(!(missing && !c && tuples + i > 50'000 && i % 3 == 0));
+          }
+          hashes.push_back(static_cast<uint32_t>((tuples + i) * 0x9e3779b97f4a7c15 >> 32));
+        }
+        set.InsertBatch(keys, valid, hashes);
+        // The first rows make the lookup.
+        if (const auto took = memory.most() - before; step && took > asked + (16 << 10) + before / 256)
+          throw std::runtime_error("a set of " + std::to_string(types.size()) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
+                                   std::to_string(before) + ", and took " + std::to_string(took));
+        tuples += rows;
+      }
+      CHECK(set.size() == tuples);
+    }
+}
+
 // A lookup that grows several times with one batch, by one step or by two.
 void LookupsAskForEverySize() {
   for (const uint64_t memory : {0, 1 << 20, 1 << 30})
@@ -253,21 +294,22 @@ struct Rows {
   // Groups them with this limit, checks how many rows and groups there are and what they add up to, and returns the bytes
   // that went to disk. A source does not say how many rows it has.
   uint64_t Written(const std::string& key, uint64_t limit, const std::string& where = "true") {
-    const auto sums = [&](uint64_t memory) {
+    return WrittenBy("SELECT sum(n), count(*), sum(s) FROM (SELECT count(*) AS n, sum(v) AS s FROM t WHERE " + where + " GROUP BY " + key + ")", limit);
+  }
+  // The same for a query that gives three numbers.
+  uint64_t WrittenBy(const std::string& sql, uint64_t limit) {
+    const auto answer = [&](uint64_t memory) {
       session.RegisterQuery("t", source ? session.FromSource(std::make_shared<BatchesSource>(*stored)) : session.FromTable(*stored));
-      const auto got = session.Sql("SELECT sum(n), count(*), sum(s) FROM (SELECT count(*) AS n, sum(v) AS s FROM t WHERE " + where + " GROUP BY " + key + ")")
-                           .Collect({.memory_limit = memory, .max_contexts = threads});
+      const auto got = session.Sql(sql).Collect({.memory_limit = memory, .max_contexts = threads});
       return std::array{Values(got, 0), Values(got, 1), Values(got, 2)};
     };
     const auto before = runtime->stats().total_spilled_bytes;
-    auto& expected = sums_of[key + where];
-    if (!expected) expected = sums(uint64_t{1} << 30);
+    auto& expected = answers[sql];
+    if (!expected) expected = answer(uint64_t{1} << 30);
     CHECK(runtime->stats().total_spilled_bytes == before);
-    const auto fail = [&](const std::string& what) {
-      throw std::runtime_error("GROUP BY " + key + " with " + std::to_string(limit >> 20) + " MiB: " + what);
-    };
+    const auto fail = [&](const std::string& what) { throw std::runtime_error(sql + " with " + std::to_string(limit >> 20) + " MiB: " + what); };
     try {
-      if (sums(limit) != *expected) fail("wrong sums");
+      if (answer(limit) != *expected) fail("a wrong answer");
     } catch (const EngineError& error) { fail(error.what()); }
     CHECK(!runtime->stats().spilled_bytes);
     return runtime->stats().total_spilled_bytes - before;
@@ -278,7 +320,7 @@ struct Rows {
   const std::shared_ptr<Runtime> runtime;
   Session session;
   std::optional<Table> stored;
-  std::map<std::string, std::optional<std::array<std::vector<Cell>, 3>>> sums_of;  // With enough memory.
+  std::map<std::string, std::optional<std::array<std::vector<Cell>, 3>>> answers;  // With enough memory.
 };
 
 void GroupsThatFitStayInMemory() {
@@ -307,9 +349,9 @@ struct FewRowsWait {
 
 // At any limit, a grouping either fits or gets to the disk in time.
 void TheDiskIsInReachAtAnyLimit(size_t threads, bool source) {
-  Rows rows(threads, source);
+  Rows rows(threads, source, 100'000);
   size_t in_memory = 0, on_disk = 0;
-  for (uint64_t limit = 5 << 20; limit < 32 << 20; limit += limit / 4) ++(rows.Written("u", limit) ? on_disk : in_memory);
+  for (uint64_t limit = 3 << 20; limit < 36 << 20; limit += limit / 2) ++(rows.Written("u", limit) ? on_disk : in_memory);
   CHECK(in_memory && on_disk);
 }
 
@@ -320,6 +362,28 @@ void WaitingRowsReachTheDisk() {
   rows.Written("u", 12 << 20);
   rows.Written("u", 15 << 20);
   CHECK(!rows.Written("u", 26 << 20) && NumericPartitionHooks().numeric_activations > 0);
+}
+
+const std::string kDistinct = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
+const std::string kDistinctBy = "SELECT sum(a), count(*), max(a) FROM (SELECT v % 1000 AS k, count(DISTINCT u) AS a FROM t GROUP BY k)";
+
+void SetsThatFitStayInMemory() {
+  Rows rows(4, false, 400'000);
+  CHECK(!rows.WrittenBy(kDistinct, 20 << 20) && !rows.WrittenBy(kDistinctBy, 32 << 20));
+}
+
+void SetsReachTheDisk(size_t threads, bool source) {
+  Rows rows(threads, source, 100'000);
+  size_t in_memory = 0, on_disk = 0;
+  // With the two in the middle, all rows have come before it shows that their sum does not fit: with two threads and four.
+  for (const uint64_t limit : {2 << 20, 13 << 19, 31 << 18, 12 << 20}) {
+    for (const auto& sql : {kDistinct, kDistinctBy}) ++(rows.WrittenBy(sql, limit) ? on_disk : in_memory);
+    // Two sets, many groups, and values that begin to differ late.
+    rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v // 3), sum(DISTINCT v % 5000) FROM t", limit);
+    rows.WrittenBy("SELECT sum(a), count(*), sum(s) FROM (SELECT v // 4 AS k, count(DISTINCT u) AS a, sum(v) AS s FROM t GROUP BY k)", limit);
+    rows.WrittenBy("SELECT count(DISTINCT CASE WHEN v < 50000 THEN v // 1000 ELSE u END), count(*), max(v) FROM t", limit);
+  }
+  CHECK(in_memory && on_disk);
 }
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
@@ -402,6 +466,7 @@ int main() {
   try {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(TablesAskForEnough());
+    RUN(SetsAskForEnough());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
@@ -410,6 +475,9 @@ int main() {
     RUN(PartsThatGoToDiskAreNotHeld());
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
+    RUN(SetsThatFitStayInMemory());
+    RUN(SetsReachTheDisk(2, false));
+    RUN(SetsReachTheDisk(4, true));
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

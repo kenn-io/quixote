@@ -496,7 +496,7 @@ struct GroupSpill {
   std::pmr::vector<NumericPartitions> numeric;
   // How many rows wait there, and what one of their frames takes. See NumericMemoryPressure, which leaves `kept_free` bytes.
   uint64_t numeric_rows = 0, numeric_frame_bytes = 0, kept_free = 0;
-  // What each context can add to these frames with its next batch.
+  // What each context can add with its next batch, to these frames or to its groups beside the sets of distinct aggregates.
   std::pmr::vector<uint64_t> next_growth;
   uint64_t GrowthToCome() const { return std::accumulate(next_growth.begin(), next_growth.end(), uint64_t{0}); }
   std::pmr::vector<Files> distinct_files;
@@ -855,6 +855,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
           distinct_plan_->operands, contexts, input_rows_);
+      if (spill_ && contexts > 1 && GrowthIsKnown()) distinct_->KeepFree(KeptFree(), LongestText());
     }
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -1544,7 +1545,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             if (++finished_inputs_ == locals_.size()) eof_ = true;
-            if (radix_) radix_->KeepRoomForOwn(index, 0);  // No more rows come for its own table.
+            // No more rows come for its own table.
+            if (radix_) radix_->KeepRoomForOwn(index, 0);
+            else if (distinct_ && spill_) spill_->next_growth[index] = 0;
             if (radix_ && FewStillRead()) radix_->InputEnds();
           }
           if (eof_ && !active_) wake_all = true;
@@ -1828,15 +1831,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // A batch that began before the partitions says nothing about them. They can still take all their first frames.
           if (numeric) spill_->next_growth[index] = next_growth;
           pressure = NumericMemoryPressure();
-        } else if (has_distinct_ && DistinctMemoryPressure()) {
+        } else if (has_distinct_ && SetsMustSpill(index)) {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
         } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
              (&groups_[index].state->plan != plan_.get() ||
-              (groups_.size() > 1 ? GroupMemoryPressure(*groups_[index].state, true, false,
-                                                        spill_->context_memory[index].size())
+              // Beside sets that ask for their room, SetsMustSpill decides for the groups too.
+              (groups_.size() > 1 ? !(distinct_ && distinct_->Asks()) &&
+                                        GroupMemoryPressure(*groups_[index].state, true, false,
+                                                            spill_->context_memory[index].size())
                                   : InputTableMustSpill()))))) {
           pressure = true;
         }
@@ -3574,8 +3579,44 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
   }
 
+  // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
+  bool SetsMustSpill(size_t index) {
+    if (distinct_->Full()) return true;
+    std::optional<size_t> more = 0;
+    if (!groups_.empty()) {
+      if (const auto& state = groups_[index].state; state && state->size()) more = state->GrowthBytes(spill_->input_rows);
+      spill_->next_growth[index] = more.value_or(0);
+    }
+    if (!DistinctMemoryPressure()) return false;
+    // If each set asks before it grows, they can have all but what stays free, and what the groups of all contexts can take
+    // with their next batches.
+    return !more || !distinct_->Asks() || !GrowthIsKnown() || !distinct_->KeepRoomForGroups(spill_->GrowthToCome());
+  }
+
+  // How many bytes the rest of the work takes at most that adds up the sets: the rows that wait, and then for each group its
+  // numbers in the summary of a partition and in the table of the context that has it.
+  uint64_t BytesToAddUpSets() const {
+    uint64_t groups = 0;
+    for (const auto& group : groups_) if (group.state) groups += group.state->size();
+    const auto tuples = distinct_->Tuples(), contexts = uint64_t{locals_.size()};
+    const auto summed = groups_.empty() ? 0 : std::min(contexts * groups, tuples) + contexts * std::min(groups, tuples / 16 + 1);
+    return distinct_->BytesToFinish() + 2 * summed * GroupRowBytes();
+  }
+
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
+    if (spill_ && !std::exchange(distinct->finalize_started, true)) {
+      // From here on nothing asks for room. Below the usual share there is enough.
+      const bool fits = !distinct->Asks() || !DistinctMemoryPressure() ||
+                        BytesToAddUpSets() + distinct->KeptFree() / 2 <= GroupHeadroom();
+      distinct->StopAsking();
+      if (!fits) {
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+    }
     auto& claim = distinct->FinalClaim(index);
     if (!distinct->AllEofWorkersFlushed()) {
       if (claim == SIZE_MAX && (claim = distinct->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
@@ -4055,7 +4096,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // context to go by that.
   uint64_t LongestText() const {
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) +
-        std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); });
+        std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); }) +
+        (distinct_plan_ ? std::ranges::count_if(distinct_plan_->operands, [](const auto& e) { return InternedGroupKey(e.expr->type); }) : 0);
     const auto per_context = budget_->state()->limit / locals_.size();
     return per_context < (128u << 20) ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
   }

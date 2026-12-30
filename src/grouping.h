@@ -25,6 +25,7 @@
 #include <memory_resource>
 #include <optional>
 #include "group_hash.h"
+#include "growth_room.h"
 #include "swiss_table.h"
 
 namespace quixote::detail {
@@ -377,11 +378,9 @@ class GroupState {
   // encodes in at most `max_bytes`: at least one group, and none from `end` on.
   size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
-  // What it takes to add `rows` groups to the arrays of a partition: so many bytes `more` than now, and while the largest
-  // array moves to its new place also its old one, `moved`. Without the bytes of texts. With `tight` the arrays grow as
-  // ReserveMore lets them.
-  struct Growth { size_t more = 0, moved = 0; };
-  Growth GrowthOfPartition(size_t rows, bool tight) const;
+  // What it takes to add `rows` groups to the arrays of a partition, without the bytes of texts. With `tight` the arrays grow
+  // as ReserveMore lets them.
+  ArrayGrowth GrowthOfPartition(size_t rows, bool tight) const;
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
   // Makes room for that many more groups, growing by an eighth and not to twice the

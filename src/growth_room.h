@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -9,6 +11,30 @@
 #include "memory.h"
 
 namespace quixote::detail {
+
+// How a vector grows until `need` entries have room: its last size, and the one before, which stands beside it while the
+// entries move. Most libraries double a full one, and Microsoft's adds half. This is enough for both.
+struct VectorGrowth { size_t last, before; };
+inline VectorGrowth GrowVector(size_t capacity, size_t need) {
+  if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
+  if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
+  return {2 * need, need};
+}
+
+// What it takes to add entries to the arrays of a table: so many bytes `more` than now, and while the largest array moves to
+// its new place also its old one, `moved`.
+struct ArrayGrowth {
+  // With `tight` an array grows by an eighth, because the table reserves so much.
+  template <class Array>
+  void Add(const Array& array, size_t added, bool tight) {
+    const size_t need = array.size() + added, capacity = array.capacity();
+    if (need <= capacity) return;
+    const auto [last, before] = tight ? VectorGrowth{std::max(need, array.size() + array.size() / 8), capacity} : GrowVector(capacity, need);
+    more += (last - capacity) * sizeof(array[0]);
+    moved = std::max(moved, before * sizeof(array[0]));
+  }
+  size_t more = 0, moved = 0;
+};
 
 // Memory for tables that several threads let grow at the same time. A thread takes the bytes here before its table grows, and
 // gives them back once the table has them. To ask and to take is one step, so tables that ask at the same moment do not all
