@@ -98,6 +98,10 @@ After a change to how the SQL planner looks up names, also run
 statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that
 DuckDB does not give. The normal tests run one in a hundred of them.
 
+After a change to groupings, to joins, or to how threads read a table in memory, also run the
+[random tests](../tests/random/README.md) of that part for some minutes. They compare tables and
+statements that nobody has thought of with a second way to the same answer.
+
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
 the venv's Python and installed nanobind; it never downloads dependencies.

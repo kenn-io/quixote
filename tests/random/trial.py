@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+"""What the random tests in this folder share: their arguments, the tables that they go through, how they run a statement, and their reports."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+import itertools
+from pathlib import Path
+import random
+import re
+import sys
+import tempfile
+import time
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+import quixote as qe
+
+NO_MEMORY = re.compile("memory limit|spill")
+MOST_REPORTS = 20
+
+
+@dataclass
+class Turn:
+    """One turn has tables of its own, and random numbers that depend on nothing but the seed and its number. So it can be tried again alone."""
+    number: int
+    random: random.Random
+    numpy: np.random.Generator
+
+    def pick(self, choices) -> Any:
+        return self.random.choice(choices)
+
+    def chance(self, share: float) -> bool:
+        return self.random.random() < share
+
+
+class Trial:
+    def __init__(self, description: str, parts: tuple[str, ...] = (), more: Callable[[argparse.ArgumentParser], object] = lambda parser: None):
+        parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("--seed", type=int, default=1)
+        parser.add_argument("--seconds", type=float, default=60, help="no new turn begins after so many (60)")
+        parser.add_argument("--turn", type=int, help="only this one, as a report names it")
+        parser.add_argument("--most-rows", type=int, default=3_000_000, help="of a table (3,000,000)")
+        if parts:
+            parser.add_argument("--part", choices=parts, help="only this one, and otherwise all in turns")
+        more(parser)
+        self.arguments = parser.parse_args()
+        self.parts = [self.arguments.part] if parts and self.arguments.part else list(parts)
+        self.counts: Counter[str] = Counter()
+        self.reports = 0
+        self.turn = 0
+        self._folder = tempfile.TemporaryDirectory(prefix="quixote-random-")
+        self.folder = Path(self._folder.name)
+        (self.folder / "spill").mkdir()
+
+    def turns(self) -> Iterator[Turn]:
+        end = time.monotonic() + self.arguments.seconds
+        for self.turn in [self.arguments.turn] if self.arguments.turn else itertools.count(1):
+            if not self.arguments.turn and (time.monotonic() > end or self.reports >= MOST_REPORTS):
+                return
+            yield Turn(self.turn, random.Random(f"{self.arguments.seed}/{self.turn}"), np.random.default_rng([self.arguments.seed, self.turn]))
+
+    def report(self, what: str, statement: str, how: str, expected: object, got: object) -> None:
+        self.reports += 1
+        print(f"{what}\n  {statement}\n  {how}\n  expected {str(expected)[:300]}\n  got      {str(got)[:300]}\n"
+              f"  again: {sys.argv[0]} --seed {self.arguments.seed} --turn {self.turn}", flush=True)
+
+    def run(self, statement: str, tables: dict[str, Any], source: str, threads: int, limit: str | None = None, spill: bool = False) -> pa.Table | None:
+        """The answer, or None if there was not enough memory for it, which only a limit allows. `source` says how the tables come to the engine."""
+        options = {"spill_directory": self.folder / "spill"} if spill else {}
+        try:
+            with qe.Runtime(cpu_threads=threads, **options) as runtime, qe.Session(runtime) as session:
+                along: dict[str, Any] = {}
+                for name, table in tables.items():
+                    if source == "Parquet":
+                        session.register(name, session.scan_parquet(table))
+                    elif source == "registered":
+                        session.register(name, table)
+                    else:
+                        along[name] = pa.RecordBatchReader.from_batches(table.schema, table.to_batches()) if source == "stream" else table
+                query = session.sql(statement, tables=along) if along else session.sql(statement)
+                answer = pa.table(query.collect(memory_limit=limit) if limit else query.collect())
+                del query
+                if left := runtime.stats()["working_live_bytes"]:
+                    self.report("MEMORY STAYS IN USE", statement, source, 0, left)
+                return answer
+        except (qe.ResourceLimitError, MemoryError):
+            if not limit:
+                raise
+            self.counts["not enough memory"] += 1
+            return None
+
+    def finish(self) -> int:
+        self._folder.cleanup()
+        print(f"{self.turn} turns with seed {self.arguments.seed}, {self.reports} reports, {dict(self.counts)}")
+        return 1 if self.reports or not self.counts["right"] else 0
+
+
+def write_parquet(table: pa.Table, path: Path, **options) -> Path:
+    pq.write_table(table, path, **options)
+    return path
