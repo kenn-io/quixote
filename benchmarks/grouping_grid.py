@@ -86,6 +86,7 @@ def main():
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--only', default='', help='cases whose name has this text, such as "last 1/10 memory"')
     args = parser.parse_args()
+    sys.path.append(args.old)  # It has a PyArrow to write the tables with, if this environment has none.
     # The table pads the names, and somebody may copy one from there.
     wanted = ' '.join(args.only.split())
     cases = [case for case in CASES if wanted in '{} 1/{} {} {}'.format(*case)]
@@ -98,16 +99,17 @@ def main():
                 path = Path(folder) / f'{where}{step}.parquet'
                 if not path.exists():
                     write(path, where, step)
-                runs = {args.old: [], args.new: []}
+                runs = [[], []]
                 for _ in range(args.rounds):
-                    for package in random.sample(list(runs), 2):  # The order alone can make 10 %.
+                    for which in random.sample(range(2), 2):  # The order alone can make 10 %.
+                        package = (args.old, args.new)[which]
                         command = [sys.executable, __file__, 'measure', package, path, by, keys, threads]
                         done = subprocess.run([str(c) for c in command], capture_output=True, text=True, check=False)
                         if done.returncode:
                             raise SystemExit(done.stderr)
-                        runs[package].append(json.loads(done.stdout))
+                        runs[which].append(json.loads(done.stdout))
                 (old, old_peak, old_shared), (new, new_peak, new_shared) = (
-                    [statistics.median(r[0] for r in v), statistics.median(r[1] for r in v), sum(r[2] for r in v)] for v in runs.values())
+                    [statistics.median(r[0] for r in v), statistics.median(r[1] for r in v), sum(r[2] for r in v)] for v in runs)
                 mark = '  <--' if new > 1.15 * old or new_peak > 1.3 * old_peak + 5 else ''
                 print(f'{threads:3} threads  {name}  {old:6.1f} -> {new:6.1f} ms  {old_peak:5.0f} -> {new_peak:5.0f} MB  '
                       f'partitions {old_shared} -> {new_shared} of {3 * args.rounds}{mark}', flush=True)
