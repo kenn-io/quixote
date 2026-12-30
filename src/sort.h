@@ -37,6 +37,8 @@ struct SortStepRows {
   std::size_t cut = 16;
   // The largest limit for which a sort uses a heap to stay off the disk.
   std::size_t spill_heap = 16384;
+  // The bytes for each context that a sort leaves free while it takes in rows, if it can write to disk.
+  std::size_t free = 16 << 20;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -62,6 +64,11 @@ class RowOrder {
   static constexpr std::size_t run_rows = 2048;
   explicit RowOrder(std::pmr::memory_resource* resource) : rows(resource), scratch_(resource) {}
   std::pmr::vector<SortRow> rows;
+  // Takes all the memory that it needs for so many rows.
+  void Reserve(std::size_t count) {
+    rows.reserve(count);
+    if (count > run_rows) scratch_.reserve(count);
+  }
 
   template <class Before>
   bool Step(Before before) {
@@ -157,6 +164,8 @@ class KeyOrder {
   // On Parallel, run each slice in any order until it returns true, before
   // the next Step. Each call visits at most about quantum rows.
   Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
+  // Takes the index for so many rows and as much again to move them, before the first step. All steps are serial then.
+  void Reserve(std::size_t count);
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
   std::size_t size() const { return count_; }
@@ -286,7 +295,7 @@ class KeyOrder {
   std::pmr::vector<KeyState> keys_;
   std::span<const Batch> batches_;
   std::span<const uint64_t> batch_numbers_;
-  std::size_t quantum_, count_ = 0;
+  std::size_t quantum_, count_ = 0, reserved_ = 0;
   Entry* entries_ = nullptr;
   Entry* scratch_ = nullptr;
   // The batches in source order, when they did not arrive in it.

@@ -146,6 +146,10 @@ struct BudgetState {
   std::atomic<uint64_t> reservation;
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
+  // What the rows take that sorts have, and what the sorts will ask for to order them. See SortClaims.
+  std::atomic<uint64_t> in_sorts{0}, sorts_need{0};
+  // Whether any stage has written to disk.
+  std::atomic<bool> on_disk{false};
   // In the list of the ledger. A closed query leaves it when it has given all its working memory back, so that results
   // that somebody keeps do not make the list long.
   std::atomic<bool> registered{true};
