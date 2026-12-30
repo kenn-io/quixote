@@ -55,7 +55,11 @@ using Dropped = std::vector<std::shared_ptr<const NestedColumns>>;
 
 // Whether the grouping should get the numbers of this batch and not its texts.
 bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dropped& dropped) {
-  if (entries.length <= 0 || entries.length > UINT32_MAX) return false;
+  if (entries.length <= 0 || entries.length > UINT32_MAX) {
+    if (key.dictionary) dropped.push_back(std::move(key.dictionary));
+    key = {.column = key.column};
+    return false;
+  }
   if (entries.n_buffers != 3 || !entries.buffers) return true;  // ReadKey refuses it.
   const SourceKey::Entries found{entries.buffers[1], entries.buffers[2], entries.offset, entries.length};
   if (key.entries != found) {

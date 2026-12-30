@@ -97,6 +97,23 @@ def test_distinct_and_count_distinct_with_dictionary_key():
     assert runtime.stats()["working_live_bytes"] == 0
 
 
+def test_distinct_values_beside_other_aggregates():
+    keys = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, 1, None, 0], pa.int32()), pa.array(["p", "q"]))
+    counted = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 3, 0, None], pa.int32()), pa.array(["x", "y", "x", None]))
+    table = pa.table({"k": keys, "d": counted, "v": [1, 2, 3, 4, 5, 6]})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        for query, rows in [
+            ("SELECT count(DISTINCT d) AS a, sum(v) AS b FROM t", [{"a": 2, "b": 21}]),
+            ("SELECT count(DISTINCT d) AS a, sum(v) AS b FROM t WHERE d <> 'y'", [{"a": 1, "b": 9}]),
+            ("SELECT count(DISTINCT d) AS a, max(d) AS b FROM t", [{"a": 2, "b": "y"}]),
+            ("SELECT count(DISTINCT d) AS a, count(DISTINCT k) AS b, count(d) AS c FROM t", [{"a": 2, "b": 2, "c": 4}]),
+            ("SELECT k, count(DISTINCT d) AS a, sum(v) AS b FROM t GROUP BY k ORDER BY k NULLS LAST",
+             [{"k": "p", "a": 1, "b": 10}, {"k": "q", "a": 1, "b": 6}, {"k": None, "a": 1, "b": 5}]),
+        ]:
+            assert session.sql(query, tables={"t": table.to_reader()}).to_arrow().to_pylist() == rows, query
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
 def test_sliced_record_batch_and_empty_dictionary_strings():
     for index in (pa.int32(), pa.int16()):
         batch = pa.record_batch({
@@ -137,4 +154,6 @@ def test_repeated_wide_string_avoids_offset_overflow():
         filtered = session.sql("SELECT count(DISTINCT k) AS n FROM t WHERE k <> ''",
                                tables={"t": table.to_reader()}).to_arrow()
         assert filtered.to_pydict() == {"n": [1]}
+        beside_another = session.sql("SELECT count(DISTINCT k) AS d, count(*) AS n FROM t", tables={"t": table.to_reader()}).to_arrow()
+        assert beside_another.to_pydict() == {"d": [1], "n": [65536]}
     assert runtime.stats()["working_live_bytes"] == 0

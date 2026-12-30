@@ -3874,16 +3874,19 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
     if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
-void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
   if (!plan.aggregate) return;
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
   for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
-  for (const auto& value : plan.values) reads(*value);
-  for (const auto& key : plan.keys) {
-    if (key->op != Op::Column || !key->type.has_byte_offsets() || needs_text[key->column]) continue;
-    projection.coded_text.push_back(projection.outputs[key->column]);
-    needs_text[key->column] = true;  // Listed once.
-  }
+  const auto counted = [&](const BoundExpr& value) { return distinct && IsDistinctAggregate(value.op) && value.left->op == Op::Column; };
+  for (const auto& value : plan.values) if (!counted(*value)) reads(*value);
+  const auto add = [&](const BoundExpr& column) {
+    if (column.op != Op::Column || !column.type.has_byte_offsets() || needs_text[column.column]) return;
+    projection.coded_text.push_back(projection.outputs[column.column]);
+    needs_text[column.column] = true;  // Listed once.
+  };
+  for (const auto& key : plan.keys) add(*key);
+  for (const auto& value : plan.values) if (counted(*value)) add(*value->left);
 }
 }  // namespace quixote::detail

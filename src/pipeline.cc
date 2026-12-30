@@ -784,13 +784,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (const auto* list : {&plan->keys, &plan->values, &plan->predicates})
         for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = 1; });
     }
-    if (input_->source && !input_->source_replay && !filters && !plan->keys.empty()) {
+    if (input_->source && !input_->source_replay && !filters && plan->aggregate) {
       // A source gives the same columns to the filter and the grouping. Keep only keys whose
       // conditions Narrow can evaluate on a dictionary.
       ScanProjection keys;
       keys.outputs.resize(input_->schema.fields.size());
       std::iota(keys.outputs.begin(), keys.outputs.end(), size_t{0});
-      ProjectCodedText(*plan, keys);
+      ProjectCodedText(*plan, keys, true);
       for (const auto& predicate : plan->predicates)
         if (!WorksOnDictionary(*predicate)) VisitColumnRefs(*predicate, [&](size_t c) { std::erase(keys.coded_text, c); });
       for (const auto c : keys.coded_text) source_keys_.push_back({c});

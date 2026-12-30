@@ -434,7 +434,7 @@ class Plan final : public ScanPlan {
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
-    detail::ProjectCodedText(plan, projection);
+    detail::ProjectCodedText(plan, projection, true);
     std::vector<bool> needs_text(projection.filters.size());
     for (const auto& predicate : plan.predicates)
       if (!WorksOnDictionary(*predicate)) VisitColumnRefs(*predicate, [&](size_t slot) { needs_text[slot] = true; });

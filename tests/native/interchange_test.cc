@@ -494,6 +494,43 @@ void LargeDictionariesNeedRows() {
   CHECK(used == (std::vector<bool>{false, false, true, true, false, false, false, true}));
 }
 
+// A dictionary without entries, as in a batch of NULLs, cannot be used. It still replaces the one before.
+void AnEmptyDictionaryReplacesTheLast() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1}, code = 0;
+  const uint8_t null = 0;
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "a"};
+  const void *numbers[] = {nullptr, &code}, *nulls[] = {&null, &code};
+  ArrowArray entries{1, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, none = entries;
+  none.length = 0;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr};
+  ArrowArray null_column{1, 1, 0, 2, 0, nulls, nullptr, &none, free_array, nullptr};
+  ArrowArray *children[] = {&column}, *null_children[] = {&null_column};
+  int released = 0;
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr,
+                 [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; }, &released};
+  ArrowArray null_row{1, 0, 0, 1, 1, root, null_children, nullptr, free_array, nullptr};
+  LentStream stream{&schema, {&row, &null_row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  const auto next = [&] {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    return dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+  };
+  CHECK(Dictionary(Columns(*next())[0]) && released == 0);
+  const auto batch = next();
+  CHECK(batch && !Dictionary(Columns(*batch)[0]) && !StringColumnView(Columns(*batch)[0]).Get(0));
+  CHECK(released == 1);
+}
+
 // The reader keeps the batch that a dictionary came with. It lets go of it however the query ends.
 void KeptDictionariesAreReleased() {
   using namespace quixote::detail;
@@ -2462,7 +2499,7 @@ int main() {
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
-        RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
+        RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(AnEmptyDictionaryReplacesTheLast()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
