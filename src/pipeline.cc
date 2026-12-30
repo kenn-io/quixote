@@ -855,7 +855,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
           distinct_plan_->operands, contexts, input_rows_);
-      if (spill_ && contexts > 1 && GrowthIsKnown()) distinct_->KeepFree(KeptFree(), LongestText());
+      // For texts and wide decimals the old share stays, as nobody adds up what they take.
+      if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
     }
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -3590,7 +3591,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!DistinctMemoryPressure()) return false;
     // If each set asks before it grows, they can have all but what stays free, and what the groups of all contexts can take
     // with their next batches.
-    return !more || !distinct_->Asks() || !GrowthIsKnown() || !distinct_->KeepRoomForGroups(spill_->GrowthToCome());
+    return !more || !distinct_->Asks() || !distinct_->KeepRoomForGroups(spill_->GrowthToCome());
   }
 
   // How many bytes the rest of the work takes at most that adds up the sets, if all contexts together have so many groups: the
@@ -3598,13 +3599,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // that to its own table, which can get all groups of the others by that.
   uint64_t BytesToAddUpSets(uint64_t groups) const {
     const auto tuples = distinct_->Tuples();
-    uint64_t bytes = distinct_->BytesToFinish(), text = 0;
-    for (const auto& group : groups_) if (group.state) text = std::max<uint64_t>(text, group.state->KeyTextBytes());
-    if (!groups_.empty()) bytes += locals_.size() * std::min(groups, tuples.largest) * (distinct_->SummaryBytes() + 2 * text);
+    uint64_t bytes = distinct_->BytesToFinish();
+    if (!groups_.empty()) bytes += locals_.size() * std::min(groups, tuples.largest) * distinct_->SummaryBytes();
     for (const auto& group : groups_) {
       const auto more = std::min(groups - std::min<uint64_t>(groups, group.state ? group.state->size() : 0), tuples.all);
       const auto arrays = group.state ? group.state->GrowthBytes(more) : std::nullopt;
-      bytes += (arrays ? *arrays : 2 * more * GroupRowBytes()) + 2 * more * text;
+      bytes += arrays ? *arrays : 2 * more * GroupRowBytes();
     }
     return bytes;
   }
@@ -4116,8 +4116,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // context to go by that.
   uint64_t LongestText() const {
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) +
-        std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); }) +
-        (distinct_plan_ ? std::ranges::count_if(distinct_plan_->operands, [](const auto& e) { return InternedGroupKey(e.expr->type); }) : 0);
+        std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); });
     const auto per_context = budget_->state()->limit / locals_.size();
     return per_context < (128u << 20) ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
   }

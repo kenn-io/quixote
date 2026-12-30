@@ -87,8 +87,8 @@ class DistinctTable {
 
   // See SwissTable::share.
   void ShareMemory(uint64_t free_bytes, size_t tables) { if (swiss_) swiss_->share(free_bytes, tables); }
-  // What it takes at most to add so many tuples, without the bytes of texts. With `tight` the arrays grow as ReserveMore lets
-  // them, by an eighth.
+  // What it takes at most to add so many tuples of a fixed size. With `tight` the arrays grow as ReserveMore lets them, by an
+  // eighth.
   uint64_t GrowthBytes(size_t rows, bool tight) const;
   void ReserveMore(size_t rows);
   size_t ReservedBytes() const { return keys_.capacity() * sizeof(int64_t) + valid_.capacity(); }
@@ -161,8 +161,8 @@ struct GroupDistinctSummary {
 
   size_t size() const noexcept { return counts.size(); }
   bool empty() const noexcept { return counts.empty(); }
-  // What a group takes at most while a summary grows, without the bytes of its texts. `types` are those of the tuples.
-  static uint64_t BytesPerGroup(std::span<const Type> types, std::span<const DistinctReduction> reductions);
+  // What a group takes at most while a summary grows, if its keys have a fixed size.
+  static uint64_t BytesPerGroup(size_t key_count, std::span<const DistinctReduction> reductions);
 };
 
 // A single owner reduces one deduplicated set, in memory or on replay.
@@ -261,20 +261,17 @@ class DistinctState {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
   }
 
-  // From now on the set of a partition grows only if so many bytes stay free, so that everything can still go to disk. It
-  // needs copies of the longest text, so LongText says whether a row had more than `longest_text` bytes of it. Call it
-  // while no context runs. The same as in RadixGroupState.
-  void KeepFree(uint64_t bytes, uint64_t longest_text) {
+  // From now on the set of a partition grows only if so many bytes stay free, so that everything can still go to disk, as in
+  // RadixGroupState. Only for tuples of a fixed size. Call it while no context runs.
+  void KeepFree(uint64_t bytes) {
     groups_room_.reset();
     room_.emplace(bytes);
-    longest_text_ = std::max<uint64_t>(longest_text, 2 * kChunkTextBytes);
     asks_ = true;
   }
   // Only partitions ask. The sets of the contexts before that are small, but if there is too little memory for partitions,
   // they stay.
   bool Asks() const {
-    return asks_ && !long_text_.load(std::memory_order_relaxed) &&
-           std::ranges::all_of(operands_, [](const auto& op) { return op.partitioned.load(std::memory_order_acquire); });
+    return asks_ && std::ranges::all_of(operands_, [](const auto& op) { return op.partitioned.load(std::memory_order_acquire); });
   }
   uint64_t KeptFree() const { return room_ ? room_->kept() : 0; }
   // Whether a set could not grow. From then on the rows wait in their queues, and all sets have to go to disk before more
@@ -297,7 +294,7 @@ class DistinctState {
   // What a group takes at most in the summary of a partition. See GroupDistinctSummary::BytesPerGroup.
   uint64_t SummaryBytes() const {
     uint64_t most = 0;
-    for (const auto& op : operands_) most = std::max(most, GroupDistinctSummary::BytesPerGroup(op.layout.tuple_types, op.layout.reductions));
+    for (const auto& op : operands_) most = std::max(most, GroupDistinctSummary::BytesPerGroup(key_count_, op.layout.reductions));
     return most;
   }
   // Set under the lock of the pipeline by the first context at the end of the input.
@@ -478,9 +475,9 @@ class DistinctState {
   bool SameTextTuple(const WorkerState& w, LaneKind value_kind, size_t a, size_t b) const;
   bool FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof = false);
   void FlushChunkToPartition(size_t d, WorkerOperandState& wo, size_t p, bool allow_drain);
-  // Lets the set of a partition grow for so many rows with so much text, or returns nothing if there is no room. Else the
-  // room is taken as long as the caller keeps what it gets.
-  std::optional<GrowthRoom::Taken> MakeRoom(size_t d, size_t p, size_t rows, size_t text_bytes);
+  // Lets the set of a partition grow for so many rows, or returns nothing if there is no room. Else the room is taken as long
+  // as the caller keeps what it gets.
+  std::optional<GrowthRoom::Taken> MakeRoom(size_t d, size_t p, size_t rows);
   bool GrowsTight(const Operand& op, const DistinctTable& table, uint64_t free) const {
     return table.ReservedBytes() * op.num_partitions * operands_.size() > free;
   }
@@ -495,8 +492,6 @@ class DistinctState {
 
   std::optional<GrowthRoom> room_;
   std::optional<GrowthRoom::Taken> groups_room_;
-  uint64_t longest_text_ = 0;
-  std::atomic<bool> long_text_{false};
   bool asks_ = false;  // Changes only while no context runs.
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;

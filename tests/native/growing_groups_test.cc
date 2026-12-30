@@ -185,39 +185,34 @@ void TablesAskForEnough() {
     }
 }
 
-// The same for the sets of distinct aggregates: a number, a number in each group, one that can be missing, and a text.
+// The same for the sets of distinct aggregates: a number, a number in each group or in two, and keys that can be missing.
 void SetsAskForEnough() {
-  struct Case { std::vector<Type> types; bool missing; };
-  for (const auto& [types, missing] : std::vector<Case>{{{Type::Int64}, false}, {{Type::Int64, Type::Int64}, false}, {{Type::Int64, Type::Int64}, true}, {{Type::Utf8}, false},
-                                                         {{Type::Utf8, Type::Int64}, false}})
+  for (const auto& [width, missing] : {std::pair{1, false}, {2, false}, {2, true}, {3, true}})
     for (const bool tight : {false, true}) {
       Measured memory;
-      DistinctTable set(&memory, types, types.size() - 1);
+      const std::vector<Type> types(width, Type::Int64);
+      DistinctTable set(&memory, types, width - 1);
       size_t tuples = 0;
       for (size_t step = 0; tuples < 100'000; ++step) {
         const size_t rows = step % 3 ? 256 : 1500;
         std::vector<int64_t> keys;
         std::vector<uint8_t> valid;
         std::vector<uint32_t> hashes;
-        std::vector<std::string> texts;
-        size_t text_bytes = 0;
-        for (size_t i = 0; i < rows; ++i) text_bytes += texts.emplace_back(tuples % 7000 == 77 ? 30'000 : tuples % 30, 'x').append(std::to_string(tuples + i)).size();
-        const uint64_t asked = set.GrowthBytes(rows, tight) + text_bytes, before = memory.live();
+        for (size_t i = tuples; i < tuples + rows; ++i) {
+          for (int c = 0; c < width; ++c) {
+            keys.push_back(static_cast<int64_t>(c + 1 == width ? i : i % 100));
+            // The first missing key comes when the set is large.
+            valid.push_back(!(missing && !c && i > 50'000 && i % 3 == 0));
+          }
+          hashes.push_back(static_cast<uint32_t>(i * 0x9e3779b97f4a7c15 >> 32));
+        }
+        const uint64_t asked = set.GrowthBytes(rows, tight), before = memory.live();
         memory.Mark();
         if (tight) set.ReserveMore(rows);
-        for (size_t i = 0; i < rows; ++i) {
-          for (size_t c = 0; c < types.size(); ++c) {
-            const bool text = types[c] == Type::Utf8;
-            keys.push_back(text ? set.InternKey(texts[i]) : c + 1 == types.size() ? int64_t(tuples + i) : int64_t((tuples + i) % 100));
-            // The first missing key comes when the set is large.
-            valid.push_back(!(missing && !c && tuples + i > 50'000 && i % 3 == 0));
-          }
-          hashes.push_back(static_cast<uint32_t>((tuples + i) * 0x9e3779b97f4a7c15 >> 32));
-        }
         set.InsertBatch(keys, valid, hashes);
         // The first rows make the lookup.
         if (const auto took = memory.most() - before; step && took > asked + (16 << 10) + before / 256)
-          throw std::runtime_error("a set of " + std::to_string(types.size()) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
+          throw std::runtime_error("a set of " + std::to_string(width) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
                                    std::to_string(before) + ", and took " + std::to_string(took));
         tuples += rows;
       }
@@ -274,29 +269,24 @@ void GroupsOfSeveralThreadsAreCounted() {
 
 // The summary of a set has the numbers of each of its groups.
 void SummariesTakeWhatIsExpected() {
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"j", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   struct Case { std::vector<Expr> keys, values; };
-  for (const auto& [keys, values] : std::vector<Case>{{{Col("k")}, {Col("v").CountDistinct(), CountRows()}}, {{Col("t")}, {Col("v").CountDistinct(), CountRows()}},
-                                                      {{Col("k"), Col("t")}, {ExprAccess::SumDistinct(Col("v")), ExprAccess::AvgDistinct(Col("v")).Alias("a"), CountRows()}}}) {
+  for (const auto& [keys, values] : std::vector<Case>{{{Col("k")}, {Col("v").CountDistinct(), CountRows()}},
+                                                      {{Col("k"), Col("j")}, {ExprAccess::SumDistinct(Col("v")), ExprAccess::AvgDistinct(Col("v")).Alias("a"), CountRows()}}}) {
     std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, values));
     while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
     CHECK(plan);
     const auto storage = DistinctStoragePlan(plan);
     const auto operands = DistinctOperands(*plan, *storage);
-    std::vector<Type> types;
-    for (const auto& key : plan->keys) types.push_back(key->type);
-    types.push_back(operands[0].expr->type);
+    const auto key_count = plan->keys.size();
     for (const int64_t groups : {10'000, 45'000, 100'000}) {
       Measured memory;
-      DistinctTable set(&memory, types, plan->keys.size());
+      DistinctTable set(&memory, std::vector<Type>(key_count + 1, Type::Int64), key_count);
       std::vector<int64_t> tuples;
       std::vector<uint32_t> hashes;
-      uint64_t text = 0;
       for (int64_t i = 0; i < 100'000; ++i) {
-        const auto name = "group " + std::to_string(i % groups);
-        for (size_t c = 0; c < types.size(); ++c)
-          tuples.push_back(types[c] == Type::Utf8 ? set.InternKey(name) : c + 1 == types.size() ? i : i % groups);
-        if (i < groups) text += name.size();
+        for (size_t c = 0; c < key_count; ++c) tuples.push_back(i % groups);
+        tuples.push_back(i);
         hashes.push_back(static_cast<uint32_t>(i * 0x9e3779b97f4a7c15 >> 32));
       }
       set.InsertBatch(tuples, std::vector<uint8_t>(tuples.size(), 1), hashes);
@@ -306,9 +296,9 @@ void SummariesTakeWhatIsExpected() {
       DistinctReducer reducer;
       while (!reducer.Step(&memory, set, operands[0].reductions, {}, {}, 8192)) {}
       CHECK(reducer.summary->size() == size_t(groups));
-      const auto expected = groups * GroupDistinctSummary::BytesPerGroup(types, operands[0].reductions) + 2 * text + (64 << 10);
+      const auto expected = groups * GroupDistinctSummary::BytesPerGroup(key_count, operands[0].reductions) + (64 << 10);
       if (const auto took = memory.most() - before; took > expected)
-        throw std::runtime_error("a summary of " + std::to_string(groups) + " groups with " + std::to_string(plan->keys.size()) + " keys took " +
+        throw std::runtime_error("a summary of " + std::to_string(groups) + " groups with " + std::to_string(key_count) + " keys took " +
                                  std::to_string(took) + " bytes and not " + std::to_string(expected));
     }
   }

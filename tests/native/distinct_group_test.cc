@@ -347,10 +347,10 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
     CHECK(written == rows);
     state.ResetAfterSpill();
   };
-  state.KeepFree(limit, 0);  // There is no room for anything.
+  state.KeepFree(limit);  // There is no room for anything.
   fills(true);
   fills(true);
-  state.KeepFree(kept, 0);
+  state.KeepFree(kept);
   fills(false);
   const auto most = limit - kept - budget->state()->Used();
   CHECK(state.KeepRoomForGroups(most) && state.KeepRoomForGroups(most));  // Not twice at the same time.
