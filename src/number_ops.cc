@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Operators on integers, dates and floating-point numbers in blocks. Each block has its operands as 64-bit lanes,
+// Operators on integers, dates and floating-point numbers in blocks, and times as numbers. Each block has its operands as 64-bit lanes,
 // whatever their type, so one loop for an operator serves all types of integers, and one FLOAT or DOUBLE. The
 // loops of EvaluateExtended and EvaluateExprOp choose operator and type for each row instead, and take
 // whatever this one leaves.
@@ -287,6 +287,15 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
     default: return false;
   }
 }
+
+// Whether a cast leaves the stored number as it is. A time is a number of ticks, also as a BIGINT, and a time zone does not change it.
+bool KeepsTicks(const BoundExpr& expr) {
+  if (expr.op != Op::Cast) return false;
+  const auto &from = expr.left->type, &to = expr.type;
+  const bool from_time = from.id() == TypeId::Timestamp, to_time = to.id() == TypeId::Timestamp;
+  if (from_time && to_time) return from.unit() == to.unit();
+  return (from_time && to == Type::Int64) || (from == Type::Int64 && to_time);
+}
 }  // namespace
 
 bool EvaluateBetween(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
@@ -341,7 +350,8 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   // If a list has a NULL, a row without a match is NULL. The loop for single rows tells that.
   const bool in_list = expr.op == Op::IsIn && !expr.membership->integers.empty() && !expr.membership->has_null && type != Type::UInt64;
   const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
-  if (!in_list && !days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
+  const bool ticks = KeepsTicks(expr);
+  if (!in_list && !days && !ticks && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
@@ -399,6 +409,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       }());
     });
   };
+  if (ticks) return run([](int64_t a, int64_t) { return a; });
   if (days) return VisitDays(expr, run);
   if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
   return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);
