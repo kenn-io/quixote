@@ -1,6 +1,6 @@
 """Run every Python block of the README and the guide as a user would: saved to a file in an empty folder, with the Python of this environment.
 
-guide.py SOURCE [NAME...]   prints one line for each block, and the last line of the error if one fails. With names, only the blocks
+guide.py SOURCE [NAME...]   prints one line for each block, and the end of the error if one fails. With names, only the blocks
 whose page or example has one of them in its name.
 """
 from __future__ import annotations
@@ -61,14 +61,16 @@ def blocks(root: Path, page: Path):
 
 
 def run(program: str) -> str | None:
-    """The last line of its error, or None if it ends well."""
+    """The end of its error, or None if it ends well. The last line alone can be the mark below a line of SQL."""
     with tempfile.TemporaryDirectory() as folder:
         Path(folder, "program.py").write_text(program, encoding="utf-8")
         try:
             result = subprocess.run([sys.executable, "program.py"], cwd=folder, capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired:
             return "does not end within 60 s"
-        return None if result.returncode == 0 else (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[-1][:300]
+        if result.returncode == 0:
+            return None
+        return "\n     ".join(result.stderr.strip().splitlines()[-4:]) or f"exit {result.returncode}"
 
 
 def main(root: Path, only: list[str]) -> int:
