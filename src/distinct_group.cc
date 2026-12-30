@@ -1685,47 +1685,63 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
   return room;
 }
 
-uint64_t DistinctState::BytesToFinish() const {
-  const auto free = FreeBytes();
+uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
   uint64_t bytes = 0;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
-    uint64_t local = 0;
-    for (const auto& w : workers_) {
-      const auto& wo = w.ops[d];
-      if (!wo.local) continue;
-      local += wo.local->size();
-      // These go through a chunk for each partition.
-      bytes += (wo.local->size() + op.num_partitions * op.chunk_rows) * op.layout.row_stride;
+    const auto& own = workers_[worker].ops[d];
+    // If another context makes partitions, all tuples move to these first.
+    const uint64_t moves = own.local ? own.local->size() * op.layout.row_stride : 0;
+    if (!op.partitioned.load(std::memory_order_acquire)) {
+      bytes += own.local ? std::max(moves, own.local->GrowthBytes(rows, false)) : 0;
+      continue;
     }
-    bytes += op.queued_bytes.load(std::memory_order_relaxed);
-    for (size_t p = 0; p < op.num_partitions; ++p) {
-      const auto& part = op.partitions[p];
-      size_t rows = part.queued_rows.load(std::memory_order_relaxed) + (local + op.num_partitions - 1) / op.num_partitions;
-      for (const auto& w : workers_) if (!w.ops[d].staging.empty()) rows += w.ops[d].staging[p].count;
-      if (part.table) bytes += part.table->GrowthBytes(rows, GrowsTight(op, *part.table, free));
-      else bytes += rows * op.layout.tuple_types.size() * 32;
-    }
+    // A chunk for each partition, and then as many as the rows fill.
+    size_t missing = op.num_partitions - own.staging.size();
+    for (const auto& chunk : own.staging) missing += chunk.rows.empty();
+    bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
   return bytes;
 }
 
-DistinctState::TupleCounts DistinctState::Tuples() const {
-  TupleCounts counts;
+DistinctState::FinalWork DistinctState::WorkToFinish() const {
+  const auto free = FreeBytes();
+  FinalWork work;
+  const auto task = [&](uint64_t bytes, uint64_t tuples) {
+    ++work.tasks;
+    work.tuples += tuples;
+    work.task_bytes = std::max(work.task_bytes, bytes);
+    work.task_tuples = std::max(work.task_tuples, tuples);
+  };
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
-    uint64_t local = 0;  // The hash divides them evenly.
-    for (const auto& w : workers_) if (w.ops[d].local) local += w.ops[d].local->size();
-    if (!op.num_partitions) counts.all += local, counts.largest = std::max(counts.largest, local);
+    uint64_t own = 0;
+    for (const auto& w : workers_) {
+      const auto& local = w.ops[d].local;
+      if (!local) continue;
+      own += local->size();
+      if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
+    }
+    if (!op.num_partitions) {
+      // The first context gets what the others have.
+      const auto& first = workers_[0].ops[d].local;
+      const auto more = own - (first ? first->size() : 0);
+      task(first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own);
+      continue;
+    }
+    uint64_t few = 0;  // In partitions without a set. Several of them can be one task.
     for (size_t p = 0; p < op.num_partitions; ++p) {
       const auto& part = op.partitions[p];
-      uint64_t rows = part.queued_rows.load(std::memory_order_relaxed) + (part.table ? part.table->size() : 0) + (local + op.num_partitions - 1) / op.num_partitions;
+      uint64_t rows = part.queued_rows.load(std::memory_order_relaxed) + (own + op.num_partitions - 1) / op.num_partitions;
       for (const auto& w : workers_) if (!w.ops[d].staging.empty()) rows += w.ops[d].staging[p].count;
-      counts.all += rows;
-      counts.largest = std::max(counts.largest, rows);
+      if (part.table) task(part.table->GrowthBytes(rows, GrowsTight(op, *part.table, free)), part.table->size() + rows);
+      else task(DistinctTable::BytesFor(rows, key_count_ + 1), rows), few += rows;
     }
+    few = std::min<uint64_t>(few, kSharedTaskRows);
+    work.task_bytes = std::max(work.task_bytes, DistinctTable::BytesFor(few, key_count_ + 1));
+    work.task_tuples = std::max(work.task_tuples, few);
   }
-  return counts;
+  return work;
 }
 
 void DistinctState::DrainPartitionLoop(size_t d, size_t p) {

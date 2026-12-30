@@ -90,6 +90,9 @@ class DistinctTable {
   // What it takes at most to add so many tuples of a fixed size. With `tight` the arrays grow as ReserveMore lets them, by an
   // eighth.
   uint64_t GrowthBytes(size_t rows, bool tight) const;
+  // The same for a set that does not exist yet: arrays that end below twice of what they need, with the largest one before
+  // beside them, and the lookup.
+  static uint64_t BytesFor(size_t rows, size_t width) { return rows * (27 * width + 32); }
   void ReserveMore(size_t rows);
   size_t ReservedBytes() const { return keys_.capacity() * sizeof(int64_t) + valid_.capacity(); }
 
@@ -264,30 +267,37 @@ class DistinctState {
   // From now on the set of a partition grows only if so many bytes stay free, so that everything can still go to disk, as in
   // RadixGroupState. Only for tuples of a fixed size. Call it while no context runs.
   void KeepFree(uint64_t bytes) {
-    groups_room_.reset();
+    batches_room_.reset();
     room_.emplace(bytes);
-    groups_room_.emplace(*room_, 0);
+    batches_room_.emplace(*room_, 0);
     asks_ = true;
   }
-  // Only partitions ask. The sets of the contexts before that are small, but if there is too little memory for partitions,
-  // they stay.
-  bool Asks() const {
-    return asks_ && std::ranges::all_of(operands_, [](const auto& op) { return op.partitioned.load(std::memory_order_acquire); });
-  }
+  bool Asks() const { return asks_; }
   uint64_t KeptFree() const { return room_ ? room_->kept() : 0; }
   // Whether a set could not grow. From then on the rows wait in their queues, and all sets have to go to disk before more
   // input comes.
   bool Full() const { return asks_ && room_->Refused(); }
-  // The groups beside the sets cannot ask, as their rows cannot wait. This takes the room that they can need with the next
-  // batches, and keeps it until the next call. If it does not fit, the sets are full. One context at a time calls this.
-  bool KeepRoomForGroups(uint64_t bytes) { return room_->Change(*budget_->state(), *groups_room_, bytes); }
-  // How many bytes it takes at most to add all rows that wait, if all are different. After that nobody asks any more. Call
-  // both only while no context runs.
-  uint64_t BytesToFinish() const;
+  // Only partitions can ask, because their rows can wait. What else grows are the groups beside the sets, the sets that a
+  // context has for itself before there are partitions, and the chunks of rows on their way to these. This takes the room that
+  // they can need with the next batches, and keeps it until the next call. If it does not fit, the sets are full. One context
+  // at a time calls this.
+  bool KeepRoomForNextBatches(uint64_t bytes) { return room_->Change(*budget_->state(), *batches_room_, bytes); }
+  // What this context takes with so many more rows, beside what asks: for sets of its own, and for chunks. Only for tuples of
+  // a fixed size, and only that context calls this.
+  uint64_t OwnGrowthBytes(size_t worker, size_t rows) const;
+  // What the rest of the work takes at most, if all rows that wait are different. First each context hands on the rows it has
+  // for itself, in chunks. Then come the final tasks. Each lets a set grow, and lets go of it at its end.
+  struct FinalWork {
+    uint64_t chunk_bytes = 0;  // All together.
+    size_t tasks = 0;
+    uint64_t tuples = 0;  // In all tasks.
+    uint64_t task_bytes = 0, task_tuples = 0;  // The most for one of them.
+  };
+  // Call both only while no context runs.
+  FinalWork WorkToFinish() const;
   void StopAsking() { asks_ = false; }
-  // How many tuples there are at most, with those that wait: in all partitions, and in the largest one.
-  struct TupleCounts { uint64_t all = 0, largest = 0; };
-  TupleCounts Tuples() const;
+  // How many contexts may take final tasks. Each of them can get most of the groups into its own table by that.
+  void LetAddUp(size_t contexts) { most_adders_ = contexts; }
   // What a group takes at most in the summary of a partition. See GroupDistinctSummary::BytesPerGroup.
   uint64_t SummaryBytes() const {
     uint64_t most = 0;
@@ -303,9 +313,12 @@ class DistinctState {
   size_t TotalFinalTasks() const noexcept { return total_final_tasks_.load(std::memory_order_acquire); }
   void PrepareFinalTasks();
   // A context can ask between the last worker's flush and PrepareFinalTasks.
-  // That request must not take an index, or the task with it would never run.
-  size_t ClaimFinalTask() {
+  // That request must not take an index, or the task with it would never run. The first contexts that ask add up the sets,
+  // and go on until no task is left.
+  size_t ClaimFinalTask(size_t context) {
     if (!final_tasks_prepared_.load(std::memory_order_acquire)) return SIZE_MAX;
+    auto& adds = workers_[context].adds;
+    if (!adds && !(adds = adders_.fetch_add(1, std::memory_order_relaxed) < most_adders_)) return SIZE_MAX;
     const size_t t = next_final_task_.fetch_add(1, std::memory_order_relaxed);
     return t < TotalFinalTasks() ? t : SIZE_MAX;
   }
@@ -449,6 +462,7 @@ class DistinctState {
     std::pmr::vector<std::byte> row_scratch;
     size_t eof_operand = 0, eof_row = 0;
     size_t claim = SIZE_MAX;
+    bool adds = false;  // See ClaimFinalTask.
     FinalCursor cursor;
 
     explicit WorkerState(std::pmr::memory_resource* r)
@@ -488,7 +502,7 @@ class DistinctState {
                          std::pmr::vector<uint32_t>& hbuf);
 
   std::optional<GrowthRoom> room_;
-  std::optional<GrowthRoom::Taken> groups_room_;
+  std::optional<GrowthRoom::Taken> batches_room_;
   bool asks_ = false;  // Changes only while no context runs.
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;
@@ -509,6 +523,8 @@ class DistinctState {
   std::atomic<size_t> eof_workers_flushed_{0};
   std::atomic<bool> final_tasks_prepared_{false};
   std::atomic<size_t> total_final_tasks_{0};
+  size_t most_adders_ = SIZE_MAX;
+  std::atomic<size_t> adders_{0};
   std::pmr::vector<FinalTask> final_tasks_;
   std::atomic<size_t> next_final_task_{0};
   std::atomic<size_t> final_tasks_done_{0};

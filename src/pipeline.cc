@@ -1795,7 +1795,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
-    const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows) : 0;
+    const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
+                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     bool wake_all = false;
@@ -1832,7 +1833,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // A batch that began before the partitions says nothing about them. They can still take all their first frames.
           if (numeric) spill_->next_growth[index] = next_growth;
           pressure = NumericMemoryPressure();
-        } else if (has_distinct_ && SetsMustSpill(index)) {
+        } else if (has_distinct_ && SetsMustSpill(index, next_growth)) {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
@@ -3581,36 +3582,45 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
-  bool SetsMustSpill(size_t index) {
+  // `set_growth` is what the context can take for the sets with the next one.
+  bool SetsMustSpill(size_t index, uint64_t set_growth) {
     if (distinct_->Full()) return true;
     std::optional<size_t> more = 0;
-    if (!groups_.empty()) {
-      if (const auto& state = groups_[index].state; state && state->size()) more = state->GrowthBytes(spill_->input_rows);
-      spill_->next_growth[index] = more.value_or(0);
-    }
+    if (!groups_.empty() && groups_[index].state && groups_[index].state->size()) more = groups_[index].state->GrowthBytes(spill_->input_rows);
+    spill_->next_growth[index] = more.value_or(0) + set_growth;
     if (!DistinctMemoryPressure()) return false;
-    // If each set asks before it grows, they can have all but what stays free, and what the groups of all contexts can take
+    // If the sets ask before they grow, they can have all but what stays free, and what all contexts can take without asking
     // with their next batches.
-    return !more || !distinct_->Asks() || !distinct_->KeepRoomForGroups(spill_->GrowthToCome());
+    return !more || !distinct_->Asks() || !distinct_->KeepRoomForNextBatches(spill_->GrowthToCome());
   }
 
-  // How many bytes the rest of the work takes at most that adds up the sets, if all contexts together have so many groups: the
-  // rows that wait, and then for the groups their numbers. Each context makes a summary of one partition at a time and adds
-  // that to its own table, which can get all groups of the others by that.
-  uint64_t BytesToAddUpSets(uint64_t groups) const {
-    const auto tuples = distinct_->Tuples();
-    uint64_t bytes = distinct_->BytesToFinish();
-    if (!groups_.empty()) bytes += locals_.size() * std::min(groups, tuples.largest) * distinct_->SummaryBytes();
-    for (const auto& group : groups_) {
-      const auto more = std::min(groups - std::min<uint64_t>(groups, group.state ? group.state->size() : 0), tuples.all);
-      const auto arrays = group.state ? group.state->GrowthBytes(more) : std::nullopt;
-      bytes += arrays ? *arrays : 2 * more * GroupRowBytes();
+  // How many contexts can add up the sets at the same time with the memory that is left, if there are so many groups in all.
+  // Each of them lets a set grow, makes a summary of it, and adds that to its own table, which can get all groups of the
+  // others by that.
+  size_t ContextsToAddUp(uint64_t groups) const {
+    const auto work = distinct_->WorkToFinish();
+    const uint64_t needed = work.chunk_bytes + distinct_->KeptFree() / 2, free = GroupHeadroom();
+    std::vector<std::pair<uint64_t, uint64_t>> tables(locals_.size());  // What each takes for all groups, and what it has.
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      const auto& state = groups_[i].state;
+      const auto more = std::min(groups - std::min<uint64_t>(groups, state ? state->size() : 0), work.tuples);
+      const auto arrays = state ? state->GrowthBytes(more) : std::nullopt;
+      tables[i] = {arrays ? *arrays : 2 * more * GroupRowBytes(), spill_->context_memory[i].size()};
     }
-    return bytes;
+    std::ranges::sort(tables, std::greater());  // Nobody knows which contexts come first.
+    // All of them together add no more groups than there are tuples. Each array doubles, with the one before beside it.
+    const uint64_t summary = groups_.empty() ? 0 : std::min(groups, work.task_tuples) * distinct_->SummaryBytes();
+    uint64_t grown = 0, doubled = groups_.empty() ? 0 : 3 * work.tuples * GroupRowBytes();
+    for (size_t n = 0; n < std::min(tables.size(), work.tasks); ++n) {
+      grown += tables[n].first;
+      doubled += tables[n].second / 4 * 9;
+      if (needed + (n + 1) * (work.task_bytes + summary) + std::min(grown, doubled) > free) return n;
+    }
+    return tables.size();
   }
 
-  // Whether there is enough memory for that. To count the groups takes a while if there are many, so only if it matters.
-  bool SetsCanBeAddedUp(const QueryState& query) const {
+  // The same without the number of groups. To count them takes a while if there are many, so only if it matters.
+  size_t ContextsToAddUp(const QueryState& query) const {
     std::vector<const GroupState*> states;
     uint64_t most = 0, sum = 0;
     for (const auto& group : groups_) {
@@ -3619,18 +3629,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       sum += group.state->size();
       most = std::max<uint64_t>(most, group.state->size());
     }
-    const auto fits = [&](uint64_t groups) { return BytesToAddUpSets(groups) + distinct_->KeptFree() / 2 <= GroupHeadroom(); };
-    return fits(sum) || (most < sum && fits(most) &&
-                         fits(DifferentGroups(states, GroupHeadroom() / 8, resource_.get(), [&] { return query.IsTerminal(); })));
+    const auto fewest = ContextsToAddUp(sum);
+    if (most == sum || fewest == locals_.size() || ContextsToAddUp(most) == fewest) return fewest;
+    return ContextsToAddUp(DifferentGroups(states, GroupHeadroom() / 8, resource_.get(), [&] { return query.IsTerminal(); }));
   }
 
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
     if (spill_ && !std::exchange(distinct->finalize_started, true)) {
-      // From here on nothing asks for room. Below the usual share there is enough.
-      const bool fits = !distinct->Asks() || !DistinctMemoryPressure() || SetsCanBeAddedUp(query);
+      // From here on nothing asks for room.
+      const auto contexts = distinct->Asks() ? ContextsToAddUp(query) : locals_.size();
       distinct->StopAsking();
-      if (!fits) {
+      distinct->LetAddUp(contexts);
+      if (!contexts) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
         query.Wake();
@@ -3650,7 +3661,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       return InvokeResult::Ready;
     }
-    if (claim == SIZE_MAX && (claim = distinct->ClaimFinalTask()) == SIZE_MAX) return InvokeResult::Waiting;
+    if (claim == SIZE_MAX && (claim = distinct->ClaimFinalTask(index)) == SIZE_MAX) return InvokeResult::Waiting;
     ProfileScope phase(output_->op, "Distinct.Drain", ProfilePhase::Probe);
     lock.unlock();
     auto& local = locals_[index];

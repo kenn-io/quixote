@@ -215,7 +215,7 @@ void SetsAskForEnough() {
       Measured memory;
       const std::vector<Type> types(width, Type::Int64);
       DistinctTable set(&memory, types, width - 1);
-      size_t tuples = 0;
+      size_t tuples = 0, most = 0;
       for (size_t step = 0; tuples < 100'000; ++step) {
         const size_t rows = step % 3 ? 256 : 1500;
         std::vector<int64_t> keys;
@@ -238,6 +238,9 @@ void SetsAskForEnough() {
           throw std::runtime_error("a set of " + std::to_string(width) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
                                    std::to_string(before) + ", and took " + std::to_string(took));
         tuples += rows;
+        most = std::max(most, memory.most());
+        if (!tight && most > DistinctTable::BytesFor(tuples, width) + (16 << 10))
+          throw std::runtime_error("a new set of " + std::to_string(width) + " took " + std::to_string(most) + " bytes for " + std::to_string(tuples) + " tuples");
       }
       CHECK(set.size() == tuples);
     }
@@ -473,6 +476,8 @@ const std::string kDistinctBy = "SELECT sum(a), count(*), max(a) FROM (SELECT v 
 void SetsThatFitStayInMemory() {
   Rows rows(4, false, 400'000);
   CHECK(!rows.WrittenBy(kDistinct, 20 << 20) && !rows.WrittenBy(kDistinctBy, 32 << 20));
+  // The second set is so small that each context keeps its own.
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 20 << 20));
   // All contexts have the same 40,000 groups. If each of them counted, the sums would not fit.
   CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
@@ -492,6 +497,14 @@ void SetsReachTheDisk(size_t threads, bool source) {
 }
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
+// At the end each context can get most groups of the others into its own table. That can take far more than the sets, which are
+// small here.
+void SetsAreAddedUpAtAnyLimit() {
+  Rows rows(16, false);
+  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit = limit / 8 * 9)
+    rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
+}
+
 void ASortLeavesWaitingRowsAlone() {
   const FewRowsWait wait;
   Rows rows(2, false, 400'000);
@@ -586,6 +599,7 @@ int main() {
     RUN(SetsThatFitStayInMemory());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
+    RUN(SetsAreAddedUpAtAnyLimit());
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

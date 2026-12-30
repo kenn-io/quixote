@@ -339,9 +339,9 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   DistinctState state(&resource, budget, *plan, operands, 2);
   KernelScratch scratch(&resource);
   const auto fills = [&](bool full) {
-    CHECK(!state.Full() && !state.Asks());
+    CHECK(!state.Full());
     state.IngestBatch(0, scratch, Columns(input), 0, rows, {});
-    CHECK(state.Full() == full && state.Asks() && state.Tuples().all == rows);
+    CHECK(state.Full() == full && state.WorkToFinish().tuples == rows);
     size_t written = 0;
     while (const auto frame = state.PopSpillKeyFrame(0, frames, 4096, 1 << 20)) written += frame->num_rows();
     CHECK(written == rows);
@@ -353,10 +353,10 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   state.KeepFree(kept);
   fills(false);
   const auto most = limit - kept - budget->state()->Used();
-  CHECK(state.KeepRoomForGroups(most) && state.KeepRoomForGroups(most));  // Not twice at the same time.
+  CHECK(state.KeepRoomForNextBatches(most) && state.KeepRoomForNextBatches(most));  // Not twice at the same time.
   fills(true);
   fills(false);  // They went to disk as well.
-  CHECK(!state.KeepRoomForGroups(limit) && state.Full());
+  CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
 }
 
 int main() {
