@@ -186,12 +186,53 @@ SELECT t.id, l.a FROM (SELECT * FROM t WHERE id > 5) t, LATERAL (SELECT u.a FROM
 ----
 id int32  a int32
 
-# A condition with a subquery, and one that reads no table.
+# The same for a condition over two tables. The text x is no number, and its row meets none of t. The order of the tables must not
+# change so that the cast sees it.
+statement ok
+CREATE TABLE codes AS SELECT * FROM (VALUES (3, '7'), (4, 'x'), (5, '8')) AS v(a, s)
+
 query
-SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u) l WHERE l.a IN (SELECT w.k FROM w) AND l.a = t.a AND EXISTS (SELECT 1 FROM w WHERE w.k > t.a) ORDER BY t.id
+SELECT l.a, w.b FROM w JOIN (t CROSS JOIN LATERAL (SELECT codes.a, codes.s FROM codes) l) ON CAST(l.s AS INTEGER) = w.b WHERE t.a = l.a ORDER BY l.a
+----
+a int64  b int32
+3        7
+5        8
+
+query
+SELECT l.a, w.b FROM w CROSS JOIN (t JOIN LATERAL (SELECT codes.a, codes.s FROM codes) l ON t.a = l.a) WHERE CAST(l.s AS INTEGER) = w.b ORDER BY l.a
+----
+a int64  b int32
+3        7
+5        8
+
+query
+SELECT l.a, w.b FROM t, LATERAL (SELECT codes.a, codes.s FROM codes) l, w WHERE t.a = l.a AND CAST(l.s AS INTEGER) = w.b ORDER BY l.a
+----
+a int64  b int32
+3        7
+5        8
+
+query
+SELECT l.a, w.b FROM w, t, LATERAL (SELECT codes.a, codes.a - 4 AS zero FROM codes) l WHERE t.a = l.a AND 2 // l.zero < w.b - 5 ORDER BY l.a, w.b
+----
+a int64  b int32
+3        7
+3        8
+3        9
+5        8
+5        9
+
+# Conditions with a subquery. Each leaves another one of the two rows. The last condition reads no table.
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u) l WHERE l.a IN (SELECT w.k FROM w WHERE w.b < 8) AND l.a = t.a ORDER BY t.id
 ----
 id int32  a int32
 1         3
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u) l WHERE l.a = t.a AND EXISTS (SELECT 1 FROM w WHERE w.k < t.a) ORDER BY t.id
+----
+id int32  a int32
 2         5
 
 query

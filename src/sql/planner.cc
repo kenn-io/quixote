@@ -1849,23 +1849,25 @@ Relation PlanWithConditions(PlannerState& st, const Relation& rel, WaitingCondit
 
 // The same for inner joins that were planned before the tables beside them, as those of a LATERAL subquery that reads nothing of
 // the tables before it. If a condition reads them, their tables and conditions join the others, so that all of them can be put in
-// a good order. Returns whether they did. Otherwise the conditions on these joins alone go below them.
+// a good order. Returns whether they did. Otherwise the conditions on these joins alone go below them. If a condition that reads
+// them can fail, they stay as they are: in another order, it could see rows that these joins drop.
 bool OpenInnerJoins(PlannerState& st, std::vector<Relation>& leaves, size_t leaf, std::vector<ExprAst>& preds) {
   // In a chain of LATERAL, each join opens the one before it, and then looks for an order again. With twelve tables, a chain of 14
   // took 100 ms to plan, and 5 ms with eight.
   constexpr size_t kMostTables = 8;
   const Relation rel = leaves[leaf];
+  std::vector<ColumnRef> columns;
+  for (const auto& l : leaves) columns.insert(columns.end(), l.columns.begin(), l.columns.end());
   std::vector<ExprAst> own, rest;
   bool read = false, safe = true;
-  const auto can_fail = [&](const ExprAst& p) { return CanFail(st, p, rel.columns); };
+  const auto can_fail = [&](const ExprAst& p) { return CanFail(st, p, columns); };
   for (auto& p : preds) {
     std::set<size_t> deps;
     if (!ContainsSubquery(p)) CollectLeafDeps(p, leaves, deps);
-    read = read || deps.contains(leaf);
-    const bool alone = deps.size() == 1 && deps.contains(leaf);
-    // Below the join, such a condition would see rows that the join drops.
-    if (alone) safe = safe && !can_fail(p);
-    (alone ? own : rest).push_back(std::move(p));
+    const bool reads = deps.contains(leaf);
+    read = read || reads;
+    if (reads) safe = safe && !can_fail(p);
+    (reads && deps.size() == 1 ? own : rest).push_back(std::move(p));
   }
   auto on = rel.inputs->on;
   if (read && safe && leaves.size() + rel.inputs->inputs.size() <= kMostTables + 1 && std::ranges::none_of(on, can_fail)) {
