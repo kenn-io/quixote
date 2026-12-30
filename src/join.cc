@@ -4,6 +4,7 @@
 #include "nested.h"
 #include "nested_copy.h"
 #include "pair_filter.h"
+#include "join_range.h"
 #include "join_lookup.h"
 #include "range_publisher.h"
 #include "restored_order.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstring>
 #include <deque>
 #include <numeric>
@@ -146,6 +148,7 @@ constexpr uint64_t kRangePairs = 1 << 20;
 // The same if such a join tests runs of rows, and the pairs that one step of it tests. A run also takes time to begin.
 constexpr uint32_t kRunRows = 1 << 14;
 constexpr uint32_t kStepPairs = 1 << 16;
+constexpr uint32_t kVisits = 256;  // The probe rows of one step whose tests ExpandRange counts.
 constexpr size_t kPrefetchRows = 1u << 20;
 constexpr uint32_t missing = UINT32_MAX;
 template <class F>
@@ -1766,6 +1769,7 @@ class BuildStore {
   size_t batch_count() const { return rows_.batches(); }
   Row RowOf(uint32_t id) const { return rows_[id]; }
   const Batch& BatchAt(uint32_t batch) const { return batches_[batch]; }
+  std::span<const Batch> batches() const { return batches_; }
 
   // How much memory the query gets back with the build rows, without what is in the resource of the join.
   uint64_t OwnedBytes(const QueryBudget& budget) const {
@@ -2501,6 +2505,19 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
   return std::max<size_t>(count, 1);
 }
 
+// What a context of a join with a RangeSearch knows about its range of probe rows.
+static_assert(RangeSearch::kBlock == kLookup);
+struct RangeProbe {
+  std::optional<bool> bound;      // Whether the search has the bounds of these rows. Nothing before the first of them.
+  bool enters = false;            // The probe row at `lane` has not begun.
+  uint32_t place = 0, stop = 0;   // where it is in the order, and up to where. Both are zero if its key has none.
+  bool exact = false;             // as in RangeSearch::Place
+  uint32_t tested = 0;            // or how many rows of the key were tested one by one, and are not counted yet
+  uint32_t last = missing;        // the last build row that it got from the order
+  uint32_t from = 0;              // It had all build rows before this one when it turned to the order.
+  std::optional<std::pair<int64_t, uint32_t>> after;  // Once the order is gone, leave out what was before this: key and row.
+};
+
 struct ProbeContext {
   explicit ProbeContext(BudgetResource* r)
       : lookup(r), candidates(r), result(r), selection(r), scratch(r), places(r) {}
@@ -2528,7 +2545,53 @@ struct ProbeContext {
   std::optional<PairFilter> for_left, for_build;
   uint32_t step = kRunRows;
   std::pmr::vector<uint32_t> places;
+  bool in_runs = false;  // whether the range goes through ExpandRuns
+  std::optional<RangeProbe> range;  // Only while the join has an order.
 };
+
+// Whether the conditions beside the keys are no error for any pair. Then a right semi or anti join can leave out the build rows that
+// have a partner already.
+bool FilterNeverThrows(const JoinPlan& plan) {
+  return plan.filter && std::ranges::all_of(plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+}
+
+// A right semi or anti join without other conditions only marks the build rows with a partner, lock-free, and emits them later. Goes
+// on with the range of `p`, for a limited number of build rows. The chain of a key is passed over once its head is marked.
+void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
+  size_t visited = 0;
+  while (p.lane < p.count && visited < kPairs) {
+    if (p.lane == p.probed) {
+      const auto n = std::min(kLookup, p.count - p.lane);
+      store.Probe(*p.left, p.begin + p.lane, n, p.lookup);
+      p.probed += n;
+      p.next = p.lookup.groups[0];
+    }
+    if (p.next != missing) {
+      const uint32_t head = p.lookup.groups[p.lane % kLookup];
+      if (p.next == head && matched.Test(head, std::memory_order_acquire)) {
+        p.next = missing;
+      } else {
+        // Mark tail links before the chain head so another context only skips
+        // the chain once every duplicate build row in it has been marked.
+        uint32_t cur = p.next == head ? store.Next(head) : p.next;
+        while (cur != missing && visited < kPairs) {
+          matched.Set(cur, std::memory_order_relaxed);
+          cur = store.Next(cur);
+          ++visited;
+        }
+        if (cur != missing) {
+          p.next = cur;
+          return;
+        }
+        matched.Set(head, std::memory_order_release);
+        ++visited;
+        p.next = missing;
+      }
+    }
+    ++p.lane;
+    if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+  }
+}
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
 // the budget is joined in build chunks. Probe matches survive chunk boundaries
@@ -2566,6 +2629,7 @@ class GraceJoin {
             const RestoredOrder* order, JoinReplaySteps steps)
       : plan_(plan), budget_(budget), r_(r), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
         contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
+        filter_non_throwing_(FilterNeverThrows(plan)),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
@@ -3343,8 +3407,15 @@ class GraceJoin {
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (fresh && out.op) probe.rows = p.count;
+    const bool right_only = RightOnly(plan_.type);
+    if (right_only && !plan_.filter) {
+      MarkPartners(*chunk_, right_hits_, p);
+      return InvokeResult::Ready;
+    }
     const auto kept = p.candidates.size();  // Pairs that the last batch had no room for.
-    while (p.lane < p.count && p.candidates.size() < matches_.pairs) {
+    const bool skip_matched = right_only && filter_non_throwing_;
+    size_t visited = 0;
+    while (p.lane < p.count && p.candidates.size() < matches_.pairs && visited < kPairs * 4) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
         chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
@@ -3357,14 +3428,15 @@ class GraceJoin {
         p.next = missing;
       }
       if (p.next != missing) {
-        p.candidates.push_back({row, p.next});
+        ++visited;
+        if (!skip_matched || !right_hits_.Test(p.next)) p.candidates.push_back({row, p.next});
         p.next = chunk_->Next(p.next);
       }
       if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
     p.pairs += p.candidates.size() - kept;
     if (p.candidates.empty()) return InvokeResult::Ready;
-    const bool emits = !LeftOnly(plan_.type) && !RightOnly(plan_.type);
+    const bool emits = !LeftOnly(plan_.type) && !right_only;
     std::span<const Pair> pairs = p.candidates;
     if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
     const auto taken = pairs.size();
@@ -3452,6 +3524,7 @@ class GraceJoin {
   const uint64_t probe_bytes_;
   const size_t contexts_;
   const JoinReplaySteps steps_;
+  const bool filter_non_throwing_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
   const size_t holders_, all_contexts_;
@@ -3533,8 +3606,7 @@ class JoinState {
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
-        filter_non_throwing_(plan.filter && std::ranges::all_of(
-            plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
+        filter_non_throwing_(FilterNeverThrows(plan)),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
         emitted_(plan, resource_.get()) {
@@ -3564,6 +3636,8 @@ class JoinState {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
+          if (store_->row_count() >= RangeSearch::kFewest)
+            if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
@@ -4015,7 +4089,7 @@ class JoinState {
         // Without keys, each probe row meets every build row. Bound the pairs in a
         // range, so that a few probe rows still spread over the contexts.
         if (plan_.filter && plan_.right_keys.empty())
-          quantum = std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, InRuns() ? kRunRows : kLookup);
+          quantum = SearchesAll(index) ? kLookup : std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, InRuns() ? kRunRows : kLookup);
         if (membership) quantum = most_;
         local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
         if (membership) {
@@ -4060,16 +4134,38 @@ class JoinState {
       return InvokeResult::Ready;
     }
     const bool start = local.lane == 0 && local.next == missing;
-    if (InRuns()) {
+    if (start && range_ && range_->ready() && plan_.right_keys.empty())
+      if (const auto reading = range_->Read(index); reading && range_->IsInLongSort(reading, 0)) return InvokeResult::Waiting;
+    // Another context can have published an order since this one got its range. Then the range can have more rows than a lookup, and
+    // only ExpandRuns takes those.
+    if (start) local.in_runs = InRuns() && (local.count > kLookup || !SearchesAll(index));
+    if (local.in_runs) {
       if (start) local.next = 0;
-      ExpandRuns(local, query);
+      const auto tests = ExpandRuns(local, query);
+      // Such a test takes a fraction of the time of one in Expand.
+      if (range_ && range_->ready()) CountKeyTests(index, 0, tests / 4, query);
+      else if (range_) CountTests(index, tests / 4, 0, query);
       return InvokeResult::Ready;
     }
     if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
+      if (local.range) {
+        local.range->bound.reset();
+        local.range->enters = true;
+      }
     }
+    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? InvokeResult::Ready : InvokeResult::Waiting;
+    if (range_ && InRuns() && local.next == 0 && !local.matched && local.result.empty()) {
+      // The query took back the memory of the order, or the search cannot do these probe rows. So they go through ExpandRuns again.
+      local.in_runs = true;
+      ExpandRuns(local, query);
+      return InvokeResult::Ready;
+    }
+    const auto first = local.lane;
+    const bool expands = local.result.empty();
     Expand(local, query);
+    if (range_ && expands) CountTests(index, local.candidates.size(), local.lane - first + 1, query);
     return InvokeResult::Ready;
   }
 
@@ -4109,6 +4205,7 @@ class JoinState {
       query.Wake();
     }
     output.ReleaseBatches();
+    range_.reset();
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
@@ -4244,43 +4341,6 @@ class JoinState {
     p.pending = MakeSinkBatch(budget_, plan_.schema, selected.size(), columns);
   }
 
-  // Mark matched build rows lock-free without emitting during probe.
-  void ProbeRightMembership(ProbeContext& p) {
-    size_t visited = 0;
-    while (p.lane < p.count && visited < kPairs) {
-      if (p.lane == p.probed) {
-        const auto n = std::min(kLookup, p.count - p.lane);
-        store_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
-        p.probed += n;
-        p.next = p.lookup.groups[0];
-      }
-      if (p.next != missing) {
-        const uint32_t head = p.lookup.groups[p.lane % kLookup];
-        if (p.next == head && matched_build_.Test(head, std::memory_order_acquire)) {
-          p.next = missing;
-        } else {
-          // Mark tail links before the chain head so another context only skips
-          // the chain once every duplicate build row in it has been marked.
-          uint32_t cur = p.next == head ? store_->Next(head) : p.next;
-          while (cur != missing && visited < kPairs) {
-            matched_build_.Set(cur, std::memory_order_relaxed);
-            cur = store_->Next(cur);
-            ++visited;
-          }
-          if (cur != missing) {
-            p.next = cur;
-            return;
-          }
-          matched_build_.Set(head, std::memory_order_release);
-          ++visited;
-          p.next = missing;
-        }
-      }
-      ++p.lane;
-      if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
-    }
-  }
-
   // Each context records the build rows its own range matched, outside
   // mutex_, so the others go on probing. The unmatched rows are read only
   // after every range has published under mutex_.
@@ -4292,7 +4352,7 @@ class JoinState {
 
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
-    if (RightOnly(plan_.type)) return ProbeRightMembership(p);
+    if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.lane == p.probed) {
@@ -4332,15 +4392,17 @@ class JoinState {
 
   // Does what Expand does for a join without keys, but copies no row before the filter has kept its pair. One row of a side at a
   // time meets a run of rows of the other side. Goes on until there is a whole batch or many pairs were tested, because the
-  // threads meet after each call.
-  void ExpandRuns(ProbeContext& p, const QueryState& query) {
+  // threads meet after each call. Returns how many it tested.
+  uint64_t ExpandRuns(ProbeContext& p, const QueryState& query) {
     const auto build = static_cast<uint32_t>(store_->row_count());
-    for (uint64_t tested = 0; p.lane < p.count && p.result.size() < p.most && tested < kRangePairs;) {
+    uint64_t tested = 0;
+    while (p.lane < p.count && p.result.size() < p.most && tested < kRangePairs) {
       const auto lanes = std::min(p.count - p.lane, kStepPairs / build);
       if (p.next == 0 && lanes >= build) tested += uint64_t{TestBuildRows(p, build, std::min({lanes, p.step, p.most * 4}))} * build;
       else tested += TestLeftRow(p, build);
     }
     Emit(p, query, p.most);
+    return tested;
   }
 
   template <class Make>
@@ -4435,10 +4497,7 @@ class JoinState {
     if (!p.result.empty()) return Emit(p, query);
     auto& candidates = p.candidates;
     candidates.clear();
-    const bool keep_left = KeepUnmatchedLeft(plan_.type);
-    const bool right_only = RightOnly(plan_.type);
-    const bool left_only = LeftOnly(plan_.type);
-    const bool skip_matched = right_only && filter_non_throwing_;
+    const bool skip_matched = RightOnly(plan_.type) && filter_non_throwing_;
     const auto first = p.lane, begin = p.begin, count = p.count;
     // The cursor advances over at most one minibatch of left rows and one batch
     // of matching build rows. Resume a long duplicate chain at its saved link.
@@ -4471,11 +4530,19 @@ class JoinState {
       }
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
-    if (right_only) {
-      for (auto idx : selected) matched_build_.Set(candidates[idx].right, std::memory_order_relaxed);
+    Settle(p, query, first, selected);
+  }
+
+  // Goes on with the candidates that the filter selected. They are for the probe rows from `first` to `lane`. All before `lane` have no
+  // others.
+  void Settle(ProbeContext& p, const QueryState& query, uint32_t first, std::span<const uint32_t> selected) {
+    const std::span<const Pair> pairs = p.candidates;
+    const auto begin = p.begin, count = p.count;
+    if (RightOnly(plan_.type)) {
+      for (auto idx : selected) matched_build_.Set(pairs[idx].right, std::memory_order_relaxed);
       return;
     }
-    const std::span<const Pair> pairs = candidates;
+    const bool keep_left = KeepUnmatchedLeft(plan_.type), left_only = LeftOnly(plan_.type);
     const bool semi = plan_.type == JoinType::LeftSemi, keep_unmatched = keep_left || plan_.type == JoinType::LeftAnti;
     std::size_t i = 0, selected_at = 0;
     bool matched = p.matched;
@@ -4500,12 +4567,219 @@ class JoinState {
     Emit(p, query);
   }
 
+  // Whether a join without keys finds all its pairs in an order.
+  bool SearchesAll(size_t context) {
+    if (!range_ || !range_->ready() || !plan_.right_keys.empty()) return false;
+    const auto reading = range_->Read(context);
+    return reading && range_->HasOrder(reading, 0);
+  }
+
+  // Counts rows that were tested one by one for so many probe rows, as long as the join has no order.
+  void CountTests(size_t context, uint64_t tests, uint32_t probes, const QueryState& query) {
+    range_->Tested(context, tests, probes, store_->batches(), static_cast<uint32_t>(store_->row_count()), Free(), query);
+  }
+  // The same after that, for one key.
+  void CountKeyTests(size_t context, uint32_t head, uint64_t tests, QueryState& query) {
+    if (range_->TestedKey(context, head, static_cast<uint32_t>(std::min<uint64_t>(tests, UINT32_MAX)), query, [&](uint32_t row) { return store_->Next(row); }))
+      query.Wake();
+  }
+
+  // Whether the context goes on in ExpandRange. Before the join has an order, after the query has taken its memory back, and for
+  // probe rows whose bounds the search cannot have, it does and needs no more than a join without a range.
+  bool UsesOrder(ProbeContext& p, size_t context) {
+    if (range_->ready()) {
+      if (!p.range) p.range.emplace();
+      if (!p.range->bound) p.range->bound = range_->Bind(context, *p.left, p.begin, p.count);
+      return *p.range->bound;
+    }
+    // In the middle of a row, only ExpandRange knows where to go on.
+    if (p.range && (p.range->enters || (!p.range->stop && !p.range->after))) p.range.reset();
+    return p.range.has_value();
+  }
+
+  // Does what Expand does for a join with a range of a build value. If the key of a probe row has an order, only the build rows in
+  // the range are candidates, and most often they need no test. Otherwise all rows of the key are, as in Expand. Returns false if it
+  // can do nothing before another thread has sorted the rows of a key.
+  bool ExpandRange(ProbeContext& p, QueryState& query, size_t context) {
+    if (!p.result.empty()) {
+      Emit(p, query);
+      return true;
+    }
+    auto& r = *p.range;
+    auto& candidates = p.candidates;
+    const bool skip_matched = RightOnly(plan_.type) && filter_non_throwing_;
+    // One match settles a row of a semi or anti join.
+    const bool one_is_enough = LeftOnly(plan_.type) && range_->rest(true).predicates.empty();
+    const auto first = p.lane, begin = p.begin, count = p.count;
+    if (r.enters) {  // Nothing holds any more of the row before.
+      r.place = r.stop = r.tested = r.from = 0;
+      r.last = missing;
+      r.after.reset();
+    }
+    candidates.clear();
+    if (range_->ready()) candidates.reserve(p.most);  // Nothing may allocate while there is a Reading.
+    struct Visit { uint32_t head, tests; };
+    std::array<Visit, kVisits> visits;
+    size_t visit_count = 0;
+    std::bitset<kLookup> ordered;           // the probe rows whose candidates come from an order
+    bool one_by_one = false, exact = true;  // Whether other candidates do not, and whether those need no test for the end.
+    bool waits = false;
+    const auto find = [&](const RangeSearch::Reading& reading, uint32_t lane) {
+      auto found = range_->Find(reading, p.lookup.groups[lane], lane);
+      if (found && found->begin != found->end && one_is_enough && found->exact) found->end = found->begin + 1;
+      return found;
+    };
+    auto after = r.after;
+    const auto start = r.place;
+    const auto last = r.last;
+    auto from = r.from;  // of the row at `first`
+    {
+      const auto reading = range_->Read(context);
+      auto lane = p.lane, next = p.next, place = r.place, stop = r.stop, tested = r.tested;
+      const auto count_visit = [&] {
+        if (tested >= RangeSearch::kFewest && visit_count < kVisits) visits[visit_count++] = {p.lookup.groups[lane], std::exchange(tested, 0)};
+      };
+      const auto enter = [&] {
+        place = stop = tested = r.from = 0;
+        r.after.reset();
+        r.last = missing;
+        const auto head = p.lookup.groups[lane];
+        if (!reading || head == missing) return head;
+        const auto found = find(reading, lane);
+        if (!found) {
+          r.enters = waits = range_->IsInLongSort(reading, head);
+          return head;
+        }
+        if (found->begin == found->end) return missing;
+        ordered.set(lane);
+        exact &= r.exact = found->exact;
+        place = found->begin;
+        stop = found->end;
+        return range_->RowAt(reading, place);
+      };
+      if (r.enters) {
+        r.enters = false;
+        next = enter();
+      } else if (stop && !reading) {
+        // The query took the memory of the order back in the middle of this row. Go through all rows of the key.
+        if (last != missing) {
+          const auto [batch, row] = store_->RowOf(last);
+          after = r.after = {range_->KeyOf(store_->BatchAt(batch), row), last};
+        }
+        place = stop = 0;
+        next = from ? from : p.lookup.groups[lane];
+      } else if (stop) {
+        ordered.set(lane);
+        exact &= r.exact;
+      } else if (reading && next != missing && !after) {
+        // It is in the middle of the rows of a key, which come in ascending order one by one. If there is an order by now, it takes the
+        // others from there.
+        if (const auto found = range_->Find(reading, p.lookup.groups[lane], lane)) {
+          from = r.from = next;
+          ordered.set(lane);
+          exact &= r.exact = found->exact;
+          place = found->begin;
+          stop = found->end;
+          next = place < stop ? range_->RowAt(reading, place) : missing;
+          tested = 0;
+        } else {
+          waits = range_->IsInLongSort(reading, p.lookup.groups[lane]);
+        }
+      }
+      size_t visited = 0;
+      while (lane < count && candidates.size() < p.most && visited < kPairs * 4 && !waits) {
+        if (next != missing) {
+          ++visited;
+          if (next >= r.from && (!skip_matched || !matched_build_.Test(next, std::memory_order_relaxed))) candidates.push_back({begin + lane, next});
+          if (stop) {
+            next = ++place < stop ? range_->RowAt(reading, place) : missing;
+          } else {
+            one_by_one = true;
+            ++tested;
+            next = store_->Next(next);
+          }
+        }
+        if (next == missing) {
+          count_visit();
+          place = stop = tested = 0;
+          if (++lane < count) next = enter();
+        }
+      }
+      count_visit();
+      p.lane = lane, p.next = next;
+      r.place = place, r.stop = stop, r.tested = tested;
+      if (stop && !candidates.empty() && candidates.back().left == begin + lane) r.last = candidates.back().right;
+    }
+    std::span<const uint32_t> selected;
+    const auto& filter = one_by_one ? *plan_.filter : range_->rest(exact);
+    if (filter.predicates.empty()) {
+      p.selection.resize(std::max(p.selection.size(), candidates.size()));
+      std::iota(p.selection.begin(), p.selection.begin() + candidates.size(), uint32_t{0});
+      selected = std::span(p.selection).first(candidates.size());
+    } else if (!candidates.empty()) {
+      std::span<const Pair> pairs = candidates;
+      const auto batch = GatherFit(p, pairs, plan_.combined, false, query);
+      if (const auto fit = pairs.size(); fit < candidates.size()) {
+        // Go on with the first one that has no room.
+        const auto next = candidates[fit];
+        const auto lane = next.left - begin;
+        const auto taken = std::ranges::count(candidates.begin(), candidates.begin() + fit, next.left, &Pair::left);
+        p.lane = lane, p.next = next.right;
+        r.enters = false;
+        r.place = r.stop = r.tested = 0;
+        r.after = lane == first ? after : std::nullopt;
+        r.from = lane == first ? from : 0;
+        if (r.from && ordered[lane]) {
+          // The place of this one is not known, as the order also has rows that came before. So go on one by one after it.
+          const auto before = taken ? candidates[fit - 1].right : last;
+          if (before != missing) {
+            const auto [build_batch, row] = store_->RowOf(before);
+            r.after = {range_->KeyOf(store_->BatchAt(build_batch), row), before};
+          }
+          p.next = r.from;
+        } else if (ordered[lane]) {
+          r.last = taken ? candidates[fit - 1].right : lane == first ? last : missing;
+          if (const auto reading = range_->Read(context)) {
+            const auto found = find(reading, lane);
+            // A right semi join can have left out rows here that have a match. Then some come again, which does no harm.
+            r.place = static_cast<uint32_t>((lane == first && start ? start : found->begin) + taken);
+            r.stop = found->end;
+            r.exact = found->exact;
+          } else {
+            r.stop = 1;  // The next step sees that the order is gone, and goes on after `last`.
+          }
+        }
+        candidates.resize(fit);
+      }
+      selected = SelectRows(p.scratch, filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
+      if (after && !selected.empty()) {
+        const auto keys = range_->KeysOf(Columns(batch), selected, static_cast<uint32_t>(candidates.size()));
+        size_t kept = 0;
+        for (size_t i = 0; i < selected.size(); ++i) {
+          const auto pair = candidates[selected[i]];
+          if (pair.left != begin + first || std::pair(keys[i], pair.right) > *after) p.selection[kept++] = selected[i];
+        }
+        selected = std::span(p.selection).first(kept);
+      }
+    }
+    const auto lane = p.lane;
+    Settle(p, query, first, selected);
+    const bool worked = lane != first || !candidates.empty();
+    if (p.lane != lane) {  // A match settled the row.
+      r.enters = true;
+    }
+    for (const auto& visit : std::span(visits).first(visit_count))
+      if (range_->ready()) CountKeyTests(context, visit.head, visit.tests, query);
+    return worked || !waits;
+  }
+
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
   std::optional<JoinSequence> sequence_;
   std::optional<BuildStore> store_;
   MatchedBits matched_build_;
+  std::optional<RangeSearch> range_;  // Set with the build side, if the filter gives a range.
   // Set under mutex_ when the probe input has ended and every probe range has
   // published. Contexts then take ranges of build rows from tail_position_.
   bool tail_ = false;

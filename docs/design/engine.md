@@ -300,6 +300,31 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+
+Conditions such as `b.t <= p.t AND b.t > p.t - 5` give each left row a range of one
+value of the right rows (`RangeTerms`). A join first tests all rows with the same key.
+Once it has tested as many as it keeps, or 16 times as many if the keys have few rows, it
+takes memory for an order (`RangeSearch`). A key gets one when that costs less than the
+tests of its rows so far: one thread puts its rows in the order of the value, and from
+then on a binary search finds the range. So keys with few rows, or few that ask for them,
+cost nothing, and no estimate is needed. The others go on testing rows while one thread
+sorts, and turn to the order in the middle of a row. A key with more than 65,536 rows is
+the exception. Its tests would be a waste, so the contexts that need it wait. If a range
+begins in one column and ends in another, the order is that of the begins, and the
+latest end so far, which never falls, tells where the search can start.
+
+Whether a query fails must not depend on when a key gets its order. An error in one
+condition does not count for a pair that another one drops, so the search can leave out
+such pairs. Where a bound cannot be computed, all rows are tested as before. In two cases
+a join does not search at all: if it could use one half of a `BETWEEN` and the other half
+can fail, since a `BETWEEN` fails also if one half is false, and if a semi or anti join
+has another condition that can fail, since it leaves a row at its first match.
+
+The order and the bounds of the left rows are spare memory. The order takes at most a
+quarter of what is free, and when the query runs out, `GiveBack` frees both at once, also
+while a left row is in the middle of its range. That row then goes through all rows of
+its key and leaves out what it had. Joins on disk do not search.
+
 A join on disk finishes one partition after the other, so its rows come out in
 another order. A plan can ask for the order of the left rows
 (`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
