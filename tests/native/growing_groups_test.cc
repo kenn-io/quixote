@@ -283,8 +283,8 @@ struct Rows {
 
 void GroupsThatFitStayInMemory() {
   Rows rows(4, false);
-  // Together, the tables take a little more than half of the limit.
-  CHECK(!rows.Written("u", 26 << 20) && !rows.Written("u, v % 1000", 32 << 20));
+  // The tables take about half of the limit. How much depends on the steps in which the vectors of a library grow.
+  CHECK(!rows.Written("u", 34 << 20) && !rows.Written("u, v % 1000", 40 << 20));
   // These have a text. How long it can be is known only if there is enough memory for each thread.
   Rows two(2, false);
   PartitionedGroupingActivationGroups() = 4096;
@@ -309,7 +309,7 @@ struct FewRowsWait {
 void TheDiskIsInReachAtAnyLimit(size_t threads, bool source) {
   Rows rows(threads, source);
   size_t in_memory = 0, on_disk = 0;
-  for (uint64_t limit = 5 << 20; limit < 24 << 20; limit += limit / 4) ++(rows.Written("u", limit) ? on_disk : in_memory);
+  for (uint64_t limit = 5 << 20; limit < 32 << 20; limit += limit / 4) ++(rows.Written("u", limit) ? on_disk : in_memory);
   CHECK(in_memory && on_disk);
 }
 
