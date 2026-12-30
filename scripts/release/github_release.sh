@@ -48,6 +48,9 @@ if [ "$mode" = check ]; then
   later=$(git diff --name-only "$commit" origin/main | matters)
   say "main has changed nothing in the packages since then${later:+, except: $later}" [ -z "$later" ]
   say "there is no tag v$version yet" [ -z "$tag" ]
+  # Without a reviewer, the tag alone brings the packages to PyPI, before anybody has tried them.
+  rules=$(gh api "repos/$repository/environments/pypi" --jq '[.protection_rules[].type] | join(" ")')
+  say "somebody has to approve the upload to PyPI (rules of the environment pypi: ${rules:-none})" grep -qw required_reviewers <<< "$rules"
 else
   say "the tag v$version is on this commit" [ "$tag" = "$commit" ]
   latest=$(curl -sf https://pypi.org/pypi/quixote-engine/json | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')

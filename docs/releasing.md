@@ -186,7 +186,7 @@ of it. In this order no link is ever dead:
 | 2 | The owner agrees to this commit. | |
 | 3 | Set the tag `v<version>` on it and push the tag. **This starts `publish.yml`.** | |
 | 4 | Try exactly the files that would be uploaded. The run takes about 40 minutes and then waits. | `publish_check.sh RUN COMMIT VERSION` |
-| 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** | |
+| 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** GitHub asks only if the environment has a required reviewer, so `github_release.sh` looks for one before the tag. | |
 | 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
 | 7 | Put the website of the same commit live, as described below. | |
 | 8 | Check the tag, PyPI and the website, then publish the release on GitHub at that tag. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
