@@ -45,6 +45,26 @@ sym utf8  total int64
 A         84
 B         12
 
+# A length added to the beginning of a bar makes another time of it, which is not that of the groups. So they stand by the symbol first.
+statement ok
+CREATE TABLE ticks AS SELECT * FROM (VALUES ('B', TIMESTAMPTZ '2026-01-05 14:30:00+00'), ('A', TIMESTAMPTZ '2026-01-05 14:30:03+00'), ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00')) AS t(sym, ts)
+
+program
+parameter later : duration = 1 s
+
+input ticks
+  sym : text
+  time ts : instant
+
+table shifted: each group of ticks by sym, made = floor(ts, 2 s) + later
+
+table result: one group of shifted
+  first_sym = first(sym)
+  last_made = last(made)
+----
+first_sym utf8?  last_made timestamp(ns, UTC)?
+A                2026-01-05 14:30:01+00
+
 program error Invalid
 parameter least : float
 parameter most : float

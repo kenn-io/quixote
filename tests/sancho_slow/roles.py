@@ -228,7 +228,8 @@ class Reader:
         tokens = self.plain(tokens, source)
         if tokens in ([source.time], [source.name, ".", source.time]):
             return source.zone, 0
-        if len(tokens) < 4 or tokens[1] != "(" or tokens[-1] != ")":
+        # One call and nothing behind it. A value that was put in for its name has brackets, too, as in `floor(ts, 2 s) + (1 s)`.
+        if len(tokens) < 4 or tokens[1] != "(" or without_brackets(tokens[1:]) == tokens[1:]:
             return None
         function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
         of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
