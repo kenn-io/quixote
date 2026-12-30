@@ -96,7 +96,7 @@ const std::vector<Case> cases{
     // The window keeps all rows, while the sort before it still has them.
     {"SELECT i, x, max(x) OVER () AS m, lag(k) OVER (ORDER BY x, i) AS n FROM " + made + " AS a", 200, 1500, 2200},
     // Two sorts, one above the other and side by side.
-    {"SELECT row_number() OVER (ORDER BY x, i) AS a, row_number() OVER (ORDER BY k, i) AS b, i FROM " + made + " AS a", 250, 2700, 3100},
+    {"SELECT row_number() OVER (ORDER BY x, i) AS a, row_number() OVER (ORDER BY k, i) AS b, i FROM " + made + " AS a", 250, 3050, 3300},
     {"SELECT i, row_number() OVER (ORDER BY x, i) AS a FROM " + made + " AS a UNION ALL SELECT i, row_number() OVER (ORDER BY k, i) FROM " + made + " AS b", 250, 1300, 2300},
     // A sort above a grouping, and a grouping above a sort.
     {"SELECT x, s FROM (SELECT x, sum(i) AS s FROM t GROUP BY x) AS a ORDER BY s, x", 200, 4500, 0},
@@ -215,7 +215,7 @@ void OthersTakeMemoryAtAnyMoment(const std::filesystem::path& disk) {
       if (held_for && (!--held_for || (tight && !early))) *taken = {}, held_for = 0;
       if (held_for || sort.random() % 24) return;
       // What is left is enough for one batch and its index, and later for a merge of a few runs.
-      const uint64_t left = early ? 40 << 10 : 170 << 10, room = Driver::Room(budget);
+      const uint64_t left = early ? 40 << 10 : 220 << 10, room = Driver::Room(budget);
       if (room > left) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), room - left), held_for = 1 + sort.random() % 30, tight = early;
     };
     const auto written = sort.Run();

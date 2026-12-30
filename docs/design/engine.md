@@ -384,10 +384,10 @@ With a spill directory, a sort stays in memory as long as its rows fit. It knows
 what it takes to order them: 32 bytes for each. While it uses less than a third of
 Q, there is nothing to decide. After that it takes more rows only if that and a
 reserve are free. The reserve is 16 MiB for each context, or Q/16, or twice the
-most that the stages below have taken so far, whichever is largest. Several sorts
-of a query add up what they will need (`BudgetState::sorts_need`), so that they do
-not count on the same free bytes. Once any stage of the query has written to disk,
-a third of Q is the limit again.
+most that the stages below have taken so far, whichever is largest. It takes the
+memory for its index while the rows come in, so that a scan does not count on it.
+What is missing then, several sorts of a query add up (`BudgetState::sorts_need`).
+Once any stage of the query has written to disk, a third of Q is the limit again.
 
 A stage above can need the memory while the sort still has all its rows, and it
 does not ask before: a list that is full asks for twice its size at once. So

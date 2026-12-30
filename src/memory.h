@@ -148,6 +148,8 @@ struct BudgetState {
   std::atomic<uint32_t> announcements{0};
   // What the rows take that sorts have, and what the sorts will ask for to order them. See SortClaims.
   std::atomic<uint64_t> in_sorts{0}, sorts_need{0};
+  // How many sorts have runs on disk that they still have to read.
+  std::atomic<uint64_t> sorts_on_disk{0};
   // Whether any stage has written to disk.
   std::atomic<bool> on_disk{false};
   // In the list of the ledger. A closed query leaves it when it has given all its working memory back, so that results
