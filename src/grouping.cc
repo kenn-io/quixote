@@ -1253,6 +1253,29 @@ std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
 }
 
+GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
+  Growth growth;
+  const auto groups = size() + rows;
+  const auto add = [&](const auto& array, size_t per_group, bool in_steps) {
+    const auto need = array.size() + rows * per_group;
+    if (need <= array.capacity()) return;
+    // A full array doubles. One that does so more than once ends below twice of what it needs, beside the one before.
+    const bool once = in_steps || need <= 2 * array.capacity();
+    const auto next = in_steps ? std::max(groups, size() + size() / 8) * per_group : once ? 2 * array.capacity() : 2 * need;
+    growth.more += (next - array.capacity()) * sizeof(array[0]);
+    growth.moved = std::max(growth.moved, (once ? array.capacity() : need) * sizeof(array[0]));
+  };
+  add(keys_, key_count_, tight);
+  add(valid_, key_count_, tight);
+  add(accumulators_, aggregate_count_, tight);
+  add(decimal_sums_, decimal_count_, tight);
+  add(aggregate_storage.numbers, std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op) || NarrowAverage(*e); }), false);
+  add(aggregate_storage.strings, std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); }), false);
+  if (const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); }))
+    growth.more += strings.GrowthBytes(rows * texts);
+  return growth;
+}
+
 void GroupState::AllowAppending() {
   size_t texts = 0;
   for (const auto& key : plan.keys) {
@@ -2158,6 +2181,21 @@ void NumericPartitions::Append(std::span<const Column> input, uint64_t begin, ui
     bytes[mask] = std::byte{counts};
     Add({reinterpret_cast<const char*>(bytes + 4), length}, {bytes, record.size});
   }
+}
+
+uint64_t NumericPartitions::GrowthBytes(uint64_t rows) const {
+  // A partition takes a new frame with the first row that the last one has no place for. Most take one if the rows go to
+  // those with the least room.
+  std::array<uint32_t, 128> room;
+  assert(partitions.size() <= room.size());
+  const auto end = std::ranges::transform(partitions, room.begin(), [&](const auto& part) {
+    return part.rows ? static_cast<uint32_t>(max_rows_ - part.rows) : 0;
+  }).out;
+  std::sort(room.begin(), end);
+  uint64_t frames = 0;
+  for (auto left = room.begin(); left != end && *left < rows; ++left, ++frames) rows -= *left + 1;
+  frames += (rows + max_rows_ - 1) / max_rows_;
+  return frames * (capacity_ + (max_rows_ + 1) * sizeof(int32_t));
 }
 
 void NumericPartitions::Finish() {

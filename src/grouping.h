@@ -100,6 +100,8 @@ class NumericPartitions {
   void Append(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   void Append(const Batch& partials);
   void Finish();
+  // What so many more rows can allocate at most, whatever their keys are.
+  uint64_t GrowthBytes(uint64_t rows) const;
 
   struct Partition {
     explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -370,6 +372,11 @@ class GroupState {
   // encodes in at most `max_bytes`: at least one group, and none from `end` on.
   size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  // What it takes to add `rows` groups to the arrays of a partition: so many bytes `more` than now, and while the largest
+  // array moves to its new place also its old one, `moved`. Without the bytes of texts. With `tight` the arrays grow as
+  // ReserveMore lets them.
+  struct Growth { size_t more = 0, moved = 0; };
+  Growth GrowthOfPartition(size_t rows, bool tight) const;
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
   // Makes room for that many more groups, growing by an eighth and not to twice the

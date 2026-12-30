@@ -650,6 +650,23 @@ void SwissTable::reserve(size_t groups) {
   if (next > log_blocks_ && bytes_for(next) <= spare_bytes_) grow(next);
 }
 
+uint64_t SwissTable::GrowthBytes(size_t groups) const {
+  const size_t after = num_inserted_ + groups, pages = hashes_.size();
+  uint64_t bytes = 0;
+  if (!pages || groups > hashes_.back().capacity() - hashes_.back().size()) {
+    // The first page doubles when it is full. Each other one has its room from the beginning.
+    if (pages <= 1) bytes += 2 * std::min(after, kHashesPerPage) * sizeof(uint32_t);
+    bytes += ((after + kHashesPerPage - 1) / kHashesPerPage - std::max<size_t>(1, pages)) * kHashesPerPage * sizeof(uint32_t);
+  }
+  int next = log_blocks_;
+  while (next < 29 && after >= static_cast<size_t>(num_groups_for_resize(next))) ++next;
+  if (next == log_blocks_) return bytes;
+  // It can take two steps at once, see grow_when_full.
+  if (const int two = std::min(29, log_blocks_ + 2); next < two && bytes_for(two) <= spare_bytes_) next = two;
+  // A table that grows more than once has the last one beside the new one, which is half as large.
+  return bytes + bytes_for(next) + (next > log_blocks_ + 1 ? bytes_for(next - 1) : 0);
+}
+
 void SwissTable::grow_when_full() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");

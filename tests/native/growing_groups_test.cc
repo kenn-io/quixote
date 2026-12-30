@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+// Groups stay in memory as long as their tables can grow. If they cannot, there is still room to write them to disk.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <bit>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory_resource>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "check.h"
+#include "grouping.h"
+#include "growth_room.h"
+#include "query.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "radix_group.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "swiss_table.h"
+#include "test_platform.h"
+#include "utf8.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-growing-groups");
+};
+
+void TablesThatAskTogetherDoNotGetTheSameBytes() {
+  constexpr uint64_t limit = 16 << 20, part = limit / 16;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  const auto& state = *budget->state();
+  {
+    // Both see 16 free parts, of which two have to stay free. The first one has not allocated its eight parts yet.
+    GrowthRoom room(2 * part);
+    auto first = room.Take(state, 8 * part);
+    CHECK(first && !room.Refused());
+    CHECK(!room.Take(state, 7 * part) && room.Refused());
+    CHECK(room.Take(state, 6 * part));  // Given back at once.
+    // Until it gives back what it took, the bytes that it has allocated count twice.
+    auto table = MutableBuffer::Allocate(budget, 8 * part);
+    CHECK(!room.Take(state, 1));
+    first.reset();
+    CHECK(room.Take(state, 5 * part) && !room.Take(state, 7 * part));
+  }
+  // The same with threads that ask at the same moment, for a quarter each. Three fit beside what stays free.
+  for (int round = 0; round < 200; ++round) {
+    GrowthRoom room(2 * part);
+    constexpr size_t threads = 8;
+    std::barrier together(threads);
+    std::atomic<size_t> taken{0};
+    std::vector<std::thread> tables;
+    for (size_t i = 0; i < threads; ++i) tables.emplace_back([&] {
+      together.arrive_and_wait();
+      const auto got = room.Take(state, 4 * part);
+      taken += got.has_value();
+      together.arrive_and_wait();
+    });
+    for (auto& table : tables) table.join();
+    CHECK(taken >= 1 && taken <= 3 && room.Refused());
+    CHECK(room.Take(state, 14 * part));
+  }
+}
+
+// Knows the most memory that was in use since the last Mark.
+class Measured final : public std::pmr::memory_resource {
+ public:
+  void Mark() { most_ = live_; }
+  size_t live() const { return live_; }
+  size_t most() const { return most_; }
+ private:
+  void* do_allocate(size_t n, size_t alignment) override {
+    most_ = std::max(most_, live_ += n);
+    return std::pmr::new_delete_resource()->allocate(n, alignment);
+  }
+  void do_deallocate(void* p, size_t n, size_t alignment) override {
+    live_ -= n;
+    std::pmr::new_delete_resource()->deallocate(p, n, alignment);
+  }
+  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+  size_t live_ = 0, most_ = 0;
+};
+
+// A table never takes more than it asks for, whatever it groups.
+void TablesAskForEnough() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
+                       {"f", Type::Float64, false, {}}, {"d", Type::Decimal128(30, 2), false, {}}}, {}};
+  constexpr int64_t rows = 100'000;  // Enough for a lookup to take a page while nothing else grows.
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 512 << 20);
+  std::vector<Cell> k, v, f, d;
+  std::vector<std::string> texts;
+  for (int64_t i = 0; i < rows; ++i) {
+    k.push_back(i * 7919 % 90'000 * 1'000'003);
+    v.push_back(i);
+    f.push_back(std::bit_cast<int64_t>(i / 4.0));
+    texts.push_back(std::string(i % 5000 == 77 ? 40'000 : i % 40, 'x') + std::to_string(i * 7919 % 90'000));
+  }
+  const auto numbers = FixtureBatch({{schema.fields[0], schema.fields[2], schema.fields[3]}, {}}, {k, v, f});
+  auto wide = MutableBuffer::Allocate(budget, rows * sizeof(Int128));
+  for (int64_t i = 0; i < rows; ++i) {
+    const Int128 value = i;
+    std::memcpy(wide.data() + i * sizeof(value), &value, sizeof(value));
+  }
+  const std::vector<Column> columns{Columns(numbers)[0], MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return texts[i]; }),
+                                    Columns(numbers)[1], Columns(numbers)[2], {std::move(wide).Freeze(), {}}};
+  struct Case { const char* name; std::vector<Expr> keys, values; };
+  const std::vector<Case> cases{
+      {"a number", {Col("k")}, {CountRows(), Col("v").Sum().Alias("s")}},
+      {"no aggregate", {Col("k")}, {}},
+      {"three keys", {Col("k"), Col("v"), Col("f")}, {Col("v").Max().Alias("m")}},
+      {"a text", {Col("t")}, {CountRows()}},
+      {"a number and a text", {Col("k"), Col("t")}, {CountRows()}},
+      {"a kept text", {Col("k")}, {Col("t").Min().Alias("a"), Col("t").Max().Alias("b")}},
+      {"moments", {Col("k")}, {Col("v").StddevSamp().Alias("s"), Col("v").Avg().Alias("a")}},
+      {"wide sums", {Col("k")}, {Col("d").Sum().Alias("s"), CountRows()}}};
+  for (const auto& test : cases)
+    for (const bool tight : {false, true}) {
+      const auto plan = BindGroupBy(BindInput(schema), test.keys, test.values);
+      std::pmr::unsynchronized_pool_resource pool;
+      GroupState source(&pool, plan, &pool);
+      KernelScratch scratch(&pool);
+      for (int64_t begin = 0; begin < rows; begin += 10'000) AccumulateGroups(scratch, plan, columns, begin, 10'000, {}, source);
+      Measured memory;
+      GroupState table(&memory, plan, &memory);
+      SwissTable lookup(&memory);
+      swiss_util::TempVectorStack stack(&memory, 8 * SwissTable::kMiniBatchLength);
+      const bool only_text = plan.keys.size() == 1 && plan.keys[0]->type.has_byte_offsets();
+      uint32_t null_group = UINT32_MAX;
+      std::vector<uint32_t> ids;
+      for (size_t begin = 0, step = 0; begin < source.size(); begin += ids.size(), ++step) {
+        ids.clear();
+        for (size_t id = begin; id < std::min(source.size(), begin + (step % 3 ? 256 : 2000)); ++id) ids.push_back(static_cast<uint32_t>(id));
+        const auto partials = source.EncodeSelectedPartials(budget, GroupState::SpillSchema(plan), ids);
+        const auto arrays = table.GrowthOfPartition(ids.size(), tight);
+        const auto asked = arrays.more + arrays.moved + Columns(partials)[0].values.size() + (only_text ? 0 : lookup.GrowthBytes(ids.size()));
+        const auto before = memory.live();
+        memory.Mark();
+        if (tight) table.ReserveMore(ids.size());
+        if (only_text) table.MergePartialsTextKey(partials, null_group);
+        else table.MergePartialsWithSwiss(partials, lookup, stack);
+        // To decode what came takes a little, and the list of blocks and pages grows.
+        if (const auto took = memory.most() - before; took > asked + (16 << 10) + before / 256)
+          throw std::runtime_error(std::string(test.name) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
+                                   std::to_string(before) + ", and took " + std::to_string(took));
+      }
+      CHECK(table.size() == source.size());
+    }
+}
+
+// The same for rows that wait. The keys can all go to one partition, or fill all of them at the same time.
+void WaitingRowsAskForEnough() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum().Alias("s")});
+  std::vector<Cell> k, v;
+  for (int64_t i = 0; i < 40'000; ++i) {
+    k.push_back(i < 20'000 ? i * 1'000'003 : 7);
+    v.push_back(i);
+  }
+  const auto input = FixtureBatch(schema, {k, v});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  NumericPartitions rows(&resource, budget, plan, 16);
+  for (uint64_t begin = 0; begin < 40'000;) {
+    const auto count = std::min<uint64_t>(40'000 - begin, begin % 3 ? 777 : 5000);
+    const auto asked = rows.GrowthBytes(count), before = budget->state()->Used();
+    rows.Append(Columns(input), begin, count, {});
+    CHECK(budget->state()->Used() - before <= asked + 4096);
+    begin += count;
+  }
+}
+
+
+// The numbers `v` from zero on, and `u`, which is another one in each row and in no order.
+struct Rows {
+  Rows(size_t threads, bool source, size_t rows = 400'000) : threads(threads), source(source), runtime(MakeTestRuntime({threads, 1, uint64_t{2} << 30, directory.path})),
+                                      session(runtime, uint64_t{1} << 30) {
+    (void)session.Execute("CREATE TABLE stored AS SELECT range AS v, range * 7046029 % 1000000007 AS u FROM range(" + std::to_string(rows) + ")");
+    stored = session.Sql("SELECT v, u FROM stored").Collect();
+  }
+  // Groups them with this limit, checks how many rows and groups there are and what they add up to, and returns the bytes
+  // that went to disk. A source does not say how many rows it has.
+  uint64_t Written(const std::string& key, uint64_t limit, const std::string& where = "true") {
+    const auto sums = [&](uint64_t memory) {
+      session.RegisterQuery("t", source ? session.FromSource(std::make_shared<BatchesSource>(*stored)) : session.FromTable(*stored));
+      const auto got = session.Sql("SELECT sum(n), count(*), sum(s) FROM (SELECT count(*) AS n, sum(v) AS s FROM t WHERE " + where + " GROUP BY " + key + ")")
+                           .Collect({.memory_limit = memory, .max_contexts = threads});
+      return std::array{Values(got, 0), Values(got, 1), Values(got, 2)};
+    };
+    const auto before = runtime->stats().total_spilled_bytes;
+    const auto expected = sums(uint64_t{1} << 30);
+    CHECK(runtime->stats().total_spilled_bytes == before);
+    const auto fail = [&](const std::string& what) {
+      throw std::runtime_error("GROUP BY " + key + " with " + std::to_string(limit >> 20) + " MiB: " + what);
+    };
+    try {
+      if (sums(limit) != expected) fail("wrong sums");
+    } catch (const EngineError& error) { fail(error.what()); }
+    CHECK(!runtime->stats().spilled_bytes);
+    return runtime->stats().total_spilled_bytes - before;
+  }
+  const size_t threads;
+  const bool source;
+  const Directory directory;
+  const std::shared_ptr<Runtime> runtime;
+  Session session;
+  std::optional<Table> stored;
+};
+
+void GroupsThatFitStayInMemory() {
+  Rows rows(4, false);
+  // Together, the tables take a little more than half of the limit.
+  CHECK(!rows.Written("u", 44 << 20) && !rows.Written("u, v % 1000", 56 << 20));
+  // These have a text. How long it can be is known only if there is enough memory for each thread.
+  Rows two(2, false);
+  CHECK(!two.Written("repeat('x', 100) || v", 256 << 20));
+}
+
+struct FewRowsWait {
+  FewRowsWait() {
+    NumericPartitionHooks().headroom_per_context = 1;
+    NumericPartitionHooks().max_rows = 256;
+    NumericPartitionHooks().numeric_activations = 0;
+  }
+  ~FewRowsWait() {
+    NumericPartitionHooks().headroom_per_context = 0;
+    NumericPartitionHooks().max_rows = 0;
+  }
+};
+
+// At any limit, a grouping either fits or gets to the disk in time.
+void TheDiskIsInReachAtAnyLimit(size_t threads, bool source) {
+  Rows rows(threads, source);
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t mib = 10; mib < 40; mib += mib / 5) ++(rows.Written("u", mib << 20) ? on_disk : in_memory);
+  CHECK(in_memory && on_disk > 3);
+}
+
+void WaitingRowsReachTheDisk(bool source) {
+  const FewRowsWait wait;
+  Rows rows(2, source);
+  CHECK(rows.Written("u", 8 << 20) && rows.Written("u", 10 << 20));
+  for (uint64_t mib = 12; mib < 18; mib += 2) rows.Written("u", mib << 20);
+  CHECK(!rows.Written("u", 26 << 20) && NumericPartitionHooks().numeric_activations > 0);
+}
+
+// The same where the first rows promise too much.
+void LaterRowsTakeMore(size_t threads, bool source) {
+  Rows rows(threads, source, 100'000);
+  for (uint64_t limit = threads << 20; limit < 24 << 20; limit += limit / 2) {
+    // The first half has 50 groups, and then each row starts one.
+    rows.Written("CASE WHEN v < 50000 THEN v // 1000 ELSE u END", limit);
+    // Of the first half, one row in 50 passes, and then all.
+    rows.Written("u", limit, "v % 50 = 0 OR v >= 50000");
+    // Texts that get longer.
+    rows.Written("repeat('x', v // 1000) || v", limit);
+  }
+}
+}  // namespace
+
+int main() {
+  try {
+    RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
+    RUN(TablesAskForEnough());
+    RUN(WaitingRowsAskForEnough());
+    RUN(GroupsThatFitStayInMemory());
+    RUN(WaitingRowsReachTheDisk(false));
+    RUN(WaitingRowsReachTheDisk(true));
+    RUN(TheDiskIsInReachAtAnyLimit(2, false));
+    RUN(TheDiskIsInReachAtAnyLimit(4, true));
+    RUN(LaterRowsTakeMore(2, true));
+    RUN(LaterRowsTakeMore(4, false));
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+}

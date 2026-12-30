@@ -15,6 +15,7 @@
 #include "kernels_ext.h"
 #include "nested.h"
 #include "task_trace.h"
+#include "collected.h"
 #include "grouping.h"
 #include "group_choice.h"
 #include "distinct_group.h"
@@ -259,7 +260,7 @@ struct GroupSpill {
              size_t distinct_operands = 0)
       : frame_schema(GroupState::SpillSchema(plan)), memory(resource), context_memory(resource),
         partitions(fanout, resource),
-        runs(resource), numeric(resource), distinct_files(resource), distinct_runs(resource),
+        runs(resource), numeric(resource), numeric_growth(resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
         deferred_bitmaps(contexts, resource), expanding(contexts, resource), nested_values(resource),
         input_bytes(limit / contexts / 16),
@@ -486,6 +487,9 @@ struct GroupSpill {
   Files partitions;
   std::pmr::vector<Run> runs;
   std::pmr::vector<NumericPartitions> numeric;
+  // For NumericMemoryPressure: the rows that wait there, and what each context can add with its next batch.
+  uint64_t numeric_rows = 0, kept_free = 0;
+  std::pmr::vector<uint64_t> numeric_growth;
   std::pmr::vector<Files> distinct_files;
   std::pmr::vector<std::pmr::vector<Run>> distinct_runs;
   size_t distinct_flush_op = 0;
@@ -790,9 +794,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
-      const auto variable_keys = std::ranges::count_if(plan_->keys, [](const auto& e) {
-        return InternedGroupKey(e->type);
-      });
       if (!has_distinct_ && has_variable_groups_ && contexts > 1 && per_context >= (128u << 20) &&
           std::ranges::all_of(plan_->keys, [](const auto& e) {
             return !InternedGroupKey(e->type) || e->op == Op::Column;
@@ -801,8 +802,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
         // Even repeated copies of a direct key fit inside half a flush frame.
-        spill_->long_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
-            std::max<size_t>(1, variable_keys);
+        spill_->long_key_bytes = LongestText();
       }
       BindLargeTable(projection);
       spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
@@ -1597,6 +1597,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               }
               // The profile shows the batches whose rows a context kept from a partition.
               ProfileScope kept(output_->op, "GroupBy.RadixOwn", ProfilePhase::Build);
+              // These rows cannot wait. If there is no room for them, the groups go to disk after this batch.
+              const auto room = radix.Ask(own.state->GrowthBytes(own_rows.size()).value_or(0));
               AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
             }
           } else {
@@ -1698,6 +1700,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
+    const uint64_t numeric_growth = numeric ? numeric->GrowthBytes(spill_->input_rows) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -1727,9 +1730,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const auto& state = *budget_->state();
           pressure = state.Used() >= flush_override;
         } else if (!spill_->numeric.empty()) {
-          // Keep room to encode the initial tables and build replay tables.
-          const auto& state = *budget_->state();
-          pressure = state.Used() >= state.limit / 3;
+          pressure = NumericMemoryPressure(index, rows_added, numeric_growth);
         } else if (has_distinct_ && DistinctMemoryPressure()) {
           pressure = true;
         } else if (radix_) {
@@ -1805,6 +1806,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             spill_->numeric.reserve(groups_.size());
             for (size_t i = 0; i < groups_.size(); ++i)
               spill_->numeric.emplace_back(resource_.get(), budget_, *plan_, spill_->partitions.size());
+            // Until a context has added rows, all of its partitions can take a frame.
+            spill_->numeric_growth.assign(groups_.size(), spill_->numeric.front().GrowthBytes(spill_->input_rows));
+            spill_->kept_free = KeptFree();
             NumericPartitionHooks().numeric_activations.fetch_add(1, std::memory_order_relaxed);
           } else if (cfg) {
             std::pmr::memory_resource* table_mem = spillable
@@ -1816,6 +1820,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (rows_wait) radix_->Defer();
+            if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);
           }
@@ -3513,7 +3518,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         free = std::min(free, cap);
       // Rows that waited have no text, and the groups that a partition drops make room for the next one.
       const auto needed = radix->Deferring() ? OnePartitionEach(radix->LongestQueue())
-                                             : 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes();
+                          : radix->Asks() && BeyondShare() ? radix->BytesToFinish() + radix->KeptFree() / 2
+                                                           : 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes();
+      radix->StopAsking();
       if (free < needed + kept) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
@@ -3922,11 +3929,54 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return bytes && *bytes <= room && OnePartitionEach(input_rows_ / partitions) <= room - *bytes;
   }
 
+  // How long a text can be if copies of it have to fit into what KeptFree leaves. Zero if there is too little memory for each
+  // context to go by that.
+  uint64_t LongestText() const {
+    const auto texts = std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) +
+        std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); });
+    const auto per_context = budget_->state()->limit / locals_.size();
+    return per_context < (128u << 20) ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
+  }
+
+  // Whether GroupState::GrowthOfPartition knows all that the groups of this plan take. It does not see the bytes that some
+  // aggregates store.
+  bool GrowthIsKnown() const {
+    return (!has_variable_groups_ || (LongestText() && !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
+           std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.is_nested(); });
+  }
+
+  // What a grouping leaves free when its tables ask before they grow: an eighth of what it can have. Until all contexts have
+  // finished their batches, the rows of these wait in it. Then it has the buffers that write to disk, which are smaller if
+  // less is free, see ParallelFlushFrameBytes.
+  uint64_t KeptFree() const { return (GroupHeadroom() + spill_->memory.size()) / 8; }
+
+  // Whether the rows that wait as they came have to go to disk after this batch of a context, which can add `growth` bytes
+  // with the next one. There has to be room for that in all contexts, and then for more: either to write, or at the end to
+  // group what waits, one partition for each context. If only a few of these fit at a time, that still takes less time than
+  // the disk. A partition that does not fit alone goes there by itself, see StartReplays.
+  bool NumericMemoryPressure(size_t index, uint64_t rows, uint64_t growth) {
+    auto& spill = *spill_;
+    spill.numeric_rows += rows;
+    spill.numeric_growth[index] = growth;
+    const auto to_come = std::accumulate(spill.numeric_growth.begin(), spill.numeric_growth.end(), uint64_t{0});
+    const auto tables = (groups_.size() + 3) / 4 * (spill.numeric_rows / spill.partitions.size()) * GroupRowBytes() / 2 * 3;
+    return GroupHeadroom() < std::max(spill.kept_free, tables) + to_come;
+  }
+
+  // Whether the partitions have to go to disk before more input comes.
   bool RadixMemoryPressure() const {
+    if (radix_->Full()) return true;
+    // Rows that wait for the end need little more there, because each context groups one partition and keeps few groups.
+    if (radix_->Deferring()) return spill_->memory.size() / 2 >= GroupHeadroom();
+    if (!BeyondShare()) return false;
+    // If no table grows without asking, the groups can have all but what stays free.
+    return !radix_->Asks() || radix_->LongText() || !GrowthIsKnown() || GroupHeadroom() <= radix_->KeptFree();
+  }
+
+  // Whether the partitions take so much that all their tables may be unable to double at the same time.
+  bool BeyondShare() const {
     const auto free = GroupHeadroom();
     const auto used = spill_->memory.size();
-    // Rows that wait for the end need little more there, because each context groups one partition and keeps few groups.
-    if (radix_ && radix_->Deferring()) return used / 2 >= free;
     if (spill_->parallel_flush && !spill_->oversized_keys.load(std::memory_order_relaxed)) {
       // The same room as GroupMemoryPressure leaves contexts that flush in
       // parallel. No context holds a table of its own share here, so the
