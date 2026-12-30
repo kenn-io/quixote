@@ -1289,6 +1289,20 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
   return {joined.Select(std::move(clean)), std::move(columns)};
 }
 
+// Whether `test` holds for a condition in the ON of any join in `ref`. A name that means nothing here, or two columns, counts too.
+bool AnyOn(const TableRefAst& ref, const std::function<bool(const ExprAst&)>& test) {
+  detail::CheckStack();
+  if (ref.kind != TableRefKind::Join) return false;
+  if (ref.on) {
+    try {
+      if (std::ranges::any_of(Conjuncts(*ref.on), test)) return true;
+    } catch (const EngineError&) {
+      return true;
+    }
+  }
+  return AnyOn(*ref.left, test) || AnyOn(*ref.right, test);
+}
+
 }  // namespace
 
 bool HasLateral(const TableRefAst& ref) {
@@ -1359,40 +1373,62 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
       derived.lateral = false;
       right = WithFirstTable(*join.right, PlannedTable(table ? table->rel : PlanFromClause(st, &derived), lateral.pos));
     }
-    Relation out = [&] {
-      if (IsUnnest(lateral)) return PlanUnnestJoin(st, join, lateral, std::move(left), above);
-      if (table) return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
-      TableRefAst plain = join;
-      plain.left = PlannedTable(std::move(left), join.pos);
-      plain.right = std::move(right);
-      return PlanFromClause(st, &plain);
-    }();
-    // Whether `p` was tested in the subquery already, with the columns that its names mean now.
-    const auto tested = [&](const ExprAst& p) {
+    // Whether `p` was tested in the subquery already, with the columns that its names mean in the join.
+    const auto tested = [&](const std::vector<ColumnRef>& columns, const ExprAst& p) {
       const auto found = std::ranges::find_if(moved, [&](const auto& m) { return AstStructurallyEqual(p, m.condition); });
       if (found == moved.end()) return false;
       size_t next = 0;
       bool same = true;
       ForEachColumn(p, [&](const ExprAst& c) {
-        const auto* column = NamedColumn(out.columns, c);
+        const auto* column = NamedColumn(columns, c);
         same = same && column && column->physical == table->rel.columns[found->reads[next]].physical;
         ++next;
       });
       if (same) moved.erase(found);
       return same;
     };
-    if (join.on) for (const auto& p : Conjuncts(*join.on)) (void)tested(p);
-    for (auto& p : where(out.columns)) {
-      if (tested(p)) continue;
-      const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });
-      bool same = pushed != below.end();
-      ForEachColumn(p, [&](const ExprAst& c) {
-        const auto *a = NamedColumn(left_names, c), *b = NamedColumn(out.columns, c);
-        same = same && a && b && a->physical == b->physical;
-      });
-      if (same) below.erase(pushed);
-      else above.push_back(std::move(p));
-    }
+    // The conditions that nobody has tested yet.
+    const auto untested = [&](const std::vector<ColumnRef>& columns) {
+      std::vector<ExprAst> rest;
+      if (join.on) for (const auto& p : Conjuncts(*join.on)) (void)tested(columns, p);
+      for (auto& p : where(columns)) {
+        if (tested(columns, p)) continue;
+        const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });
+        bool same = pushed != below.end();
+        ForEachColumn(p, [&](const ExprAst& c) {
+          const auto *a = NamedColumn(left_names, c), *b = NamedColumn(columns, c);
+          same = same && a && b && a->physical == b->physical;
+        });
+        if (same) below.erase(pushed);
+        else rest.push_back(std::move(p));
+      }
+      return rest;
+    };
+    Relation out = [&] {
+      if (IsUnnest(lateral) || table) {
+        Relation joined = table ? JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above)
+                                : PlanUnnestJoin(st, join, lateral, std::move(left), above);
+        std::ranges::move(untested(joined.columns), std::back_inserter(above));
+        return joined;
+      }
+      // The join is planned together with the conditions that cannot fail. One that can comes after it, so that it sees no
+      // more rows than before. If a condition in ON can fail, all of them do: each could change the order of the tables, and so
+      // the rows that ON sees. For the same reason, nothing around this join may take it apart after that.
+      bool fixed = st.inferred_params || JoinsCanFail(st, left), added = false;
+      TableRefAst plain = join;
+      plain.left = PlannedTable(std::move(left), join.pos);
+      plain.right = std::move(right);
+      Relation joined = PlanFromWhere(st, plain, [&](const std::vector<ColumnRef>& columns) {
+        const auto can_fail = [&](const ExprAst& p) { return ContainsSubquery(p) || CanFail(st, p, columns); };
+        fixed = fixed || AnyOn(plain, can_fail);
+        std::vector<ExprAst> safe;
+        for (auto& p : untested(columns)) (fixed || can_fail(p) ? above : safe).push_back(std::move(p));
+        added = !safe.empty();
+        return safe;
+      }, true);
+      if (added) joined.inputs = nullptr;
+      return joined;
+    }();
     if (below.empty() && moved.empty()) {
       ApplyConjuncts(st, out, std::move(above));
       return out;
