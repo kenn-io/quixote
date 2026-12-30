@@ -57,6 +57,15 @@ int64_t Scattered(uint64_t row, uint64_t groups) {
   return int64_t((x ^ x >> 31) % groups);
 }
 
+// Of 100 keys, 200 rows meet 86.5 and very many rows all. Of 2,000 keys, 1,000 rows meet 787 and 4,000 rows 1,729.
+void FewRowsShowHowManyGroupsCome() {
+  const auto about = [](double got, double want) { return got > want * .99 && got < want * 1.01; };
+  CHECK(about(ExpectedGroups(86.5, 200, 1e6), 100));
+  CHECK(about(ExpectedGroups(787, 1000, 4000), 1729));
+  CHECK(ExpectedGroups(1000, 1000, 5000) == 5000);  // No key came twice.
+  CHECK(about(ExpectedGroups(1, 1000, 5000), 1));
+}
+
 void AllContextsTogetherCountTheGroups() {
   const auto scattered = [](uint64_t groups) { return [=](uint64_t row) { return Scattered(row, groups); }; };
   const auto in_turn = [](uint64_t groups) { return [=](uint64_t row) { return int64_t(row % groups); }; };
@@ -397,6 +406,7 @@ void RowsOfManyReadersDoNotWait() {
 }  // namespace
 
 int main() try {
+  FewRowsShowHowManyGroupsCome();
   AllContextsTogetherCountTheGroups();
   GroupsThatRepeatStayInTheirTable();
   RowsBeforeTheCountAreKept();
