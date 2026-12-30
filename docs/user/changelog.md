@@ -35,8 +35,8 @@ quiet dual 64-core EPYC 7763.
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups and without a filter** no longer change their method shortly before the end. To count ten million
-  rows by user takes 24 instead of 49 ms with 16 threads. On a workstation the time stayed the same, and the memory fell from 189 to 61 MB
-  (#1231, #1243).
+  rows by user takes 24 instead of 49 ms with 16 threads. On a workstation the time stayed the same, and the memory fell from 189 to 61 MB.
+  There, 5 million rows with 125,000 groups whose keys come in runs take 7.4 instead of 15.9 ms with 32 threads (#1231, #1243).
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
   instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
@@ -69,6 +69,9 @@ quiet dual 64-core EPYC 7763.
 - **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
   plan all 22 queries takes 27 instead of 22 ms (#1216).
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
+- **One size of a grouping whose keys come in runs, with 64 threads:** 20 million rows with 60,000 groups take 25 instead of 17 ms, on a
+  workstation. With 40,000 or 90,000 groups, or with 48 threads, the time is the same. With 50 million rows it is 29 instead of 47 ms
+  (#1231, #1243).
 - **A condition on a column that a `LATERAL` subquery takes from the outer row** can cost time if no outer row meets it: 11.7 instead of
   4.6 ms with 4 million rows (#1239).
 - **Some large groupings need more memory at their peak:**
