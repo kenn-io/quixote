@@ -170,8 +170,10 @@ struct Driver {
       const std::string text(long_texts, 'x');
       if (caller_texts) {
         const std::string large(caller_texts, 'x');
-        const auto value = [&](size_t row) { const auto i = first + int64_t(row); return std::string_view(i == all - 1 || i == all - 51 ? large : "x"); };
-        columns.push_back(MakeStrings(caller, rows, 4, [&](size_t row) { return StringValue(value(row)); }));
+        columns.push_back(MakeStrings(caller, rows, 4, [&](size_t row) {
+          const auto i = first + int64_t(row);
+          return StringValue(std::string_view(large).substr(0, i == all - 1 || i == all - 51 ? large.size() : 1));
+        }));
       } else if (long_texts) columns.push_back(MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(text); }));
       else numbers([](int64_t i) { return i * 3; });
       return MakeSinkBatch(budget, schema, rows, columns);
