@@ -28,8 +28,8 @@ driver.
   <img src="https://raw.githubusercontent.com/kenn-io/quixote/d5df65f4c9c06d11002dbc2451b9e091a14032dd/.github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
 </p>
 
-> **Alpha software.** Quixote is an alpha release (`0.7.0`), and its APIs will
-> change.
+> **Alpha software.** Quixote is an alpha release (`0.7.1`), and its APIs can
+> change in every release.
 
 ## What you can do
 
@@ -70,11 +70,11 @@ pass every check and an automated review.
 
 The open question is how far that process can go. The
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-show what is left. Current priorities are closing the remaining gap
+show what is left. The largest of them are the remaining gap
 between the SQL planner and hand-written TPC-H plans
-([#119](https://github.com/kenn-io/quixote/issues/119)), faster `GROUP BY` over
+([#119](https://github.com/kenn-io/quixote/issues/119)), slow `GROUP BY` over
 several keys and strings ([#148](https://github.com/kenn-io/quixote/issues/148)),
-and scaling above 32 cores ([#151](https://github.com/kenn-io/quixote/issues/151)).
+and scaling past 32 cores ([#151](https://github.com/kenn-io/quixote/issues/151)).
 
 ## Benchmarks
 
@@ -167,7 +167,7 @@ uv run --no-project --python .venv/bin/python sales.py
 
 On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
 
-Release 0.7.0 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
+Release 0.7.1 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
 (`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See the
 [installation guide](https://quixote.sh/installation/) for source builds and the
 C++20 SDK.

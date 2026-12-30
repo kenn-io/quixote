@@ -445,10 +445,32 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
                           ArrowArray* root_out, const Records* outer = nullptr);
 
+// Whether `width` bits for each row, and for one more, can be counted with 64 bits. The import rejects an array for which
+// that is not so, and nothing may be read from it before.
+bool RowsFit(const ArrowArray& array, int64_t width) {
+  return array.length >= 0 && array.offset >= 0 && array.length <= std::numeric_limits<int64_t>::max() - array.offset &&
+         array.offset + array.length < (std::numeric_limits<int64_t>::max() - 7) / width;
+}
+
+// The import takes the last offset of a text for the end of its values. That of a slice may only be believed if it is not
+// beyond that of the whole array.
+void CheckTextEnd(const ArrowSchema* schema, const ArrowArray& array, int64_t end) {
+  const std::string_view format = schema->format;
+  const bool large = format == "U" || format == "Z";
+  if (schema->dictionary || !(large || format == "u" || format == "z") || end == array.length) return;
+  if (array.n_buffers != 3 || !array.buffers || !array.buffers[1]) return;
+  if (!RowsFit(array, large ? 64 : 32)) Malformed("array extent overflows");
+  const auto at = [&](int64_t row) -> int64_t {
+    return large ? Load<int64_t>(array.buffers[1], array.offset + row) : Load<int32_t>(array.buffers[1], array.offset + row);
+  };
+  if (at(end) > at(array.length)) Malformed("text offsets exceed the end of their array");
+}
+
 // Normalizes `length` values of the caller's array from `first`, and no others. They must exist.
 ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* source, int64_t first,
                            int64_t length, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
                            const Records* outer) {
+  if (length) CheckTextEnd(schema, *source, first + length);
   ArrowArray& slice = wrapper.shallow.emplace_back(*source);
   slice.release = NoRelease;
   slice.offset += first;
@@ -465,13 +487,6 @@ ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normali
 const void* SliceValidity(const ArrowArray& array) {
   const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
   return validity ? validity + array.offset / 8 : nullptr;
-}
-
-// Whether `width` bits for each row, and for one more, can be counted with 64 bits. The import rejects an array for which
-// that is not so, and nothing may be read from it before.
-bool RowsFit(const ArrowArray& array, int64_t width) {
-  return array.length >= 0 && array.offset >= 0 && array.length <= std::numeric_limits<int64_t>::max() - array.offset &&
-         array.offset + array.length < (std::numeric_limits<int64_t>::max() - 7) / width;
 }
 
 // The same for a column, and for the columns whose rows depend on those of a record or a fixed-size list. Those two have
@@ -631,7 +646,7 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
     wrapper.converted_sources.push_back(array);
     return &built;
   }
-  if (!NodeNeedsNormalize(schema)) {
+  if (!NodeNeedsNormalize(schema) && !(remaining.cut && schema->n_children)) {
     if (root_out) {
       *root_out = *array;
       return root_out;

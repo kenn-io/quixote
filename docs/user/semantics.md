@@ -761,11 +761,12 @@ also `first_value()`, `last_value()` and `nth_value()` in the order of time. The
 types. Without rows a sum is null and a count zero.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
-floating-point sum can depend on how the left rows are divided into batches.
+floating-point sum or average can depend on the order of the left rows and on how they
+are divided into batches.
 
-For windows with many rows, sort the left rows by time first:
-`news.sort("ts").window_join(...)`. In any other order, or with missing times between
-the others, such a join can take more than a hundred times as long.
+The left rows can be in any order. If they are many, it is quicker to sort them by time
+first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
+right rows again for each batch of left rows.
 
 ### Missing rows of a series
 
@@ -813,6 +814,14 @@ also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.
+
+A join can stop, too. If an inner join finds no rows on the side that it keeps in
+memory, usually the smaller one, it does not read the other table to its end. It does
+so only if nothing that the query computes for the rows of that table can fail, as with
+plain columns and comparisons. With a cast or a division it reads all of them, so an
+error does not come in one run and stay away in the next. Only data that cannot be read,
+such as a damaged page of a file, can fail in one run and not in the next.
+
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file
@@ -825,8 +834,10 @@ single-consumer cursor, so choose iteration or an Arrow consumer for that cursor
 
 A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
 takes and checks only the data of the columns that it needs. So damaged data in another
-column, like offsets that descend, is not an error then. Registering a table checks all of
-its data.
+column, like offsets that descend, is not an error then. A PyArrow table or a Polars or
+pandas frame is read in parts of up to 32,768 neighbouring rows. The columns of a condition
+are checked in every part, and the others only in parts where a row passes. Registering a
+table checks all of its data.
 
 Arrow data can have a column of a type that Quixote does not have, such as a duration. In SQL,
 only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`

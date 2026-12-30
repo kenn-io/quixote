@@ -205,6 +205,29 @@ B         7            7
 C         2            2
 A         3            1
 
+# A value can have the name of a unit, and a column the word of `keep only`. A column with a line of its own stands there.
+statement ok
+CREATE TABLE words AS SELECT * FROM (VALUES (TIMESTAMPTZ '2026-01-05 14:30:00.7+00', 1::BIGINT, 2::BIGINT)) AS t(ts, "only", x)
+
+program
+let s = 1 s
+
+input words
+  time ts : instant
+  only : int
+  x : int
+
+table seconds: each group of words by start = floor(ts, s)
+  n = count()
+
+table result: each row of words
+  keep all
+  keep only
+  hindsight n = last((seconds as w through ts).n)
+----
+ts timestamp(ns, UTC)     x int64  only int64  n int64?
+2026-01-05 14:30:00.7+00  2        1           1
+
 # The number of rows can have a name, and be made of others.
 program
 let one = 1

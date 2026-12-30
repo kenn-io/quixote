@@ -57,6 +57,15 @@ int64_t Scattered(uint64_t row, uint64_t groups) {
   return int64_t((x ^ x >> 31) % groups);
 }
 
+// Of 100 keys, 200 rows meet 86.5 and very many rows all. Of 2,000 keys, 1,000 rows meet 787 and 4,000 rows 1,729.
+void FewRowsShowHowManyGroupsCome() {
+  const auto about = [](double got, double want) { return got > want * .99 && got < want * 1.01; };
+  CHECK(about(ExpectedGroups(86.5, 200, 1e6), 100));
+  CHECK(about(ExpectedGroups(787, 1000, 4000), 1729));
+  CHECK(ExpectedGroups(1000, 1000, 5000) == 5000);  // No key came twice.
+  CHECK(about(ExpectedGroups(1, 1000, 5000), 1));
+}
+
 void AllContextsTogetherCountTheGroups() {
   const auto scattered = [](uint64_t groups) { return [=](uint64_t row) { return Scattered(row, groups); }; };
   const auto in_turn = [](uint64_t groups) { return [=](uint64_t row) { return int64_t(row % groups); }; };
@@ -72,8 +81,9 @@ void AllContextsTogetherCountTheGroups() {
   // Groups that repeat do not look like more after more rows.
   CHECK(!FindsMany(4 * enough, scattered(100'000)));
   // The count goes on for so long that it also finds them if each key comes in ten rows, one after the other. With a limit of
-  // 1,024 groups that takes more than 13,000 rows.
-  CHECK(FindsMany(1'000'000, [](uint64_t row) { return int64_t(row / 10) * 1237; }, kMany, 4, 1, 1024, 1024));
+  // 1,024 groups that takes more than 13,000 rows. But if a filter drops others, the contexts keep such groups in their tables.
+  const auto ten_each = [](uint64_t row) { return int64_t(row / 10) * 1237; };
+  CHECK(FindsMany(1'000'000, ten_each, kMany, 4, 1, 1024, 1024) && !FindsMany(1'000'000, ten_each, kMany, 4, 8, 1024, 1024));
 }
 
 void GroupsThatRepeatStayInTheirTable() {
@@ -247,6 +257,26 @@ void ContextsKeepTablesThatPay() {
   CHECK(PartitionsFrom(2560, 1, 1024));
 }
 
+// A key that needs the same part several times. Partitions compute it once for the rows of a tile, and once more for the
+// first rows of its runs. Each group has to get all rows of its key. More rows come than the scan has said, so that keys in
+// runs of four make partitions too.
+void PartitionsKeepRepeatedPartsForTheirRows() {
+  for (const int64_t repeats : {1, 4}) {
+    // The groups, and then those that have rows of another key or not all of their own.
+    for (const std::string& wrong : {std::string(), " WHERE low <> high OR n <> " + std::to_string(repeats) + " OR key <> 'x' || low"}) {
+      PartitionedGroupingActivationGroups() = 64;
+      auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+      Session session(runtime, 384 << 20);
+      session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(repeats, 64))));
+      auto stream = session.Sql("SELECT * FROM (SELECT CASE WHEN lower('X' || k) <> '' THEN lower('X' || k) ELSE trim(lower('X' || k)) END AS key, "
+                                "count(*) AS n, min(k) AS low, max(k) AS high FROM t GROUP BY 1) AS g" + wrong).Stream({.max_contexts = 2, .profile = true});
+      CHECK(order->TakeAll(stream) == (wrong.empty() ? uint64_t(RepeatedKeys::kRows / repeats) : 0));
+      PartitionedGroupingActivationGroups() = 0;
+      CHECK(MadePartitions(stream.profile()));
+    }
+  }
+}
+
 // Like a file with a filter: each context gets slices of which an eighth passes, without the rows between, and after each
 // it skips as many rows. A context finds 125,000 groups that the other does not, which is below the limit of 131,072.
 struct PackedScan : ScanPlan {
@@ -376,6 +406,7 @@ void RowsOfManyReadersDoNotWait() {
 }  // namespace
 
 int main() try {
+  FewRowsShowHowManyGroupsCome();
   AllContextsTogetherCountTheGroups();
   GroupsThatRepeatStayInTheirTable();
   RowsBeforeTheCountAreKept();
@@ -384,6 +415,7 @@ int main() try {
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   ContextsKeepTablesThatPay();
+  PartitionsKeepRepeatedPartsForTheirRows();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();

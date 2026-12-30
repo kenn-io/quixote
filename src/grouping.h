@@ -100,6 +100,10 @@ class NumericPartitions {
   void Append(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   void Append(const Batch& partials);
   void Finish();
+  // What so many more rows can allocate at most, whatever their keys are.
+  uint64_t GrowthBytes(uint64_t rows) const;
+  // What a frame takes, however many rows it has.
+  uint64_t FrameBytes() const { return capacity_ + (max_rows_ + 1) * sizeof(int32_t); }
 
   struct Partition {
     explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -245,6 +249,9 @@ class GroupState {
   // The hash of group `id`'s key by value: the same for equal keys in any
   // state, whatever IDs the pool gave their strings.
   uint64_t KeyHash(size_t id) const;
+  // How many entries of the aggregate storage each group can take.
+  size_t StoredNumbers() const;
+  size_t StoredTexts() const;
   // Counts the sampled runs in one batch of ordinary lookups. `groups` and
   // `strings` are the sizes of the state and its pool ahead of the batch.
   void ObserveLookups(std::span<const uint32_t> ids, size_t groups, size_t strings);
@@ -358,9 +365,9 @@ class GroupState {
   }
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
-  // The most that `rows` more groups can allocate at once, beside the text of
-  // their keys and beside what their aggregates store elsewhere. Nothing if
-  // the groups are not held one entry each.
+  // The most that `rows` more groups can allocate at once, beside their texts
+  // and what aggregates of a list or a struct store. Nothing if the groups are
+  // not held one entry each.
   std::optional<size_t> GrowthBytes(size_t rows) const;
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
@@ -370,6 +377,11 @@ class GroupState {
   // encodes in at most `max_bytes`: at least one group, and none from `end` on.
   size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  // What it takes to add `rows` groups to the arrays of a partition: so many bytes `more` than now, and while the largest
+  // array moves to its new place also its old one, `moved`. Without the bytes of texts. With `tight` the arrays grow as
+  // ReserveMore lets them.
+  struct Growth { size_t more = 0, moved = 0; };
+  Growth GrowthOfPartition(size_t rows, bool tight) const;
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
   // Makes room for that many more groups, growing by an eighth and not to twice the

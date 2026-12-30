@@ -59,6 +59,8 @@ class SwissTable {
   void share(uint64_t free_bytes, size_t tables) { spare_bytes_ = free_bytes / 8 / tables; }
   // Makes room for so many groups at once, if the same limit allows it.
   void reserve(size_t groups);
+  // What it allocates at most, beside what it has, while so many more groups come.
+  uint64_t GrowthBytes(size_t groups) const;
 
   void prefetch_blocks(int count, const uint32_t* hashes) const;
 
@@ -266,6 +268,7 @@ class SwissTable {
                              const EqualImpl& equal_impl, const AppendImpl& append_impl,
                              void* callback_ctx);
 
+  int next_size(int log_blocks) const;  // After the one with so many blocks, when it is full.
   void grow_when_full();
   void grow(int log_blocks);
   // False if there is no empty slot from the block of the hash up to `last_block`. With the number of blocks as

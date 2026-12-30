@@ -13,6 +13,7 @@
 #include "lane_status.h"
 #include "masked_reduce.h"
 #include "simd_filter.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 namespace {
@@ -184,20 +185,24 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       return run([](int64_t a, int64_t) { return a < 0 ? static_cast<int64_t>(-static_cast<uint64_t>(a)) : a; },
                  [least](int64_t a, int64_t) { return a < 0 && a == least; });
     case Op::Sign: return run([](int64_t a, int64_t) { return int64_t{a > 0} - int64_t{a < 0}; });
-    case Op::Round: case Op::Trunc: {  // to tens or more, see Bind()
+    case Op::Round: case Op::RoundEven: case Op::Trunc: {  // to tens or more, see Bind()
       if (expr.value < -19) return run([](int64_t, int64_t) { return int64_t{0}; });
       const Reciprocal tens(static_cast<uint64_t>(DecimalPower(static_cast<int>(-expr.value))));
-      const auto magnitude = [tens, half = expr.op == Op::Round ? tens.divisor / 2 : tens.divisor](int64_t a) {
-        const auto sign = static_cast<uint64_t>(a >> 63), whole = (static_cast<uint64_t>(a) ^ sign) - sign;
-        const auto quotient = tens.Quotient(whole);
-        return (quotient + (whole - quotient * tens.divisor >= half)) * tens.divisor;
+      const auto round = [&](const auto& goes_up) {
+        const auto magnitude = [tens, goes_up](int64_t a) {
+          const auto sign = static_cast<uint64_t>(a >> 63), whole = (static_cast<uint64_t>(a) ^ sign) - sign;
+          const auto quotient = tens.Quotient(whole);
+          return (quotient + goes_up(quotient, whole - quotient * tens.divisor)) * tens.divisor;
+        };
+        const auto value = [magnitude](int64_t a, int64_t) {
+          const auto sign = static_cast<uint64_t>(a >> 63);
+          return static_cast<int64_t>((magnitude(a) ^ sign) - sign);
+        };
+        if (expr.op == Op::Trunc) return run(value);
+        return run(value, [magnitude, greatest = static_cast<uint64_t>(greatest)](int64_t a, int64_t) { return magnitude(a) > greatest + (a < 0); });
       };
-      const auto value = [magnitude](int64_t a, int64_t) {
-        const auto sign = static_cast<uint64_t>(a >> 63);
-        return static_cast<int64_t>((magnitude(a) ^ sign) - sign);
-      };
-      if (expr.op == Op::Trunc) return run(value);
-      return run(value, [magnitude, greatest = static_cast<uint64_t>(greatest)](int64_t a, int64_t) { return magnitude(a) > greatest + (a < 0); });
+      if (expr.op == Op::RoundEven) return round([half = tens.divisor / 2](uint64_t quotient, uint64_t rest) { return rest + (quotient & 1) > half; });
+      return round([half = expr.op == Op::Round ? tens.divisor / 2 : tens.divisor](uint64_t, uint64_t rest) { return rest >= half; });
     }
     case Op::BitwiseAnd: return run([](int64_t a, int64_t b) { return a & b; });
     case Op::BitwiseOr: return run([](int64_t a, int64_t b) { return a | b; });
@@ -288,13 +293,16 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 
-// Whether a cast leaves the stored number as it is. A time is a number of ticks, also as a BIGINT, and a time zone does not change it.
-bool KeepsTicks(const BoundExpr& expr) {
-  if (expr.op != Op::Cast) return false;
+// By how much a cast multiplies the stored number of a time, or 0 if it does something else. A time is a number of ticks, also as a
+// BIGINT, and a time zone does not change it. A finer unit has more ticks. A coarser one has to round, which the slower loop does.
+int64_t TicksFactor(const BoundExpr& expr) {
+  if (expr.op != Op::Cast) return 0;
   const auto &from = expr.left->type, &to = expr.type;
   const bool from_time = from.id() == TypeId::Timestamp, to_time = to.id() == TypeId::Timestamp;
-  if (from_time && to_time) return from.unit() == to.unit();
-  return (from_time && to == Type::Int64) || (from == Type::Int64 && to_time);
+  if ((from_time && to == Type::Int64) || (from == Type::Int64 && to_time)) return 1;
+  if (!to_time || (!from_time && from != Type::Date32)) return 0;
+  const auto ticks = TicksPerSecond(to.unit());
+  return from_time ? ticks / TicksPerSecond(from.unit()) : 86400 * ticks;
 }
 }  // namespace
 
@@ -350,7 +358,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   // If a list has a NULL, a row without a match is NULL. The loop for single rows tells that.
   const bool in_list = expr.op == Op::IsIn && !expr.membership->integers.empty() && !expr.membership->has_null && type != Type::UInt64;
   const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
-  const bool ticks = KeepsTicks(expr);
+  const auto ticks = TicksFactor(expr);
   if (!in_list && !days && !ticks && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
@@ -409,7 +417,10 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       }());
     });
   };
-  if (ticks) return run([](int64_t a, int64_t) { return a; });
+  if (ticks == 1) return run([](int64_t a, int64_t) { return a; });
+  if (ticks)  // Without a sign, as a null can have any number.
+    return run([ticks](uint64_t a, uint64_t) { return static_cast<int64_t>(a * static_cast<uint64_t>(ticks)); },
+               [least = INT64_MIN / ticks, most = INT64_MAX / ticks](int64_t a, int64_t) { return (a < least) | (a > most); });
   if (days) return VisitDays(expr, run);
   if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
   return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);

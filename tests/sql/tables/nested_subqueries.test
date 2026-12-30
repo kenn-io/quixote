@@ -75,3 +75,10 @@ statement error NotImplemented
 DELETE FROM x WHERE (SELECT EXISTS (SELECT 1 FROM u LEFT JOIN u AS o ON x.id = 1))
 ----
 SQL error at line 1, column 73: a subquery cannot read 'x.id' from more than one query further out
+
+# The message names what cannot be read. It does not say that there is no w.
+skipif duckdb
+statement error NotImplemented
+SELECT u.id FROM u WHERE EXISTS (SELECT (SELECT max(id) FROM x) FROM (WITH w AS (SELECT id FROM x) SELECT * FROM w UNION SELECT * FROM w) a CROSS JOIN LATERAL (SELECT 1 WHERE u.v = 1) l)
+----
+SQL error at line 1, column 176: a subquery cannot read 'u.v' in FROM

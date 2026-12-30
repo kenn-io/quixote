@@ -1615,13 +1615,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::string name;
     switch (node.op) {
       case Op::Year: name = "year"; break;
-      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
+      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::RoundEven: case Op::Trunc: {
         name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" :
-               node.op == Op::Round ? "round" : "trunc";
+               node.op == Op::Round ? "round" : node.op == Op::RoundEven ? "round_even" : "trunc";
         if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
         result->type = type;
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
-          int scale = (node.op == Op::Round || node.op == Op::Trunc) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
+          int scale = TakesDigits(node.op) ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
         }
         break;
@@ -1899,7 +1899,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + right.field.name;
       if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
-    } else if (node.op == Op::Round || node.op == Op::Trunc || node.op == Op::TimeBucket) {
+    } else if (TakesDigits(node.op) || node.op == Op::TimeBucket) {
       arguments += ", " + std::to_string(node.value);
     } else if (node.op == Op::DateTrunc) {
       arguments += ", '" + node.name + "'";
@@ -1928,7 +1928,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + other.field.name;
     }
     // Whole numbers have no digits behind the point.
-    if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || ((node.op == Op::Round || node.op == Op::Trunc) && node.value >= 0)))
+    if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || (TakesDigits(node.op) && node.value >= 0)))
       return {left.expr, {name + "(" + arguments + ")", type, left.field.nullable}};
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }();
@@ -2422,7 +2422,7 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
     case Op::Abs:
       return !e.type.is_floating() &&
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
-    case Op::Round: return !e.type.is_floating();  // of a whole number, to tens or more
+    case Op::Round: case Op::RoundEven: return !e.type.is_floating();  // of a whole number, to tens or more
     case Op::Cast: {
       const auto from = e.left->type;
       if (from.id() == TypeId::Decimal128) return !e.type.is_floating();

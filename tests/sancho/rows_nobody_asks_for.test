@@ -1,0 +1,53 @@
+# The rows of B and the last one of A have a size without an absolute value, and no row asks for them. What also reads the
+# current row, or stands behind a condition that is not true, is not computed for them. For what depends on such a row alone the
+# specification leaves open whether the program ends (#1224).
+
+statement ok
+CREATE TABLE fills AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 1::BIGINT), ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00', 2), ('B', TIMESTAMPTZ '2026-01-05 14:30:00+00', -9223372036854775808), ('A', TIMESTAMPTZ '2026-01-05 14:30:09+00', -9223372036854775808)) AS t(sym, ts, size)
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 3::BIGINT)) AS t(sym, ts, size)
+
+program
+input fills
+  series sym : text
+  time ts : instant
+  size : int
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let mine = fills of sym before ts
+  product = sum(abs(mine.size * size))
+  difference = sum(mine.size - size)
+  larger = count(fills as o before ts where o.sym == sym and abs(o.size) > size)
+  smaller = count(fills as o before ts where o.sym == sym and o.size - size < 0)
+  chosen = count(fills as o before ts where (abs(o.size) > 0 if o.sym == sym else false))
+  latest = abs(last(fills of sym before ts).size)
+  keep only product, difference, larger, smaller, chosen, latest
+----
+product int64  difference int64  larger int64  smaller int64  chosen int64  latest int64?
+9              -3                0             2              2             2
+
+program
+input fills
+  series sym : text
+  time ts : instant
+  size : int
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table result: each row of trades
+  let mine = fills of sym before 2026-01-05T14:31Z
+  hindsight behind_where = sum(abs(mine.size) where mine.size > 0)
+  hindsight behind_if = sum(abs(mine.size) if mine.size > 0 else 0)
+  keep only behind_where, behind_if
+----
+behind_where int64  behind_if int64
+3                   3

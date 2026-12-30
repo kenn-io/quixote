@@ -215,6 +215,20 @@ Use files from one writer. DuckDB writes one page for each column chunk and
 PyArrow writes many, and on long strings that alone can change a time by more
 than the encodings do.
 
+### When a grouping shares partitions
+
+`grouping_grid.py` compares two versions of Quixote in the cases that decide whether the threads of a
+grouping hand their rows over to shared partitions. Run it for every change to that rule, against the last
+release too: a filter on the last part of a table has made such changes twice as slow, and nothing else had
+shown it. It makes its own tables of 50 million rows, and all cases take about three minutes for each thread count.
+Give it the same folder twice to see how much the times scatter on your machine.
+
+```sh
+uv pip install --target build/old quixote-engine==0.7.1 pyarrow
+uv pip install --target build/new dist/quixote_engine-*.whl pyarrow
+uv run --no-sync python benchmarks/grouping_grid.py build/old build/new --threads 12 32
+```
+
 ## Measuring a whole set
 
 `whole_set.py` lists everything that the benchmark page needs from a machine, and measures

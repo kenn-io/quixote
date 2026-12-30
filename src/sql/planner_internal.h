@@ -698,6 +698,14 @@ std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);
+// Whether a condition without subqueries can fail on some row.
+bool CanFail(PlannerState& st, const ExprAst& condition, const std::vector<ColumnRef>& columns);
+// In a chain of LATERAL, each join looks for an order again, and at all joins before it. So it does that for so many tables.
+inline constexpr size_t kMostTablesBesideLateral = 8;
+// How many tables the inner joins that `rel` comes from can still give to the joins around them. At least one.
+size_t TablesToOrder(const Relation& rel);
+// Whether a condition of the joins that `rel` comes from can fail.
+bool JoinsCanFail(PlannerState& st, const Relation& rel);
 
 // The common table expressions of a query, in scope until this object goes.
 class CteScope {
@@ -1027,8 +1035,8 @@ struct LateralConditions {
 LateralConditions MoveConditionsInto(PlannerState& st, const TableRefAst& lateral, const std::vector<ColumnRef>& left, const WhereConjuncts& where);
 // Plans such a join. A part of `where` that only reads `left` applies before the subquery is planned.
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
-// Plans FROM and its WHERE.
-Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
+// Plans FROM and its WHERE. With `remember_joins`, conditions that come later can go below inner joins, as with PlanFromClause.
+Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where, bool remember_joins = false);
 
 // Fails if a function in FROM is written with a schema that is not the session's own.
 void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref);

@@ -54,10 +54,21 @@ def by_key(expressions: list[Expr]):
             yield e.info
 
 
+def of_row_only(e: Expr, name: str) -> bool:
+    """Whether an expression reads nothing but this walked row."""
+    return e.info[0] == name if e.op == "column" else e.op not in ("pick", "there", "aggregate", "shift", "line", "at") and all(of_row_only(part, name) for part in e.parts)
+
+
+def in_parts(e: Expr | None) -> list[Expr]:
+    """A condition as its parts, all of which have to be true."""
+    return [] if e is None else [part for one in e.parts for part in in_parts(one)] if e.op == "and" else [e]
+
+
 class Program:
     """The tables of a program with data for its inputs: for each a list of rows, each a dictionary."""
     def __init__(self, data: dict[str, list[dict]]):
         self.data = data
+        self.open: str | None = None  # Why the program can also end with an error, if nothing that somebody asks for has one.
         self.made: dict[int, list[Row]] = {}
         self.found: dict[tuple, dict[tuple, list[Row]]] = {}
 
@@ -149,6 +160,8 @@ class Making:
                         self.picked(pick, row, {line.row: member})
                 self.value(e, row, {})
             return
+        if isinstance(line, Rows) and e.op == "aggregate":
+            self.look_at_other_rows(e)
         inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
         inner += line.within if isinstance(line, Own) else [*(part for _, part in (*line.keys, *line.cut)), *([line.condition] if line.condition else [])] if isinstance(line, Rows) else []
         for part in inner:
@@ -166,6 +179,24 @@ class Making:
                 self.aggregated(replace(e.info, line=replace(line, full=False)), e.parts, e.type, row, {})
             else:
                 self.value(e, row, {})
+
+    def look_at_other_rows(self, e: Expr) -> None:
+        """What an aggregate over another table computes from a row of that table alone can be computed for all of its rows, before anybody chooses some. So it
+        is open whether an error in a row that nobody asks for counts."""
+        name, chooses = e.info.line.row, in_parts(e.info.condition)
+        guards = [part for part in chooses if of_row_only(part, name)]
+        for row in self.program.rows(e.info.line.table):
+            walked = {name: row}
+            try:
+                for part in in_parts(e.info.line.condition):
+                    if of_row_only(part, name):
+                        self.value(part, row, walked)
+                if all(self.holds(part, row, walked) for part in guards):
+                    for part in e.parts:
+                        if of_row_only(part, name):
+                            self.value(part, row, walked)
+            except ProgramFails as error:
+                self.program.open = str(error)
 
     def series_values(self, row: Row) -> list:
         return [row.values[name] for name in self.table.lines.series]

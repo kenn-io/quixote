@@ -18,6 +18,7 @@
 #include <thread>
 #include <string>
 #include <utility>
+#include <numeric>
 #include <vector>
 
 using namespace quixote;
@@ -2150,6 +2151,68 @@ void ImpossibleOffsetsAreRejected() {
   }
 }
 
+// The import takes the last offset of a text for the end of its values. In a slice, that offset may not lie beyond the last
+// one of the whole array, also in records and lists.
+template <class Offset>
+void TextsOfSlicesEndWithTheirArray() {
+  constexpr int32_t kRows = 1000, kFirst = 100, kSlice = 400;
+  std::vector<Offset> offsets(kRows + 1);
+  std::iota(offsets.begin(), offsets.end(), Offset{0});
+  std::vector<int32_t> item_offsets(kRows + 1);
+  std::iota(item_offsets.begin(), item_offsets.end(), 0);
+  const std::vector<char> text(kRows, 'x');
+  const std::vector<int8_t> codes(kRows, 0);
+  const void* none[1] = {nullptr};
+  const void* text_buffers[3] = {nullptr, offsets.data(), text.data()};
+  const void* word_buffers[3] = {nullptr, item_offsets.data(), text.data()};
+  const void* code_buffers[2] = {nullptr, codes.data()};
+  const void* list_buffers[2] = {nullptr, item_offsets.data()};
+  const bool large = sizeof(Offset) == 8;
+  enum class Kind { Record, RecordWithDictionary, List, ListOfRecords, FixedSizeList, FixedSizeListOfRecords, Map };
+  for (const auto kind : {Kind::Record, Kind::RecordWithDictionary, Kind::List, Kind::ListOfRecords, Kind::FixedSizeList, Kind::FixedSizeListOfRecords, Kind::Map}) {
+    const auto imports = [&](const char* format) {
+      ArrowSchema word{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema text_schema{format, "t", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema code_schema{"c", "c", nullptr, 0, 0, nullptr, &word, NoSchemaRelease, nullptr};
+      ArrowSchema* fields[2] = {&text_schema, &code_schema};
+      ArrowSchema record{"+s", "r", nullptr, 0, kind == Kind::Record ? 1 : 2, fields, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema* items[1] = {kind == Kind::List || kind == Kind::FixedSizeList ? &text_schema : &record};
+      const bool fixed = kind == Kind::FixedSizeList || kind == Kind::FixedSizeListOfRecords;
+      ArrowSchema list{fixed ? "+w:1" : kind == Kind::Map ? "+m" : "+l", "l", nullptr, 0, 1, items, nullptr, NoSchemaRelease, nullptr};
+      const bool is_record = kind == Kind::Record || kind == Kind::RecordWithDictionary;
+      ArrowSchema* columns[1] = {is_record ? &record : &list};
+      ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+      ArrowArray words{1, 0, 0, 3, 0, word_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray texts{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray codes_array{kRows, 0, 0, 2, 0, code_buffers, nullptr, &words, NoArrayRelease, nullptr};
+      ArrowArray* field_arrays[2] = {&texts, &codes_array};
+      ArrowArray records{kRows, 0, 0, 1, record.n_children, none, field_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      ArrowArray* item_arrays[1] = {items[0] == &record ? &records : &texts};
+      ArrowArray lists{kSlice, 0, kFirst, fixed ? 1 : 2, 1, fixed ? none : list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      if (is_record) {
+        records.offset = kFirst;
+        records.length = kSlice;
+      }
+      ArrowArray* column_arrays[1] = {is_record ? &records : &lists};
+      ArrowArray root{kSlice, 0, 0, 1, 1, none, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      try {
+        CHECK(ImportArray(&schema, &root).num_rows() == kSlice);
+        return true;
+      } catch (const EngineError& e) {
+        CHECK(e.code() == ErrorCode::Invalid && root.release && texts.release);
+        return false;
+      }
+    };
+    for (const char* format : {large ? "U" : "u", large ? "Z" : "z"}) {
+      CHECK(imports(format));
+      const auto good = std::exchange(offsets[kFirst + kSlice], Offset{1} << 30);
+      CHECK(!imports(format));
+      offsets[kFirst + kSlice] = good;
+    }
+  }
+}
+
 // A cancel is seen before each array, and while the offsets of a long one are written.
 void FixedSizeListsStopOnACancel() {
   FixedSizeLists in;
@@ -2291,6 +2354,8 @@ int main() {
   converted::SlicesOfListsConvertTheirItems<int32_t>();
   converted::SlicesOfListsConvertTheirItems<int64_t>();
   converted::ImpossibleOffsetsAreRejected();
+  converted::TextsOfSlicesEndWithTheirArray<int32_t>();
+  converted::TextsOfSlicesEndWithTheirArray<int64_t>();
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();

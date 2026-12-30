@@ -395,17 +395,20 @@ using RunStarts = std::array<uint64_t, kMostRunRows / 64>;
 
 // Finds the runs of a batch, if they are long enough to look up only their first rows, and returns how many. Else
 // zero. It stops as soon as the runs are too short, and after such a batch the next ones go without a look, more of
-// them each time. The first rows of the runs come to the end of `work.ids`, which nobody uses yet.
+// them each time. The first rows of the runs come to the end of `work.ids`, which nobody uses yet. `reuse` moves to
+// each tile, so that a part which the keys repeat is computed once there too.
 size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-                uint64_t count, Selection selection, GroupState& groups, RunStarts& starts) try {
+                uint64_t count, Selection selection, GroupState& groups, RunStarts& starts, ReuseScope& reuse) try {
   auto& work = groups.scratch;
   const size_t rows = selection ? selection->size() : count;
   const bool fast_pairs = plan.keys.size() == 2 && work.fast_pairs;
   if (rows < 64 || rows > kMostRunRows || OneInteger(plan) || fast_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
   alignas(uint64_t) std::array<uint8_t, kRunTile> changed;
   const auto mark = [&](size_t first, size_t n) {
-    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
-                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+    const uint64_t tile_begin = selection ? begin : begin + first, tile_count = selection ? count : n;
+    const auto tile = selection ? Selection(selection->subspan(first, n)) : selection;
+    reuse.MoveTo(tile_begin, tile_count, tile);
+    MarkKeyChanges(scratch, plan.keys, input, tile_begin, tile_count, tile, std::span(changed).first(n));
   };
   // The first rows of a small batch are looked at before, so that a search in vain costs little. In case of doubt the
   // search decides. In a large batch, one tile costs little enough.
@@ -448,13 +451,20 @@ size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   return 0;
 }
 
+// Afterwards `reuse` is for all rows of the batch again.
 void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-               uint64_t count, Selection selection, GroupState& groups) {
+               uint64_t count, Selection selection, GroupState& groups, ReuseScope& reuse) {
   RunStarts starts;
-  const size_t runs = FindRuns(scratch, plan, input, begin, count, selection, groups, starts);
-  if (!runs) return MapRows(scratch, plan, input, begin, count, selection, groups);
+  const size_t runs = FindRuns(scratch, plan, input, begin, count, selection, groups, starts, reuse);
+  if (!runs) {
+    reuse.MoveTo(begin, count, selection);
+    return MapRows(scratch, plan, input, begin, count, selection, groups);
+  }
   const std::span ids(groups.scratch.ids.data(), selection ? selection->size() : count);
-  MapRows(scratch, plan, input, begin, count, Selection(ids.last(runs)), groups);
+  const Selection firsts(ids.last(runs));
+  reuse.MoveTo(begin, count, firsts);
+  MapRows(scratch, plan, input, begin, count, firsts, groups);
+  reuse.MoveTo(begin, count, selection);
   // Now the group of each run, in their order. From the last one on, as each starts at or behind its number.
   size_t end = ids.size();
   for (size_t i = runs, w = (ids.size() + 63) / 64; w-- > 0;) {
@@ -480,10 +490,10 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto rows = selection ? selection->size() : count;
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
-  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
+  ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   auto& work = groups.scratch;
   work.ids.resize(rows);
-  MapGroups(scratch, plan, input, begin, count, selection, groups);
+  MapGroups(scratch, plan, input, begin, count, selection, groups, reuse);
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {

@@ -127,7 +127,8 @@ class Reader:
         """An expression with the values of the program put in for their names. A column of the source hides them."""
         out = []
         for at, token in enumerate(tokens):
-            named = token in self.values and not (source and token in source.columns) and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] not in (["("], ["."])
+            unit = at > 0 and tokens[at - 1][0].isdigit() and (token in UNITS or token.rstrip("s") in MOST_DAYS)
+            named = token in self.values and not unit and not (source and token in source.columns) and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] not in (["("], ["."])
             out += ["(", *self.plain(self.values[token], None), ")"] if named else [token]
         return without_brackets(out)
 
@@ -227,7 +228,8 @@ class Reader:
         tokens = self.plain(tokens, source)
         if tokens in ([source.time], [source.name, ".", source.time]):
             return source.zone, 0
-        if len(tokens) < 4 or tokens[1] != "(" or tokens[-1] != ")":
+        # One call and nothing behind it. A value that was put in for its name has brackets, too, as in `floor(ts, 2 s) + (1 s)`.
+        if len(tokens) < 4 or tokens[1] != "(" or without_brackets(tokens[1:]) == tokens[1:]:
             return None
         function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
         of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
@@ -245,16 +247,21 @@ class Reader:
             return (zone, None if most is None else (most - 1) * lengths(zone)[1]) if zone else None
         return (None, self.duration(arguments[1], source)) if of_time and not source.zone else None
 
+    @staticmethod
+    def picks(line: list[str]) -> bool:
+        """Whether this is `keep only a, b`. In `keep only` and `keep only, a` it is a column."""
+        return line[:2] == ["keep", "only"] and line[2:3] not in ([], [","])
+
     def lines(self, made: Shape, source: Shape, lines: list[list[str]]) -> list[str] | None:
         """The columns and the end of a table. What `keep only` leaves is given back."""
         lines = [line[1:] if line[0] == "hindsight" and line[1] != "=" else line for line in lines]
         inherited, own = list(made.columns), {line[0] for line in lines if line[1] == "="}
-        own |= {names[0] for line in lines if line[0] == "keep" and line[1] not in ("=", "all", "only") for names in split(line[1:])}
+        own |= {names[0] for line in lines if line[0] == "keep" and line[1] not in ("=", "all") and not self.picks(line) for names in split(line[1:])}
         for line in lines:
             word, *rest = line
             if rest[0] == "=":
                 self.add(made, word)
-            elif word == "keep" and rest[0] == "only" and rest[1:2] not in ([], [","]):
+            elif self.picks(line):
                 return [names[0] for names in split(rest[1:])]
             elif word == "keep" and rest[0] == "all":
                 left_out = {names[0] for names in split(rest[2:])} if rest[1:2] == ["except"] else set()

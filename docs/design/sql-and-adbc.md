@@ -541,11 +541,20 @@ correlated subquery is not checked for the rows they remove.
     joins `x`, and the result joins `t`. A condition that only reads the left tables
     applies before the subquery is planned for them. One that only reads plain
     columns of the subquery moves into its `WHERE` (`src/sql/lateral_conditions.cc`),
-    unless it can fail, or the subquery has a `LIMIT`, a window or a total. The names
-    of both sides are known only afterwards, so `PlanLateralJoin` then checks both,
-    and plans again without them if a name meant something else. A condition that
+    unless it can fail, or the subquery has a `LIMIT`, a window or a total. A column
+    can also be a constant, or one of the left tables that the subquery passes on. It
+    cannot be a calculation, which the subquery would do also for rows that its
+    comparison with the left tables drops. The names of both sides are known only
+    afterwards, so `PlanLateralJoin` then checks both, and plans again without them
+    if a name meant something else. A condition that
     compares the subquery with the left tables stays above the join. In the subquery
     it would add a column to the domain, which can then have far more rows.
+
+    A subquery that reads nothing of the left tables needs no domain. It joins them
+    as a derived table does, and `OrderWithOthers` in `src/sql/planner.cc` lets the
+    tables behind it join in the same order. It does not if a condition of these
+    joins can fail, which could then see a row that it does not see in the written
+    order, or for more than eight tables.
 
     `PlannerState::subquery_facts` keeps that answer, and the column names of the
     `FROM` of every subquery, for the rest of the statement. The names decide how a

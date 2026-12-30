@@ -98,6 +98,10 @@ After a change to how the SQL planner looks up names, also run
 statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that
 DuckDB does not give. The normal tests run one in a hundred of them.
 
+After a change to groupings, to joins, or to how threads read a table in memory, also run the
+[random tests](../tests/random/README.md) of that part for some minutes. They compare tables and
+statements that nobody has thought of with a second way to the same answer.
+
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
 the venv's Python and installed nanobind; it never downloads dependencies.
@@ -532,7 +536,7 @@ The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.7.0.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.7.1.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
@@ -561,7 +565,7 @@ Python installation is needed. For one runtime:
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.7.0.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.7.1.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```

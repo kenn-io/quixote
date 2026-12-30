@@ -94,11 +94,13 @@ void ExtremeTimes() {
 void AgreesWithAllPairs() {
   std::mt19937 random(11);
   const auto pick = [&](int64_t from, int64_t to) { return std::uniform_int_distribution<int64_t>(from, to)(random); };
-  for (int round = 0; round < 80; ++round) {
+  for (int round = 0; round < 100; ++round) {
+    // Many rows of one to three series at once: the join takes those of a series in the order of their windows if that saves steps.
+    const bool many = round >= 80;
     const auto make = [&](size_t rows, int order) {
       std::vector<std::array<Cell, 3>> table(rows);
       for (auto& [sym, ts, v] : table) {
-        sym = pick(0, 4), ts = pick(-15, 15), v = pick(0, 6) ? Cell{pick(-9, 9)} : Cell{};
+        sym = pick(0, many ? round % 3 : 4), ts = pick(-15, 15), v = pick(0, 6) ? Cell{pick(-9, 9)} : Cell{};
         if (order == 3 && !pick(0, 5)) (pick(0, 1) ? sym : ts) = {};
       }
       if (order == 1) std::ranges::stable_sort(table, {}, [](const auto& r) { return std::pair(r[0], r[1]); });
@@ -147,10 +149,37 @@ void AgreesWithAllPairs() {
       std::ranges::sort(values);
       prepared[4].push_back(values.empty() ? Cell{} : Cell{values[(values.size() - 1) / 2]});
     }
-    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
-    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
-    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4)), Prepared()) == prepared);
+    const auto batch = [&] { return many ? size_t{50} : size_t(pick(1, 7)); };
+    const SmallSteps steps(many ? 50 : size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4))) == expected);
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared()) == prepared);
   }
+}
+
+// The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
+// in the order of time stay as they are.
+void OrdersWindows() {
+  constexpr int64_t kLeft = 60, kRight = 300;
+  std::atomic<size_t> ordered{0};
+  const SmallSteps steps(kLeft, kRight, 3);
+  detail::series_step_rows.ordered = &ordered;
+  for (const int64_t series : {1, 2, 3})
+    for (const bool by_time : {false, true}) {
+      Rows left(3), right(3), expected(2);
+      for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
+      for (int64_t i = 0; i < kLeft; ++i) {
+        const auto sym = i % series, ts = by_time ? 5 * i : 5 * (i * 37 % kLeft);
+        left[0].push_back(sym), left[1].push_back(ts), left[2].push_back(i);
+        int64_t count = 0, sum = 0;
+        for (auto at = std::max<int64_t>(0, ts - 100); at <= ts; ++at)
+          if (at % series == sym) ++count, sum += at;
+        expected[0].push_back(count), expected[1].push_back(count ? Cell{sum} : Cell{});
+      }
+      ordered = 0;
+      const std::vector<Expr> aggregates{CountRows().Alias("n"), Col("v").Sum().Alias("sum")};
+      CHECK(Aggregates(left, right, {-100, 0}, kRight, 1, aggregates) == expected);
+      CHECK(ordered == (by_time ? 0 : size_t(series)));
+    }
 }
 
 // Each function reads a column of its own below the join. They must stay together when some are not needed.
@@ -305,6 +334,7 @@ int main() {
   AroundEvents();
   ExtremeTimes();
   AgreesWithAllPairs();
+  OrdersWindows();
   PrunedFunctions();
   PreparesFewRows();
   SharedInput();

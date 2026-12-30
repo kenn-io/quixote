@@ -3,7 +3,8 @@ name: Nightly
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
 # request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock. A job of its own
-# builds with the oldest compiler that the guide names, and runs several clients with as little memory as a small container.
+# builds with the oldest compiler that the guide names, runs several clients with as little memory as a small container, and
+# compares random statements with a second way to the same answer.
 on:
   workflow_dispatch:
   schedule:
@@ -138,3 +139,12 @@ jobs:
           # As in a container of this size. If the process takes more, the system kills it, and the step ends with 137.
           sudo systemd-run --quiet --scope --uid="$(id -u)" -p MemoryMax=512M -p MemorySwapMax=0 \
             prefix/oldest/bin/python -I tests/qualification/small_container.py 120
+      - name: Compare random statements with a second way to the same answer
+        run: |
+          uv pip install --python prefix/oldest polars==2.0.0 numpy==2.5.5
+          # Always the same seed, which each of them prints with its last line. One that hangs is stopped, and the others still run.
+          failed=0
+          for test in tables_brought_along groupings joins_with_a_range; do
+            timeout --kill-after=5 600 prefix/oldest/bin/python "tests/random/$test.py" --seed 1 --seconds 240 || { echo "$test ended with $?"; failed=1; }
+          done
+          exit $failed

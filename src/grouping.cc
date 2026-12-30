@@ -1233,24 +1233,65 @@ void GroupState::Grow() {
   slots_.swap(slots);
 }
 
+size_t GroupState::StoredNumbers() const {
+  return std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op) || NarrowAverage(*e); });
+}
+
+size_t GroupState::StoredTexts() const {
+  return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
+}
+
+namespace {
+// How a vector grows until `need` entries have room: its last size, and the one before, which stands beside it while the
+// entries move. Most libraries double a full one, and Microsoft's adds half. This is enough for both.
+struct VectorGrowth { size_t last, before; };
+VectorGrowth GrowVector(size_t capacity, size_t need) {
+  if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
+  if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
+  return {2 * need, need};
+}
+}  // namespace
+
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
-  // A full array is copied to one that is twice as long. An array that doubles
-  // more than once ends below twice its size, beside the last one it replaced.
   size_t bytes = 0;
   const auto add = [&](const auto& array, size_t more) {
-    const auto size = array.size() + more;
-    if (size > array.capacity())
-      bytes += (size <= 2 * array.capacity() ? 2 * array.capacity() : 3 * size) * sizeof(array[0]);
+    const auto need = array.size() + more;
+    if (need <= array.capacity()) return;
+    const auto [last, before] = GrowVector(array.capacity(), need);
+    bytes += (last + before - array.capacity()) * sizeof(array[0]);
   };
   add(keys_, rows * key_count_);
   add(valid_, rows * key_count_);
   add(hashes_, rows);
   add(accumulators_, rows * aggregate_count_);
   add(decimal_sums_, rows * decimal_count_);
+  add(aggregate_storage.numbers, rows * StoredNumbers());
+  add(aggregate_storage.strings, rows * StoredTexts());
   if (size() + rows > slots_.size() / 2) bytes += 6 * (size() + rows) * sizeof(slots_[0]);
   const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
+}
+
+GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
+  Growth growth;
+  const auto groups = size() + rows;
+  const auto add = [&](const auto& array, size_t per_group, bool in_steps) {
+    const auto need = array.size() + rows * per_group;
+    if (need <= array.capacity()) return;
+    const auto [last, before] = in_steps ? VectorGrowth{std::max(groups, size() + size() / 8) * per_group, array.capacity()} : GrowVector(array.capacity(), need);
+    growth.more += (last - array.capacity()) * sizeof(array[0]);
+    growth.moved = std::max(growth.moved, before * sizeof(array[0]));
+  };
+  add(keys_, key_count_, tight);
+  add(valid_, key_count_, tight);
+  add(accumulators_, aggregate_count_, tight);
+  add(decimal_sums_, decimal_count_, tight);
+  add(aggregate_storage.numbers, StoredNumbers(), false);
+  add(aggregate_storage.strings, StoredTexts(), false);
+  if (const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); }))
+    growth.more += strings.GrowthBytes(rows * texts);
+  return growth;
 }
 
 void GroupState::AllowAppending() {
@@ -2096,7 +2137,7 @@ void NumericPartitions::Add(std::string_view key, std::span<const std::byte> rec
   if (record.size() > capacity_) throw EngineError(ErrorCode::Internal, "oversized numeric partial");
   if (part.bytes + record.size() > capacity_ || part.rows == max_rows_) Seal(part);
   if (!part.rows) {
-    part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows_ + 1) * sizeof(int32_t));
+    part.storage = MutableBuffer::Allocate(budget_, FrameBytes());
     part.data = part.storage.data();
   }
   auto* data = part.data;
@@ -2158,6 +2199,21 @@ void NumericPartitions::Append(std::span<const Column> input, uint64_t begin, ui
     bytes[mask] = std::byte{counts};
     Add({reinterpret_cast<const char*>(bytes + 4), length}, {bytes, record.size});
   }
+}
+
+uint64_t NumericPartitions::GrowthBytes(uint64_t rows) const {
+  // A partition takes a new frame with the first row that the last one has no place for. Most take one if the rows go to
+  // those with the least room.
+  std::array<uint32_t, 128> room;
+  assert(partitions.size() <= room.size());
+  const auto end = std::ranges::transform(partitions, room.begin(), [&](const auto& part) {
+    return part.rows ? static_cast<uint32_t>(max_rows_ - part.rows) : 0;
+  }).out;
+  std::sort(room.begin(), end);
+  uint64_t frames = 0;
+  for (auto left = room.begin(); left != end && *left < rows; ++left, ++frames) rows -= *left + 1;
+  frames += (rows + max_rows_ - 1) / max_rows_;
+  return frames * FrameBytes();
 }
 
 void NumericPartitions::Finish() {
