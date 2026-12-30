@@ -111,6 +111,44 @@ void ConditionsMoveIntoLateral(const std::shared_ptr<Runtime>& runtime) {
                   {"SELECT * FROM t, LATERAL (" + plain + " ORDER BY u.a LIMIT 1) l WHERE l.b = 2", {{scan, 0}}},
                   // With one more column of t, the subquery would be planned for more values.
                   {"SELECT * FROM t, LATERAL (" + plain + ") l WHERE l.b = t.b", {{scan, 0}}}});
+  // So is one on a constant or on a column of t that the subquery passes on. Nothing is left to test on the pairs.
+  const std::string pairs = ") -> filter";
+  const auto item = [](const std::string& s) { return "SELECT u.a, " + s + " AS s FROM u WHERE u.a < t.a"; };
+  for (const std::string s : {"3", "NULL::INTEGER", "NULL", "t.b"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + item(s) + ") l WHERE l.s = 2", {{pairs, 0}}},
+                    {"SELECT * FROM t, LATERAL (" + item("u.b") + " UNION ALL " + item(s == "3" ? "3::INTEGER" : s) + ") l WHERE l.s = 2", {{pairs, 0}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + item("u.b + 1.5::DOUBLE") + ") l WHERE l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + ") l WHERE 6 // l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + " LIMIT 1) l WHERE l.s = 2", {{scan, 0}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + item("3") + ") l ON true WHERE l.s = 2 OR l.s IS NULL", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (SELECT 3 AS s, count(*) FROM u WHERE u.a < t.a GROUP BY ALL) l WHERE l.s = 2", {{pairs, 1}}},
+                  // And if no row can come out, neither of the tables is read.
+                  {"SELECT * FROM t JOIN u ON t.a = u.a WHERE false", {{scan, 2}}}});
+}
+
+// A LATERAL subquery that reads nothing of the tables to its left is joined as if the word was not there.
+void LateralThatReadsNothingOutside(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (a INTEGER, b INTEGER)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE u (a INTEGER, b INTEGER)", "INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)",
+                "CREATE TABLE w (c INTEGER, d INTEGER)", "INSERT INTO w VALUES (1, 5), (3, 6)"});
+  const auto without = [](std::string sql) {
+    for (size_t at; (at = sql.find("LATERAL ")) != sql.npos;) sql.erase(at, 8);
+    return sql;
+  };
+  const std::string u = "LATERAL (SELECT u.a, u.b FROM u) ";
+  for (const std::string& rest : {
+           "t, " + u + "l WHERE l.b = 2", "t CROSS JOIN " + u + "l WHERE l.b = 2 AND t.a > 1", "t JOIN " + u + "l ON l.a > 1 WHERE l.b = 2", "t, " + u + "l WHERE l.b = t.b",
+           "t, " + u + "l WHERE l.b = t.b AND l.a < t.a", "t LEFT JOIN " + u + "l ON true WHERE l.b = 2", "t LEFT JOIN " + u + "l ON l.a = t.a WHERE l.b = 2 AND t.b = 2",
+           "t LEFT JOIN " + u + "l ON l.a = t.a WHERE l.b IS NULL", std::string("t, LATERAL (SELECT u.a, u.b FROM u UNION ALL SELECT u.b, u.a FROM u) l WHERE l.b = 2"),
+           std::string("t, LATERAL (SELECT u.a, 1 AS one FROM u) l WHERE l.one = 2"), std::string("t, LATERAL (SELECT u.b, count(*) AS n FROM u GROUP BY u.b) l WHERE l.n = 2"),
+           std::string("t, LATERAL (SELECT u.a, u.b FROM u ORDER BY u.a LIMIT 2) l WHERE l.b = 2"), std::string("t, LATERAL (SELECT u.a FROM u ORDER BY u.a LIMIT 2) l WHERE l.a = t.a"),
+           std::string("t, LATERAL (SELECT u.a, row_number() OVER (ORDER BY u.b) AS n FROM u) l WHERE l.a = t.a"),
+           "t, " + u + "l JOIN w ON w.c = l.a WHERE l.a = t.a AND l.b = 2", "t CROSS JOIN " + u + "l LEFT JOIN w ON w.c = l.a WHERE l.b = 2"})
+    Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
+  // With more tables beside it, the order can be another one. But each condition is still tested on its table, and none on pairs.
+  for (const std::string& rest : {"t, " + u + "l, w WHERE l.a = w.c AND l.b = 2", "t, w, " + u + "l WHERE l.a = w.c AND w.d = 5", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a WHERE l.b = 2",
+                                  "t, " + u + "l, " + u + "m WHERE l.a = m.a AND m.b = 2", "t, " + u + "l, " + u + "m WHERE l.b = 2 AND m.b = t.b AND l.a = 1"})
+    Check(session, {{"SELECT * FROM " + rest, {{"table -> filter", 1}, {") -> filter", 0}}}});
 }
 
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
@@ -224,6 +262,7 @@ int main() {
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
   RUN(ConditionsMoveIntoLateral(runtime));
+  RUN(LateralThatReadsNothingOutside(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
