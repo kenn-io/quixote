@@ -13,6 +13,7 @@
 #include "lane_status.h"
 #include "masked_reduce.h"
 #include "simd_filter.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 namespace {
@@ -288,13 +289,16 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 
-// Whether a cast leaves the stored number as it is. A time is a number of ticks, also as a BIGINT, and a time zone does not change it.
-bool KeepsTicks(const BoundExpr& expr) {
-  if (expr.op != Op::Cast) return false;
+// By how much a cast multiplies the stored number of a time, or 0 if it does something else. A time is a number of ticks, also as a
+// BIGINT, and a time zone does not change it. A finer unit has more ticks. A coarser one has to round, which the slower loop does.
+int64_t TicksFactor(const BoundExpr& expr) {
+  if (expr.op != Op::Cast) return 0;
   const auto &from = expr.left->type, &to = expr.type;
   const bool from_time = from.id() == TypeId::Timestamp, to_time = to.id() == TypeId::Timestamp;
-  if (from_time && to_time) return from.unit() == to.unit();
-  return (from_time && to == Type::Int64) || (from == Type::Int64 && to_time);
+  if ((from_time && to == Type::Int64) || (from == Type::Int64 && to_time)) return 1;
+  if (!to_time || (!from_time && from != Type::Date32)) return 0;
+  const auto ticks = TicksPerSecond(to.unit());
+  return from_time ? ticks / TicksPerSecond(from.unit()) : 86400 * ticks;
 }
 }  // namespace
 
@@ -350,7 +354,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   // If a list has a NULL, a row without a match is NULL. The loop for single rows tells that.
   const bool in_list = expr.op == Op::IsIn && !expr.membership->integers.empty() && !expr.membership->has_null && type != Type::UInt64;
   const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
-  const bool ticks = KeepsTicks(expr);
+  const auto ticks = TicksFactor(expr);
   if (!in_list && !days && !ticks && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
@@ -409,7 +413,10 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       }());
     });
   };
-  if (ticks) return run([](int64_t a, int64_t) { return a; });
+  if (ticks == 1) return run([](int64_t a, int64_t) { return a; });
+  if (ticks)  // Without a sign, as a null can have any number.
+    return run([ticks](uint64_t a, uint64_t) { return static_cast<int64_t>(a * static_cast<uint64_t>(ticks)); },
+               [least = INT64_MIN / ticks, most = INT64_MAX / ticks](int64_t a, int64_t) { return (a < least) | (a > most); });
   if (days) return VisitDays(expr, run);
   if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
   return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);

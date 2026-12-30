@@ -671,28 +671,43 @@ void Ranges() {
   rows.Check(cases);
 }
 
-// A time is stored as a number of ticks since 1970. As a BIGINT and in another zone it is the same number, and in another unit it
-// is not. The rule for a row is the conversion of a single number, which the loop for single rows uses.
+// A time is stored as a number of ticks since 1970. As a BIGINT and in another zone it is the same number, and in another unit
+// a larger or a smaller one, which may not fit. The rule for a row is the conversion of a single number, which the loop for
+// single rows uses.
 void Moments() {
   std::mt19937_64 random(8);
-  const std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, -300, -1, 0, 1, 299, INT64_MAX - 1, INT64_MAX};
-  std::vector<Type> types{Type::Int64};
+  // The ends of the type, and those of what fits in a finer unit.
+  std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, -300, -1, 0, 1, 299, INT64_MAX - 1, INT64_MAX};
+  for (const int64_t factor : {1000LL, 1'000'000LL, 1'000'000'000LL, 86400LL, 86'400'000'000'000LL})
+    for (const int64_t beyond : {0, 1}) edges.push_back(INT64_MAX / factor + beyond), edges.push_back(INT64_MIN / factor - beyond);
+  std::vector<Type> types{Type::Int64, Type::Date32};
   for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
-    for (const auto* zone : {"", "America/New_York"}) types.push_back(Type::Timestamp(unit, zone));
+    types.push_back(Type::Timestamp(unit));
+  types.push_back(Type::Timestamp(TimeUnit::Nano, "America/New_York"));
   // None, one, and the numbers of rows around the end of a block.
   for (const size_t count : {0, 1, 255, 256, 257, 1300})
     for (const auto& type : types) {
-      const bool moment = type.id() == TypeId::Timestamp;
+      const bool moment = type.id() == TypeId::Timestamp, date = type == Type::Date32;
       // Our files take no seconds that large, and no zone but UTC.
       if (kFromParquet && (!count || (moment && (type.unit() == TimeUnit::Second || !type.timezone().empty())))) continue;
       Rows rows(count);
-      rows.Add("x", type, [&](size_t r) { return N(r % 2 && r < 1200 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random()))); });
-      rows.Add("y", type, [&](size_t r) { return N(edges[r / 20 % edges.size()]); });
+      const auto of_type = [&](Int128 number) { return N(date ? Int128(static_cast<int32_t>(number)) : number); };
+      // First numbers of all sizes, then blocks in which each fits every unit, but for a single one.
+      rows.Add("x", type, [&](size_t r) {
+        if (r < 600) return of_type(r % 2 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random())));
+        return N(r == 1000 ? Int128(INT32_MAX) * (date ? 1 : INT32_MAX) : Int128(static_cast<int64_t>(random() % 200'000) - 100'000));
+      });
+      rows.Add("y", type, [&](size_t r) { return of_type(edges[r / 20 % edges.size()]); });
+      // Under each null lies a number that does not fit.
+      const Int128 most = date ? Int128(INT32_MAX) : Int128(INT64_MAX);
+      rows.Add("under", type, [&](size_t r) { return N(r % 5 != 3 ? static_cast<Int128>(r) : r % 2 ? most : -most); });
       rows.Hide("n", "x", [](size_t r) { return r % 5 == 3; });
+      rows.Hide("m", "under", [](size_t r) { return r % 5 == 3; });
       std::vector<Case> cases;
       for (const auto& to : types) {
-        const bool same = type == Type::Int64 || to == Type::Int64 || type.unit() == to.unit();
-        for (const std::string column : {"x", "n"}) {
+        if (to == type || (type == Type::Int64 && to == Type::Date32) || (date && to == Type::Int64)) continue;  // The last two are no casts.
+        const bool same = type == Type::Int64 || to == Type::Int64 || (moment && to != Type::Date32 && type.unit() == to.unit());
+        for (const std::string column : {"x", "n", "m"}) {
           const Rule value = [=, &rows](size_t r) {
             const auto from = rows.At(column, r);
             Int128 number = 0;
@@ -701,8 +716,7 @@ void Moments() {
             if (same && (!fits || number != from.number)) throw std::runtime_error("a conversion that keeps the number has changed it");
             return fits ? N(number) : fails;
           };
-          const std::string error = same ? "" : "cast overflow";
-          cases.push_back({Col(column).Cast(to), value, error});
+          cases.push_back({Col(column).Cast(to), value, same || column == "m" ? "" : "cast overflow"});
           cases.push_back({Col(column).TryCast(to), [value](size_t r) { return NullIfFails(value(r)); }});
         }
       }
@@ -712,7 +726,7 @@ void Moments() {
         return [&rows, column, by](size_t r) { const auto v = rows.At(column, r); return v.kind ? Range(Type::Int64).Fits(v.number - by(r)) : null; };
       };
       const auto other = [&](size_t r) { return rows.At("y", r).number; };
-      for (const char* column : {"x", "n"}) {
+      if (!date) for (const char* column : {"x", "n"}) {
         cases.push_back({ticks(column).Subtract(Lit(int64_t{300})).Cast(type), minus(column, [](size_t) { return 300; }), "integer overflow: a result of -"});
         cases.push_back({ticks(column).Subtract(ticks("y")), minus(column, other), "integer overflow: a result of -"});
       }
@@ -1160,19 +1174,26 @@ void LongLists() {
 }  // namespace
 }  // namespace blocks
 
-// With the name of a part, only this one runs.
+// Without a name all parts run, and otherwise the one with this name or those of this group. Each group is a test of its own, so
+// that none takes long with a sanitizer. CMakeLists.txt has their names.
 int main(int argc, char** argv) {
   using namespace blocks;
-  const std::pair<const char*, void (*)()> parts[]{
-      {"Integers", Integers}, {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
-      {"Moments", Moments}, {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
-      {"LongLists", LongLists}};
+  const struct { std::string_view group, name; void (*test)(); } parts[]{
+      {"integers", "Integers", Integers}, {"times", "Moments", Moments}, {"times", "Dates", Dates}, {"times", "DaysBetween", DaysBetween},
+      {"numbers", "Choices", Choices}, {"numbers", "Bounds", Bounds}, {"numbers", "Numbers", Numbers}, {"numbers", "Ranges", Ranges},
+      {"numbers", "Totals", Totals}, {"others", "Reals", Reals}, {"others", "Conversions", Conversions}, {"others", "Texts", Texts},
+      {"others", "LongLists", LongLists}};
+  const std::string_view wanted = argc > 1 ? argv[1] : "";
   int failed = 0;
-  for (const auto& [name, test] : parts) {
-    if (argc > 1 ? std::string_view(argv[1]) != name : kFromParquet && test == LongLists) continue;
+  bool found = false;
+  for (const auto& [group, name, test] : parts) {
+    if (!wanted.empty() && wanted != name && wanted != group) continue;
+    found = true;
+    if (kFromParquet && test == LongLists) continue;
     try { test(); }
     catch (const std::exception& error) { ++failed, std::cerr << name << ": " << error.what() << '\n'; }
   }
+  if (!found) ++failed, std::cerr << "there is no part or group " << wanted << '\n';
   if (!failed) std::cout << "expression block tests passed\n";
   return failed != 0;
 }

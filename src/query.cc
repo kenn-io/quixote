@@ -5,6 +5,7 @@
 #include "host_function.h"
 #include "list_unnest.h"
 #include "shared_subplan.h"
+#include "some_rows.h"
 #include "sort.h"
 #include "task_trace.h"
 #include "utf8.h"
@@ -134,6 +135,10 @@ class RowLimits {
       const auto texts = Texts(*input.table);
       if (!texts) return {};
       out.texts = *texts;
+    } else if (input.scan && input.scan->IsInMemory()) {
+      out.rows = RowsInMemory(input);
+      out.pieces = Pieces(out.rows, 4096);
+      if (ReadsText(input, plan)) out.texts = out.pieces;
     } else if (input.join) {
       const auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
@@ -187,6 +192,15 @@ class RowLimits {
       }
     }
     return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
+  }
+  // Nobody knows how long the texts of a scan are before the application hands over its batches.
+  static bool ReadsText(const Input& input, const BoundPlan& plan) {
+    auto stage = &plan;
+    while (stage->upstream) stage = stage->upstream.get();
+    bool text = false;
+    for (const auto* list : {&stage->predicates, &stage->keys, &stage->values})
+      for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { text = text || input.schema.fields[c].type.has_byte_offsets(); });
+    return text;
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);

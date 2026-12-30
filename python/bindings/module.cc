@@ -585,7 +585,7 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
     Busy busy(stream);
     check_key(stream.value->schema());
   }
-  auto imported = FromArrowForSql(session, source);
+  auto imported = FromArrowToRegister(session, source);
   check_key(imported->value->schema());
   auto table = Materialize(*imported->value);
   auto unread = detail::QueryAccess::UnreadOf(*imported->value);

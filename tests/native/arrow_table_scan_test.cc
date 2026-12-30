@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT
+// Reads a table of the application that is in memory with several threads at once. The answers for tables of PyArrow and
+// Polars are in tests/python/test_arrow_scan.py.
+#include <atomic>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "interchange/table_scan.h"
+#include "query.h"
+#include "shared_subplan.h"
+#include "quixote/interchange.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "some_rows.h"
+#include "sql/cardinality.h"
+#include "test_platform.h"
+
+using namespace quixote;
+namespace interop = quixote::detail::interop;
+
+namespace {
+// Batches of these sizes with the number of the row, twice of it, and a text.
+struct Host {
+  Host(Session& session, std::vector<uint64_t> sizes) : sizes(std::move(sizes)) {
+    uint64_t begin = 0;
+    for (const auto size : this->sizes) {
+      auto part = session.Sql("SELECT range AS id, range * 2 AS twice, 'text ' || range::VARCHAR AS text FROM range(" + std::to_string(begin) + ", " +
+                              std::to_string(begin + size) + ")").Collect();
+      schema = part.schema();
+      parts.push_back(std::move(part));
+      begin += size;
+    }
+    rows = begin;
+  }
+  std::shared_ptr<const interop::TableInMemory> Table() {
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = schema;
+    table->rows = rows + wrong_rows;
+    table->open = [this](std::span<const size_t> columns) {
+      ++opened;
+      asked = {columns.begin(), columns.end()};
+      if (fails) throw EngineError(ErrorCode::IO, "the host has no table");
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = asked;
+      for (const auto& part : parts)
+        for (const auto& batch : part.batches()) {
+          interop::Owned<ArrowSchema> each;
+          ExportArray(batch, &each.value, &out->arrays.emplace_back());
+          if (!out->schema.value.release) each.MoveTo(&out->schema.value);
+        }
+      return out;
+    };
+    // All rows, or only the pieces that somebody asks for. A piece can lie in several batches.
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t count) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->pieces = gives_pieces;
+      const auto add = [&](const Batch& batch, uint64_t row, uint64_t length) {
+        interop::Owned<ArrowSchema> each;
+        ExportArray(batch, &each.value, &out->arrays.emplace_back());
+        out->arrays.back().offset += static_cast<int64_t>(row);
+        out->arrays.back().length = static_cast<int64_t>(length);
+        if (!out->schema.value.release) each.MoveTo(&out->schema.value);
+      };
+      const std::vector<uint64_t> from = gives_pieces ? std::vector<uint64_t>(begins.begin(), begins.end()) : std::vector<uint64_t>{0};
+      for (const auto begin : from) {
+        const auto end = gives_pieces ? std::min(begin + count, rows) : rows;
+        uint64_t first = 0;
+        for (const auto& part : parts)
+          for (const auto& batch : part.batches()) {
+            const auto low = std::max(begin, first), high = std::min(end, first + batch.num_rows());
+            if (low < high) add(batch, low - first, high - low);
+            first += batch.num_rows();
+          }
+      }
+      return out;
+    };
+    return table;
+  }
+  quixote::Table Registered() const {
+    std::vector<Batch> batches;
+    for (const auto& part : parts) batches.insert(batches.end(), part.batches().begin(), part.batches().end());
+    return quixote::Table::FromBatches(schema, batches);
+  }
+  bool gives_pieces = false;
+  std::vector<uint64_t> sizes;
+  std::vector<quixote::Table> parts;
+  Schema schema;
+  uint64_t rows = 0, wrong_rows = 0;
+  std::atomic<int> opened{0};
+  std::vector<size_t> asked;
+  bool fails = false;
+};
+
+int64_t Number(const Table& table, size_t column = 0) {
+  CHECK(table.num_rows() == 1);
+  for (const auto& batch : table.batches()) {
+    if (!batch.num_rows()) continue;
+    const auto& value = detail::Columns(batch)[column];
+    return reinterpret_cast<const int64_t*>(value.values.data())[value.offset];
+  }
+  return -1;
+}
+
+void ManyThreads(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  for (const auto& sizes : std::vector<std::vector<uint64_t>>{{100'000}, {1, 0, 40'000, 3, 32'768, 32'769}, std::vector<uint64_t>(300, 101)}) {
+    Host host(session, sizes);
+    const auto rows = static_cast<int64_t>(host.rows);
+    const auto table = interop::ScanTable(session, host.Table());
+    session.RegisterQuery("t", table);
+    for (int run = 0; run < 3; ++run) {
+      CHECK(Number(session.Sql("SELECT sum(twice)::BIGINT AS s FROM t").Collect()) == rows * (rows - 1));
+      CHECK((host.asked == std::vector<size_t>{1}));
+      CHECK(Number(session.Sql("SELECT sum(id)::BIGINT AS s FROM t WHERE text = 'text 77'").Collect()) == 77);
+      CHECK((host.asked == std::vector<size_t>{2, 0}));
+    }
+    const auto before = host.opened.load();
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM t").Collect()) == rows);
+    CHECK(host.opened == before);  // It says how many rows it has.
+    const auto all = table.Collect();
+    int64_t next = 0;
+    for (const auto& batch : all.batches()) {
+      const auto& id = detail::Columns(batch)[0];
+      for (uint64_t row = 0; row < batch.num_rows(); ++row) CHECK(reinterpret_cast<const int64_t*>(id.values.data())[id.offset + row] == next++);
+    }
+    CHECK(next == rows);
+  }
+}
+
+// The planner sees the same rows as of a registered table, whatever the batches are. Otherwise the two can get different plans.
+void ThePlannerSeesTheSameRows(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  // The rows of each piece.
+  const auto seen = [](const Query& query, std::span<const uint64_t> begins, uint64_t rows) {
+    std::vector<std::vector<int64_t>> out;
+    CHECK(detail::VisitSomeRows(*detail::QueryAccess::Data(query).input, {true, false, false}, begins, rows,
+                                [&](size_t piece, std::span<const detail::Column> columns, uint64_t row, uint64_t count) {
+      const auto* ids = reinterpret_cast<const int64_t*>(columns[0].values.data()) + columns[0].offset + row;
+      out.resize(piece + 1);
+      out[piece].insert(out[piece].end(), ids, ids + count);
+    }));
+    return out;
+  };
+  for (const auto& sizes : std::vector<std::vector<uint64_t>>{{5000}, {1}, {0, 7, 0, 3}, {1000, 1, 2000, 0, 15, 984}, std::vector<uint64_t>(40, 101), std::vector<uint64_t>(300, 5)}) {
+    Host host(session, sizes);
+    const auto registered = session.FromTable(host.Registered());
+    for (const uint64_t rows : {1, 16, 128}) {
+      std::vector<uint64_t> begins;
+      for (uint64_t piece = 0; piece < 64; ++piece) begins.push_back(host.rows * piece / 64);
+      const auto want = seen(registered, begins, rows);
+      CHECK(want.size() == 64);
+      for (size_t piece = 0; piece < 64; ++piece) {
+        CHECK(want[piece].size() == std::min(rows, host.rows - begins[piece]));
+        for (size_t i = 0; i < want[piece].size(); ++i) CHECK(want[piece][i] == static_cast<int64_t>(begins[piece] + i));
+      }
+      for (const bool pieces : {false, true}) {
+        host.gives_pieces = pieces;
+        CHECK(seen(interop::ScanTable(session, host.Table()), begins, rows) == want);
+      }
+    }
+  }
+}
+
+void Failures(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  const auto error = [](const Query& query) {
+    try {
+      (void)query.Collect();
+    } catch (const EngineError& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+  Host host(session, {50'000, 50'000});
+  const auto sum = [&] {
+    session.RegisterQuery("t", interop::ScanTable(session, host.Table()));
+    return session.Sql("SELECT sum(id) AS s FROM t");
+  };
+  host.wrong_rows = 1;
+  CHECK(error(sum()).find("another number of rows") != std::string::npos);
+  host.wrong_rows = 0;
+  host.fails = true;
+  for (int run = 0; run < 50; ++run) {
+    const auto before = host.opened.load();
+    CHECK(error(sum()) == "the host has no table");
+    CHECK(host.opened == before + 1);  // No other thread asks again.
+  }
+  host.fails = false;
+  CHECK(error(sum()).empty());
+  // The application hands over texts where the plan has numbers.
+  auto changed = std::make_shared<interop::TableInMemory>(*host.Table());
+  changed->open = [open = changed->open](std::span<const size_t>) { return open(std::vector<size_t>{2}); };
+  changed->look = [look = changed->look](std::span<const size_t>, std::span<const uint64_t> begins, uint64_t rows) { return look(std::vector<size_t>{2}, begins, rows); };
+  session.RegisterQuery("t", interop::ScanTable(session, changed));
+  CHECK(error(session.Sql("SELECT sum(id) AS s FROM t")).find("column id was int64 and is ") != std::string::npos);
+  CHECK(!detail::VisitSomeRows(*detail::QueryAccess::Data(interop::ScanTable(session, changed)).input, {true, false, false}, std::vector<uint64_t>{0}, 16,
+                               [](size_t, std::span<const detail::Column>, uint64_t, uint64_t) {}));
+  // A LIMIT ends the query while other threads still read.
+  for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
+}
+// Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
+struct Damaged {
+  static constexpr int32_t kRows = 1000, kBad = 700;
+  enum class Kind { FarOffset, NegativeOffset, FallingOffset, FarIndex, NegativeIndex, FarView, LongView };
+
+  explicit Damaged(Kind kind) : dictionary(kind == Kind::FarIndex || kind == Kind::NegativeIndex), view(kind == Kind::FarView || kind == Kind::LongView) {
+    for (int32_t i = 0; i < kRows; ++i) {
+      ids.push_back(i);
+      offsets.push_back(i * 2);
+      indexes.push_back(static_cast<int8_t>(i % 2));
+      views.insert(views.end(), {14, 0, 0, (i % 50) * 14});  // The length, four bytes of the text, a buffer and a place in it.
+    }
+    offsets.push_back(kRows * 2);
+    text.assign(kRows * 2, 'x');
+    switch (kind) {
+      case Kind::FarOffset: offsets[kBad] = 1 << 30; break;
+      case Kind::NegativeOffset: offsets[kBad] = -(1 << 30); break;
+      case Kind::FallingOffset: offsets[kBad] = 3; break;
+      case Kind::FarIndex: indexes[kBad] = 100; break;
+      case Kind::NegativeIndex: indexes[kBad] = -100; break;
+      case Kind::FarView: views[kBad * 4 + 2] = 1000; break;
+      case Kind::LongView: views[kBad * 4] = 1 << 30; break;
+    }
+  }
+  std::shared_ptr<const interop::TableInMemory> Table() {
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"t", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [this](std::span<const size_t> columns) { return Batches(columns); };
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) { return Batches(columns); };
+    return table;
+  }
+
+ private:
+  static void Drop(ArrowArray* array) { array->release = nullptr; }
+  static void DropSchema(ArrowSchema* schema) { schema->release = nullptr; }
+  std::shared_ptr<const interop::ForeignBatches> Batches(std::span<const size_t> columns) {
+    auto out = std::make_shared<interop::ForeignBatches>();
+    out->places = {columns.begin(), columns.end()};
+    out->schema.value = root_schema;
+    out->arrays.push_back(root);
+    return out;
+  }
+
+  bool dictionary, view;
+  std::vector<int64_t> ids;
+  std::vector<int32_t> offsets, views;
+  std::vector<int8_t> indexes;
+  std::vector<char> text;
+  std::vector<int32_t> word_offsets{0, 1, 2};
+  int64_t text_size = kRows * 2;
+  const void* id_buffers[2] = {nullptr, nullptr};
+  const void* text_buffers[4] = {};
+  const void* word_buffers[3] = {};
+  const void* root_buffers[1] = {nullptr};
+  ArrowSchema word_schema{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema id_schema{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema text_schema{"u", "t", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema* fields[2] = {&id_schema, &text_schema};
+  ArrowSchema root_schema{"+s", "", nullptr, 0, 2, fields, nullptr, DropSchema, nullptr};
+  ArrowArray words{2, 0, 0, 3, 0, word_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray id_array{kRows, 0, 0, 2, 0, id_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray text_array{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, Drop, nullptr};
+  ArrowArray* children[2] = {&id_array, &text_array};
+  ArrowArray root{kRows, 0, 0, 1, 2, root_buffers, children, nullptr, Drop, nullptr};
+
+ public:
+  void Bind() {
+    id_buffers[1] = ids.data();
+    word_buffers[1] = word_offsets.data();
+    word_buffers[2] = text.data();
+    if (dictionary) {
+      text_schema.format = "c";
+      text_schema.dictionary = &word_schema;
+      text_array.dictionary = &words;
+      text_array.n_buffers = 2;
+      text_buffers[1] = indexes.data();
+    } else if (view) {
+      text_schema.format = "vu";
+      text_array.n_buffers = 4;
+      text_buffers[1] = views.data();
+      text_buffers[2] = text.data();
+      text_buffers[3] = &text_size;
+    } else {
+      text_buffers[1] = offsets.data();
+      text_buffers[2] = text.data();
+    }
+  }
+};
+
+// The last text offset of a part may not lie beyond that of the whole array, also in records and lists.
+void DamageAtTheEndOfAPart(const std::shared_ptr<Runtime>& runtime) {
+  constexpr int32_t kRows = 100'000, kPart = 32'768;
+  const auto drop = [](ArrowArray* array) { array->release = nullptr; };
+  const auto drop_schema = [](ArrowSchema* schema) { schema->release = nullptr; };
+  Session session(runtime, 256 << 20);
+  std::vector<int64_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), int64_t{0});
+  std::vector<int32_t> offsets(kRows + 1), item_offsets(kRows + 1);
+  std::iota(offsets.begin(), offsets.end(), 0);
+  std::iota(item_offsets.begin(), item_offsets.end(), 0);
+  const std::vector<char> text(kRows, 'x');
+  const std::vector<int8_t> codes(kRows, 0);
+  offsets[kPart] = 1 << 30;
+  const void* none[1] = {nullptr};
+  const void* id_buffers[2] = {nullptr, ids.data()};
+  const void* text_buffers[3] = {nullptr, offsets.data(), text.data()};
+  const void* list_buffers[2] = {nullptr, item_offsets.data()};
+  const void* code_buffers[2] = {nullptr, codes.data()};
+  const void* word_buffers[3] = {nullptr, item_offsets.data(), text.data()};
+  // The text itself, in a record, in a list, and in a list of records beside a column that has to be converted.
+  for (const std::string kind : {"text", "record", "list", "records in a list"}) {
+    const bool list = kind.find("list") != std::string::npos, record = kind.find("record") != std::string::npos;
+    ArrowSchema word_schema{"u", "", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema id_schema{"l", "id", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema text_schema{"u", "t", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema code_schema{"c", "c", nullptr, 0, 0, nullptr, &word_schema, drop_schema, nullptr};
+    ArrowSchema* record_fields[2] = {&text_schema, &code_schema};
+    ArrowSchema record_schema{"+s", "t", nullptr, 0, list ? 2 : 1, record_fields, nullptr, drop_schema, nullptr};
+    ArrowSchema* item_fields[1] = {record ? &record_schema : &text_schema};
+    ArrowSchema list_schema{"+l", "t", nullptr, 0, 1, item_fields, nullptr, drop_schema, nullptr};
+    ArrowSchema* fields[2] = {&id_schema, list ? &list_schema : item_fields[0]};
+    const ArrowSchema root_schema{"+s", "", nullptr, 0, 2, fields, nullptr, drop_schema, nullptr};
+    ArrowArray words{1, 0, 0, 3, 0, word_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray id_array{kRows, 0, 0, 2, 0, id_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray text_array{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray code_array{kRows, 0, 0, 2, 0, code_buffers, nullptr, &words, drop, nullptr};
+    ArrowArray* record_arrays[2] = {&text_array, &code_array};
+    ArrowArray record_array{kRows, 0, 0, 1, list ? 2 : 1, none, record_arrays, nullptr, drop, nullptr};
+    ArrowArray* item_arrays[1] = {record ? &record_array : &text_array};
+    ArrowArray list_array{kRows, 0, 0, 2, 1, list_buffers, item_arrays, nullptr, drop, nullptr};
+    ArrowArray* arrays[2] = {&id_array, list ? &list_array : item_arrays[0]};
+    const ArrowArray root{kRows, 0, 0, 1, 2, none, arrays, nullptr, drop, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = detail::interop::ReadSchema(&root_schema);
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> columns) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      out->arrays.push_back(root);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) { return open(columns); };
+    const auto scan = interop::ScanTable(session, table);
+    session.RegisterQuery("damaged", scan);
+    bool invalid = false;
+    try {
+      // Only the first part has a row that passes.
+      (void)session.Sql(std::string("SELECT max(upper(") + (list ? "t[1]" : "t") + (record ? ".t" : "") + ")) AS m FROM damaged WHERE id = 32767").Collect();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid);
+    // The planner's look can end at the same place.
+    CHECK(!detail::VisitSomeRows(*detail::QueryAccess::Data(scan).input, {false, true}, std::vector<uint64_t>{kPart - 16}, 16,
+                                 [](size_t, std::span<const detail::Column>, uint64_t, uint64_t) {}));
+  }
+}
+
+void DamageInDroppedRows(const std::shared_ptr<Runtime>& runtime) {
+  using Kind = Damaged::Kind;
+  Session session(runtime, 256 << 20);
+  const auto old = sql::RowsWorthALook().exchange(1);  // The planner looks at the rows of these small tables too.
+  for (const auto kind : {Kind::FarOffset, Kind::NegativeOffset, Kind::FallingOffset, Kind::FarIndex, Kind::NegativeIndex, Kind::FarView, Kind::LongView}) {
+    Damaged host(kind);
+    host.Bind();
+    session.RegisterQuery("t", interop::ScanTable(session, host.Table()));
+    const auto invalid = [&](const char* sql) {
+      try {
+        (void)session.Sql(sql).Collect();
+      } catch (const EngineError& e) {
+        return e.code() == ErrorCode::Invalid;
+      }
+      return false;
+    };
+    // Other rows of the batch pass, so its texts are read, and all of them are checked first.
+    CHECK(invalid("SELECT max(t) FROM t WHERE id <> 700"));
+    CHECK(invalid("SELECT count(*) FROM t WHERE t = 'xx'"));
+    CHECK(invalid("SELECT count(*) FROM t a JOIN t b ON a.id = b.id WHERE b.t = 'xx' AND a.id <> 700"));
+    // No row passes, or nobody asks for the texts.
+    CHECK(session.Sql("SELECT t FROM t WHERE id < 0").Collect().num_rows() == 0);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM t WHERE id <> 700").Collect()) == Damaged::kRows - 1);
+  }
+  sql::RowsWorthALook() = old;
+}
+}  // namespace
+
+int main() {
+  const auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  try {
+    RUN(ManyThreads(runtime));
+    RUN(ThePlannerSeesTheSameRows(runtime));
+    RUN(Failures(runtime));
+    RUN(DamageInDroppedRows(runtime));
+    RUN(DamageAtTheEndOfAPart(runtime));
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}
