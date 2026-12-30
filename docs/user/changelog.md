@@ -49,14 +49,15 @@ quiet dual 64-core EPYC 7763.
 
 - **Sancho says what to write for two tables.** `each row of trades, quotes` was answered with a message about another feature. Now it shows
   how a row looks into the other table (#1230).
-- **Damaged values in a PyArrow table or a Polars frame** are no longer found if a condition drops their row, as in a Parquet file.
-  `register()` still checks everything (#1233). <!-- waits for #1233 -->
+- **Damaged values in a PyArrow table or a Polars or pandas frame** can stay unnoticed. Such a table is read in parts of up to 32,768 rows.
+  If a condition drops a whole part, its other columns are not checked. `register()` still checks everything (#1233). <!-- waits for #1233 -->
 - **If you build Quixote with oneTBB:** a child process of `os.fork()` can hang when it ends, also in earlier releases.
   [The guide says what to do](installation.md#optional-cmake-components). The packages on PyPI do not have oneTBB (#1228).
 
 ### What can disappoint { #disappoint-071 }
 
-- **ClickBench query 15 over a PyArrow table** takes 50 instead of 35 ms with 16 threads (#1233). <!-- waits for #1233; try again, because #1231 is in -->
+- **`count(DISTINCT x)` over a PyArrow table** can take a little longer. ClickBench query 4 over ten million rows takes 16.0 instead of 13.8 ms
+  with 16 threads, on a workstation (#1233). <!-- waits for #1233 -->
 - **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
   plan all 22 queries takes 27 instead of 22 ms (#1216).
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
