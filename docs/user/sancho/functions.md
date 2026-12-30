@@ -9,11 +9,6 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T13:30:00Z" }
 
 **Experimental.** These are all functions that run today. The [reference](reference.md) has the rest of the language.
 
-!!! note "Not in the latest release yet"
-
-    Release 0.6.0 has no `session.sancho`. To use Sancho today,
-    [build Quixote from source](../installation.md#python-from-source).
-
 **Missing values.** If an argument is missing, so is the result. The exceptions are the functions over many rows, which skip what is missing, and
 `least` and `greatest`. A `?` in the tables below says that a result can be missing although all arguments are there.
 

@@ -1,0 +1,7 @@
+input orders
+  key id : int
+  amount : float
+
+table result: each row of orders
+  share = round(
+    amount / sum(amount within all), 3)

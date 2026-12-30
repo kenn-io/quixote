@@ -1,0 +1,7 @@
+input orders
+  amount : float
+  status : text
+
+table result: one group of orders
+  paid = sum(amount where status == "paid")
+  open = count(where status == "open")
