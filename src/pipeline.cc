@@ -1061,7 +1061,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether at most a quarter of the contexts still reads a scan, each a part of it that can be a whole row group. While
   // more of them read, they can group what is queued as well as all contexts could later, and rows that wait take memory.
-  bool FewStillRead() const { return (locals_.size() - finished_inputs_) * 4 <= locals_.size(); }
+  // How many rows can wait depends on the number of parts that are still open, so that has a limit as well: with 48 of 192
+  // contexts, so many texts waited that a grouping by them took 3 to 12% longer.
+  bool FewStillRead() const {
+    constexpr size_t kMostReaders = 16;
+    return locals_.size() - finished_inputs_ <= std::min(kMostReaders, locals_.size() / 4);
+  }
 
   // Select once per invocation so the in-memory loop has no per-batch spill
   // accounting, scan-tail handling, or coordination checks.
@@ -1595,7 +1600,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             if (has_distinct_ ||
                 !group.AccumulateDense(columns, begin, count, selection,
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                       groups_.size(), input_rows_ / groups_.size(), wider)) {
+                                       groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
               // An out-of-domain key can expand one membership bit into a full
               // hash entry. Keep the bitmap for the disk writer before that jump.
               // Other contexts can be at the same point, and each sees the same
@@ -5143,6 +5148,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
+  // The guess for arrays over the range of the keys. If it is too low, a grouping of a large stream loses much more time
+  // without them than arrays of the size that so many rows allow can cost.
+  static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   bool passes_on_ = false;  // See PassesAllOn.
