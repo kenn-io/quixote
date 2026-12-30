@@ -548,6 +548,9 @@ void SwissTable::map_new_keys_helper(
     }
     auto& page = hashes_.back();
     const auto count = std::min<size_t>(num_inserted_new - first, kHashesPerPage - page.size());
+    // Not left to the library, which could take more than a page can have. GrowthBytes knows these steps.
+    if (const auto need = page.size() + count; need > page.capacity())
+      page.reserve(std::min(kHashesPerPage, std::max(need, 2 * page.capacity())));
     for (size_t i = 0; i < count; ++i) page.push_back(hashes[inserted[first++]]);
   }
   append_impl(num_inserted_new, inserted, callback_ctx);

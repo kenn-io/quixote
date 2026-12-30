@@ -1241,15 +1241,25 @@ size_t GroupState::StoredTexts() const {
   return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
 }
 
+namespace {
+// How a vector grows until `need` entries have room: its last size, and the one before, which stands beside it while the
+// entries move. Most libraries double a full one, and Microsoft's adds half. This is enough for both.
+struct VectorGrowth { size_t last, before; };
+VectorGrowth GrowVector(size_t capacity, size_t need) {
+  if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
+  if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
+  return {2 * need, need};
+}
+}  // namespace
+
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
-  // A full array is copied to one that is twice as long. An array that doubles
-  // more than once ends below twice its size, beside the last one it replaced.
   size_t bytes = 0;
   const auto add = [&](const auto& array, size_t more) {
-    const auto size = array.size() + more;
-    if (size > array.capacity())
-      bytes += (size <= 2 * array.capacity() ? 2 * array.capacity() : 3 * size) * sizeof(array[0]);
+    const auto need = array.size() + more;
+    if (need <= array.capacity()) return;
+    const auto [last, before] = GrowVector(array.capacity(), need);
+    bytes += (last + before - array.capacity()) * sizeof(array[0]);
   };
   add(keys_, rows * key_count_);
   add(valid_, rows * key_count_);
@@ -1269,11 +1279,9 @@ GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const 
   const auto add = [&](const auto& array, size_t per_group, bool in_steps) {
     const auto need = array.size() + rows * per_group;
     if (need <= array.capacity()) return;
-    // A full array doubles. One that does so more than once ends below twice of what it needs, beside the one before.
-    const bool once = in_steps || need <= 2 * array.capacity();
-    const auto next = in_steps ? std::max(groups, size() + size() / 8) * per_group : once ? 2 * array.capacity() : 2 * need;
-    growth.more += (next - array.capacity()) * sizeof(array[0]);
-    growth.moved = std::max(growth.moved, (once ? array.capacity() : need) * sizeof(array[0]));
+    const auto [last, before] = in_steps ? VectorGrowth{std::max(groups, size() + size() / 8) * per_group, array.capacity()} : GrowVector(array.capacity(), need);
+    growth.more += (last - array.capacity()) * sizeof(array[0]);
+    growth.moved = std::max(growth.moved, before * sizeof(array[0]));
   };
   add(keys_, key_count_, tight);
   add(valid_, key_count_, tight);
