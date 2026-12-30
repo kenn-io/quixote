@@ -1036,6 +1036,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!groups_.empty()) groups_[index].scanned_rows += rows;
   }
 
+  // Adds the rows that this context has read since the last call to the progress. `passed` of them are left to group. Call
+  // it with the lock.
+  void AddProgress(std::size_t index, uint64_t passed) {
+    if (!groups_.empty() && !radix_) progress_.Add(std::exchange(groups_[index].scanned_rows, 0), passed, input_rows_);
+  }
+
   // From so many groups in a context on, the grouping makes partitions.
   size_t PartitionLimit(size_t contexts) const {
     const auto memory = budget_->state()->limit;
@@ -1095,8 +1101,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
-    // Not `distinct_`: another context can let go of that at the end, and this one does not hold the lock yet.
-    scan_work.count_hidden = output_->scan_op || has_distinct_ || census_;
+    // Not `distinct_` or `groups_`: another context can let go of these at the end, and this one does not hold the lock yet.
+    scan_work.count_hidden = output_->scan_op || has_distinct_ || (plan_->aggregate && !plan_->keys.empty());
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -1424,6 +1430,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             ordered_.Publish(slot, {});
             if (TakeWaiting(DrainOrdered())) wake_all = true;
           }
+          AddProgress(index, 0);
           --active_;
           // The last active reader wakes context zero if it is waiting to start a flush.
           if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
@@ -1747,8 +1754,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           spill_->phase = GroupSpill::Phase::Flush;
         }
       }
+      AddProgress(index, rows_added);
       if (!groups_.empty() && !radix_) {
-        progress_.Add(std::exchange(groups_[index].scanned_rows, 0), rows_added, input_rows_);
         if (many_groups) progress_.NoteManyGroups(input_rows_);
         if (groups_[index].state) groups_[index].bitmap = groups_[index].state->DistinctWords() != 0;
       }

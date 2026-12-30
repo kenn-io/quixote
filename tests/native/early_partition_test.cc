@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <iostream>
+#include <numeric>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -196,72 +197,119 @@ void QueriesPartitionWhenItPays() {
   CHECK(!Partitions(40'000) && !Partitions(125'000, true));
 }
 
-// 4,096 rows in slices of 64, which the contexts take in turn. Each key comes in `repeats` rows, one after the other, and the
-// keys are in no order. Between the slices lie others that a filter drops.
+// 4,096 rows in slices of 64, each key in `repeats` rows, one after the other, and the keys in no order. The first context reads
+// all of them. Between the slices lie others that a filter drops, and the second context only reads such rows.
 struct RepeatedKeys : ScanPlan {
   static constexpr int64_t kRows = 4096, kSliceRows = 64;
-  using Filter = int64_t (*)(int64_t slice);  // How many slices it drops before this one.
-  const int64_t groups;
-  const Filter dropped;
-  uint64_t claimed_rows;
+  struct Options {
+    int64_t repeats = 1;
+    int64_t (*dropped)(int64_t slice) = [](int64_t) { return int64_t{0}; };  // How many slices the filter drops before this one.
+    uint64_t other_context = 0;  // How many rows the second context drops before the first one begins.
+    uint64_t hidden = 0;         // How many more rows of each slice the scan hides, as if they were deleted.
+    uint64_t claimed_rows = 0;   // If not all of those.
+  };
+  const Options options;
+  uint64_t rows;
   Schema fields{{{"k", Type::Int64, false, {}}}, {}};
-  RepeatedKeys(int64_t repeats, Filter dropped, uint64_t claimed) : groups(kRows / repeats), dropped(dropped), claimed_rows(claimed) {
-    if (claimed) return;
-    for (int64_t slice = 0; slice < kRows / kSliceRows; ++slice) claimed_rows += (dropped(slice) + 1) * kSliceRows;
+  explicit RepeatedKeys(Options options) : options(options), rows(options.claimed_rows) {
+    if (rows) return;
+    rows = options.other_context;
+    for (int64_t slice = 0; slice < kRows / kSliceRows; ++slice) rows += (options.dropped(slice) + 1) * kSliceRows;
   }
   const Schema& schema() const override { return fields; }
-  std::optional<uint64_t> EstimatedRows() const override { return claimed_rows; }
+  std::optional<uint64_t> EstimatedRows() const override { return rows; }
   struct State : ScanState {
     const RepeatedKeys& plan;
-    int64_t first = 0;      // The next row to hand out.
+    int64_t first = 0;     // The next row to hand out.
     bool dropped = false;  // What the filter drops before it has been counted.
-    std::array<std::optional<Batch>, 2> outputs;
-    explicit State(const RepeatedKeys& plan) : plan(plan) {}
+    uint64_t others;       // What the second context still has to read.
+    bool ended = false;    // The second context.
+    std::optional<Batch> output;
+    std::vector<uint32_t> selection;
+    explicit State(const RepeatedKeys& plan) : plan(plan), others(plan.options.other_context) {}
     std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
-    ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork&) override {
+    ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork& work) override {
+      if (context && others) return {ScanStatus::Skipped, {}, uint32_t(std::exchange(others, 0)), 0};
+      if (context) return ended = true, ScanResult{ScanStatus::Finished, {}, 0, 0};
+      if (!ended) return {ScanStatus::Yield, {}, 0, 0};
       if (first == kRows) return {ScanStatus::Finished, {}, 0, 0};
-      if (const auto slices = plan.dropped(first / kSliceRows); slices && !std::exchange(dropped, true))
+      if (const auto slices = plan.options.dropped(first / kSliceRows); slices && !std::exchange(dropped, true))
         return {ScanStatus::Skipped, {}, uint32_t(slices * kSliceRows), uint64_t(first)};
       dropped = false;
+      const auto groups = kRows / plan.options.repeats;
       std::vector<Cell> keys;
-      for (auto row = first; row < first + kSliceRows; ++row) keys.push_back(row * plan.groups / kRows * 1237 % plan.groups * 1'000'003);
-      outputs[context] = FixtureBatch(plan.fields, {keys});
-      return {ScanStatus::Ready, Columns(*outputs[context]), kSliceRows, uint64_t(std::exchange(first, first + kSliceRows))};
+      for (auto row = first; row < first + kSliceRows; ++row) keys.push_back(row / plan.options.repeats * 1237 % groups * 1'000'003);
+      output = FixtureBatch(plan.fields, {keys});
+      ScanResult result{ScanStatus::Ready, Columns(*output), kSliceRows, uint64_t(std::exchange(first, first + kSliceRows))};
+      if (plan.options.hidden) {
+        selection.resize(kSliceRows);
+        std::iota(selection.begin(), selection.end(), 0u);
+        result.rows += plan.options.hidden;
+        result.selection = selection;
+        if (work.count_hidden) result.hidden = plan.options.hidden;
+      }
+      return result;
     }
-    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { throw std::logic_error("no filter"); }
+    // Only for a slice with hidden rows.
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { return {Columns(*output), true}; }
   };
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
                                   std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
 };
 
-// Whether two contexts that may hold `limit` groups make partitions.
-bool PartitionsFrom(size_t limit, int64_t repeats, RepeatedKeys::Filter dropped = [](int64_t) { return int64_t{0}; }, uint64_t claimed_rows = 0) {
+// Whether two contexts that may hold `limit` groups make partitions. That must not depend on whether there is a profile. With
+// partitions the answer comes in several batches.
+bool PartitionsFrom(size_t limit, RepeatedKeys::Options options = {}) {
   PartitionedGroupingActivationGroups() = limit;
-  auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
-  Session session(runtime, 384 << 20);
-  session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(repeats, dropped, claimed_rows))));
-  auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k").Stream({.max_contexts = 2, .profile = true});
-  CHECK(order->TakeAll(stream) == uint64_t(RepeatedKeys::kRows / repeats));
+  const auto partitions = [&](bool profile) {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+    Session session(runtime, 384 << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(options))));
+    auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k").Stream({.max_contexts = 2, .profile = profile});
+    uint64_t rows = 0;
+    int batches = 0;
+    for (;; ++batches) {
+      order->RunAll();
+      const auto batch = stream.Next();
+      if (!batch) break;
+      rows += batch->num_rows();
+    }
+    CHECK(rows == uint64_t(RepeatedKeys::kRows / options.repeats));
+    if (profile) CHECK(MadePartitions(stream.profile()) == (batches > 1));
+    return batches > 1;
+  };
+  const bool result = partitions(true);
+  CHECK(partitions(false) == result);
   PartitionedGroupingActivationGroups() = 0;
-  return MadePartitions(stream.profile());
+  return result;
 }
 
 // The groups that a context has would have to move to the partitions. That does not pay if its table already makes one group
 // of several rows, or if most of the input is read.
 void ContextsKeepTablesThatPay() {
-  CHECK(PartitionsFrom(64, 1) && !PartitionsFrom(64, 4));
+  CHECK(PartitionsFrom(64) && !PartitionsFrom(64, {.repeats = 4}));
   // The context that comes first reads all rows, so it has 2,048 groups after half of them.
-  CHECK(PartitionsFrom(1536, 1) && !PartitionsFrom(2560, 1));
+  CHECK(PartitionsFrom(1536) && !PartitionsFrom(2560));
   // More rows come than the scan has said, so the end can be far away.
-  CHECK(PartitionsFrom(2560, 1, [](int64_t) { return int64_t{0}; }, 1024));
+  CHECK(PartitionsFrom(2560, {.claimed_rows = 1024}));
 }
 
 // The same half counts if a filter leaves an eighth of the rows.
 void FilteredRowsDoNotCountAsRowsToCome() {
-  const auto eighth = [](int64_t) { return int64_t{7}; };
-  CHECK(PartitionsFrom(1536, 1, eighth) && !PartitionsFrom(2560, 1, eighth));
+  const RepeatedKeys::Options eighth{.dropped = [](int64_t) { return int64_t{7}; }};
+  CHECK(PartitionsFrom(1536, eighth) && !PartitionsFrom(2560, eighth));
   // One slice of 32 passes at first, and few seem to come. But then all of the last 56 do, which are most of the rows.
-  CHECK(PartitionsFrom(400, 1, [](int64_t slice) { return int64_t{slice < 8 ? 31 : 0}; }));
+  CHECK(PartitionsFrom(400, {.dropped = [](int64_t slice) { return int64_t{slice < 8 ? 31 : 0}; }}));
+}
+
+// The scan does not count deleted rows among those that it has, so they are not a part of the input that is read.
+void DeletedRowsAreNotRead() {
+  CHECK(PartitionsFrom(1536, {.hidden = 64}) && !PartitionsFrom(2560, {.hidden = 64}));
+}
+
+// What a context has read counts even if the filter drops all of it.
+void RowsOfAContextThatOnlySkipsAreRead() {
+  CHECK(PartitionsFrom(1536, {.other_context = 8192}) && !PartitionsFrom(2560, {.other_context = 8192}));
 }
 
 void TheLatestRowsTellWhatWillCome() {
@@ -440,6 +488,8 @@ int main() try {
   QueriesPartitionWhenItPays();
   ContextsKeepTablesThatPay();
   FilteredRowsDoNotCountAsRowsToCome();
+  DeletedRowsAreNotRead();
+  RowsOfAContextThatOnlySkipsAreRead();
   TheLatestRowsTellWhatWillCome();
   MoreRowsThanBeforeAskAgain();
   RowsThatAScanDropsDoNotCount();
