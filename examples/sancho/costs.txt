@@ -1,0 +1,4 @@
+sym   trades  quoted  average  paid
+text  int     int     float?   float
+AAPL  4       4       0.0625   31.25
+MSFT  2       1       0.125    31.25

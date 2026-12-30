@@ -228,6 +228,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   return layout;
 }
 
+PartitionTestHooks& PartitionHooks() {
+  static PartitionTestHooks hooks;
+  return hooks;
+}
+
 std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   static std::atomic<size_t> groups{0};
   return groups;
@@ -524,6 +529,15 @@ bool RadixGroupState::EnoughForAPass(size_t rows, size_t bytes) const {
          (bytes >= pass_bytes_ || (rows * group_bytes_ + bytes) * num_partitions_ >= FreeBytes() / 8);
 }
 
+// Whether the waiting rows of a partition can stay until all contexts group what is left. At the end of input, the contexts
+// that still read would otherwise group what all others have queued, and these have nothing to do meanwhile. As for a
+// pass, the rows and their groups may take an eighth of the free memory.
+bool RadixGroupState::CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const {
+  if (!input_ends_.load(std::memory_order_relaxed)) return false;
+  const auto share = FreeBytes() / 8;
+  return queued_bytes < share && (rows * group_bytes_ + bytes) * num_partitions_ < share;
+}
+
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   auto& st = w.staging[p];
   if (!st.count) return;
@@ -556,6 +570,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
       part.free_chunks.pop_back();
     }
   }
+  if (!deferring && !groups_wait && CanWaitForTheEnd(p_rows, p_bytes, total_q)) return;
   const bool enough = deferring && p == kSampledPartition ? p_rows >= kSampleRows
                                                           : EnoughForAPass(p_rows, groups_wait ? SIZE_MAX : p_bytes);
   if (enough || (!deferring && total_q >= max_queued_bytes_)) {
@@ -590,7 +605,7 @@ inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedCh
   std::memcpy(&begin, row + kTextOffset, sizeof(begin));
   // The next string starts in this row or the next one. A second field can
   // follow a key longer than the chunk target.
-  if (layout_.text_offsets.size() > 1) {
+  if (layout_.text_offsets.size() > 1) [[likely]] {
     uint32_t end;
     std::memcpy(&end, row + layout_.text_offsets[1], sizeof(end));
     return {begin, end};
@@ -619,11 +634,13 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
   }
   // A staged text cannot change. If the new row has a smaller one for MIN, it gets a place of its own, and the next rows join there.
   for (const auto& extreme : layout_.extreme_texts) {
-    if (!GetValidBit(row, extreme.bit)) continue;
+    if (!GetValidBit(row, extreme.bit)) [[unlikely]] continue;
     RadixGroupLayout::StrRef ref;
     std::memcpy(&ref, row + layout_.text_offsets[extreme.text], sizeof(ref));
     const std::string_view staged(chunk.text.data() + ref.offset, ref.length), next = texts[extreme.text].Resolve(tile_text);
-    if (extreme.largest ? staged < next : next < staged) return false;
+    const auto* const first = extreme.largest ? &staged : &next;
+    const auto* const second = extreme.largest ? &next : &staged;
+    if (*first < *second) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
   row[kRepeatOffset] = static_cast<std::byte>(repeats);
@@ -636,12 +653,12 @@ bool RadixGroupState::SameTextKey(const StagedChunk& chunk, size_t place, const 
   size_t text = 0;
   for (size_t c = 0; c < layout_.keys.size(); ++c) {
     const auto& key = layout_.keys[c];
-    if (key.kind != RadixGroupLayout::KeyKind::Text) {
+    if (key.kind != RadixGroupLayout::KeyKind::Text) [[unlikely]] {
       if (std::memcmp(row + key.offset, src + key.offset, key.bytes) != 0) return false;
       continue;
     }
     size_t begin, end;
-    if (c == layout_.hashed_text_key) {
+    if (c == layout_.hashed_text_key) [[likely]] {
       if (LoadWord(row + key.offset) != LoadWord(src + key.offset)) return false;
       std::tie(begin, end) = HashedTextRange(chunk, place);
     } else {
@@ -1202,18 +1219,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       }
       if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
       auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-      // The header alone takes at least eight bytes. A fixed-size copy
-      // at each end covers a short row, possibly writing the middle twice.
-      const auto* src = rows_base + r * stride;
-      if (stride <= 16) {
-        std::memcpy(dst, src, 8);
-        std::memcpy(dst + stride - 8, src + stride - 8, 8);
-      } else if (stride <= 32) {
-        std::memcpy(dst, src, 16);
-        std::memcpy(dst + stride - 16, src + stride - 16, 16);
-      } else {
-        std::memcpy(dst, src, stride);
-      }
+      std::memcpy(dst, rows_base + r * stride, stride);
       // Store the start of every field, including NULL. The next offset
       // also terminates the first key, whose slot holds its hash.
       for (size_t ts = 0; ts < text_count; ++ts) {

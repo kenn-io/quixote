@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <memory_resource>
 #include <new>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "batch.h"
@@ -13,6 +18,7 @@
 #include "failing_new.h"
 #include "pipeline.h"
 #include "query.h"
+#include "quixote/sql.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -74,9 +80,40 @@ void LastReaderLeavesDuringTheCopy() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+// How often a statement groups all 1,000 rows of `t`.
+size_t Groupings(const Session& session, const std::string& sql) {
+  const auto result = session.Sql(sql).Collect({.profile = true});
+  return std::ranges::count_if(result.profile()->operators, [](const auto& op) { return op.name == "GroupBy" && op.rows_in == 1000; });
+}
+
+// A union gives the rows of its first arm early. A total has no row to give before it has read everything, so the arms can
+// share it if each of them is sure to take it. Under a LIMIT that is not so, and then no arm may pay for the others.
+void ArmsOfAUnionShareATotal() {
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  session.Execute("CREATE TABLE t AS SELECT i AS id, i % 10 AS k FROM range(1000) AS r(i)");
+  const std::string total = "WITH s AS (SELECT sum(id) AS a, count(*) AS n FROM t) ", groups = "WITH s AS (SELECT k, count(*) AS n FROM t GROUP BY k) ";
+  for (const auto& [sql, times] : std::initializer_list<std::pair<std::string, size_t>>{
+           {total + "SELECT a FROM s UNION ALL SELECT n FROM s UNION ALL SELECT a + n FROM s", 1},
+           {total + "SELECT a FROM s WHERE a > 5 UNION ALL SELECT n FROM s WHERE n < 5", 1},
+           {total + "SELECT max(x) AS m FROM (SELECT a AS x FROM s UNION ALL SELECT n FROM s) AS q", 1},
+           {total + "SELECT a FROM s UNION ALL SELECT n FROM s ORDER BY 1 LIMIT 1", 1},
+           {total + "SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 1", 1},
+           {total + "SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 2", 2},
+           {total + "SELECT id FROM t UNION ALL SELECT a FROM s UNION ALL SELECT n FROM s LIMIT 5", 0},
+           // Below a step that makes many rows of one.
+           {total + ", u AS (SELECT unnest(range(n * 2)) AS x FROM s) SELECT max(x) AS x FROM u UNION ALL SELECT min(x) FROM u", 1},
+           // Groups can be many, and a reader may not need all.
+           {groups + "SELECT k FROM s UNION ALL SELECT n FROM s", 2},
+       }) {
+    if (const auto found = Groupings(session, sql); found != times)
+      throw std::runtime_error(sql + ": grouped " + std::to_string(found) + " times and not " + std::to_string(times));
+  }
+}
+
 int main() {
   try {
     LastReaderLeavesDuringTheCopy();
+    ArmsOfAUnionShareATotal();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

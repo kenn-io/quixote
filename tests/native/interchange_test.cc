@@ -17,6 +17,7 @@
 #include <thread>
 #include <string>
 #include <utility>
+#include <numeric>
 #include <vector>
 
 using namespace quixote;
@@ -428,6 +429,75 @@ void SelectedColumns() {
     const auto source = SelectColumns(ImportStream(&stream), columns);
     source->RequestCancel();
     CHECK(counts->streams == 1 && counts->pulls == 0);
+  }
+}
+
+// The column in the middle has a type that the engine does not have, and the others can be read.
+void AColumnThatCannotBeRead() {
+  using namespace quixote::detail::interop;
+  const Schema schema{{{"a", Type::Int64, false}, {"b", Type::Int64, true}, {"c", Type::Int64, false}}, {}};
+  const auto batch = FixtureBatch(schema, {{1, 2}, {{}, 4}, {5, 6}});
+  const auto table = Table::FromBatches(schema, {batch, FixtureBatch(schema, {{7}, {8}, {9}})});
+  const auto change = [](ArrowSchema* column) { CHECK(ArrowSchemaSetFormat(column, "tDs") == 0); };
+  ArrowArrayStream stream{};
+  ExportTable(table, &stream);
+  static int (*get_schema)(ArrowArrayStream*, ArrowSchema*);
+  get_schema = std::exchange(stream.get_schema, [](ArrowArrayStream* from, ArrowSchema* out) {
+    const auto status = get_schema(from, out);
+    CHECK(ArrowSchemaSetFormat(out->children[1], "tDs") == 0);
+    return status;
+  });
+  const std::string why = "cannot read the Arrow column 'b': the type duration('s') is not supported";
+  const auto refused = [&](const auto& import) {
+    try { import(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::NotImplemented && e.what() == why; }
+    return false;
+  };
+  CHECK(refused([&] { (void)ImportStream(&stream); }) && stream.release);
+
+  detail::UnreadColumns unread;
+  const auto source = ImportReadable(&stream, unread);
+  const detail::UnreadColumns expected{{1, "b", "duration('s')", why, false}};
+  CHECK(unread == expected && source->schema() == (Schema{{schema.fields[0], schema.fields[2]}, {}}));
+  // Places in the schema of the source mean the right columns of the stream.
+  const auto turned = SelectColumns(source, std::array<size_t, 2>{1, 0});
+  const auto rows = Table::FromBatches(turned->schema(), {*turned->Next(), *turned->Next()});
+  CHECK(!turned->Next() && Values(rows) == (std::vector<Cell>{5, 6, 9}) && Values(rows, 1) == (std::vector<Cell>{1, 2, 7}));
+
+  Owned<ArrowSchema> types;
+  Owned<ArrowArray> values;
+  ExportArray(batch, &types.value, &values.value);
+  change(types.value.children[1]);
+  CHECK(refused([&] { (void)ImportArray(&types.value, &values.value); }) && types.value.release && values.value.release);
+  const auto read = ImportReadable(&types.value, values, unread);
+  CHECK(unread == expected && Values(Table::FromBatches(read.schema(), {read}), 1) == (std::vector<Cell>{5, 6}));
+
+  // Without any other column there is nothing to wait for.
+  Owned<ArrowSchema> alone;
+  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4}}), &alone.value, &values.value);
+  change(alone.value.children[0]);
+  CHECK(refused([&] { (void)ImportReadable(&alone.value, values, unread); }));
+}
+
+// Whoever describes a type goes down into it. With an extension type on the outside, that is the first thing that happens, so the
+// depth has to be checked before: of 1,000 lists in each other, and of a list whose item is the outermost struct again.
+void NoTypeIsDescribedWithoutAnEnd() {
+  using namespace quixote::detail::interop;
+  const auto release = [](ArrowSchema* schema) { schema->release = nullptr; };
+  for (const bool cycle : {false, true}) for (const bool marked : {false, true}) {
+    std::vector<ArrowSchema> levels(cycle ? 2 : 1'000);
+    std::vector<ArrowSchema*> children(levels.size());
+    for (size_t i = 0; i < levels.size(); ++i) {
+      const bool last = i + 1 == levels.size();
+      children[i] = &levels[last ? 0 : i + 1];
+      levels[i] = {i == 0 ? "+s" : last && !cycle ? "l" : "+l", "x", nullptr, 0, last && !cycle ? 0 : 1, &children[i], nullptr, release, nullptr};
+    }
+    if (marked) levels[0].metadata = "\x01\0\0\0\x14\0\0\0" "ARROW:extension:name" "\x01\0\0\0" "v";
+    detail::UnreadColumns unread;
+    std::string error;
+    try { (void)ReadSchema(&levels[0], &unread); }
+    catch (const EngineError& e) { error = e.what(); }
+    CHECK(error.find("exceeds 64 levels") != error.npos);
   }
 }
 
@@ -1931,6 +2001,68 @@ void ImpossibleOffsetsAreRejected() {
   }
 }
 
+// The import takes the last offset of a text for the end of its values. In a slice, that offset may not lie beyond the last
+// one of the whole array, also in records and lists.
+template <class Offset>
+void TextsOfSlicesEndWithTheirArray() {
+  constexpr int32_t kRows = 1000, kFirst = 100, kSlice = 400;
+  std::vector<Offset> offsets(kRows + 1);
+  std::iota(offsets.begin(), offsets.end(), Offset{0});
+  std::vector<int32_t> item_offsets(kRows + 1);
+  std::iota(item_offsets.begin(), item_offsets.end(), 0);
+  const std::vector<char> text(kRows, 'x');
+  const std::vector<int8_t> codes(kRows, 0);
+  const void* none[1] = {nullptr};
+  const void* text_buffers[3] = {nullptr, offsets.data(), text.data()};
+  const void* word_buffers[3] = {nullptr, item_offsets.data(), text.data()};
+  const void* code_buffers[2] = {nullptr, codes.data()};
+  const void* list_buffers[2] = {nullptr, item_offsets.data()};
+  const bool large = sizeof(Offset) == 8;
+  enum class Kind { Record, RecordWithDictionary, List, ListOfRecords, FixedSizeList, FixedSizeListOfRecords, Map };
+  for (const auto kind : {Kind::Record, Kind::RecordWithDictionary, Kind::List, Kind::ListOfRecords, Kind::FixedSizeList, Kind::FixedSizeListOfRecords, Kind::Map}) {
+    const auto imports = [&](const char* format) {
+      ArrowSchema word{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema text_schema{format, "t", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema code_schema{"c", "c", nullptr, 0, 0, nullptr, &word, NoSchemaRelease, nullptr};
+      ArrowSchema* fields[2] = {&text_schema, &code_schema};
+      ArrowSchema record{"+s", "r", nullptr, 0, kind == Kind::Record ? 1 : 2, fields, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema* items[1] = {kind == Kind::List || kind == Kind::FixedSizeList ? &text_schema : &record};
+      const bool fixed = kind == Kind::FixedSizeList || kind == Kind::FixedSizeListOfRecords;
+      ArrowSchema list{fixed ? "+w:1" : kind == Kind::Map ? "+m" : "+l", "l", nullptr, 0, 1, items, nullptr, NoSchemaRelease, nullptr};
+      const bool is_record = kind == Kind::Record || kind == Kind::RecordWithDictionary;
+      ArrowSchema* columns[1] = {is_record ? &record : &list};
+      ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+      ArrowArray words{1, 0, 0, 3, 0, word_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray texts{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray codes_array{kRows, 0, 0, 2, 0, code_buffers, nullptr, &words, NoArrayRelease, nullptr};
+      ArrowArray* field_arrays[2] = {&texts, &codes_array};
+      ArrowArray records{kRows, 0, 0, 1, record.n_children, none, field_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      ArrowArray* item_arrays[1] = {items[0] == &record ? &records : &texts};
+      ArrowArray lists{kSlice, 0, kFirst, fixed ? 1 : 2, 1, fixed ? none : list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      if (is_record) {
+        records.offset = kFirst;
+        records.length = kSlice;
+      }
+      ArrowArray* column_arrays[1] = {is_record ? &records : &lists};
+      ArrowArray root{kSlice, 0, 0, 1, 1, none, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      try {
+        CHECK(ImportArray(&schema, &root).num_rows() == kSlice);
+        return true;
+      } catch (const EngineError& e) {
+        CHECK(e.code() == ErrorCode::Invalid && root.release && texts.release);
+        return false;
+      }
+    };
+    for (const char* format : {large ? "U" : "u", large ? "Z" : "z"}) {
+      CHECK(imports(format));
+      const auto good = std::exchange(offsets[kFirst + kSlice], Offset{1} << 30);
+      CHECK(!imports(format));
+      offsets[kFirst + kSlice] = good;
+    }
+  }
+}
+
 // A cancel is seen before each array, and while the offsets of a long one are written.
 void FixedSizeListsStopOnACancel() {
   FixedSizeLists in;
@@ -2072,10 +2204,12 @@ int main() {
   converted::SlicesOfListsConvertTheirItems<int32_t>();
   converted::SlicesOfListsConvertTheirItems<int64_t>();
   converted::ImpossibleOffsetsAreRejected();
+  converted::TextsOfSlicesEndWithTheirArray<int32_t>();
+  converted::TextsOfSlicesEndWithTheirArray<int64_t>();
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
-  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
+  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
         RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }

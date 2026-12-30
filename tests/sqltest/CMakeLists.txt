@@ -1,4 +1,4 @@
-add_library(sqltest_parts STATIC cells.cc format.cc program.cc run.cc running.cc show.cc)
+add_library(sqltest_parts STATIC cells.cc core.cc format.cc program.cc run.cc running.cc show.cc)
 target_include_directories(sqltest_parts PUBLIC . "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests/support")
 target_link_libraries(sqltest_parts PUBLIC Quixote::interchange)
 if(QUIXOTE_BUILD_PARQUET)
@@ -14,8 +14,8 @@ target_compile_definitions(sqltest_test PRIVATE QUIXOTE_SQL_TESTS="${PROJECT_SOU
 add_test(NAME sqltest COMMAND sqltest_test)
 set_tests_properties(sqltest PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
 
-# Each file of tests/sql is three tests, sql/NAME, sql_stress/NAME and sql_memory/NAME, and one of tests/sancho is sancho/NAME
-# and so on. A new file needs nothing here.
+# Each file of tests/sql is four tests: sql/NAME, sql_stress/NAME, sql_memory/NAME, and sql_stress_memory/NAME for both. One of
+# tests/sancho is sancho/NAME and so on. A new file needs nothing here.
 file(GLOB_RECURSE test_files RELATIVE "${PROJECT_SOURCE_DIR}/tests" CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/tests/sql/*" "${PROJECT_SOURCE_DIR}/tests/sancho/*")
 list(REMOVE_ITEM test_files sql/README.md)
@@ -28,10 +28,12 @@ foreach(file IN LISTS test_files)
   add_test(NAME "${language}/${name}" COMMAND sqltest "tests/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   add_test(NAME "${language}_stress/${name}" COMMAND sqltest --stress "tests/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
   add_test(NAME "${language}_memory/${name}" COMMAND sqltest --little-memory "tests/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
-  set_tests_properties("${language}/${name}" "${language}_stress/${name}" "${language}_memory/${name}" PROPERTIES LABELS sql TIMEOUT 60 PROCESSORS 2)
+  add_test(NAME "${language}_stress_memory/${name}" COMMAND sqltest --stress --little-memory "tests/${file}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  set(tests "${language}/${name}" "${language}_stress/${name}" "${language}_memory/${name}" "${language}_stress_memory/${name}")
+  set_tests_properties(${tests} PROPERTIES LABELS sql TIMEOUT 60 PROCESSORS 2)
   if(NOT WIN32)
     # Then the program still says which test hangs.
-    set_tests_properties("${language}/${name}" "${language}_stress/${name}" "${language}_memory/${name}" PROPERTIES
+    set_tests_properties(${tests} PROPERTIES
       TIMEOUT_SIGNAL_NAME SIGTERM TIMEOUT_SIGNAL_GRACE_PERIOD 5)
   endif()
 endforeach()

@@ -179,11 +179,21 @@ inline std::atomic<bool> host_files_seen{false};
 // A column of a file that Quixote cannot read. It is not in the schema of the scan.
 struct UnreadColumn {
   size_t place;           // Among all columns of the file.
-  std::string name, why;  // `why` is a sentence for an error.
+  std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
+// Where the `count` columns that can be read stand among all of them. Null if there are no others.
+inline std::vector<size_t> PlacesOfOthers(const UnreadColumns* unread, size_t count) {
+  std::vector<size_t> places;
+  places.reserve(count);
+  for (size_t place = 0, next = 0; places.size() < count; ++place) {
+    if (unread && next < unread->size() && (*unread)[next].place == place) ++next;
+    else places.push_back(place);
+  }
+  return places;
+}
 
 class ScanPlan {
  public:
@@ -242,6 +252,8 @@ class ScanPlan {
   virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
+  // Whether the metadata say that no row has a null in this column. False if they do not tell.
+  virtual bool HasNoNulls(size_t /*column*/) const { return false; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
@@ -263,6 +275,16 @@ class ScanPlan {
       const std::vector<bool>& /*wanted*/) const {
     return {};
   }
+  // Whether the rows are in memory, like those of a table.
+  virtual bool IsInMemory() const { return false; }
+  // So many rows from each of `begins`, which increase. A piece can come in several batches, and each says to which one it
+  // belongs. They have the whole schema, but only the wanted columns have values. Nothing if the scan has none at hand.
+  struct PartOfPiece {
+    size_t piece;
+    Batch batch;
+  };
+  virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
+                                                     uint64_t /*rows*/) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

@@ -58,7 +58,10 @@ size_t Distance(std::string_view a, std::string_view b) {
 
 std::string_view TimeZone::Version() { return kTimeZoneVersion; }
 
-bool TimeZone::Exists(std::string_view name) { return Search(name); }
+std::string_view TimeZone::Spelled(std::string_view name) {
+  const auto* const found = Search(name);
+  return found ? found->name : std::string_view();
+}
 
 std::shared_ptr<const TimeZone> TimeZone::Find(std::string_view name) {
   const auto* const found = Search(name);
@@ -104,10 +107,43 @@ void TimeZone::Offsets::Finish(int64_t repeats_from) {
 
 TimeZone::Span TimeZone::Offsets::SpanAt(int64_t time) const {
   const auto i = PlaceOf(time);
-  // The same number of cycles later.
-  const auto later = time >= repeats_from_ + kCycle ? (time - repeats_from_) / kCycle * kCycle : 0;
-  const auto shifted = [&](int64_t start) { return start == INT64_MIN ? start : start < INT64_MAX - later ? start + later : INT64_MAX; };
-  return {shifted(starts_[i]), shifted(starts_[i + 1]), offsets_[i]};
+  const auto cycles = CyclesTo(time);
+  return {Later(starts_[i], cycles), Later(starts_[i + 1], cycles), offsets_[i]};
+}
+
+TimeZone::Limits TimeZone::LimitsAt(int64_t second, bool whole, InstantRule rule) const {
+  const auto cycles = local_times_.CyclesTo(second);
+  second -= cycles;
+  // The offsets of both lists have the same places.
+  auto i = local_times_.PlaceOf(second);
+  const auto& offsets = instants_.offsets_;
+  const auto begin = [&](size_t place) { return instants_.starts_[place]; };
+  const auto ends_after = [&](size_t place) { return begin(place + 1) == INT64_MAX || begin(place + 1) + offsets[place] > second; };
+  if (rule == InstantRule::First) {
+    while (i && ends_after(i - 1)) --i;  // Twice.
+    if (!ends_after(i)) ++i;             // Skipped, so the first instant after the change.
+    return {offsets[i], Offsets::Later(begin(i), cycles), INT64_MAX};
+  }
+  if (rule == InstantRule::Over) {
+    if (i && whole && local_times_.starts_[i] == second) --i;
+    return {offsets[i], INT64_MIN, Offsets::Later(begin(i + 1), cycles)};
+  }
+  return {offsets[i], INT64_MIN, INT64_MAX};
+}
+
+TimeZone::Span TimeZone::PlainSpanAt(int64_t local) const {
+  const auto cycles = local_times_.CyclesTo(local);
+  const auto i = local_times_.PlaceOf(local);
+  const auto& offsets = instants_.offsets_;
+  const auto& starts = instants_.starts_;
+  const auto begin = i ? starts[i] + std::max(offsets[i - 1], offsets[i]) + 1 : INT64_MIN;
+  const auto end = starts[i + 1] == INT64_MAX ? INT64_MAX : starts[i + 1] + std::min(offsets[i], offsets[i + 1]);
+  return {Offsets::Later(begin, cycles), Offsets::Later(end, cycles), offsets[i]};
+}
+
+std::vector<std::string_view> TimeZone::Names() {
+  const auto names = std::views::transform(kNames, &ZoneName::name);
+  return {names.begin(), names.end()};
 }
 
 std::string_view TimeZone::Similar(std::string_view name) {

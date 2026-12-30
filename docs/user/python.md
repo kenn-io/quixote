@@ -34,7 +34,9 @@ the averages. The second sort key breaks ties by region name.
 
 Use `qe.col("sale").stddev_samp()` or `.var_samp()` for a sample. Use
 `.stddev_pop()` or `.var_pop()` for the whole population. To keep an arbitrary
-non-null label per group, include `qe.col("label").any_value()` in `agg()`.
+non-null label per group, include `qe.col("label").any_value()` in `agg()`. For the
+first or last value of a group say in which order, as in
+`qe.col("price").first(order_by="time")`.
 
 You can also filter, select or aggregate again after grouping. Operations run
 in their written order. Filtering before a limit can give a different result
@@ -61,6 +63,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
   A pandas `DataFrame` works too, if PyArrow is there. Do not change it in place while you
   use a query over it or its result, because they can share its numbers.
+- An Arrow file that PyArrow has mapped into memory (`pa.memory_map()`) works like any other
+  table. Open it once and keep the table: a new mapping has to load its pages again. The file
+  must not get shorter or change meanwhile. If it gets shorter, the operating system ends
+  the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
@@ -88,7 +94,7 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   bucket with `.time_bucket(timedelta(minutes=15))`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
-  Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
+  Use `.trim("-")` to remove other characters, `qe.col("name")[1:-1]` to cut by
   position, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
   to take the last field of a path. To extract the digits from a label such as
   `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
@@ -270,7 +276,7 @@ would then see others of the same moment that come after it. Pass
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 
@@ -298,10 +304,9 @@ otherwise fails with the memory limit error.
 ## Nested Arrow columns
 
 Use `qe.col("order").struct_field("items")` to select a struct field. List
-expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`, and `slice(first, last)` returns some of the elements.
-`list_element` counts from 0, and `slice` from 1 with both ends included: see
-[positions in a list](semantics.md#positions-in-a-list). Build a struct with
+expressions support `list_length()` and `list_contains(value)`. `items[0]` is the
+first element of a list and `items[0:2]` a list of the first two, as in Python:
+see [positions in a list](semantics.md#positions-in-a-list). Build a struct with
 ordered keyword arguments, such as `qe.struct_(id=qe.col("id"),
 items=qe.col("items"))`, and a list of values in each row with
 `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of

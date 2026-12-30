@@ -1,0 +1,2 @@
+Sancho error at line 8, column 28: this condition can be missing, and then neither side is right
+    write `(…) otherwise false`, or ask `is missing` first

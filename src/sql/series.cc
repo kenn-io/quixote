@@ -45,6 +45,7 @@ std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const E
     if (!constant) return std::nullopt;
     return detail::ExprAccess::Get(*constant).value;
   } catch (const EngineError& e) {
+    if (NamesPlace(e)) throw;
     Fail(pos, fn + ": " + e.what(), e.code());
   }
 }
@@ -54,12 +55,6 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   const auto rows = detail::SeriesLength(start, stop, step, with_stop);
   if (rows > INT64_MAX) Fail(pos, fn + " has too many rows");
   return rows;
-}
-
-// Whether an argument is INTERVAL ..., which has no value of its own.
-bool IsInterval(const ExprAst& arg) {
-  return arg.kind == ExprKind::Interval ||
-         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
 }
 
 // The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a

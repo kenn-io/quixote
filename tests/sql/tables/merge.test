@@ -54,7 +54,7 @@ endloop
 statement error Invalid
 MERGE INTO strict AS t USING s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 9 WHEN NOT MATCHED THEN INSERT VALUES (1, 'x' || s.v)
 ----
-MERGE INTO strict: invalid cast: a string cannot be converted to int32
+MERGE INTO strict: SQL error at line 1, column 80: invalid cast: a string cannot be converted to int32
 
 query
 SELECT * FROM strict

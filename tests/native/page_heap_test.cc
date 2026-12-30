@@ -11,6 +11,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <fstream>
@@ -406,6 +407,36 @@ void KeptMemoryMakesRoomForAQuery() {
   }
 }
 
+#if defined(__GLIBC__) && !defined(QUIXOTE_ADDRESS_SANITIZER)
+// The end of the mapped addresses around `data`.
+uintptr_t EndOfMapping(const void* data) {
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);) {
+    const auto from = std::stoull(line, nullptr, 16), to = std::stoull(line.substr(line.find('-') + 1), nullptr, 16);
+    if (from <= reinterpret_cast<uintptr_t>(data) && reinterpret_cast<uintptr_t>(data) < to) return to;
+  }
+  throw std::runtime_error("no such address");
+}
+
+// Each time the heap of a thread grows, all threads that touch new memory wait. By itself glibc takes a step for
+// nearly every one of these blocks.
+void SmallBlocksEnlargeTheHeapInFewSteps() {
+  auto runtime = MakeKeepingRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = 64 * MiB, .kept_memory_limit = 16 * MiB});
+  Session session(runtime, 64 * MiB);
+  std::size_t steps = 0;
+  Start(session, 64 * MiB, [&](const auto& budget) {
+    std::vector<MutableBuffer> blocks;
+    uintptr_t end = 0;
+    while (blocks.size() < 256) {
+      blocks.push_back(MutableBuffer::Allocate(budget, 32 << 10));
+      const auto now = EndOfMapping(blocks.back().data());
+      if (std::exchange(end, now) != now) ++steps;
+    }
+  })->Wait();
+  CHECK(steps <= 20);
+}
+#endif
+
 // Kept memory that lies in small pieces between results serves no large request. The new pages
 // that such a request needs fit in all the same.
 void KeptPiecesMakeRoomForNewPages() {
@@ -698,6 +729,9 @@ int main() {
       return 0;
     }
     RUN(CloseEndsTheThread());  // First, while no thread of another test can disturb the count.
+#if defined(__GLIBC__) && !defined(QUIXOTE_ADDRESS_SANITIZER)
+    RUN(SmallBlocksEnlargeTheHeapInFewSteps());  // Before a test leaves a large heap behind, which a new thread takes over.
+#endif
     RUN(FreedNeighboursServeALargerRequest());
     RUN(SmallRequestsStayWithTheirThread());
     RUN(KeepsNoMoreThanItsCap());

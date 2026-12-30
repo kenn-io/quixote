@@ -10,6 +10,7 @@
 namespace quixote::detail {
 struct Input;
 struct HostFunction;
+struct UnreadColumn;
 enum class SetKind;
 // Private completion handle: Python polls the same collecting sink used by C++.
 class Collection {
@@ -63,6 +64,9 @@ struct QueryAccess {
   // Whether any part of the plan of `query` takes rows from `source`, a query that has them from outside.
   static bool Reads(const Query& query, const Query& source);
   static Query SingleRow(const Query& query);
+  // The same as Filter() with each of the predicates in turn. That would copy the plan with all predicates before it for each
+  // one, and keep all copies.
+  static Query Filter(const Query& query, std::vector<Expr> predicates);
   // Window functions with frames of their own over the same partitions and order, and so one sort.
   static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                       std::vector<FramedExpressions> calls);
@@ -80,6 +84,13 @@ struct QueryAccess {
   static Query WithSchema(const Query& query, Schema schema);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
+  // The same rows, of data that have these columns besides (UnreadOf).
+  static Query WithUnread(const Query& query, std::shared_ptr<const std::vector<UnreadColumn>> unread);
+  // The columns that cannot be read of the files or the Arrow data that this query reads as they are, or null.
+  static std::shared_ptr<const std::vector<UnreadColumn>> UnreadOf(const Query& query);
+  // The same rows. If the last step of `query` is a join that keeps left rows, they come out in the order in which they came,
+  // and the matches of each stand together, in memory and on disk.
+  static Query KeepOrder(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
@@ -90,6 +101,9 @@ struct QueryAccess {
   // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.
   static void End(ResultStream&);
   static const Schema& OutputSchema(const Query&);
+  // Whether no row of the query can have a null in this column, by the schema, the metadata of the files or the buffers of a table.
+  // False if a look at the rows would have to tell.
+  static bool HasNoNulls(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
                                  SinkOverlap overlap = {});

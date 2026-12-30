@@ -16,6 +16,8 @@
 #include "program.h"
 #include "running.h"
 #include "runtime_factory.h"
+#include "sort.h"
+#include "sql/cardinality.h"
 #ifndef _WIN32
 #include <csignal>
 #include <cstdlib>
@@ -599,19 +601,23 @@ void TestLastWords() {
 
 void TestStress() {
   auto& rows = quixote::detail::RowsPerContext();
-  const auto usual = rows.load();
+  auto& heaps = quixote::detail::HeapsBytes();
+  auto& steps = quixote::detail::sort_step_rows;
+  auto& look = quixote::sql::RowsWorthALook();
+  const auto usual = rows.load(), usual_heaps = heaps.load(), usual_look = look.load();
+  const auto usual_steps = steps;
   const auto path = Write("stress.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n");
   Call({path});
-  CHECK(usual > 1 && rows == usual);
+  CHECK(usual > 1 && rows == usual && usual_heaps > 1 && heaps == usual_heaps && steps.output == usual_steps.output && usual_look > 1 && look == usual_look);
   const auto outcome = Call({"--stress", path});
-  Expect(outcome.code == 0 && rows == 1 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
-  rows = usual;
+  Expect(outcome.code == 0 && rows == 1 && heaps == 1 && look == 1 && steps.output < usual_steps.output && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
+  rows = usual, heaps = usual_heaps, look = usual_look, steps = usual_steps;
 }
 
 // A query with little memory is right, or says that it needs more. Everything else is a failure.
 void TestLittleMemory() {
   // The sort has to write to disk with 256 KiB, and it cannot run with 1 KiB.
-  const std::string sorts = "query\nSELECT max(i) AS m, count(*) AS n FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n2999     3000\n";
+  const std::string sorts = "query\nSELECT max(r) AS m, count(*) AS n FROM (SELECT row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n3000     3000\n";
   const auto sort = Write("sort.test", sorts);
   for (const std::string stress : {"", "--stress"}) {
     Words arguments{"--memory", "256", sort};

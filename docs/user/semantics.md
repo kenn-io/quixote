@@ -27,8 +27,9 @@ NaN if the Float64 calculation overflows.
 `bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
 integers and return their type, or null if there are none.
 
-`any_value()` returns one non-null input with its original type, or null if
-there is none. The chosen value can vary with execution order. Within a group
+`any_value()` returns one non-null input with its original type. It is null only
+if all inputs are null, so it never gives a null where there is a value. The
+chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
 nullable, because no input still returns one row.
 
@@ -102,15 +103,17 @@ A value that fails is an error only if a row needs it. Within one `SELECT` you c
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
 - The conditions in `WHERE` on the same table can stand in any order.
+- A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
   window or a subquery in it.
 
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
-  or if nobody reads the column
+- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
+  `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
 type. If `s` is a number only where `g = 0`, then
@@ -128,18 +131,21 @@ group that a later step drops, or one that no later step reads.
 ### Lists, structs and maps
 
 A null list and an empty list are distinct. List length counts null elements.
-Python and C++ count the elements of a list in two ways, and SQL only from 1. A
-negative number counts from the end everywhere. For the list `[10, 20]`:
+Python and C++ count positions as Python does, from 0 and without the end of a
+slice. SQL counts from 1, and with the end. A negative number counts from the end
+everywhere. For the list `[10, 20]`:
 { #positions-in-a-list }
 
-| Expression | First element | Result |
-| --- | --- | --- |
-| `list_element(1)`, C++ `ListElement(1)` | 0 | 20 |
-| `slice(1, 1)`, C++ `Slice`, both ends included | 1 | `[10]` |
-| SQL `l[1]`, `list_element(l, 1)` | 1 | 10 |
-| SQL `l[1:1]`, both ends included | 1 | `[10]` |
+| Python | C++ | SQL | Result |
+| --- | --- | --- | --- |
+| `items[0]` | `ListElement(0)` | `items[1]` | 10 |
+| `items[-1]` | `ListElement(-1)` | `items[-1]` | 20 |
+| `items[0:1]` | `SliceRange(0, 1)` | `items[1:1]` | `[10]` |
+| `items[1:]` | `SliceRange(1)` | `items[2:]` | `[20]` |
 
-An absent element is null, as SQL `l[0]` is, and a slice without elements is empty.
+An absent element is null, as SQL `items[0]` is, and a slice without elements is
+empty. The same slices cut a text by its characters: `name[1:-1]` leaves out the
+first and the last one. The ends of a slice can be expressions, and it has no step.
 
 Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
@@ -480,10 +486,13 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
-`lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
-word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
-lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+`lower()` and `upper()` change the letters of all scripts, as Unicode 15.0 lists
+them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
+whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
+nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
+that stands inside a word. `initcap()` capitalizes the first letter of each word and
+lowercases the others. A word is made of ASCII letters and digits, and of all characters
+outside of ASCII that are no spaces. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
 Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
 one-character Utf8 string and raises an error for any other value.
@@ -557,6 +566,10 @@ zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 current row and every one before it. So `range_between(-10, 0, exclude="following")`
 does not take later rows with the same key. Peers stand in input order. SQL has no
 words for these two.
+
+Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
+`string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows. A
+quantile sorts the values of each partition once and keeps up to 36 bytes for each row of it.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
@@ -670,9 +683,17 @@ For Float32 and Float64 keys, positive and negative zero match, and NaNs match e
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
 row, or `how="full"` to keep unmatched rows from both inputs.
-All four joins retain both sets of columns. On an unmatched row, every
-column from the missing side is null, including its join keys.
-Right fields that share a left name get `suffix` (default `"_right"`).
+All four joins keep the columns of both sides. On an unmatched row, every
+column from the missing side is null.
+
+A key in `on` is one column of the result, as with `USING` in SQL. It stands in its
+place among the left columns and has its value in every row, also where only the
+right side has the row. So a null in the key does not show that a row has no
+match: look at another column that is never null in its own table. To keep the keys
+of both sides, name them twice, as in `left_on="id", right_on="id"`. Then the key of
+the missing side is null.
+
+Other right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
 every pair. Hash joins can spill to disk when the runtime has a spill
 directory; cross joins keep their build input in memory.
@@ -693,9 +714,9 @@ least one key where you can.
 
 `trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
 its symbol at or before the trade's time. It keeps every left row once, in its
-order, and the right columns are null where there is no such row. Like a left
-join it also keeps the right key and time, with the suffix, so that you can tell
-how old the match is.
+order, and the right columns are null where there is no such row. The keys in `by`
+are there once. The time of the right row is a column too, with the suffix if it
+has the same name, so that you can tell how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
@@ -713,8 +734,11 @@ a timestamp, date, time of day or integer of the same type on both sides. Keys c
 be integers, strings, bytes, booleans, dates, timestamps and times, but not
 floating-point numbers or decimals.
 
-The right input is held in memory and cannot spill to disk. It is fastest if the
-rows of each series lie together in the order of time, because it is then not sorted.
+The right input is held in memory. That is fastest if the rows of each series lie
+together in the order of time, because they are then not sorted. If the right input
+does not fit, the join uses the disk when the runtime has a [spill directory](#disk-spilling).
+The rows and their order stay the same, but it takes several times as long, because the
+join then sorts both inputs and the result.
 
 ### Aggregates around a time
 
@@ -732,10 +756,11 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions), and also
-`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+It takes the aggregates of [window functions](#window-functions) that read one column, and
+also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types. Without rows a sum is null and a count zero.
-Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
+into memory. The last digits of a
 floating-point sum can depend on how the left rows are divided into batches.
 
 For windows with many rows, sort the left rows by time first:
@@ -800,9 +825,14 @@ single-consumer cursor, so choose iteration or an Arrow consumer for that cursor
 
 A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
 takes and checks only the data of the columns that it needs. So damaged data in another
-column, like offsets that descend, is not an error then. The types of all columns are
-checked, and one that Quixote cannot read is an error even if no query needs that column.
-Registering a table checks all of its data.
+column, like offsets that descend, is not an error then. A PyArrow table or a Polars or
+pandas frame is read in parts of up to 32,768 neighbouring rows. The columns of a condition
+are checked in every part, and the others only in parts where a row passes. Registering a
+table checks all of its data.
+
+Arrow data can have a column of a type that Quixote does not have, such as a duration. In SQL,
+only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`
+leaves it out. `from_arrow()` fails at once: leave the column out of the data first.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`
@@ -876,6 +906,27 @@ to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCod
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
 
+An error of a SQL statement names a place in it, and shows the line with a mark below the
+place. If a value fails while the query runs, such as a text that is not a number, that is
+the expression that failed:
+
+```text
+SQL error at line 3, column 8: invalid cast: a string cannot be converted to int32
+LINE 3:        CAST(quantity AS INTEGER) AS total
+               ^
+```
+
+For an operator such as `+` it is the operator itself, and for `x::INTEGER` the type. In a
+view the error says `of view 'v'` and counts from the start of the view's query. If a
+statement reads a query that another `session.sql()` made, and the value fails in there,
+the error says `of the statement behind 'a'`, with the name that the statement reads it by.
+If statements read it by several names, it says `of another statement`.
+
+A column is the number of a character in its line. Of a long line, the error shows about 80
+characters around the place. The first line of the message is complete without the others.
+So an error, and a log that has it, can contain what you write into a statement, also a
+password.
+
 An error about a file is the one that Python's own `open` raises, such as
 `FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.
 `errno` says what is wrong, and `filename` is the path that you passed. If a file goes away
@@ -893,11 +944,12 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | A query never starts, and there is no message | Three or four streams or cursors have rows that you have not read, and each keeps the memory limit of its query. Read them to the end, close them, or lower the [limit of each query](adbc.md#several-open-cursors). |
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
+| Texts of a Parquet file come back as bytes | The file does not say that they are text. Read it with [`binary_as_string=True`](parquet.md). |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, and the one that it replaced is gone then, because Quixote does not wait until the disk has all of it. If that matters, sync the file and its folder after the write, in Python with `os.fsync`, or on macOS with `fcntl.F_FULLFSYNC`. |
 
 ## Disk spilling
 
-Sorts, the sorts of [windows](#window-functions), hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

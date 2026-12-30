@@ -11,7 +11,9 @@ extra_css = ["stylesheets/extra.css"]
 nav = [
   { "Get Started" = [
     { "Overview" = "index.md" },
+    { "Quickstart" = "quickstart.md" },
     { "Install" = "installation.md" },
+    { "Built by coding agents" = "built-by-agents.md" },
     { "Contribute" = "contribute.md" },
   ]},
   { "Guides" = [
@@ -22,6 +24,13 @@ nav = [
     { "Parquet" = "parquet.md" },
     { "Vortex" = "vortex.md" },
     { "Profiling" = "profiling.md" },
+  ]},
+  { "Sancho (experimental)" = [
+    { "Introduction" = "sancho/index.md" },
+    { "Sancho for SQL users" = "sancho/from-sql.md" },
+    { "Time and look-ahead" = "sancho/time.md" },
+    { "Sancho reference" = "sancho/reference.md" },
+    { "Functions of Sancho" = "sancho/functions.md" },
   ]},
   { "Reference" = [
     { "Benchmarks" = "benchmarks.md" },
@@ -94,6 +103,7 @@ base_url = "."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
-Start = ["index.md", "installation.md", "contribute.md"]
+Start = ["index.md", "quickstart.md", "installation.md", "built-by-agents.md", "contribute.md"]
 Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "vortex.md", "profiling.md"]
+"Sancho, an experimental query language for agents" = ["sancho/index.md", "sancho/from-sql.md", "sancho/time.md", "sancho/reference.md", "sancho/functions.md"]
 Reference = ["benchmarks.md", "benchmarks-details.md", "semantics.md", "changelog.md"]

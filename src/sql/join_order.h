@@ -53,6 +53,9 @@ std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
                                                 const ExprAst& or_pred,
                                                 const std::vector<Relation>& leaves);
 
+// Puts keys in the place of `a IS NOT DISTINCT FROM b` where no ordinary equalities connect the two inputs; see KeysWithNulls.
+void JoinByKeysWithNulls(std::vector<MultiLeafPred>& conditions, const std::vector<Relation>& leaves);
+
 // Cost-based DPccp join ordering (N <= 12) with equivalence-class transitive closure
 // and greedy fallback (N > 12). When `preserve_from_order` is true (e.g. a multi-leaf
 // predicate can throw), keeps original FROM-clause connected left-deep order.

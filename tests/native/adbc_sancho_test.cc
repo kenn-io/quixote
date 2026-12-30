@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Preparing a program in Sancho needs no tables, but takes work: that has a limit, and StatementCancel ends it.
+// Planning a program in Sancho takes work: that has a limit, and StatementCancel ends it.
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -56,21 +57,22 @@ void LimitTest() {
   program.Release();
 }
 
-void CancelTest() {
+// `run` plans the program.
+void CancelTest(const std::function<AdbcStatusCode(Program&)>& run) {
   Program program(1000, 1000);
-  // It takes a while, but another thread can still come too late. Then it is prepared again.
+  // It takes a while, but another thread can still come too late. Then it is planned again.
   for (bool cancelled = false; !cancelled;) {
-    std::atomic<bool> prepared = false;
+    std::atomic<bool> planned = false;
     std::thread other([&] {
       AdbcError error = ADBC_ERROR_INIT;
-      while (!cancelled && !prepared) {
+      while (!cancelled && !planned) {
         cancelled = program.driver.StatementCancel(&program.statement, &error) == ADBC_STATUS_OK;
         if (error.release) error.release(&error);
         error = ADBC_ERROR_INIT;
       }
     });
-    const auto status = program.driver.StatementPrepare(&program.statement, &program.error);
-    prepared = true;
+    const auto status = run(program);
+    planned = true;
     other.join();
     if (program.error.release) program.error.release(&program.error);
     program.error = ADBC_ERROR_INIT;
@@ -83,5 +85,12 @@ void CancelTest() {
 
 int main() {
   LimitTest();
-  CancelTest();
+  CancelTest([](Program& p) { return p.driver.StatementPrepare(&p.statement, &p.error); });
+  CancelTest([](Program& p) { return p.driver.StatementExecuteQuery(&p.statement, nullptr, nullptr, &p.error); });
+  CancelTest([](Program& p) {
+    ArrowSchema schema{};
+    const auto status = p.driver.StatementExecuteSchema(&p.statement, &schema, &p.error);
+    if (schema.release) schema.release(&schema);
+    return status;
+  });
 }

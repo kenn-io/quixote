@@ -15,8 +15,8 @@ input quotes
 table result: each row of trades
   mid = last(quotes of sym).mid
 ----
-Sancho error at line 12, column 14: this takes rows of 'quotes' that come later than the row itself
-    write `last(quotes of sym through ts)` for the last row up to its time
+Sancho error at line 12, column 9: 'mid' is not known yet when its row is (at ts): the rows of 'quotes' have no end in time that can be compared with this row
+    write `last(quotes of sym through ts)`, or write `hindsight mid = …` if that is meant
 
 program error Invalid
 input trades
@@ -129,7 +129,7 @@ input quotes
 table result: each row of trades
   mid = last(quotes of sym, sym through ts).mid
 ----
-line 12, column 33: expected ')', found 'through'
+line 12, column 27: expected ')', found ','
     several series stand in parentheses, as in `quotes of (sym, venue) through ts`
 
 # Names.
@@ -237,7 +237,7 @@ table result: each row of trades
   keep price
 ----
 line 2, column 11: there is no type 'double'
-    the types are bool, int, float, text, instant
+    the types are bool, int, decimal(p, s), float, text, instant
 
 program error Invalid
 input trades
@@ -246,7 +246,7 @@ input trades
 table result: each row of trades
   keep ts
 ----
-line 2, column 13: a time is an instant, and not text
+line 2, column 13: a time is an instant or a day in some place, and not text
 
 # Groups.
 program error Invalid
@@ -385,31 +385,9 @@ input trades
   price : float
 
 table result: each group of trades by sym
-  x = mean(price)
+  x = median(price)
 ----
-line 7, column 7: the function `mean` is not supported yet
-
-program error NotImplemented
-input trades
-  series sym : text
-  time ts : instant
-  price : float
-
-table result: each row of trades
-  x = price / 2.0
-----
-line 7, column 13: a division is not supported yet
-
-program error NotImplemented
-input trades
-  series sym : text
-  time ts : instant
-  price : float
-
-table result: each row of trades
-  x = 1.0 if price > 2.0 else 2.0
-----
-line 7, column 11: `if` is not supported yet
+line 7, column 7: the function `median` is not supported yet
 
 program error Invalid
 input trades
@@ -424,12 +402,12 @@ line 5, column 7: expected a value, found 'if'
 # A function of the language is not unknown, and one of another language has its counterpart here.
 program error NotImplemented
 input trades
-  venue : text
+  price : float
 
 table result: each row of trades
-  open = contains(venue, "x")
+  smooth = decayed_mean(price)
 ----
-line 5, column 10: the function `contains` is not supported yet
+line 5, column 12: the function `decayed_mean` is not supported yet
 
 program error Invalid
 input trades
@@ -449,9 +427,9 @@ input trades
 
 table result: each row of trades
   time = first
-  first 1 row
+  expect first > 1
 ----
-line 7, column 3: a line with `first` is not supported yet
+line 7, column 3: a line with `expect` is not supported yet
 
 # Words of other languages.
 program error Invalid
@@ -498,8 +476,8 @@ input bids
 table result: each row of deals
   x = last(bids of (code, place)).bid
 ----
-line 14, column 12: this takes rows of 'bids' that come later than the row itself
-    write `last(bids of (code, place) through done)` for the last row up to its time
+line 14, column 7: 'x' is not known yet when its row is (at done): the rows of 'bids' have no end in time that can be compared with this row
+    write `last(bids of (code, place) through done)`, or write `hindsight x = …` if that is meant
 
 program error Invalid
 input deals

@@ -14,6 +14,9 @@ column or a missing file is an error here already. The rows are read when you ca
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
 `sink_parquet()`.
 
+To write queries in Sancho alongside SQL on the same tables, see
+[Sancho for SQL users](sancho/from-sql.md).
+
 ## Register tables and run a query
 
 Run `examples/sql.py` to register an Arrow table, create a view and group it.
@@ -107,6 +110,9 @@ Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
 - a string parameter: `FROM read_parquet(?)`
+- `binary_as_string => true` after the path, for files that
+  [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
+  `binary_as_string = true` means the same.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -593,7 +599,16 @@ is special about some of them.
   timestamp to the nearest millisecond.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
-  3 January 2000. A third argument for the origin is not supported.
+  3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
+  local time of a zone: buckets of days, weeks, months and years begin at midnight there,
+  so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
+  `TIMESTAMPTZ`. Where midnight comes twice, as in Havana on 3 November 2024, a day begins
+  with the first one, so each time is in the bucket of its local date; DuckDB can count that
+  hour to the day before.
+  The third argument can also be a constant date or timestamp where one of the buckets
+  begins, as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks from a
+  Tuesday, or an interval to shift them by. For months only the month of an origin
+  counts.
 - `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
   and constants. The text form takes several parts and the usual abbreviations:
   `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
@@ -603,7 +618,10 @@ is special about some of them.
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
   its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
   smaller unit is supported in the text form, and one of a month or longer is
-  not. `INTERVAL (expr) DAY` with a column is not supported yet.
+  not.
+- The number of units can come from a column: `ts + n * INTERVAL 1 DAY`,
+  `ts + INTERVAL (n) DAY` and `ts + to_days(n)` are the same, for all ten units
+  (`to_months`, `to_hours`, ...). `n` is a whole number; DuckDB also takes fractions.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -638,6 +656,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
+- `regexp_matches`, `regexp_extract` and `regexp_replace` take options as a constant at the
+  end, as in DuckDB: `i` ignores case, `s` lets `.` match a newline too, `l` looks for the
+  pattern as plain text, and `g` in `regexp_replace` changes every match, as in
+  `regexp_replace(s, 'colou?r', 'color', 'gi')`. `c`, `m`, `n` and `p` ask for what holds
+  without them. Any other letter is an error.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
   full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
@@ -773,9 +796,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
-subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
+`DISTINCT` values with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -819,8 +841,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
-- `ON` takes any comparison for every kind of join. Without an equality between
-  the two tables, a join tests every pair of rows, so its time grows with the
+- `ON` takes any comparison for every kind of join. An equality looks its rows up,
+  and so does `a.x IS NOT DISTINCT FROM b.x`, which also finds a `NULL` for a `NULL`,
+  except for `BLOB` and `TIME` columns, lists, structs and maps. Without one of them
+  between the two tables, a join tests every pair of rows, so its time grows with the
   product of their row counts. Comparisons of numbers, dates and times are much
   faster there than functions and texts. The join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
@@ -845,8 +869,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
-  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made.
+  a condition outside, such as `l.b = t.b` or one on a computed column, is tested
+  only after every pair is made. Inside of the subquery it is tested before. That can
+  give other rows if the subquery has a `LIMIT`, an aggregate or a window function, or
+  if it is behind a `LEFT JOIN`, which keeps the rows without a match.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
@@ -908,13 +934,13 @@ The SQL frontend rewrites a query before it runs. These are its main optimizatio
 order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
-  from Parquet row-group metadata and runs DPccp join enumeration to pick the
-  join tree and hash-join build sides.
+  from Parquet row-group metadata, and from a few rows of large tables in memory.
+  Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries. A column that can fail, such as a cast from
-  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
-  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
-  number, although nobody reads `v`. Leave such a column out of the subquery.
+  joins, aggregates, and subqueries. What nobody reads is not computed, so it
+  cannot fail: `SELECT id FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` works
+  for a text that is no number. `DISTINCT`, and `UNION` without `ALL`, read all
+  columns of their input.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into
@@ -937,13 +963,15 @@ order of the list says nothing about the order in which they happen:
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
-all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
+all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
 
-- **Metadata-only cardinality estimates.** Cost-based join ordering currently
-  uses Parquet row-group metadata without column histograms or distinct-value
-  sketches.
+- **Rough cardinality estimates.** Cost-based join ordering uses the row-group
+  metadata of Parquet files, without column histograms or distinct-value sketches.
+  Of a table in memory it looks at 1,024 rows, if the tables of a join have a
+  million rows or more together. Both can be far off, and a query then joins its
+  tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.

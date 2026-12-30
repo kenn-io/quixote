@@ -1,0 +1,10 @@
+input orders
+  key  id : int
+  time day : date in "UTC"
+  amount : float
+
+table result: each row of orders
+  keep amount
+  running = sum(history of amount)
+  prev = prior(amount)
+  avg_2 = mean(last up to 2 rows of amount)

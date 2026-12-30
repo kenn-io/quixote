@@ -357,6 +357,19 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   return result;
 }
 
+Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
+  const auto bitmap = (count + 7) / 8;
+  auto zeros = [&](size_t bytes) {
+    auto buffer = MutableBuffer::Allocate(budget, bytes);
+    std::memset(buffer.data(), 0, bytes);
+    return std::move(buffer).Freeze();
+  };
+  if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });
+  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros(CheckedSize(count + 1, type.offset_width())), type.offset_width()};
+  const auto width = ValueBitWidth(type) / 8;
+  return {zeros(width ? width * count : bitmap), zeros(bitmap)};
+}
+
 uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, uint64_t count) {
   if (!count) return 0;
   start += col.offset;
@@ -604,7 +617,7 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
-// Leaves the elements `first` to `last` of a list. Positions count from one, or from the end if negative.
+// Leaves the elements `first` to `last` of a list, as SlicePositions() gives them.
 static void Narrow(NestedRow& list, Int128 first, Int128 last) {
   const Int128 size = ListSize(list);
   if (first < 0) first += size + 1;
@@ -1148,7 +1161,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         failed = positions && (error(b) || error(c));
         if (positions && !failed) {
           value = left;
-          Narrow(value.nested, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          const auto [first, last] = SlicePositions(expr.value, ReadLane(b, row), ReadLane(expr.otherwise ? c : b, row));
+          Narrow(value.nested, first, last);
         }
       } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {

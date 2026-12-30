@@ -17,6 +17,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "end_if_stuck.h"
 #include "executor.h"
 #include "memory.h"
 #include "quixote/error.h"
@@ -252,6 +253,7 @@ void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& stateme
 }  // namespace
 
 int main(int argc, char** argv) {
+  const EndIfStuck watch(std::chrono::seconds(80));  // Four threads for twenty seconds.
   const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
   const std::string only = argc > 1 ? argv[1] : "";
   for (const auto& statement : kStatements) {

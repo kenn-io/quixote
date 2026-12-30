@@ -1334,12 +1334,13 @@ void ColumnPruningTests() {
       CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
     }
 
-    // UnionAll with asymmetric throwing column in one branch must keep alignment and still throw.
+    // A column that fails in one branch of a UnionAll fails only if somebody reads it.
     auto u_bad = qa.Select({Col("k1"), Col("a").Modulo(Lit(int64_t{0})).Alias("m")});
     auto u_ok = qb.Select({Col("k1"), Col("b").Alias("m")});
+    CHECK(Values(u_ok.UnionAll(u_bad).Select({Col("k1")}).Sort({{"k1"}}).Collect(), 0) == (std::vector<Cell>{1, 1, 2, 2, 2, 3}));
     bool threw = false;
     try {
-      (void)u_ok.UnionAll(u_bad).Select({Col("k1")}).Collect();
+      (void)u_ok.UnionAll(u_bad).Select({Col("m")}).Collect();
     } catch (const EngineError&) {
       threw = true;
     }

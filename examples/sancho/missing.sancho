@@ -1,0 +1,10 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+table changes: each row of trades
+  let earlier = last(trades of sym before ts)
+  change = (price - earlier.price) otherwise 0
+  rose   = price > earlier.price otherwise false
+  cents  = (price - earlier.price) * 100 if earlier is present else 0

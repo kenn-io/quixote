@@ -21,11 +21,6 @@
 
 namespace quixote::sql {
 
-[[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
-  throw EngineError(code, "SQL error at line " + std::to_string(pos.line) +
-                              ", column " + std::to_string(pos.column) + ": " + std::move(message));
-}
-
 int64_t ParseSqlInt64(std::string_view text, Position pos) {
   int64_t value = 0;
   auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -545,6 +540,7 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 }
 
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
   } catch (const EngineError&) {
@@ -553,6 +549,7 @@ std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type targ
 }
 
 std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, {}, true);
   } catch (const EngineError&) {

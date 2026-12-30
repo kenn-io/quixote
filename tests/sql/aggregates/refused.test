@@ -236,7 +236,7 @@ SELECT last(v) FROM t
 ----
 last() requires an ORDER BY, because rows have no order of their own
 
-foreach call "arg_max(v, id) OVER ()" "corr(v, id) OVER (ORDER BY id)" "bit_and(v) OVER ()" "count_if(b) OVER ()" "string_agg(s, ',') OVER ()" "listagg(s) OVER ()" "list(v) OVER ()" "array_agg(v) OVER ()" "median(v) OVER ()" "median(DISTINCT v) OVER ()" "quantile_cont(v, 0.5) OVER ()" "quantile(v, 0.5) OVER ()"
+foreach call "bit_and(v) OVER ()" "count_if(b) OVER ()" "string_agg(s, ',') OVER ()" "listagg(s) OVER ()" "list(v) OVER ()" "array_agg(v) OVER ()"
 
 # DuckDB takes it.
 skipif duckdb

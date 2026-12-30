@@ -79,6 +79,10 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
 // Whether rows of `from` can be rows of `to`: the names and types are the same, also inside structs. Which fields may
 // be null, metadata, and the name for the elements of a list say nothing about that.
 bool SameColumns(const Schema& to, const Schema& from);
+// Programs note other Arrow types for the same column: whether offsets have 64 bits, how the items of a list are called,
+// whether the keys of a map are sorted, or that a field inside is never null. This is the type for the values of both, and
+// nothing if the types differ in anything else. It does not depend on their order.
+std::optional<Type> TypeForBoth(const Type& a, const Type& b);
 // The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
 // for these. A null where `schema` allows none throws. No column data is copied.
 Table WithSchema(const Table& table, const Schema& schema);
@@ -93,6 +97,7 @@ uint64_t ExportTableBuffers(const Table& table);
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
 // that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
 // are, go without. So do those that a query hands on as they are, because it checks its output.
+// With `needed`, one for each column, those with a zero stay empty: nothing may read them.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check = true);
+                  const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
 }  // namespace quixote::detail

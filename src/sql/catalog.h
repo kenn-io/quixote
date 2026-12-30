@@ -23,6 +23,7 @@ class ActiveStatement;
 struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
+struct UnreadColumn;
 
 std::string FoldAscii(std::string_view text);
 // Whether an optional component reads and writes files of this format, by its lower-case name.
@@ -38,11 +39,17 @@ struct OpenedFiles {
 };
 using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
 
+// The arguments of read_<format>(path, name => value) that have a name. Only Parquet has some.
+struct FileScanOptions {
+  bool binary_as_string = false;  // See ParquetScanOptions.
+  auto operator<=>(const FileScanOptions&) const = default;
+};
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
-  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
+  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
                               std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
@@ -54,6 +61,8 @@ inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
+  // The columns that the Arrow data had besides, or null. The table cannot be changed then.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
 };
 
 struct FileCatalogEntry {
@@ -344,10 +353,13 @@ struct CatalogAccess {
                                 std::vector<std::string> paths, Schema schema, bool temporary = false,
                                 const std::vector<std::string>& primary_key = {});
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
-  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
+                              std::shared_ptr<const std::vector<UnreadColumn>> unread = {});
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
-  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail

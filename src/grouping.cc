@@ -385,8 +385,8 @@ void GroupState::AddToDense(const GroupState& hashed) {
 }
 
 // Starts the arrays for a batch whose keys lie between `low` and `high`, or widens them, if they are worth their memory.
-// `read` gives its first keys. About `all_rows` will come. Not inlined, because so much code beside the loop over all rows
-// changes how that is compiled.
+// `read` gives its first keys. This context will read about `all_rows`. Not inlined, because so much code beside the loop
+// over all rows changes how that is compiled.
 template <class Read>
 [[gnu::noinline]] bool GroupState::ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit,
                                                size_t contexts, Read read) {
@@ -407,6 +407,11 @@ template <class Read>
   // most and are fast with few groups too. With many contexts the counters come in blocks, as they are needed.
   const bool blocks = contexts > 16;
   const bool started = !distinct_bits_.empty();
+  // The arrays take time for each possible key, to clear and to merge them, and a hash table takes time for each row. So a
+  // context must read a row for so many possible keys: fewer if each of them has a counter from the start, and with more
+  // contexts, whose arrays all merge, and more if it has only a bit. That also bounds the memory, to about 400 bytes for
+  // each row. The groups so far are rows too.
+  const uint64_t keys_per_row = aggregate_count_ && !blocks ? 32 + 64 / std::max<size_t>(1, contexts) : 1024;
   const auto enough = [&] {
     constexpr uint64_t kSmallRange = uint64_t{1} << 18;
     const uint64_t range = uint64_t(high) - uint64_t(low);
@@ -414,11 +419,20 @@ template <class Read>
     // Arrays that have started show their groups, so they get no trust in what is to come. A hash table takes less
     // memory than wider counters for few groups.
     if (started) needed *= aggregate_count_ ? 8 : 1;
-    if (range < kSmallRange || needed < groups) return true;
-    if (started) return false;
+    if (range < kSmallRange) return true;
     std::array<int64_t, kKeySample> sample;
     const auto first = std::span(sample).first(std::min(rows, kKeySample));
     read(first);
+    // The rows to come count only if they fill the range. The first keys span nearly all of it if their order is random. If
+    // they do not, as with keys that come in turn, later rows widen the range, and the next batch can give the arrays up.
+    const auto [least_key, most_key] = std::ranges::minmax(first);
+    const bool fills = started || rows < 2 * kKeySample || uint64_t(most_key) - uint64_t(least_key) >= range / 2;
+    if (const auto least = (range - kSmallRange) / keys_per_row; least > std::max<uint64_t>({rows, fills ? all_rows : 0, size()})) {
+      needed = std::max(needed, least);
+      return false;
+    }
+    if (needed < groups) return true;
+    if (started) return false;
     groups = std::max(groups, std::min(ExpectedKeys(first), std::max<uint64_t>(rows, all_rows)));
     return needed < groups;
   };
@@ -2790,11 +2804,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
       const auto& e = *plan.values[c];
       if (e.exact_sum)
         for (size_t i = begin; i < end; ++i)
-          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow();
+          if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
       if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
-        if (!Decimal(i, c).Get(e.type, checked)) throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+        if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");
     }
     auto before = [&](size_t i, size_t j) {
       return better(i, j) || (!top.keep_ties && i < j && !better(j, i));
@@ -2943,7 +2957,7 @@ std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budge
     if (compact) value = group.OrderedSum(id);
     else
     if (!group.Decimal(id, 0).Get(type, value))
-      throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+      ThrowAt(group.plan.values[0]->place, ErrorCode::Invalid, "decimal sum overflow");
     if (!Accepts(value)) continue;
     if (matches == selected.size()) {
       if (!compact) return ReduceGroups(budget, resource, group.plan, group, begin, count);

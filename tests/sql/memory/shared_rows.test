@@ -49,10 +49,10 @@ id int64  text utf8  list list<item: int64>  pair struct<a: int64, b: utf8>
 
 query
 WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)
-SELECT (SELECT count(*) FROM p) AS n, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s
+SELECT (SELECT count(*) FROM p) AS n, (SELECT max(n) FROM p) AS most, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s
 ----
-n int64  flags int64  s decimal128(38, 2)
-1500     428          9640.71
+n int64  most int64  flags int64  s decimal128(38, 2)
+1500     1500        428          9640.71
 
 query
 WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)

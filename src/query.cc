@@ -5,6 +5,8 @@
 #include "host_function.h"
 #include "list_unnest.h"
 #include "shared_subplan.h"
+#include "some_rows.h"
+#include "sort.h"
 #include "task_trace.h"
 #include "utf8.h"
 #include "timeseries/asof_join.h"
@@ -133,6 +135,10 @@ class RowLimits {
       const auto texts = Texts(*input.table);
       if (!texts) return {};
       out.texts = *texts;
+    } else if (input.scan && input.scan->IsInMemory()) {
+      out.rows = RowsInMemory(input);
+      out.pieces = Pieces(out.rows, 4096);
+      if (ReadsText(input, plan)) out.texts = out.pieces;
     } else if (input.join) {
       const auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
@@ -186,6 +192,15 @@ class RowLimits {
       }
     }
     return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
+  }
+  // Nobody knows how long the texts of a scan are before the application hands over its batches.
+  static bool ReadsText(const Input& input, const BoundPlan& plan) {
+    auto stage = &plan;
+    while (stage->upstream) stage = stage->upstream.get();
+    bool text = false;
+    for (const auto* list : {&stage->predicates, &stage->keys, &stage->values})
+      for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { text = text || input.schema.fields[c].type.has_byte_offsets(); });
+    return text;
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
@@ -366,6 +381,10 @@ std::atomic<uint64_t>& RowsPerContext() {
   static std::atomic<uint64_t> rows = kRowsPerContext;
   return rows;
 }
+std::atomic<uint64_t>& HeapsBytes() {
+  static std::atomic<uint64_t> bytes = 16 << 20;
+  return bytes;
+}
 
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
@@ -437,6 +456,9 @@ Query Query::Filter(Expr predicate) const {
     return detail::BindFilter(plan, predicate);
   }));
 }
+Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicates) {
+  return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
+}
 Query Query::Select(std::vector<Expr> expressions) const {
   return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
     return detail::BindSelect(plan, expressions);
@@ -450,25 +472,76 @@ Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const
     return detail::BindGroupBy(plan, keys, aggregates);
   }));
 }
-Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
-                  JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
-  if (data_->binding.session != right.data_->binding.session)
+namespace {
+std::shared_ptr<const detail::QueryData> Joined(const std::shared_ptr<const detail::QueryData>& left, const std::shared_ptr<const detail::QueryData>& right,
+                                                const std::function<std::shared_ptr<const detail::JoinPlan>(detail::JoinChild, detail::JoinChild)>& bind) {
+  if (left->binding.session != right->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = detail::BindJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
-                               left_keys, right_keys, type, residual_filter, right_suffix);
+  auto join = bind({left->input, left->plan}, {right->input, right->plan});
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+  return std::make_shared<detail::QueryData>(left->binding, std::move(input), std::move(plan), left, right);
+}
+
+// Inside of a join by keys that both sides share, those of `right` have names that no other column has or gets.
+std::vector<std::string> PrivateNames(size_t keys, const std::vector<Field>& left, const std::vector<Field>& right, const std::string& suffix) {
+  std::string prefix = "key";
+  const auto taken = [&](const Field& field) { return field.name.starts_with(prefix) || (field.name + suffix).starts_with(prefix); };
+  while (std::ranges::any_of(left, taken) || std::ranges::any_of(right, taken)) prefix += '_';
+  std::vector<std::string> names;
+  for (size_t i = 0; i < keys; ++i) names.push_back(prefix + std::to_string(i));
+  return names;
+}
+
+// The columns of such a join, with each key once in its place among those of the left side.
+std::vector<Expr> SharedOnce(const Schema& joined, const Schema& left, const std::vector<std::string>& keys, const std::vector<std::string>& right_names, JoinType type) {
+  std::vector<Expr> result;
+  for (size_t i = 0; i < joined.fields.size(); ++i) {
+    const auto& name = joined.fields[i].name;
+    if (i >= left.fields.size()) {
+      if (std::ranges::find(right_names, name) == right_names.end()) result.push_back(Col(name));
+      continue;
+    }
+    const auto key = static_cast<size_t>(std::ranges::find(keys, name) - keys.begin());
+    if (key == keys.size() || (type != JoinType::Right && type != JoinType::Full)) result.push_back(Col(name));
+    else if (type == JoinType::Right) result.push_back(Col(right_names[key]).Alias(name));
+    else result.push_back(Coalesce({Col(name), Col(right_names[key])}).Alias(name));
+  }
+  return result;
+}
+}  // namespace
+
+Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                  JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
+  return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindJoin(std::move(a), std::move(b), left_keys, right_keys, type, residual_filter, right_suffix);
+  }));
+}
+Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type, std::optional<Expr> residual_filter,
+                       std::string right_suffix) const {
+  // The others have the columns of one side, or no keys.
+  if (keys.empty() || (type != JoinType::Inner && type != JoinType::Left && type != JoinType::Right && type != JoinType::Full))
+    return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
+  const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, right_suffix);
+  const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindJoin(std::move(a), std::move(b), keys, keys, type, residual_filter, right_suffix, names);
+  }));
+  return joined.Select(SharedOnce(joined.schema(), schema(), keys, names, type));
 }
 Query Query::AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                       std::string left_time, std::string right_time, AsofOptions options) const {
-  if (data_->binding.session != right.data_->binding.session)
-    throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = detail::BindAsofJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
-                                   std::move(left_keys), std::move(right_keys), left_time, right_time, options);
-  auto input = std::make_shared<detail::Input>(join->schema, join);
-  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+  return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindAsofJoin(std::move(a), std::move(b), std::move(left_keys), std::move(right_keys), left_time, right_time, options);
+  }));
+}
+Query Query::AsofJoinUsing(Query right, std::vector<std::string> keys, const std::string& left_time, const std::string& right_time,
+                           AsofOptions options) const {
+  if (keys.empty()) return AsofJoin(std::move(right), {}, {}, left_time, right_time, std::move(options));
+  const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, options.right_suffix);
+  const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
+    return detail::BindAsofJoin(std::move(a), std::move(b), keys, keys, left_time, right_time, options, names);
+  }));
+  return joined.Select(SharedOnce(joined.schema(), schema(), keys, names, JoinType::Left));
 }
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
@@ -505,7 +578,11 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
   return [target = stream.data_->cancel] { target->Cancel(); };
 }
 Query detail::QueryAccess::SingleRow(const Query& query) {
-  return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
+  // It is bound again if the rows of a shared part take the place of its input, and nobody says a place then.
+  return Query(detail::QueryData::Derive(query.data_, [place = current_place](const auto& plan) {
+    const PlaceScope here(place);
+    return BindSingleRow(plan);
+  }));
 }
 Query detail::QueryAccess::Nullable(const Query& query) {
   if (std::ranges::all_of(query.schema().fields, &Field::nullable)) return query;
@@ -524,10 +601,41 @@ Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
     return out;
   }));
 }
+bool detail::QueryAccess::HasNoNulls(const Query& query, std::string_view column) {
+  const auto* stage = query.data_->plan.get();
+  const auto field = std::ranges::find(stage->schema.fields, column, &Field::name);
+  if (field == stage->schema.fields.end()) return false;
+  if (!field->nullable) return true;
+  for (size_t at = field - stage->schema.fields.begin();; stage = stage->upstream.get()) {
+    // Each stage that only drops, sorts or renames leaves the values as they are.
+    if (stage->aggregate || stage->ExtendsRows() || stage->single_row || at >= stage->values.size() || stage->values[at]->op != Op::Column) return false;
+    at = stage->values[at]->column;
+    if (stage->upstream) continue;
+    const auto& input = *query.data_->input;
+    if (input.scan) return at < input.schema.fields.size() && input.scan->HasNoNulls(at);
+    return input.table && std::ranges::all_of(input.table->batches(), [&](const auto& batch) { return !Columns(batch)[at].validity.size(); });
+  }
+}
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
   auto data = std::make_shared<QueryData>(*query.data_);
   data->read_whole = true;
+  return Query(std::move(data));
+}
+Query detail::QueryAccess::WithUnread(const Query& query, std::shared_ptr<const UnreadColumns> unread) {
+  if (!unread) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->unread = std::move(unread);
+  return Query(std::move(data));
+}
+std::shared_ptr<const detail::UnreadColumns> detail::QueryAccess::UnreadOf(const Query& query) { return query.data_->unread; }
+
+Query detail::QueryAccess::KeepOrder(const Query& query) {
+  if (!query.data_->input->join) throw EngineError(ErrorCode::Internal, "only a join keeps an order");
+  auto join = std::make_shared<JoinPlan>(*query.data_->input->join);
+  join->keeps_order = true;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->input = std::make_shared<Input>(join->schema, join);
   return Query(std::move(data));
 }
 

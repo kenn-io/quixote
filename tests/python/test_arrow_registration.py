@@ -34,7 +34,7 @@ def test_a_registered_table_has_no_null_where_there_must_be_none():
 @pytest.mark.parametrize("query", [
     "SELECT * FROM t", "SELECT t, k FROM t", "SELECT t, t AS u, k FROM t", "SELECT upper(t) AS u FROM t", "SELECT k FROM t WHERE t = 'x'",
     "SELECT t, count(*) FROM t GROUP BY t", "SELECT * FROM t ORDER BY t DESC", "SELECT DISTINCT t FROM t",
-    "SELECT count(*) FROM t a JOIN t b USING (t) WHERE a.k < 2 AND b.k < 2", "SELECT * FROM t UNION ALL SELECT * FROM t"])
+    "SELECT count(*) FROM t a JOIN t b USING (t) WHERE a.k < 9 AND b.k < 9", "SELECT * FROM t UNION ALL SELECT * FROM t"])
 def test_only_a_query_that_hands_all_columns_on_leaves_the_check_to_its_output(query):
     table = pa.Table.from_batches([GOOD, BAD])
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:

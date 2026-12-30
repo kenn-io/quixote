@@ -40,6 +40,10 @@ bool IsArgMinName(std::string_view fn) { return fn == "arg_min" || fn == "argmin
 bool IsPairName(std::string_view fn) {
   return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope" || fn == "regr_count";
 }
+detail::Op PairStatistic(std::string_view fn) {
+  return fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
+         : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
+}
 // The aggregates that are 0 and not null without rows.
 bool IsCountName(std::string_view fn) { return fn == "count" || IsCountIfName(fn) || fn == "regr_count"; }
 }  // namespace
@@ -142,6 +146,35 @@ std::string RequireConstString(const ExprAst& ast, std::string_view what, ErrorC
   Fail(ast.pos, std::string(what) + " requires a constant string literal", code);
 }
 
+// The constant pattern of a function, with its options, if any, as DuckDB has them. `all` is for the option g.
+std::string RegexWithOptions(const ExprAst& pattern, const ExprAst* options, const std::string& fn, bool* all = nullptr) {
+  auto text = RequireConstString(pattern, fn + " pattern");
+  if (!options) return text;
+  bool any_case = false, newlines = false, literal = false;
+  for (const char option : RequireConstString(*options, fn + " options argument")) {
+    if (option == 'g' && !all) Fail(options->pos, "the option 'g' is only for regexp_replace");
+    switch (option) {
+      case 'c': case 'i': any_case = option == 'i'; break;
+      case 's': newlines = true; break;
+      case 'm': case 'n': case 'p': newlines = false; break;  // This is so without them.
+      case 'l': literal = true; break;
+      case 'g': *all = true; break;
+      case ' ': case '\t': case '\n': break;
+      default:
+        Fail(options->pos, "unknown option in '" + options->text + "'; a regular expression takes c, i, l, m, n, p and s, and g in regexp_replace");
+    }
+  }
+  if (literal) {
+    std::string escaped;
+    for (const char c : text) {
+      if (std::string_view("\\.+*?()|[]{}^$").find(c) != std::string_view::npos) escaped += '\\';
+      escaped += c;
+    }
+    text = std::move(escaped);
+  }
+  return (any_case ? newlines ? "(?is)" : "(?i)" : newlines ? "(?s)" : "") + text;
+}
+
 int64_t NegateIntervalCount(int64_t cnt, Position pos) {
   if (cnt == std::numeric_limits<int64_t>::min()) Fail(pos, "interval arithmetic overflow");
   return -cnt;
@@ -165,6 +198,24 @@ std::string NormalizeIntervalUnit(std::string_view raw, Position pos, std::strin
 bool IsDateOnlyIntervalUnit(std::string_view canonical_unit) {
   return canonical_unit == "year" || canonical_unit == "quarter" || canonical_unit == "month" ||
          canonical_unit == "week" || canonical_unit == "day";
+}
+
+// The INTERVAL that is a factor of a product, as in n * INTERVAL 1 DAY, or `ast` itself. Null if there is none.
+const ExprAst* FindInterval(const ExprAst& ast, std::vector<const ExprAst*>* other_factors = nullptr) {
+  if (ast.kind == ExprKind::Interval) return &ast;
+  if (ast.kind != ExprKind::Binary || ast.text != "*") return nullptr;
+  detail::CheckStack();
+  for (const size_t side : {0, 1}) {
+    if (const auto* interval = FindInterval(ast.args[side], other_factors)) {
+      // The other side stays whole: a product of numbers has its own type, which can overflow.
+      if (other_factors) other_factors->push_back(&ast.args[1 - side]);
+      return interval;
+    }
+  }
+  return nullptr;
+}
+bool IsIntervalOrMultiple(const ExprAst& ast) {
+  return ast.kind == ExprKind::Interval || (ast.kind == ExprKind::Binary && ast.text == "*" && FindInterval(ast));
 }
 
 bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
@@ -471,7 +522,7 @@ static std::string WrittenName(const ExprAst& ast) { return ast.qualifier.empty(
 // Notes for `select` that a subquery reads more of it than the ordinary way of planning gives. It is planned again if that
 // is news.
 static void PlanAgain(PlannerState& st, PlannerState::FailedReads::Places& places, Position place, const SelectAst* select) {
-  if (select && places.emplace(place.line, place.column).second) st.reads.plan_again = select;
+  if (select && places.insert(place.offset).second) st.reads.plan_again = select;
 }
 
 static bool ScopeHasColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
@@ -1166,6 +1217,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::StartsWith:
     case Op::EndsWith:
     case Op::Contains:
+    case Op::FindText:
     case Op::Like:
     case Op::LikeExpr:
     case Op::Substr:
@@ -1441,10 +1493,13 @@ class TickComparison {
 };
 
 // Apart from BindExpr, whose frames add up in a deep expression.
-QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r, Position pos) {
+QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r,
+                                                   const std::vector<ColumnRef>& cols, Position pos) {
   constexpr std::pair<std::string_view, std::string_view> kTurned[] = {{"=", "="}, {"!=", "!="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
   const auto turned = std::ranges::find(kTurned, op, &std::pair<std::string_view, std::string_view>::first);
   if (turned == std::end(kTurned)) return {};
+  if (const auto steps = StepComparison::Find(st, l, {&r, 1}, cols, pos)) return steps->Compare(op);
+  if (const auto steps = StepComparison::Find(st, r, {&l, 1}, cols, pos)) return steps->Compare(turned->second);
   if (const auto ticks = TickComparison::Find(st, l, {&r, 1}, pos)) return ticks->Compare(op);
   if (const auto ticks = TickComparison::Find(st, r, {&l, 1}, pos)) return ticks->Compare(turned->second);
   return {};
@@ -1850,6 +1905,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
   RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
     RecordUntypedParams(st, val.untyped_parts, target);
+    const detail::PlaceScope here(PlaceOf(pos));
     return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }
   if (val.is_untyped_null) {
@@ -1857,6 +1913,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
         st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
+  const detail::PlaceScope here(PlaceOf(pos));
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
   return FoldConstantVal(
@@ -2486,9 +2543,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     for (auto* v : {&a, &b})
       if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), pair ? Type(Type::Float64) : Type(Type::Int32));
     if (pair) {
-      const auto op = fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
-                    : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
-      raw_agg = detail::ExprAccess::PairAggregate(op, a.expr, b.expr, filter_cond);
+      raw_agg = detail::ExprAccess::PairAggregate(PairStatistic(fn), a.expr, b.expr, filter_cond);
       result_type = Type::Float64;
     } else {
       result_type = a.type;
@@ -2662,6 +2717,25 @@ std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const 
   return node.value;
 }
 
+// The type with parts that can all be null, except for the keys of a map. These need no order any more either.
+Type WithNullableParts(const Type& type) {
+  detail::CheckStack();
+  const auto part = [](Field field, bool nullable) {
+    field.type = WithNullableParts(field.type);
+    field.nullable = field.nullable || nullable;
+    return field;
+  };
+  if (type.is_list()) {
+    auto item = part(type.value_field(), true);
+    return type.offset_width() == 8 ? Type::LargeList(std::move(item)) : Type::List(std::move(item));
+  }
+  if (type.id() == TypeId::kMap) return Type::Map(part(type.key_field(), false), part(type.item_field(), true));
+  if (type.id() != TypeId::kStruct) return type;
+  std::vector<Field> fields;
+  for (const auto& field : type.fields()) fields.push_back(part(field, true));
+  return Type::Struct(std::move(fields));
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
@@ -2669,8 +2743,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn) || IsArgMaxName(fn) || IsArgMinName(fn) ||
-      IsPairName(fn))
+  if (IsStringAggName(fn) || IsListAggName(fn) || fn.starts_with("percentile_"))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
@@ -2785,6 +2858,12 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
                          val.is_untyped_null ? expected_type : std::optional<Type>(val.type));
       if (!val.is_untyped_null) {
+        // The result has the type of the value, as in DuckDB. But a default can have a NULL where no value has one, such as
+        // in a list beside map_keys(m).
+        if (val.type.is_nested() && !fb.is_untyped_null && fb.type != val.type) {
+          const auto type = WithNullableParts(val.type);
+          val = CoerceTo(st, std::move(val), type, ast.args[0].pos);
+        }
         fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
       } else if (!fb.is_untyped_null) {
         whole = fb.whole;
@@ -2867,6 +2946,38 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     auto value = filtered(std::move(val));
     raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (IsQuantileName(fn)) {
+    if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported with OVER", ErrorCode::NotImplemented);
+    const size_t arity = fn == "median" ? 1 : 2;
+    if (ast.args.size() != arity) Fail(ast.pos, fn + " requires " + std::to_string(arity) + " argument" + (arity > 1 ? "s" : ""));
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    KeepColumnType(st, val);
+    whole = val.whole;
+    if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
+    raw_win = BindQuantile(st, ast, fn, filtered(std::move(val)), whole);
+  } else if (const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn); extreme || IsPairName(fn)) {
+    if (ast.args.size() != 2)
+      Fail(ast.pos, fn + " requires 2 arguments", extreme && ast.args.size() == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+    if (ast.flag && !extreme) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    auto a = BindExpr(st, ast.args[0], cols, group_env, nullptr, extreme ? expected_type : std::nullopt);
+    auto b = BindExpr(st, ast.args[1], cols, group_env, nullptr);
+    whole = extreme && a.whole;
+    if (extreme && !expected_type) KeepColumnType(st, a);
+    if (extreme && a.is_untyped_null) {
+      if (expected_type) {
+        a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
+      } else {
+        defer_type = st.inferred_params && st.params.empty();
+        if (defer_type) CollectUntypedParams(a, untyped_params);
+      }
+    }
+    for (auto* v : {&a, &b})
+      if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), extreme ? Type(Type::Int32) : Type(Type::Float64));
+    // A row without one of the two does not count. Neither is computed for a row that the filter leaves out.
+    const auto first = filtered(std::move(a)), second = filtered(std::move(b));
+    if (extreme) raw_win = detail::ExprAccess::ArgExtreme(first, second, IsArgMaxName(fn));
+    else if (IsCountName(fn)) raw_win = IfElse(first.IsNotNull().And(second.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+    else raw_win = detail::ExprAccess::PairAggregate(PairStatistic(fn), first, second);
   } else if (IsAggregateName(fn)) {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
     // Only a sum, average or count depends on how often a value occurs.
@@ -3080,6 +3191,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
   detail::CheckStack(ast.nesting);
+  const detail::PlaceScope here(PlaceOf(ast.pos));
   const uint64_t refs_before = st.param_refs_seen;
   // What a value is made of says whether it is whole. After an error, the value around this one is in doubt.
   struct Parts {
@@ -3420,16 +3532,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {std::move(res), Type::Boolean, false, nullptr};
       }();
       // DATE / TIMESTAMP +/- INTERVAL
-      if ((op == "+" || op == "-") &&
-          (ast.args[0].kind == ExprKind::Interval || ast.args[1].kind == ExprKind::Interval))
+      if ((op == "+" || op == "-") && (IsIntervalOrMultiple(ast.args[0]) || IsIntervalOrMultiple(ast.args[1])))
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         std::chrono::sys_days cdate;
         if (TryExtractConstDate(st, cols, ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
         ConstTimestamp cts;
         if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
-        const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
+        const bool lhs_intv = IsIntervalOrMultiple(ast.args[0]);
         if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract temporal value from INTERVAL");
-        const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
+        std::vector<const ExprAst*> factors;
+        const auto& intv = *FindInterval(lhs_intv ? ast.args[0] : ast.args[1], &factors);
+        if (!intv.args.empty()) Fail(intv.pos, "an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY", ErrorCode::NotImplemented);
         const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
         const std::string unit = NormalizeIntervalUnit(intv.text, intv.pos, "interval");
         const bool date_only = IsDateOnlyIntervalUnit(unit);
@@ -3457,7 +3570,17 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                    (dt.type.unit() == TimeUnit::Second || dt.type.unit() == TimeUnit::Milli)) {
           out_type = Type::Timestamp(TimeUnit::Micro, dt.type.timezone());
         }
-        return {dt.expr.DateAddInterval(unit, Lit(cnt)), out_type, false, nullptr, {}, dt.has_param};
+        auto count = Lit(cnt);
+        bool has_param = dt.has_param;
+        for (const auto* factor : factors) {
+          auto number = BindExpr(st, *factor, cols, group_env, windows, Type::Int64);
+          if (!number.is_untyped_null && !number.type.integer_bits())
+            Fail(factor->pos, "an INTERVAL can be multiplied by whole numbers only, got " + number.type.ToString(), ErrorCode::Type);
+          has_param |= number.has_param;
+          number = CoerceTo(st, std::move(number), Type::Int64, factor->pos);
+          count = factor == factors.front() && cnt == 1 ? std::move(number.expr) : count.Multiply(std::move(number.expr));
+        }
+        return {dt.expr.DateAddInterval(unit, std::move(count)), out_type, false, nullptr, {}, has_param};
       }();
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
@@ -3590,7 +3713,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }();
       // Comparisons
-      if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (auto compared = CompareTicks(st, op, l, r, cols, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
       NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
@@ -3619,6 +3742,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
+      if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
+        Expr res = steps->Between();
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
+      }
       if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
@@ -3769,6 +3896,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       items.reserve(ast.args.size() - 1);
       for (size_t i = 1; i < ast.args.size(); ++i) {
         items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
+      }
+      // A test of many ranges would cost more than the function and one look into a list.
+      if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
+        Expr res = steps->In();
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
       if (const auto ticks = TickComparison::Find(st, probe, items, ast.pos)) {
         Expr res = ticks->In();
@@ -4428,27 +4560,20 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
       }();
-      if (fn == "replace") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Replace(RequireConstString(ast.args[1], "REPLACE from"),
-                               RequireConstString(ast.args[2], "REPLACE to")),
-                s.type, false, nullptr};
-      }();
-      if (fn == "starts_with" || fn == "prefix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.StartsWith(RequireConstString(ast.args[1], fn + " prefix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "ends_with" || fn == "suffix") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.EndsWith(RequireConstString(ast.args[1], fn + " suffix")), Type::Boolean, false, nullptr};
-      }();
-      if (fn == "contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, "CONTAINS requires 2 arguments");
-        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.Contains(RequireConstString(ast.args[1], "CONTAINS needle")), Type::Boolean, false, nullptr};
+      if (fn == "replace" || fn == "contains" || fn == "starts_with" || fn == "prefix" || fn == "ends_with" || fn == "suffix")
+        return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const size_t count = fn == "replace" ? 3 : 2;
+        if (ast.args.size() != count) Fail(ast.pos, fn + " requires " + std::to_string(count) + " arguments");
+        std::vector<BoundVal> texts;
+        for (const auto& arg : ast.args) {
+          auto v = BindExpr(st, arg, cols, group_env, windows, Type::Utf8);
+          // Only the first one can be a number, which becomes a text.
+          if (!texts.empty() && !v.is_untyped_null && !v.type.is_text()) Fail(arg.pos, fn + " requires a string, got " + v.type.ToString(), ErrorCode::Type);
+          texts.push_back(CoerceTo(st, std::move(v), Type::Utf8, arg.pos));
+        }
+        if (count == 3) return {detail::ExprAccess::Replace(texts[0].expr, texts[1].expr, texts[2].expr), texts[0].type, false, nullptr};
+        const auto place = fn == "contains" ? detail::TextPlace::Anywhere : fn == "starts_with" || fn == "prefix" ? detail::TextPlace::Begin : detail::TextPlace::End;
+        return {detail::ExprAccess::FindText(texts[0].expr, texts[1].expr, place), Type::Boolean, false, nullptr};
       }();
       if (fn == "string_split" || fn == "str_split" || fn == "split" || fn == "string_to_array")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4569,28 +4694,28 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {s.expr.Translate(std::move(from.expr), std::move(to.expr)), out_t, false, nullptr};
       }();
       if (fn == "regexp_matches" || fn == "regexp_like") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        return {s.expr.RegexpLike(RequireConstString(ast.args[1], fn + " pattern")), Type::Boolean, false, nullptr};
+        const auto* options = ast.args.size() == 3 ? &ast.args[2] : nullptr;
+        return {s.expr.RegexpLike(RegexWithOptions(ast.args[1], options, fn)), Type::Boolean, false, nullptr};
       }();
       if (fn == "regexp_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, "REGEXP_EXTRACT requires 2 or 3 arguments");
+        if (ast.args.size() < 2 || ast.args.size() > 4) Fail(ast.pos, "REGEXP_EXTRACT requires 2 to 4 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        const int64_t grp = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "REGEXP_EXTRACT group") : 0;
-        return {s.expr.RegexpExtract(RequireConstString(ast.args[1], "REGEXP_EXTRACT pattern"), grp), s.type, false, nullptr};
+        // The options can follow the pattern or the group.
+        const bool no_group = ast.args.size() == 3 && ast.args[2].kind == ExprKind::String;
+        const int64_t grp = ast.args.size() > 2 && !no_group ? RequireConstInt(ast.args[2], "REGEXP_EXTRACT group") : 0;
+        const auto* options = no_group || ast.args.size() == 4 ? &ast.args.back() : nullptr;
+        return {s.expr.RegexpExtract(RegexWithOptions(ast.args[1], options, "REGEXP_EXTRACT"), grp), s.type, false, nullptr};
       }();
       if (fn == "regexp_replace") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3 && ast.args.size() != 4) Fail(ast.pos, "REGEXP_REPLACE requires 3 or 4 arguments");
         auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
         bool all = false;
-        if (ast.args.size() == 4) {
-          if (ast.args[3].kind == ExprKind::Boolean) all = ast.args[3].flag;
-          else if (ast.args[3].kind == ExprKind::String) all = ast.args[3].text.find('g') != std::string::npos;
-          else Fail(ast.args[3].pos, "REGEXP_REPLACE 4th argument must be boolean or flags string");
-        }
-        return {s.expr.RegexpReplace(RequireConstString(ast.args[1], "REGEXP_REPLACE pattern"),
-                                     RequireConstString(ast.args[2], "REGEXP_REPLACE replacement"), all),
-                s.type, false, nullptr};
+        const auto* options = ast.args.size() == 4 ? &ast.args[3] : nullptr;
+        if (options && options->kind == ExprKind::Boolean) all = std::exchange(options, nullptr)->flag;
+        const auto pattern = RegexWithOptions(ast.args[1], options, "REGEXP_REPLACE", &all);
+        return {s.expr.RegexpReplace(pattern, RequireConstString(ast.args[2], "REGEXP_REPLACE replacement"), all), s.type, false, nullptr};
       }();
 
       // Nested functions
@@ -4691,6 +4816,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
         return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
       }();
+      if (fn == kNullAsValue && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        return NullAsValue(BindExpr(st, ast.args[0], cols, group_env, windows));
+      }();
       if (fn == "map") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (!ast.args.empty() && ast.args.size() != 2) Fail(ast.pos, "MAP requires a list of keys and a list of values");
         std::vector<BoundVal> lists;
@@ -4790,6 +4918,17 @@ struct CorrSplit {
   std::vector<ExprAst> corr_other;
 };
 
+}  // namespace
+
+const ColumnRef* PlainColumn(const std::vector<ColumnRef>& columns, const ExprAst& ast) {
+  if (ast.kind != ExprKind::Column) return nullptr;
+  if (ast.physical.empty()) return ResolveColumn(columns, ast.qualifier, ast.text, ast.pos, true);
+  const auto found = std::ranges::find(columns, ast.physical, &ColumnRef::physical);
+  return found == columns.end() ? nullptr : &*found;
+}
+
+namespace {
+
 CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<ColumnRef>& inner_cols,
                                const std::vector<ColumnRef>& outer_cols) {
   CorrSplit split;
@@ -4817,15 +4956,13 @@ CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<Colum
     }
     split.corr_other.push_back(*c);
   }
+  // Names in the subquery hide those of the outer query.
+  const auto outer_column = [&](const ExprAst& ast) {
+    return ReferencesOuter(ast, inner_cols, outer_cols) ? PlainColumn(outer_cols, ast) : nullptr;
+  };
+  const auto inner_column = [&](const ExprAst& ast) { return ReferencesInner(ast, inner_cols) ? PlainColumn(inner_cols, ast) : nullptr; };
+  if (split.corr_eqs.empty()) split.corr_eqs = TakeKeysWithNulls(split.corr_other, outer_column, inner_column);
   return split;
-}
-
-// The column a plain column reference names in `rel`, or null for anything else.
-const ColumnRef* PlainColumn(const Relation& rel, const ExprAst& ast) {
-  if (ast.kind != ExprKind::Column) return nullptr;
-  if (ast.physical.empty()) return ResolveColumn(rel.columns, ast.qualifier, ast.text, ast.pos, true);
-  const auto found = std::ranges::find(rel.columns, ast.physical, &ColumnRef::physical);
-  return found == rel.columns.end() ? nullptr : &*found;
 }
 
 // The correlation keys the outer relation has, under fresh names, to filter the
@@ -4842,7 +4979,7 @@ Query DemandedOuterKeys(PlannerState& st, const Relation& rel, const CorrSplit& 
   Query keys = rel.query.Select(std::move(demand_proj));
   std::set<std::string> correlated;
   for (const auto& [outer, _] : split.corr_eqs) {
-    if (const auto* column = PlainColumn(rel, outer)) correlated.insert(column->physical);
+    if (const auto* column = PlainColumn(rel.columns, outer)) correlated.insert(column->physical);
   }
   const bool unique = std::ranges::any_of(rel.keys, [&](const KeyDependency& dependency) {
     return dependency.unique && std::ranges::includes(correlated, std::set(dependency.key.begin(), dependency.key.end()));
@@ -4878,8 +5015,8 @@ std::optional<OuterRows> OuterRowsOfSubquery(const Relation& rel, const Relation
   if (!input) return std::nullopt;
   OuterRows found;
   for (const auto& [outer_ast, inner_ast] : split.corr_eqs) {
-    const ColumnRef* outer = PlainColumn(rel, outer_ast);
-    const ColumnRef* own = PlainColumn(inner, inner_ast);
+    const ColumnRef* outer = PlainColumn(rel.columns, outer_ast);
+    const ColumnRef* own = PlainColumn(inner.columns, inner_ast);
     if (!outer || !own) return std::nullopt;
     const auto& copy = input->names.at(own->physical);
     if (!EqualOnEveryRow(rel, outer->physical, copy)) return std::nullopt;
@@ -4992,7 +5129,7 @@ OuterReads FindOuterReads(const PlannerState& st, const QueryAst& sub, const std
 }
 
 std::shared_ptr<QueryAst> SettleReadsFurtherIn(PlannerState& st, const std::shared_ptr<QueryAst>& sub, const std::vector<ColumnRef>& outer, bool lateral) {
-  if (!st.reads.further_in.contains({sub->pos.line, sub->pos.column})) return sub;
+  if (!st.reads.further_in.contains(sub->pos.offset)) return sub;
   std::optional<ExprAst> aggregate;
   auto settled = ReplaceOuterParts(st, sub, outer, [&](const ExprAst& part, size_t further_in) -> std::optional<ExprAst> {
     if (!further_in) return std::nullopt;
@@ -5166,6 +5303,7 @@ class JoinableSubquery {
 // Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return replacement Column AST.
 ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_ast,
                              bool strict_null_rejecting_parent) {
+  const detail::PlaceScope here(PlaceOf(sq_ast.pos));
   JoinableSubquery joinable(st, rel, sq_ast.subquery, SubqueryUse::Value);
   if (joinable.unnested() && joinable.unnested()->single_row) {
     return JoinSingleRow(st, rel, *joinable.unnested(), sq_ast.pos);

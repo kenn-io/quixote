@@ -13,8 +13,9 @@ unrelated web framework uses the same import name.
 
 ## Python wheel
 
-Release 0.6.0 has wheels for CPython 3.11 through 3.15 on Linux x86-64
-(`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
+Release 0.7.1 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
+(`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64. Linux on
+ARM (`aarch64`) is, for example, AWS Graviton or a Linux container on a Mac.
 The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
 pass PyArrow batches and tables.
 
@@ -109,4 +110,8 @@ Request each component that you link, for example with
 request, its target does not exist. The Arrow adapter is only for programs that
 use Arrow's own C++ classes. `Quixote::interchange` exchanges
 [Arrow data through the C interface](cpp.md#exchange-arrow-data) without `libarrow`.
-Python builds with TBB enabled accept `Runtime(cpu_executor="tbb")`.
+Python builds with TBB enabled accept `Runtime(cpu_executor="tbb")`. If such a
+process forks, the child can hang when it ends, because oneTBB then waits for a
+thread that the child does not have. End the child with `os._exit()`, as
+`multiprocessing` does, or start a new program in it, as `subprocess` does. The
+default thread pool does not have this.

@@ -61,6 +61,10 @@ def literal(value):
     return "'" + value.replace("'", "''") + "'" if isinstance(value, str) else text(value)
 
 
+def insert(name, rows):
+    return f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows)
+
+
 def differ(names):
     """Quixote gives the second column with a name another one, and DuckDB does not."""
     seen, out = collections.Counter(), []
@@ -91,7 +95,10 @@ class File:
     def table(self, name, columns, rows):
         """`columns` has the type of each name."""
         self.statement(f"CREATE TABLE {name} ({', '.join(f'{column} {kind}' for column, kind in columns.items())})")
-        self.statement(f"INSERT INTO {name} VALUES\n  " + ",\n  ".join(f"({', '.join(map(literal, row))})" for row in rows))
+        self.insert(name, rows)
+
+    def insert(self, name, rows):
+        self.statement(insert(name, rows))
 
     def key(self, table, *columns):
         """Declares a primary key, with which the planner can do more. The rows have to be there: a change of the table takes the key away."""

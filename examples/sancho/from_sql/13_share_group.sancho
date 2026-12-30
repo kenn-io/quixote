@@ -1,0 +1,9 @@
+input orders
+  key id : int
+  amount : float
+  status : text
+
+table result: each row of orders
+  keep status
+  share = round(
+    amount / sum(amount within status), 3)

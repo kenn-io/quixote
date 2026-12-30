@@ -1,0 +1,23 @@
+parameter least : int = 100
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table fills: each row of trades where size >= least
+  let quote = last(quotes of sym through ts)
+  where quote is present
+  keep price
+  side = "buyer" if price > (quote.bid + quote.ask) / 2 else "seller"
+
+table result: each group of fills by sym, side
+  trades = count()
+  highest = max(price)

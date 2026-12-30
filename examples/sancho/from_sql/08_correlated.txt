@@ -1,0 +1,6 @@
+id   name  spent  biggest
+int  text  float  float?
+1    Ann   120.0  70.0
+2    Bo    20.0   20.0
+3    Cy    90.0   90.0
+4    Di    0.0    missing

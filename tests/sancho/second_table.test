@@ -1,0 +1,125 @@
+# Somebody who knows SQL writes a second table there. Only a name with `from` behind it is one for points in time.
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades, quotes
+----
+line 9, column 33: a table goes along the rows of one table
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades, quotes where trades.id == quotes.id
+----
+line 9, column 33: a table goes along the rows of one table
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades and quotes
+----
+line 9, column 34: a table goes along the rows of one table
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades cross join quotes
+----
+line 9, column 34: unexpected 'cross'
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades join quotes
+----
+line 9, column 34: unexpected 'join'
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each group of trades, quotes by price
+----
+line 9, column 35: a table goes along the rows of one table
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: one group of trades, quotes
+----
+line 9, column 34: a table goes along the rows of one table
+    a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time
+
+program error Invalid
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades as t
+----
+line 9, column 34: the table keeps its name here
+    its columns need none: `price` and `trades.price` are the same
+
+program error NotImplemented
+input trades
+  key id : int
+  price : float
+
+input quotes
+  key id : int
+  price : float
+
+table result: each row of trades, t from ts before ts + 1 h every 5 min
+----
+line 9, column 33: a table with a row for each point in time is not supported yet

@@ -1,0 +1,5 @@
+sym   side    trades  highest
+text  text    int     float
+AAPL  buyer   2       181.25
+AAPL  seller  2       180.75
+MSFT  buyer   1       420.75

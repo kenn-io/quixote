@@ -683,6 +683,20 @@ def test_less_common_types_from_pyarrow(tmp_path):
         assert old.type == pa.timestamp("us") and old.cast(pa.int64()).to_pylist() == [-1, None, 0, 1_790_000_000]
 
 
+def test_binary_as_string(tmp_path):
+    texts = ["a", None, "é", ""]
+    table = pa.table({"b": pa.array(texts).cast(pa.binary()), "large": pa.array(texts).cast(pa.large_binary()), "s": texts})
+    paths = [tmp_path / "1.parquet", tmp_path / "2.parquet"]
+    for path in paths:
+        pq.write_table(table, path)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert session.scan_parquet(paths[0]).collect().to_arrow().equals(table)
+        text = session.scan_parquet(paths[0], binary_as_string=True).collect().to_arrow()
+        assert text.schema.types == [pa.string(), pa.large_string(), pa.string()] and text.to_pydict() == dict.fromkeys(table.column_names, texts)
+        some = session.scan_parquet(paths, columns=["s", "b"], binary_as_string=True).filter(qe.col("b") == "é").collect()
+        assert some.to_arrow().to_pydict() == {"s": ["é", "é"], "b": ["é", "é"]}
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_duckdb_copy_page_indexes(tmp_path, indexed):
     import duckdb
@@ -1026,14 +1040,14 @@ def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
         with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
             s.sql("SELECT 1 FROM (SELECT (SELECT v FROM tr WHERE tr.k = tl.k) AS s FROM tl) sub").collect()
 
-        # 11. Potentially throwing expression before a join/sort boundary must still throw
-        #     even when that column is not selected after the boundary.
+        # 11. An expression that can fail is not computed if its column is not selected after a join or a sort.
         zero_tbl = s.from_arrow(pa.table({"k": [1], "z": [0]}))
         one_tbl = s.from_arrow(pa.table({"k": [1]}))
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).join(one_tbl, "k").select("k").collect()
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).sort("k").select("k").collect()
+        fails = zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad"))
+        with pytest.raises(ValueError, match="division by zero"):
+            fails.collect()
+        for unread in (fails.join(one_tbl, "k").select("k"), fails.sort("k").select("k")):
+            assert pa.table(unread.collect()).to_pydict() == {"k": [1]}
         assert rt.stats()["working_live_bytes"] == 0
 
 

@@ -8,6 +8,323 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.7.1
+
+<small>2026-12-30</small>
+
+Queries over tables in memory and the first query of a program use many threads much better, and some groupings over whole numbers take
+far less memory. Nothing in your code has to change. **The update matters most if you query PyArrow tables, Polars or pandas
+frames, or run programs of a single query on a machine with many cores.**
+
+### Faster { #faster-071 }
+
+Whole suites over tables in memory take much less time. These are the seconds for all queries of a suite together, in later runs of one
+process, first with the package of 0.7.0 and then with that of 0.7.1:
+
+| PyArrow tables | 8 threads | 64 threads |
+| --- | ---: | ---: |
+| TPC-H, scale factor 10 | 6.3 → 3.5 | 4.6 → 2.1 |
+| ClickBench, ten million rows | 1.8 → 1.3 | 1.3 → 0.9 |
+
+Over Parquet files both versions take the same time. We measured this on a busy 64-core workstation, with both versions in turns.
+
+The numbers below are those of each change by itself, in turns with the code right before it. If nothing else is said, they come from a
+quiet dual 64-core EPYC 7763.
+
+- **PyArrow tables, Polars and pandas frames,** with `from_arrow()` or `tables=`, are read by all threads. Before, the threads took
+  turns, and more of them hardly helped. All 22 queries of TPC-H with scale factor 10 take 3.7 instead of 6.9 seconds with 8 threads, and
+  2.5 instead of 5.1 with 16. With texts in dictionaries they take 3.0 instead of 16.1 seconds with 16 threads, and with string views,
+  as Polars has them, 2.7 instead of 8.1. Others used the server at the same time (#1233).
+- **The first query of a program on many cores.** It got slower with more than 64 threads, and now it does not. ClickBench with a new
+  process for each query takes 7.2 instead of 14.1 seconds with 192 threads. With 64 threads, ten of its large groupings take 2.7 instead
+  of 3.5 seconds. This concerns Linux. Later queries of the same process take as long as before (#1215).
+- **Joins of large tables in memory** run in a better order, because Quixote now looks at a few rows of each table before it decides. The 22
+  queries of TPC-H with scale factor 10 over registered tables take 4.0 instead of 4.8 seconds with 8 threads, and Q8 alone 0.14 instead
+  of 0.47. Plans over Parquet files stay the same (#1216).
+- **`GROUP BY` and `DISTINCT` over whole numbers that lie far apart** take far less memory. To count ten million rows by a million
+  numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
+  random order can still take 1 GB with 32 threads (#1226).
+- **Groupings with about a million groups and without a filter** no longer change their method shortly before the end. To count ten million
+  rows by user takes 24 instead of 49 ms with 16 threads. On a workstation the time stayed the same, and the memory fell from 189 to 61 MB.
+  There, 5 million rows with 125,000 groups whose keys come in runs take 7.4 instead of 15.9 ms with 32 threads (#1231, #1243).
+- **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
+  instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
+- **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
+- **Conditions on a `LATERAL` subquery** are tested before its rows meet those of the other tables in two more cases:
+    - The subquery reads nothing of the tables before it. With 4,000 rows in both tables and 4 threads, `WHERE v.s = 'a'` takes 0.3 instead
+      of 154 ms, on a workstation (#1229).
+    - The column is a constant, as in `SELECT u.b, 'z' AS s`, or one of the outer row. With 8,000 rows in both tables and 3 threads, that
+      takes at most 2 ms instead of 1.3 to 2.4 seconds (#1239).
+- **Sancho reads times in microseconds, milliseconds or seconds** more than three times as fast. `max(ts)` over 10 million rows with
+  microseconds takes 32 instead of 108 ms with one thread, on a machine that also did other work (#1237).
+- **Sancho calculates with times much faster.** `count(where a - 5 min > t)` over 10 million rows takes 51 instead of 310 ms with one thread.
+  A lookup of the last 5 minutes for each of 10,000 rows, in 10,000 others, takes 0.5 instead of 1.6 seconds with 4 threads, on a
+  machine that also did other work (#1230).
+
+### Other changes
+
+- **Sancho says what to write for two tables.** `each row of trades, quotes` was answered with a message about another feature. Now it shows
+  how a row looks into the other table (#1230).
+- **Damaged values in a PyArrow table or a Polars or pandas frame** can stay unnoticed. Such a table is read in parts of up to 32,768 rows.
+  If a condition drops a whole part, its other columns are not checked. `register()` still checks everything (#1233).
+- A registered slice of a table is refused if its text offsets are damaged, also inside records and fixed-size lists (#1233).
+- **"unknown table or view"** was the wrong message for some subqueries in `FROM` that read the outer query. Now it says what cannot be read (#1239).
+- **If you build Quixote with oneTBB:** a child process of `os.fork()` can hang when it ends, also in earlier releases.
+  [The guide says what to do](installation.md#optional-cmake-components). The packages on PyPI do not have oneTBB (#1228).
+
+### What can disappoint { #disappoint-071 }
+
+- **`count(DISTINCT x)` over a PyArrow table** can take a little longer. ClickBench query 4 over ten million rows takes 16.0 instead of 13.8 ms
+  with 16 threads, on a workstation (#1233).
+- **Some other queries over PyArrow tables** take longer, too. With 8 threads, TPC-H Q3 takes 162 instead of 147 ms and Q8 143 instead of
+  125 ms. With 64 threads, ClickBench query 31 takes 30 instead of 26 ms.
+- **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
+  plan all 22 queries takes 27 instead of 22 ms (#1216).
+- **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
+- **One size of a grouping whose keys come in runs, with 64 threads:** 20 million rows with 60,000 groups take 25 instead of 17 ms, on a
+  workstation. With 40,000 or 90,000 groups, or with 48 threads, the time is the same. With 50 million rows it is 29 instead of 47 ms
+  (#1231, #1243).
+- **A condition on a column that a `LATERAL` subquery takes from the outer row** can cost time if no outer row meets it: 11.7 instead of
+  4.6 ms with 4 million rows (#1239).
+- **Some large groupings need more memory at their peak:**
+    - ClickBench query 15 with 64 threads takes 1,346 instead of 1,216 MB, because its threads wait less for each other (#1215).
+    - A count for each of 200,000 numbers that come in runs, over ten million rows, takes 75 instead of 32 MB with 32 threads, and half of
+      the time (#1231).
+    - A count for each of 125,000 such numbers, over 50 million rows with a filter that 95 % of them pass, took about 240 instead of 100 MB
+      with 64 threads in 6 of 11 runs. The time is the same.
+    - A `GROUP BY` over a stream of unknown length took 919 instead of 378 MB in the one such case that we found, and less time (#1226).
+
+## 0.7.0
+
+<small>2026-12-29</small>
+
+Adds [Sancho](sancho/index.md), an experimental query language for agents, and packages for Linux on ARM. SQL can work with
+time zones, moving medians and vectors. Fixes `regexp_replace`, which ignored some of its options without an error.
+Tables in memory are read much faster with many threads, and queries with little memory fail less often. **The update matters
+most if you use `regexp_replace` with options, or run Quixote in a small container.**
+
+**When you upgrade**
+
+- **Run queries again that use `regexp_replace` with `i`, `s` or `l` among its options,** as in
+  `regexp_replace(s, 'a', '-', 'gi')`. Earlier releases ignored these letters. A pattern that begins with `(?i)` was always right.
+- **Look at each `right` and `full` join with `on` in Python.** Rows that only the right table has were null in the key, and now have
+  its value there. A program that finds these rows with `qe.col("k").is_null()` finds none any more, without an error. See
+  [what to write](#changes-070).
+- **`upper`, `lower` and `initcap` change all letters now,** and no longer only those of ASCII. `upper('café')` is `CAFÉ` and was
+  `CAFé`. If you stored such texts as keys, compute them again. A `GROUP BY lower(name)` can give fewer groups, because
+  `Zoë` and `ZOË` now fall into one.
+- **In a container with less than 480 MiB, queries get less memory by default,** so that the system does not end the process.
+  A query that needs nearly all of the old limit is refused there. Set `memory_limit` to get it back.
+- **Error messages can contain a line of your statement.** If you write passwords or keys into SQL, they can now
+  show up in a log. [Pass them as parameters](sql.md#pass-values-to-a-statement). See [all changes](#changes-070).
+
+### Wrong results that are fixed { #wrong-results-070 }
+
+0.6.0 gives these without an error, and so do all releases since 0.3.0:
+
+- **`regexp_replace` ignored the options `i`, `s` and `l`.** `regexp_replace('aAbA', 'a', '-', 'gi')` gave `-AbA`, and now gives
+  `--b-`. It also ignored letters that are no options, which are an error now. `g` was always right, and so were
+  Python and C++, where the options stand in the pattern. `regexp_matches` and `regexp_extract` refused options, and
+  now take the same ones without `g` (#1163).
+- **`EXISTS` could be false for a subquery that always has a row.** This needs an aggregate in a subquery of its own inside of
+  the `EXISTS`, as in `WHERE EXISTS (SELECT (SELECT sum(p.b)) FROM p WHERE p.a = o.id)`. Such a query has one row
+  for every `o.id`, but rows without a partner in `p` were left out. `EXISTS (SELECT sum(p.b) FROM p ...)` was always
+  right. A few of these queries are refused now, and the message says why (#1076).
+
+### Crashes and needless errors that are fixed
+
+- **Containers.** The system could end a process in a small container, because freed memory was not used again if the limit was
+  below 8 GiB. Now it is, and the default limit leaves more room for Python and other libraries (#1135, #1146).
+- **When the computer itself is out of memory,** a window function on several threads could end the whole process. Now this is a
+  memory error (#1115).
+- **Memory limits.** Some groupings by a whole number failed with a limit above one that works, if they have a spill directory and
+  less than 2 MiB for each thread (#1083). `ORDER BY ... LIMIT` could give up although it had a way to go on (#1088).
+- **A short statement could take gigabytes outside of the memory limit.** `DESCRIBE` of 24 `WITH` queries, each with a
+  `struct_pack` of the one before, took 1 GB and 8 seconds, and twice that with each further one. Now a nested type with more
+  than 65,536 fields or 16 MiB of names is an error (#1091).
+- **A `WHERE` with thousands of conditions** took gigabytes to plan, also outside of the memory limit. 16,000 conditions such as
+  `id <> 1 AND id <> 2` need 66 MiB now and needed 4 GiB (#1187).
+- **File patterns with several `**`,** such as `**/*/**`, looked into the same folders again and again. Now each folder is read
+  once for each part of the pattern, and a cancel works meanwhile (#1096).
+- **A row with more than 4 GiB of text** in a `DISTINCT` could get into a wrong group. Now it is an error (#1097).
+- **`GROUP BY`.** A column that stands there twice was refused if a subquery reads it (#1156). `GROUP BY ALL` refused some items
+  with nested subqueries (#1077) and with windows (#1157).
+- **A Parquet folder that several programs write into,** such as Polars and PyArrow, could not be read as one table. With a
+  text column, 0.6.0 said "incompatible Parquet type". Lists failed even between PyArrow and DuckDB. Real differences are still
+  an error (#1167).
+- **An Arrow table with a column that Quixote cannot read,** such as a duration or a column of only `null`, was refused as a whole
+  in SQL. Now it works if the query leaves this column out. If not, the error names the column and its type.
+  `from_arrow()` still refuses such a table (#1161).
+- **Arrow.** A table was refused if every record of a column is NULL and one of its fields is a dictionary (#1122). A small slice
+  of a large column of lists could fail with "exceeds the memory limit", because the whole column was converted (#1126).
+- **Cancelling through ADBC.** `StatementCancel` had no effect while a statement was still planned, which can take seconds. And
+  cancelling a `CREATE TABLE ... AS` also ended the other results of its connection that were still being read. Now it ends
+  only its own statement, at any time (#1153).
+- **`pip install` on Linux with an ARM processor** compiled the source, and has failed since 0.4.0. There are
+  packages now (#1154, #1160).
+
+### What changes for your code { #changes-070 }
+
+**In Python and C++** (#1209). SQL and Sancho do not change.
+
+- **A key in `on` is one column of the result,** as with `USING` in SQL. It has its value in every row. The second column, such as
+  `k_right`, is gone.
+    - To find the rows that only the right table has, ask for another column of the left table that is never null there.
+    - To keep both keys, name them twice: `left.join(right, left_on="k", right_on="k", how="full")`. That gives what `on="k"` gave.
+    - If you read columns by their place, count again, because there is one less for each key.
+    - `asof_join` does the same with `by`. `left_by` and `right_by` keep both keys. The two times stay.
+- **Positions count as in Python,** from 0 and without the end, and with brackets.
+- **`first()` needs an order.** Without one it gave any row of the group, also one with a null. `any_value()` gives any one of the values
+  that are not null.
+
+In C++, `Join` and `AsofJoin` stay as they are, with both keys. New are `left.JoinUsing(right, {"k"}, JoinType::Full)` and
+`trades.AsofJoinUsing(quotes, {"sym"}, "ts", "ts")`, which give the key once.
+
+These old forms are an error that says what to write, in C++ from the compiler:
+
+| | 0.6.0 | 0.7.0 |
+| --- | --- | --- |
+| Python | `joined.select("k", "k_right")` | `joined.select("k")` |
+| | `items.list_element(0)`, `items.list_element(-1)` | `items[0]`, `items[-1]` |
+| | `items.slice(1, 2)` | `items[0:2]` |
+| | `name.slice(2, -2)`, `name.slice(-3)` | `name[1:-1]`, `name[-3:]` |
+| | `price.first()` | `price.first(order_by="time")` or `price.any_value()` |
+| C++ | `Col("name").Slice(Lit(int64_t{2}), Lit(int64_t{-2}))` | `Col("name").SliceRange(1, -1)` |
+| | `Col("price").First()` | `Col("price").First({{"time"}})` or `Col("price").AnyValue()` |
+
+**Everywhere:**
+
+- `upper`, `lower` and `initcap` know all letters of Unicode 15, in SQL, Python and C++. Each letter becomes exactly one other, so
+  `upper('ß')` stays `ß` (#1128, #1171).
+- **The text of an error has more lines.** The first one is the message as before, now also with the place for a value
+  that failed while the query ran. After it come the line of the statement and a mark:
+
+    ```text
+    SQL error at line 3, column 8: invalid cast: a string cannot be converted to int32
+    LINE 3:        CAST(quantity AS INTEGER) AS total
+                   ^
+    ```
+
+    A program that compares the whole text should read only the first line. The column counts characters and no longer
+    bytes (#1133, #1176).
+
+- **An error in a row that a `LIMIT` leaves out does not count any more,** also with an `ORDER BY`, as in
+  `SELECT CAST(s AS INTEGER) FROM t ORDER BY id LIMIT 10`. Only the rows that stay are computed (#1062).
+- **An error in a column that nobody reads does not count any more.** If a view casts a text to a number, and a statement
+  does not use that column, a text that is no number was an error behind a join or a sort. Now the column is not computed (#1144).
+- `CAST(ts AS DATE)` and `date_trunc()`, compared with a constant, no longer fail for a time that is too far away
+  for the type of the result (#1087).
+- `contains(s, NULL)` is NULL and was an error (#1145).
+
+### Sancho, an experimental query language for agents
+
+[Sancho](sancho/index.md) is a small language for relational queries and time series, on the same tables as SQL. Quixote checks a program
+before it reads a row: names, types, values that can be missing, and time. It refuses a program in which a row would use something that
+[was not known at its time](sancho/time.md). Mistakes of that kind are easy to make in SQL and hard to see in the result.
+
+- Filter, group, sort, look up a row by its key, and add up rows of another table. If you know SQL,
+  [these pairs of queries](sancho/from-sql.md) show how.
+- Find the last quote before each trade, make bars of any length, and look along the rows: the row before, the last 20 rows or the last
+  5 minutes.
+- Work with days, weeks and months of a time zone, and with about 50 functions.
+- Unions, joins that give several rows for one, and functions of your own are missing. Use SQL for these.
+- `session.sancho(program)` runs a program in Python, `Session::Sancho` in C++, and an option of a statement in ADBC. The answer is a
+  query like any other. `session.check_sancho(program)` gives a mistake as data, with its place and the repair, before there are
+  any rows.
+- **It is experimental.** Words and rules can still change in any release (#1127, #1166, #1190, #1191, #1199, #1200, #1201).
+
+### New in SQL { #sql-070 }
+
+- **Time zones.** `ts AT TIME ZONE 'America/New_York'` gives the time in a place, and `timezone(zone, ts)` is the same.
+  `time_bucket(INTERVAL 1 DAY, ts, 'America/New_York')` counts by the days there, which have 23 or 25 hours twice a year. The rules
+  of all zones come with the package, so the answer does not depend on the computer (#1136, #1151).
+- **`time_bucket` takes the place where the buckets begin,** as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks that
+  begin on a Tuesday. An interval shifts the buckets, as in `time_bucket(INTERVAL 1 WEEK, d, INTERVAL '-1 day')` (#1172).
+- **More functions with `OVER`:** `median` and quantiles (#1170), and `arg_min`, `arg_max`, `corr`, `covar_pop`,
+  `covar_samp`, `regr_slope` and `regr_count` (#1143). The default of `lag` and `lead` can be a column, as in
+  `lag(x, 1, x)` (#1137, #1180).
+- **A number of days or months from a column:** `ordered + terms * INTERVAL 1 DAY`, `INTERVAL (n) MONTH` and `to_days(n)`. Whole
+  numbers only (#1177).
+- **Texts from a column** in `contains`, `starts_with`, `ends_with` and `replace` (#1145). `x IS UNKNOWN` (#1155).
+- **Parquet files whose texts are not marked as text,** as Hive and older versions of Spark wrote them:
+  `read_parquet('hits_*.parquet', binary_as_string => true)`, and the same option for `scan_parquet` in Python and C++ (#1132).
+
+### New in Python and C++ { #python-070 }
+
+- **Linux on ARM,** such as AWS Graviton or a Linux container on a Mac, has packages for Python 3.11 to 3.15 and a C++ SDK (#1160).
+- **Vectors,** such as embeddings, can be read from Arrow's `fixed_size_list` and Polars' `Array`. They come out as
+  ordinary lists, and [the guide shows](semantics.md#fixed-size-lists) how to get the size back (#1055).
+- **Distances in nanoseconds** for window frames, `asof_join`, `window_join`, `fill_gaps` and `ewm_mean`, as in
+  `range_between((-500, "nanosecond"), 0)` (#1138).
+- The new functions with `OVER` also work in `window()`. `window_join()` takes the median and quantiles.
+- **`asof_join` goes to disk** if its right input does not fit into memory and there is a spill directory (#1140).
+
+### Faster { #faster-070 }
+
+Whole suites over Parquet files take only a little less time than with 0.6.0. These are the seconds for all queries of a suite together,
+in later runs of one process, first with the package of 0.6.0 and then with that of 0.7.0:
+
+| | 8 threads | 64 threads |
+| --- | ---: | ---: |
+| TPC-H, scale factor 100 | 48.4 → 46.4 | 8.83 → 8.50 |
+| ClickBench | 20.3 → 19.9 | 5.12 → 4.97 |
+
+With 128 threads, ClickBench takes 3 % less time and TPC-H the same. With 192, ClickBench takes the same. We measured on a quiet dual
+64-core EPYC 7763, with both versions in turns. Do not compare the seconds with those of the [benchmarks page](benchmarks.md), which come
+from other scripts. The peak memory is the same.
+
+The larger gains are in particular cases. Their seconds and milliseconds come from our own builds, on the same machine if nothing else is
+said. Percentages also come from other machines.
+
+- **Tables in memory with many threads.** The threads no longer wait for each other to get the next rows. A `sum` over 100 million
+  rows takes 12 instead of 54 ms with 64 threads, and `count(*)` for each of a million numbers 29 instead of 62 ms. The threads
+  used to sleep meanwhile, so such queries take more CPU time now (#1090).
+- **`ORDER BY ... LIMIT`** computes the other columns only for the rows that stay, and all threads take part. Two sums over 20
+  million rows with 16 threads take 8 instead of 18 ms with `LIMIT 10`, and 32 instead of 144 ms with a limit of a million
+  (#1062, #1152).
+- **Conditions on days, months and years** are now looked up as a range of the column. `date_trunc('month', d) = DATE '2020-03-01'`
+  over 4 million rows takes 2 instead of 35 ms with one thread. A Parquet file can skip what lies outside (#1087).
+- **Parquet files with Zstd,** mostly on Macs: TPC-H takes 11 % less time on an M2, and 1 to 5 % less on other machines (#1118).
+- **`count(DISTINCT x)` for each of millions of groups** is up to 4 times as fast and needs a third of the memory (#1142).
+- **Medians and quantiles by group:** 215 → 128 ms for 1,024 groups of 8 million rows (#1106), and up to 43 % less memory
+  for millions of groups (#1119).
+- **Sums, averages, `min` and `max` by one whole number** with few different values take 12 to 50 % less time (#1084).
+- **Answers from the footers of Parquet files:** `count(*)` and `count(1)` alone (#1123), and `min` and `max` of a
+  converted column, such as `max(ts::DATE)` (#1158).
+- **On disk.** Groupings that go to disk with very little memory are 2 to 3.5 times as fast (#1061). A join of 100 million rows, of
+  which one half has a partner, takes 11 instead of 18 seconds with 64 threads and 1 GiB (#1063).
+- **`(SELECT ... ORDER BY ts DESC LIMIT 1)` for each row,** compared with `<=` only, keeps one row and not all pairs. With 10,000
+  rows in both tables it takes 0.75 instead of 5.9 seconds, and 6 MiB instead of 2.7 GiB (#1085).
+- **Columns that nobody reads** are left out also if they could fail, and with them their windows. A sum over a subquery with
+  an unread `rank()` over 2 million rows takes 0.6 instead of 43 ms with 4 threads, on a busy workstation (#1144).
+- **Joins with `IS NOT DISTINCT FROM`,** where a NULL matches a NULL, no longer test every pair of rows. With 20,000 rows in both
+  tables and one thread, they take 3 ms and not 4 seconds, on a busy workstation. The same goes for `MERGE`, `EXISTS` and `IN`
+  (#1181).
+- **`MERGE` over wide tables.** With 600 columns, five `UPDATE` clauses and an `INSERT`, it takes 0.15 instead of 6 seconds,
+  on a busy workstation (#1188).
+- **Groupings with many millions of groups** use all threads to the end. ClickBench query 15, with 18 million users, takes 226 instead
+  of 271 ms with 16 threads (#1164).
+- **A condition on a `LATERAL` subquery** that compares with `<` or `>` only is tested before the rows are paired. With 10,000 rows in
+  both tables and one thread, such a query takes 9 ms and not 2.8 seconds (#1082).
+- **Totals that several arms of a `UNION ALL` read** are computed once (#1139).
+- **Queries over a PyArrow table** ask only for the columns that they read. This matters most for wide tables (#1130).
+- **With a memory limit below 8 GiB** and up to 16 threads, ClickBench takes up to 9 % less time and a plain sort
+  13 to 24 % less (#1135).
+
+**What can disappoint:**
+
+- **With more than 64 threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
+  process for each query, takes 7.8 seconds with 64 threads, 14.3 with 128 and 15.9 with 192. 0.6.0 does the same. Later runs in a
+  process do not have this. `cpu_threads=64` avoids it (#1194). [0.7.1](#faster-071) repairs it.
+- **Two queries of ClickBench that group by the URL** take 5 to 10 % longer with 192 threads. With 128 or fewer they do not. [0.7.1](#faster-071) repairs
+  this, too.
+- **Small statements take a little longer with one thread.** Five of them take 436 instead of 417 µs together, and two thirds of the
+  difference is planning. With 8 threads the times vary too much to give a difference.
+- With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).
+- `count(DISTINCT x)` over a small table with many groups can take up to 15 ms longer (#1142).
+- **The packages are about a tenth larger:** 15.7 instead of 14.4 MB for Linux with x86-64, 10.6 instead of 9.6 MB for macOS, and 11.7
+  to 12.1 instead of 10.6 to 11.0 MB for Windows. The new one for Linux on ARM has 14.2 MB.
+
 ## 0.6.0
 
 <small>2026-12-28</small>
@@ -346,8 +663,8 @@ Also faster:
   worse plan than in 0.5.1.
 - **A join that goes to disk** gains much with up to 64 threads, but hardly anything with 128, so give it fewer (#1050).
 - **On a Mac,** files that are compressed with Zstd are read more slowly than they could be, as in 0.5.1, because of the compiler
-  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We plan to change
-  that in 0.6.1.
+  that builds the package. With a newer one, TPC-H at scale factor 100 takes about 9 % less time on an M5 Max. We changed
+  that in [0.7.0](#faster-070).
 
 **On a machine with two sockets, set [`cpu_threads`](python.md#runtimes-sessions-and-limits) yourself.** The default takes all
 hardware threads. In our measurements with TPC-H on a dual 64-core EPYC 7763, that was the slowest choice. Try one thread for

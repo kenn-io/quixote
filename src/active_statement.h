@@ -6,6 +6,7 @@
 
 #include "cancel_token.h"
 #include "quixote/bind_context.h"
+#include "place.h"
 #include "stack_guard.h"
 
 namespace quixote::detail {
@@ -25,6 +26,21 @@ class ActiveStatements {
   friend class ActiveStatement;
   std::mutex mutex_;
   ActiveStatement* first_ = nullptr;
+};
+
+// While it lives, a statement that this thread begins is cancelled together with `token`, which has to live as long. For a
+// caller that can cancel what it does here alone, and not all that the session does. It says nothing about the queries that
+// were planned meanwhile.
+class CancelledWith {
+ public:
+  // With null, nothing outside cancels it.
+  explicit CancelledWith(const CancelToken* token) noexcept;
+  ~CancelledWith();
+  CancelledWith(const CancelledWith&) = delete;
+  CancelledWith& operator=(const CancelledWith&) = delete;
+
+ private:
+  const CancelToken* const previous_;
 };
 
 // One SQL statement, on the stack of the thread that runs it. While it is planned, the host can be asked
@@ -61,6 +77,7 @@ class ActiveStatement {
   auto AskHost(F ask) const {
     Check();
     const Asking asking(this);
+    const TextScope none(nullptr);
     return WithCleanup([&] {
       auto answer = [&] {
         try { return ask(context_); }
@@ -78,6 +95,7 @@ class ActiveStatement {
   template <class F>
   static void OnItsOwn(F call) {
     const Asking asking(nullptr);
+    const CancelledWith alone(nullptr);
     call();
   }
   // Throws what the host has thrown when it was asked, if it did. The planner can try something else after an error,

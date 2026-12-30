@@ -284,6 +284,46 @@ SelectItemAst Item(ExprAst expr, std::string alias) {
 
 }  // namespace
 
+std::vector<std::pair<ExprAst, ExprAst>> KeysWithNulls(const ExprAst& a, const ColumnRef* column_a, const ExprAst& b, const ColumnRef* column_b) {
+  if (!column_a || !column_b || column_a->untyped_null || column_b->untyped_null) return {};
+  const Type &type_a = column_a->type, &type_b = column_b->type;
+  // The value that stands for NULL has to be the same one after a conversion to the type of both.
+  const auto number = [](const Type& type) { return type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128; };
+  if (!(type_a == type_b || (number(type_a) && number(type_b))) || !DecimalCommonFits(type_a, type_b) || !NullPlaceholder(type_a)) return {};
+  if (!column_a->nullable || !column_b->nullable) return {{a, b}};
+  const auto value = [](const ExprAst& column) {
+    auto out = Node(ExprKind::Call, column.pos, std::string(kNullAsValue));
+    out.extra = "key";  // The parser makes no call with this.
+    out.args = {column};
+    SetNesting(out);
+    return out;
+  };
+  const auto is_null = [](const ExprAst& column) {
+    auto out = Node(ExprKind::IsNull, column.pos);
+    out.args = {column};
+    SetNesting(out);
+    return out;
+  };
+  return {{value(a), value(b)}, {is_null(a), is_null(b)}};
+}
+
+std::vector<std::pair<ExprAst, ExprAst>> TakeKeysWithNulls(std::vector<ExprAst>& conditions, const FindColumn& left, const FindColumn& right) {
+  std::vector<std::pair<ExprAst, ExprAst>> keys;
+  std::erase_if(conditions, [&](const ExprAst& c) {
+    if (c.kind != ExprKind::Binary || c.text != "is_not_distinct_from") return false;
+    auto own = KeysWithNulls(c.args[0], left(c.args[0]), c.args[1], right(c.args[1]));
+    if (own.empty()) own = KeysWithNulls(c.args[1], left(c.args[1]), c.args[0], right(c.args[0]));
+    std::ranges::move(own, std::back_inserter(keys));
+    return !own.empty();
+  });
+  return keys;
+}
+
+BoundVal NullAsValue(BoundVal column) {
+  const auto type = column.type;
+  return {Coalesce({std::move(column.expr), *NullPlaceholder(type)}), type, false, nullptr};
+}
+
 void KeepOuterRows(Relation& rel) {
   if (!rel.added || !SameQuery(rel.query, rel.added->after)) rel.added = {rel.query, rel.query};
 }
@@ -317,6 +357,41 @@ Query LimitForDomain(PlannerState& st, const Query& query, const std::vector<std
     ranked = ranked.Filter(Col(rank).LessEqual(Lit(static_cast<int64_t>(offset + *limit))));
   }
   return ranked;
+}
+
+std::optional<Query> FirstForDomain(PlannerState& st, const Query& query, const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& columns, const std::vector<SortKey>& order) {
+  std::vector<Expr> groups, out, first;
+  for (const auto& key : keys) {
+    groups.push_back(Col(key));
+    out.push_back(Col(key));
+  }
+  try {
+    // First() takes the row that is first in the input if several are first in the order. So all columns have the same one.
+    // As one value, a row is compared once and not for each column, but it is put together for each pair. That was slower
+    // for two columns and one sort key, and up to four times faster for more.
+    if (order.empty() || columns.size() + order.size() <= 3) {
+      for (const auto& column : columns) {
+        // Without an order any row will do. Only here, as First() asks for one.
+        first.push_back((order.empty() ? detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, Col(column), {}, "first") : Col(column).First(order)).Alias(column));
+        out.push_back(Col(column));
+      }
+    } else {
+      const std::string row = st.FreshCol("__first");
+      std::vector<std::pair<std::string, Expr>> fields;
+      for (const auto& column : columns) {
+        const auto field = std::to_string(fields.size());  // a column can have no name, and a field needs one
+        fields.emplace_back(field, Col(column));
+        out.push_back(Col(row).StructField(field).Alias(column));
+      }
+      first.push_back(StructPack(std::move(fields)).First(order).Alias(row));
+    }
+    auto found = query.GroupBy(std::move(groups), std::move(first)).Select(std::move(out));
+    (void)found.schema();
+    return found;
+  } catch (const EngineError&) {  // A window takes more: an order by a list or by many keys, or a value of the deepest type.
+    return {};
+  }
 }
 
 Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, const OuterReads& reads) {
@@ -491,7 +566,7 @@ bool NamesOuter(const PlannerState& st, const QueryAst& query, const std::vector
 // Whether a derived table or an arm of a set operation reads the outer query: planned on its own, it fails because of
 // that. Its names alone do not tell. DuckDB takes some for an alias in the same query, and that is what planning does.
 bool PartReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& part, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({part->pos.line, part->pos.column})) return true;
+  if (st.reads.further_in.contains(part->pos.offset)) return true;
   if (!NamesOuter(st, *part, outer)) return false;
   auto& known = st.FactsOf(part).reads_outer;
   if (known) return *known;
@@ -791,7 +866,7 @@ bool PartsReadOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, co
 }
 
 bool ReadsOuter(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
-  if (st.reads.further_in.contains({query->pos.line, query->pos.column})) return true;
+  if (st.reads.further_in.contains(query->pos.offset)) return true;
   if (!NamesOuter(st, *query, outer)) return false;
   if (!std::holds_alternative<SelectAst>(query->body)) return PartsReadOuter(st, query, outer, false);
   auto& facts = st.FactsOf(query);
@@ -977,9 +1052,10 @@ bool AddNames(PlannerState& st, const TableRefAst& ref, std::vector<ColumnRef>& 
 }
 bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& out) {
   detail::CheckStack(query.nesting);
+  if (!query.ctes.empty()) return false;
   if (const auto* op = std::get_if<SetOpAst>(&query.body)) return !op->by_name && AddNames(st, *op->left, out);
   const auto* sel = std::get_if<SelectAst>(&query.body);
-  if (!sel || !query.ctes.empty() || ContainsUnnest(*sel, query.order_by)) return false;
+  if (!sel || ContainsUnnest(*sel, query.order_by)) return false;
   for (const auto& it : sel->items) {
     if (it.expr.kind == ExprKind::Star) {
       if (!it.exclude.empty() || !it.expr.qualifier.empty() || !sel->from || !AddNames(st, *sel->from, out)) return false;
@@ -1214,6 +1290,20 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
   return {joined.Select(std::move(clean)), std::move(columns)};
 }
 
+// Whether `test` holds for a condition in the ON of any join in `ref`. A name that means nothing here, or two columns, counts too.
+bool AnyOn(const TableRefAst& ref, const std::function<bool(const ExprAst&)>& test) {
+  detail::CheckStack();
+  if (ref.kind != TableRefKind::Join) return false;
+  if (ref.on) {
+    try {
+      if (std::ranges::any_of(Conjuncts(*ref.on), test)) return true;
+    } catch (const EngineError&) {
+      return true;
+    }
+  }
+  return AnyOn(*ref.left, test) || AnyOn(*ref.right, test);
+}
+
 }  // namespace
 
 bool HasLateral(const TableRefAst& ref) {
@@ -1242,8 +1332,8 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     }
   }
   const auto& lateral = FirstTable(*join.right);
-  // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
-  // is one is certain only once the names of both sides are known. If it was not, plan again.
+  // A condition on `left` alone removes rows before the subquery is planned for them, and one on the subquery alone can
+  // move into it. Whether it is one is certain only once the names of both sides are known. If it was not, plan again.
   bool unnest_may_push = true;
   bool& may_push = IsUnnest(lateral) ? unnest_may_push : st.FactsOf(lateral.subquery).push_conditions;
   for (;;) {
@@ -1255,36 +1345,92 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     });
     const auto left_names = left.columns;
     std::vector<ExprAst> above;
+    std::vector<LateralConditions::Moved> moved;
     std::optional<KeyedTable> table;
     std::shared_ptr<TableRefAst> right;
     if (!IsUnnest(lateral)) {
       const OuterScope scope(st, left_names, *lateral.subquery, true);
       Domains domains;
-      if (ReadsOuter(st, lateral.subquery, left_names)) table = PlanKeyedTable(st, lateral, left, domains, false);
-      else st.outer_scopes.back().only_from = true;
+      if (ReadsOuter(st, lateral.subquery, left_names)) {
+        TableRefAst inside = lateral;
+        if (push) {
+          auto [subquery, conditions] = MoveConditionsInto(st, lateral, left_names, [&](const std::vector<ColumnRef>& cols) {
+            auto all = join.on ? Conjuncts(*join.on) : std::vector<ExprAst>();
+            // As in ConditionsOn, a name that is ambiguous now can be the column of a table that comes later.
+            try {
+              if (type != JoinType::Left) std::ranges::move(where(cols), std::back_inserter(all));
+            } catch (const EngineError&) {
+            }
+            return all;
+          });
+          inside.subquery = std::move(subquery);
+          moved = std::move(conditions);
+        }
+        table = PlanKeyedTable(st, inside, left, domains, false);
+      } else {
+        st.outer_scopes.back().only_from = true;
+      }
       TableRefAst derived = lateral;
       derived.lateral = false;
       right = WithFirstTable(*join.right, PlannedTable(table ? table->rel : PlanFromClause(st, &derived), lateral.pos));
     }
+    // Whether `p` was tested in the subquery already, with the columns that its names mean in the join.
+    const auto tested = [&](const std::vector<ColumnRef>& columns, const ExprAst& p) {
+      const auto found = std::ranges::find_if(moved, [&](const auto& m) { return AstStructurallyEqual(p, m.condition); });
+      if (found == moved.end()) return false;
+      size_t next = 0;
+      bool same = true;
+      ForEachColumn(p, [&](const ExprAst& c) {
+        const auto* column = NamedColumn(columns, c);
+        same = same && column && column->physical == table->rel.columns[found->reads[next]].physical;
+        ++next;
+      });
+      if (same) moved.erase(found);
+      return same;
+    };
+    // The conditions that nobody has tested yet.
+    const auto untested = [&](const std::vector<ColumnRef>& columns) {
+      std::vector<ExprAst> rest;
+      if (join.on) for (const auto& p : Conjuncts(*join.on)) (void)tested(columns, p);
+      for (auto& p : where(columns)) {
+        if (tested(columns, p)) continue;
+        const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });
+        bool same = pushed != below.end();
+        ForEachColumn(p, [&](const ExprAst& c) {
+          const auto *a = NamedColumn(left_names, c), *b = NamedColumn(columns, c);
+          same = same && a && b && a->physical == b->physical;
+        });
+        if (same) below.erase(pushed);
+        else rest.push_back(std::move(p));
+      }
+      return rest;
+    };
     Relation out = [&] {
-      if (IsUnnest(lateral)) return PlanUnnestJoin(st, join, lateral, std::move(left), above);
-      if (table) return JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above);
+      if (IsUnnest(lateral) || table) {
+        Relation joined = table ? JoinKeyedTable(st, join, left, PlanFromClause(st, right.get()), *table, above)
+                                : PlanUnnestJoin(st, join, lateral, std::move(left), above);
+        std::ranges::move(untested(joined.columns), std::back_inserter(above));
+        return joined;
+      }
+      // The join is planned together with the conditions that cannot fail. One that can comes after it, so that it sees no
+      // more rows than before. If a condition in ON can fail, all of them do: each could change the order of the tables, and so
+      // the rows that ON sees. For the same reason, nothing around this join may take it apart after that.
+      bool fixed = st.inferred_params || JoinsCanFail(st, left), added = false;
       TableRefAst plain = join;
       plain.left = PlannedTable(std::move(left), join.pos);
       plain.right = std::move(right);
-      return PlanFromClause(st, &plain);
+      Relation joined = PlanFromWhere(st, plain, [&](const std::vector<ColumnRef>& columns) {
+        const auto can_fail = [&](const ExprAst& p) { return ContainsSubquery(p) || CanFail(st, p, columns); };
+        fixed = fixed || AnyOn(plain, can_fail);
+        std::vector<ExprAst> safe;
+        for (auto& p : untested(columns)) (fixed || can_fail(p) ? above : safe).push_back(std::move(p));
+        added = !safe.empty();
+        return safe;
+      }, true);
+      if (added) joined.inputs = nullptr;
+      return joined;
     }();
-    for (auto& p : where(out.columns)) {
-      const auto pushed = std::ranges::find_if(below, [&](const ExprAst& q) { return AstStructurallyEqual(p, q); });
-      bool same = pushed != below.end();
-      ForEachColumn(p, [&](const ExprAst& c) {
-        const auto *a = NamedColumn(left_names, c), *b = NamedColumn(out.columns, c);
-        same = same && a && b && a->physical == b->physical;
-      });
-      if (same) below.erase(pushed);
-      else above.push_back(std::move(p));
-    }
-    if (below.empty()) {
+    if (below.empty() && moved.empty()) {
       ApplyConjuncts(st, out, std::move(above));
       return out;
     }

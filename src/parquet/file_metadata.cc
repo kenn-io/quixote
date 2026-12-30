@@ -49,11 +49,11 @@ Codec ReadCodec(format::CompressionCodec::type codec) {
   }
 }
 
-// What a file says about a type that Quixote does not have, for an error.
+// What a file says about a type that Quixote does not have.
 std::string TypeInFile(const format::SchemaElement& field) {
   constexpr const char* physical[] = {"BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"};
   const auto type = static_cast<size_t>(field.type);
-  std::string text = "the type " + (type < std::size(physical) ? std::string(physical[type]) : std::to_string(type));
+  std::string text = type < std::size(physical) ? physical[type] : std::to_string(type);
   if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY) text += "(" + std::to_string(field.type_length) + ")";
   std::string annotation;
   if (field.__isset.logicalType) {
@@ -69,8 +69,9 @@ std::string TypeInFile(const format::SchemaElement& field) {
     annotation = name == format::_ConvertedType_VALUES_TO_NAMES.end() ? std::to_string(field.converted_type) : name->second;
   }
   if (!annotation.empty()) text += " with the annotation " + annotation;
-  return text + " is not supported";
+  return text;
 }
+[[noreturn]] void RefuseType(const format::SchemaElement& field) { Unsupported("the type " + TypeInFile(field) + " is not supported"); }
 
 // The unit of a TIME, or nothing for another type. Whether a time is in UTC has no place in an Arrow type, as in PyArrow.
 std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
@@ -89,7 +90,8 @@ std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
   return millis ? TimeUnit::Milli : micros ? TimeUnit::Micro : TimeUnit::Nano;
 }
 
-Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
+// With `binary_as_string`, bytes without an annotation are text. Old writers left it out.
+Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool binary_as_string) {
   const auto& logical = field.logicalType;
   const auto& set = logical.__isset;
   const bool flags[] = {set.STRING, set.MAP, set.LIST, set.ENUM, set.DECIMAL,
@@ -147,8 +149,8 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
   if (field.type == format::Type::FIXED_LEN_BYTE_ARRAY && !field.__isset.converted_type &&
       (field.__isset.logicalType ? set.UUID && field.type_length == int32_t{kUuidBytes} : field.type_length > 0)) {
     const bool uuid = field.__isset.logicalType;
-    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid};
-    return uuid ? Type(Type::Utf8) : Type::Binary();
+    encoding = {.bytes = 0, .big_endian = false, .fixed = static_cast<uint32_t>(field.type_length), .uuid = uuid, .unmarked = !uuid};
+    return uuid || binary_as_string ? Type(Type::Utf8) : Type::Binary();
   }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
   if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
@@ -160,8 +162,9 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     const auto is = [&](bool logical, format::ConvertedType::type converted) {
       return annotated && (!field.__isset.logicalType || logical) && (!field.__isset.converted_type || field.converted_type == converted);
     };
-    encoding = {0, false};
-    if (!annotated || is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
+    encoding = {.bytes = 0, .big_endian = false, .unmarked = !annotated};
+    if (!annotated) return binary_as_string ? Type(Type::Utf8) : Type::Binary();
+    if (is(set.BSON, format::ConvertedType::BSON)) return Type::Binary();
     if (is(set.STRING, format::ConvertedType::UTF8) || is(set.JSON, format::ConvertedType::JSON) ||
         is(set.ENUM, format::ConvertedType::ENUM)) return Type::Utf8;
   }
@@ -170,7 +173,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     return Type::Timestamp(TimeUnit::Micro);  // Nanoseconds would end in 2262, and many files have the year 9999.
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
-    Unsupported(TypeInFile(field));
+    RefuseType(field);
   if (!field.__isset.logicalType && !field.__isset.converted_type) {
     const bool wide = field.type == format::Type::INT64;
     encoding = {uint8_t(wide ? 8 : 4), false};
@@ -196,7 +199,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
                       (field.__isset.logicalType && set.DATE);
     if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
         (field.__isset.logicalType && !set.DATE))
-      Unsupported(TypeInFile(field));
+      RefuseType(field);
     encoding = {4, false};
     return Type::Date32;
   }
@@ -215,7 +218,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
     return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
-  Unsupported(TypeInFile(field));
+  RefuseType(field);
 }
 }
 
@@ -1158,13 +1161,13 @@ struct FieldIds {
 };
 
 Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector<ValueEncoding>& encodings,
-                   FieldIds& ids, bool repeated_element = false) {
+                   FieldIds& ids, bool binary_as_string, bool repeated_element = false) {
   const auto& f = node.field;
   const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
   const auto repeated = format::FieldRepetitionType::REPEATED;
   ids.Add(f, repeated_element);
   if (f.repetition_type == repeated && !repeated_element) {
-    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
+    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, binary_as_string, true);
     return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) : Type::List(std::move(item)), false};
   }
   const bool list = IsList(f), map = IsMap(f);
@@ -1176,14 +1179,14 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     if (map) {
       if (wrapper.children.size() != 2 || wrapper.children[0].field.repetition_type != format::FieldRepetitionType::REQUIRED ||
           wrapper.children[1].field.repetition_type == repeated) Invalid("invalid Parquet map entries");
-      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings, ids);
-      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings, ids);
+      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings, ids, binary_as_string);
+      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings, ids, binary_as_string);
       if (item_hint && item_hint->Child(0)) key.name = item_hint->Child(0)->name;
       if (item_hint && item_hint->Child(1)) value.name = item_hint->Child(1)->name;
       return {f.name, Type::Map(std::move(key), std::move(value), hint && hint->sorted), nullable};
     }
-    auto item = WrapsElement(node) ? ResolveField(wrapper.children[0], item_hint, encodings, ids)
-                        : ResolveField(wrapper, item_hint, encodings, ids, true);
+    auto item = WrapsElement(node) ? ResolveField(wrapper.children[0], item_hint, encodings, ids, binary_as_string)
+                                   : ResolveField(wrapper, item_hint, encodings, ids, binary_as_string, true);
     if (item_hint) item.name = item_hint->name;
     return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) :
                                                                Type::List(std::move(item)), nullable};
@@ -1191,13 +1194,13 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   if (!node.children.empty()) {
     std::vector<Field> fields;
     for (size_t i = 0; i < node.children.size(); ++i)
-      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings, ids));
+      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings, ids, binary_as_string));
     return {f.name, Type::Struct(std::move(fields)), nullable};
   }
   ValueEncoding encoding{};
-  auto type = ReadType(f, encoding);
+  auto type = ReadType(f, encoding, binary_as_string);
   encodings.push_back(encoding);
-  if (hint && type == Type::Utf8 && hint->kind == TypeId::kLargeUtf8) type = Type::LargeUtf8();
+  if (hint && type == Type::Utf8 && (hint->kind == TypeId::kLargeUtf8 || hint->kind == TypeId::kLargeBinary)) type = Type::LargeUtf8();
   if (hint && type == Type::Binary() && hint->kind == TypeId::kLargeBinary) type = Type::LargeBinary();
   return {f.name, type, nullable};
 }
@@ -1881,9 +1884,9 @@ bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
 // list and the keys and values of a map any name, and it has no metadata for the fields inside a column.
 class ColumnCheck {
  public:
-  // `encodings` are those of the leaves.
-  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids, std::vector<ValueEncoding>& encodings)
-      : want_ids_(column.field_ids), ids_(ids), encodings_(encodings) {}
+  // `encodings` are those of the leaves. With `binary_as_string`, a text of the table can be unmarked bytes in the file.
+  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids, std::vector<ValueEncoding>& encodings, bool binary_as_string)
+      : want_ids_(column.field_ids), ids_(ids), encodings_(encodings), binary_as_string_(binary_as_string) {}
   // The paths lead to the two fields. `next_` counts the fields depth first, as the lists of IDs do.
   void Compare(const Field& want, const Field& field, const std::string& path, const std::string& path_in_file) {
     CheckStack();
@@ -1899,7 +1902,8 @@ class ColumnCheck {
     const auto wants = FieldsInside(want.type), has = FieldsInside(field.type);
     const auto name = [](const Field* child) { return std::string_view(child->name); };
     if (wants.empty() && has.empty()) {
-      if (want.type != field.type && !IsWider(want.type, field.type, encodings_[leaf_]))
+      const bool text = binary_as_string_ && want.type.is_text() && encodings_[leaf_].unmarked;
+      if (want.type != field.type && !text && !IsWider(want.type, field.type, encodings_[leaf_]))
         fail("is " + want.type.ToString(), "is " + field.type.ToString());
       ++leaf_;
       return;
@@ -1915,12 +1919,14 @@ class ColumnCheck {
   const std::vector<int32_t>& want_ids_;
   const std::vector<int32_t>& ids_;
   std::vector<ValueEncoding>& encodings_;
+  bool binary_as_string_;
   size_t next_ = 0, leaf_ = 0;
 };
 
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
-    const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread) {
+    const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread,
+    bool binary_as_string) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -2040,19 +2046,21 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     Field field;
     try {
       field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
-                           encodings, ids);
+                           encodings, ids, binary_as_string && !table);
       if (table) {
         const auto& wanted = table->columns()[column];
-        ColumnCheck(wanted, ids.found, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+        ColumnCheck(wanted, ids.found, encodings, binary_as_string).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
         field.type = wanted.type;
       }
     } catch (const EngineError& error) {
       if (!table && error.code() == ErrorCode::NotImplemented) {
-        const auto& name = roots[index].field.name;
+        const auto& root = roots[index];
+        const auto& name = root.field.name;
         auto why = "cannot read the Parquet column '" + name + "': " + error.what();
         if (columns) throw EngineError(error.code(), why);
-        left_out.push_back({index, name, std::move(why), !roots[index].children.empty() && !IsList(roots[index].field) &&
-            !IsMap(roots[index].field) && roots[index].field.repetition_type != format::FieldRepetitionType::REPEATED});
+        const bool map = IsMap(root.field), list = IsList(root.field) || root.field.repetition_type == format::FieldRepetitionType::REPEATED;
+        const bool is_struct = !root.children.empty() && !list && !map;
+        left_out.push_back({index, name, list ? "list" : map ? "map" : is_struct ? "struct" : TypeInFile(root.field), std::move(why), is_struct});
         continue;
       }
       if (!plan->ids_by_name) throw;
@@ -2261,7 +2269,7 @@ Footer FooterReader::Read(const File& file) {
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
-                                        const TableColumns* table, std::span<const TableFile> table_files) {
+                                        const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
@@ -2283,7 +2291,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     FooterSchema schema;
     files.push_back(named(files.size(), [&] {
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table,
-                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get());
+                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get(), binary_as_string);
       return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
     }));
     GroupList groups;
@@ -2485,10 +2493,10 @@ void FooterColumns::Keep(size_t c) const {
 }
 
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
-                          const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
+                          const std::shared_ptr<MemoryLedger>& ledger, const Share& share, bool binary_as_string) {
   std::vector<Footer> footers;
   footers.push_back(FooterReader(1).Read(file));
   const TableFile named{file.path()};
-  return std::move(DecodeFooters(std::move(footers), columns, ledger, share, nullptr, {&named, 1}).front());
+  return std::move(DecodeFooters(std::move(footers), columns, ledger, share, nullptr, {&named, 1}, binary_as_string).front());
 }
 }  // namespace quixote::detail::parquet_scan

@@ -1,0 +1,9 @@
+input orders
+  customer : int
+  status : text
+
+table pairs: each group of orders
+    by status, customer
+
+table result: each group of pairs by status
+  customers = count(customer)

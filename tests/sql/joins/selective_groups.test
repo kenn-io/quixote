@@ -80,9 +80,9 @@ CREATE TABLE typed (site BIGINT, value VARCHAR)
 statement ok
 INSERT INTO typed VALUES (1, '4'), (1, '5'), (1, '3'), (2, 'bad')
 
-# A sum that nobody reads, and an error in a group that HAVING removes. DuckDB does not compute it.
-skipif duckdb
-statement error Invalid
+# A sum that nobody reads, and an error in a group that HAVING removes.
+query
 SELECT id FROM sites JOIN (SELECT site, sum(value::INTEGER) AS unused FROM typed GROUP BY site HAVING count(*) >= 3) AS totals ON id = site
 ----
-invalid cast
+id int64
+1

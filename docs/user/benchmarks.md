@@ -10,6 +10,9 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-28T18:30:00Z" }
 We time Quixote and other engines on the 22 queries of TPC-H and the 43 queries of ClickBench. All of them read the same Parquet files from
 memory, and we check every answer. The charts show warm sessions, where each query has run once before.
 
+All times of Quixote on this page are those of 0.6.0. We have not measured later releases for it yet. Over the V1 files, 0.7.0 takes
+[only a little less time](changelog.md#faster-070). What [0.7.1](changelog.md#faster-071) makes faster are mostly tables in memory and the first queries of a program.
+
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-dark.svg#only-dark)
 

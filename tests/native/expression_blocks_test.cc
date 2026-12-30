@@ -4,6 +4,8 @@
 // to fail is dropped by a filter, stands under a null, and is taken alone. The same program is built a second time with
 // QUIXOTE_ROWS_FROM_PARQUET, where a file is between the rows and the query. Then decimals come in 4 or 8 bytes.
 #include "block_rows.h"
+#include "expression.h"
+#include "time_zone.h"
 
 namespace blocks {
 namespace {
@@ -411,6 +413,14 @@ int64_t InNepal(int64_t second, bool local) {
   return second < kFirst + (local ? kIndian : 0) ? kMean : second < kSecond + (local ? kNow : 0) ? kIndian : kNow;
 }
 
+// The first instant in Nepal whose local time is not earlier than `ticks`, or the first one from which on none is. In 1920
+// the clocks went back by eleven minutes, and in 1986 forward by a quarter of an hour.
+int64_t InstantInNepal(int64_t ticks, int64_t second, bool first) {
+  const int64_t mean = 20476 * second, indian = 19800 * second, now = 20700 * second, back = -1577943676 * second, forward = 504901800 * second;
+  if (first) return ticks < back + mean ? ticks - mean : ticks < forward + indian ? ticks - indian : std::max(forward, ticks - now);
+  return ticks <= back + indian ? ticks - mean : ticks <= forward + now ? std::min(forward, ticks - indian) : ticks - now;
+}
+
 void Dates() {
   constexpr size_t count = 1300;
   constexpr int64_t kDay = 86400;
@@ -419,7 +429,7 @@ void Dates() {
   // rows has blocks with a few dates of other centuries.
   const std::vector<int64_t> edges{DayOf(1900, 1, 1), DayOf(2099, 12, 31), DayOf(1900, 2, 28), DayOf(1900, 3, 1), DayOf(2000, 2, 29),
                                    DayOf(2000, 12, 31), DayOf(2004, 12, 31), DayOf(2021, 1, 3), DayOf(2024, 1, 31), 0, -1,
-                                   DayOf(1999, 12, 31)};
+                                   DayOf(1999, 12, 31), DayOf(1986, 1, 1), DayOf(1919, 12, 31), DayOf(1986, 1, 1), DayOf(1920, 1, 1)};
   const std::vector<int64_t> outside{DayOf(1899, 12, 31), DayOf(2100, 1, 1), DayOf(2100, 2, 28), DayOf(2100, 12, 31), DayOf(2101, 1, 1),
                                      DayOf(1700, 3, 1), DayOf(2250, 6, 30)};
   struct Kind {
@@ -506,6 +516,11 @@ void Dates() {
           const auto t = rows.At(column, r);
           const auto second = date ? 1'000'000 : width / kDay, ticks = static_cast<int64_t>(t.number) * (date ? kDay * second / width : 1);
           return t.kind ? N(ticks + (local ? -second : second) * InNepal(Floor(ticks, second), local)) : null;
+        }});
+      for (const auto rule : {quixote::detail::InstantRule::First, quixote::detail::InstantRule::Over})
+        if (!type.is_date()) cases.push_back({quixote::detail::ExprAccess::InstantOf(x, "Asia/Kathmandu", rule), [=, &rows, width = width](size_t r) {
+          const auto t = rows.At(column, r);
+          return t.kind ? N(InstantInNepal(static_cast<int64_t>(t.number), width / kDay, rule == quixote::detail::InstantRule::First)) : null;
         }});
       for (const auto& [unit, length] : seconds) {
         // The time of day makes a timestamp of a date.
@@ -654,6 +669,69 @@ void Ranges() {
       for (const std::string high : {"high0", "high1", "high2", "high3", "high4", "high5"})
         cases.push_back(Between(rows[x], rows[low], rows[high]));
   rows.Check(cases);
+}
+
+// A time is stored as a number of ticks since 1970. As a BIGINT and in another zone it is the same number, and in another unit
+// a larger or a smaller one, which may not fit. The rule for a row is the conversion of a single number, which the loop for
+// single rows uses.
+void Moments() {
+  std::mt19937_64 random(8);
+  // The ends of the type, and those of what fits in a finer unit.
+  std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, -300, -1, 0, 1, 299, INT64_MAX - 1, INT64_MAX};
+  for (const int64_t factor : {1000LL, 1'000'000LL, 1'000'000'000LL, 86400LL, 86'400'000'000'000LL})
+    for (const int64_t beyond : {0, 1}) edges.push_back(INT64_MAX / factor + beyond), edges.push_back(INT64_MIN / factor - beyond);
+  std::vector<Type> types{Type::Int64, Type::Date32};
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+    types.push_back(Type::Timestamp(unit));
+  types.push_back(Type::Timestamp(TimeUnit::Nano, "America/New_York"));
+  // None, one, and the numbers of rows around the end of a block.
+  for (const size_t count : {0, 1, 255, 256, 257, 1300})
+    for (const auto& type : types) {
+      const bool moment = type.id() == TypeId::Timestamp, date = type == Type::Date32;
+      // Our files take no seconds that large, and no zone but UTC.
+      if (kFromParquet && (!count || (moment && (type.unit() == TimeUnit::Second || !type.timezone().empty())))) continue;
+      Rows rows(count);
+      const auto of_type = [&](Int128 number) { return N(date ? Int128(static_cast<int32_t>(number)) : number); };
+      // First numbers of all sizes, then blocks in which each fits every unit, but for a single one.
+      rows.Add("x", type, [&](size_t r) {
+        if (r < 600) return of_type(r % 2 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random())));
+        return N(r == 1000 ? Int128(INT32_MAX) * (date ? 1 : INT32_MAX) : Int128(static_cast<int64_t>(random() % 200'000) - 100'000));
+      });
+      rows.Add("y", type, [&](size_t r) { return of_type(edges[r / 20 % edges.size()]); });
+      // Under each null lies a number that does not fit.
+      const Int128 most = date ? Int128(INT32_MAX) : Int128(INT64_MAX);
+      rows.Add("under", type, [&](size_t r) { return N(r % 5 != 3 ? static_cast<Int128>(r) : r % 2 ? most : -most); });
+      rows.Hide("n", "x", [](size_t r) { return r % 5 == 3; });
+      rows.Hide("m", "under", [](size_t r) { return r % 5 == 3; });
+      std::vector<Case> cases;
+      for (const auto& to : types) {
+        if (to == type || (type == Type::Int64 && to == Type::Date32) || (date && to == Type::Int64)) continue;  // The last two are no casts.
+        const bool same = type == Type::Int64 || to == Type::Int64 || (moment && to != Type::Date32 && type.unit() == to.unit());
+        for (const std::string column : {"x", "n", "m"}) {
+          const Rule value = [=, &rows](size_t r) {
+            const auto from = rows.At(column, r);
+            Int128 number = 0;
+            if (!from.kind) return null;
+            const bool fits = detail::ConvertNumeric(from.number, type, to, number);
+            if (same && (!fits || number != from.number)) throw std::runtime_error("a conversion that keeps the number has changed it");
+            return fits ? N(number) : fails;
+          };
+          cases.push_back({Col(column).Cast(to), value, same || column == "m" ? "" : "cast overflow"});
+          cases.push_back({Col(column).TryCast(to), [value](size_t r) { return NullIfFails(value(r)); }});
+        }
+      }
+      // What a length of time taken from a moment is made of, and the time between two moments.
+      const auto ticks = [](const char* column) { return Col(column).Cast(Type::Int64); };
+      const auto minus = [&](const char* column, const std::function<Int128(size_t)>& by) {
+        return [&rows, column, by](size_t r) { const auto v = rows.At(column, r); return v.kind ? Range(Type::Int64).Fits(v.number - by(r)) : null; };
+      };
+      const auto other = [&](size_t r) { return rows.At("y", r).number; };
+      if (!date) for (const char* column : {"x", "n"}) {
+        cases.push_back({ticks(column).Subtract(Lit(int64_t{300})).Cast(type), minus(column, [](size_t) { return 300; }), "integer overflow: a result of -"});
+        cases.push_back({ticks(column).Subtract(ticks("y")), minus(column, other), "integer overflow: a result of -"});
+      }
+      rows.Check(cases);
+    }
 }
 
 // Days between dates, and dates plus days.
@@ -1096,19 +1174,26 @@ void LongLists() {
 }  // namespace
 }  // namespace blocks
 
-// With the name of a part, only this one runs.
+// Without a name all parts run, and otherwise the one with this name or those of this group. Each group is a test of its own, so
+// that none takes long with a sanitizer. CMakeLists.txt has their names.
 int main(int argc, char** argv) {
   using namespace blocks;
-  const std::pair<const char*, void (*)()> parts[]{
-      {"Integers", Integers}, {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
-      {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
-      {"LongLists", LongLists}};
+  const struct { std::string_view group, name; void (*test)(); } parts[]{
+      {"integers", "Integers", Integers}, {"times", "Moments", Moments}, {"times", "Dates", Dates}, {"times", "DaysBetween", DaysBetween},
+      {"numbers", "Choices", Choices}, {"numbers", "Bounds", Bounds}, {"numbers", "Numbers", Numbers}, {"numbers", "Ranges", Ranges},
+      {"numbers", "Totals", Totals}, {"others", "Reals", Reals}, {"others", "Conversions", Conversions}, {"others", "Texts", Texts},
+      {"others", "LongLists", LongLists}};
+  const std::string_view wanted = argc > 1 ? argv[1] : "";
   int failed = 0;
-  for (const auto& [name, test] : parts) {
-    if (argc > 1 ? std::string_view(argv[1]) != name : kFromParquet && test == LongLists) continue;
+  bool found = false;
+  for (const auto& [group, name, test] : parts) {
+    if (!wanted.empty() && wanted != name && wanted != group) continue;
+    found = true;
+    if (kFromParquet && test == LongLists) continue;
     try { test(); }
     catch (const std::exception& error) { ++failed, std::cerr << name << ": " << error.what() << '\n'; }
   }
+  if (!found) ++failed, std::cerr << "there is no part or group " << wanted << '\n';
   if (!failed) std::cout << "expression block tests passed\n";
   return failed != 0;
 }

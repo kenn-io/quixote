@@ -44,6 +44,7 @@ build/dev/sqltest tests/sql                       # all files
 build/dev/sqltest tests/sql/joins/using.test:3    # the test on line 3, after all statements before it
 build/dev/sqltest --stress tests/sql              # all, with small parts
 build/dev/sqltest --little-memory tests/sql       # all, with small limits on memory
+build/dev/sqltest --stress --little-memory tests/sql  # all, with both
 ```
 
 Tables in tests are small, and small tables run in one piece on one thread. So the same files run under other conditions, too.
@@ -51,13 +52,17 @@ A query has to give the same answer under all of them, and a file needs nothing 
 
 | Condition | What it does | Runs as |
 |---|---|---|
-| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
+| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. The planner looks at rows of even the smallest tables. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
 | `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. The template `shapes_on_disk.py` has queries that write to disk and still have an answer. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
 | Arrow layouts | Reads each table from Arrow batches of 0 to 500 rows: from values that begin later in their buffers and at odd addresses, from types with 64-bit offsets, and from texts in a dictionary that has a NULL. | `check_sql_tests.py quixote-arrow` in CI |
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
 AddressSanitizer is fine.
+
+**Run both together** for code in which several threads go to disk. Neither does that alone: with `--little-memory` a small table
+has only one thread, and with `--stress` a query has 1 GiB, because the engine does some things on several threads only if they
+have much memory. In CTest this is `sql_stress_memory/NAME`.
 
 If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 

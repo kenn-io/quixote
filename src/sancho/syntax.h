@@ -12,11 +12,22 @@
 #include <vector>
 
 #include "quixote/error.h"
+#include "quixote/runtime.h"
 
 namespace quixote::sancho {
-// Counted from 1, the column in characters.
+// Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
 struct Place {
-  std::size_t line = 1, column = 1;
+  std::size_t line = 1, column = 1, length = 0;
+};
+
+// What Refuse() throws.
+class Mistake final : public EngineError {
+ public:
+  explicit Mistake(SanchoMistake what);
+  const SanchoMistake& parts() const { return *parts_; }
+
+ private:
+  std::shared_ptr<const SanchoMistake> parts_;  // Shared, as the text of every error is.
 };
 
 // What is wrong, where, and what to write instead.
@@ -30,18 +41,50 @@ std::string Message(Place place, const std::string& message, const std::string& 
 using Places = std::map<std::string, std::size_t, std::less<>>;
 
 struct Node;
-using NodePtr = std::unique_ptr<const Node>;
+using NodePtr = std::unique_ptr<Node>;
+
+// One way to read an `otherwise` that lacks brackets. It makes sense if one of `parts` can be missing.
+struct Reading {
+  std::vector<const Node*> parts;
+  std::string text;
+};
+
+// The rows of the table itself that an aggregate goes along.
+struct Along {
+  enum class Way : uint8_t { Last, LastUpTo, Next, History, Within };
+  Way way;
+  Place place;
+  NodePtr size;  // Of Last and Next: a number of rows, or a length of time.
+  bool rows;     // Whether `size` counts rows.
+  std::vector<NodePtr> peers;  // Of Within: what the rows have in common. Nothing for `all`.
+};
 
 // The part of a program that is one value, or one row.
 struct Node {
   enum class Kind : uint8_t {
     Int, Decimal, Float, Text, Bool,  // `text` is the value, for a Text without its quotes.
+    Duration,    // `text` is the number of nanoseconds.
+    Period,      // `text` is a number of months and one of days, such as "3 0". One of them is 0.
+    Date,        // `text` is the number of days since 1970.
+    Instant,     // `text` is the number of nanoseconds since 1970.
+    TimeOfDay,   // `text` is the number of nanoseconds since midnight.
     Name,        // `text`
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
     Arithmetic,  // `text` is the operator between parts[0] and parts[1].
-    Call,        // `text` is the function, and the parts are its arguments.
-    Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
+    Missing,
+    Compare,     // `text` is the operator between parts[0] and parts[1].
+    Same,        // parts[0] `same as` parts[1]
+    Like,        // parts[0] `like` parts[1]
+    In,          // parts[0] `in` the others
+    Between,     // parts[0] and its bounds. `lower` and `upper` are their words, and an empty one has no part.
+    IsMissing, IsPresent, Not,  // of parts[0]
+    And, Or,     // of parts[0] and parts[1]
+    If,          // parts[0] is the condition, then come both values.
+    Otherwise,   // parts[0], or parts[1] if that is missing.
+    Call,        // `text` is the function, and the parts are its arguments. Without any, an `along` is about its rows themselves.
+    Rows,        // The rows of the table `text` whose series are the parts, if there are any, within a cut, for which `condition` is true.
+    ByKey,       // The row of the table `text` whose key are the parts, if it is within the cut.
   };
   Kind kind;
   Place place;
@@ -49,8 +92,19 @@ struct Node {
   std::vector<NodePtr> parts = {};
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
+  NodePtr lower = {}, known = {};  // Of Rows and ByKey: the other bounds of a cut.
+  bool from = false;               // Whether `lower` itself belongs to it.
+  bool at = false;                 // `upper` is the only time that belongs to it.
+  std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
+  std::unique_ptr<Along> along = {};  // Of a Call, or null.
+  NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
+  std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
+  std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;
+  // For messages about brackets: the places of its first token, with its bracket, and of its operator in the line.
+  std::size_t first = 0, sign = 0;
+  bool bracketed = false;
 };
 
 enum class Role : uint8_t { Key, Series, Time };
@@ -59,6 +113,9 @@ struct TypeName {
   std::string name;
   Place place;
   bool optional = false;
+  int precision = 0, scale = 0;  // Of a decimal.
+  std::string zone = {};         // Of a date, or empty.
+  Place zone_place = {};
 };
 
 struct InputColumn {
@@ -79,17 +136,29 @@ struct Input {
   Place place;
   std::vector<InputColumn> columns = {};
   Places places = {};  // Of the columns.
+  NodePtr known = {};  // When a row is known, such as `ts + 2 h`.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
 };
 
 struct Line {
-  enum class Kind : uint8_t { Let, Equation, Keep };
+  // Those behind Where stand at the end, in this order.
+  enum class Kind : uint8_t { Let, Equation, Keep, Where, Having, Sort, First, Only };
   Kind kind;
   Place place;
   std::string name = {};
-  NodePtr value = {};  // Not for Keep.
+  NodePtr value = {};  // Not for Keep, Sort and Only. For First it is the number of rows.
   bool all = false;    // For Keep: all but `names`, and not just these.
-  std::vector<std::pair<std::string, Place>> names = {};
+  std::vector<std::pair<std::string, Place>> names = {};  // For First those behind `for each`.
+  std::vector<std::pair<NodePtr, bool>> keys = {};        // For Sort: what puts the rows in order, and whether it goes down.
+  bool hindsight = false;
+};
+
+// Such as `sym`, or `time start = floor(ts, 5 min)`.
+struct GroupKey {
+  std::string name;
+  Place place;
+  bool time = false;   // Whether the program says that this one is the time of the groups.
+  NodePtr value = {};  // Null for a column of the source.
 };
 
 struct Table {
@@ -99,11 +168,22 @@ struct Table {
   Kind kind = Kind::Rows;
   std::string source = {};
   Place source_place = {};
-  std::vector<std::pair<std::string, Place>> keys = {};  // For Groups.
+  std::vector<GroupKey> keys = {};  // For Groups.
+  NodePtr where = {};  // At the end of the header.
+  bool hindsight = false;
   std::vector<Line> lines = {};
 };
 
+// A name for a value in the whole program below it: a `let` in the first column, or a parameter, which has a type.
+struct Constant {
+  std::string name;
+  Place place;
+  std::optional<TypeName> type = {};
+  NodePtr value = {};  // Of a parameter its default, or none.
+};
+
 struct Program {
+  std::vector<Constant> constants;
   std::vector<Input> inputs;
   std::vector<Table> tables;
 };

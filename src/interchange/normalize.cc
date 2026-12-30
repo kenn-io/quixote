@@ -28,12 +28,12 @@ using foreign::Malformed;
 using foreign::Source;
 
 // Live schema, format and children all the way down, before anything traverses them.
-void CheckSchemaTree(const ArrowSchema* schema, int depth) {
+void CheckLevel(const ArrowSchema* schema, int depth) {
   if (!schema || !schema->release || !schema->format) Malformed("released or missing schema");
   if (depth > 64) Malformed("schema nesting exceeds 64 levels");
   if (schema->n_children < 0 || (schema->n_children > 0 && !schema->children)) Malformed("invalid schema children");
-  for (int64_t i = 0; i < schema->n_children; ++i) CheckSchemaTree(schema->children[i], depth + 1);
-  if (schema->dictionary) CheckSchemaTree(schema->dictionary, depth + 1);
+  for (int64_t i = 0; i < schema->n_children; ++i) CheckLevel(schema->children[i], depth + 1);
+  if (schema->dictionary) CheckLevel(schema->dictionary, depth + 1);
 }
 
 bool HasExtension(const ArrowSchema* schema) {
@@ -83,11 +83,9 @@ void CheckCode(ArrowErrorCode code, const char* what) {
 // Writes `field` with the converted format into `out`, keeping its name, nullability and metadata.
 void ConvertField(const ArrowSchema* field, const std::string& format, ArrowSchema* out,
                   bool preserve_non_null = false) {
-  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary)))
-    throw EngineError(ErrorCode::NotImplemented, "extension types are unsupported");
+  if (HasExtension(field) || (field->dictionary && HasExtension(field->dictionary))) RefuseType(field);
   if (const auto* values = field->dictionary) {
-    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n")
-      throw EngineError(ErrorCode::NotImplemented, "nested, null or dictionary-encoded dictionary values are unsupported");
+    if (values->n_children != 0 || values->dictionary || std::string_view(values->format) == "n") RefuseType(field);
   }
   ArrowSchemaInit(out);
   try {
@@ -447,10 +445,32 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
                           Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
                           ArrowArray* root_out, const Records* outer = nullptr);
 
+// Whether `width` bits for each row, and for one more, can be counted with 64 bits. The import rejects an array for which
+// that is not so, and nothing may be read from it before.
+bool RowsFit(const ArrowArray& array, int64_t width) {
+  return array.length >= 0 && array.offset >= 0 && array.length <= std::numeric_limits<int64_t>::max() - array.offset &&
+         array.offset + array.length < (std::numeric_limits<int64_t>::max() - 7) / width;
+}
+
+// The import takes the last offset of a text for the end of its values. That of a slice may only be believed if it is not
+// beyond that of the whole array.
+void CheckTextEnd(const ArrowSchema* schema, const ArrowArray& array, int64_t end) {
+  const std::string_view format = schema->format;
+  const bool large = format == "U" || format == "Z";
+  if (schema->dictionary || !(large || format == "u" || format == "z") || end == array.length) return;
+  if (array.n_buffers != 3 || !array.buffers || !array.buffers[1]) return;
+  if (!RowsFit(array, large ? 64 : 32)) Malformed("array extent overflows");
+  const auto at = [&](int64_t row) -> int64_t {
+    return large ? Load<int64_t>(array.buffers[1], array.offset + row) : Load<int32_t>(array.buffers[1], array.offset + row);
+  };
+  if (at(end) > at(array.length)) Malformed("text offsets exceed the end of their array");
+}
+
 // Normalizes `length` values of the caller's array from `first`, and no others. They must exist.
 ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normalized, ArrowArray* source, int64_t first,
                            int64_t length, Wrapper& wrapper, NormalizeLimits& remaining, uint64_t& total_converted,
                            const Records* outer) {
+  if (length) CheckTextEnd(schema, *source, first + length);
   ArrowArray& slice = wrapper.shallow.emplace_back(*source);
   slice.release = NoRelease;
   slice.offset += first;
@@ -467,13 +487,6 @@ ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normali
 const void* SliceValidity(const ArrowArray& array) {
   const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
   return validity ? validity + array.offset / 8 : nullptr;
-}
-
-// Whether `width` bits for each row, and for one more, can be counted with 64 bits. The import rejects an array for which
-// that is not so, and nothing may be read from it before.
-bool RowsFit(const ArrowArray& array, int64_t width) {
-  return array.length >= 0 && array.offset >= 0 && array.length <= std::numeric_limits<int64_t>::max() - array.offset &&
-         array.offset + array.length < (std::numeric_limits<int64_t>::max() - 7) / width;
 }
 
 // The same for a column, and for the columns whose rows depend on those of a record or a fixed-size list. Those two have
@@ -633,7 +646,7 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
     wrapper.converted_sources.push_back(array);
     return &built;
   }
-  if (!NodeNeedsNormalize(schema)) {
+  if (!NodeNeedsNormalize(schema) && !(remaining.cut && schema->n_children)) {
     if (root_out) {
       *root_out = *array;
       return root_out;
@@ -686,14 +699,16 @@ ArrowArray* NormalizeNode(const ArrowSchema* schema, const ArrowSchema* normaliz
 
 }  // namespace
 
+void CheckSchemaTree(const ArrowSchema* schema) { CheckLevel(schema, 0); }
+
 bool NeedsNormalize(const ArrowSchema* schema) {
   if (!schema) return false;
-  CheckSchemaTree(schema, 0);
+  CheckSchemaTree(schema);
   return NodeNeedsNormalize(schema);
 }
 
 void NormalizeSchema(const ArrowSchema* schema, ArrowSchema* out) {
-  CheckSchemaTree(schema, 0);
+  CheckSchemaTree(schema);
   Owned<ArrowSchema> copy;
   ArrowError error{};
   Check(ArrowSchemaDeepCopy(schema, &copy.value), error);

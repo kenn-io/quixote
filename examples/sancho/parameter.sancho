@@ -1,0 +1,19 @@
+parameter minutes : int = 5
+let back = minutes * 1 min
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+
+table result: each row of trades
+  let quote = last(quotes of sym from ts - back through ts)
+  keep price
+  bid    = quote.bid
+  volume = sum(last back of size)

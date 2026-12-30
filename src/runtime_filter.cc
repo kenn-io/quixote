@@ -36,9 +36,12 @@ RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_byt
   // Fold up to four segments of the estimated range onto one map. A scan
   // over ordered keys can walk a larger map with sequential word accesses.
   const auto span = sample.empty() ? distance : uint64_t(sample.back()) - uint64_t(sample.front());
-  const auto folded_words = std::bit_ceil(span / 256 + 1);
+  auto folded_words = std::bit_ceil(span / 256 + 1);
   const auto folded_cap = sample.empty() ? std::min<size_t>(cap, 1 << 17) : cap;
   folded_ = !dense_ && folded_words <= std::min(folded_cap, rows);
+  // What a sample is for writes the rows that pass to disk. So it takes all the room that keeps the segments apart.
+  if (folded_ && !sample.empty())
+    while (folded_words <= span / 64 && 2 * folded_words <= folded_cap) folded_words *= 2;
   if (folded_) {
     AllocateWords(size_t(folded_words), defer_zero);
     if (!sample.empty()) fold_shift_ = std::countr_zero(folded_words) + 6;

@@ -1,0 +1,8 @@
+sym   ts                   change  rose   cents
+text  instant              float   bool   float
+AAPL  2026-03-02 14:30:10  0.0     false  0.0
+AAPL  2026-03-02 14:31:40  0.0     false  0.0
+AAPL  2026-03-02 14:35:20  1.0     true   100.0
+AAPL  2026-03-02 14:36:10  -0.5    false  -50.0
+MSFT  2026-03-02 14:30:15  0.0     false  0.0
+MSFT  2026-03-02 14:35:30  0.5     true   50.0
