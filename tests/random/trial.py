@@ -50,6 +50,9 @@ class Trial:
             parser.add_argument("--part", choices=parts, help="only this one, and otherwise all in turns")
         more(parser)
         self.arguments = parser.parse_args()
+        # A turn also depends on the other options, so a report names those that were given.
+        given = {name: value for name, value in vars(self.arguments).items() if name not in ("seconds", "turn") and (name == "seed" or value != parser.get_default(name))}
+        self.again = " ".join(["python", sys.argv[0], *(f"--{name.replace('_', '-')} {value}" for name, value in given.items())])
         self.parts = [self.arguments.part] if parts and self.arguments.part else list(parts)
         self.counts: Counter[str] = Counter()
         self.reports = 0
@@ -68,7 +71,7 @@ class Trial:
     def report(self, what: str, statement: str, how: str, expected: object, got: object) -> None:
         self.reports += 1
         print(f"{what}\n  {statement}\n  {how}\n  expected {str(expected)[:300]}\n  got      {str(got)[:300]}\n"
-              f"  again: {sys.argv[0]} --seed {self.arguments.seed} --turn {self.turn}", flush=True)
+              f"  again: {self.again} --turn {self.turn}", flush=True)
 
     def run(self, statement: str, tables: dict[str, Any], source: str, threads: int, limit: str | None = None, spill: bool = False) -> pa.Table | None:
         """The answer, or None if there was not enough memory for it, which only a limit allows. `source` says how the tables come to the engine."""
