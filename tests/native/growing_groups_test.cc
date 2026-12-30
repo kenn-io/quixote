@@ -317,6 +317,16 @@ void PartsThatGoToDiskAreNotHeld() {
   PartitionedGroupingActivationGroups() = 0;
 }
 
+// Threads that find a partition busy group its rows in a table of their own, which cannot put any back.
+void ThreadsWithTablesOfTheirOwn() {
+  PartitionHooks().queue_bytes = 1;  // So a queue is always too long.
+  PartitionedGroupingActivationGroups() = 1024;
+  Rows rows(8, true);
+  for (uint64_t limit = 12 << 20; limit < 40 << 20; limit += limit / 5) rows.Written("u", limit);
+  PartitionedGroupingActivationGroups() = 0;
+  PartitionHooks().queue_bytes = 0;
+}
+
 // The same where the first rows promise too much.
 void LaterRowsTakeMore(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
@@ -342,6 +352,7 @@ int main() {
     RUN(PartsThatGoToDiskAreNotHeld());
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
+    RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));
   } catch (const std::exception& e) {
