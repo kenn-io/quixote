@@ -91,10 +91,20 @@ def make_comparisons(turn: Turn) -> list[Comparison]:
         [("u.at", until, "t.at"), ("u.at", since, "t.low")],
         [("u.at", until, "t.at")],
         [("t.at", since, "u.low")],
+        [("u.at", ">=", "t.low"), ("u.at", "<=", "t.high")],
+        [("u.at", ">=", "t.low"), ("u.at", "<=", "u.high")],  # Only one of the two compares the tables.
     ])
     if turn.chance(0.4):
         comparisons = [(right, TURNED[operator], left) for left, operator, right in comparisons]
     return comparisons
+
+
+def as_text(turn: Turn, comparisons: list[Comparison]) -> list[str]:
+    if len(comparisons) == 2 and turn.chance(0.5):
+        (value, since, begin), (other, until, end) = comparisons
+        if value == other and (since, until) == (">=", "<="):
+            return [f"{value} BETWEEN {begin} AND {end}"]
+    return [" ".join(comparison) for comparison in comparisons]
 
 
 def pairs(t: Side, u: Side, on: list[str], comparisons: list[Comparison], further: Comparison | None, product: bool) -> tuple[np.ndarray, np.ndarray] | None:
@@ -177,9 +187,9 @@ def difference(answer: pa.Table, expected: dict[str, np.ndarray]) -> tuple[objec
     return None
 
 
-def try_statement(trial: Trial, turn: Turn, statement: str, tables: dict[str, pa.Table], expected: dict[str, np.ndarray] | None, how: str) -> None:
+def try_statement(trial: Trial, turn: Turn, statement: str, tables: dict[str, pa.Table], expected: dict[str, np.ndarray] | None, how: str, little: bool = True) -> None:
     source, threads = turn.pick(["registered", "registered", "tables=", "Parquet"]), turn.pick([1, 2, 4, 4, 8, 16, 32])
-    limit = f"{turn.pick([4, 16, 64, 256])} MiB" if turn.chance(0.25) else None
+    limit = f"{turn.pick([turn.random.randrange(256, 8192), 65_536])} KiB" if little and turn.chance(0.25) else None  # Around what so many rows need.
     spill = limit is not None and turn.chance(0.6)
     how += f", {source}, {threads} threads, limit {limit}, on disk {spill}"
     given = {name: write_parquet(table, trial.folder / f"{name}.parquet", row_group_size=turn.pick([1000, 100_000])) for name, table in tables.items()} if source == "Parquet" else tables
@@ -214,13 +224,13 @@ def try_all_forms(trial: Trial, turn: Turn) -> None:
         join = turn.pick(["JOIN"] * 4 + ["LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
         form = "rows" if join in ("SEMI JOIN", "ANTI JOIN") else turn.pick(["pairs", "totals", "each"] if join in ("JOIN", "LEFT JOIN") else ["pairs", "totals"])
         found = pairs(t, u, on, comparisons, further, product)
-        conditions = [f"u.{name} = t.{name}" for name in on] + [" ".join(comparison) for comparison in [*comparisons, *([further] if further else [])]]
+        conditions = [f"u.{name} = t.{name}" for name in on] + as_text(turn, comparisons) + ([" ".join(further)] if further else [])
         conditions += ["u.large * t.large > 5"] if product else []
         if turn.chance(0.5):
             turn.random.shuffle(conditions)
         where = join == "JOIN" and turn.chance(0.5)
         statement = f"SELECT {SELECT[form]} FROM t {'CROSS JOIN u WHERE' if where else f'{join} u ON'} {' AND '.join(conditions)}"
-        statement += " GROUP BY t.id" if form == "each" else ""
+        statement += " GROUP BY t.id" if form == "each" else " ORDER BY t.v, 1, 2" if form == "pairs" and turn.chance(0.5) else ""  # A sort wants memory.
         expected = None if found is None else expected_rows(form, join, t, u, *found)
         how = f"{m} x {n} rows, {keys} keys, {kind} up to {span}, {'an overflow' if found is None else f'{len(found[0])} pairs'}"
         try_statement(trial, turn, statement, {"t": t.table, "u": u.table}, expected, how)
@@ -244,7 +254,7 @@ def try_long_tables(trial: Trial, turn: Turn, most: int) -> None:
     bounds = pick(["u.at > t.low AND u.at <= t.at", f"u.at > t.at - {length} AND u.at <= t.at", "t.at >= u.at AND t.low < u.at"])
     tables = {"t": pa.table({"id": np.arange(m), "k": key, "at": at, "low": at - length}), "u": pa.table({"id": np.arange(n), "k": other_key, "at": other_at})}
     statement = f"SELECT t.id AS i, count(*) AS n, sum(u.id)::BIGINT AS y FROM t JOIN u ON u.k = t.k AND {bounds} GROUP BY t.id"
-    try_statement(trial, turn, statement, tables, expected, f"{m} x {n} rows, {keys} keys, a range of {length} in {span}")
+    try_statement(trial, turn, statement, tables, expected, f"{m} x {n} rows, {keys} keys, a range of {length} in {span}", little=False)
 
 
 def main() -> int:
