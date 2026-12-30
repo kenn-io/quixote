@@ -1414,8 +1414,8 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
       }
       // The join is planned together with the conditions that cannot fail. One that can comes after it, so that it sees no
       // more rows than before. If a condition in ON can fail, all of them do: each could change the order of the tables, and so
-      // the rows that ON sees. For the same reason, nothing around this join may take it apart after that.
-      bool fixed = st.inferred_params || JoinsCanFail(st, left), added = false;
+      // the rows that ON sees.
+      bool fixed = st.inferred_params || JoinsCanFail(st, left);
       TableRefAst plain = join;
       plain.left = PlannedTable(std::move(left), join.pos);
       plain.right = std::move(right);
@@ -1424,10 +1424,9 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
         fixed = fixed || AnyOn(plain, can_fail);
         std::vector<ExprAst> safe;
         for (auto& p : untested(columns)) (fixed || can_fail(p) ? above : safe).push_back(std::move(p));
-        added = !safe.empty();
         return safe;
       }, true);
-      if (added) joined.inputs = nullptr;
+      if (TablesToOrder(joined) > kMostTablesBesideLateral) joined.inputs = nullptr;
       return joined;
     }();
     if (below.empty() && moved.empty()) {

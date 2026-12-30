@@ -700,6 +700,10 @@ void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds)
 std::vector<ExprAst> Conjuncts(const ExprAst& pred);
 // Whether a condition without subqueries can fail on some row.
 bool CanFail(PlannerState& st, const ExprAst& condition, const std::vector<ColumnRef>& columns);
+// In a chain of LATERAL, each join looks for an order again, and at all joins before it. So it does that for so many tables.
+inline constexpr size_t kMostTablesBesideLateral = 8;
+// How many tables the inner joins that `rel` comes from can still give to the joins around them. At least one.
+size_t TablesToOrder(const Relation& rel);
 // Whether a condition of the joins that `rel` comes from can fail.
 bool JoinsCanFail(PlannerState& st, const Relation& rel);
 
