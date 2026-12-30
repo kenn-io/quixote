@@ -119,10 +119,13 @@ void AFailedWriteKeepsTheFile() {
   const auto small = FixtureBatch(schema, {Range(0, 10)}), large = FixtureBatch(schema, {Range(0, 300)});
   {
     SpillFile file(ledger);
-    CHECK(SpillWriter::TryWrite(file, small, budget));
+    ledger->max_spill_bytes = 100;
+    CHECK(!SpillWriter::TryWrite(file, small, budget) && !budget->state()->on_disk);  // Nothing of the query is on disk yet.
+    ledger->max_spill_bytes = UINT64_MAX;
+    CHECK(SpillWriter::TryWrite(file, small, budget) && budget->state()->on_disk);
     const auto size = file.size();
     ledger->max_spill_bytes = 6 * size;  // three small frames in the half that is for such rows
-    CHECK(!SpillWriter::TryWrite(file, large, budget));
+    CHECK(!SpillWriter::TryWrite(file, large, budget) && budget->state()->on_disk);
     CHECK(file.size() == size && file.rows() == 10 && ledger->stats().spilled_bytes == size);
     CHECK(SpillWriter::TryWrite(file, small, budget));
     SpillReader reader;

@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+// A sort that can write to disk is refused one request for memory after another, and also several in a row. Each time it gives the
+// right rows or the memory error, comes to an end, and keeps nothing.
+//
+//   sort_refusals_test           some of the combinations, and of each some of the requests
+//   sort_refusals_test all N OF  part N of so many of all combinations, with every request. All together takes 20 minutes.
+#include <algorithm>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "array_fixture.h"
+#include "check.h"
+#include "chosen_order.h"
+#include "expression.h"
+#include "pipeline.h"
+#include "run_test.h"
+#include "runtime.h"
+#include "sort.h"
+#include "test_platform.h"
+#include "utf8.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-sort-refusals");
+};
+
+// The memory of a query that says no to some requests: to `times` of them from number `first` on. Only those of at least so many
+// bytes have a number.
+struct Refused { size_t first = SIZE_MAX, times = 0; uint64_t bytes = 0; };
+struct Refusing final : BudgetState {
+  using BudgetState::BudgetState;
+  std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
+    if (counts && bytes >= refused.bytes && ++asked >= refused.first && asked - refused.first < refused.times) {
+      if (optional) return {};
+      throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
+    }
+    return BudgetState::Reserve(bytes, optional);
+  }
+  bool counts = true;  // Not while the test makes a batch.
+  size_t asked = 0;
+  Refused refused;
+};
+
+// What the sort makes of the keys: a code for each of a few values, one word, or several words of a text, one after the other.
+// It compares rows only if a batch has more than four billion of them.
+enum class By { Codes, Numbers, TextKeys };
+enum class Texts { Short, Long, OfTheCaller };  // The last ones are long, too, and take no memory until they are copied.
+struct Shape {  // The sizes are for codes, which the sort uses from 2,048 rows on. The others have a quarter of the rows.
+  const char* name;
+  std::vector<int64_t> batches;
+  Texts texts = Texts::Short;
+};
+const std::vector<Shape> shapes{
+    {"full batches", {300, 300, 300, 300, 300, 300, 300, 300}},
+    {"empty ones first", {0, 0, 0, 0, 0, 0, 0, 0, 0, 1200, 1200}},
+    {"empty ones between", {700, 0, 0, 0, 700, 0, 0, 0, 0, 0, 1000}},
+    {"empty ones last", {1200, 1200, 0, 0, 0, 0, 0, 0}},
+    {"one batch", {2400}},
+    {"one row", {0, 1}},
+    {"no rows", {0, 0}},
+    {"long texts", {300, 300, 300, 300, 300, 300, 300, 300}, Texts::Long},
+    {"long texts of the caller", {300, 300, 300, 300, 300, 300, 300, 300}, Texts::OfTheCaller},
+};
+
+struct Sort {
+  const Shape& shape;
+  By by;
+  std::optional<uint64_t> row_limit;
+  bool collect;     // into a table, or a stream
+  size_t contexts;
+  bool ordered;     // Batches in another order say where their rows belong.
+  const std::vector<int64_t> expected = Expected();
+
+  struct Outcome { bool failed; uint64_t written; size_t asked; };
+
+  int64_t Size(size_t batch) const { return by == By::Codes ? shape.batches[batch] : (shape.batches[batch] + 3) / 4; }
+  int64_t RowsBefore(size_t batch) const {
+    int64_t rows = 0;
+    for (size_t b = 0; b < batch; ++b) rows += Size(b);
+    return rows;
+  }
+  int64_t rows() const { return RowsBefore(shape.batches.size()); }
+  int64_t A(int64_t i) const { return i * 7919 % (by == By::Codes ? 5 : 1009); }
+  int64_t B(int64_t i) const { return i * 31 % 7; }
+  static std::string Text(int64_t a) { return "all keys begin like this " + std::to_string(100'000 + a); }
+  std::string V(int64_t i) const { return shape.texts != Texts::Short && i % 170 == 50 && i < 680 ? std::string(20'000, char('a' + i / 170)) : std::to_string(i); }
+
+  std::string Show(uint64_t memory, const Refused& refused = {}) const {
+    return std::string(shape.name) + ", by " + (by == By::Codes ? "codes" : by == By::Numbers ? "numbers" : "texts") + ", limit " +
+           (row_limit ? std::to_string(*row_limit) : "none") + (collect ? ", table, " : ", stream, ") + std::to_string(contexts) +
+           " contexts, " + (ordered ? "ordered" : "unordered") + " input, " + std::to_string(memory) + " bytes, " +
+           (refused.times == SIZE_MAX ? "all" : std::to_string(refused.times)) + " requests of at least " + std::to_string(refused.bytes) + " bytes refused from " + std::to_string(refused.first);
+  }
+
+  // The numbers of the rows in the right order.
+  std::vector<int64_t> Expected() const {
+    std::vector<int64_t> order(rows());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::stable_sort(order, {}, [&](int64_t i) { return by == By::Codes ? A(i) * 7 + B(i) : A(i); });
+    if (row_limit && *row_limit < order.size()) order.resize(*row_limit);
+    return order;
+  }
+
+  Batch MakeInput(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, int64_t first, int64_t count) const {
+    const auto numbers = [&](uint64_t rows, const auto& number) {
+      auto values = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+      for (uint64_t row = 0; row < rows; ++row) reinterpret_cast<int64_t*>(values.data())[row] = number(first + int64_t(row));
+      return Column{std::move(values).Freeze(), {}};
+    };
+    std::vector<Column> columns;
+    std::vector<std::string> keys, texts;
+    for (int64_t i = first; i < first + count; ++i) keys.push_back(Text(A(i))), texts.push_back(V(i));
+    if (by == By::TextKeys) columns.push_back(MakeStrings(budget, count, 4, [&](size_t row) { return StringValue(keys[row]); }));
+    else columns.push_back(numbers(count, [this](int64_t i) { return A(i); }));
+    columns.push_back(numbers(count, [this](int64_t i) { return B(i); }));
+    columns.push_back(numbers(count, [](int64_t i) { return i; }));
+    static const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 40);
+    columns.push_back(MakeStrings(shape.texts == Texts::OfTheCaller ? caller : budget, count, 4, [&](size_t row) { return StringValue(texts[row]); }));
+    return MakeSinkBatch(budget, schema, count, columns);
+  }
+
+  Outcome Run(uint64_t memory, const std::filesystem::path& disk, const Refused& refused = {}) const {
+    const Schema schema{{{"a", by == By::TextKeys ? Type::Utf8 : Type::Int64, false, {}}, {"b", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", Type::Utf8, false, {}}}, {}};
+    auto bound = BindSort(BindInput(schema), by == By::Codes ? std::vector<SortKey>{{"a"}, {"b"}} : std::vector<SortKey>{{"a"}});
+    bound.row_limit = row_limit;
+    const auto [runtime, steps] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
+    steps->Seed(refused.first);
+    std::shared_ptr<Refusing> state;
+    bool failed = false;
+    {
+      Session session(runtime, memory);
+      const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+      channel->ordered_output = ordered;
+      std::vector<size_t> order(shape.batches.size());
+      std::iota(order.begin(), order.end(), size_t{0});
+      std::mt19937 random(7);
+      if (!ordered) std::ranges::shuffle(order, random);
+      auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), std::make_shared<BoundPlan>(std::move(bound)), output, collect, contexts);
+      size_t given = 0, got = 0, count = 0;
+      bool finished = false;
+      const auto check = [&](const Batch& batch) {
+        const auto& columns = Columns(batch);
+        const auto number = [&](const Column& column, uint64_t row) { return reinterpret_cast<const int64_t*>(column.values.data())[column.offset + row]; };
+        for (uint64_t row = 0; row < batch.num_rows(); ++row, ++got) {
+          CHECK(got < expected.size());
+          const auto i = number(columns[2], row);
+          CHECK(i == expected[got] && number(columns[1], row) == B(i) && *StringAt(columns[3], row) == V(i));
+          CHECK(by == By::TextKeys ? *StringAt(columns[0], row) == Text(A(i)) : number(columns[0], row) == A(i));
+        }
+      };
+      const auto query = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+        const auto& budget = query.budget();
+        if (!state) {
+          state = std::make_shared<Refusing>(budget->state()->ledger, memory, budget->state()->reservation.load());
+          state->refused = refused;
+          const_cast<std::shared_ptr<BudgetState>&>(budget->state()) = state;
+        }
+        if (finished) return InvokeResult::Finished;
+        CHECK(++count < 200'000);  // It comes to an end.
+        if (!channel->batch && !channel->finished) {
+          if (given == order.size()) channel->finished = true;
+          else {
+            const auto b = order[given++];
+            const auto start = RowsBefore(b);
+            state->counts = false;
+            channel->PushBatch(MakeInput(budget, schema, start, Size(b)), start);
+            state->counts = true;
+            channel->has_batch = true;
+          }
+        }
+        const auto result = invoke(query, index);
+        if (const auto batch = output->TakeBatch()) check(*batch);
+        if (output->table) {
+          for (const auto& batch : output->table->batches()) check(batch);
+          output->table.reset();
+          finished = true;
+        }
+        if (result == InvokeResult::Finished) finished = true;
+        return finished ? InvokeResult::Finished : result == InvokeResult::Cancelled ? result : InvokeResult::Ready;
+      }, {}, {}, contexts);
+      try {
+        steps->RunToEnd(*query);
+        CHECK(got == expected.size());
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        failed = true;
+      }
+      invoke = nullptr;
+    }
+    const auto stats = runtime->stats();
+    CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
+    CHECK(!state->Used() && !state->in_sorts && !state->sorts_need && !state->sorts_on_disk);
+    return {failed, stats.total_spilled_bytes, state->asked};
+  }
+
+  // The least memory with which it works, or with which it writes nothing, to about 2 %.
+  uint64_t Least(const std::filesystem::path& disk, bool without_disk) const {
+    uint64_t less = 8 << 10, enough = 8 << 20;
+    CHECK(!Run(enough, disk).failed && !Run(enough, disk).written);
+    while (enough - less > enough / 50) {
+      const auto memory = less + (enough - less) / 2;
+      const auto got = Run(memory, disk);
+      (got.failed || (without_disk && got.written) ? less : enough) = memory;
+    }
+    return enough;
+  }
+};
+
+struct Tally {
+  size_t runs = 0, failed = 0, wrote = 0;  // `wrote` counts the runs that gave all rows and went to disk only because of a refusal.
+};
+
+// Refuses one request of the sort after another, or only a sample of them, and as many after it.
+void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, bool sample, Tally& tally) {
+  const auto usual = sort.Run(memory, disk);
+  const auto step = sample ? 1 + usual.asked / 10 : 1;
+  size_t start = 1;
+  for (const size_t times : {size_t{1}, size_t{3}, size_t{12}, SIZE_MAX}) {
+    for (size_t first = start++;; first += step) try {
+      const auto got = sort.Run(memory, disk, {first, times});
+      ++tally.runs, tally.failed += got.failed, tally.wrote += !got.failed && got.written && !usual.written;
+      if (got.asked < first) break;
+    } catch (...) {
+      std::cerr << sort.Show(memory, {first, times}) << std::endl;
+      throw;
+    }
+  }
+}
+
+// With plenty of memory, a sort can do without any single large piece of it. It works in another way then, or goes to disk. If it
+// gets the next pieces neither, it goes to disk in parts.
+void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk) {
+  constexpr uint64_t memory = 8 << 20, large = 4 << 10;
+  for (const size_t times : {1, 2, 3, 4}) {
+    for (size_t first = 1;; ++first) try {
+      const auto got = sort.Run(memory, disk, {first, times, large});
+      CHECK(!got.failed || times > 1);
+      if (got.asked < first) break;
+    } catch (...) {
+      std::cerr << sort.Show(memory, {first, times, large}) << std::endl;
+      throw;
+    }
+  }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Directory disk;
+  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10};
+  const bool all = argc > 3;
+  const size_t part = all ? std::stoul(argv[2]) : 0, parts = all ? std::stoul(argv[3]) : 1;
+  size_t number = 0;
+  Tally tally;
+  for (const auto& shape : shapes) {
+    for (const auto by : {By::Codes, By::Numbers, By::TextKeys}) {
+      // With the second limit it looks for a bound, or takes a heap where it would go to disk. The third one leaves out too few rows.
+      const uint64_t rows = by == By::Codes ? 2400 : 600;
+      for (const auto row_limit : {std::optional<uint64_t>{}, std::optional<uint64_t>{110}, std::optional<uint64_t>{rows * 5 / 8}}) {
+        for (unsigned other = 0; other < 8; ++other, ++number) {
+          if (all ? number % parts != part : number / 8 * 3 % 8 != other) continue;
+          const Sort sort{shape, by, row_limit, (other & 1) != 0, other & 2 ? size_t{3} : size_t{1}, (other & 4) == 0};
+          const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
+          const auto before = tally;
+          RefuseLargePieces(sort, disk.path);
+          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, !all, tally);
+          if (all) std::cout << sort.Show(fits) << ": " << tally.runs - before.runs << " runs, " << tally.failed - before.failed << " failed, " << tally.wrote - before.wrote << " wrote" << std::endl;
+        }
+      }
+    }
+  }
+  std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
+  CHECK(tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs);
+}

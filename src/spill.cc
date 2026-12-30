@@ -324,7 +324,6 @@ bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::share
 }
 
 void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
-  if (auto& on_disk = budget->state()->on_disk; !on_disk.load(std::memory_order_relaxed)) on_disk.store(true, std::memory_order_relaxed);
   FrameHash hash;
   // Collects what is too short for a write of its own. A query writes to free memory, so this must not fail if other
   // steps have taken all of it. Then a few bytes on the stack do.
@@ -414,6 +413,8 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
   file.rows_ += rows;
+  // Not before: there may be no room for a frame that the query can do without.
+  if (auto& on_disk = budget->state()->on_disk; !on_disk.load(std::memory_order_relaxed)) on_disk.store(true, std::memory_order_relaxed);
 }
 
 // One staged read can hold several small frames; consecutive frames share it.

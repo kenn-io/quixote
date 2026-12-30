@@ -682,9 +682,10 @@ class SortState {
         if (wake_producer) query.Wake();
         if (batch && output_->totals) output_->totals->Add(*batch);
       }
+      if (batch && !batch->num_rows()) return InvokeResult::Ready;  // A run must not get batches without any row.
       if (batch) {
         ProfileScope phase(output_->op);
-        if (external_ && !heap_ && batch->num_rows()) {
+        if (external_ && !heap_) {
           const auto start = external_->input_offset;
           const auto remaining = batch->num_rows() - start;
           const auto count = std::min(RowsWithRoom(), remaining);
@@ -718,15 +719,10 @@ class SortState {
           query.Wake();
           return InvokeResult::Ready;
         }
-        if (ranks_ && !ranks_->Append(*plan_, *batch)) DropRanks();
         // KeyOrder builds its index in source order from the batches.
         // Only the dictionary sort needs one during input.
-        if (ranks_) {
-          for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
-          indexed_batches_ = batches_.size();
-        } else if (external_) {
-          TakeIndex();
-        }
+        if (ranks_ && !AddToRanks(index)) DropRanks();
+        if (!ranks_ && external_) TakeIndex();
         if (plan_->row_limit && StartCut()) {
           StartCutPass(query, Cut::Phase::Count, batches_.size());
           return InvokeResult::Ready;
@@ -1677,14 +1673,38 @@ class SortState {
   void FinishIndex() {
     heap_size_ = order_.rows.size();
     if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
-    if (ranks_) {
-      if (unordered_input_ && batches_.size() > 1) ranks_->OrderBatches(batches_, batch_numbers_);
-      ranks_->Finish(*plan_);
-    }
+    if (ranks_ && !GetsMemory([&] {
+          if (unordered_input_ && batches_.size() > 1) ranks_->OrderBatches(batches_, batch_numbers_);
+          ranks_->Finish(*plan_);
+        })) DropRanks();
   }
 
   // The rows that wait to be ordered, or that a heap has.
   uint64_t Collected() const { return heap_ ? order_.rows.size() : cut_.rows; }
+
+  // False if the keys have too many values for a dictionary sort, or if there is no memory for its codes and its index. The
+  // sort can do without them.
+  bool AddToRanks(size_t index) {
+    bool few = true;
+    const bool fits = GetsMemory([&] {
+      few = ranks_->Append(*plan_, batches_[index]);
+      for (uint64_t row = 0; few && row < batches_[index].num_rows(); ++row) order_.rows.push_back({index, row});
+    });
+    indexed_batches_ = batches_.size();
+    return few && fits;
+  }
+
+  // Whether there was memory for all that `take` asks for.
+  template <class Take>
+  static bool GetsMemory(const Take& take) {
+    try {
+      take();
+      return true;
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+  }
 
   void DropRanks() {
     ranks_.reset();
@@ -1697,11 +1717,7 @@ class SortState {
   void TakeIndex() {
     if (cut_.rows <= order_.rows.capacity()) return;
     std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
-    try {
-      order_.rows.reserve(std::bit_ceil(cut_.rows));
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;  // Then the rows go to disk.
-    }
+    (void)GetsMemory([&] { order_.rows.reserve(std::bit_ceil(cut_.rows)); });  // If it does not, the rows go to disk.
   }
   uint64_t IndexBytes() const { return order_.rows.capacity() * sizeof(SortRow); }
 
@@ -1758,18 +1774,9 @@ class SortState {
     external_->flush = true;
     if (heap_) return;
     run_batches_ = batches_.size();
-    const auto fits = [&](const auto& reserve) {
-      try {
-        reserve();
-        return true;
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;
-        return false;
-      }
-    };
-    if (ranks_ && !fits([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
+    if (ranks_ && !GetsMemory([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
     if (ranks_) return;
-    while (!fits([&] {
+    while (!GetsMemory([&] {
       const auto rows = RowsOf(RunBatches());
       if (!indexed_batches_) std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
       if (KeyOrder::Supports(order_keys_))
@@ -2333,14 +2340,7 @@ class SortState {
 
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
   bool RoomForRow() {
-    if (order_.rows.size() < order_.rows.capacity()) return true;
-    try {
-      order_.rows.reserve(2 * order_.rows.capacity());
-      return true;
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      return false;
-    }
+    return order_.rows.size() < order_.rows.capacity() || GetsMemory([&] { order_.rows.reserve(2 * order_.rows.capacity()); });
   }
 
   InvokeResult MergeStep(QueryState& query) {
