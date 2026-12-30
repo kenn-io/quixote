@@ -18,7 +18,17 @@ frames, or run programs of a single query on a machine with many cores.**
 
 ### Faster { #faster-071 }
 
-We measured each change by itself, in turns with the code right before it, and not the release as a whole. If nothing else is said, on a
+Whole suites over tables in memory take much less time. These are the seconds for all queries of a suite together, in later runs of one
+process, first with the package of 0.7.0 and then with that of 0.7.1:
+
+| PyArrow tables | 8 threads | 64 threads |
+| --- | ---: | ---: |
+| TPC-H, scale factor 10 | 6.3 → 3.5 | 4.6 → 2.1 |
+| ClickBench, ten million rows | 1.8 → 1.3 | 1.3 → 0.9 |
+
+Over Parquet files both versions take the same time. We measured this on a busy 64-core workstation, with both versions in turns.
+
+The numbers below are those of each change by itself, in turns with the code right before it. If nothing else is said, they come from a
 quiet dual 64-core EPYC 7763.
 
 - **PyArrow tables, Polars and pandas frames,** with `from_arrow()` or `tables=`, are read by all threads. Before, the threads took
@@ -66,6 +76,8 @@ quiet dual 64-core EPYC 7763.
 
 - **`count(DISTINCT x)` over a PyArrow table** can take a little longer. ClickBench query 4 over ten million rows takes 16.0 instead of 13.8 ms
   with 16 threads, on a workstation (#1233).
+- **Some other queries over PyArrow tables** take longer, too. With 8 threads, TPC-H Q3 takes 162 instead of 147 ms and Q8 143 instead of
+  125 ms. With 64 threads, ClickBench query 31 takes 30 instead of 26 ms.
 - **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
   plan all 22 queries takes 27 instead of 22 ms (#1216).
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
@@ -76,6 +88,8 @@ quiet dual 64-core EPYC 7763.
   4.6 ms with 4 million rows (#1239).
 - **Some large groupings need more memory at their peak:**
     - ClickBench query 15 with 64 threads takes 1,346 instead of 1,216 MB, because its threads wait less for each other (#1215).
+    - A count for each of 200,000 numbers that come in runs, over ten million rows, takes 75 instead of 32 MB with 32 threads, and half of
+      the time (#1231).
     - A `GROUP BY` over a stream of unknown length took 919 instead of 378 MB in the one such case that we found, and less time (#1226).
 
 ## 0.7.0
