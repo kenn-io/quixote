@@ -70,6 +70,8 @@ void SeveralContextsMergeSpreadGroups() {
       CHECK(MergeOf(8'192, 8, keys, 384 << 20, seed).batches == 1);
       // One of two contexts has half of them already, and has to take in only the other half.
       CHECK(MergeOf(32'768, 2, keys, 384 << 20, seed).batches == 1);
+      // Waking 64 contexts for a few groups in each takes longer than merging them.
+      CHECK(MergeOf(16'384, 64, keys, 384 << 20, seed).batches == 1);
     }
   }
 }

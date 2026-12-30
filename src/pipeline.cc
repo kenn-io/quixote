@@ -3256,10 +3256,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool MergesTogether(size_t to_merge, size_t largest) const {
     if (to_merge >= 32768) return true;
     // One context only has to take in `to_merge` groups, and several together have to move all of them. With 16,384 groups in
-    // eight contexts, that took 55 to 75 % of the time, and with two contexts it took longer. It also needs memory for each
-    // group a second time.
+    // eight contexts, that took 55 to 75 % of the time, and with two contexts it took longer. Each context is also a task of
+    // its own: 64 of them with 150 groups each took 15 % longer. And it needs memory for each group a second time.
     const auto& state = *budget_->state();
-    return to_merge >= 8192 && to_merge / 2 >= largest && state.Used() <= state.limit / 4;
+    return to_merge >= std::max<size_t>(8192, 256 * groups_.size()) && to_merge / 2 >= largest && state.Used() <= state.limit / 4;
   }
 
   template<bool spillable>
@@ -3375,7 +3375,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     } else if (together) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
-      const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 4096);
+      // More than eight small ones made a large merge no faster.
+      const auto partitions = std::min(groups_.size(), std::max(1 + to_merge / 8192, std::min<size_t>(8, 1 + to_merge / 4096)));
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
