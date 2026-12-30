@@ -2090,8 +2090,8 @@ void NumbersMergedInSeveralBatches(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Park the destination owners after they partition their input. Use more
-// contexts than the eight possible destinations to exercise an idle context.
+// Park the destination owners after they partition their input. The 32,768
+// groups to merge have nine destinations, so one of ten contexts is idle.
 void IdleMergeContextSleeps() {
   using namespace quixote::detail;
   static Executor* cpu;
@@ -2107,7 +2107,7 @@ void IdleMergeContextSleeps() {
   auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
   auto output = std::make_shared<OutputState>();
-  constexpr size_t contexts = 9;
+  constexpr size_t contexts = 10;
   auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, contexts, 24 << 20).invoke;
   std::array<bool, contexts> partitioned{};
   bool paused = true;
