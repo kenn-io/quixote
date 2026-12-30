@@ -90,6 +90,8 @@ quiet dual 64-core EPYC 7763.
     - ClickBench query 15 with 64 threads takes 1,346 instead of 1,216 MB, because its threads wait less for each other (#1215).
     - A count for each of 200,000 numbers that come in runs, over ten million rows, takes 75 instead of 32 MB with 32 threads, and half of
       the time (#1231).
+    - A count for each of 125,000 such numbers, over 50 million rows with a filter that 95 % of them pass, took about 240 instead of 100 MB
+      with 64 threads in 6 of 11 runs. The time is the same.
     - A `GROUP BY` over a stream of unknown length took 919 instead of 378 MB in the one such case that we found, and less time (#1226).
 
 ## 0.7.0
