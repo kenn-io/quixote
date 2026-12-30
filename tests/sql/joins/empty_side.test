@@ -1,0 +1,252 @@
+# One side of a join has no rows. An inner join has none then, and an outer join keeps those of its other side.
+
+statement ok
+CREATE TABLE t (a INTEGER, b VARCHAR)
+
+statement count 4
+INSERT INTO t VALUES (1, 'one'), (2, 'two'), (2, 'zwei'), (NULL, 'none')
+
+statement ok
+CREATE TABLE e (a INTEGER, c VARCHAR)
+
+statement ok
+CREATE TABLE n (a INTEGER, c VARCHAR)
+
+statement count 2
+INSERT INTO n VALUES (NULL, 'x'), (NULL, 'y')
+
+# Whichever side is empty, and with any condition.
+query
+SELECT t.a, b, e.a AS other, c FROM t JOIN e ON t.a = e.a
+----
+a int32  b utf8  other int32  c utf8
+
+query
+SELECT e.a, c, t.a AS other, b FROM e JOIN t ON e.a = t.a
+----
+a int32  c utf8  other int32  b utf8
+
+query
+SELECT e.a, c, t.a AS other, b FROM e JOIN t ON t.a < e.a
+----
+a int32  c utf8  other int32  b utf8
+
+query
+SELECT e.a, c, t.a AS other, b FROM e JOIN t ON t.b LIKE e.c
+----
+a int32  c utf8  other int32  b utf8
+
+query
+SELECT count(*) AS n, max(t.b) AS m FROM t, e
+----
+n int64  m utf8
+0        NULL
+
+query
+SELECT count(*) AS n, max(t.b) AS m FROM t, (SELECT * FROM n WHERE c = 'z') s WHERE t.a <> s.a
+----
+n int64  m utf8
+0        NULL
+
+query rowsort
+SELECT t.a, b, e.a AS other, c FROM t LEFT JOIN e ON t.a = e.a
+----
+a int32  b utf8  other int32  c utf8
+1        one     NULL         NULL
+2        two     NULL         NULL
+2        zwei    NULL         NULL
+NULL     none    NULL         NULL
+
+query rowsort
+SELECT t.a, b, e.a AS other, c FROM t LEFT JOIN e ON t.a < e.a
+----
+a int32  b utf8  other int32  c utf8
+1        one     NULL         NULL
+2        two     NULL         NULL
+2        zwei    NULL         NULL
+NULL     none    NULL         NULL
+
+query rowsort
+SELECT t.a, b, e.a AS other, c FROM t FULL JOIN e ON t.a = e.a
+----
+a int32  b utf8  other int32  c utf8
+1        one     NULL         NULL
+2        two     NULL         NULL
+2        zwei    NULL         NULL
+NULL     none    NULL         NULL
+
+query rowsort
+SELECT t.a, b, e.a AS other, c FROM t FULL JOIN e ON t.a < e.a
+----
+a int32  b utf8  other int32  c utf8
+1        one     NULL         NULL
+2        two     NULL         NULL
+2        zwei    NULL         NULL
+NULL     none    NULL         NULL
+
+query rowsort
+SELECT e.a, c, t.a AS other, b FROM e RIGHT JOIN t ON t.a = e.a
+----
+a int32  c utf8  other int32  b utf8
+NULL     NULL    1            one
+NULL     NULL    2            two
+NULL     NULL    2            zwei
+NULL     NULL    NULL         none
+
+query rowsort
+SELECT e.a, c, t.a AS other, b FROM e RIGHT JOIN t ON t.a < e.a
+----
+a int32  c utf8  other int32  b utf8
+NULL     NULL    1            one
+NULL     NULL    2            two
+NULL     NULL    2            zwei
+NULL     NULL    NULL         none
+
+query rowsort
+SELECT e.a, c, t.a AS other, b FROM e FULL JOIN t ON t.a = e.a
+----
+a int32  c utf8  other int32  b utf8
+NULL     NULL    1            one
+NULL     NULL    2            two
+NULL     NULL    2            zwei
+NULL     NULL    NULL         none
+
+query rowsort
+SELECT e.a, c, t.a AS other, b FROM e FULL JOIN t ON t.a < e.a
+----
+a int32  c utf8  other int32  b utf8
+NULL     NULL    1            one
+NULL     NULL    2            two
+NULL     NULL    2            zwei
+NULL     NULL    NULL         none
+
+query
+SELECT t.a, b, e.a AS other, c FROM t RIGHT JOIN e ON t.a = e.a
+----
+a int32  b utf8  other int32  c utf8
+
+query
+SELECT e.a, c, t.a AS other, b FROM e LEFT JOIN t ON t.a = e.a
+----
+a int32  c utf8  other int32  b utf8
+
+# Subqueries become semi and anti joins.
+query
+SELECT * FROM t WHERE a IN (SELECT a FROM e)
+----
+a int32  b utf8
+
+query rowsort
+SELECT * FROM t WHERE a NOT IN (SELECT a FROM e)
+----
+a int32  b utf8
+1        one
+2        two
+2        zwei
+NULL     none
+
+query
+SELECT * FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.a = t.a)
+----
+a int32  b utf8
+
+query rowsort
+SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.a = t.a)
+----
+a int32  b utf8
+1        one
+2        two
+2        zwei
+NULL     none
+
+query rowsort
+SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.a > t.a)
+----
+a int32  b utf8
+1        one
+2        two
+2        zwei
+NULL     none
+
+query
+SELECT * FROM e WHERE a NOT IN (SELECT a FROM t)
+----
+a int32  c utf8
+
+# All keys of a side are NULL. Its rows find no partner, and an outer join still keeps them.
+query
+SELECT n.a, c, t.a AS other, b FROM n JOIN t ON n.a = t.a
+----
+a int32  c utf8  other int32  b utf8
+
+query rowsort
+SELECT t.a, b, n.a AS other, c FROM t RIGHT JOIN n ON n.a = t.a
+----
+a int32  b utf8  other int32  c utf8
+NULL     NULL    NULL         x
+NULL     NULL    NULL         y
+
+query rowsort
+SELECT n.a, c, t.a AS other, b FROM n FULL JOIN t ON n.a = t.a
+----
+a int32  c utf8  other int32  b utf8
+NULL     NULL    1            one
+NULL     NULL    2            two
+NULL     NULL    2            zwei
+NULL     NULL    NULL         none
+NULL     x       NULL         NULL
+NULL     y       NULL         NULL
+
+query rowsort
+SELECT * FROM n WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.a = n.a)
+----
+a int32  c utf8
+NULL     x
+NULL     y
+
+# The empty join is a side of another one.
+query rowsort
+SELECT t.b, x.b AS other FROM t LEFT JOIN (SELECT u.a, u.b FROM t u JOIN e ON e.a <= u.a) x ON x.a = t.a
+----
+b utf8  other utf8
+none    NULL
+one     NULL
+two     NULL
+zwei    NULL
+
+query
+SELECT count(*) AS n FROM (SELECT t.a FROM t, e UNION ALL SELECT t.a FROM t JOIN n ON n.a IS NULL) x
+----
+n int64
+8
+
+# The other side is not read then. These would take days.
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) JOIN e ON e.a < r.i
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) JOIN e ON e.a = r.i
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i), e
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) RIGHT JOIN e ON e.a < r.i
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) WHERE i IN (SELECT a FROM e)
+----
+n int64
+0

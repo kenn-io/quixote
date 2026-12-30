@@ -1272,6 +1272,7 @@ class BuildStore {
   // PartitionedKeys or by InsertStaged.
   void Append(Batch batch, Lookup& scratch, QueryState& query, bool defer_keys = false) {
     if (!batch.num_rows()) return;
+    received_rows_ = true;
     const bool keys_only = KeysOnly();
     const auto batch_count = rows_.batches();
     if (batch.num_rows() > missing - rows_.size() || batch_count >= missing)
@@ -1759,6 +1760,8 @@ class BuildStore {
   }
 
   size_t row_count() const { return rows_.size(); }
+  // Whether any row came in, also one of which only the key is kept.
+  bool received_rows() const { return received_rows_; }
   size_t batch_count() const { return rows_.batches(); }
   Row RowOf(uint32_t id) const { return rows_[id]; }
   const Batch& BatchAt(uint32_t batch) const { return batches_[batch]; }
@@ -2390,6 +2393,7 @@ class BuildStore {
     size_t key_begin, key_end;
   };
   BuildRows rows_;
+  bool received_rows_ = false;
   RawArray<uint32_t> next_;
   RawArray<Chain> chains_;
   SwissTable index_;
@@ -3886,8 +3890,8 @@ class JoinState {
     StateLock lock(mutex_, broken_);
     if (broken_) return InvokeResult::Waiting;
     if (ended_) return InvokeResult::Finished;
-    // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
-    if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
+    // Without a build row, only three kinds of joins have rows. For the others, nobody needs the rest of the other input.
+    if (!store_->received_rows() && plan_.type != JoinType::Left && plan_.type != JoinType::LeftAnti && plan_.type != JoinType::Full) {
       output.limit_reached = true;
       ended_ = true;
       lock.unlock();
