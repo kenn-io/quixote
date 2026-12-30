@@ -36,8 +36,8 @@ quiet dual 64-core EPYC 7763.
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups** no longer change their method shortly before the end. To count ten million rows by user takes 24
   instead of 49 ms with 16 threads (#1231).
-- **Groupings after a filter** can take half of the time, if few rows pass and those with the same key lie close together. To count the rows of
-  one region by address, out of 20 million, takes 7.5 instead of 14.2 ms with 32 threads, on a busy workstation (#1236). <!-- waits for #1236 -->
+- **Groupings after a filter** often take 27 to 29 % less time with 16 or 32 threads, if few rows pass and those with the same key lie close
+  together. An example is to count the rows of one region by address. We measured 20 million rows on a busy workstation (#1236). <!-- waits for #1236 -->
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
   instead of 7.9 ms with 8 threads, on a busy workstation (#1234). <!-- waits for #1234 -->
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
@@ -47,7 +47,7 @@ quiet dual 64-core EPYC 7763.
     - The column is a constant, as in `SELECT u.b, 'z' AS s`, or one of the outer row. With 8,000 rows in both tables and 3 threads, that
       takes at most 2 ms instead of 1.3 to 2.4 seconds (#1239).
 - **Sancho reads times in microseconds, milliseconds or seconds** more than three times as fast. `max(ts)` over 10 million rows with
-  microseconds takes 32 instead of 108 ms with one thread, on a machine that also did other work (#1237). <!-- waits for #1237 -->
+  microseconds takes 32 instead of 108 ms with one thread, on a machine that also did other work (#1237).
 - **Sancho calculates with times much faster.** `count(where a - 5 min > t)` over 10 million rows takes 51 instead of 310 ms with one thread.
   A lookup of the last 5 minutes for each of 10,000 rows, in 10,000 others, takes 0.5 instead of 1.6 seconds with 4 threads, on a
   machine that also did other work (#1230).
@@ -74,9 +74,11 @@ quiet dual 64-core EPYC 7763.
   also takes 716 instead of 388 MB (#1236). <!-- waits for #1236 -->
 - **A condition on a column that a `LATERAL` subquery takes from the outer row** can cost time if no outer row meets it: 11.7 instead of
   4.6 ms with 4 million rows (#1239).
-- **Some large groupings need more memory at their peak,** because their threads wait less for each other: ClickBench query 15 with 64
-  threads 1,346 instead of 1,216 MB (#1215). A `GROUP BY` over a stream of unknown length can also
-  need more: 919 instead of 378 MB in the one such case that we found, and less time (#1226).
+- **Some large groupings need more memory at their peak:**
+    - ClickBench query 15 with 64 threads takes 1,346 instead of 1,216 MB, because its threads wait less for each other (#1215).
+    - A `GROUP BY` over a stream of unknown length took 919 instead of 378 MB in the one such case that we found, and less time (#1226).
+    - After a filter, over Parquet files: to count the 8.5 million rows of one ClickBench counter by user takes 76 instead of 45 MB with 12
+      threads, and 81 instead of 63 MB with 32 (#1236). <!-- waits for #1236 -->
 
 ## 0.7.0
 
