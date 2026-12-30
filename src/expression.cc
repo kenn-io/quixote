@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "composed_reductions.h"
 #include "expression.h"
 #include "plan_work.h"
 #include "time_format.h"
@@ -1081,7 +1082,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }
   result->place = node.place;
   if (IsAggregate(node.op)) return [&]() QUIXOTE_OWN_FRAME -> Binding {
-    if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
+    if (!reduction) throw EngineError(ErrorCode::Invalid, "an aggregate cannot stand here: not inside of another aggregate, and not in a condition or a value for each row");
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
@@ -2216,6 +2217,8 @@ BoundPlan StageInput(const BoundPlan& input) {
 }
 }  // namespace
 
+bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean; }
+bool IsReduction(Op op) { return IsAggregate(op) || op == Op::CallAggregate; }
 bool ReadsFrame(Op op) {
   return IsAggregate(op) || op == Op::FirstValue || op == Op::LastValue || op == Op::NthValue;
 }
@@ -2254,6 +2257,8 @@ namespace {
 struct SpecialAggregates {
   bool collected = false, distinct = false;
   bool extreme = false;  // MIN or MAX, which is only special for lists, structs and maps
+  bool any = false;
+  bool composed = false;  // An aggregate stands inside of an expression that is none itself, as in sum(a) / sum(b).
 };
 void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
   CheckStack();
@@ -2261,13 +2266,21 @@ void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
   found.collected |= ReadsCollected(node.op);
   found.distinct |= IsDistinctAggregate(node.op);
   found.extreme |= KeepsKey(node.op);
+  found.any |= IsReduction(node.op);
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child) FindSpecial(*child, found);
   for (const auto& [name, field] : node.fields) FindSpecial(*field, found);
 }
 SpecialAggregates FindSpecial(const std::vector<Expr>& expressions) {
   SpecialAggregates found;
-  for (const auto& expr : expressions) FindSpecial(ExprAccess::Get(expr), found);
+  for (const auto& expr : expressions) {
+    const auto* node = &ExprAccess::Get(expr);
+    while (node->op == Op::Alias) node = node->left.get();
+    const auto others = std::exchange(found.any, false);
+    FindSpecial(*node, found);
+    found.composed |= found.any && !IsReduction(node->op);
+    found.any |= others;
+  }
   return found;
 }
 bool ReadsCollected(const Expr& expr) {
@@ -2696,8 +2709,9 @@ void ThrowUnknown(std::string message, std::span<const Field> fields, const std:
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   const PlanWorkAllowance allowance(expressions.size());
-  if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
   const auto special = FindSpecial(expressions);
+  if (special.composed) return BindComposedReductions(input, nullptr, expressions);
+  if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
   if (special.collected) return BindCollected(input, {}, expressions);
   if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
   if (special.extreme)
@@ -3216,8 +3230,9 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   const PlanWorkAllowance allowance(keys.size() + aggregates.size());
-  if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
   const auto special = FindSpecial(aggregates);
+  if (special.composed) return BindComposedReductions(input, &keys, aggregates);
+  if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
   if (special.collected) return BindCollected(input, keys, aggregates);
   // Without keys all rows are one group, also if there are none, as in a select of reductions.
   if (keys.empty()) {

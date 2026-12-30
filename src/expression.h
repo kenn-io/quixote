@@ -237,6 +237,10 @@ inline bool IsDistinctAggregate(Op op) {
 }
 // Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
 bool ReadsFrame(Op op);
+// What window() takes.
+bool IsWindowFunction(Op op);
+// What agg() takes: an aggregate, also one of the host.
+bool IsReduction(Op op);
 // The reduction that a distinct aggregate applies to each distinct value.
 inline Op BaseAggregateOp(Op op) {
   switch (op) {
