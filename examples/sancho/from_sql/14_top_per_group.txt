@@ -1,0 +1,4 @@
+id   status  amount
+int  text    float
+13   paid    90.0
+11   open    70.0

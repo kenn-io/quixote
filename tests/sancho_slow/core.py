@@ -17,6 +17,7 @@ class Expr:
     at           the name of the walked row that becomes the current one
     aggregate    an Aggregate, with the arguments as parts
     pick, there  a Pick. `pick` is the value of its one part with that row
+    line         a line of the table, its one part, where a condition of the same table reads it
     functions    what they were given as constants, such as a zone
     """
     op: str
@@ -65,7 +66,7 @@ class Aggregate:
 
 @dataclass(eq=False)
 class Pick:
-    way: str  # first, last or single
+    way: str  # first, last or single, or key for the only one with the values of a key, whatever the cut lets through
     line: Members | Own | Rows
     condition: Expr | None = None
 
@@ -96,6 +97,8 @@ class Table:
     expects: list[Expr] = field(default_factory=list)
     having: list[Expr] = field(default_factory=list)
     sort: list[tuple[Expr, bool]] = field(default_factory=list)
+    sorted: bool = False  # Whether the rows are given out as the source gives them, because a `sort by` has put them in order there.
+    timed: bool = False  # Then windows go by the time all the same.
     first: tuple[int, list[str]] | None = None
     seen: Lines = field(default_factory=Lines)  # For the tables below. `keep only` can take the lines away.
     delay: int = 0

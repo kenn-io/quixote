@@ -99,6 +99,20 @@ void OnlyTheBestGroupsAreLookedUp(const std::shared_ptr<Runtime>& runtime) {
        " GROUP BY boss.id, boss.name, boss.office, worker.shift ORDER BY n DESC, boss.id DESC, worker.shift LIMIT 3", {}, {{3, 256}}}});
 }
 
+// A condition on the columns of a LATERAL subquery is tested on the rows of its table, before they are paired with others.
+void ConditionsMoveIntoLateral(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (a INTEGER, b INTEGER)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE u (a INTEGER, b INTEGER)", "INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)"});
+  const std::string plain = "SELECT u.a, u.b FROM u WHERE u.a < t.a", scan = "table -> filter";
+  for (const std::string& query : std::vector<std::string>{plain, "SELECT DISTINCT u.a, u.b FROM u WHERE u.a < t.a", "SELECT u.b, count(*) FROM u WHERE u.a < t.a GROUP BY 1"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + query + ") l WHERE l.b = 2", {{scan, 1}}}, {"SELECT * FROM t LEFT JOIN LATERAL (" + query + ") l ON l.b = 2", {{scan, 1}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + plain + " UNION ALL " + plain + ") l WHERE l.b = 2", {{scan, 2}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + plain + ") l ON true WHERE l.b = 2 OR l.b IS NULL", {{scan, 0}}},
+                  {"SELECT * FROM t, LATERAL (" + plain + " ORDER BY u.a LIMIT 1) l WHERE l.b = 2", {{scan, 0}}},
+                  // With one more column of t, the subquery would be planned for more values.
+                  {"SELECT * FROM t, LATERAL (" + plain + ") l WHERE l.b = t.b", {{scan, 0}}}});
+}
+
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
 void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -175,7 +189,9 @@ void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
   Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
   const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
   Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
-                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}}});
+                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}},
+                  // Without an order any row will do.
+                  {"SELECT * FROM t, LATERAL (SELECT u.a, u.b, u.a + u.b FROM many u WHERE u.a <= t.a LIMIT 1) l", {{"window", 0}, {"group [", 1}}}});
 }
 
 // EXPLAIN writes a part that a query reads in many places only once, and then its number. Otherwise its text would double with
@@ -207,6 +223,7 @@ int main() {
   RUN(OperatorsOfBitsAreLikeOthers(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
+  RUN(ConditionsMoveIntoLateral(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));

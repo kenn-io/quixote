@@ -98,6 +98,9 @@ def test_a_date_with_a_time_of_day_is_its_day(subtests):
                 assert got.cast(pa.int64() if given is d else pa.int32()).to_pylist() == [day * per_unit for day in want]
             in_sql = session.sql(f"SELECT time_bucket(INTERVAL '{width[0]} {width[1]}s', d) AS b FROM t ORDER BY i").to_arrow()["b"]
             assert in_sql.type == pa.date32() and in_sql.cast(pa.int32()).to_pylist() == want
+            for third in ("INTERVAL 5 HOUR", "INTERVAL '-1 day'", "DATE '2024-01-02'", "TIMESTAMP '2024-01-02 06:00'"):
+                both = session.sql(f"SELECT time_bucket(INTERVAL '{width[0]} {width[1]}s', d, {third}) AS a, time_bucket(INTERVAL '{width[0]} {width[1]}s', d::DATE, {third}) AS b FROM t").to_arrow()
+                assert both["a"].equals(both["b"])
 
 
 def test_a_bucket_of_a_bucket_is_bound_once():

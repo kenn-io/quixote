@@ -1,0 +1,13 @@
+let NY = "America/New_York"
+
+input readings
+  series place : text
+  time   ts : instant
+  celsius : float
+
+table daily: each group of readings by place, day = date(ts, NY)
+  lowest  = min(celsius)
+  highest = max(celsius)
+  night   = min(celsius where time_of_day(ts, NY) >= 22:00)
+  weekday = weekday(day)
+  hours   = (midnight(day + 1 day, NY) - midnight(day, NY)) / 1 h

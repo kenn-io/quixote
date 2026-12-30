@@ -139,7 +139,7 @@ id int64  a int64  b int64  c int64  e int64
 5         5        6        50       NULL
 
 query
-SELECT count(*) AS n FROM (SELECT lag(x, 1, id) OVER (ORDER BY id) AS a FROM t WHERE false) AS q
+SELECT count(*) AS n, max(a) AS a FROM (SELECT lag(x, 1, id) OVER (ORDER BY id) AS a FROM t WHERE false) AS q
 ----
-n int64
-0
+n int64  a int64
+0        NULL

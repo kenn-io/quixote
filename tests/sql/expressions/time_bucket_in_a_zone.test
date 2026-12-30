@@ -58,14 +58,16 @@ t timestamp(us, UTC)    havana timestamp(us, UTC)  sao_paulo timestamp(us, UTC)
 2024-11-03 05:00:00+00  2024-11-03 04:00:00+00     2024-11-03 03:00:00+00
 NULL                    NULL                       NULL
 
-# So the date of the bucket is the local date of each time in it, which it is not in DuckDB for that hour.
+# So the date of the bucket is the local date of each time in it, which it is not in DuckDB for that hour. The clocks there change at
+# 04:00 or 05:00 UTC, so three hours of a day are enough to see each of the 116 changes from both sides.
 skipif duckdb
 query
 SELECT zone, count(*) AS times, count(*) FILTER (WHERE (start AT TIME ZONE 'America/Havana')::DATE = (t AT TIME ZONE 'America/Havana')::DATE AND start <= t) AS same
-FROM (SELECT 'Havana' AS zone, t, time_bucket(INTERVAL 1 DAY, t, 'America/Havana') AS start FROM generate_series(TIMESTAMPTZ '1969-06-01 00:30Z', TIMESTAMPTZ '2030-06-01 00:30Z', INTERVAL 1 HOUR) AS s(t)) GROUP BY zone
+FROM (SELECT 'Havana' AS zone, t, time_bucket(INTERVAL 1 DAY, t, 'America/Havana') AS start
+  FROM (SELECT day + h * INTERVAL 1 HOUR AS t FROM generate_series(TIMESTAMPTZ '1969-06-01 03:30Z', TIMESTAMPTZ '2030-06-01 03:30Z', INTERVAL 1 DAY) AS s(day), range(3) AS r(h))) GROUP BY zone
 ----
 zone utf8  times int64  same int64
-Havana     534721       534721
+Havana     66843        66843
 
 query
 SELECT time_bucket(INTERVAL 1 DAY, t, NULL) AS no_zone, time_bucket(NULL, t, 'UTC') AS no_width, time_bucket(INTERVAL 1 DAY, NULL::TIMESTAMPTZ, 'UTC') AS no_time FROM x
@@ -92,10 +94,3 @@ statement error Invalid
 SELECT time_bucket(INTERVAL 0 DAY, t, 'UTC') FROM x
 ----
 time_bucket requires a positive interval
-
-# DuckDB has this.
-skipif duckdb
-statement error NotImplemented
-SELECT time_bucket(INTERVAL 1 DAY, t, INTERVAL 5 HOUR) FROM x
-----
-time_bucket with an origin or offset is not supported

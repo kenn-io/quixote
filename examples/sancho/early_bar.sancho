@@ -1,0 +1,10 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+table bars: each group of trades by sym, start = floor(ts, 5 min)
+  high = max(price)
+
+table result: each row of trades
+  high = last(bars of sym through ts).high

@@ -3129,6 +3129,53 @@ void PartitionsCollectRowsForAPass() {
   CHECK(most("n", 64, 0, true) <= few);  // Groups that a context handed over do not wait for more rows.
 }
 
+// Once nearly all contexts have nothing left to read, the rows of the last ones wait in the queues, and all contexts group
+// them. That goes for full queues too, but not for rows that need more than an eighth of the free memory with their groups.
+void RowsWaitForTheEndOfTheInput() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, false, {}}, {"n", Type::Int64, false, {}}}, {}}, numbers{{{"n", Type::Int64, false, {}}}, {}};
+  constexpr size_t partitions = 4, chunk_rows = 8, batch_rows = 128, rows = 4 * batch_rows;
+  struct Case { const char* key; size_t group_bytes; bool input_ends = true, hand_over = false; };
+  const auto all_wait = [&](const Case& c) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col(c.key)}, {CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 1 << 10, c.group_bytes);
+    if (c.input_ends) radix.InputEnds();
+    GroupContext own;
+    size_t waiting = 0, groups = 0;
+    for (size_t first = 0; first < rows; first += batch_rows) {
+      std::vector<Cell> values;
+      std::vector<std::string> texts;
+      for (size_t i = 0; i < batch_rows; ++i) {
+        values.push_back(int64_t((first + i) * 7919));
+        texts.push_back(std::to_string(*values.back()) + std::string(1000, 'x'));
+      }
+      const auto fixed = FixtureBatch(numbers, {values});
+      const auto text = MakeStrings(budget, batch_rows, 4, [&](size_t i) -> StringValue { return texts[i]; });
+      const std::array columns{text, Columns(fixed)[0]};
+      if (c.hand_over && !first) {
+        own.Init(&resource, plan);
+        AccumulateGroups(scratch, plan, columns, 0, batch_rows / 2, {}, *own.state);
+        CHECK(radix.FlushLocalGroupState(0, own) && radix.PartialBytes());
+      }
+      CHECK(radix.ScatterBatch(0, scratch, columns, 0, batch_rows, {}, SIZE_MAX).empty());
+      waiting = std::max(waiting, radix.PendingRows());
+    }
+    radix.FinishWorkerFlush(0);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    CHECK(groups == rows);
+    return waiting >= rows;  // Groups that were handed over count as well.
+  };
+  CHECK(all_wait({"n", 64}));
+  CHECK(!all_wait({.key = "n", .group_bytes = 64, .input_ends = false}));
+  CHECK(!all_wait({"n", 2048}));
+  CHECK(!all_wait({"k", 64}));  // The texts take more than the share.
+  CHECK(!all_wait({.key = "n", .group_bytes = 64, .hand_over = true}));  // Such groups take more memory than in a table.
+}
+
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
@@ -5259,6 +5306,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       RUN(PartitionsCollectRowsForAPass());
+      RUN(RowsWaitForTheEndOfTheInput());
       RUN(PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext());
       RUN(RowsDoNotWaitForALateSample());
       RUN(RowsOfNewGroupsWaitInAnyOrder());

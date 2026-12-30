@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <array>
 #include <ranges>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include "batch.h"
@@ -61,7 +63,7 @@ class TakenRows {
   // What one clause makes of its rows.
   Query Changes(size_t clause, std::vector<ExprAst> values, const PreparedChanges& prepared) const {
     const auto& c = merge_.clauses[clause];
-    Relation rows{rel_.query.Filter(Col(taken_by_).Equal(Lit(static_cast<int64_t>(clause)))), Visible(c.rows)};
+    Relation rows{rel_.query.Filter(Col(taken_by_).Equal(Lit(static_cast<int64_t>(clause)))), Visible(c.rows).front().columns};
     for (const auto& column : rel_.columns)
       if (column.folded_name.empty()) rows.columns.push_back(column);
     return SelectChanges(st_, std::move(rows), c.action == Action::Insert ? "" : place_, c.action == Action::Delete,
@@ -80,13 +82,14 @@ class TakenRows {
                              (clause.rows == Rows::NotMatched ? "source" : "table") + " stands alone");
       });
     }
-    SettleOnNames(st_, expr, {{rel_.query, Visible(clause.rows)}}, {0});
+    SettleOnNames(st_, expr, Visible(clause.rows), {0});
     return expr;
   }
   // A column of the row in the target.
   ExprAst Old(size_t column, Position pos) const { return PhysicalColumn(target_.at(column).physical, pos); }
 
  private:
+  const std::vector<Relation>& Visible(Rows rows) const { return visible_[static_cast<size_t>(rows)]; }
   bool Has(Rows rows) const {
     return rows == Rows::Matched ? pairs_ : rows == Rows::NotMatched ? source_alone_ : target_alone_;
   }
@@ -122,6 +125,20 @@ class TakenRows {
     join.right = PlannedTable(target_first ? source : target, merge_.pos);
     SetNesting(join);
     rel_ = PlanFromClause(st_, &join);
+
+    const auto names = [](const std::vector<ColumnRef>& columns) {
+      std::unordered_set<std::string_view> out;
+      for (const auto& c : columns) out.insert(c.physical);
+      return out;
+    };
+    const auto of_target = names(target_), of_source = names(source_);
+    for (const auto rows : {Rows::Matched, Rows::NotMatched, Rows::NotMatchedBySource}) {
+      Relation seen{rel_.query, {}};
+      for (const auto& c : rel_.columns)
+        if (!c.folded_name.empty() && ((rows != Rows::NotMatched && of_target.contains(c.physical)) ||
+                                       (rows != Rows::NotMatchedBySource && of_source.contains(c.physical)))) seen.columns.push_back(c);
+      visible_[static_cast<size_t>(rows)].push_back(std::move(seen));
+    }
   }
 
   // Which rows of the join are those that clauses for `rows` can take, or nothing if all are.
@@ -131,17 +148,6 @@ class TakenRows {
     if (rows == Rows::NotMatchedBySource) return Col(mark_).IsNull();
     if (!target_alone_) return Col(place_).IsNotNull();
     return source_alone_ ? Col(place_).IsNotNull().And(Col(mark_).IsNotNull()) : Col(mark_).IsNotNull();
-  }
-
-  // The columns that a clause for `rows` can name.
-  std::vector<ColumnRef> Visible(Rows rows) const {
-    std::vector<ColumnRef> out;
-    for (const auto& c : rel_.columns) {
-      const auto of = [&](const auto& side) { return std::ranges::find(side, c.physical, &ColumnRef::physical) != side.end(); };
-      if (!c.folded_name.empty() && ((rows != Rows::NotMatched && of(target_)) || (rows != Rows::NotMatchedBySource && of(source_))))
-        out.push_back(c);
-    }
-    return out;
   }
 
   void AddClauses() {
@@ -183,6 +189,8 @@ class TakenRows {
   bool pairs_ = false, source_alone_ = false, target_alone_ = false;
   std::vector<ColumnRef> target_, source_;
   Relation rel_{*st_.rewrite_source, {}};
+  // For each kind of rows, one relation with the columns that its clauses can name. Every expression in them asks for these.
+  std::array<std::vector<Relation>, 3> visible_;
   std::string place_, mark_, taken_by_;
 };
 

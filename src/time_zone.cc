@@ -58,7 +58,10 @@ size_t Distance(std::string_view a, std::string_view b) {
 
 std::string_view TimeZone::Version() { return kTimeZoneVersion; }
 
-bool TimeZone::Exists(std::string_view name) { return Search(name); }
+std::string_view TimeZone::Spelled(std::string_view name) {
+  const auto* const found = Search(name);
+  return found ? found->name : std::string_view();
+}
 
 std::shared_ptr<const TimeZone> TimeZone::Find(std::string_view name) {
   const auto* const found = Search(name);
@@ -136,6 +139,11 @@ TimeZone::Span TimeZone::PlainSpanAt(int64_t local) const {
   const auto begin = i ? starts[i] + std::max(offsets[i - 1], offsets[i]) + 1 : INT64_MIN;
   const auto end = starts[i + 1] == INT64_MAX ? INT64_MAX : starts[i + 1] + std::min(offsets[i], offsets[i + 1]);
   return {Offsets::Later(begin, cycles), Offsets::Later(end, cycles), offsets[i]};
+}
+
+std::vector<std::string_view> TimeZone::Names() {
+  const auto names = std::views::transform(kNames, &ZoneName::name);
+  return {names.begin(), names.end()};
 }
 
 std::string_view TimeZone::Similar(std::string_view name) {

@@ -215,3 +215,13 @@ table result: each row of staff
 ----
 line 5, column 7: nothing here says of which type this is
     write it beside a value, as in `price if price > 0 else missing`
+
+# The word alone has no type, so there is nothing to ask.
+program error Invalid
+input staff
+  key id : int
+
+table result: each row of staff
+  one = 1 if missing is present else 2
+----
+line 5, column 14: nothing here says of which type this is

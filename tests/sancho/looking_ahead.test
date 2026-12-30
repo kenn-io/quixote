@@ -1,0 +1,231 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00', 10.5::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 14:31:30+00', 11.0),
+  ('A', TIMESTAMPTZ '2026-01-05 14:33:00+00', 9.0), ('B', TIMESTAMPTZ '2026-01-05 14:30:05+00', 20.0)) AS t(sym, ts, price)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 12.0),
+  ('A', TIMESTAMPTZ '2026-01-05 14:32:30+00', 13.0), ('A', TIMESTAMPTZ '2026-01-05 14:33:00+00', 14.0), ('B', TIMESTAMPTZ '2026-01-05 14:30:05+00', 21.0)) AS t(sym, ts, mid)
+
+# What a trade was worth a minute later is not known when it happens. Whoever wants to know it afterwards says so, and the mark goes on
+# with the column.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float
+
+table result: each row of trades
+  let now = last(quotes of sym through ts)
+  let then = last(quotes of sym through ts + 1 min)
+  above = price - now.mid
+  hindsight later = then.mid - now.mid
+----
+sym utf8  ts timestamp(ns, UTC)   above float64?  later float64?
+A         2026-01-05 14:30:01+00  0.5             2.0
+A         2026-01-05 14:31:30+00  -1.0            1.0
+A         2026-01-05 14:33:00+00  -5.0            0.0
+B         2026-01-05 14:30:05+00  -1.0            0.0
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float
+
+table result: each row of trades
+  let then = last(quotes of sym through ts + 1 min)
+  later = then.mid - price
+----
+line 12, column 14: 'later' is not known yet when its row is (at ts): it uses rows of 'quotes' that can become known up to 1 min after this row
+    write `last(quotes of sym through ts)`, or write `hindsight later = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table marked: each row of trades
+  hindsight next = last(trades of sym from ts + 1 ns).price
+
+table result: each row of marked
+  x = next * 2
+----
+line 10, column 3: 'x' is not known yet when its row is (at ts): 'next' of 'marked' is marked `hindsight`
+    write `hindsight x = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  hindsight x = price * 2
+----
+line 7, column 13: 'x' is known with its row and needs no `hindsight`
+    leave out the mark
+
+# A bar is known when it is over. The one before is known at the beginning of the next one, and the checker sees that both lie on the
+# same grid. A trade finds the last one that is complete with `known by`.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table bars: each group of trades by sym, start = floor(ts, 1 min)
+  close = last(price)
+
+table result: each row of trades
+  complete = last(bars of sym known by ts).start
+  earlier  = last(bars of sym before floor(ts, 1 min)).close
+  two      = last(bars of sym through ts - 1 min).start
+----
+sym utf8  ts timestamp(ns, UTC)   complete timestamp(ns, UTC)?  earlier float64?  two timestamp(ns, UTC)?
+A         2026-01-05 14:30:01+00  NULL                          NULL              NULL
+A         2026-01-05 14:31:30+00  2026-01-05 14:30:00+00        10.5              2026-01-05 14:30:00+00
+A         2026-01-05 14:33:00+00  2026-01-05 14:31:00+00        11.0              2026-01-05 14:31:00+00
+B         2026-01-05 14:30:05+00  NULL                          NULL              NULL
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table bars: each group of trades by sym, start = floor(ts, 1 min)
+  close = last(price)
+
+table result: each row of trades
+  x = last(bars of sym through ts).close
+----
+line 10, column 7: 'x' is not known yet when its row is (at ts): it uses rows of 'bars' that can become known up to 1 min after this row
+    a row of 'bars' is known 1 min after its time: write `known by ts` at the end of the cut, or write `hindsight x = …` if that is meant
+
+# Data that come late say so, and the rows of the table are then known later, too.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float
+  known ts + 90 s
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  mid = last(quotes of sym known by ts).mid
+  old = last(quotes of sym from ts - 2 min before ts known by ts).mid
+  at  = last(quotes of sym at ts - 2 min).mid
+----
+sym utf8  ts timestamp(ns, UTC)   mid float64?  old float64?  at float64?
+A         2026-01-05 14:30:01+00  NULL          NULL          NULL
+A         2026-01-05 14:31:30+00  10.0          10.0          NULL
+A         2026-01-05 14:33:00+00  12.0          12.0          12.0
+B         2026-01-05 14:30:05+00  NULL          NULL          NULL
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float
+  known ts + 90 s
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  mid = last(quotes of sym through ts).mid
+----
+line 13, column 9: 'mid' is not known yet when its row is (at ts): it uses rows of 'quotes' that can become known up to 1 min 30 s after this row
+    a row of 'quotes' is known 1 min 30 s after its time: write `known by ts` at the end of the cut, or write `hindsight mid = …` if that is meant
+
+# The rows of a table are chosen by what is known, or the whole table is marked. Then nothing with a time can use it without a mark.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades where last(trades of sym from ts + 1 ns).price > price
+  keep price
+----
+line 6, column 40: `where` looks ahead: the rows of 'trades' have no end in time that can be compared with this row
+    write `last(trades of sym through ts)`, or write `hindsight table result` if that is meant
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+hindsight table rising: each row of trades where last(trades of sym from ts + 1 ns through ts + 90 s).price > price
+  keep price
+
+table result: one group of rising
+  rows = count()
+----
+rows int64
+1
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+hindsight table best: each row of trades where price > 10
+  keep price
+
+table result: each row of best
+  keep price
+----
+line 9, column 7: 'result' has a time, but 'best' is complete only at the end of the data
+    write `hindsight table result` if that is meant
+
+# A total of all trades is complete only at the end, so no trade can use it. A report without a time can use everything.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table lasts: each row of trades
+  first = last(trades of sym).price
+----
+line 7, column 11: 'first' is not known yet when its row is (at ts): the rows of 'trades' have no end in time that can be compared with this row
+    write `last(trades of sym through ts)`, or write `hindsight first = …` if that is meant
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table symbols: each group of trades by sym
+  rows = count()
+
+table result: each row of symbols
+  keep rows
+  close = last(trades of sym).price
+----
+sym utf8  rows int64  close float64?
+A         3           9.0
+B         1           20.0

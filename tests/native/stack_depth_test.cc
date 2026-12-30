@@ -467,6 +467,7 @@ void LongChainTest() {
 void SanchoTest() {
   Session session(Runtime::Make({.cpu_threads = 1}));
   (void)session.Execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x");
+  (void)session.Execute("CREATE TABLE c AS SELECT 'a' AS s, 'a' AS x");
   const auto run = [&](const std::string& program) -> std::string {
     try { (void)session.Sancho(program).Collect(); }
     catch (const EngineError& e) { return e.what(); }
@@ -482,6 +483,12 @@ void SanchoTest() {
       {"sums in brackets", [&](size_t n) { return row(Repeat("x - (", n) + "x" + Repeat(")", n)); }, 60},
       {"minus signs", [&](size_t n) { return row(Repeat("- ", n) + "x"); }, 60},
       {"calls", [&](size_t n) { return row(Repeat("float(", n) + "x" + Repeat(")", n)); }, 60},
+      {"calls of two values", [&](size_t n) { return row(Repeat("greatest(", n) + "x" + Repeat(", x)", n)); }, 60},
+      {"calls in the second value", [&](size_t n) { return row(Repeat("least(x, ", n) + "x" + Repeat(")", n)); }, 60},
+      {"texts in texts", [&](size_t n) { return row(Repeat("concat(text(", n) + "x" + Repeat("), s)", n)); }, 20, 200},
+      {"weeks of weeks", [&](size_t n) { return row(Repeat("floor(", n) + "date(ts, \"UTC\")" + Repeat(", 1 week)", n)); }, 60},
+      {"lookups before weeks of weeks", [&](size_t n) { return last("t of s before midnight(" + Repeat("floor(", n) + "date(ts, \"UTC\")" + Repeat(", 1 week)", n) + ", \"UTC\")"); }, 60},
+      {"powers", [&](size_t n) { return row(Repeat("(", n) + "x" + Repeat(" ^ 2)", n)); }, 60},
       {"conditions", [&](size_t n) { return row("1 if x > 0" + Repeat(" and x > 1 or x > 2", n / 2) + " else 2"); }, 100},
       {"conditions in brackets", [&](size_t n) { return row(Repeat("(x > 0) == (", n) + "x > 1" + Repeat(")", n)); }, 40},
       {"negations", [&](size_t n) { return row(Repeat("not ", n) + "x > 1"); }, 60},
@@ -490,6 +497,15 @@ void SanchoTest() {
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
       {"lookups", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = last(t of s through ts).x"; })); }, 40, 200},
+      {"lookups in lookups", [&](size_t n) { return last(Repeat("t of s through last(", n) + "t of s through ts" + Repeat(").ts", n)); }, 40, 200},
+      {"lookups of the same time in lookups", [&](size_t n) { return last(Repeat("t of s at last(", n) + "t of s at ts" + Repeat(").ts", n)); }, 40, 200},
+      {"windows in windows", [&](size_t n) { return row(Repeat("max(last up to 2 rows of ", n) + "x" + Repeat(")", n)); }, 40, 200},
+      {"conditions of windows in one another", [&](size_t n) { return row(Repeat("count(history of this where 0 < ", n) + "x" + Repeat(")", n)); }, 40, 200},
+      {"rows before rows", [&](size_t n) { return row(Repeat("prior(", n) + "x" + Repeat(")", n)); }, 40, 200},
+      {"conditions about other rows", [&](size_t n) { return row("count(t as o through ts where o.s == s" + Repeat(" and o.x > 0", n) + ")"); }, 60},
+      {"many other rows", [&](size_t n) { return row("0" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = count(t as o through ts where o.s == s and o.x > " + std::to_string(i) + ")"; })); }, 40, 200},
+      {"keys in keys", [&](size_t n) { return "input c\n  key s : text\n  x : text\n\ntable r: each row of c\n  y = " + Repeat("c[", n) + "s" + Repeat("].x", n) + "\n"; }, 40, 200},
+      {"times that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "ts") + " - 1 s"; }) + "\n  z = last(t of s through a" + std::to_string(n - 1) + ").x"); }, 300, 700},
   }, run);
   // These are refused at every size, and only a stack that is too small for them would end the program.
   const auto refused = [&](const char* name, const std::function<std::string(size_t)>& program) {
@@ -498,11 +514,15 @@ void SanchoTest() {
   };
   refused("rows of rows", [&](size_t n) { return last(Repeat("t of ", n) + "s through ts"); });
   refused("rows of rows in brackets", [&](size_t n) { return last(Repeat("t of (", n) + "s" + Repeat(")", n) + " through ts"); });
-  refused("rows up to rows", [&](size_t n) { return last(Repeat("t of s through last(", n) + "t of s through ts" + Repeat(").ts", n)); });
   refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
   refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
-  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < "})
+  refused("power of powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ ", n) + "nope"); });
+  refused("power of negative powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ -", n) + "nope"); });
+  refused("days after days of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + 1 day", n)); });
+  refused("midnights of an unknown name", [&](size_t n) { return row(Repeat("midnight(date(", n) + "nope" + Repeat(", \"UTC\"), \"UTC\")", n)); });
+  refused("lookups before days that are too late", [&](size_t n) { return last("t of s before midnight(date(ts, \"UTC\")" + Repeat(" + 1 day", n) + ", \"UTC\")"); });
+  for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t[", "exists(t as o where ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round(", "midnight(date("})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }
 

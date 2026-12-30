@@ -524,6 +524,18 @@ void AtIsAName() {
 }
 }  // namespace
 
+// A catalog can run a program in Sancho for its answer. A mistake in that one says nothing about the program that is checked.
+void AMistakeOfTheHostIsNoneOfTheProgram() {
+  Fixture f;
+  f.session.Execute("CREATE TEMP VIEW seen AS SELECT v FROM lake.s.a");
+  const std::string program = "input seen\n  v : int\n\ntable result: each row of seen\n  keep v\n";
+  CHECK(f.session.CheckSancho(program).empty());
+  f.lake->before_answer = [&](const std::string&) { (void)f.session.Sancho("input a\n  v : int\n\n\n\ntable b: each row of a\n  w = nothing\n"); };
+  CHECK(Has(Fails([&] { (void)f.session.CheckSancho(program); }), "line 7, column 7"));
+  // One of its own is found before anybody is asked.
+  CHECK(f.session.CheckSancho("input seen\n  v : int\n\ntable result: each row of seen\n  w = nothing\n").at(0).line == 5);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"one moment", AStatementReadsOneMoment},
@@ -537,6 +549,7 @@ int main() {
       {"no version", NoVersionIsAnError},
       {"parameters", ParametersOfAVersion},
       {"at", AtIsAName},
+      {"a mistake of the host", AMistakeOfTheHostIsNoneOfTheProgram},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

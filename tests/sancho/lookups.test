@@ -115,19 +115,26 @@ A         2026-01-05 14:30:02+00  B            NULL          0.25
 B         2026-01-05 14:30:03+00  A            9.5           NULL
 C         2026-01-05 14:30:01+00  A            -3.0          NULL
 
-# Texts that are missing are the same series in a table, but a lookup from there has to say what it means.
-program error NotImplemented
-input trades
-  series sym : text?
+# A row that the first part of a condition drops computes nothing for the second one. The size of C does not fit an int if it doubles.
+statement ok
+CREATE TABLE sizes AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 3::BIGINT), ('C', TIMESTAMPTZ '2026-01-05 14:30:03+00', 9223372036854775807)) AS t(sym, ts, size)
+
+program
+input sizes
+  series sym : text
   time ts : instant
-  price : float
+  size : int
 
 input quotes
-  series sym : text?
+  series sym : text
   time ts : instant
   mid : float?
 
-table result: each row of trades
-  mid = last(quotes of sym through ts).mid
+table result: each row of sizes
+  let quote = last(quotes of sym through ts)
+  twice = size * 2
+  where quote.mid > 1.0 and twice > 5
 ----
-line 12, column 24: a lookup where both sides can be missing is not supported yet
+sym utf8  ts timestamp(ns, UTC)   twice int64
+A         2026-01-05 14:30:02+00  6

@@ -1,6 +1,7 @@
 """The meaning of a program: section 4 for tables, section 6 and appendix A for expressions. Row by row, and every row anew."""
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime
 import math
 
@@ -9,7 +10,7 @@ from .aggregates import Options, Step, aggregate
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
 from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
                     stretches, with_keys)
-from .values import (EPOCH, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
+from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
 
 
@@ -35,8 +36,22 @@ def by_order(table_lines) -> list[tuple]:
     return [(column(name), down) for name, down in table_lines.order]
 
 
+def by_time(table: Table) -> list[tuple]:
+    """How `first` and `last` go over the rows of a table that stand as it gives them: those of one time, and all without a time, stay so."""
+    return by_order(table.seen)[:1] if table.timed else []
+
+
 def by_lines(table_lines) -> list[tuple]:
     return [*((column(name), False) for name in table_lines.series), *by_order(table_lines)]
+
+
+def by_key(expressions: list[Expr]):
+    """Every lookup by key in them. Each is made for every row or member, also where nobody asks for its value."""
+    for e in expressions:
+        line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
+        yield from by_key([*e.parts, *([e.info.condition] if line and e.info.condition else []), *([part for _, part in (*line.keys, *line.cut)] if isinstance(line, Rows) else [])])
+        if e.op == "pick" and e.info.way == "key":
+            yield e.info
 
 
 class Program:
@@ -52,7 +67,7 @@ class Program:
         return self.made[id(table)]
 
     def rows_with(self, table: Table, names: list[str], values: list) -> list[Row]:
-        """The rows of a table in its order alone, that have the same values in these columns."""
+        """The rows of a table that have the same values in these columns, by time. Those of one time, and all without a time, stand as the table gives them."""
         def mark(values: list) -> tuple:  # Equal for values that are the same, so that not every lookup has to look at every row.
             return tuple("NaN" if value != value else value for value in values)
 
@@ -61,7 +76,7 @@ class Program:
         known = (id(table), *names)
         if known not in self.found:
             self.found[known] = {}
-            for row in stably_sorted(self.rows(table), by_order(table.seen)):
+            for row in stably_sorted(self.rows(table), by_time(table)):
                 self.found[known].setdefault(mark(of_row(row)), []).append(row)
         return with_keys(self.found[known].get(mark(values), []), values, of_row)
 
@@ -71,21 +86,31 @@ class Making:
     def __init__(self, program: Program, table: Table):
         self.program, self.table = program, table
         self.rows: list[Row] = []
+        self.by_time: list[Row] = []  # The same rows for `within`.
+        self.along: dict[tuple[int, int, bool], object] = {}  # The values of windows, which can stand inside of one another, by the expression and the row.
+        self.for_all_rows = False  # Whether something is computed for each row, also where nobody asks for it.
 
     # Section 4
 
     def finished(self) -> list[Row]:
         table = self.table
-        rows = [row for row in self.bindings() if all(self.holds(e, row, {}) for e in table.where)]
-        rows = self.grouped(rows)
+        self.rows = self.bindings()
+        for e in table.where:
+            self.keep(e)
+        rows = self.grouped(self.rows)
         for name, e in table.roles:
             for row in rows:
                 row.values[name] = self.value(e, row, {})
         self.must_be_unique(rows)
-        rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
-        put_in_lines(series_of(rows, self.series_values) if table.lines.series or table.lines.order else [rows])
         self.rows = rows
+        if table.timed or not table.sorted:
+            self.rows = stably_sorted(rows, [*by_lines(table.lines), *((column(name), False) for name in table.key)])
+        self.by_time = stably_sorted(rows if table.sorted else self.rows, by_time(table))
+        put_in_lines(series_of(self.rows, self.series_values) if table.lines.series or table.lines.order else [self.rows])
+        if not table.sorted:
+            rows = self.rows
         for name, e in table.equations:
+            self.look_along_all(e)
             for row, value in [(row, self.value(e, row, {})) for row in rows]:
                 row.values[name] = value
         if not all(self.holds(e, row, {}) for e in table.expects for row in rows):
@@ -97,6 +122,50 @@ class Making:
             count, names = table.first
             rows = first_for_each(rows, count, lambda row: [row.values[name] for name in names])
         return [Row({name: row.values[name] for name in table.columns}) for row in rows]
+
+    def keep(self, e: Expr) -> None:
+        """Drops the rows for which a condition is not true. The second part of an `and` is only about those that the first one leaves."""
+        if e.op == "and":
+            for part in e.parts:
+                self.keep(part)
+            return
+        self.look_along_all(e)
+        self.rows = [row for row in self.rows if self.holds(e, row, {})]
+
+    def look_along_all(self, e: Expr) -> None:
+        self.for_all_rows = True
+        self.look_along(e)
+        self.for_all_rows = False
+
+    def look_along(self, e: Expr) -> None:
+        """Computes every aggregate and every lookup by key for every row or group, and what windows look along. So an error in it counts, also where no row looks at it,
+        or in the branch of an `if` that is not taken (6.6). The engine can also calculate a line that a condition reads before it looks at the condition."""
+        line = e.info.line if isinstance(e.info, (Aggregate, Pick)) else None
+        if isinstance(line, Members):  # Whatever stands inside is about them.
+            asked = list(by_key([*e.parts, *([e.info.condition] if e.info.condition else [])]))
+            for row in self.rows:
+                for member in row.members if asked else ():
+                    for pick in asked:
+                        self.picked(pick, row, {line.row: member})
+                self.value(e, row, {})
+            return
+        inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
+        inner += line.within if isinstance(line, Own) else [*(part for _, part in (*line.keys, *line.cut)), *([line.condition] if line.condition else [])] if isinstance(line, Rows) else []
+        for part in inner:
+            self.look_along(part)
+        for row in self.rows if e.op in ("shift", "aggregate", "line") or e.op == "pick" and e.info.way == "key" else ():
+            if e.op == "pick":
+                self.picked(e.info, row, {})
+            elif e.op != "aggregate":
+                self.value(e.parts[0], row, {})
+            elif e.info.walks:
+                if e.info.condition is None or self.holds(e.info.condition, row, {}):
+                    for part in e.parts:
+                        self.value(part, row, {})
+                # Also where a full window is still too short, and nobody sees the value.
+                self.aggregated(replace(e.info, line=replace(line, full=False)), e.parts, e.type, row, {})
+            else:
+                self.value(e, row, {})
 
     def series_values(self, row: Row) -> list:
         return [row.values[name] for name in self.table.lines.series]
@@ -136,6 +205,10 @@ class Making:
 
     def grouped(self, rows: list[Row]) -> list[Row]:
         table = self.table
+        for _, e in table.keys if table.kind == "group" else ():
+            self.look_along_all(e)
+        if table.kind in ("one", "group") and not table.split:
+            rows = stably_sorted(rows, [(lambda row, value=value: value(row.sources[0]), down) for value, down in by_time(table.sources[0])])
         if table.kind == "one":
             return [Row(members=[row.sources[0] for row in rows])]
         if table.kind != "group":
@@ -161,18 +234,28 @@ class Making:
 
     def value(self, e: Expr, row: Row, walked: dict):
         """The value of an expression for the current row and the walked rows of the aggregates around it."""
+        found = self.computed(e, row, walked)
+        # What nobody asks for can be about a row for which a condition around it is not true.
+        if found is None and not e.type.optional and not self.for_all_rows:
+            raise NeverMissing(f"`{e.op}` of the type {e.type} is missing in a row of {self.table.name}")
+        return found
+
+    def computed(self, e: Expr, row: Row, walked: dict):
         if e.op == "value":
             return e.info
+        if e.op == "line":
+            return self.value(e.parts[0], row, walked)
         if e.op == "column":
             whose, name = e.info
             return (row if whose == "own" else row.sources[whose] if isinstance(whose, int) else walked[whose]).values[name]
-        if e.op == "shift":
-            other = shifted(row.line, row.at, e.info)
-            return None if other is None else self.value(e.parts[0], other, walked)
+        if (e.op == "shift" or e.op == "aggregate" and e.info.walks) and not walked:
+            if (at := (id(e), id(row), self.for_all_rows)) not in self.along:
+                self.along[at] = self.looked(e, row, walked)
+            return self.along[at]
+        if e.op in ("shift", "aggregate"):
+            return self.looked(e, row, walked)
         if e.op == "at":
             return self.value(e.parts[0], walked[e.info], walked)
-        if e.op == "aggregate":
-            return self.aggregated(e.info, e.parts, e.type, row, walked)
         if e.op in ("pick", "there"):
             picked = self.picked(e.info, row, walked)
             if e.op == "there":
@@ -190,7 +273,15 @@ class Making:
             return first if first is not None else self.value(e.parts[1], row, walked)
         return operation(e, [self.value(part, row, walked) for part in e.parts])
 
+    def looked(self, e: Expr, row: Row, walked: dict):
+        if e.op == "aggregate":
+            return self.aggregated(e.info, e.parts, e.type, row, walked)
+        other = shifted(row.line, row.at, e.info)
+        return None if other is None else self.value(e.parts[0], other, walked)
+
     def picked(self, pick: Pick, row: Row, walked: dict) -> Row | None:
+        if pick.way == "key" and len(self.program.rows_with(pick.line.table, [name for name, _ in pick.line.keys], [self.value(e, row, walked) for _, e in pick.line.keys])) > 1:
+            raise ProgramFails(f"{pick.line.table.name} has several rows with one key")
         found, _ = self.line(pick.line, row, walked)
         found = [r for r in found if pick.condition is None or self.holds(pick.condition, row, {**walked, pick.line.row: r})]
         if pick.way == "single" and len(found) > 1:
@@ -241,7 +332,7 @@ class Making:
 
     def window(self, line: Own, row: Row, walked: dict) -> list[Row]:
         if line.way == "within":
-            return peers(self.rows, row, lambda r: [self.value(e, r, walked) for e in line.within])
+            return peers(self.by_time, row, lambda r: [self.value(e, r, walked) for e in line.within])
         if line.way == "history":
             return row.line[:row.at + 1]
         if line.count is not None:

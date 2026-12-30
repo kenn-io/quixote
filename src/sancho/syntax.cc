@@ -6,23 +6,30 @@
 #include <charconv>
 #include <functional>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
 
+#include "decimal.h"
 #include "plan_work.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
+#include "temporal.h"
 #include "utf8_check.h"
 
 namespace quixote::sancho {
+Mistake::Mistake(SanchoMistake what)
+    : EngineError(what.kind, Message({what.line, what.column}, what.message, what.hint)), parts_(std::make_shared<const SanchoMistake>(std::move(what))) {}
+
 std::string Message(Place place, const std::string& message, const std::string& hint) {
   return "Sancho error at line " + std::to_string(place.line) + ", column " + std::to_string(place.column) + ": " + message +
          (hint.empty() ? "" : "\n    " + hint);
 }
 void Refuse(Place place, const std::string& message, const std::string& hint, ErrorCode code) {
-  throw EngineError(code, Message(place, message, hint));
+  throw Mistake({.kind = code, .line = place.line, .column = place.column, .end_line = place.line, .end_column = place.column + place.length, .message = message, .hint = hint});
 }
 void NotYet(Place place, const std::string& what, const std::string& hint) {
   Refuse(place, what + " is not supported yet", hint, ErrorCode::NotImplemented);
@@ -166,6 +173,16 @@ std::vector<LogicalLine> SplitLines(std::string_view text) {
   }
 }
 
+// The text without its quotes.
+std::string Unquote(std::string_view text) {
+  std::string out;
+  for (std::size_t i = 1; i + 1 < text.size(); ++i) {
+    if (text[i] != '\\') out += text[i];
+    else out += text[++i] == 'n' ? '\n' : text[i];
+  }
+  return out;
+}
+
 // One logical line.
 class Parser {
  public:
@@ -234,11 +251,15 @@ class Parser {
     return name;
   }
 
-  // An expression, from the weakest binding to the strongest.
+  // An expression, from the weakest binding to the strongest. Most values pass through all of these functions, and inside of brackets again.
+  // So each keeps its frame small, and leaves the work to another function if there is any.
   NodePtr Expression() {
     const auto begin = at_;
     auto value = Either();
-    if (!Sees("if")) return value;
+    return Sees("if") ? Choice(std::move(value), begin) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Choice(NodePtr value, std::size_t begin) {
     auto node = Make(Node::Kind::If, place());
     node.first = begin;
     ++at_;
@@ -262,6 +283,18 @@ class Parser {
     auto value = Product();
     while (Sees("+") || Sees("-")) value = Operator(std::move(value), &Parser::Product);
     return value;
+  }
+
+  // A number, or a name before `rows` or `of`.
+  bool SeesSize(std::size_t ahead) const {
+    const auto kind = token(ahead).kind;
+    return kind == Token::Kind::Int || kind == Token::Kind::Decimal || (SeesName(ahead) && (Sees("rows", ahead + 1) || Sees("row", ahead + 1) || Sees("of", ahead + 1)));
+  }
+  NodePtr Size() {
+    if (token().kind != Token::Kind::Name) return Primary();
+    auto node = Make(Node::Kind::Name, place(), token().text);
+    ++at_;
+    return Finish(std::move(node));
   }
 
  private:
@@ -306,13 +339,16 @@ class Parser {
 
   NodePtr Finish(Node node) const {
     for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
-    if (node.upper) node.depth = std::max(node.depth, node.upper->depth + 1);
+    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition})
+      if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
+    if (node.along)
+      for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
     if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
     return std::make_unique<Node>(std::move(node));
   }
 
-  NodePtr Operator(NodePtr left, NodePtr (Parser::*right)()) {
-    auto node = Behind(std::move(left), Node::Kind::Arithmetic, token().text);
+  QUIXOTE_OWN_FRAME NodePtr Operator(NodePtr left, NodePtr (Parser::*right)(), Node::Kind kind = Node::Kind::Arithmetic) {
+    auto node = Behind(std::move(left), kind, kind == Node::Kind::Arithmetic ? token().text : "");
     ++at_;
     node.parts.push_back((this->*right)());
     return Finish(std::move(node));
@@ -320,28 +356,19 @@ class Parser {
 
   NodePtr Either() {
     auto value = Both();
-    while (Sees("or")) {
-      auto node = Behind(std::move(value), Node::Kind::Or);
-      ++at_;
-      node.parts.push_back(Both());
-      value = Finish(std::move(node));
-    }
+    while (Sees("or")) value = Operator(std::move(value), &Parser::Both, Node::Kind::Or);
     return value;
   }
 
   NodePtr Both() {
     auto value = Negation();
-    while (Sees("and")) {
-      auto node = Behind(std::move(value), Node::Kind::And);
-      ++at_;
-      node.parts.push_back(Negation());
-      value = Finish(std::move(node));
-    }
+    while (Sees("and")) value = Operator(std::move(value), &Parser::Negation, Node::Kind::And);
     return value;
   }
 
-  NodePtr Negation() {
-    if (!Sees("not")) return Filled();
+  NodePtr Negation() { return Sees("not") ? Negated() : Filled(); }
+
+  QUIXOTE_OWN_FRAME NodePtr Negated() {
     const Inside inside(*this);
     auto node = Make(Node::Kind::Not, place());
     const auto first = ++at_;
@@ -359,6 +386,10 @@ class Parser {
   NodePtr Filled() {
     const auto first = at_;
     auto value = Comparison();
+    return Sees("otherwise") ? Filling(std::move(value), first) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Filling(NodePtr value, std::size_t first) {
     while (Sees("otherwise")) {
       auto node = Behind(std::move(value), Node::Kind::Otherwise);
       const auto word = at_, second = ++at_;
@@ -394,29 +425,33 @@ class Parser {
   }
 
   NodePtr Comparison() {
+    auto value = Sum();
+    return token().kind == Token::Kind::Name || token().kind == Token::Kind::Sign ? Compared(std::move(value)) : std::move(value);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Compared(NodePtr value) {
     constexpr std::array<std::string_view, 6> comparisons{"==", "!=", "<", "<=", ">", ">="};
     const auto compares = [&] { return token().kind == Token::Kind::Sign && words::Has(comparisons, token().text); };
-    auto value = Sum();
-    if (compares()) {
+    if (compares()) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Compare, token().text);
       ++at_;
       node.parts.push_back(Sum());
       if (compares()) Refuse(place(), "comparisons cannot be chained", "write `a < b and b < c`, or `b from a before c`");
       return Finish(std::move(node));
-    }
-    if (Sees("same") && Sees("as", 1)) {
+    }();
+    if (Sees("same") && Sees("as", 1)) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Same);
       at_ += 2;
       node.parts.push_back(Sum());
       return Finish(std::move(node));
-    }
-    if (Sees("is")) {
+    }();
+    if (Sees("is")) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Sees("missing", 1) ? Node::Kind::IsMissing : Node::Kind::IsPresent);
       ++at_;
       if (!Take("missing") && !Take("present")) NotAsked(*node.parts[0]);
       return Finish(std::move(node));
-    }
-    if (Sees("from") || Sees("after") || Sees("before") || Sees("through")) {
+    }();
+    if (Sees("from") || Sees("after") || Sees("before") || Sees("through")) return [&]() QUIXOTE_OWN_FRAME -> NodePtr {
       auto node = Behind(std::move(value), Node::Kind::Between);
       if (Sees("from") || Sees("after")) {
         node.lower_word = Sees("from") ? "from" : "after";
@@ -429,7 +464,7 @@ class Parser {
         node.parts.push_back(Sum());
       }
       return Finish(std::move(node));
-    }
+    }();
     std::optional<Node> negated;
     if (Sees("not") && (Sees("in", 1) || Sees("like", 1))) {
       negated = Make(Node::Kind::Not, place());
@@ -437,21 +472,25 @@ class Parser {
       ++at_;
     }
     if (Sees("in")) {
-      auto node = Behind(std::move(value), Node::Kind::In);
-      ++at_;
-      if (!Sees("("))
-        Fail("`in` compares with a list of values, such as `(1, 2)`", "whether another table has it will be written `exists(…)`");
-      const Inside inside(*this);
-      ++at_;
-      do node.parts.push_back(Expression());
-      while (Take(","));
-      Need(")");
-      value = Finish(std::move(node));
+      value = [&]() QUIXOTE_OWN_FRAME -> NodePtr {
+        auto node = Behind(std::move(value), Node::Kind::In);
+        ++at_;
+        if (!Sees("("))
+          Fail("`in` compares with a list of values, such as `(1, 2)`", "`exists(quotes as q where q.size == size)` asks whether another table has it");
+        const Inside inside(*this);
+        ++at_;
+        do node.parts.push_back(Expression());
+        while (Take(","));
+        Need(")");
+        return Finish(std::move(node));
+      }();
     } else if (Sees("like")) {
-      auto node = Behind(std::move(value), Node::Kind::Like);
-      ++at_;
-      node.parts.push_back(Sum());
-      value = Finish(std::move(node));
+      value = [&]() QUIXOTE_OWN_FRAME -> NodePtr {
+        auto node = Behind(std::move(value), Node::Kind::Like);
+        ++at_;
+        node.parts.push_back(Sum());
+        return Finish(std::move(node));
+      }();
     } else if (Sees("=")) {
       Fail("'=' defines a name");
     }
@@ -485,34 +524,52 @@ class Parser {
   }
 
   NodePtr Unary() {
-    if (Sees("-")) {
-      const Inside inside(*this);
-      auto node = Make(Node::Kind::Minus, place());
-      ++at_;
-      node.parts.push_back(Unary());
-      return Finish(std::move(node));
-    }
+    if (Sees("-")) return Minus();
     auto value = Postfix();
-    if (Sees("^")) NotYet(place(), "a power");
-    return value;
+    return Sees("^") ? Power(std::move(value)) : std::move(value);
+  }
+
+  // Stronger than a minus before it, and from the right: 2 ^ 3 ^ 2 is 2 ^ 9.
+  QUIXOTE_OWN_FRAME NodePtr Power(NodePtr base) {
+    const Inside inside(*this);
+    return Operator(std::move(base), &Parser::Unary);
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Minus() {
+    const Inside inside(*this);
+    auto node = Make(Node::Kind::Minus, place());
+    ++at_;
+    node.parts.push_back(Unary());
+    return Finish(std::move(node));
   }
 
   NodePtr Postfix() {
     auto value = Primary();
-    while (Take(".")) {
-      auto node = Behind(std::move(value), Node::Kind::Column);
-      std::tie(node.text, node.place) = Name("a column");
-      value = Finish(std::move(node));
-    }
+    while (Take(".")) value = OfRow(std::move(value));
     return value;
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr OfRow(NodePtr row) {
+    auto node = Behind(std::move(row), Node::Kind::Column);
+    std::tie(node.text, node.place) = Name("a column");
+    return Finish(std::move(node));
   }
 
   NodePtr Primary() {
     const Inside inside(*this);
+    if (!Sees("(")) return Plain();
+    const auto opened = at_++;
+    auto value = Expression();
+    Need(")");
+    value->first = opened;
+    value->bracketed = true;
+    return value;
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Plain() {
     const auto& t = token();
+    if ((t.kind == Token::Kind::Int || t.kind == Token::Kind::Decimal) && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text)) return Length();
     const auto literal = [&](Node::Kind kind, std::string text) {
-      if (kind != Node::Kind::Bool && kind != Node::Kind::Text && token(1).kind == Token::Kind::Name && words::Has(words::kUnits, token(1).text))
-        NotYet(t.place, "a length of time");
       auto node = Make(kind, t.place, text);
       ++at_;
       return Finish(std::move(node));
@@ -527,20 +584,11 @@ class Parser {
     if (t.kind == Token::Kind::Decimal) return number(Node::Kind::Decimal);
     if (t.kind == Token::Kind::Float) return number(Node::Kind::Float);
     if (t.kind == Token::Kind::Text) return literal(Node::Kind::Text, Unquote(t.text));
-    if (t.kind == Token::Kind::Moment) NotYet(t.place, "a date or time that is written out");
+    if (t.kind == Token::Kind::Moment) return Moment();
     if (Sees("true") || Sees("false")) return literal(Node::Kind::Bool, word);
     if (Sees("missing")) return literal(Node::Kind::Missing, word);
-    if (Sees("(")) {
-      const auto opened = at_++;
-      auto value = Expression();
-      Need(")");
-      value->first = opened;
-      value->bracketed = true;
-      return value;
-    }
     if (SeesName()) {
-      const bool picks = Sees("last") || Sees("next") || Sees("history");
-      if (picks && (token(1).kind == Token::Kind::Int || Sees("of", 1) || Sees("up", 1))) NotYet(t.place, "a window such as `" + word + " … of`");
+      if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
       if (Sees("(", 1)) return Call();
       if (Sees("[", 1) || Sees("of", 1))
@@ -552,58 +600,225 @@ class Parser {
     Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
   }
 
-  static std::string Unquote(std::string_view text) {
-    std::string out;
-    for (std::size_t i = 1; i + 1 < text.size(); ++i) {
-      if (text[i] != '\\') out += text[i];
-      else out += text[++i] == 'n' ? '\n' : text[i];
-    }
-    return out;
+  // Two digits, or so many.
+  static int64_t Digits(std::string_view text, std::size_t from, std::size_t count = 2) {
+    int64_t number = 0;
+    std::from_chars(text.data() + from, text.data() + from + count, number);
+    return number;
   }
 
-  NodePtr RowsOf() {
+  // A day such as `2026-03-02`, a time of day such as `09:30`, or a moment such as `2026-03-02T09:30Z`.
+  QUIXOTE_OWN_FRAME NodePtr Moment() {
+    const auto start = place();
+    const std::string_view text = token().text;
+    const auto wrong = [&](const std::string& what) { Refuse(start, "'" + std::string(text) + "' is no " + what, "write for example `2026-03-02`, `09:30`, `09:30:00.250` or `2026-03-02T14:30:00Z`"); };
+    const auto looks = [&](std::string_view pattern, std::size_t from) {
+      if (text.size() < from + pattern.size()) return false;
+      for (std::size_t i = 0; i < pattern.size(); ++i)
+        if (pattern[i] == 'd' ? !Digit(text[from + i]) : text[from + i] != pattern[i]) return false;
+      return true;
+    };
+    const auto made = [&](Node::Kind kind, int64_t number) {
+      auto node = Make(kind, start, std::to_string(number));
+      ++at_;
+      return Finish(std::move(node));
+    };
+    std::size_t at = 0;
+    const bool dated = looks("dddd-dd-dd", 0);
+    int64_t days = 0;
+    if (dated) {
+      const auto year = Digits(text, 0, 4), month = Digits(text, 5), day = Digits(text, 8);
+      const auto last = month == 2 ? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28) : month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+      if (!year || !month || month > 12 || !day || day > last) wrong("day of the calendar");
+      days = detail::DaysFromCivil(year, static_cast<int>(month), static_cast<int>(day));
+      if (text.size() == 10) return made(Node::Kind::Date, days);
+      if (text[10] != 'T') wrong("day, and no moment");
+      at = 11;
+    }
+    if (!looks("dd:dd", at)) wrong("time of day");
+    const auto hour = Digits(text, at), minute = Digits(text, at + 3);
+    at += 5;
+    int64_t second = 0, rest = 0;
+    if (looks(":dd", at)) {
+      second = Digits(text, at + 1);
+      at += 3;
+      if (looks(".d", at)) {
+        int64_t worth = 100'000'000;
+        for (++at; at < text.size() && Digit(text[at]); ++at, worth /= 10) {
+          if (!worth && text[at] != '0') Refuse(start, "a time has whole nanoseconds, and this one more than 9 digits after the point");
+          rest += (text[at] - '0') * worth;
+        }
+      }
+    }
+    if (hour > 23 || minute > 59 || second > 59) wrong("time of day");
+    const int64_t time = (hour * 3600 + minute * 60 + second) * 1'000'000'000 + rest;
+    if (!dated) {
+      if (at != text.size()) wrong("time of day");
+      return made(Node::Kind::TimeOfDay, time);
+    }
+    int64_t ahead = 0;
+    if (at == text.size()) Refuse(start, "this names no moment without its time zone", "write `Z` behind it if it is UTC, or its distance from it, as in `" + std::string(text) + "-05:00`");
+    if (looks("+dd:dd", at) || looks("-dd:dd", at)) {
+      ahead = (Digits(text, at + 1) * 60 + Digits(text, at + 4)) * (text[at] == '-' ? -60 : 60);
+      if (Digits(text, at + 1) > 23 || Digits(text, at + 4) > 59) wrong("moment");
+      at += 6;
+    } else if (text[at] == 'Z') {
+      ++at;
+    }
+    if (at != text.size()) wrong("moment");
+    int64_t moment = 0;
+    if (__builtin_mul_overflow(days * 86'400 - ahead, int64_t{1'000'000'000}, &moment) || __builtin_add_overflow(moment, time, &moment))
+      Refuse(start, "this moment does not fit", "an instant lies in the years 1677 to 2262");
+    return made(Node::Kind::Instant, moment);
+  }
+
+  // A number of days or months, such as `1 day` or `2 weeks`. These are no lengths of time.
+  QUIXOTE_OWN_FRAME NodePtr Period() {
+    static const std::map<std::string_view, std::pair<int64_t, int64_t>> units{{"day", {0, 1}}, {"week", {0, 7}}, {"month", {1, 0}}, {"quarter", {3, 0}}, {"year", {12, 0}}};
+    const auto start = place();
+    auto unit = token(1).text;
+    if (unit.ends_with('s')) unit.remove_suffix(1);
+    const auto [months, days] = units.at(unit);
+    if (token().kind != Token::Kind::Int) Refuse(start, "days, weeks, months, quarters and years are counted in whole numbers", "a length of time can have a fraction, as in `1.5 h`");
+    std::string digits(token().text);
+    std::erase(digits, '_');
+    int64_t count = 0;
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), count);
+    if (error != std::errc{} || count > 1'000'000) Refuse(start, "no two dates are so far apart", "the calendar has the years 1 to 9999");
+    auto node = Make(Node::Kind::Period, start, std::to_string(count * months) + " " + std::to_string(count * days));
+    at_ += 2;
+    return Finish(std::move(node));
+  }
+
+  // A length of time, such as `5 min` or `1.5 s`.
+  QUIXOTE_OWN_FRAME NodePtr Length() {
+    static const std::map<std::string_view, int64_t> units{{"ns", 1}, {"us", 1'000}, {"ms", 1'000'000}, {"s", 1'000'000'000}, {"min", 60'000'000'000}, {"h", 3'600'000'000'000}};
+    const auto start = place();
+    const auto text = token().text;
+    const auto unit = units.find(token(1).text);
+    if (unit == units.end()) return Period();
+    // All digits as one whole number, in units that are smaller by a power of ten.
+    std::string digits(text);
+    std::erase(digits, '_');
+    const auto point = std::min(digits.find('.'), digits.size());
+    if (point < digits.size()) digits.erase(digits.find_last_not_of('0') + 1);
+    detail::Int128 many = 0;
+    bool fits = true;
+    for (const char c : digits)
+      if (c != '.') fits = fits && !__builtin_mul_overflow(many, detail::Int128{10}, &many) && !__builtin_add_overflow(many, detail::Int128{c - '0'}, &many);
+    fits = fits && !__builtin_mul_overflow(many, detail::Int128{unit->second}, &many);
+    for (auto behind = digits.size() - std::min(point + 1, digits.size()); fits && behind > 0; --behind) {
+      if (many % 10) Refuse(start, "a length of time is a whole number of nanoseconds");
+      many /= 10;
+    }
+    if (!fits || many > std::numeric_limits<int64_t>::max()) Refuse(start, "this length of time does not fit", "the longest one has about 292 years");
+    const auto total = static_cast<int64_t>(many);
+    auto node = Make(Node::Kind::Duration, start, std::to_string(total));
+    at_ += 2;
+    return Finish(std::move(node));
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr RowsOf() {
     auto node = Make(Node::Kind::Rows, place(), token().text);
     ++at_;
-    if (Sees("[")) NotYet(place(), "a lookup by key, `" + node.text + "[…]`,");
-    if (Sees("as")) NotYet(place(), "`" + node.text + " as …`");
-    Need("of");
-    if (Take("(")) {
+    const bool key = Take("[");
+    if (key) node.kind = Node::Kind::ByKey;
+    else if (!Sees("as")) Need("of");
+    if (!key && Sees("as")) {
+      // All rows of the table.
+    } else if (key || Take("(")) {
       do node.parts.push_back(Expression());
       while (Take(","));
-      Need(")");
+      Need(key ? words::Word("]") : words::Word(")"));
     } else {
       node.parts.push_back(Postfix());
     }
-    if (Sees("as")) NotYet(place(), "a name for the row");
-    if (Sees("from") || Sees("after") || Sees("at")) NotYet(place(), "`" + std::string(token().text) + "`");
+    if (key && Sees("as")) Refuse(place(), "this is one row", "give it a name with `let`");
+    if (Take("as")) node.alias = Name("a name for the row").first;
+    if (Sees("from") || Sees("after")) {
+      node.from = Sees("from");
+      ++at_;
+      node.lower = Sum();
+    }
     if (Sees("through") || Sees("before")) {
       node.through = Sees("through");
       ++at_;
       node.upper = Sum();
+    } else if (!node.lower && Take("at")) {
+      node.at = true;
+      node.upper = Sum();
     }
-    if ((Sees("known") && Sees("by", 1)) || Sees("last")) NotYet(place(), "`" + std::string(token().text) + "` after rows");
+    if (Sees("known") && Sees("by", 1)) {
+      at_ += 2;
+      node.known = Sum();
+    }
+    if (!node.alias.empty() && Take("where")) node.condition = Either();
+    if (!key && Sees("last")) NotYet(place(), "`last` after rows");
     return Finish(std::move(node));
   }
 
-  NodePtr Call() {
+  // Whether these words are a window here, and not names.
+  bool SeesWindow() const {
+    if (Sees("history")) return Sees("of", 1);
+    return ((Sees("last") || Sees("next")) && SeesSize(1)) || (Sees("last") && Sees("up", 1));
+  }
+
+  // `last 20 rows of`, `last 5 min of`, `next 3 rows of` or `history of`, or null if something else stands here.
+  QUIXOTE_OWN_FRAME std::unique_ptr<Along> Window() {
+    if (!SeesWindow()) return {};
+    using Way = Along::Way;
+    const auto start = place();
+    auto way = Take("history") ? Way::History : Take("next") ? Way::Next : Way::Last;
+    NodePtr size;
+    bool rows = false;
+    if (way != Way::History) {
+      if (way == Way::Last) ++at_;
+      const std::string example = way == Way::Next ? "`next 20 rows of price` or `next 10 min of price`" : "`last 20 rows of price` or `last 10 min of price`";
+      if (Take("up")) {
+        Need("to");
+        way = Way::LastUpTo;
+      }
+      if (!SeesSize(0) || ((Sees("rows") || Sees("row")) && Sees("of", 1))) Fail("expected a number of rows or a length of time, found " + Found(), "write for example " + example);
+      const bool number = token().kind != Token::Kind::Name;
+      size = Size();
+      rows = Take("rows") || Take("row");
+      if (!rows && number && size->kind != Node::Kind::Duration) Fail("expected 'rows', found " + Found(), "write for example " + example);
+      if (!rows && way == Way::LastUpTo) Refuse(size->place, "`up to` is for a number of rows", "a length of time takes what is there: leave out `up to`");
+    }
+    Need("of");
+    return std::make_unique<Along>(Along{way, start, std::move(size), rows, {}});
+  }
+
+  QUIXOTE_OWN_FRAME NodePtr Call() {
     auto node = Make(Node::Kind::Call, place(), token().text);
     at_ += 2;
-    const auto option = [&] {
-      if (Sees("where") || Sees("within") || (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)))
-        NotYet(place(), "`" + std::string(token().text) + "` in a function");
-      if (SeesName() && Sees(":", 1)) NotYet(place(), "the option `" + std::string(token().text) + ":`");
-    };
-    option();
-    if (!Sees(")")) {
-      do {
-        option();
-        node.parts.push_back(Expression());
-        option();
-        if (Sees("down")) NotYet(place(), "`down` in a function");
-        if (Sees(",") && node.parts[0]->kind == Node::Kind::Rows)
-          Fail("expected ')', found ','", "several series stand in parentheses, as in `quotes of (sym, venue) through ts`");
-      } while (Take(","));
+    if (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)) NotYet(place(), "`distinct` in a function");
+    if (!Sees(")") && !Sees("where")) {
+      node.along = Window();
+      // `this` is the rows themselves.
+      if (!Sees("this") || !(node.along || Sees("within", 1)) || !Take("this")) {
+        do {
+          if (SeesName() && Sees(":", 1)) NotYet(place(), "the option `" + std::string(token().text) + ":`");
+          node.parts.push_back(Expression());
+          if (Sees("down")) NotYet(place(), "`down` in a function");
+          if (Sees(",") && node.parts[0]->kind == Node::Kind::Rows)
+            Fail("expected ')', found ','", "several series stand in parentheses, as in `quotes of (sym, venue) through ts`");
+        } while (Take(","));
+      }
+      if (Sees("within")) {
+        if (node.along) Refuse(place(), "a function has a window or `within`, and not both");
+        node.along = std::make_unique<Along>(Along{Along::Way::Within, place(), {}, false, {}});
+        ++at_;
+        if (Take("(")) {
+          do node.along->peers.push_back(Expression());
+          while (Take(","));
+          Need(")");
+        } else if (!Take("all")) {
+          node.along->peers.push_back(Postfix());
+        }
+      }
     }
+    if (Take("where")) node.condition = Expression();
     Need(")");
     return Finish(std::move(node));
   }
@@ -632,6 +847,11 @@ TypeName ParseType(Parser& in) {
     in.Need(",", hint);
     type.scale = number(0, type.precision);
     in.Need(")", hint);
+  } else if (name == "date" && in.Take("in")) {
+    type.zone_place = in.place();
+    if (in.token().kind != Token::Kind::Text) in.Fail("expected a time zone, found " + in.Found(), "write for example `date in \"America/New_York\"`");
+    type.zone = Unquote(in.token().text);
+    in.Skip();
   } else if (in.Sees("(") || in.Sees("in")) {
     NotYet(place, "the type `" + name + " " + std::string(in.token().text) + "…`");
   }
@@ -668,7 +888,11 @@ void ParseInputLine(Parser& in, Input& input) {
       }
       return;
     }
-  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("known") || in.Sees("define") || in.Sees("measure"))) {
+  } else if (!in.Sees(":", 1) && in.Take("known")) {
+    if (input.known) Refuse(start, "an input says once when its rows are known");
+    input.known = in.Expression();
+    return;
+  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("define") || in.Sees("measure"))) {
     NotYet(start, "`" + std::string(in.token().text) + "` in an input");
   }
   auto [name, place] = in.Name("a column");
@@ -681,8 +905,13 @@ void ParseInputLine(Parser& in, Input& input) {
 
 void ParseTableLine(Parser& in, Table& table) {
   const auto start = in.place();
-  const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
   Line line{.kind = Line::Kind::Equation, .place = start};
+  if (!in.Sees("=", 1) && !in.Sees(":", 1) && in.Take("hindsight")) {
+    line.hindsight = true;
+    if (in.Sees("let") && !in.Sees("=", 1)) Refuse(start, "a `let` is not in the result, so it needs no mark", "mark the columns that use it");
+  }
+  const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
+  if (plain && in.Sees("known")) NotYet(start, "`known` in a table");
   if (in.Take("where")) {
     line.kind = Line::Kind::Where;
     line.value = in.Expression();
@@ -694,17 +923,50 @@ void ParseTableLine(Parser& in, Table& table) {
     line.value = in.Expression();
   } else if (plain && in.Take("keep")) {
     line.kind = Line::Kind::Keep;
-    if (in.Sees("only")) NotYet(start, "`keep only`");
-    line.all = in.Take("all");
+    if (in.Sees("only") && in.SeesName(1)) {
+      in.Skip();
+      line.kind = Line::Kind::Only;
+    } else {
+      line.all = in.Take("all");
+    }
     if (!line.all || in.Take("except")) line.names = in.Names("a column");
+  } else if (plain && in.Take("having")) {
+    line.kind = Line::Kind::Having;
+    line.value = in.Expression();
+  } else if (plain && in.Sees("sort") && in.Sees("by", 1)) {
+    in.Skip(), in.Skip();
+    line.kind = Line::Kind::Sort;
+    do {
+      auto key = in.Expression();
+      line.keys.emplace_back(std::move(key), in.Take("down"));
+    } while (in.Take(","));
+  } else if (plain && in.Sees("first") && in.SeesSize(1)) {
+    in.Skip();
+    line.kind = Line::Kind::First;
+    line.value = in.Size();
+    if (!in.Take("rows") && !in.Take("row")) in.Fail("expected 'rows', found " + in.Found(), "write for example `first 5 rows` or `first 5 rows for each sym`");
+    if (in.Take("for")) {
+      in.Need("each");
+      line.names = in.Names("a column");
+    }
   } else {
     const auto word = in.token().text;
+    static const std::map<std::string_view, const char*> others{
+        {"order", "for the order of the result write `sort by size`"}, {"sort", "write `sort by size`"}, {"group", "groups stand in the first line of a table: `table t: each group of trades by sym`"},
+        {"limit", "for the first rows write `first 5 rows`"}, {"select", "write a line for each column, such as `paid = price * size`, or `keep price, size`"},
+        {"drop", "write `keep all except size`"}, {"filter", "write `where size > 1`"}};
+    if (const auto other = others.find(word); plain && other != others.end() && (word != "order" || in.Sees("by", 1))) Refuse(start, "a table has no line `" + std::string(word) + "`", other->second);
     const bool role = (words::Has(words::kRoles, word) || words::Has(words::kRolesLater, word)) && (word != "time" || in.SeesName(1));
     if (plain && (role || words::Has(words::kLinesLater, word))) NotYet(start, "a line with `" + std::string(in.token().text) + "`");
     std::tie(line.name, line.place) = in.Name("a column");
     if (in.Sees(":")) NotYet(in.place(), "a type in a table");
     if (!in.Take("=")) in.Fail("expected '=' after '" + line.name + "', found " + in.Found(), "a line of a table is `name = value`");
     line.value = in.Expression();
+  }
+  if (line.kind > Line::Kind::Where && line.hindsight) Refuse(start, "only a column can have this mark", "if the rows of a table depend on later data, the whole table does: `hindsight table " + table.name + "`");
+  if (const auto before = table.lines.empty() ? Line::Kind::Let : table.lines.back().kind; before > Line::Kind::Where) {
+    if (line.kind < before) Refuse(start, "this line comes too late", "a table has its columns first, then `having`, `sort by`, `first`, `keep only`");
+    if (line.kind == before && line.kind != Line::Kind::Having) Refuse(start, "a table has this line only once");
   }
   table.lines.push_back(std::move(line));
 }
@@ -727,10 +989,12 @@ void ParseHeader(Parser& in, Table& table) {
   if (table.kind == Table::Kind::Groups) {
     in.Need("by");
     do {
-      if (in.Sees("time") && in.SeesName(1)) NotYet(in.place(), "`time` before a group key");
-      table.keys.push_back(in.Name("a group key"));
+      GroupKey key;
+      key.time = in.SeesName(1) && in.Take("time");
+      std::tie(key.name, key.place) = in.Name("a group key");
       if (in.Sees("(")) in.Fail("a group key that is calculated has a name", "write `by sym, start = floor(ts, 5 min)`");
-      if (in.Sees("=")) NotYet(in.place(), "a group key that is calculated");
+      if (in.Take("=")) key.value = in.Expression();
+      table.keys.push_back(std::move(key));
     } while (in.Take(","));
     if (in.Sees("split")) NotYet(in.place(), "`split when`");
   }
@@ -756,6 +1020,8 @@ Program Parse(std::string_view text) {
       else ParseTableLine(in, program.tables.back());
     } else {
       if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
+      const bool hindsight = in.Take("hindsight");
+      if (hindsight && !in.Sees("table")) in.Fail("expected 'table', found " + in.Found(), "`hindsight` in the first column marks a whole table");
       const bool let = in.Take("let"), parameter = !let && in.Take("parameter");
       const bool input = !let && !parameter && in.Take("input");
       if (!let && !parameter && !input && !in.Take("table"))
@@ -786,6 +1052,7 @@ Program Parse(std::string_view text) {
         if (in.Sees("(") || in.Sees("=")) NotYet(in.place(), "a table with parameters");
         in.Need(":");
         Table table{.name = name, .place = place};
+        table.hindsight = hindsight;
         ParseHeader(in, table);
         program.tables.push_back(std::move(table));
         inside = In::Table;

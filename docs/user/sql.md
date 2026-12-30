@@ -14,6 +14,9 @@ column or a missing file is an error here already. The rows are read when you ca
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
 `sink_parquet()`.
 
+To write queries in Sancho alongside SQL on the same tables, see
+[Sancho for SQL users](sancho/from-sql.md).
+
 ## Register tables and run a query
 
 Run `examples/sql.py` to register an Arrow table, create a view and group it.
@@ -599,9 +602,13 @@ is special about some of them.
   3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
   local time of a zone: buckets of days, weeks, months and years begin at midnight there,
   so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
-  `TIMESTAMPTZ`. Where midnight comes twice, a day begins with the first one, so each time
-  is in the bucket of its local date; DuckDB can count that hour to the day before. An
-  origin as the third argument is not supported.
+  `TIMESTAMPTZ`. Where midnight comes twice, as in Havana on 3 November 2024, a day begins
+  with the first one, so each time is in the bucket of its local date; DuckDB can count that
+  hour to the day before.
+  The third argument can also be a constant date or timestamp where one of the buckets
+  begins, as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks from a
+  Tuesday, or an interval to shift them by. For months only the month of an origin
+  counts.
 - `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
   and constants. The text form takes several parts and the usual abbreviations:
   `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
@@ -862,8 +869,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
-  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made.
+  a condition outside, such as `l.b = t.b` or one on a computed column, is tested
+  only after every pair is made. Inside of the subquery it is tested before. That can
+  give other rows if the subquery has a `LIMIT`, an aggregate or a window function, or
+  if it is behind a `LEFT JOIN`, which keeps the rows without a match.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
@@ -954,7 +963,7 @@ order of the list says nothing about the order in which they happen:
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
-all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
+all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
 

@@ -1,0 +1,11 @@
+input customers
+  key id : int
+  name : text
+
+input orders
+  customer : int
+
+table result: each row of customers
+  where not exists(
+    orders as o where o.customer == id)
+  keep name

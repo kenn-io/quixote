@@ -153,16 +153,7 @@ input large
 table result: each row of large
   y = float(true)
 ----
-line 5, column 7: `float` is for numbers, and this is bool
-
-program error NotImplemented
-input large
-  x : float
-
-table result: each row of large
-  y = float("1.5")
-----
-line 5, column 7: `float` of a text is not supported yet
+line 5, column 13: `float` is for numbers, and this is bool
 
 # Every name can have letters of both sizes, digits and underscores, and most words of the language are names too.
 statement ok

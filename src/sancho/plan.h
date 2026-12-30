@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // What Sancho computes with a query of the engine.
 #pragma once
+#include <string>
 #include <string_view>
 
+#include "place.h"
 #include "plan_work.h"
 #include "quixote/query.h"
 #include "sancho/core.h"
@@ -12,7 +14,17 @@ namespace quixote::sancho {
 // Parses and checks a program, which needs no tables. Each line and each column of a table counts for `work`, the limit that the
 // caller has installed for this thread. It is also what answers a cancel.
 Core Read(std::string_view program, const std::map<std::string, quixote::Value>& params, detail::PlanWork& work);
-// The rows of the last table, in its order. The inputs are tables that SQL finds by the same names. `text` is the program, for
-// the errors of that.
-Query Plan(sql::PlannerState& catalog, const sql::SqlText& text, const Core& core);
+// A program, for the errors in it: each has the line and a mark below the place, whoever reports it. The words are those of Sancho.
+class ProgramText final : public sql::SqlText {
+ public:
+  explicit ProgramText(std::string_view program) : SqlText(std::string(program)) {}
+  std::string Describe(uint64_t at, const std::string& message) const override;
+  // A place as a number for Describe(). Finding its byte takes as long as the program, so only an error does that.
+  static uint64_t Packed(Place place) { return kPlace | uint64_t{place.line} << 32 | place.column; }
+
+ private:
+  static constexpr uint64_t kPlace = uint64_t{1} << 63;
+};
+// The rows of the last table, in its order. The inputs are tables that SQL finds by the same names.
+Query Plan(sql::PlannerState& catalog, const ProgramText& text, const Core& core);
 }  // namespace quixote::sancho

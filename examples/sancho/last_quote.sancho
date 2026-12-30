@@ -13,4 +13,4 @@ input quotes
 table fills: each row of trades
   let quote = last(quotes of sym through ts)
   keep price, size
-  over = price - (quote.bid + quote.ask) * 0.5
+  over = price - (quote.bid + quote.ask) / 2

@@ -1,0 +1,4 @@
+sym   volume  name       share
+text  int     text?      float?
+AAPL  750     Apple      0.7142857142857143
+MSFT  300     Microsoft  0.2857142857142857

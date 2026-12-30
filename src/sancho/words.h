@@ -16,31 +16,32 @@ inline constexpr auto kReserved = std::to_array<std::string_view>({
 inline constexpr auto kUnits = std::to_array<std::string_view>({
     "ns", "us", "ms", "s", "min", "h", "day", "days", "week", "weeks", "month", "months", "quarter", "quarters", "year", "years"});
 
-inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "decimal", "float", "text", "instant"});
-inline constexpr auto kTypesLater = std::to_array<std::string_view>({"date", "time_of_day", "duration", "period"});
+inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "decimal", "float", "text", "instant", "duration", "date", "time_of_day"});
+inline constexpr auto kTypesLater = std::to_array<std::string_view>({"period"});
 
 // At the beginning of a program's lines.
-inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter"});
-inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"function", "use", "hindsight"});
+inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "hindsight"});
+inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"function", "use"});
 
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});
 inline constexpr auto kRolesLater = std::to_array<std::string_view>({"order"});
-inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where"});
+inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where", "known", "hindsight", "having", "sort", "first"});
 inline constexpr auto kLinesLater = std::to_array<std::string_view>({
-    "having", "sort", "first", "known", "expect", "hindsight", "define", "measure"});
+    "expect", "define", "measure"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
-inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same"});
+inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to", "for", "down", "only"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "rows", "pair", "every", "split", "when", "only", "down", "distinct", "last", "next", "history", "up", "to", "for", "at", "known"});
+    "pair", "every", "split", "when", "distinct"});
 
-inline constexpr auto kFunctions = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "last", "float"});
+inline constexpr auto kFunctions = std::to_array<std::string_view>({
+    "count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max", "prior", "next", "exists",
+    "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least", "greatest", "float", "int", "decimal", "text",
+    "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains",
+    "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
-    "median", "quantile", "arg_min", "arg_max", "first", "single", "std", "corr", "any", "every", "rank", "place",
-    "decayed_mean", "exists", "prior", "next", "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least",
-    "greatest", "int", "decimal", "text", "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat",
-    "starts_with", "ends_with", "contains", "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
+    "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place", "decayed_mean"});
 
 template <class Words>
 constexpr bool Has(const Words& words, std::string_view word) {

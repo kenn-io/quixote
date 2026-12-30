@@ -35,7 +35,7 @@ def test_quotes_for_trades(session):
     trades, quotes = session.from_arrow(TRADES), session.from_arrow(QUOTES)
     joined = trades.asof_join(quotes, "ts", by="sym")
     assert joined.collect().to_arrow().to_pydict() == {
-        **TRADES.to_pydict(), "sym_right": ["A", "A", "B", "A", None], "ts_right": [at(0), at(5), at(2), at(5), None],
+        **TRADES.to_pydict(), "ts_right": [at(0), at(5), at(2), at(5), None],
         "bid": [9.5, 10.6, 49.0, 10.6, None], "source": ["x", "z", None, "z", None]}
     assert joined.explain().startswith("as-of join (")
 

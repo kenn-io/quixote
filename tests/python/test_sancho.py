@@ -101,12 +101,9 @@ def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
     with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
         session.sancho(PROGRAM.replace("count()", "(" * 600 + "1" + ")" * 600), tables={"trades": TRADES, "quotes": QUOTES})
-    # It would end the text of the message, or change the color of a terminal.
-    with pytest.raises(ValueError, match="line 1, column 7: a control character, number 0"):
-        session.sancho("input \0")
     # A missing value where the program allows none is found when the rows are read.
     query = session.sancho(PROGRAM, tables={"trades": TRADES, "quotes": QUOTES.set_column(2, "mid", pa.array([10.0, None]))})
-    with pytest.raises(ValueError, match="line 10, column 3: a value of quotes.mid is missing"):
+    with pytest.raises(ValueError, match="^Sancho error at line 10, column 3: a value of quotes.mid is missing"):
         query.collect()
 
 
@@ -125,7 +122,8 @@ table result: each row of t
     ("bool", True, True), ("int", -7, -7), ("int", 2**63 - 1, 2**63 - 1), ("float", 3, 3.0), ("float", 0.1, 0.1), ("float", 2**60, 2.0**60), ("float", -2**63, -2.0**63), ("text", 'a" or 1 --\n', 'a" or 1 --\n'),
     ("decimal(9, 2)", decimal.Decimal("12.50"), decimal.Decimal("12.50")), ("decimal(9, 2)", decimal.Decimal("1.500"), decimal.Decimal("1.50")),
     ("decimal(9, 2)", -3, decimal.Decimal("-3.00")), ("text?", None, None), ("float", math.inf, math.inf),
-    ("instant", datetime.datetime(2026, 1, 5, 9, 30, tzinfo=zoneinfo.ZoneInfo("America/New_York")), datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)),
+    ("instant", datetime.datetime(2026, 1, 5, 9, 30, tzinfo=zoneinfo.ZoneInfo("America/New_York")), datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)), ("date", datetime.date(2024, 2, 29), datetime.date(2024, 2, 29)), ('date in "Europe/Berlin"', datetime.date(1969, 12, 31), datetime.date(1969, 12, 31)),
+    ("time_of_day", datetime.time(9, 30, 0, 250), datetime.time(9, 30, 0, 250)),
 ])
 def test_a_parameter_gets_its_value_by_name(session, kind, value, expected):
     table = pa.table(session.sancho(GIVEN.format(kind), params={"value": value}, tables={"t": pa.table({"x": [1]})}).collect())
@@ -142,8 +140,63 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     with pytest.raises(error, match="line 2, column 11: ") as raised:
         session.sancho(GIVEN.format(kind), params={"value": value})
     assert message in str(raised.value)
+    with pytest.raises(TypeError, match="declare a number, such as `parameter minutes : int`, and write `minutes \\* 1 min`"):
+        session.sancho(GIVEN.format("duration"), params={"value": datetime.timedelta(minutes=5)})
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
+
+
+def test_a_caller_sets_the_width_of_a_bar_and_the_length_of_a_window(session):
+    program = """
+parameter minutes : int = 1
+let back = minutes * 1 min
+
+input t
+  time ts : instant
+  size : int
+
+table bars: each group of t by start = floor(ts, back)
+  volume = sum(size)
+
+table result: each row of t
+  recent = sum(last back of size)
+  bar    = last((bars as b known by ts).volume)
+"""
+    moments = [datetime.datetime(2026, 1, 5, 14, minute, tzinfo=datetime.timezone.utc) for minute in (30, 31, 35, 36)]
+    tables = {"t": pa.table({"ts": moments, "size": [1, 2, 4, 8]})}
+    def answer(**values):
+        table = pa.table(session.sancho(program, tables=tables, **values).collect())
+        return table["recent"].to_pylist(), table["bar"].to_pylist()
+    assert answer() == ([1, 2, 4, 8], [None, 1, 2, 4])
+    assert answer(params={"minutes": 5}) == ([1, 3, 6, 12], [None, None, 3, 3])
+
+
+def test_mistakes_are_data_for_a_program_that_repairs_them(session):
+    tables = {"trades": TRADES, "quotes": QUOTES}
+    assert session.check_sancho(PROGRAM, tables=tables) == []
+    # Columns count characters, and not bytes.
+    assert session.check_sancho('input trades\n  sym : text\n\ntable result: each group of trades by sym\n  above = max("é" + 1.0)\n') == [
+        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`"}]
+    mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
+    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
+    mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})
+    assert mistake["kind"] == "type" and PROGRAM.splitlines()[mistake["line"] - 1][mistake["column"] - 1:mistake["end_column"] - 1] == "price"
+    assert session.check_sancho(GIVEN.format("int"), params={"value": 2}, tables={"t": pa.table({"x": [1]})}) == []
+    mistake, = session.check_sancho(GIVEN.format("int"), params={"value": 2.5})
+    assert (mistake["kind"], mistake["line"], mistake["column"]) == ("type", 2, 11)
+    # It would end the text of an exception, or change the color of a terminal.
+    assert session.check_sancho("input \0")[0]["message"] == "a control character, number 0"
+    session.close()
+    with pytest.raises(ValueError, match="session is closed"):
+        session.check_sancho(PROGRAM)
+
+
+def test_a_value_that_fails_says_where_in_the_program(session):
+    query = session.sancho("input t\n  x : int\n\ntable r: each row of t\n  y = x * 3\n", tables={"t": pa.table({"x": [2**62]})})
+    with pytest.raises(ValueError, match="^Sancho error at line 5, column 9: integer overflow"):
+        query.collect()
+    with pytest.raises(ValueError, match="^Sancho error at line 5, column 9 of the program behind 'mine': integer overflow"):
+        session.sql("SELECT y FROM mine", tables={"mine": query}).collect()
 
 
 def test_adbc_statement_has_a_language():

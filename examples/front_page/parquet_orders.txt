@@ -1,0 +1,6 @@
+region  orders  revenue  avg_order  pct_revenue
+------  ------  -------  ---------  -----------
+north        3     1460     486.67         45.6
+east         3      810      270.0         25.3
+west         2      600      300.0         18.8
+south        2      330      165.0         10.3

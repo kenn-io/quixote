@@ -212,7 +212,7 @@ void ReferencesShareAnyQuery() {
   };
   f.host.tables["q.limited"] = [&] { return rows().Limit(2); };
   f.host.tables["q.ranked"] = [&] {
-    return rows().Window({}, {{"rating"}}, {RowNumber().Alias("n")}).Select({Col("id"), Col("n").Alias("rating")});
+    return rows().Window({}, {{"rating"}}, {RowNumber().Alias("n")}).Filter(Col("n").Greater(Lit(int64_t{0}))).Select({Col("id"), Col("n").Alias("rating")});
   };
   f.session.Execute("CREATE TABLE copy AS SELECT * FROM feedback.public.reviews WHERE id = 0");
   for (const auto& [table, count] : {std::pair{"once", 2}, {"limited", 2}, {"ranked", 4}}) {

@@ -1,0 +1,12 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  keep price
+  change  = price - prior(price)
+  smooth  = mean(last 2 rows of price)
+  highest = max(history of price)
+  recent  = sum(last 5 min of size)

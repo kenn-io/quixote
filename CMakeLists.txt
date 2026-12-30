@@ -93,9 +93,9 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
-  src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
+  src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc src/sql/lateral_conditions.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
-  src/sancho/syntax.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
+  src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -1423,6 +1423,11 @@ if(BUILD_TESTING)
   target_link_libraries(time_zone_test PRIVATE Quixote::core)
   add_test(NAME time_zone COMMAND time_zone_test)
   set_tests_properties(time_zone PROPERTIES LABELS core)
+  add_executable(sancho_days_test tests/native/sancho_days_test.cc)
+  target_include_directories(sancho_days_test PRIVATE src tests/support)
+  target_link_libraries(sancho_days_test PRIVATE Quixote::core)
+  add_test(NAME sancho_days COMMAND sancho_days_test)
+  set_tests_properties(sancho_days PROPERTIES LABELS core)
   add_executable(text_blocks_test tests/native/text_blocks_test.cc)
   target_include_directories(text_blocks_test PRIVATE src tests/support)
   target_link_libraries(text_blocks_test PRIVATE Quixote::core)

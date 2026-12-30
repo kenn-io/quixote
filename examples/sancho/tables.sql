@@ -13,3 +13,17 @@ CREATE TABLE quotes AS SELECT * FROM (VALUES
   ('AAPL', TIMESTAMPTZ '2026-03-02 14:36:25+00', 181.0, 181.25),
   ('MSFT', TIMESTAMPTZ '2026-03-02 14:30:20+00', 420.0, 420.5),
   ('MSFT', TIMESTAMPTZ '2026-03-02 14:35:25+00', 420.5, 420.75)) AS t(sym, ts, bid, ask);
+
+CREATE TABLE stocks AS SELECT * FROM (VALUES
+  ('AAPL', 'Apple', 'technology'), ('KO', 'Coca-Cola', 'drinks'), ('MSFT', 'Microsoft', 'technology')) AS t(sym, name, sector);
+
+-- In New York the clocks go from 02:00 to 03:00 on 8 March 2026.
+CREATE TABLE readings AS SELECT * FROM (VALUES
+  ('cellar', TIMESTAMPTZ '2026-03-07 15:00:00+00', 11.5::DOUBLE), ('cellar', TIMESTAMPTZ '2026-03-08 04:30:00+00', 10.5),
+  ('cellar', TIMESTAMPTZ '2026-03-08 15:00:00+00', 12.0), ('cellar', TIMESTAMPTZ '2026-03-09 15:00:00+00', 12.5),
+  ('roof', TIMESTAMPTZ '2026-03-07 15:00:00+00', 4.0), ('roof', TIMESTAMPTZ '2026-03-08 04:30:00+00', -1.5),
+  ('roof', TIMESTAMPTZ '2026-03-08 15:00:00+00', 6.5), ('roof', TIMESTAMPTZ '2026-03-09 15:00:00+00', 8.0)) AS t(place, ts, celsius);
+
+-- 100 shares on each day of January, and 200 on each day of February.
+CREATE TABLE daily AS SELECT 'AAPL' AS sym, d::DATE AS day, CASE WHEN month(d) = 1 THEN 100 ELSE 200 END::BIGINT AS shares
+  FROM (SELECT unnest(generate_series(DATE '2026-01-01', DATE '2026-02-28', INTERVAL 1 DAY)) AS d);

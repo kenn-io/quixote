@@ -380,4 +380,4 @@ table result: each row of trades
   x = size in 3
 ----
 line 5, column 15: `in` compares with a list of values, such as `(1, 2)`
-    whether another table has it will be written `exists(…)`
+    `exists(quotes as q where q.size == size)` asks whether another table has it

@@ -1,0 +1,325 @@
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES
+  (1::BIGINT, 10::BIGINT, 5.0::DOUBLE, TIMESTAMPTZ '2026-01-05 14:30:00+00'), (2, 20, 7.0, TIMESTAMPTZ '2026-01-05 14:31:00+00'),
+  (3, NULL, 1.0, TIMESTAMPTZ '2026-01-05 14:32:00+00'), (4, 99, 2.0, TIMESTAMPTZ '2026-01-05 14:33:00+00'), (5, 10, 3.0, TIMESTAMPTZ '2026-01-05 14:34:00+00'))
+  AS t(id, cust, amount, ts)
+
+statement ok
+CREATE TABLE customers AS SELECT * FROM (VALUES (10::BIGINT, 'Ann', 'N'), (20, NULL, 'S'), (30, 'Cy', 'S'), (30, 'Cyd', 'S')) AS t(id, name, region)
+
+# A row is found by its key, or there is none. A row that was found can miss a value.
+program
+input orders
+  key id : int
+  cust : int?
+
+input customers
+  key id : int
+  name : text?
+  region : text
+
+table result: each row of orders
+  let customer = customers[cust]
+  name   = customer.name otherwise "?"
+  region = customer.region
+  known_ = customer is present
+----
+id int64  name utf8  region utf8?  known_ boolean
+1         Ann        N             true
+2         ?          S             true
+3         ?          NULL          false
+4         ?          NULL          false
+5         Ann        N             true
+
+query
+SELECT o.id, coalesce(c.name, '?') AS name, c.region, c.id IS NOT NULL AS known_ FROM orders o LEFT JOIN customers c ON c.id = o.cust ORDER BY o.id
+----
+id int64  name utf8  region utf8  known_ boolean
+1         Ann        N            true
+2         ?          S            true
+3         ?          NULL         false
+4         ?          NULL         false
+5         Ann        N            true
+
+# Nobody looks for the two customers with the number 30 above. Here somebody does.
+program error Invalid
+input orders
+  key id : int
+
+input customers
+  key id : int
+  name : text?
+
+table result: each row of orders
+  name = customers[id * 10].name
+----
+line 9, column 10: 'customers' has several rows with this key
+    `key id` in the input says that there is only one
+
+# Nor where only a condition about the rows of another table asks for it, and is settled without it.
+program error Invalid
+input orders
+  key id : int
+
+input customers
+  key id : int
+  region : text
+
+table result: each row of orders
+  let same = customers[30]
+  n = count(customers as c where c.id > 0 or c.region == same.region)
+----
+line 9, column 14: 'customers' has several rows with this key
+
+# In a group key, too, where no row needs the one that is there twice.
+program error Invalid
+input orders
+  id : int
+
+input customers
+  key id : int
+  name : text?
+
+table result: each group of orders by who = (customers[30].name if id > 100 else "nobody")
+  n = count()
+----
+line 8, column 46: 'customers' has several rows with this key
+
+# Each member of a group can look for a row: for its key, for a condition and in an aggregate. A table of groups is found by its keys,
+# and a missing one is the same as a missing one. A table with one row needs no key.
+program
+input orders
+  key id : int
+  cust : int?
+  amount : float
+
+input customers
+  key id : int
+  region : text
+
+table regions: each group of orders by region = customers[cust].region
+  orders = count()
+  total  = sum(amount)
+  large  = max(amount where customers[cust].region != "S")
+
+table whole: one group of orders
+  total = sum(amount)
+
+table result: each row of orders
+  let region = customers[cust].region
+  amount_there = regions[region].total
+  share        = amount / whole.total
+  large        = regions[region].large
+----
+id int64  amount_there float64?  share float64?        large float64?
+1         8.0                    0.2777777777777778    5.0
+2         7.0                    0.3888888888888889    NULL
+3         3.0                    0.05555555555555555   NULL
+4         3.0                    0.1111111111111111    NULL
+5         8.0                    0.16666666666666666   5.0
+
+program
+input orders
+  key id : int
+  cust : int?
+  amount : float
+
+input customers
+  key id : int
+  region : text
+
+table regions: each group of orders by region = customers[cust].region where customers[cust] is present
+  total = sum(amount)
+  sort by total
+----
+region utf8  total float64
+S            7.0
+N            8.0
+
+query
+SELECT c.region, sum(o.amount) AS total FROM orders o JOIN customers c ON c.id = o.cust GROUP BY c.region ORDER BY total
+----
+region utf8  total float64
+S            7.0
+N            8.0
+
+# With a time, a cut says until when the row has to be there. Without one, a later row could be found.
+program
+input orders
+  key id : int
+  amount : float
+  time ts : instant
+
+table result: each row of orders
+  let before_it = orders[id - 1] through ts
+  let long_ago  = orders[id - 1] through ts - 1 min
+  former = before_it.amount
+  old    = long_ago.amount
+----
+id int64  ts timestamp(ns, UTC)   former float64?  old float64?
+1         2026-01-05 14:30:00+00  NULL             NULL
+2         2026-01-05 14:31:00+00  5.0              5.0
+3         2026-01-05 14:32:00+00  7.0              7.0
+4         2026-01-05 14:33:00+00  1.0              1.0
+5         2026-01-05 14:34:00+00  2.0              2.0
+
+program error Invalid
+input orders
+  key id : int
+  amount : float
+  time ts : instant
+
+table result: each row of orders
+  later = orders[id + 1].amount
+----
+line 7, column 11: 'later' is not known yet when its row is (at ts): the rows of 'orders' have no end in time that can be compared with this row
+    write `orders[id] through ts`, or write `hindsight later = …` if that is meant
+
+# The time in the key of a bar says as much as a cut.
+program
+input orders
+  key id : int
+  amount : float
+  time ts : instant
+
+table minutes: each group of orders by minute = floor(ts, 2 min)
+  total = sum(amount)
+
+table result: each row of orders
+  former = minutes[floor(ts, 2 min) - 2 min].total
+----
+id int64  ts timestamp(ns, UTC)   former float64?
+1         2026-01-05 14:30:00+00  NULL
+2         2026-01-05 14:31:00+00  NULL
+3         2026-01-05 14:32:00+00  12.0
+4         2026-01-05 14:33:00+00  12.0
+5         2026-01-05 14:34:00+00  3.0
+
+program error Invalid
+input orders
+  key id : int
+  amount : float
+  time ts : instant
+
+table minutes: each group of orders by minute = floor(ts, 2 min)
+  total = sum(amount)
+
+table result: each row of orders
+  now = minutes[floor(ts, 2 min)].total
+----
+line 10, column 9: 'now' is not known yet when its row is (at ts): it uses rows of 'minutes' that can become known up to 2 min after this row
+
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+
+input customers
+  key id : int
+  name : text?
+
+table result: each row of orders
+  name = customers[cust]
+----
+line 10, column 10: this is a row, and one value is needed
+    write one of its columns: `customers[…].id`
+
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+
+input customers
+  id : int
+  name : text?
+
+table result: each row of orders
+  name = customers[cust].name
+----
+line 10, column 10: 'customers' has no key
+    a line such as `key id : int` in the input says what there is only once
+
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+
+input customers
+  key id : int
+  name : text?
+
+table result: each row of orders
+  name = customers[cust, id].name
+----
+line 10, column 10: the key of 'customers' has 1 parts, and here are 2
+    write `customers[id]`
+
+# In a series a missing text is the same as a missing one as well. A decimal can be a series.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (NULL, TIMESTAMPTZ '2026-01-05 14:30:00+00', 1.5::DECIMAL(9, 2)), ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 1.5), (NULL, TIMESTAMPTZ '2026-01-05 14:32:00+00', 2.5))
+  AS t(sym, ts, strike)
+
+program
+input trades
+  series sym : text?
+  time ts : instant
+  strike : decimal(9, 2)
+
+table strikes: each group of trades by strike, time ts
+  first = first(sym)
+
+table result: each row of trades
+  let former  = last(trades of sym before ts)
+  let strike_ = last(strikes of strike before ts)
+  before_that = former.strike
+  at_strike   = strike_ is present
+----
+sym utf8?  ts timestamp(ns, UTC)   before_that decimal128(9, 2)?  at_strike boolean
+A          2026-01-05 14:31:00+00  NULL                           true
+NULL       2026-01-05 14:30:00+00  NULL                           false
+NULL       2026-01-05 14:32:00+00  1.50                           false
+
+# A whole number that is written out has its own digits, so it fits a key with 4 digits before the point.
+statement ok
+CREATE TABLE levels AS SELECT * FROM (VALUES (2::DECIMAL(6, 2), 'low'), (-7.50, 'under')) AS t(level, name)
+
+program
+input levels
+  key level : decimal(6, 2)
+  name : text
+
+table result: each row of levels
+  second = levels[2].name
+  none   = levels[1234].name
+----
+level decimal128(6, 2)  second utf8?  none utf8?
+2.00                    low           NULL
+-7.50                   low           NULL
+
+program error NotImplemented
+input levels
+  key level : decimal(6, 2)
+  name : text
+
+table result: each row of levels
+  x = levels[12345].name
+----
+line 6, column 14: a lookup in decimal(6, 2) for a value of the type int, which has more digits, is not supported yet
+
+# The same lookup twice, once where its key is there for sure. The other one still finds the group of the rows without a symbol.
+program
+input trades
+  sym : text?
+
+table counts: each group of trades by sym
+  trades = count()
+
+table result: each row of trades
+  keep sym
+  named = counts[sym].trades if sym is present else 0
+  same  = counts[sym].trades
+----
+sym utf8?  named int64?  same int64?
+NULL       0             2
+A          1             1
+NULL       0             2
