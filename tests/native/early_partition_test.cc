@@ -72,8 +72,9 @@ void AllContextsTogetherCountTheGroups() {
   // Groups that repeat do not look like more after more rows.
   CHECK(!FindsMany(4 * enough, scattered(100'000)));
   // The count goes on for so long that it also finds them if each key comes in ten rows, one after the other. With a limit of
-  // 1,024 groups that takes more than 13,000 rows.
-  CHECK(FindsMany(1'000'000, [](uint64_t row) { return int64_t(row / 10) * 1237; }, kMany, 4, 1, 1024, 1024));
+  // 1,024 groups that takes more than 13,000 rows. But if a filter drops others, the contexts keep such groups in their tables.
+  const auto ten_each = [](uint64_t row) { return int64_t(row / 10) * 1237; };
+  CHECK(FindsMany(1'000'000, ten_each, kMany, 4, 1, 1024, 1024) && !FindsMany(1'000'000, ten_each, kMany, 4, 8, 1024, 1024));
 }
 
 void GroupsThatRepeatStayInTheirTable() {

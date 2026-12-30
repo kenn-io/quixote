@@ -127,7 +127,11 @@ class GroupCensus {
   bool ManyGroups(uint64_t input_rows, size_t contexts) const;
   // Whether the rows are so many that the count will hardly change the answer. It costs each batch a few microseconds, so
   // it ends then. Keys that come in clusters need the most rows: with ten rows for each, only every tenth starts a group.
-  bool Done() const { return rows_.load(std::memory_order_relaxed) >= 32 * uint64_t{limit_}; }
+  // If a filter drops rows, nobody knows how many are left for the partitions. So it ends before it finds such clusters.
+  bool Done() const {
+    const auto rows = rows_.load(std::memory_order_relaxed);
+    return rows >= (read_rows_.load(std::memory_order_relaxed) > rows ? 8 : 32) * uint64_t{limit_};
+  }
 
  private:
   static constexpr size_t kWords = 256, kBits = 64 * kWords;
