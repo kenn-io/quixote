@@ -102,6 +102,8 @@ class NumericPartitions {
   void Finish();
   // What so many more rows can allocate at most, whatever their keys are.
   uint64_t GrowthBytes(uint64_t rows) const;
+  // What a frame takes, however many rows it has.
+  uint64_t FrameBytes() const { return capacity_ + (max_rows_ + 1) * sizeof(int32_t); }
 
   struct Partition {
     explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}

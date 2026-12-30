@@ -2119,7 +2119,7 @@ void NumericPartitions::Add(std::string_view key, std::span<const std::byte> rec
   if (record.size() > capacity_) throw EngineError(ErrorCode::Internal, "oversized numeric partial");
   if (part.bytes + record.size() > capacity_ || part.rows == max_rows_) Seal(part);
   if (!part.rows) {
-    part.storage = MutableBuffer::Allocate(budget_, capacity_ + (max_rows_ + 1) * sizeof(int32_t));
+    part.storage = MutableBuffer::Allocate(budget_, FrameBytes());
     part.data = part.storage.data();
   }
   auto* data = part.data;
@@ -2195,7 +2195,7 @@ uint64_t NumericPartitions::GrowthBytes(uint64_t rows) const {
   uint64_t frames = 0;
   for (auto left = room.begin(); left != end && *left < rows; ++left, ++frames) rows -= *left + 1;
   frames += (rows + max_rows_ - 1) / max_rows_;
-  return frames * (capacity_ + (max_rows_ + 1) * sizeof(int32_t));
+  return frames * FrameBytes();
 }
 
 void NumericPartitions::Finish() {

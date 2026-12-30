@@ -489,6 +489,7 @@ struct GroupSpill {
   std::pmr::vector<NumericPartitions> numeric;
   // For NumericMemoryPressure: the rows that wait there, and what each context can add with its next batch.
   uint64_t numeric_rows = 0, kept_free = 0;
+  uint64_t numeric_frame_bytes = 0;
   std::pmr::vector<uint64_t> numeric_growth;
   std::pmr::vector<Files> distinct_files;
   std::pmr::vector<std::pmr::vector<Run>> distinct_runs;
@@ -1809,6 +1810,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             // Until a context has added rows, all of its partitions can take a frame.
             spill_->numeric_growth.assign(groups_.size(), spill_->numeric.front().GrowthBytes(spill_->input_rows));
             spill_->kept_free = KeptFree();
+            spill_->numeric_frame_bytes = spill_->numeric.front().FrameBytes();
             NumericPartitionHooks().numeric_activations.fetch_add(1, std::memory_order_relaxed);
           } else if (cfg) {
             std::pmr::memory_resource* table_mem = spillable
@@ -3701,6 +3703,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!output_->holds.load(std::memory_order_relaxed) && !(spill_ && spill_->spilled)) output_->Hold(resource_);
   }
 
+  // The same for rows that wait in memory until their part is grouped. The groups of one part go out while the rows of the
+  // others wait. Without this, a sort behind it takes them for its own and makes do with less memory.
+  void HoldRuns() {
+    auto& spill = *spill_;
+    if (!spill.numeric_frame_bytes || spill.spilled) return;
+    uint64_t frames = 0;
+    for (const auto& run : spill.runs) if (run.buffered) frames += run.buffered->frames.size();
+    if (output_->holds.load(std::memory_order_relaxed)) output_->held_batches.store(frames * spill.numeric_frame_bytes, std::memory_order_relaxed);
+    else output_->Hold(resource_, frames * spill.numeric_frame_bytes);
+  }
+
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     ProfileScope phase(output_->op);
     HoldGroups();
@@ -4501,6 +4514,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         spill.phase = GroupSpill::Phase::Read;
       } else {
         spill.runs.resize(spill.runs.size() - spill.replays.back().end);
+        HoldRuns();
         spill.publish_replay = 0;
         if (CanParallelPublishReplays()) {
           // Each context may give a slice back when there is no memory for a longer list.

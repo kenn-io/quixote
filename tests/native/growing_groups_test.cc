@@ -225,7 +225,7 @@ struct Rows {
 void GroupsThatFitStayInMemory() {
   Rows rows(4, false);
   // Together, the tables take a little more than half of the limit.
-  CHECK(!rows.Written("u", 22 << 20) && !rows.Written("u, v % 1000", 28 << 20));
+  CHECK(!rows.Written("u", 26 << 20) && !rows.Written("u, v % 1000", 32 << 20));
   // These have a text. How long it can be is known only if there is enough memory for each thread.
   Rows two(2, false);
   PartitionedGroupingActivationGroups() = 4096;
@@ -263,6 +263,18 @@ void WaitingRowsReachTheDisk() {
   CHECK(!rows.Written("u", 26 << 20) && NumericPartitionHooks().numeric_activations > 0);
 }
 
+// A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
+void ASortLeavesWaitingRowsAlone() {
+  const FewRowsWait wait;
+  Rows rows(2, false, 400'000);
+  (void)rows.session.Execute("CREATE VIEW t AS SELECT * FROM stored");
+  // All counts are equal, so every group reaches the sort.
+  const auto result = rows.session.Sql("SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u ORDER BY n DESC, u LIMIT 10")
+                          .Collect({.memory_limit = 26 << 20, .max_contexts = 2, .profile = true});
+  CHECK(result.num_rows() == 10 && NumericPartitionHooks().numeric_activations > 0 && !rows.runtime->stats().total_spilled_bytes);
+  for (const auto& span : result.profile()->spans) CHECK(span.name != "Sort.SpillRun");
+}
+
 // The same where the first rows promise too much.
 void LaterRowsTakeMore(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
@@ -284,6 +296,7 @@ int main() {
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
     RUN(WaitingRowsReachTheDisk());
+    RUN(ASortLeavesWaitingRowsAlone());
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(LaterRowsTakeMore(2, true));
