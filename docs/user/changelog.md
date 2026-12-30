@@ -39,7 +39,7 @@ quiet dual 64-core EPYC 7763.
 - **Groupings after a filter** often take 27 to 29 % less time with 16 or 32 threads, if few rows pass and those with the same key lie close
   together. An example is to count the rows of one region by address. We measured 20 million rows on a busy workstation (#1236). <!-- waits for #1236 -->
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
-  instead of 7.9 ms with 8 threads, on a busy workstation (#1234). <!-- waits for #1234 -->
+  instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
 - **Conditions on a `LATERAL` subquery** are tested before its rows meet those of the other tables in two more cases:
     - The subquery reads nothing of the tables before it. With 4,000 rows in both tables and 4 threads, `WHERE v.s = 'a'` takes 0.3 instead
