@@ -85,3 +85,53 @@ SELECT CAST(t AS BIGINT) + 1 AS a, CAST(t AS BIGINT) + 2 AS b, count(*) AS n
 FROM (SELECT CASE WHEN i = 20000 THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1, 2
 ----
 a string cannot be converted to int64
+
+# But a row counts only where its branch asks for the part. Each seventh row, and one in the middle of a long run, has a
+# text that is no number, and the first condition keeps it away from the conversions behind it.
+query
+SELECT CASE WHEN t = 'none' THEN -1 WHEN CAST(t AS BIGINT) > 5 THEN CAST(t AS BIGINT) WHEN CAST(t AS BIGINT) > 3 THEN 4 ELSE 0 END AS k,
+       count(*) AS n, sum(i)::BIGINT AS total
+FROM (SELECT i, CASE WHEN i % 7 = 6 THEN 'none' ELSE CAST(i % 7 + 2 AS VARCHAR) END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k int64  n int64  total int64
+-1       4285     64275000
+0        8572     128562856
+4        8572     128580000
+6        4286     64296429
+7        4285     64270715
+
+query
+SELECT CASE WHEN t = 'none' THEN -1 WHEN CAST(t AS BIGINT) > 5 THEN CAST(t AS BIGINT) ELSE CAST(t AS BIGINT) * 10 END AS k, i // 10000 AS part, count(*) AS n
+FROM (SELECT i, CASE WHEN i = 20005 THEN 'none' WHEN i < 15000 THEN '7' ELSE '3' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1, 2 ORDER BY 1, 2
+----
+k int64  part int64  n int64
+-1       2           1
+7        0           10000
+7        1           5000
+30       1           5000
+30       2           9999
+
+# A value shares the part with the key, but asks for it only in some rows.
+query
+SELECT CASE WHEN t <> 'none' AND CAST(t AS BIGINT) + 1 > 5 THEN 'high' ELSE 'low' END AS k, count(*) AS n,
+       sum(CASE WHEN t <> 'none' THEN CAST(t AS BIGINT) + 1 END)::BIGINT AS total
+FROM (SELECT CASE WHEN i % 1000 = 999 THEN 'none' ELSE CAST(i // 3000 AS VARCHAR) END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k utf8  n int64  total int64
+high    14985    119880
+low     15015    44955
+
+# The same part fails the query as soon as one row reaches it, whichever branch asks first.
+statement error Invalid
+SELECT CASE WHEN i < 100 THEN 1 WHEN CAST(t AS BIGINT) > 5 THEN 2 WHEN CAST(t AS BIGINT) > 3 THEN 3 ELSE 4 END AS k, count(*) AS n
+FROM (SELECT i, CASE WHEN i IN (50, 20005) THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1
+----
+a string cannot be converted to int64
+
+query
+SELECT CASE WHEN i < 100 THEN 1 WHEN CAST(t AS BIGINT) > 5 THEN 2 WHEN CAST(t AS BIGINT) > 3 THEN 3 ELSE 4 END AS k, count(*) AS n
+FROM (SELECT i, CASE WHEN i = 50 THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k int64  n int64
+1        100
+2        29900
