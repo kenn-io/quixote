@@ -35,14 +35,17 @@ quiet dual 64-core EPYC 7763.
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups** no longer change their method shortly before the end. To count ten million rows by user takes 24
-  instead of 49 ms with 16 threads (#1231). After a filter it can be half of the time as well, if few rows pass and those with the same key
-  lie close together. To count the rows of one region by address, out of 20 million, takes 7.5 instead of 14.2 ms with 32 threads, on a
-  busy workstation (#1236). <!-- waits for #1236 -->
+  instead of 49 ms with 16 threads (#1231).
+- **Groupings after a filter** can take half of the time, if few rows pass and those with the same key lie close together. To count the rows of
+  one region by address, out of 20 million, takes 7.5 instead of 14.2 ms with 32 threads, on a busy workstation (#1236). <!-- waits for #1236 -->
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
   instead of 7.9 ms with 8 threads, on a busy workstation (#1234). <!-- waits for #1234 -->
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
-- **A `LATERAL` subquery that reads nothing of the tables before it** is now joined like any other subquery. With 4,000 rows in both tables
-  and 4 threads, `WHERE v.s = 'a'` on such a subquery takes 0.3 instead of 154 ms, on a workstation (#1229).
+- **Conditions on a `LATERAL` subquery** are tested before its rows meet those of the other tables in two more cases:
+    - The subquery reads nothing of the tables before it. With 4,000 rows in both tables and 4 threads, `WHERE v.s = 'a'` takes 0.3 instead
+      of 154 ms, on a workstation (#1229).
+    - The column is a constant, as in `SELECT u.b, 'z' AS s`, or one of the outer row. With 8,000 rows in both tables and 3 threads, that
+      takes at most 2 ms instead of 1.3 to 2.4 seconds (#1239).
 - **Sancho reads times in microseconds, milliseconds or seconds** more than three times as fast. `max(ts)` over 10 million rows with
   microseconds takes 32 instead of 108 ms with one thread, on a machine that also did other work (#1237). <!-- waits for #1237 -->
 - **Sancho calculates with times much faster.** `count(where a - 5 min > t)` over 10 million rows takes 51 instead of 310 ms with one thread.
@@ -56,6 +59,7 @@ quiet dual 64-core EPYC 7763.
 - **Damaged values in a PyArrow table or a Polars or pandas frame** can stay unnoticed. Such a table is read in parts of up to 32,768 rows.
   If a condition drops a whole part, its other columns are not checked. `register()` still checks everything (#1233).
 - A registered slice of a table is refused if its text offsets are damaged, also inside records and fixed-size lists (#1233).
+- **"unknown table or view"** was the wrong message for some subqueries in `FROM` that read the outer query. Now it says what cannot be read (#1239).
 - **If you build Quixote with oneTBB:** a child process of `os.fork()` can hang when it ends, also in earlier releases.
   [The guide says what to do](installation.md#optional-cmake-components). The packages on PyPI do not have oneTBB (#1228).
 
@@ -68,6 +72,8 @@ quiet dual 64-core EPYC 7763.
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
 - **A grouping after a filter that first drops most rows and later none** takes 9 to 12 % longer. With 100 million rows and 64 threads it
   also takes 716 instead of 388 MB (#1236). <!-- waits for #1236 -->
+- **A condition on a column that a `LATERAL` subquery takes from the outer row** can cost time if no outer row meets it: 11.7 instead of
+  4.6 ms with 4 million rows (#1239).
 - **Some large groupings need more memory at their peak,** because their threads wait less for each other: ClickBench query 15 with 64
   threads 1,346 instead of 1,216 MB (#1215). A `GROUP BY` over a stream of unknown length can also
   need more: 919 instead of 378 MB in the one such case that we found, and less time (#1226).
