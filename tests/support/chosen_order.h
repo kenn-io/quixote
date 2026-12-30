@@ -63,6 +63,21 @@ class ChosenOrder : public quixote::detail::Executor {
     for (auto& other : others) other.join();
   }
 
+  // Called by a step, which stands still meanwhile: runs the steps of the others until none of them can go on. Returns how many.
+  std::size_t RunOthers() {
+    std::size_t steps = 0;
+    for (std::unique_lock lock(mutex_); !tasks_.empty(); ++steps) {
+      std::swap(tasks_[random_() % tasks_.size()], tasks_.back());
+      auto task = std::move(tasks_.back());
+      tasks_.pop_back();
+      lock.unlock();
+      task();
+      task = {};
+      lock.lock();
+    }
+    return steps;
+  }
+
   // Called when a step hands over a read or a write (false), and again when that begins (true). With one thread the step has
   // ended by then.
   std::function<void(bool)> on_io;
@@ -71,6 +86,12 @@ class ChosenOrder : public quixote::detail::Executor {
   std::size_t waiting() {
     std::lock_guard lock(mutex_);
     return tasks_.size();
+  }
+
+  // How many tasks have begun so far.
+  std::size_t steps() {
+    std::lock_guard lock(mutex_);
+    return steps_;
   }
 
   // Runs a query to its end, for which it needs no more news from outside.
@@ -159,6 +180,7 @@ class ChosenOrder : public quixote::detail::Executor {
       auto task = std::move(tasks_.back());
       tasks_.pop_back();
       ++running_;
+      ++steps_;
       lock.unlock();
       task();
       task = {};
@@ -172,7 +194,7 @@ class ChosenOrder : public quixote::detail::Executor {
   std::mutex mutex_;
   std::condition_variable changed_;
   std::vector<std::function<void()>> tasks_;
-  std::size_t running_ = 0;
+  std::size_t running_ = 0, steps_ = 0;
   bool closed_ = false;
   std::mt19937_64 random_;
   std::size_t odds_ = 1;
