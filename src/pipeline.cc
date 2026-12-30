@@ -3229,6 +3229,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return widest;
   }
 
+  // Whether all contexts merge the groups. `to_merge` of them are not in the context that has the most.
+  bool MergesTogether(size_t to_merge, size_t largest) const {
+    if (to_merge >= 32768) return true;
+    // One context only has to take in `to_merge` groups, and several together have to move all of them. With 16,384 groups in
+    // eight contexts, that took 55 to 75 % of the time, and with two contexts it took longer. It also needs memory for each
+    // group a second time.
+    const auto& state = *budget_->state();
+    return to_merge >= 8192 && to_merge / 2 >= largest && state.Used() <= state.limit / 4;
+  }
+
   template<bool spillable>
   void PrepareMerge() {
     if (PassesGroups()) {
@@ -3286,6 +3296,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return;
     }
     for (auto& group : groups_) group.state->MaterializeDistinct();
+    const bool together = appended || MergesTogether(to_merge, destination.size());
     if (!prefix_ && !appended && !has_distinct_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
     if (!prefix_ && !appended && !has_distinct_ && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
     uint64_t compact_expand_bytes = 0;
@@ -3299,11 +3310,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (spillable && !prefix_) {
       const size_t total_rows = to_merge + groups_[largest].state->size();
-      const bool parallel_merge = to_merge >= 32768 || appended;
-      if (parallel_merge || to_merge > 0 || compact_expand_bytes > 0) {
-        if (MergeExceedsHeadroom(total_rows, parallel_merge, largest, compact_expand_bytes)) {
+      if (together || to_merge > 0 || compact_expand_bytes > 0) {
+        if (MergeExceedsHeadroom(total_rows, together, largest, compact_expand_bytes)) {
           auto& hooks = PrepareMergeHooks();
-          (parallel_merge ? hooks.parallel_headroom_spills : hooks.serial_headroom_spills)
+          (together ? hooks.parallel_headroom_spills : hooks.serial_headroom_spills)
               .fetch_add(1, std::memory_order_relaxed);
           merge_target_.reset();
           spill_->spilled = true;
@@ -3339,10 +3349,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (i - first > 1 && (i - first) * rows > target_rows * sample.size()) heavy.push_back(sample[first]);
       }
       output_->keys_once.store(counts && heavy.empty(), std::memory_order_relaxed);
-    } else if (to_merge >= 32768 || appended) {
+    } else if (together) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
-      const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 8192);
+      const auto partitions = std::min<size_t>(groups_.size(), 1 + to_merge / 4096);
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
