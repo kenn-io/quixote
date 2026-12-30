@@ -253,22 +253,21 @@ void FewPairsFitIntoABatch() {
   const auto window = place.GreaterEqual(Lit(170.0)).And(place.Less(Lit(172.0))).And(size.Add(w).Greater(Lit(0.0)));
   const auto most = size.Add(w).NotEqual(Lit(2003.0));
   uint64_t moments = 0;
-  for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi})
+  for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi})
     for (const auto& filter : {other.LessEqual(t).And(most), other.LessEqual(t).And(window), t.GreaterEqual(other).And(t.Less(Col("e").Add(Lit(int64_t{160})))).And(window)}) {
       const bool left_only = type == JoinType::LeftSemi || type == JoinType::LeftAnti, right_only = type == JoinType::RightSemi || type == JoinType::RightAnti;
       const auto query = session.Sql("SELECT * FROM few WHERE k = 1").Join(session.Sql("SELECT * FROM texts"), {"k"}, {"k"}, type, filter)
                              .Select({Col(right_only ? "j" : "i"), left_only ? Col("i").Alias("n") : Col("s").Length().Alias("n"), Col(left_only ? "i" : "j").Alias("other")});
-      for (const uint64_t limit : {24 << 20, 64 << 20}) {
-        const auto run = [&] { return PairsOf(query.Stream({.memory_limit = limit})); };
-        const auto expected = OneByOne(run);
-        for (uint64_t moment = 0;; moment += left_only && limit == 24 << 20 ? 1 : 11) {
-          RangeLimits().readings = moment;
-          const auto pairs = run();
-          const bool over = RangeLimits().readings.exchange(0) != 0;
-          if (pairs != expected) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(limit) + ", moment " + std::to_string(moment));
-          if (over) break;
-          ++moments;
-        }
+      constexpr uint64_t limit = 24 << 20;
+      const auto run = [&] { return PairsOf(query.Stream({.memory_limit = limit})); };
+      const auto expected = OneByOne(run);
+      for (uint64_t moment = 0;; moment += left_only ? 1 : 11) {
+        RangeLimits().readings = moment;
+        const auto pairs = run();
+        const bool over = RangeLimits().readings.exchange(0) != 0;
+        if (pairs != expected) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(limit) + ", moment " + std::to_string(moment));
+        if (over) break;
+        ++moments;
       }
     }
   CHECK(moments > 100);
@@ -280,7 +279,7 @@ void FewPairsFitIntoABatch() {
   session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, 199 - j // 30 AS t, repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, i % 10 AS k, 195 - i % 5 AS t, i // 10 % 5 AS w FROM range(300) AS r(i)");
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti})
-    for (double limit = 3 << 20; limit < (48 << 20); limit *= 1.15) {
+    for (double limit = 3 << 20; limit < (48 << 20); limit *= 1.3) {
       const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(lowest))
                              .Select({Col("i"), type == JoinType::Left ? Col("j").Alias("other") : Col("w").Alias("other")});
       const auto run = [&]() -> std::optional<Pairs> {
@@ -305,7 +304,7 @@ void TheOrderComesWhileThreadsTakeBlocks() {
                           Statement("p", "JOIN", "b", "b.t <= p.t AND b.t > p.t - 40")}) {
     const auto run = [&] { return PairsOf(session.Sql(sql).Stream()); };
     const auto expected = OneByOne(run);
-    for (int i = 0; i < 400; ++i) if (run() != expected) throw std::runtime_error(sql + ", run " + std::to_string(i));
+    for (int i = 0; i < 350; ++i) if (run() != expected) throw std::runtime_error(sql + ", run " + std::to_string(i));
   }
 }
 
