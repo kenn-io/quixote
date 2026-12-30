@@ -126,19 +126,37 @@ void TablesAskForEnough() {
       {"a text", {Col("t")}, {CountRows()}},
       {"a number and a text", {Col("k"), Col("t")}, {CountRows()}},
       {"a kept text", {Col("k")}, {Col("t").Min().Alias("a"), Col("t").Max().Alias("b")}},
-      {"moments", {Col("k")}, {Col("v").StddevSamp().Alias("s"), Col("v").Avg().Alias("a")}},
+      {"moments", {Col("k")}, {Col("v").StddevSamp().Alias("s"), Col("v").Avg().Alias("a"), Col("f").VarSamp().Alias("b"), Col("k").VarPop().Alias("c"),
+                                Col("f").StddevPop().Alias("d")}},
       {"wide sums", {Col("k")}, {Col("d").Sum().Alias("s"), CountRows()}}};
   for (const auto& test : cases)
     for (const bool tight : {false, true}) {
       const auto plan = BindGroupBy(BindInput(schema), test.keys, test.values);
+      const auto check = [&](const char* what, uint64_t asked, uint64_t before, uint64_t took, uint64_t spare) {
+        if (took > asked + spare)
+          throw std::runtime_error(std::string(test.name) + what + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
+                                   std::to_string(before) + ", and took " + std::to_string(took));
+      };
+      // The table of a thread, which takes rows as they come. The first case has enough groups for the lookup of a partition to
+      // take a page while nothing else grows.
       std::pmr::unsynchronized_pool_resource pool;
-      GroupState source(&pool, plan, &pool);
+      Measured source_memory;
+      GroupState source(&source_memory, plan, &source_memory);
       KernelScratch scratch(&pool);
-      // The first case has enough groups for the lookup to take a page while nothing else grows.
-      for (int64_t begin = 0; begin < (&test == cases.data() ? rows : rows / 4); begin += 5'000) AccumulateGroups(scratch, plan, columns, begin, 5'000, {}, source);
-      Measured memory;
+      for (int64_t begin = 0; begin < (&test == cases.data() ? rows : rows / 4); begin += 5'000) {
+        const auto grows = source.size() ? source.GrowthBytes(5'000) : std::nullopt;
+        const auto before = source_memory.live();
+        source_memory.Mark();
+        AccumulateGroups(scratch, plan, columns, begin, 5'000, {}, source);
+        size_t text = 0;
+        for (int64_t i = begin; i < begin + 5'000; ++i) text += 2 * texts[i].size() + 64;  // As the smallest and the largest one.
+        // Its scratch has a few numbers for each row of a batch.
+        if (grows) check(", own table", *grows + text, before, source_memory.most() - before, 5'000 * 64);
+      }
+      // Apart from each other, so that one that asks for too much does not hide another one that takes more than it asked for.
+      Measured memory, lookup_memory;
       GroupState table(&memory, plan, &memory);
-      SwissTable lookup(&memory);
+      SwissTable lookup(&lookup_memory);
       swiss_util::TempVectorStack stack(&memory, 8 * SwissTable::kMiniBatchLength);
       const bool only_text = plan.keys.size() == 1 && plan.keys[0]->type.has_byte_offsets();
       uint32_t null_group = UINT32_MAX;
@@ -147,20 +165,59 @@ void TablesAskForEnough() {
         ids.clear();
         for (size_t id = begin; id < std::min(source.size(), begin + (step % 3 ? 256 : 2000)); ++id) ids.push_back(static_cast<uint32_t>(id));
         const auto partials = source.EncodeSelectedPartials(budget, GroupState::SpillSchema(plan), ids);
+        // With much memory a lookup takes two steps at once.
+        lookup.share(tight ? 0 : 1 << 30, 16);
         const auto arrays = table.GrowthOfPartition(ids.size(), tight);
-        const auto asked = arrays.more + arrays.moved + Columns(partials)[0].values.size() + (only_text ? 0 : lookup.GrowthBytes(ids.size()));
-        const auto before = memory.live();
+        const auto asked = arrays.more + arrays.moved + Columns(partials)[0].values.size(), lookup_asked = lookup.GrowthBytes(ids.size());
+        const auto before = memory.live(), lookup_before = lookup_memory.live();
         memory.Mark();
+        lookup_memory.Mark();
         if (tight) table.ReserveMore(ids.size());
         if (only_text) table.MergePartialsTextKey(partials, null_group);
         else table.MergePartialsWithSwiss(partials, lookup, stack);
         // To decode what came takes a little, and the list of blocks and pages grows.
-        if (const auto took = memory.most() - before; took > asked + (16 << 10) + before / 256)
-          throw std::runtime_error(std::string(test.name) + (tight ? ", tight" : "") + ": asked for " + std::to_string(asked) + " bytes beside " +
-                                   std::to_string(before) + ", and took " + std::to_string(took));
+        check("", asked, before, memory.most() - before, (16 << 10) + before / 256);
+        check(", lookup", lookup_asked, lookup_before, lookup_memory.most() - lookup_before, 1024);
       }
       CHECK(table.size() == source.size());
     }
+}
+
+// A lookup that grows several times with one batch, by one step or by two.
+void LookupsAskForEverySize() {
+  for (const uint64_t memory : {0, 1 << 20, 1 << 30})
+    for (const size_t first : {1, 40, 700, 5000, 20'000})
+      for (const size_t more : {1, 64, 256, 1000, 9000, 40'000}) {
+        Measured resource;
+        std::pmr::unsynchronized_pool_resource pool;
+        SwissTable lookup(&resource);
+        swiss_util::TempVectorStack stack(&pool, 8 * SwissTable::kMiniBatchLength);
+        lookup.share(memory, 16);
+        const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected, const uint32_t*, uint32_t* mismatches, uint16_t* output, void*) {
+          for (int i = 0; i < count; ++i) output[i] = selected ? selected[i] : static_cast<uint16_t>(i);
+          *mismatches = count;
+        };
+        const SwissTable::AppendImpl append = [](int, const uint16_t*, void*) {};
+        uint32_t next = 0;
+        const auto add = [&](size_t groups) {
+          while (groups) {
+            const auto count = std::min<size_t>(groups, 256);
+            std::array<uint32_t, 256> hashes, ids;
+            for (size_t i = 0; i < count; ++i) hashes[i] = ++next * 0x9e3779b9;
+            lookup.map(static_cast<int>(count), hashes.data(), ids.data(), &stack, equal, append, nullptr);
+            groups -= count;
+          }
+        };
+        add(first);
+        const auto asked = lookup.GrowthBytes(more), before = uint64_t{resource.live()};
+        resource.Mark();
+        add(more);
+        CHECK(lookup.num_inserted() == first + more);
+        // The list of the pages with hashes grows as well.
+        if (const auto took = resource.most() - before; took > asked + 1024)
+          throw std::runtime_error("a lookup of " + std::to_string(first) + " and " + std::to_string(more) + " groups asked for " + std::to_string(asked) +
+                                   " bytes and took " + std::to_string(took));
+      }
 }
 
 // The same for rows that wait. The keys can all go to one partition, or fill all of them at the same time.
@@ -345,6 +402,7 @@ int main() {
   try {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(TablesAskForEnough());
+    RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
     RUN(WaitingRowsReachTheDisk());

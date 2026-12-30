@@ -269,9 +269,13 @@ class RadixGroupState {
   // Whether a table could not grow. From then on no rows are grouped any more. They wait in their queues, and the groups
   // have to go to disk before more input comes.
   bool Full() const { return asks_ && room_->Refused(); }
-  // The same for the table of a context. Returns nothing if there is no room, else what it took, as long as the caller keeps it.
-  using Room = std::optional<GrowthRoom::Taken>;
-  Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }
+  // The rows for a context's own table cannot wait. So the context takes the room that this table can need with the next
+  // batch before that comes, and keeps it until then. If there is none, the partitions are full.
+  void KeepRoomForOwn(size_t worker, uint64_t bytes) {
+    auto& kept = workers_[worker].own_room;
+    kept.reset();
+    if (auto room = Ask(bytes)) kept.emplace(std::move(*room));
+  }
   // How many bytes it takes at most to group all rows that wait, if each starts a group. If there are so many, the end of
   // the work needs no more questions. Call both only while no context runs.
   uint64_t BytesToFinish() const;
@@ -432,6 +436,7 @@ class RadixGroupState {
     // current batch.
     std::pmr::vector<uint8_t> own_part;
     std::pmr::vector<uint32_t> own_rows;
+    std::optional<GrowthRoom::Taken> own_room;
     size_t drain_rows = 0;
     // Where FlushLocalGroupState goes on, and the groups of its current
     // range for each partition.
@@ -512,7 +517,10 @@ class RadixGroupState {
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
-  // Lets the table of a partition grow for so many rows with so much text, or returns nothing as Ask.
+  // Returns nothing if there is no room. Else the bytes are taken as long as the caller keeps what it gets.
+  using Room = std::optional<GrowthRoom::Taken>;
+  Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }
+  // Lets the table of a partition grow for so many rows with so much text, or returns nothing.
   Room MakeRoom(size_t p, size_t rows, size_t text_bytes);
   bool GrowsTight(const GroupState& state, uint64_t free) const { return state.ReservedBytes() * num_partitions_ > free; }
   void MergePartitionPartials(size_t p, const Batch& batch);

@@ -1233,6 +1233,14 @@ void GroupState::Grow() {
   slots_.swap(slots);
 }
 
+size_t GroupState::StoredNumbers() const {
+  return std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op) || NarrowAverage(*e); });
+}
+
+size_t GroupState::StoredTexts() const {
+  return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
+}
+
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
   // A full array is copied to one that is twice as long. An array that doubles
@@ -1248,6 +1256,8 @@ std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   add(hashes_, rows);
   add(accumulators_, rows * aggregate_count_);
   add(decimal_sums_, rows * decimal_count_);
+  add(aggregate_storage.numbers, rows * StoredNumbers());
+  add(aggregate_storage.strings, rows * StoredTexts());
   if (size() + rows > slots_.size() / 2) bytes += 6 * (size() + rows) * sizeof(slots_[0]);
   const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
@@ -1269,8 +1279,8 @@ GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const 
   add(valid_, key_count_, tight);
   add(accumulators_, aggregate_count_, tight);
   add(decimal_sums_, decimal_count_, tight);
-  add(aggregate_storage.numbers, std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op) || NarrowAverage(*e); }), false);
-  add(aggregate_storage.strings, std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); }), false);
+  add(aggregate_storage.numbers, StoredNumbers(), false);
+  add(aggregate_storage.strings, StoredTexts(), false);
   if (const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); }))
     growth.more += strings.GrowthBytes(rows * texts);
   return growth;

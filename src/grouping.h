@@ -249,6 +249,9 @@ class GroupState {
   // The hash of group `id`'s key by value: the same for equal keys in any
   // state, whatever IDs the pool gave their strings.
   uint64_t KeyHash(size_t id) const;
+  // How many entries of the aggregate storage each group can take.
+  size_t StoredNumbers() const;
+  size_t StoredTexts() const;
   // Counts the sampled runs in one batch of ordinary lookups. `groups` and
   // `strings` are the sizes of the state and its pool ahead of the batch.
   void ObserveLookups(std::span<const uint32_t> ids, size_t groups, size_t strings);
@@ -362,9 +365,9 @@ class GroupState {
   }
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
-  // The most that `rows` more groups can allocate at once, beside the text of
-  // their keys and beside what their aggregates store elsewhere. Nothing if
-  // the groups are not held one entry each.
+  // The most that `rows` more groups can allocate at once, beside their texts
+  // and what aggregates of a list or a struct store. Nothing if the groups are
+  // not held one entry each.
   std::optional<size_t> GrowthBytes(size_t rows) const;
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;

@@ -489,7 +489,7 @@ struct GroupSpill {
   std::pmr::vector<NumericPartitions> numeric;
   // How many rows wait there, and what one of their frames takes. See NumericMemoryPressure, which leaves `kept_free` bytes.
   uint64_t numeric_rows = 0, numeric_frame_bytes = 0, kept_free = 0;
-  // What each context can add with its next batch, to these frames or to a table of its own beside the partitions.
+  // What each context can add to these frames with its next batch.
   std::pmr::vector<uint64_t> next_growth;
   uint64_t GrowthToCome() const { return std::accumulate(next_growth.begin(), next_growth.end(), uint64_t{0}); }
   std::pmr::vector<Files> distinct_files;
@@ -1454,6 +1454,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             if (++finished_inputs_ == locals_.size()) eof_ = true;
+            if (radix_) radix_->KeepRoomForOwn(index, 0);  // No more rows come for its own table.
             if (radix_ && FewStillRead()) radix_->InputEnds();
           }
           if (eof_ && !active_) wake_all = true;
@@ -1599,9 +1600,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               }
               // The profile shows the batches whose rows a context kept from a partition.
               ProfileScope kept(output_->op, "GroupBy.RadixOwn", ProfilePhase::Build);
-              // RadixMemoryPressure has left room for these rows. A table that is new asks here, and if there is none, the
-              // groups go to disk after this batch.
-              const auto room = radix.Ask(own.state->GrowthBytes(own_rows.size()).value_or(0));
               AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
             }
           } else {
@@ -1703,10 +1701,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
-    uint64_t next_growth = 0;
-    if (numeric) next_growth = numeric->GrowthBytes(spill_->input_rows);
-    else if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
-      next_growth = groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0);
+    const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows) : 0;
+    if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
+      radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -1743,7 +1740,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         } else if (has_distinct_ && DistinctMemoryPressure()) {
           pressure = true;
         } else if (radix_) {
-          spill_->next_growth[index] = next_growth;
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
         } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
@@ -3999,10 +3995,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // Rows that wait for the end need little more there, because each context groups one partition and keeps few groups.
     if (radix_->Deferring()) return spill_->memory.size() / 2 >= GroupHeadroom();
     if (!BeyondShare()) return false;
-    // If no table grows without asking, the groups can have all but what stays free. The rows for a context's own table
-    // cannot wait, so there has to be room for them before they come.
-    return !radix_->Asks() || radix_->LongText() || !GrowthIsKnown() ||
-           GroupHeadroom() <= radix_->KeptFree() + spill_->GrowthToCome();
+    // If no table grows without asking, the groups can have all but what stays free.
+    return !radix_->Asks() || radix_->LongText() || !GrowthIsKnown() || GroupHeadroom() <= radix_->KeptFree();
   }
 
   // Whether the partitions take so much that all their tables may be unable to double at the same time.

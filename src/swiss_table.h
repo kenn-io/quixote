@@ -268,6 +268,7 @@ class SwissTable {
                              const EqualImpl& equal_impl, const AppendImpl& append_impl,
                              void* callback_ctx);
 
+  int next_size(int log_blocks) const;  // After the one with so many blocks, when it is full.
   void grow_when_full();
   void grow(int log_blocks);
   // False if there is no empty slot from the block of the hash up to `last_block`. With the number of blocks as
