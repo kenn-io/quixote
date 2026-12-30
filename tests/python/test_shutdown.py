@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 PRELUDE = '''
-import atexit, itertools, os, signal, sys, threading
+import atexit, ctypes, itertools, os, signal, sys, threading
 
 # Handlers from before the import run after Quixote's own.
 after_exit = []
@@ -50,9 +50,10 @@ def in_daemon(function):
 def ends(child):
     if child == 0:
         signal.alarm(20)  # Ends a child that waits for a thread it does not have.
-        # oneTBB itself does so where its library ends: for a lock that a worker held when the process forked. So the child leaves before that,
-        # but after all that Quixote does at the end.
-        if executor == "tbb": after_exit.append(lambda: os._exit(0))
+        # oneTBB itself does so where its library ends: for a lock that a worker held when the process forked. So the child leaves right before
+        # the libraries end. By then Python has run all exit handlers and deleted all objects. `_exit` gets the exit code from `on_exit`.
+        libc = ctypes.CDLL(None)
+        if executor == "tbb" and hasattr(libc, "on_exit"): assert libc.on_exit(libc._exit, None) == 0
         sys.exit(0)
     assert os.waitpid(child, 0)[1] == 0
 '''
