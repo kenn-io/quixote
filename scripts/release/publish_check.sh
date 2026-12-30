@@ -43,9 +43,9 @@ for script in stage_pypi_dist.py wheel_manifest.py; do
 done
 python3 "$staged/scripts/stage_pypi_dist.py" --candidate "$staged/candidate" --output "$staged/dist" --revision "$commit" --tag "v$version" || exit 1
 
-checksums() { find "$@" -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec sha256sum {} + | sed 's|  .*/|  |' | sort; }
-checksums "$staged/dist" > "$work/SHA256SUMS-$version"
-if checksums "$work"/packages/quixote-wheels-* "$work/packages/quixote-source" | cmp - "$work/SHA256SUMS-$version"; then
+checksums() { sha256sum "$@" | sed 's|  .*/|  |' | sort; }
+checksums "$staged"/dist/* > "$work/SHA256SUMS-$version"
+if checksums "$work"/packages/quixote-wheels-*/*/*.whl "$work"/packages/quixote-source/*.tar.gz | cmp - "$work/SHA256SUMS-$version"; then
   echo "The $(wc -l < "$work/SHA256SUMS-$version") files that would be uploaded are byte for byte those that were tried."
 else
   echo "OTHER FILES would be uploaded than those that were tried."

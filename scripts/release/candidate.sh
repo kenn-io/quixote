@@ -89,9 +89,10 @@ done
 wait
 tar -xzf "$packages"/quixote-source/*.tar.gz -C "$work/source" --strip-components 1 || exit 1
 site=$(dirname "$(ls "$packages"/quixote-release-docs/*/build/docs/site/index.html)") || exit 1
-wheels=$(find "$packages" -name '*.whl' | wc -l)
-echo "$wheels wheels, $(basename "$packages"/quixote-source/*.tar.gz)"
-[ "$wheels" = 20 ] || { echo "It should be 20 wheels."; exit 1; }
+# A run can keep another copy of a wheel in evidence/, as it was before the repair. That is not a package.
+wheels=("$packages"/quixote-wheels-*/*/*.whl)
+echo "${#wheels[@]} wheels, $(basename "$packages"/quixote-source/*.tar.gz)"
+[ "${#wheels[@]}" = 20 ] || { echo "It should be 20 wheels."; exit 1; }
 
 # The uv of this machine can be a link to a program that a container does not have.
 uv pip install -q --target "$work/tools" "uv==$(uv --version | cut -d ' ' -f 2)" || exit 1
@@ -118,7 +119,7 @@ check arm-files python3 -I "$here/arm_files.py" "$packages/quixote-wheels-linux-
 check arm-3.11 on_arm 3.11
 check arm-3.15 on_arm 3.15
 [ -z "$mac" ] || check mac on_mac
-check metadata uvx -q twine check --strict "$packages"/quixote-wheels-*/*/*.whl "$packages"/quixote-source/*.tar.gz
+check metadata uvx -q twine check --strict "${wheels[@]}" "$packages"/quixote-source/*.tar.gz
 check pypi-page pypi_page
 check website python3 -I "$here/check_site.py" "$site"
 wait
