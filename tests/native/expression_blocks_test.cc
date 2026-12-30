@@ -283,13 +283,15 @@ std::string AllDigits(double x) {
   return all;
 }
 
-// A DOUBLE or FLOAT with `digits` digits after the point, half away from zero, from all of its digits.
-double Places(double x, int digits, bool single) {
+// A DOUBLE or FLOAT with `digits` digits after the point, from all of its digits. A half goes away from zero, or to the even digit.
+double Places(double x, int digits, bool single, bool to_even = false) {
   if (!std::isfinite(x) || x == 0) return x;
   const auto all = AllDigits(x);
   const auto keep = static_cast<int64_t>(all.size()) - 1074 + digits;
   std::string kept = "0" + (keep > 0 ? all.substr(0, static_cast<size_t>(keep)) : "");
-  if (keep >= 0 && static_cast<size_t>(keep) < all.size() && all[static_cast<size_t>(keep)] >= '5') {
+  const auto rest = keep >= 0 && static_cast<size_t>(keep) < all.size() ? all.substr(static_cast<size_t>(keep)) : "0";
+  const bool half = rest[0] == '5' && rest.find_first_not_of('0', 1) == rest.npos;
+  if (half && to_even ? (kept.back() - '0') % 2 : rest[0] >= '5') {
     auto last = kept.rbegin();
     for (; *last == '9'; ++last) *last = '0';
     ++*last;
@@ -308,7 +310,7 @@ void Numbers() {
   std::mt19937_64 random(7);
   const std::vector<double> special{0.0, -0.0, NAN, HUGE_VAL, -HUGE_VAL, 5e-324, 1.7976931348623157e308, 0x1p52, 0x1p52 - 0.5, 0x1p52 + 1,
                                     -0x1p52 - 3, 0x1p53, 0.49999999999999994, -0.49999999999999994, 0.5, -0.5, 1.5, -2.5, 2.675, 1.005,
-                                    0.285, 1e15 + 0.3, 4503599627370495.5};
+                                    0.285, 1e15 + 0.3, 4503599627370495.5, 25, -35, 25.5, 500, 1500, 2500, -2500, 2500.5, 0.125, 0.375};
   std::vector<double> reals;
   for (size_t i = 0; i < count; ++i) {
     const double whole = static_cast<double>(random() % 10'000'000), sign = random() % 2 ? 1 : -1;
@@ -351,6 +353,11 @@ void Numbers() {
     add(x.Ceil(), 0, [](Int128 q, Int128 rest, Int128) { return q + (rest > 0); });
     for (const int digits : {scale + 1, scale, scale - 1, scale / 2, 0, -1, -2})
       add(x.Round(digits), digits, [](Int128 q, Int128 rest, Int128 unit) { return q + (2 * rest >= unit) - (2 * rest <= -unit); });
+    for (const int digits : {scale + 1, scale, scale - 1, scale / 2, 0, -1, -2})
+      add(quixote::detail::ExprAccess::RoundEven(x, digits), digits, [](Int128 q, Int128 rest, Int128 unit) {
+        const Int128 twice = 2 * (rest < 0 ? -rest : rest), up = twice > unit || (twice == unit && q % 2 != 0);
+        return rest < 0 ? q - up : q + up;
+      });
     for (const int digits : {scale - 1, 0, -1}) add(x.Trunc(digits), digits, [](Int128 q, Int128, Int128) { return q; });
   }
   for (const auto* name : {"x", "n", "f"}) {
@@ -362,8 +369,10 @@ void Numbers() {
     const auto x = Col(name);
     add(x.Floor(), [](double v) { return std::floor(v); }), add(x.Ceil(), [](double v) { return std::ceil(v); });
     add(x.Trunc(), [](double v) { return std::trunc(v); }), add(x.Abs(), [](double v) { return std::abs(v); });
-    for (const int digits : single ? std::vector{0, 1, 2, 5, 12, 13, -1, -2} : std::vector{0, 1, 2, 3, 7, 15, 22, 23, 40, -1, -3, -30})
+    for (const int digits : single ? std::vector{0, 1, 2, 5, 12, 13, -1, -2} : std::vector{0, 1, 2, 3, 7, 15, 22, 23, 40, -1, -3, -30}) {
       add(x.Round(digits), [=](double v) { return Places(v, digits, single); });
+      add(quixote::detail::ExprAccess::RoundEven(x, digits), [=](double v) { return Places(v, digits, single, true); });
+    }
   }
   // Those that no arithmetic gives exactly, for each kind of number.
   for (const auto* name : {"n", "f", "k", "d15_2", "d38_10"}) {
