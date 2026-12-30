@@ -2530,6 +2530,50 @@ struct ProbeContext {
   std::pmr::vector<uint32_t> places;
 };
 
+// Whether the conditions beside the keys are no error for any pair. Then a right semi or anti join can leave out the build rows that
+// have a partner already.
+bool FilterNeverThrows(const JoinPlan& plan) {
+  return plan.filter && std::ranges::all_of(plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+}
+
+// A right semi or anti join without other conditions only marks the build rows with a partner, lock-free, and emits them later. Goes
+// on with the range of `p`, for a limited number of build rows. The chain of a key is passed over once its head is marked.
+void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
+  size_t visited = 0;
+  while (p.lane < p.count && visited < kPairs) {
+    if (p.lane == p.probed) {
+      const auto n = std::min(kLookup, p.count - p.lane);
+      store.Probe(*p.left, p.begin + p.lane, n, p.lookup);
+      p.probed += n;
+      p.next = p.lookup.groups[0];
+    }
+    if (p.next != missing) {
+      const uint32_t head = p.lookup.groups[p.lane % kLookup];
+      if (p.next == head && matched.Test(head, std::memory_order_acquire)) {
+        p.next = missing;
+      } else {
+        // Mark tail links before the chain head so another context only skips
+        // the chain once every duplicate build row in it has been marked.
+        uint32_t cur = p.next == head ? store.Next(head) : p.next;
+        while (cur != missing && visited < kPairs) {
+          matched.Set(cur, std::memory_order_relaxed);
+          cur = store.Next(cur);
+          ++visited;
+        }
+        if (cur != missing) {
+          p.next = cur;
+          return;
+        }
+        matched.Set(head, std::memory_order_release);
+        ++visited;
+        p.next = missing;
+      }
+    }
+    ++p.lane;
+    if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+  }
+}
+
 // One frame fits both gather and decode scratch. A partition that still exceeds
 // the budget is joined in build chunks. Probe matches survive chunk boundaries
 // in a sequential side file, so a hot key never needs an unbounded bitmap.
@@ -2566,6 +2610,7 @@ class GraceJoin {
             const RestoredOrder* order, JoinReplaySteps steps)
       : plan_(plan), budget_(budget), r_(r), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
         contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
+        filter_non_throwing_(FilterNeverThrows(plan)),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
@@ -3343,8 +3388,15 @@ class GraceJoin {
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (fresh && out.op) probe.rows = p.count;
+    const bool right_only = RightOnly(plan_.type);
+    if (right_only && !plan_.filter) {
+      MarkPartners(*chunk_, right_hits_, p);
+      return InvokeResult::Ready;
+    }
     const auto kept = p.candidates.size();  // Pairs that the last batch had no room for.
-    while (p.lane < p.count && p.candidates.size() < matches_.pairs) {
+    const bool skip_matched = right_only && filter_non_throwing_;
+    size_t visited = 0;
+    while (p.lane < p.count && p.candidates.size() < matches_.pairs && visited < kPairs * 4) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
         chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
@@ -3357,14 +3409,15 @@ class GraceJoin {
         p.next = missing;
       }
       if (p.next != missing) {
-        p.candidates.push_back({row, p.next});
+        ++visited;
+        if (!skip_matched || !right_hits_.Test(p.next)) p.candidates.push_back({row, p.next});
         p.next = chunk_->Next(p.next);
       }
       if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
     p.pairs += p.candidates.size() - kept;
     if (p.candidates.empty()) return InvokeResult::Ready;
-    const bool emits = !LeftOnly(plan_.type) && !RightOnly(plan_.type);
+    const bool emits = !LeftOnly(plan_.type) && !right_only;
     std::span<const Pair> pairs = p.candidates;
     if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
     const auto taken = pairs.size();
@@ -3452,6 +3505,7 @@ class GraceJoin {
   const uint64_t probe_bytes_;
   const size_t contexts_;
   const JoinReplaySteps steps_;
+  const bool filter_non_throwing_;
   // How many batches of the output can be there at once. With little memory one context makes them, but the next
   // stage runs on all. While one of them waits for a core, the others can each hold a batch until it is its turn.
   const size_t holders_, all_contexts_;
@@ -3533,8 +3587,7 @@ class JoinState {
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
-        filter_non_throwing_(plan.filter && std::ranges::all_of(
-            plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
+        filter_non_throwing_(FilterNeverThrows(plan)),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
         emitted_(plan, resource_.get()) {
@@ -4244,43 +4297,6 @@ class JoinState {
     p.pending = MakeSinkBatch(budget_, plan_.schema, selected.size(), columns);
   }
 
-  // Mark matched build rows lock-free without emitting during probe.
-  void ProbeRightMembership(ProbeContext& p) {
-    size_t visited = 0;
-    while (p.lane < p.count && visited < kPairs) {
-      if (p.lane == p.probed) {
-        const auto n = std::min(kLookup, p.count - p.lane);
-        store_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
-        p.probed += n;
-        p.next = p.lookup.groups[0];
-      }
-      if (p.next != missing) {
-        const uint32_t head = p.lookup.groups[p.lane % kLookup];
-        if (p.next == head && matched_build_.Test(head, std::memory_order_acquire)) {
-          p.next = missing;
-        } else {
-          // Mark tail links before the chain head so another context only skips
-          // the chain once every duplicate build row in it has been marked.
-          uint32_t cur = p.next == head ? store_->Next(head) : p.next;
-          while (cur != missing && visited < kPairs) {
-            matched_build_.Set(cur, std::memory_order_relaxed);
-            cur = store_->Next(cur);
-            ++visited;
-          }
-          if (cur != missing) {
-            p.next = cur;
-            return;
-          }
-          matched_build_.Set(head, std::memory_order_release);
-          ++visited;
-          p.next = missing;
-        }
-      }
-      ++p.lane;
-      if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
-    }
-  }
-
   // Each context records the build rows its own range matched, outside
   // mutex_, so the others go on probing. The unmatched rows are read only
   // after every range has published under mutex_.
@@ -4292,7 +4308,7 @@ class JoinState {
 
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
-    if (RightOnly(plan_.type)) return ProbeRightMembership(p);
+    if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.lane == p.probed) {

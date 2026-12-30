@@ -73,6 +73,12 @@ class ChosenOrder : public quixote::detail::Executor {
     return tasks_.size();
   }
 
+  // How many tasks have begun so far.
+  std::size_t steps() {
+    std::lock_guard lock(mutex_);
+    return steps_;
+  }
+
   // Runs a query to its end, for which it needs no more news from outside.
   void RunToEnd(quixote::detail::QueryState& query, std::size_t threads = 1) {
     RunAll(threads);
@@ -159,6 +165,7 @@ class ChosenOrder : public quixote::detail::Executor {
       auto task = std::move(tasks_.back());
       tasks_.pop_back();
       ++running_;
+      ++steps_;
       lock.unlock();
       task();
       task = {};
@@ -172,7 +179,7 @@ class ChosenOrder : public quixote::detail::Executor {
   std::mutex mutex_;
   std::condition_variable changed_;
   std::vector<std::function<void()>> tasks_;
-  std::size_t running_ = 0;
+  std::size_t running_ = 0, steps_ = 0;
   bool closed_ = false;
   std::mt19937_64 random_;
   std::size_t odds_ = 1;
