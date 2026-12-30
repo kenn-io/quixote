@@ -434,7 +434,7 @@ that is empty if `sancho` would accept the program. Each mistake has these field
 | `line`, `column`, `end_line`, `end_column` | the place, counted from 1 in characters. The end is behind the last character. |
 | `message`, `hint` | what is wrong, and what to write. The hint can be empty. |
 
-For now it gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
+It gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
 ([example](index.md#find-mistakes-before-there-are-data)).
 
 `tables` maps names to sources for this call only, and its names come before those of the

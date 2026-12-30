@@ -8,6 +8,92 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.7.1
+
+<small>2026-12-30</small>
+
+Queries over tables in memory and the first query of a program use many threads much better, and some groupings over whole numbers take
+far less memory. Nothing in your code has to change. **The update matters most if you query PyArrow tables, Polars or pandas
+frames, or run programs of a single query on a machine with many cores.**
+
+### Faster { #faster-071 }
+
+Whole suites over tables in memory take much less time. These are the seconds for all queries of a suite together, in later runs of one
+process, first with the package of 0.7.0 and then with that of 0.7.1:
+
+| PyArrow tables | 8 threads | 64 threads |
+| --- | ---: | ---: |
+| TPC-H, scale factor 10 | 6.3 → 3.5 | 4.6 → 2.1 |
+| ClickBench, ten million rows | 1.8 → 1.3 | 1.3 → 0.9 |
+
+Over Parquet files both versions take the same time. We measured this on a busy 64-core workstation, with both versions in turns.
+
+The numbers below are those of each change by itself, in turns with the code right before it. If nothing else is said, they come from a
+quiet dual 64-core EPYC 7763.
+
+- **PyArrow tables, Polars and pandas frames,** with `from_arrow()` or `tables=`, are read by all threads. Before, the threads took
+  turns, and more of them hardly helped. All 22 queries of TPC-H with scale factor 10 take 3.7 instead of 6.9 seconds with 8 threads, and
+  2.5 instead of 5.1 with 16. With texts in dictionaries they take 3.0 instead of 16.1 seconds with 16 threads, and with string views,
+  as Polars has them, 2.7 instead of 8.1. Others used the server at the same time (#1233).
+- **The first query of a program on many cores.** It got slower with more than 64 threads, and now it does not. ClickBench with a new
+  process for each query takes 7.2 instead of 14.1 seconds with 192 threads. With 64 threads, ten of its large groupings take 2.7 instead
+  of 3.5 seconds. This concerns Linux. Later queries of the same process take as long as before (#1215).
+- **Joins of large tables in memory** run in a better order, because Quixote now looks at a few rows of each table before it decides. The 22
+  queries of TPC-H with scale factor 10 over registered tables take 4.0 instead of 4.8 seconds with 8 threads, and Q8 alone 0.14 instead
+  of 0.47. Plans over Parquet files stay the same (#1216).
+- **`GROUP BY` and `DISTINCT` over whole numbers that lie far apart** take far less memory. To count ten million rows by a million
+  numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
+  random order can still take 1 GB with 32 threads (#1226).
+- **Groupings with about a million groups and without a filter** no longer change their method shortly before the end. To count ten million
+  rows by user takes 24 instead of 49 ms with 16 threads. On a workstation the time stayed the same, and the memory fell from 189 to 61 MB.
+  There, 5 million rows with 125,000 groups whose keys come in runs take 7.4 instead of 15.9 ms with 32 threads (#1231, #1243).
+- **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
+  instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
+- **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
+- **Conditions on a `LATERAL` subquery** are tested before its rows meet those of the other tables in two more cases:
+    - The subquery reads nothing of the tables before it. With 4,000 rows in both tables and 4 threads, `WHERE v.s = 'a'` takes 0.3 instead
+      of 154 ms, on a workstation (#1229).
+    - The column is a constant, as in `SELECT u.b, 'z' AS s`, or one of the outer row. With 8,000 rows in both tables and 3 threads, that
+      takes at most 2 ms instead of 1.3 to 2.4 seconds (#1239).
+- **Sancho reads times in microseconds, milliseconds or seconds** more than three times as fast. `max(ts)` over 10 million rows with
+  microseconds takes 32 instead of 108 ms with one thread, on a machine that also did other work (#1237).
+- **Sancho calculates with times much faster.** `count(where a - 5 min > t)` over 10 million rows takes 51 instead of 310 ms with one thread.
+  A lookup of the last 5 minutes for each of 10,000 rows, in 10,000 others, takes 0.5 instead of 1.6 seconds with 4 threads, on a
+  machine that also did other work (#1230).
+
+### Other changes
+
+- **Sancho says what to write for two tables.** `each row of trades, quotes` was answered with a message about another feature. Now it shows
+  how a row looks into the other table (#1230).
+- **Damaged values in a PyArrow table or a Polars or pandas frame** can stay unnoticed. Such a table is read in parts of up to 32,768 rows.
+  If a condition drops a whole part, its other columns are not checked. `register()` still checks everything (#1233).
+- A registered slice of a table is refused if its text offsets are damaged, also inside records and fixed-size lists (#1233).
+- **"unknown table or view"** was the wrong message for some subqueries in `FROM` that read the outer query. Now it says what cannot be read (#1239).
+- **If you build Quixote with oneTBB:** a child process of `os.fork()` can hang when it ends, also in earlier releases.
+  [The guide says what to do](installation.md#optional-cmake-components). The packages on PyPI do not have oneTBB (#1228).
+
+### What can disappoint { #disappoint-071 }
+
+- **`count(DISTINCT x)` over a PyArrow table** can take a little longer. ClickBench query 4 over ten million rows takes 16.0 instead of 13.8 ms
+  with 16 threads, on a workstation (#1233).
+- **Some other queries over PyArrow tables** take longer, too. With 8 threads, TPC-H Q3 takes 162 instead of 147 ms and Q8 143 instead of
+  125 ms. With 64 threads, ClickBench query 31 takes 30 instead of 26 ms.
+- **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
+  plan all 22 queries takes 27 instead of 22 ms (#1216).
+- **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
+- **One size of a grouping whose keys come in runs, with 64 threads:** 20 million rows with 60,000 groups take 25 instead of 17 ms, on a
+  workstation. With 40,000 or 90,000 groups, or with 48 threads, the time is the same. With 50 million rows it is 29 instead of 47 ms
+  (#1231, #1243).
+- **A condition on a column that a `LATERAL` subquery takes from the outer row** can cost time if no outer row meets it: 11.7 instead of
+  4.6 ms with 4 million rows (#1239).
+- **Some large groupings need more memory at their peak:**
+    - ClickBench query 15 with 64 threads takes 1,346 instead of 1,216 MB, because its threads wait less for each other (#1215).
+    - A count for each of 200,000 numbers that come in runs, over ten million rows, takes 75 instead of 32 MB with 32 threads, and half of
+      the time (#1231).
+    - A count for each of 125,000 such numbers, over 50 million rows with a filter that 95 % of them pass, took about 240 instead of 100 MB
+      with 64 threads in 6 of 11 runs. The time is the same.
+    - A `GROUP BY` over a stream of unknown length took 919 instead of 378 MB in the one such case that we found, and less time (#1226).
+
 ## 0.7.0
 
 <small>2026-12-29</small>
@@ -229,8 +315,9 @@ said. Percentages also come from other machines.
 
 - **With more than 64 threads, the first run of a query in a new process can take longer than with 64.** ClickBench, with a new
   process for each query, takes 7.8 seconds with 64 threads, 14.3 with 128 and 15.9 with 192. 0.6.0 does the same. Later runs in a
-  process do not have this. `cpu_threads=64` avoids it (#1194).
-- **Two queries of ClickBench that group by the URL** take 5 to 10 % longer with 192 threads. With 128 or fewer they do not.
+  process do not have this. `cpu_threads=64` avoids it (#1194). [0.7.1](#faster-071) repairs it.
+- **Two queries of ClickBench that group by the URL** take 5 to 10 % longer with 192 threads. With 128 or fewer they do not. [0.7.1](#faster-071) repairs
+  this, too.
 - **Small statements take a little longer with one thread.** Five of them take 436 instead of 417 µs together, and two thirds of the
   difference is planning. With 8 threads the times vary too much to give a difference.
 - With 32 threads and a memory limit of 1 GiB or less, ClickBench takes 5 to 8 % longer (#1135).

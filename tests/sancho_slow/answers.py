@@ -28,6 +28,8 @@ def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
     program = Program({table.name: rows_of(table, inputs[table.name]) for table in tables if table.kind == "input"})
     for table in tables:  # An error counts also in a table that is needed, but of which nobody asks for a row.
         rows = program.rows(table)
+    if program.open:
+        raise Unsettled(program.open)
     columns = tables[-1].columns
     return pa.table([array([row.values[name] for row in rows], kind) for name, kind in columns.items()],
                     schema=pa.schema([pa.field(name, arrow(kind), kind.optional) for name, kind in columns.items()]))

@@ -939,8 +939,8 @@ The SQL frontend rewrites a query before it runs. These are its main optimizatio
 order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
-  from Parquet row-group metadata and runs DPccp join enumeration to pick the
-  join tree and hash-join build sides.
+  from Parquet row-group metadata, and from a few rows of large tables in memory.
+  Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
   joins, aggregates, and subqueries. What nobody reads is not computed, so it
   cannot fail: `SELECT id FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` works
@@ -972,9 +972,11 @@ all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks:
 
 ## Known limits
 
-- **Metadata-only cardinality estimates.** Cost-based join ordering currently
-  uses Parquet row-group metadata without column histograms or distinct-value
-  sketches.
+- **Rough cardinality estimates.** Cost-based join ordering uses the row-group
+  metadata of Parquet files, without column histograms or distinct-value sketches.
+  Of a table in memory it looks at 1,024 rows, if the tables of a join have a
+  million rows or more together. Both can be far off, and a query then joins its
+  tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
