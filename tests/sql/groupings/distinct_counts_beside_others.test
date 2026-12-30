@@ -1,0 +1,143 @@
+# count(DISTINCT x) with other aggregates beside it. If a file promises many keys, the planner groups by the key and x first
+# and puts the parts of the other aggregates together. So a NULL, a filter or a second aggregate of x must not get lost there.
+
+statement ok
+CREATE TABLE t (k BIGINT, x INTEGER, a SMALLINT, d DOUBLE, e DECIMAL(9, 2), s VARCHAR)
+
+statement count 9
+INSERT INTO t VALUES (1, 10, 1, 0.5, 1.50, 'b'), (1, 10, 2, 1.5, 2.25, 'a'), (1, 20, NULL, 2.5, NULL, NULL), (1, NULL, 4, 3.5, 1.00, 'c'),
+  (2, NULL, NULL, NULL, NULL, NULL), (2, NULL, 6, NULL, 0.25, NULL), (3, 7, -7, -1.0, 9.99, ''), (NULL, 10, 8, 4.0, 1.00, 'n'), (NULL, 11, 9, 5.0, 1.00, 'm')
+
+query
+SELECT k, count(DISTINCT x) AS xs, count(*) AS n, count(x) AS cx, count(a) AS ca, count(1) AS one FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  n int64  cx int64  ca int64  one int64
+1        2         4        3         3         4
+2        0         2        0         1         2
+3        1         1        1         1         1
+NULL     2         2        2         2         2
+
+query
+SELECT k, count(DISTINCT x) AS xs, CAST(sum(a) AS BIGINT) AS sa, avg(a) AS aa, sum(d) AS sd, avg(d) AS ad, sum(e) AS se FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  sa int64  aa float64          sd float64  ad float64  se decimal128(38, 2)
+1        2         7         2.3333333333333335  8.0         2.0         4.75
+2        0         6         6.0                 NULL        NULL        0.25
+3        1         -7        -7.0                -1.0        -1.0        9.99
+NULL     2         17        8.5                 9.0         4.5         2.00
+
+query
+SELECT k, count(DISTINCT x) AS xs, min(a) AS la, max(a) AS ha, min(s) AS ls, max(s) AS hs, min(x) AS lx, CAST(sum(x) AS BIGINT) AS sx FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  la int16  ha int16  ls utf8  hs utf8  lx int32  sx int64
+1        2         1         4         a        c        10        40
+2        0         6         6         NULL     NULL     NULL      NULL
+3        1         -7        -7        ""       ""       7         7
+NULL     2         8         9         m        n        10        21
+
+# An average shares its sum and its count with other aggregates, and one aggregate can be there twice.
+query
+SELECT k, avg(a) AS aa, CAST(sum(a) AS BIGINT) AS sa, count(DISTINCT x) AS xs, count(a) AS ca, count(DISTINCT x) + CAST(sum(a) AS BIGINT) AS both FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  aa float64          sa int64  xs int64  ca int64  both int64
+1        2.3333333333333335  7         2         3         9
+2        6.0                 6         0         1         6
+3        -7.0                -7        1         1         -6
+NULL     8.5                 17        2         2         19
+
+# A filter leaves a NULL in place of the value, in any of them.
+query
+SELECT k, count(DISTINCT x) FILTER (WHERE a > 1) AS xs, count(*) FILTER (WHERE a > 1) AS n, CAST(sum(a) FILTER (WHERE x = 10) AS BIGINT) AS sa, max(d) FILTER (WHERE FALSE) AS none
+FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  n int64  sa int64  none float64
+1        1         2        3         NULL
+2        0         1        NULL      NULL
+3        0         0        NULL      NULL
+NULL     2         2        8         NULL
+
+query
+SELECT k, count(DISTINCT x + 1) AS xs, count(DISTINCT k) AS ks, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  ks int64  n int64
+1        2         1         4
+2        0         1         2
+3        1         1         1
+NULL     2         0         2
+
+query
+SELECT k, count(DISTINCT k) AS ks, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  ks int64  n int64
+1        1         4
+2        1         2
+3        1         1
+NULL     0         2
+
+query
+SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY k HAVING count(DISTINCT x) > 1 AND count(*) > 2
+----
+k int64  xs int64  n int64
+1        2         4
+
+query
+SELECT count(DISTINCT x) AS xs, max(a) AS ha FROM t GROUP BY k ORDER BY count(*) DESC, ha DESC LIMIT 2
+----
+xs int64  ha int16
+2         4
+2         9
+
+query
+SELECT k, count(DISTINCT x) AS xs, count(*) AS n, CAST(sum(a) AS BIGINT) AS sa FROM t WHERE k > 5 GROUP BY k
+----
+k int64  xs int64  n int64  sa int64
+
+query
+SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM t WHERE k = 1 GROUP BY k
+----
+k int64  xs int64  n int64
+1        2         4
+
+# Nobody reads xs, so nobody computes its argument, which does not fit into 64 bits. DuckDB computes it.
+skipif duckdb
+query
+SELECT k, n, aa FROM (SELECT k, count(DISTINCT x + 9223372036854775807) AS xs, count(*) AS n, avg(a) AS aa FROM t GROUP BY k) q ORDER BY k NULLS LAST
+----
+k int64  n int64  aa float64
+1        4        2.3333333333333335
+2        2        6.0
+3        1        -7.0
+NULL     2        8.5
+
+# Two distinct arguments, and an aggregate that has no parts. They are computed in one step as before.
+query
+SELECT k, count(DISTINCT x) AS xs, count(DISTINCT a) AS different, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  different int64  n int64
+1        2         3                4
+2        0         1                2
+3        1         1                1
+NULL     2         2                2
+
+query
+SELECT k, count(DISTINCT x) AS xs, round(var_pop(d), 3) AS v, any_value(k) AS kk FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  v float64  kk int64
+1        2         1.25       1
+2        0         NULL       2
+3        1         0.0        3
+NULL     2         0.25       NULL
+
+# The sum of the rows with x = 1 does not fit into 64 bits, but the sum of the group does.
+statement ok
+CREATE TABLE large (k BIGINT, x BIGINT, v BIGINT)
+
+statement count 4
+INSERT INTO large VALUES (1, 1, 9223372036854775807), (1, 1, 5), (1, 2, -10), (2, 1, 3)
+
+query
+SELECT k, count(DISTINCT x) AS xs, CAST(sum(v) AS BIGINT) AS sv, avg(v) AS av FROM large GROUP BY k ORDER BY k
+----
+k int64  xs int64  sv int64             av float64
+1        2         9223372036854775802  3.0744573456182584e+18
+2        1         3                    3.0

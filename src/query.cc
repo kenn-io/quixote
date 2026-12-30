@@ -755,6 +755,15 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
     return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
+Query detail::QueryAccess::GroupInParts(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates) {
+  return Query(QueryData::Derive(query.data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
+    auto groups = BindGroupBy(plan, keys, aggregates);
+    // Not if the keys are bound in another way and a stage above restores them.
+    groups.last_key_divides = groups.aggregate && groups.keys.size() == keys.size();
+    return groups;
+  }));
+}
+
 Query detail::QueryAccess::Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                                   std::vector<FramedExpressions> calls) {
   return Query(QueryData::Derive(query.data_, [partitions = std::move(partitions), order = std::move(order),
