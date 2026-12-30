@@ -63,6 +63,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
   A pandas `DataFrame` works too, if PyArrow is there. Do not change it in place while you
   use a query over it or its result, because they can share its numbers.
+- An Arrow file that PyArrow has mapped into memory (`pa.memory_map()`) works like any other
+  table. Open it once and keep the table: a new mapping has to load its pages again. The file
+  must not get shorter or change meanwhile. If it gets shorter, the operating system ends
+  the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
