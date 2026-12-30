@@ -34,7 +34,7 @@ quiet dual 64-core EPYC 7763.
 - **`GROUP BY` and `DISTINCT` over whole numbers that lie far apart** take far less memory. To count ten million rows by a million
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
-- **Groupings with about a million groups** no longer change their method shortly before the end. To count ten million rows by user takes 24
+- **Groupings with about a million groups and without a filter** no longer change their method shortly before the end. To count ten million rows by user takes 24
   instead of 49 ms with 16 threads (#1231).
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
   instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
