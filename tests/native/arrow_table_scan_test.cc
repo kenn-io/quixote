@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -132,15 +133,17 @@ void ManyThreads(const std::shared_ptr<Runtime>& runtime) {
   }
 }
 
-// The planner sees the same rows as of a registered table with the same batches. Otherwise the two can get different plans.
+// The planner sees the same rows as of a registered table, whatever the batches are. Otherwise the two can get different plans.
 void ThePlannerSeesTheSameRows(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 256 << 20);
+  // The rows of each piece.
   const auto seen = [](const Query& query, std::span<const uint64_t> begins, uint64_t rows) {
     std::vector<std::vector<int64_t>> out;
     CHECK(detail::VisitSomeRows(*detail::QueryAccess::Data(query).input, {true, false, false}, begins, rows,
-                                [&](std::span<const detail::Column> columns, uint64_t row, uint64_t count) {
+                                [&](size_t piece, std::span<const detail::Column> columns, uint64_t row, uint64_t count) {
       const auto* ids = reinterpret_cast<const int64_t*>(columns[0].values.data()) + columns[0].offset + row;
-      out.emplace_back(ids, ids + count);
+      out.resize(piece + 1);
+      out[piece].insert(out[piece].end(), ids, ids + count);
     }));
     return out;
   };
@@ -151,7 +154,11 @@ void ThePlannerSeesTheSameRows(const std::shared_ptr<Runtime>& runtime) {
       std::vector<uint64_t> begins;
       for (uint64_t piece = 0; piece < 64; ++piece) begins.push_back(host.rows * piece / 64);
       const auto want = seen(registered, begins, rows);
-      CHECK(want.size() == 64 && want.back().front() == static_cast<int64_t>(begins.back()));
+      CHECK(want.size() == 64);
+      for (size_t piece = 0; piece < 64; ++piece) {
+        CHECK(want[piece].size() == std::min(rows, host.rows - begins[piece]));
+        for (size_t i = 0; i < want[piece].size(); ++i) CHECK(want[piece][i] == static_cast<int64_t>(begins[piece] + i));
+      }
       for (const bool pieces : {false, true}) {
         host.gives_pieces = pieces;
         CHECK(seen(interop::ScanTable(session, host.Table()), begins, rows) == want);
@@ -193,7 +200,7 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   session.RegisterQuery("t", interop::ScanTable(session, changed));
   CHECK(error(session.Sql("SELECT sum(id) AS s FROM t")).find("column id was int64 and is ") != std::string::npos);
   CHECK(!detail::VisitSomeRows(*detail::QueryAccess::Data(interop::ScanTable(session, changed)).input, {true, false, false}, std::vector<uint64_t>{0}, 16,
-                               [](std::span<const detail::Column>, uint64_t, uint64_t) {}));
+                               [](size_t, std::span<const detail::Column>, uint64_t, uint64_t) {}));
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
 }
@@ -287,6 +294,76 @@ struct Damaged {
   }
 };
 
+// The last text offset of a part may not lie beyond that of the whole array, also in records and lists.
+void DamageAtTheEndOfAPart(const std::shared_ptr<Runtime>& runtime) {
+  constexpr int32_t kRows = 100'000, kPart = 32'768;
+  const auto drop = [](ArrowArray* array) { array->release = nullptr; };
+  const auto drop_schema = [](ArrowSchema* schema) { schema->release = nullptr; };
+  Session session(runtime, 256 << 20);
+  std::vector<int64_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), int64_t{0});
+  std::vector<int32_t> offsets(kRows + 1), item_offsets(kRows + 1);
+  std::iota(offsets.begin(), offsets.end(), 0);
+  std::iota(item_offsets.begin(), item_offsets.end(), 0);
+  const std::vector<char> text(kRows, 'x');
+  const std::vector<int8_t> codes(kRows, 0);
+  offsets[kPart] = 1 << 30;
+  const void* none[1] = {nullptr};
+  const void* id_buffers[2] = {nullptr, ids.data()};
+  const void* text_buffers[3] = {nullptr, offsets.data(), text.data()};
+  const void* list_buffers[2] = {nullptr, item_offsets.data()};
+  const void* code_buffers[2] = {nullptr, codes.data()};
+  const void* word_buffers[3] = {nullptr, item_offsets.data(), text.data()};
+  // The text itself, in a record, in a list, and in a list of records beside a column that has to be converted.
+  for (const std::string kind : {"text", "record", "list", "records in a list"}) {
+    const bool list = kind.find("list") != std::string::npos, record = kind.find("record") != std::string::npos;
+    ArrowSchema word_schema{"u", "", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema id_schema{"l", "id", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema text_schema{"u", "t", nullptr, 0, 0, nullptr, nullptr, drop_schema, nullptr};
+    ArrowSchema code_schema{"c", "c", nullptr, 0, 0, nullptr, &word_schema, drop_schema, nullptr};
+    ArrowSchema* record_fields[2] = {&text_schema, &code_schema};
+    ArrowSchema record_schema{"+s", "t", nullptr, 0, list ? 2 : 1, record_fields, nullptr, drop_schema, nullptr};
+    ArrowSchema* item_fields[1] = {record ? &record_schema : &text_schema};
+    ArrowSchema list_schema{"+l", "t", nullptr, 0, 1, item_fields, nullptr, drop_schema, nullptr};
+    ArrowSchema* fields[2] = {&id_schema, list ? &list_schema : item_fields[0]};
+    const ArrowSchema root_schema{"+s", "", nullptr, 0, 2, fields, nullptr, drop_schema, nullptr};
+    ArrowArray words{1, 0, 0, 3, 0, word_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray id_array{kRows, 0, 0, 2, 0, id_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray text_array{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, drop, nullptr};
+    ArrowArray code_array{kRows, 0, 0, 2, 0, code_buffers, nullptr, &words, drop, nullptr};
+    ArrowArray* record_arrays[2] = {&text_array, &code_array};
+    ArrowArray record_array{kRows, 0, 0, 1, list ? 2 : 1, none, record_arrays, nullptr, drop, nullptr};
+    ArrowArray* item_arrays[1] = {record ? &record_array : &text_array};
+    ArrowArray list_array{kRows, 0, 0, 2, 1, list_buffers, item_arrays, nullptr, drop, nullptr};
+    ArrowArray* arrays[2] = {&id_array, list ? &list_array : item_arrays[0]};
+    const ArrowArray root{kRows, 0, 0, 1, 2, none, arrays, nullptr, drop, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = detail::interop::ReadSchema(&root_schema);
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> columns) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      out->arrays.push_back(root);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) { return open(columns); };
+    const auto scan = interop::ScanTable(session, table);
+    session.RegisterQuery("damaged", scan);
+    bool invalid = false;
+    try {
+      // Only the first part has a row that passes.
+      (void)session.Sql(std::string("SELECT max(upper(") + (list ? "t[1]" : "t") + (record ? ".t" : "") + ")) AS m FROM damaged WHERE id = 32767").Collect();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid);
+    // The planner's look can end at the same place.
+    CHECK(!detail::VisitSomeRows(*detail::QueryAccess::Data(scan).input, {false, true}, std::vector<uint64_t>{kPart - 16}, 16,
+                                 [](size_t, std::span<const detail::Column>, uint64_t, uint64_t) {}));
+  }
+}
+
 void DamageInDroppedRows(const std::shared_ptr<Runtime>& runtime) {
   using Kind = Damaged::Kind;
   Session session(runtime, 256 << 20);
@@ -322,6 +399,7 @@ int main() {
     RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
+    RUN(DamageAtTheEndOfAPart(runtime));
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

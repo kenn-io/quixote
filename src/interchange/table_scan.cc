@@ -14,6 +14,7 @@
 #include "query.h"
 #include "runtime.h"
 #include "scan.h"
+#include "some_rows.h"
 
 namespace quixote::detail::interop {
 namespace {
@@ -82,7 +83,9 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
     delete static_cast<Part*>(array->private_data);
   };
   part.value.private_data = state.release();
-  return ReadArray(&columns.schema, &part.value);
+  // Lists and records have all of their items and fields. Each part would check those of the others again.
+  const bool cut = begin || static_cast<int64_t>(rows) != whole.length;
+  return ReadArray(&columns.schema, &part.value, nullptr, true, cut);
 }
 
 class State final : public ScanState {
@@ -281,7 +284,7 @@ class Plan final : public ScanPlan {
   bool IsInMemory() const override { return true; }
   // As for a registered table: the rows are memory of the application.
   std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
-  std::optional<std::vector<Batch>> SomeRows(const std::vector<bool>& wanted, std::span<const uint64_t> begins, uint64_t rows) const override {
+  std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& wanted, std::span<const uint64_t> begins, uint64_t rows) const override {
     std::vector<size_t> columns;
     for (size_t c = 0; c < wanted.size() && c < table_->schema.fields.size(); ++c)
       if (wanted[c]) columns.push_back(c);
@@ -294,22 +297,24 @@ class Plan final : public ScanPlan {
       std::iota(places.begin(), places.end(), size_t{0});
       const Selected selected(*batches, places);
       const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
-      std::vector<Batch> out;
-      uint64_t first = 0, taken = 0;  // The first row of the batch, and those of the pieces before this one.
-      size_t i = 0;
-      for (const auto begin : begins) {
-        if (begin >= table_->rows) break;
-        const auto count = std::min(rows, table_->rows - begin);
-        const auto from = batches->pieces ? taken : begin;
-        taken += count;
-        for (; i < batches->arrays.size() && from >= first + static_cast<uint64_t>(batches->arrays[i].length); ++i)
-          first += static_cast<uint64_t>(batches->arrays[i].length);
-        if (i == batches->arrays.size()) return {};  // It has fewer rows than it said.
-        const auto batch = ReadRows(batches, selected, i, from - first, std::min(count, first + static_cast<uint64_t>(batches->arrays[i].length) - from));
+      std::vector<PartOfPiece> out;
+      // The last pieces can end with the table. If the batches have nothing but the pieces, one follows the other.
+      const auto length = [&](size_t piece) { return std::min(rows, table_->rows - std::min(begins[piece], table_->rows)); };
+      std::vector<uint64_t> places_of_pieces;
+      uint64_t missing = 0;
+      for (size_t piece = 0; piece < begins.size(); ++piece) {
+        places_of_pieces.push_back(batches->pieces ? missing : begins[piece]);
+        missing += length(piece);
+      }
+      FindPieces(batches->arrays.size(), places_of_pieces, length, [&](size_t i) { return static_cast<uint64_t>(batches->arrays[i].length); },
+                 [&](size_t piece, size_t i, uint64_t row, uint64_t count) {
+        const auto batch = ReadRows(batches, selected, i, row, count);
         std::vector<Column> all(table_->schema.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
-        out.push_back(MakeUncheckedBatch(budget, table_->schema, batch.num_rows(), all));
-      }
+        out.push_back({piece, MakeUncheckedBatch(budget, table_->schema, count, all)});
+        missing -= count;
+      });
+      if (missing) return {};  // It has fewer rows than it said.
       return out;
     } catch (const EngineError&) {
       return {};  // If it matters, the query fails when it runs.

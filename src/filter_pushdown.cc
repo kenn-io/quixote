@@ -98,7 +98,7 @@ std::optional<RowCount> CountInSample(const Input& input, const std::vector<Expr
   const auto all = RowsInMemory(input);
   std::vector<uint64_t> begins;
   for (uint64_t slice = 0; slice < kSlices; ++slice) begins.push_back(all * slice / kSlices);
-  const bool looked = VisitSomeRows(input, wanted, begins, kSliceRows, [&](std::span<const Column> columns, uint64_t row, uint64_t rows) {
+  const bool looked = VisitSomeRows(input, wanted, begins, kSliceRows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t rows) {
     out.all += rows;
     out.passed += SelectRows(scratch, test, columns, row, rows, selection, nullptr).size();
   });
@@ -143,7 +143,7 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
     // In a file, only the rows that are left are tested, and the others are not even read.
     if (left <= *before / 2 && *cost * (in_memory ? *before : left) < saves * (*before - left)) before = left;
     // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
-    else if (!(input.scan && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
+    else if (!(!in_memory && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
   }
   tested.erase(tested.begin(), tested.begin() + own.size());
   return tested;

@@ -33,3 +33,22 @@ def test_joins_get_the_order_of_registered_tables(make):
         assert unknown.explain().replace("stream", "table") != want.explain()
         for each in (query, want, unknown):
             assert pa.table(each.collect()).to_pylist() == [{"n": 30_000}]
+
+
+@pytest.mark.parametrize("condition", ["x.k < 90", "x.k < 60", "x.k < 10", "x.k <> 5"])
+def test_a_condition_on_groups_is_tested_where_it_is_for_registered_tables(condition):
+    # A copy of it for each row pays only if it drops many of them.
+    rows = pa.table({"k": [i * 7919 % 100 for i in range(50_000)], "g": [i % 3 for i in range(50_000)]})
+    keys = pa.table({"k": range(100)})
+    query = f"SELECT count(*) AS c, sum(n) AS n FROM (SELECT k, g, count(*) AS n FROM f GROUP BY k, g) x JOIN d ON x.k = d.k WHERE {condition}"
+
+    def filters(result):
+        return [(op["rows_in"], op["rows_out"]) for op in result.profile.operators if op["name"] == "Filter"]
+
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as registered, qe.Session(runtime) as session:
+        registered.register("f", rows)
+        registered.register("d", keys)
+        want = registered.sql(query).collect(profile=True)
+        got = session.sql(query, tables={"f": rows, "d": keys}).collect(profile=True)
+        assert filters(got) == filters(want) != []
+        assert pa.table(got).equals(pa.table(want))

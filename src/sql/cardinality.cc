@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "batch.h"
@@ -686,15 +687,26 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   std::vector<uint64_t> begins(pieces);
   // The last piece ends with the table.
   for (uint64_t piece = 1; piece < pieces; ++piece) begins[piece] = (all - std::min(all, kPieceRows)) * piece / (pieces - 1);
-  const bool looked = detail::VisitSomeRows(input, bounds, begins, kPieceRows, [&](std::span<const detail::Column> columns, uint64_t row, uint64_t rows) {
+  // Of the piece whose rows come now. It can come in parts.
+  size_t current = 0;
+  uint64_t piece_rows = 0, piece_passed = 0;
+  const auto finish_piece = [&] {
+    if (!piece_rows) return;
+    const double passed = static_cast<double>(piece_passed) / static_cast<double>(piece_rows);
+    sum += passed;
+    squares += passed * passed;
+    piece_rows = piece_passed = 0;
+  };
+  const bool looked = detail::VisitSomeRows(input, bounds, begins, kPieceRows,
+                                            [&](size_t piece, std::span<const detail::Column> columns, uint64_t row, uint64_t rows) {
+    if (std::exchange(current, piece) != piece) finish_piece();
     for (size_t c = 0; c < texts.size(); ++c)
       if (texts[c]) text += TextBytes(columns[c], row, rows);
     trying = trying && text <= kMostText;
     if (trying) {
       try {
-        const double passed = static_cast<double>(detail::SelectRows(scratch, test, columns, row, rows, selection, nullptr).size()) / rows;
-        sum += passed;
-        squares += passed * passed;
+        piece_passed += detail::SelectRows(scratch, test, columns, row, rows, selection, nullptr).size();
+        piece_rows += rows;
       } catch (const EngineError&) {
         trying = false;  // If it matters, the query fails when it runs.
       }
@@ -712,6 +724,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     }
   });
   if (!looked) return {};
+  finish_piece();
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;

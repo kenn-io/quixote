@@ -277,9 +277,13 @@ class ScanPlan {
   }
   // Whether the rows are in memory, like those of a table.
   virtual bool IsInMemory() const { return false; }
-  // For each of `begins`, which increase, a batch with so many rows from there, or fewer if a batch of the source ends
-  // before. They have the whole schema, but only the wanted columns have values. Nothing if the scan has none at hand.
-  virtual std::optional<std::vector<Batch>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
+  // So many rows from each of `begins`, which increase. A piece can come in several batches, and each says to which one it
+  // belongs. They have the whole schema, but only the wanted columns have values. Nothing if the scan has none at hand.
+  struct PartOfPiece {
+    size_t piece;
+    Batch batch;
+  };
+  virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
