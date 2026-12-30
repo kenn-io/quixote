@@ -138,7 +138,7 @@ void AKeyIsMarkedOnce() {
           return session.Sql("SELECT " + std::to_string(first) + " + i % " + std::to_string(keys) + " AS k, " + columns + " FROM range(" + std::to_string(rows) + ") AS r(i)");
         };
         auto stream = side(0, "0 AS x, i AS a").Join(side(1, "1 AS y, i AS b"), {"k"}, {"k"}, type, filter ? std::optional(Col("x").Less(Col("y"))) : std::nullopt).Stream();
-        const auto got = order->TakeAll(stream), steps = order->steps();
+        const uint64_t got = order->TakeAll(stream), steps = order->steps();
         const bool semi = type == JoinType::LeftSemi || type == JoinType::RightSemi;
         if (got != rows / keys * (semi ? keys - 1 : 1) || steps > (filter ? 20000 : 3000) || !runtime->stats().total_spilled_bytes)
           throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", " + std::to_string(keys) + " keys" + (filter ? " and a condition: " : ": ") + std::to_string(got) + " rows, " + std::to_string(steps) + " steps");
