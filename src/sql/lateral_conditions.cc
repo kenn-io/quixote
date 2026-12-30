@@ -6,9 +6,11 @@
 // the subquery is planned for the distinct values of t.a, and its rows are then joined back to t. Without an equality it
 // makes all pairs of these values with u. With `u.b = 2` in its own WHERE, few rows of u are left to pair.
 //
-// A condition moves only if this cannot change the answer: it reads nothing but plain columns of the tables in the
-// subquery, cannot fail, and the subquery neither counts nor picks its rows. A condition that also reads `t` stays above.
-// It would make the subquery read more columns of t, which can have far more distinct values.
+// A condition moves only if this cannot change the answer: it cannot fail, the subquery neither counts nor picks its rows, and
+// each output that it reads is a constant, a column of the tables in the subquery, or one of `t`. A condition that reads `t`
+// itself stays above. It would make the subquery read more columns of t, which can have far more distinct values. One on a
+// calculation stays above, too. The subquery would do it for each row of its table, and can have an equality with `t` or a
+// range that leaves few of them. That took up to eleven times as long.
 #include <algorithm>
 #include <utility>
 
@@ -16,6 +18,7 @@
 #include "query.h"
 #include "sql/join_order.h"
 #include "sql/planner_internal.h"
+#include "sql/rewrite.h"
 
 namespace quixote::sql {
 namespace {
@@ -58,11 +61,65 @@ bool EqualValuesAreTheSame(const Type& type) {
   return !type.is_nested() && type.id() != TypeId::Float32 && type.id() != TypeId::Float64;
 }
 
-// An output of a subquery: its name, and for a plain column of the tables in the subquery also how WHERE names it.
+// What WHERE writes for an output of its SELECT: the name of a column, or a constant.
+struct Inside {
+  ExprAst expr;
+  bool constant = false;
+};
+
 struct Output {
   ColumnRef column;
-  std::vector<ExprAst> inside;  // for each SELECT of a set operation, from left to right; empty if no condition can go there
+  std::vector<Inside> inside;  // for each SELECT of a set operation, from left to right; empty if no condition can go there
 };
+
+// A CAST declares the type. For a DECIMAL without a fraction, `//` can tell that from a very large whole number.
+bool CastKeepsTheValue(const Type& type) {
+  return !type.is_nested() && (type.id() != TypeId::Decimal128 || type.scale() != 0);
+}
+
+// Sets the type of an output and what WHERE writes for it, if a condition on it can go there. `item` stands for it in a SELECT.
+void WriteInside(PlannerState& st, Output& output, const ExprAst& item, const std::vector<ColumnRef>& from, const std::vector<ColumnRef>& outer) {
+  auto& column = output.column;
+  if (IsStandaloneExpr(item)) {
+    try {
+      const auto value = BindExpr(st, item, {});
+      column.type = value.type;
+      column.whole = value.whole;
+      column.untyped_null = value.is_untyped_null && IsPureUntypedNullExpr(value.expr);
+    } catch (const EngineError&) {  // comes again when the subquery is planned
+      return;
+    }
+    // A constant takes the type of what it meets, and the column of a subquery does not.
+    if (column.untyped_null) output.inside.push_back({item, true});
+    else if (CastKeepsTheValue(column.type)) output.inside.push_back({CastTo(item, column.type, item.pos), true});
+    return;
+  }
+  const auto* source = ColumnOf(from, item);
+  std::optional<ExprAst> name;
+  if (source) {
+    name = NameOf(from, *source);
+  } else if (item.kind == ExprKind::Column && item.physical.empty() && !ScopeHas(from, item)) {
+    source = ResolveColumn(outer, item.qualifier, item.text, item.pos, true);
+    // Without a table, the name could be that of an output. With one, it could be a field of a struct.
+    if (source && !source->qualifier.empty()) name = NameOf(outer, *source);
+    if (name && ScopeHas(from, *name)) name.reset();
+  }
+  if (!name) return;
+  column.type = source->type;
+  column.nullable = source->nullable;
+  column.whole = source->whole;
+  output.inside.push_back({std::move(*name)});
+}
+
+// A bare NULL in one part of a set operation has the type of the other part.
+void TypeNull(Output& null, const Output& other) {
+  if (!null.column.untyped_null || other.column.untyped_null) return;
+  if (!CastKeepsTheValue(other.column.type)) null.inside.clear();
+  for (auto& i : null.inside) i.expr = CastTo(std::move(i.expr), other.column.type, i.expr.pos);
+  null.column.type = other.column.type;
+  null.column.whole = other.column.whole;
+  null.column.untyped_null = false;
+}
 
 std::optional<std::vector<Output>> OutputsOf(PlannerState& st, const std::shared_ptr<QueryAst>& query, const std::vector<ColumnRef>& outer) {
   detail::CheckStack(query->nesting);
@@ -72,15 +129,18 @@ std::optional<std::vector<Output>> OutputsOf(PlannerState& st, const std::shared
     if (op->by_name || !query->ctes.empty()) return std::nullopt;
     auto left = OutputsOf(st, op->left, outer);
     if (!left) return std::nullopt;
-    const auto right = OutputsOf(st, op->right, outer);
+    auto right = OutputsOf(st, op->right, outer);
     if (!right || left->size() != right->size()) return std::nullopt;
     for (size_t i = 0; i < left->size(); ++i) {
       auto& l = (*left)[i];
-      const auto& r = (*right)[i];
+      auto& r = (*right)[i];
+      TypeNull(l, r);
+      TypeNull(r, l);
       // `//` keeps the fraction for a declared DECIMAL, and not for a whole number that needs one.
-      const bool both = !l.inside.empty() && !r.inside.empty() && l.column.type == r.column.type && l.column.whole == r.column.whole &&
+      const bool both = !l.inside.empty() && !r.inside.empty() && l.column.type == r.column.type &&
+                        IsWhole(l.column.type, l.column.whole) == IsWhole(r.column.type, r.column.whole) &&
                         (op->kind == SetOpKind::UnionAll || EqualValuesAreTheSame(l.column.type));
-      if (both) l.inside.insert(l.inside.end(), r.inside.begin(), r.inside.end());
+      if (both) std::ranges::move(r.inside, std::back_inserter(l.inside));
       else l.inside.clear();
       l.column.nullable = l.column.nullable || r.column.nullable;
     }
@@ -98,23 +158,40 @@ std::optional<std::vector<Output>> OutputsOf(PlannerState& st, const std::shared
     if (ContainsWindow(o.expr) || (!grouped && ContainsAggregate(o.expr))) return std::nullopt;
   const auto* from = FromOf(st, query, outer);
   if (!from) return std::nullopt;
-  const auto items = ExpandSelectStars(sel->items, *from);
-  for (size_t i = 0; i < items.size(); ++i) {
-    const auto& item = items[i];
+  auto items = ExpandSelectStars(sel->items, *from);
+  for (const auto& item : items) {
     if (ContainsWindow(item.expr) || (!grouped && ContainsAggregate(item.expr))) return std::nullopt;
-    Output output;
-    output.column.name = OutputName(item, *from);
-    if (const auto* column = ColumnOf(*from, item.expr)) {
-      output.column.type = column->type;
-      output.column.nullable = column->nullable;
-      output.column.whole = column->whole;
-      // Below GROUP BY, a plain column has one value for each group, so it does not matter whether rows or groups are tested.
-      if ((!grouped && !sel->distinct) || EqualValuesAreTheSame(column->type))
-        if (auto name = NameOf(*from, *column)) output.inside.push_back(std::move(*name));
-    }
-    out.push_back(std::move(output));
+    out.emplace_back().column.name = OutputName(item, *from);
+  }
+  ResolveItemAliases(items, *from);
+  // GROUP BY ALL without a column to group by makes one group of all rows, and of no rows too.
+  if (grouped && sel->group_by.empty() && std::ranges::none_of(items, [&](const auto& item) { return ColumnOf(*from, item.expr) != nullptr; })) return std::nullopt;
+  for (size_t i = 0; i < items.size(); ++i) {
+    WriteInside(st, out[i], items[i].expr, *from, outer);
+    // Below GROUP BY, a plain column has one value for each group, so it does not matter whether rows or groups are tested.
+    if ((grouped || sel->distinct) && !EqualValuesAreTheSame(out[i].column.type)) out[i].inside.clear();
   }
   return out;
+}
+
+// Puts what the WHERE of a SELECT writes for an output in the place of each number of one in `ast`.
+void WriteOutputs(ExprAst& ast, const std::vector<Output>& outputs, size_t select, bool only_constants) {
+  detail::CheckStack(ast.nesting);
+  if (ast.kind == ExprKind::Column) {
+    const auto& inside = outputs[std::stoul(ast.physical)].inside[select];
+    if (only_constants && !inside.constant) return;
+    const auto pos = ast.pos;
+    ast = ExprAst(inside.expr);
+    ast.pos = pos;
+    return;
+  }
+  uint32_t depth = 0;
+  for (auto& a : ast.args) {
+    WriteOutputs(a, outputs, select, only_constants);
+    depth = std::max(depth, a.ast_depth);
+  }
+  ast.ast_depth = std::max(ast.ast_depth, depth + 1);
+  SetNesting(ast);
 }
 
 // The same query with `conditions` in the WHERE of each SELECT. They name the outputs by their numbers.
@@ -128,14 +205,7 @@ std::shared_ptr<QueryAst> WithConditions(PlannerState& st, const std::shared_ptr
     auto& sel = std::get<SelectAst>(out->body);
     std::vector<ExprAst> terms;
     if (sel.where) terms.push_back(std::move(*sel.where));
-    for (auto condition : conditions) {
-      ForEachColumn(condition, [&](ExprAst& c) {
-        const auto pos = c.pos;
-        c = outputs[std::stoul(c.physical)].inside[select];
-        c.pos = pos;
-      });
-      terms.push_back(std::move(condition));
-    }
+    for (const auto& condition : conditions) WriteOutputs(terms.emplace_back(condition), outputs, select, false);
     sel.where = CombineTerms("and", std::move(terms));
     ++select;
   }
@@ -143,6 +213,11 @@ std::shared_ptr<QueryAst> WithConditions(PlannerState& st, const std::shared_ptr
   auto facts = st.FactsOf(query);  // FROM is the same
   st.FactsOf(out) = std::move(facts);
   return out;
+}
+
+bool CannotFail(PlannerState& st, const std::vector<ColumnRef>& columns, const ExprAst& condition) {
+  const auto bound = CoerceTo(st, BindExpr(st, condition, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, condition.pos);
+  return IsNonThrowingBound(columns, bound.expr);
 }
 
 }  // namespace
@@ -180,8 +255,16 @@ LateralConditions MoveConditionsInto(PlannerState& st, const TableRefAst& latera
     });
     if (!all || reads.empty()) continue;
     try {
-      const auto bound = CoerceTo(st, BindExpr(st, numbered, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, condition.pos);
-      if (!IsNonThrowingBound(columns, bound.expr)) continue;
+      bool safe = CannotFail(st, columns, numbered);
+      // Also with the constants in it. A part of a long text is there for each row then.
+      const auto& written = (*outputs)[reads.front()].inside;
+      for (size_t i = 0; safe && i < written.size(); ++i) {
+        if (std::ranges::none_of(reads, [&](size_t output) { return (*outputs)[output].inside[i].constant; })) continue;
+        ExprAst with_constants = numbered;
+        WriteOutputs(with_constants, *outputs, i, true);
+        safe = CannotFail(st, columns, with_constants);
+      }
+      if (!safe) continue;
     } catch (const EngineError&) {  // comes again above the join
       continue;
     }

@@ -1052,9 +1052,10 @@ bool AddNames(PlannerState& st, const TableRefAst& ref, std::vector<ColumnRef>& 
 }
 bool AddNames(PlannerState& st, const QueryAst& query, std::vector<ColumnRef>& out) {
   detail::CheckStack(query.nesting);
+  if (!query.ctes.empty()) return false;
   if (const auto* op = std::get_if<SetOpAst>(&query.body)) return !op->by_name && AddNames(st, *op->left, out);
   const auto* sel = std::get_if<SelectAst>(&query.body);
-  if (!sel || !query.ctes.empty() || ContainsUnnest(*sel, query.order_by)) return false;
+  if (!sel || ContainsUnnest(*sel, query.order_by)) return false;
   for (const auto& it : sel->items) {
     if (it.expr.kind == ExprKind::Star) {
       if (!it.exclude.empty() || !it.expr.qualifier.empty() || !sel->from || !AddNames(st, *sel->from, out)) return false;
