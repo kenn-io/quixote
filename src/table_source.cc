@@ -42,12 +42,10 @@ void CheckSchema(const Schema& expected, const Schema& actual) {
   throw EngineError(ErrorCode::Type, message + " in its metadata");
 }
 
-void LeaveCheckToReader(BatchSource& source) noexcept {
-  if (auto* unchecked = dynamic_cast<UncheckedReads*>(&source)) unchecked->LeaveCheckToReader();
-}
-
-std::optional<Batch> ReadNext(BatchSource& source) {
+std::optional<Batch> ReadNext(BatchSource& source, SourceRead* read) {
   const ApplicationCall call;
+  if (read && (read->reader_checks || !read->keys.empty()))
+    if (auto* special = dynamic_cast<QueryReads*>(&source)) return special->NextForQuery(*read);
   return source.Next();
 }
 
@@ -59,7 +57,7 @@ class OpenedSource final : public BatchSource {
   const Schema& schema() const override { return schema_; }
 
   std::optional<Batch> Next() override { return Read(nullptr); }
-  std::optional<Batch> Read(const QueryState* query, bool reader_checks = false) {
+  std::optional<Batch> Read(const QueryState* query, SourceRead* read = nullptr) {
     if (!open_) return {};
     std::optional<Batch> batch;
     try {
@@ -67,8 +65,7 @@ class OpenedSource final : public BatchSource {
         Drop(query);
         return {};
       }
-      if (reader_checks) LeaveCheckToReader(*source_);
-      batch = ReadNext(*source_);
+      batch = ReadNext(*source_, read);
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
       Drop(query, true);
@@ -265,10 +262,9 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
   return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open), std::move(bounds));
 }
 
-std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, bool reader_checks) {
-  if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query, reader_checks);
-  if (reader_checks) LeaveCheckToReader(source);
-  return ReadNext(source);
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, SourceRead* read) {
+  if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query, read);
+  return ReadNext(source, read);
 }
 }  // namespace quixote::detail
 

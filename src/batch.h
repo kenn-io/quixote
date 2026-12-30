@@ -20,8 +20,7 @@ struct Column {
   uint8_t value_width = 0;
   uint8_t offset_width = 4;
   Buffer offsets{};
-  // Of a nested type. A text column has one in a slot that ScanProjection::coded_text names, and only there:
-  // see Dictionary.
+  // Of a nested type. A text column can have one when read only as a group key: see Dictionary.
   std::shared_ptr<const NestedColumns> children;
   bool ChargedTo(const QueryBudget&) const;
 };
@@ -50,7 +49,7 @@ Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema
 // The same rows with other names and null rules, which they must fit. It keeps `batch`, so whoever counts the memory of that
 // one counts about as much for the new one. The new description of the columns is charged to `budget`.
 Batch WithSchema(const std::shared_ptr<QueryBudget>& budget, const Batch& batch, const Schema& schema);
-// Checks nothing. For columns that are checked before anything uses them, see UncheckedReads.
+// Checks nothing. For columns that are checked before anything uses them, see QueryReads.
 Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                          uint64_t rows, std::span<const Column> columns);
 // Sink-only batches may retain native 4/8-byte decimal columns in working memory.

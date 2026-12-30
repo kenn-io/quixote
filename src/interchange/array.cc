@@ -47,7 +47,7 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept, bool check) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check) {
   if (NeedsNormalize(schema)) {
     // Convert columns the engine stores in another layout; the caller keeps its
     // array if import fails.

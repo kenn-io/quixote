@@ -761,6 +761,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (const auto* list : {&plan->keys, &plan->values, &plan->predicates})
         for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = 1; });
     }
+    if (input_->source && !input_->source_replay && !filters && !plan->keys.empty()) {
+      // A source gives the same columns to the filter and the grouping. Keep only keys whose
+      // conditions Narrow can evaluate on a dictionary.
+      ScanProjection keys;
+      keys.outputs.resize(input_->schema.fields.size());
+      std::iota(keys.outputs.begin(), keys.outputs.end(), size_t{0});
+      ProjectCodedText(*plan, keys);
+      for (const auto& predicate : plan->predicates) {
+        if (TextComparison::Bind(*predicate)) continue;
+        if ((predicate->op == Op::IsNull || predicate->op == Op::IsNotNull) && predicate->left->op == Op::Column) continue;
+        VisitColumnRefs(*predicate, [&](size_t c) { std::erase(keys.coded_text, c); });
+      }
+      for (const auto c : keys.coded_text) source_keys_.push_back({c});
+    }
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -2386,7 +2400,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Each by itself: texts of the same length can share their offsets.
       for (const auto* buffer : {&column.values, &column.offsets, &column.validity})
         if (const void* const at = buffer->data(); std::exchange(*last++, at) != at) bytes += buffer->capacity();
-      if (column.children)
+      if (const void* const at = column.children.get(); std::exchange(*last++, at) != at && column.children)
         for (const auto& child : column.children->columns) bytes += BackingBytes(child);
     }
     return bytes;
@@ -2405,9 +2419,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::list<SourceRows::Received> next;
     std::exception_ptr error;
     try {
-      source.last_buffers.resize(ahead ? 3 * input_->schema.fields.size() : 0);
+      source.last_buffers.resize(ahead ? 4 * input_->schema.fields.size() : 0);
       auto& batch = next.emplace_back().batch;
-      batch = ReadSource(*input_->source, query, passes_on_);
+      SourceRead read{budget_, source_keys_, passes_on_};
+      batch = ReadSource(*input_->source, query, &read);
+      next.front().bound = read.bound;
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Cancelled || !output_->stopped) error = std::current_exception();
@@ -2427,11 +2443,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (error) {
         // Somebody has to need this call first. Until then, rows of the calls before it are on their way to the caller.
         if (!came_in_vain_ || !source.received.empty()) source.error = std::exchange(error, nullptr);
-      } else if (auto& [batch, bytes] = next.front(); !batch) {
+      } else if (auto& received = next.front(); !received.batch) {
         source.ended = wake = true;
       } else {
-        source.rows += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
-        source.bytes += bytes;
+        source.rows += std::max<uint64_t>(received.batch->num_rows(), 1);  // A source can give empty ones for ever.
+        source.bytes += received.bytes;
         source.received.splice(source.received.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
         more = quick && !eof_ && !query.IsTerminal() && !output_->stopped &&
@@ -2463,6 +2479,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       unbound_ = false;
+      bool bound = false;
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2500,6 +2517,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         auto& source = *source_;
         if (!source.received.empty()) {
           current_.swap(source.received.front().batch);
+          bound = source.received.front().bound;
           const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
           source.rows -= rows;
           source.used_rows += rows;
@@ -2524,7 +2542,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         RequireCanonicalBatch(*current_);
       } else if (current_ && input_->table && (!spillable || !replay_)) {
         unbound_ = true;
-      } else if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+      } else if (current_ && !bound && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
         current_ = ImportBatch(budget_, resource_.get(), *current_, !passes_on_);
       }
     }
@@ -2771,6 +2789,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto& column = Columns(input)[c];
       const auto& type = input_->schema.fields[c].type;
       if (type.is_nested()) bytes += ColumnRangeBytes(type, column, begin, count);
+      // A dictionary key needs no space for the text of each row in the expression scratch.
+      else if (Dictionary(column)) bytes += count * sizeof(uint32_t);
       else bytes += StringOffset(column, column.offset + begin + count) - StringOffset(column, column.offset + begin);
     }
     return bytes;
@@ -5250,11 +5270,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // A shared batch keeps all columns: BoundRows looks at the texts in every one again before each step.
   bool unbound_ = false;
   std::pmr::vector<uint8_t> needed_columns_{resource_.get()};
+  std::pmr::vector<SourceKey> source_keys_{resource_.get()};
   // What a source of the application has given and the steps have not used yet.
   struct SourceRows {
     struct Received {
       std::optional<Batch> batch;
       uint64_t bytes = 0;
+      bool bound = false;
     };
     std::list<Received> received;
     std::exception_ptr error;  // Comes after them.

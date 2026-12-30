@@ -29,19 +29,32 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
                                              std::shared_ptr<const OpenSource> open,
                                              std::shared_ptr<const SourceBounds> bounds = {});
 
-// A source that can leave it to its reader to check the batches, as ImportStream makes them. The check reads all offsets
-// of texts and lists, and a source gives one batch after the other. Call it before the first read, and only if the
-// reader checks each column before it uses it.
-class UncheckedReads {
+// The same positions as in the source after pruning. A dictionary can be reused while an earlier batch still has it.
+struct NestedColumns;
+class QueryBudget;
+struct SourceKey {
+  size_t column;
+  std::weak_ptr<const NestedColumns> dictionary{};
+  bool offsets_checked = false;
+};
+struct SourceRead {
+  const std::shared_ptr<QueryBudget>& budget;
+  std::span<SourceKey> keys;  // Texts read only as group keys.
+  bool reader_checks = false;  // A projection that checks the offsets and nulls of every column it hands on.
+  bool bound = false;  // The source already checked the batch and bound it to this query.
+};
+
+// Private reads of an Arrow stream. A public Next() always gives checked, ordinary columns.
+class QueryReads {
  public:
-  virtual void LeaveCheckToReader() noexcept = 0;
+  virtual std::optional<Batch> NextForQuery(SourceRead& read) = 0;
  protected:
-  ~UncheckedReads() = default;
+  ~QueryReads() = default;
 };
 
 // The next batch of any source, for `query`. A host's table is neither opened nor read for the
-// first time once the query is over. With `reader_checks`, the batch can be unchecked, see UncheckedReads.
-std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, bool reader_checks = false);
+// first time once the query is over.
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query, SourceRead* read = nullptr);
 
 // What the filter of `plan` says about single columns of `schema`. Leaves out what a source
 // must not act on, because skipping a row could hide an error that the filter would raise
