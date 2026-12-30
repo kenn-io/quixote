@@ -45,8 +45,8 @@ class GrowthRoom {
 
  private:
   const uint64_t kept_;
-  std::atomic<uint64_t> taken_{0};
-  std::atomic<bool> refused_{false};
+  std::atomic<bool> refused_{false};  // Read far more often than anything grows.
+  alignas(64) std::atomic<uint64_t> taken_{0};
 };
 
 }  // namespace quixote::detail

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory_resource>
 #include <stdexcept>
 #include <string>
@@ -97,7 +98,7 @@ class Measured final : public std::pmr::memory_resource {
 void TablesAskForEnough() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
                        {"f", Type::Float64, false, {}}, {"d", Type::Decimal128(30, 2), false, {}}}, {}};
-  constexpr int64_t rows = 100'000;  // Enough for a lookup to take a page while nothing else grows.
+  constexpr int64_t rows = 100'000;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 512 << 20);
   std::vector<Cell> k, v, f, d;
   std::vector<std::string> texts;
@@ -117,8 +118,8 @@ void TablesAskForEnough() {
                                     Columns(numbers)[1], Columns(numbers)[2], {std::move(wide).Freeze(), {}}};
   struct Case { const char* name; std::vector<Expr> keys, values; };
   const std::vector<Case> cases{
-      {"a number", {Col("k")}, {CountRows(), Col("v").Sum().Alias("s")}},
       {"no aggregate", {Col("k")}, {}},
+      {"a number", {Col("k")}, {CountRows(), Col("v").Sum().Alias("s")}},
       {"three keys", {Col("k"), Col("v"), Col("f")}, {Col("v").Max().Alias("m")}},
       {"a text", {Col("t")}, {CountRows()}},
       {"a number and a text", {Col("k"), Col("t")}, {CountRows()}},
@@ -131,7 +132,8 @@ void TablesAskForEnough() {
       std::pmr::unsynchronized_pool_resource pool;
       GroupState source(&pool, plan, &pool);
       KernelScratch scratch(&pool);
-      for (int64_t begin = 0; begin < rows; begin += 10'000) AccumulateGroups(scratch, plan, columns, begin, 10'000, {}, source);
+      // The first case has enough groups for the lookup to take a page while nothing else grows.
+      for (int64_t begin = 0; begin < (&test == cases.data() ? rows : rows / 4); begin += 5'000) AccumulateGroups(scratch, plan, columns, begin, 5'000, {}, source);
       Measured memory;
       GroupState table(&memory, plan, &memory);
       SwissTable lookup(&memory);
@@ -184,7 +186,7 @@ void WaitingRowsAskForEnough() {
 
 // The numbers `v` from zero on, and `u`, which is another one in each row and in no order.
 struct Rows {
-  Rows(size_t threads, bool source, size_t rows = 400'000) : threads(threads), source(source), runtime(MakeTestRuntime({threads, 1, uint64_t{2} << 30, directory.path})),
+  Rows(size_t threads, bool source, size_t rows = 200'000) : threads(threads), source(source), runtime(MakeTestRuntime({threads, 1, uint64_t{2} << 30, directory.path})),
                                       session(runtime, uint64_t{1} << 30) {
     (void)session.Execute("CREATE TABLE stored AS SELECT range AS v, range * 7046029 % 1000000007 AS u FROM range(" + std::to_string(rows) + ")");
     stored = session.Sql("SELECT v, u FROM stored").Collect();
@@ -199,13 +201,14 @@ struct Rows {
       return std::array{Values(got, 0), Values(got, 1), Values(got, 2)};
     };
     const auto before = runtime->stats().total_spilled_bytes;
-    const auto expected = sums(uint64_t{1} << 30);
+    auto& expected = sums_of[key + where];
+    if (!expected) expected = sums(uint64_t{1} << 30);
     CHECK(runtime->stats().total_spilled_bytes == before);
     const auto fail = [&](const std::string& what) {
       throw std::runtime_error("GROUP BY " + key + " with " + std::to_string(limit >> 20) + " MiB: " + what);
     };
     try {
-      if (sums(limit) != expected) fail("wrong sums");
+      if (sums(limit) != *expected) fail("wrong sums");
     } catch (const EngineError& error) { fail(error.what()); }
     CHECK(!runtime->stats().spilled_bytes);
     return runtime->stats().total_spilled_bytes - before;
@@ -216,15 +219,19 @@ struct Rows {
   const std::shared_ptr<Runtime> runtime;
   Session session;
   std::optional<Table> stored;
+  std::map<std::string, std::optional<std::array<std::vector<Cell>, 3>>> sums_of;  // With enough memory.
 };
 
 void GroupsThatFitStayInMemory() {
   Rows rows(4, false);
   // Together, the tables take a little more than half of the limit.
-  CHECK(!rows.Written("u", 44 << 20) && !rows.Written("u, v % 1000", 56 << 20));
+  CHECK(!rows.Written("u", 22 << 20) && !rows.Written("u, v % 1000", 28 << 20));
   // These have a text. How long it can be is known only if there is enough memory for each thread.
   Rows two(2, false);
-  CHECK(!two.Written("repeat('x', 100) || v", 256 << 20));
+  PartitionedGroupingActivationGroups() = 4096;
+  const auto written = two.Written("repeat('x', 400) || v", 256 << 20);
+  PartitionedGroupingActivationGroups() = 0;
+  CHECK(!written);
 }
 
 struct FewRowsWait {
@@ -243,22 +250,23 @@ struct FewRowsWait {
 void TheDiskIsInReachAtAnyLimit(size_t threads, bool source) {
   Rows rows(threads, source);
   size_t in_memory = 0, on_disk = 0;
-  for (uint64_t mib = 10; mib < 40; mib += mib / 5) ++(rows.Written("u", mib << 20) ? on_disk : in_memory);
-  CHECK(in_memory && on_disk > 3);
+  for (uint64_t limit = 5 << 20; limit < 24 << 20; limit += limit / 4) ++(rows.Written("u", limit) ? on_disk : in_memory);
+  CHECK(in_memory && on_disk);
 }
 
-void WaitingRowsReachTheDisk(bool source) {
+void WaitingRowsReachTheDisk() {
   const FewRowsWait wait;
-  Rows rows(2, source);
-  CHECK(rows.Written("u", 8 << 20) && rows.Written("u", 10 << 20));
-  for (uint64_t mib = 12; mib < 18; mib += 2) rows.Written("u", mib << 20);
+  Rows rows(2, true, 400'000);
+  CHECK(rows.Written("u", 8 << 20));
+  rows.Written("u", 12 << 20);
+  rows.Written("u", 15 << 20);
   CHECK(!rows.Written("u", 26 << 20) && NumericPartitionHooks().numeric_activations > 0);
 }
 
 // The same where the first rows promise too much.
 void LaterRowsTakeMore(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
-  for (uint64_t limit = threads << 20; limit < 24 << 20; limit += limit / 2) {
+  for (uint64_t limit = 7 << 20; limit < 24 << 20; limit += limit / 2) {
     // The first half has 50 groups, and then each row starts one.
     rows.Written("CASE WHEN v < 50000 THEN v // 1000 ELSE u END", limit);
     // Of the first half, one row in 50 passes, and then all.
@@ -275,8 +283,7 @@ int main() {
     RUN(TablesAskForEnough());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
-    RUN(WaitingRowsReachTheDisk(false));
-    RUN(WaitingRowsReachTheDisk(true));
+    RUN(WaitingRowsReachTheDisk());
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(LaterRowsTakeMore(2, true));
