@@ -2384,14 +2384,14 @@ void SpilledCountsAndCancellation() {
   {
     using namespace quixote::detail;
     auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
-    Session session(runtime, 4 << 20);
+    Session session(runtime, 3 << 20);
     const auto binding = RuntimeAccess::Bind(session);
     auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
     output->profiler = profiler.get();
-    auto pipeline = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 4 << 20);
+    auto pipeline = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 3 << 20);
     bool cancelled_in_replay = false;
     auto running = RuntimeAccess::Start(binding, [&, body = std::move(pipeline.invoke)](QueryState& state, size_t index) {
       auto result = body(state, index);
@@ -5203,8 +5203,8 @@ void PartitionedWideDecimalAndFloatKeys() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Spillable handoff: 2 contexts and over 100,000 groups with a spill directory, under 26 MiB
-// for three keys of four and eight bytes or 52 MiB for an integer and a string key. Must activate radix
+// Spillable handoff: 2 contexts with a spill directory, 300,000 groups under 26 MiB for three
+// keys of four and eight bytes, or 100,000 under 52 MiB for an integer and a string key. Must activate radix
 // grouping and then degrade cleanly to disk spill inside one streaming run, matching the
 // 1-context reference. This checks the result of each way to write the partitions, not
 // that two contexts wrote at the same moment.
@@ -5214,11 +5214,12 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
   // The numbers `n` lie in the whole range of their type, and the days before 1970.
   const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}},
                        {"n", Type::Int32, false, {}}, {"day", Type::Date32, true, {}}, {"h", Type::Int16, false, {}}}, {}};
-  constexpr size_t kBatches = 30, kPerBatch = 4096, kDistinct = 100000;
+  constexpr size_t kPerBatch = 4096;
+  const size_t batch_count = text_aggregate ? 30 : 88, distinct = text_aggregate ? 100000 : 300000;
   auto src_ledger = std::make_shared<MemoryLedger>();
   auto src_budget = std::make_shared<QueryBudget>(src_ledger, 128 << 20);
   std::vector<Batch> batches;
-  for (size_t b = 0; b < kBatches; ++b) {
+  for (size_t b = 0; b < batch_count; ++b) {
     auto kbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
     auto vbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 8);
     auto nbuf = MutableBuffer::Allocate(src_budget, kPerBatch * 4);
@@ -5229,12 +5230,12 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
     std::vector<std::string> ss(kPerBatch);
     for (size_t r = 0; r < kPerBatch; ++r) {
       const size_t idx = b * kPerBatch + r;
-      const size_t g = idx < kDistinct ? ((idx * 100003ULL + 7ULL) % kDistinct) : (idx % kDistinct);
+      const size_t g = idx < distinct ? ((idx * 100003ULL + 7ULL) % distinct) : (idx % distinct);
       int64_t kv = static_cast<int64_t>(g);
       int64_t vv = static_cast<int64_t>((b + r) % 17);
       std::memcpy(kbuf.data() + r * 8, &kv, 8);
       std::memcpy(vbuf.data() + r * 8, &vv, 8);
-      const auto n = static_cast<int32_t>(INT32_MIN + kv * 42949), day = static_cast<int32_t>(-kv);
+      const auto n = static_cast<int32_t>(INT32_MIN + kv * 14316), day = static_cast<int32_t>(-kv);
       const auto h = static_cast<int16_t>(r % 5 ? INT16_MIN : INT16_MAX);
       std::memcpy(nbuf.data() + r * 4, &n, 4);
       std::memcpy(dbuf.data() + r * 4, &day, 4);
@@ -5275,7 +5276,7 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
     std::sort(spilled.begin(), spilled.end());
     CHECK(!kPartitionedGrouping || HasSpan(prof, "GroupBy.RadixBuild"));
     CHECK(prof && prof->total_spilled_bytes > 0);
-    CHECK(spilled.size() >= kDistinct);
+    CHECK(spilled.size() >= distinct);
     CHECK(spilled == ref);
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   };

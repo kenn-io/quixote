@@ -12,6 +12,7 @@ struct SeriesStepRows {
   // Whether to act as if there were no memory for the index.
   bool spill = false;
   std::atomic<size_t>* looked_up = nullptr;  // Counts the left rows for which an as-of join looks for a match.
+  std::atomic<size_t>* ordered = nullptr;  // Counts the series whose windows a window join puts in order.
 };
 inline thread_local SeriesStepRows series_step_rows;
 

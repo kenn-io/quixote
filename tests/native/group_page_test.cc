@@ -92,12 +92,14 @@ class Groups {
       Expect(Number("SELECT count(*) FROM (SELECT * FROM page EXCEPT ALL SELECT * EXCLUDE (o) FROM full) x") == 0, text, run);
       // For a short page the sort only gets the groups up to the last one of it, and those that are equal to that one. An
       // expression over aggregates and a filter other than a range of counts come later, and up to 16 groups are not worth it.
+      // From the disk each file hands on a page of its own, and how many files there are depends on the memory.
       if (run.threads > 1 || all.num_rows() <= GroupState::small_groups || page.limit + page.offset > static_cast<int64_t>(GroupTopK::max_rows) || by.find(" + ") != std::string::npos ||
           having.find(" = ") != std::string::npos) continue;
       const auto last = std::to_string(page.limit + page.offset - 1);
       const auto most = Number("SELECT count(*) FROM full WHERE o IS NOT DISTINCT FROM (SELECT o FROM full ORDER BY o " + direction + ", id LIMIT 1 OFFSET " + last + ")");
+      const auto sorted_groups = static_cast<uint64_t>(run.disk ? all.num_rows() / 4 : page.limit + page.offset + most);
       for (const auto& step : profile.operators)
-        if (step.name == "TopK") Expect(step.rows_in <= static_cast<uint64_t>(page.limit + page.offset + most), text + "\nThe sort got " + std::to_string(step.rows_in) + " groups", run);
+        if (step.name == "TopK") Expect(step.rows_in <= sorted_groups, text + "\nThe sort got " + std::to_string(step.rows_in) + " groups", run);
     }
   }
 
