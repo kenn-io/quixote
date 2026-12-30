@@ -180,9 +180,9 @@ RangeSearch::~RangeSearch() {
   Free();
 }
 
-bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept {
+bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count) noexcept {
   try {
-    const auto values = Project(budget_, resource_.get(), scratch, bounds_, Columns(probe), begin, count, {});
+    const auto values = Compute(bounds_, Columns(probe), begin, count);
     const auto reading = Read(context);
     if (!reading) return false;
     if (!reading.reader_->bounds) {
@@ -282,11 +282,10 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       std::fill_n(absent_, words, uint64_t{0});
       std::fill_n(state_, rows, uint32_t{0});
     }
-    KernelScratch scratch(resource_.get());
     uint64_t begin = 0;
     for (const auto& batch : build) {
       const auto count = batch.num_rows();
-      const auto values = Project(budget_, resource_.get(), scratch, build_values_, Columns(batch), 0, count, {});
+      const auto values = Compute(build_values_, Columns(batch), 0, count);
       const auto reading = Read(context);
       if (!reading) return;
       const auto columns = Columns(values);
@@ -401,17 +400,21 @@ std::optional<RangeSearch::Place> RangeSearch::Find(const Reading& reading, uint
   return Place{from, to, (header & kExact) != 0};
 }
 
-int64_t RangeSearch::KeyOf(const Batch& build, uint32_t row, KernelScratch& scratch) const {
+Batch RangeSearch::Compute(const BoundPlan& plan, std::span<const Column> columns, uint64_t begin, uint32_t count, Selection rows) const {
+  KernelScratch scratch(resource_.get());
+  return Project(budget_, resource_.get(), scratch, plan, columns, begin, count, rows);
+}
+
+int64_t RangeSearch::KeyOf(const Batch& build, uint32_t row) const {
   int64_t key;
-  const auto values = Project(budget_, resource_.get(), scratch, build_values_, Columns(build), row, 1, {});
+  const auto values = Compute(build_values_, Columns(build), row, 1);
   ReadOrdered(build_values_.schema.fields[0].type, Columns(values)[0], 0, {&key, 1});
   return key;
 }
 
-std::pmr::vector<int64_t> RangeSearch::KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count,
-                                              KernelScratch& scratch) const {
+std::pmr::vector<int64_t> RangeSearch::KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count) const {
   std::pmr::vector<int64_t> keys(rows.size(), resource_.get());
-  const auto values = Project(budget_, resource_.get(), scratch, pair_key_, both, 0, count, rows);
+  const auto values = Compute(pair_key_, both, 0, count, rows);
   ReadOrdered(pair_key_.schema.fields[0].type, Columns(values)[0], 0, keys);
   return keys;
 }

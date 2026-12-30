@@ -356,18 +356,21 @@ void NoLimitFailsForTheOrder() {
   }
   CHECK(small > 8 && small < limits / 2 && RangeLimits().orders > before);
 
-  // Next to a small table, what a block of asking rows needs for its bounds is more than the order gives back.
+  // Next to a small table, what a block of asking rows needs for its bounds is more than the order gives back. Each step of a long
+  // calculation takes some memory, too.
   session.Execute("CREATE TABLE little AS SELECT j, 1 AS k, j * 104729 % 5000 AS t, j % 7 AS x, 'some text ' || j AS s FROM range(150) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, 1 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(2500) AS r(i)");
   const auto orders = RangeLimits().orders.load();
   int enough = 0;
-  for (const auto type : {JoinType::Left, JoinType::LeftSemi}) {
-    const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM little"), {"k"}, {"k"}, type, near);
+  const std::string bound = "abs(abs(p.t * 2 - p.w) // 2 + abs(p.w * 3 - p.t % 7) - p.w * 3 + greatest(p.t % 5, p.w))";
+  for (const std::string sql : {Statement("asks", "LEFT JOIN", "little", "p.k = b.k AND b.t BETWEEN p.t - 50 AND p.t"), Statement("asks", "SEMI JOIN", "little", "p.k = b.k AND b.t BETWEEN p.t - 50 AND p.t"),
+                                Statement("asks", "JOIN", "little", "p.k = b.k AND b.t <= " + bound + " AND b.t > " + bound + " - 50")}) {
+    const auto query = session.Sql(sql);
     const auto rows = RowsWithin(query, kMuch);
     for (uint64_t limit = 64 << 10; limit < (320 << 10); limit += 16 << 10) {
       const auto with = RowsWithin(query, limit);
       if (with ? with != rows : OneByOne([&] { return RowsWithin(query, limit); }).has_value())
-        throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + " with " + std::to_string(limit) + " bytes and a small table");
+        throw std::runtime_error(sql + ": " + std::to_string(limit) + " bytes");
       enough += with.has_value();
     }
   }

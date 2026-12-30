@@ -79,7 +79,7 @@ class RangeSearch {
   };
   // Computes the bounds for the next block of probe rows of a context. Returns false if there is no memory for them or one of them is
   // an error. Then the join tests the rows of the block one by one. Not while the caller has a Reading.
-  bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept;
+  bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count) noexcept;
 
   // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, since the thread that needs the
   // memory waits for it.
@@ -157,9 +157,8 @@ class RangeSearch {
   // The condition without what a search settles, and that with the condition for `end`.
   const BoundPlan& rest(bool exact) const noexcept { return exact ? rest_ : rest_with_end_; }
   // By what the order goes, for one build row, and for these rows of `count` pairs with the columns of both sides.
-  int64_t KeyOf(const Batch& build, uint32_t row, KernelScratch& scratch) const;
-  std::pmr::vector<int64_t> KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count,
-                                   KernelScratch& scratch) const;
+  int64_t KeyOf(const Batch& build, uint32_t row) const;
+  std::pmr::vector<int64_t> KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count) const;
 
  private:
   static constexpr uint32_t kPlaced = uint32_t{1} << 31, kLongSort = kPlaced - 1, kWorking = kPlaced - 2, kExact = kPlaced;
@@ -175,6 +174,8 @@ class RangeSearch {
   void Publish(uint32_t head, uint32_t place, uint32_t count, const QueryState& query) noexcept;
   // Whether nobody needs the order any more. A key can have so many rows that work on it takes a while.
   bool Stops(const QueryState& query) const noexcept;
+  // Computes values for the search. Nothing of that stays in the scratch of a context, which nobody can take back.
+  Batch Compute(const BoundPlan& plan, std::span<const Column> columns, uint64_t begin, uint32_t count, Selection rows = {}) const;
   void GiveBack() noexcept;
   void Free() noexcept;
 

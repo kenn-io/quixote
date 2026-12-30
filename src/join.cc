@@ -4573,7 +4573,7 @@ class JoinState {
   bool UsesOrder(ProbeContext& p, size_t context) {
     if (range_->ready()) {
       if (!p.range) p.range.emplace();
-      if (!p.range->bound) p.range->bound = range_->Bind(context, *p.left, p.begin, p.count, p.scratch);
+      if (!p.range->bound) p.range->bound = range_->Bind(context, *p.left, p.begin, p.count);
       return *p.range->bound;
     }
     // In the middle of a row, only ExpandRange knows where to go on.
@@ -4648,7 +4648,7 @@ class JoinState {
         // The query took the memory of the order back in the middle of this row. Go through all rows of the key.
         if (last != missing) {
           const auto [batch, row] = store_->RowOf(last);
-          after = r.after = {range_->KeyOf(store_->BatchAt(batch), row, p.scratch), last};
+          after = r.after = {range_->KeyOf(store_->BatchAt(batch), row), last};
         }
         place = stop = 0;
         next = from ? from : p.lookup.groups[lane];
@@ -4718,7 +4718,7 @@ class JoinState {
           const auto before = taken ? candidates[fit - 1].right : last;
           if (before != missing) {
             const auto [build_batch, row] = store_->RowOf(before);
-            r.after = {range_->KeyOf(store_->BatchAt(build_batch), row, p.scratch), before};
+            r.after = {range_->KeyOf(store_->BatchAt(build_batch), row), before};
           }
           p.next = r.from;
         } else if (ordered[lane]) {
@@ -4737,7 +4737,7 @@ class JoinState {
       }
       selected = SelectRows(p.scratch, filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
       if (after && !selected.empty()) {
-        const auto keys = range_->KeysOf(Columns(batch), selected, static_cast<uint32_t>(candidates.size()), p.scratch);
+        const auto keys = range_->KeysOf(Columns(batch), selected, static_cast<uint32_t>(candidates.size()));
         size_t kept = 0;
         for (size_t i = 0; i < selected.size(); ++i) {
           const auto pair = candidates[selected[i]];
