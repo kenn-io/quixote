@@ -37,7 +37,8 @@ struct Selected {
   ArrowSchema schema;  // Not an owner.
 };
 
-void CheckBatches(const ForeignBatches& batches) {
+// `columns` says which columns of `table` the application was asked for.
+void CheckBatches(const ForeignBatches& batches, const Schema& table, std::span<const size_t> columns) {
   const auto& schema = batches.schema.value;
   const auto invalid = [] { throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array"); };
   if (!schema.release || !schema.format || std::string_view(schema.format) != "+s") invalid();
@@ -45,6 +46,17 @@ void CheckBatches(const ForeignBatches& batches) {
   for (const auto& array : batches.arrays) {
     if (!array.release || array.length < 0 || array.offset < 0 || array.length > INT64_MAX - array.offset ||
         array.n_children != schema.n_children || (array.n_children && !array.children)) invalid();
+  }
+  // The plan is for the types that the table had before. With others it would read beyond the end of a buffer.
+  std::vector<size_t> places(columns.size());
+  std::iota(places.begin(), places.end(), size_t{0});
+  const Selected selected(batches, places);
+  const auto got = ReadSchema(&selected.schema);
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& want = table.fields[columns[i]];
+    if (got.fields[i].type != want.type || (got.fields[i].nullable && !want.nullable))
+      throw EngineError(ErrorCode::Type, "the type of an Arrow table has changed since the query was made: column " + want.name + " was " +
+                                             want.type.ToString() + " and is " + got.fields[i].type.ToString());
   }
 }
 
@@ -192,7 +204,7 @@ class State final : public ScanState {
     auto all = first_;
     all.insert(all.end(), later_.begin(), later_.end());
     batches_ = table_->open(all);
-    CheckBatches(*batches_);
+    CheckBatches(*batches_, table_->schema, all);
     std::vector<size_t> places(all.size());
     std::iota(places.begin(), places.end(), size_t{0});
     first_columns_.emplace(*batches_, std::span(places).first(first_.size()));
@@ -277,7 +289,7 @@ class Plan final : public ScanPlan {
     try {
       const auto batches = table_->look(columns, begins, rows);
       if (!batches) return {};
-      CheckBatches(*batches);
+      CheckBatches(*batches, table_->schema, columns);
       std::vector<size_t> places(columns.size());
       std::iota(places.begin(), places.end(), size_t{0});
       const Selected selected(*batches, places);

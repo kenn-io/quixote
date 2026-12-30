@@ -186,6 +186,14 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   }
   host.fails = false;
   CHECK(error(sum()).empty());
+  // The application hands over texts where the plan has numbers.
+  auto changed = std::make_shared<interop::TableInMemory>(*host.Table());
+  changed->open = [open = changed->open](std::span<const size_t>) { return open(std::vector<size_t>{2}); };
+  changed->look = [look = changed->look](std::span<const size_t>, std::span<const uint64_t> begins, uint64_t rows) { return look(std::vector<size_t>{2}, begins, rows); };
+  session.RegisterQuery("t", interop::ScanTable(session, changed));
+  CHECK(error(session.Sql("SELECT sum(id) AS s FROM t")).find("column id was int64 and is ") != std::string::npos);
+  CHECK(!detail::VisitSomeRows(*detail::QueryAccess::Data(interop::ScanTable(session, changed)).input, {true, false, false}, std::vector<uint64_t>{0}, 16,
+                               [](std::span<const detail::Column>, uint64_t, uint64_t) {}));
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
 }
