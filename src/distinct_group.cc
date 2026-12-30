@@ -634,7 +634,7 @@ uint64_t GroupDistinctSummary::BytesPerGroup(size_t key_count, std::span<const D
   uint64_t arrays = 9 * key_count + sizeof(uint64_t), largest = sizeof(uint64_t) * std::max<size_t>(key_count, 1);
   if (!std::ranges::all_of(reductions, [](const auto& r) { return r.reduction->op == Op::Count; })) {
     arrays += reductions.size() * (sizeof(Accumulator) + sizeof(DecimalSum));
-    largest = std::max(largest, reductions.size() * std::max(sizeof(Accumulator), sizeof(DecimalSum)));
+    largest = std::max<uint64_t>(largest, reductions.size() * std::max(sizeof(Accumulator), sizeof(DecimalSum)));
   }
   // An array ends below twice of what it needs, and while the last one of them moves, the one before stands beside it. A
   // lookup has five bytes for each slot and four for a hash, and a new one is half empty.
