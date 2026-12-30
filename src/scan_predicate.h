@@ -18,6 +18,12 @@ struct TextComparison {
   }
 };
 
+// Whether a condition only compares a text column with a text, or looks for NULL. SelectRows can do that with the numbers of
+// dictionary entries too: see Dictionary in utf8.h.
+inline bool WorksOnDictionary(const BoundExpr& e) {
+  return TextComparison::Bind(e) || ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left->op == Op::Column);
+}
+
 struct StringPredicate {
   const BoundExpr* expr = nullptr;
   size_t column = 0;
