@@ -4772,6 +4772,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (spill.numeric.front().partitions.empty()) spill.numeric.clear();
         return InvokeResult::Ready;
       }
+      // A part that waited can have gone to disk since then.
+      if (output_->holds.load(std::memory_order_relaxed)) HoldRuns();
       if (spill.runs.empty()) {
         DrainOrdered();
         if (!ordered_.empty()) {

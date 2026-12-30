@@ -10,6 +10,7 @@
 #include <iostream>
 #include <map>
 #include <memory_resource>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -20,6 +21,7 @@
 #include "check.h"
 #include "grouping.h"
 #include "growth_room.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -276,6 +278,45 @@ void ASortLeavesWaitingRowsAlone() {
   for (const auto& span : profile->spans) CHECK(span.name != "Sort.SpillRun");
 }
 
+// If a part of the waiting rows does not fit alone, it goes to disk after all. Then the grouping no longer holds its memory.
+void PartsThatGoToDiskAreNotHeld() {
+  const FewRowsWait wait;
+  PartitionedGroupingActivationGroups() = 1;
+  NumericPartitionHooks().replay_budget_cap = 20'000;  // Enough for the usual parts of two threads.
+  NumericPartitionHooks().buffered_disk_fallbacks = 0;
+  const Directory directory;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows(), Col("v").Sum().Alias("s")}));
+  // One key has 400 rows. Which part that is depends on the key, and the last one is not looked at again.
+  for (int64_t often = 0; often < 40; ++often) {
+    std::vector<Batch> batches;
+    for (int64_t first = 0; first < 1200; first += 100) {
+      std::vector<Cell> k, v;
+      for (int64_t i = first; i < first + 100; ++i) {
+        k.push_back(i < 800 ? i : often);
+        v.push_back(i);
+      }
+      batches.push_back(FixtureBatch(schema, {k, v}));
+    }
+    const auto runtime = MakeTestRuntime({2, 1, 64 << 20, directory.path});
+    Session session(runtime, 32 << 20);
+    const auto binding = RuntimeAccess::Bind(session);
+    const auto output = std::make_shared<OutputState>();
+    const auto source = std::make_shared<BatchesSource>(Table::FromBatches(schema, std::move(batches)));
+    auto pipeline = MakePipeline(std::make_shared<Input>(source), plan, output, true, 2, 32 << 20);
+    RuntimeAccess::Start(binding, [&, invoke = std::move(pipeline.invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      const std::lock_guard lock(output->mutex);
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, 2)->Wait();
+    CHECK(output->table && output->table->num_rows() == 800);
+    CHECK(output->holds && !output->held_batches);
+  }
+  CHECK(NumericPartitionHooks().buffered_disk_fallbacks >= 40);
+  NumericPartitionHooks().replay_budget_cap = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
+
 // The same where the first rows promise too much.
 void LaterRowsTakeMore(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
@@ -298,6 +339,7 @@ int main() {
     RUN(GroupsThatFitStayInMemory());
     RUN(WaitingRowsReachTheDisk());
     RUN(ASortLeavesWaitingRowsAlone());
+    RUN(PartsThatGoToDiskAreNotHeld());
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(LaterRowsTakeMore(2, true));
