@@ -622,6 +622,8 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
+// The largest value, without its sign, that an integer expression can have by its types and literals.
+Int128 LargestInteger(const BoundExpr&);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }

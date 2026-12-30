@@ -2538,19 +2538,24 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
 }
 
 // The most values that a column can have, and the rows of the input. No number if nobody knows.
-std::pair<std::optional<double>, double> MostValues(const Relation& rel, const std::string& name) {
+struct MostValues {
+  std::optional<double> values;
+  double rows = 0;
+  bool no_more_rows = false;  // The rows are not a guess: they are those of files, and nothing makes several of one.
+};
+MostValues EstimateValues(const Relation& rel, const std::string& name) {
   const auto& fields = rel.query.schema().fields;
   const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
   const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
-  return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows};
+  return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows,
+          detail::QueryAccess::Data(rel.query).input->scan && stats.has_parquet_probe};
 }
 
 // The same of the only key of a grouping, which has to be a column of whole numbers.
-std::pair<std::optional<double>, double> MostKeys(const Relation& rel, const GroupEnv& group) {
+MostValues EstimateKeys(const Relation& rel, const GroupEnv& group) {
   const auto& key = group.keys.front();
   const auto* column = GroupKeyColumn(rel, *key.ast);
-  if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return {std::nullopt, 0};
-  return MostValues(rel, column->physical);
+  return column && (key.type == Type::Int32 || key.type == Type::Int64) ? EstimateValues(rel, column->physical) : MostValues{};
 }
 
 // With at most so many keys for each row, one set of the different (key, value) pairs is faster than to group by both first.
@@ -2570,29 +2575,31 @@ bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) 
   const auto value = std::ranges::find(fields, count->left->name, &Field::name);
   if (value == fields.end() || value->type != Type::Int64) return false;
   if (!group.keys.empty()) {
-    const auto [keys, rows] = MostKeys(rel, group);
-    return keys && *keys <= rows * kFewKeys;
+    const auto keys = EstimateKeys(rel, group);
+    return keys.values && *keys.values <= keys.rows * kFewKeys;
   }
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto [values, rows] = MostValues(rel, value->name);
-  return !values || *values >= rows;
+  const auto most = EstimateValues(rel, value->name);
+  return !most.values || *most.values >= most.rows;
 }
 
 // The same where other aggregates stand beside count(DISTINCT x): group by the key and x first, with a part of each other
 // aggregate, and put the parts together by the key. With very many keys that takes a tenth of the time or less. With few
-// keys it takes longer, and several times the memory, so it needs statistics that promise many. They can be wrong. So if the
-// query cannot write to disk, there has to be memory for the case that no two rows agree. Nothing if there is a second
-// distinct argument, or an aggregate that has no parts or whose parts may not fit where the whole does.
+// keys it takes longer, and several times the memory, so it needs statistics that promise many. They can be wrong, so the
+// query has to be able to write to disk. Nothing if there is a second distinct argument, or an aggregate that has no parts,
+// whose parts may not fit where the whole does, or whose last digits depend on the order of the rows.
 std::optional<Query> GroupInTwoSteps(PlannerState& st, const Relation& rel, const GroupEnv& group, const std::vector<Expr>& keys,
                                      const std::vector<Expr>& aggregates) {
   using detail::Op;
-  if (group.keys.size() != 1 || keys.size() != 1 || aggregates.size() < 2 || aggregates.size() != group.aggs.size()) return std::nullopt;
+  if (group.keys.size() != 1 || keys.size() != 1 || aggregates.size() < 2 || aggregates.size() != group.aggs.size() ||
+      !detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(st.session))->spill)
+    return std::nullopt;
   const auto input = detail::BindInput(rel.query.schema());
   const auto bind = [&](const Expr& argument) { return detail::BindSelect(input, {argument}).values.front(); };
   std::shared_ptr<const detail::BoundExpr> distinct;  // x
-  bool texts = false, adds_floats = false;
+  detail::Int128 largest = 0;  // of the integers that are added up
   std::vector<Expr> parts, totals, output;
   struct Part {
     Op op;
@@ -2625,7 +2632,6 @@ std::optional<Query> GroupInTwoSteps(PlannerState& st, const Relation& rel, cons
       if (operand->type.is_nested() || (distinct && !detail::BoundExprEqual(distinct, operand))) return std::nullopt;
       if (!distinct) {
         distinct = operand;
-        texts = operand->type.has_byte_offsets();
         value_key = argument.Alias(value);
       }
       const auto count = st.FreshCol("__total");
@@ -2642,36 +2648,26 @@ std::optional<Query> GroupInTwoSteps(PlannerState& st, const Relation& rel, cons
     const auto argument = detail::ExprAccess::Share(node->left);
     const auto operand = bind(argument);
     const auto& type = operand->type;
-    // With 32 bits a part needs four billion rows to leave the 64 bits of its sum.
-    const bool narrow = type.is_floating() || (type.integer_bits() && type.integer_bits() <= 32);
+    if (node->op == Op::Avg || node->op == Op::Sum) {
+      const bool decimal = type.id() == TypeId::Decimal128 && type.precision() <= 18;
+      if (type.integer_bits()) largest = std::max(largest, detail::LargestInteger(*operand));
+      else if (node->op == Op::Avg || (!decimal && type != Type::Boolean)) return std::nullopt;
+    }
     if (node->op == Op::Count) {
       output.push_back(Coalesce({Col(total(whole, Op::Count, operand)), Lit(int64_t{0})}).Alias(alias.name));
     } else if (node->op == Op::Avg) {
-      if (!narrow) return std::nullopt;
-      adds_floats |= type.is_floating();
       const auto sum = total(argument.Sum(), Op::Sum, operand), count = total(argument.Count(), Op::Count, operand);
       output.push_back(Col(sum).Cast(Type::Float64)
                            .Divide(detail::ExprAccess::NullIfEqual(Col(count), Lit(int64_t{0})).Cast(Type::Float64)).Alias(alias.name));
     } else {
-      const bool decimal = type.id() == TypeId::Decimal128 && type.precision() <= 18;
-      if (node->op == Op::Sum && !narrow && !decimal && type != Type::Boolean) return std::nullopt;
-      texts |= type.has_byte_offsets();
-      adds_floats |= node->op == Op::Sum && type.is_floating();
       output.push_back(Col(total(whole, node->op, operand)).Alias(alias.name));
     }
   }
   if (!distinct || parts.empty()) return std::nullopt;
-  const auto [most_keys, rows] = MostKeys(rel, group);
-  if (!most_keys || *most_keys <= rows * kFewKeys) return std::nullopt;
-  const auto session = detail::RuntimeAccess::Bind(st.session);
-  // One thread adds up floating-point numbers in the order of the rows. Several do not, and the last digits differ anyway.
-  if (adds_floats && detail::RuntimeAccess::CpuCapacity(session) < 2) return std::nullopt;
-  if (!detail::RuntimeAccess::Ledger(session)->spill) {
-    // A group of the first step has a hash, about three slots, two keys and the parts. A table that grows has the last one
-    // beside it. 20 million pairs with two parts took 94 bytes each.
-    const double pair = 2 * (16 + 2 * 9 + 16 * static_cast<double>(parts.size()));
-    if (texts || rows * pair > static_cast<double>(detail::RuntimeAccess::MemoryLimit(session, {}))) return std::nullopt;
-  }
+  const auto most = EstimateKeys(rel, group);
+  if (!most.values || *most.values <= most.rows * kFewKeys) return std::nullopt;
+  // No sum may leave 64 bits. No query reads more than 2^46 rows.
+  if (static_cast<double>(largest) * (most.no_more_rows ? most.rows : 0x1p46) > 0x1p62) return std::nullopt;
   return detail::QueryAccess::GroupInParts(rel.query, {keys.front(), *value_key}, std::move(parts))
       .GroupBy({Col(key_name)}, std::move(totals)).Select(std::move(output));
 }

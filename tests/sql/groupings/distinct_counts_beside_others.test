@@ -45,6 +45,17 @@ k int64  aa float64          sa int64  xs int64  ca int64  both int64
 3        -7.0                -7        1         1         -6
 NULL     8.5                 17        2         2         19
 
+# Counts of rows as sums of ones and zeros. Without ELSE a group can have no value.
+query
+SELECT k, count(DISTINCT x) AS xs, CAST(sum(CASE WHEN a > 1 THEN 1 ELSE 0 END) AS BIGINT) AS many, CAST(sum(CASE WHEN a > 1 THEN 1 END) AS BIGINT) AS some,
+  avg(CASE WHEN x = 10 THEN 1 ELSE 0 END) AS share, CAST(sum(CASE WHEN x = 10 THEN a ELSE -1 END) AS BIGINT) AS chosen FROM t GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  xs int64  many int64  some int64  share float64  chosen int64
+1        2         2           2           0.5            1
+2        0         1           1           0.0            -2
+3        1         0           NULL        0.0            -1
+NULL     2         2           2           0.5            7
+
 # A filter leaves a NULL in place of the value, in any of them.
 query
 SELECT k, count(DISTINCT x) FILTER (WHERE a > 1) AS xs, count(*) FILTER (WHERE a > 1) AS n, CAST(sum(a) FILTER (WHERE x = 10) AS BIGINT) AS sa, max(d) FILTER (WHERE FALSE) AS none
