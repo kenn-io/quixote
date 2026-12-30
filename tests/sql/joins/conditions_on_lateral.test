@@ -289,11 +289,13 @@ id int32  x float64
 
 # In the subquery, b is a column of u for the second output, and not the output before it.
 query
-SELECT t.id, l.b, l.c FROM t, LATERAL (SELECT u.a AS b, b AS c, u.b AS d FROM u WHERE u.a < t.a) l WHERE l.c = 1 ORDER BY t.id, l.b
+SELECT t.id, l.b, l.c FROM t, LATERAL (SELECT u.a AS b, b AS c, u.b AS d FROM u WHERE u.a < t.a) l WHERE l.c = 2 ORDER BY t.id, l.b
 ----
 id int32  b int32  c int32
-1         1        1
-2         1        1
+1         2        2
+2         2        2
+2         3        2
+2         4        2
 
 query
 SELECT t.id, l.p, l.q FROM t, LATERAL (SELECT u.a + 0.5 AS p, p AS q FROM u WHERE u.a < t.a) l WHERE l.q = 1.5 ORDER BY t.id
