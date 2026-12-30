@@ -35,7 +35,8 @@ quiet dual 64-core EPYC 7763.
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups and without a filter** no longer change their method shortly before the end. To count ten million
-  rows by user takes 24 instead of 49 ms with 16 threads (#1231).
+  rows by user takes 24 instead of 49 ms with 16 threads. On a workstation the time stayed the same, and the memory fell from 189 to 61 MB
+  (#1231, #1243).
 - **Groupings with some ten thousand groups** use all threads to the end. 262,144 rows with 16,384 groups by seven columns take 4.7
   instead of 7.9 ms with 8 threads, on a busy workstation (#1234).
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
