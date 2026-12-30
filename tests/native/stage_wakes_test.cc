@@ -221,6 +221,31 @@ void NoRowsAreLeftBeforeTheDisk() {
   CHECK(spilled);
 }
 
+// A filter leaves few rows of each batch, so a scan in order holds them back until it has more, or until their turn comes and
+// the next stage has nothing to do. The step that keeps the rows of a shared part has nothing to do either, but it leaves
+// batches in front of it. That must not look like work, or both wait for each other. For that, the context with these rows
+// has to sleep while the others are far ahead.
+void HeldRowsGoOutInTheirTurn() {
+  const SpillDirectory directory;
+  struct Lead {
+    ~Lead() { ReadAheadSettings().first_rows = before; }
+    const uint64_t before = ReadAheadSettings().first_rows.exchange(1);  // Contexts are soon too far ahead.
+  } const lead;
+  for (const size_t contexts : {2, 3}) {
+    Fixture f(contexts, directory.path, uint64_t{1} << 30);
+    RegisterRows(f.session);
+    f.order->LetSomeWait(20);
+    std::string still;
+    for (uint64_t seed = 0; seed < 4; ++seed) {
+      f.order->Seed(seed);
+      auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
+      try { CHECK(f.order->TakeAll(stream) == 42); }
+      catch (const std::exception& error) { still += " " + std::to_string(seed) + " (" + error.what() + ")"; }
+    }
+    if (!still.empty()) throw std::runtime_error(std::to_string(contexts) + " contexts, seeds" + still);
+  }
+}
+
 Table Counts(const std::vector<Cells>& counts) {
   const Schema schema{{{"c", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
@@ -439,6 +464,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) SharedRowsAreTaken(contexts);
       }},
       {"ReadersInFrontDoNotHideAPart", ReadersInFrontDoNotHideAPart}, {"NoRowsAreLeftBeforeTheDisk", NoRowsAreLeftBeforeTheDisk},
+      {"HeldRowsGoOutInTheirTurn", HeldRowsGoOutInTheirTurn},
       {"ALongTextWaitsForMemory", ALongTextWaitsForMemory}, {"LongTextsAfterAQuietStretch", LongTextsAfterAQuietStretch},
       {"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);

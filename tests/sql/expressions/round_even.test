@@ -1,0 +1,113 @@
+# round_even() rounds as round() does, but a number exactly in the middle goes to the even digit.
+statement ok
+CREATE TABLE numbers (id INTEGER, x DOUBLE, f REAL, d DECIMAL(9, 3), i INTEGER, t TINYINT)
+
+statement count 10
+INSERT INTO numbers VALUES
+  (1, 0.5, 0.125, 2.345, 25, 125), (2, 1.5, 0.375, 2.355, 35, -125), (3, -2.5, -0.125, -2.345, -25, 50), (4, 2.675, 2.675, 2.451, 26, 51),
+  (5, 25, 16777216, 999999.995, 150, 49), (6, 25.5, 0.5, -0.005, 250, -50), (7, 'nan', 'inf', 0.015, 2147483640, 127),
+  (8, '-inf', '-inf', 0, -2147483648, -128), (9, 1e300, 1e30, -999999.995, 0, 0), (10, NULL, NULL, NULL, NULL, NULL)
+
+query
+SELECT id, round(x, 0) AS half_up, round_even(x, 0) AS x0, round_even(x, 2) AS x2, round_even(x, -1) AS tens FROM numbers ORDER BY id
+----
+id int32  half_up float64  x0 float64  x2 float64  tens float64
+1         1.0              0.0         0.5         0.0
+2         2.0              2.0         1.5         0.0
+3         -3.0             -2.0        -2.5        -0.0
+4         3.0              3.0         2.67        0.0
+5         25.0             25.0        25.0        20.0
+6         26.0             26.0        25.5        30.0
+7         nan              nan         nan         nan
+8         -inf             -inf        -inf        -inf
+9         1e+300           1e+300      1e+300      1e+300
+10        NULL             NULL        NULL        NULL
+
+query
+SELECT id, round_even(f, 0) AS f0, round_even(f, 2) AS f2 FROM numbers ORDER BY id
+----
+id int32  f0 float32  f2 float32
+1         0.0         0.12
+2         0.0         0.38
+3         -0.0        -0.12
+4         3.0         2.67
+5         16777216.0  16777216.0
+6         0.0         0.5
+7         inf         inf
+8         -inf        -inf
+9         1e+30       1e+30
+10        NULL        NULL
+
+# A DECIMAL and a whole number have the type that round() gives.
+query
+SELECT id, round_even(d, 2) AS d2, round_even(d, 0) AS d0, round_even(d, 5) AS d5, round_even(d, -1) AS tens, round(d, -1) AS half_up FROM numbers ORDER BY id
+----
+id int32  d2 decimal128(9, 2)  d0 decimal128(9, 0)  d5 decimal128(9, 3)  tens decimal128(9, 0)  half_up decimal128(9, 0)
+1         2.34                 2                    2.345                0                      0
+2         2.36                 2                    2.355                0                      0
+3         -2.34                -2                   -2.345               0                      0
+4         2.45                 2                    2.451                0                      0
+5         1000000.00           1000000              999999.995           1000000                1000000
+6         0.00                 0                    -0.005               0                      0
+7         0.02                 0                    0.015                0                      0
+8         0.00                 0                    0.000                0                      0
+9         -1000000.00          -1000000             -999999.995          -1000000               -1000000
+10        NULL                 NULL                 NULL                 NULL                   NULL
+
+query
+SELECT id, round_even(i, -1) AS tens, round(i, -1) AS half_up, round_even(i, -2) AS hundreds, round_even(i, 2) AS i2, round_even(i, -30) AS nothing FROM numbers
+  WHERE id <> 8 ORDER BY id
+----
+id int32  tens int32  half_up int32  hundreds int32  i2 int32    nothing int32
+1         20          30             0               25          0
+2         40          40             0               35          0
+3         -20         -30            0               -25         0
+4         30          30             0               26          0
+5         150         150            200             150         0
+6         250         250            200             250         0
+7         2147483640  2147483640     2147483600      2147483640  0
+9         0           0              0               0           0
+10        NULL        NULL           NULL            NULL        NULL
+
+# 2.675 is a DECIMAL and in the middle. The nearest DOUBLE is a little less, and that of 2.665 a little more.
+query
+SELECT round_even(2.675, 2) AS a, round_even(2.675::DOUBLE, 2) AS b, round_even(2.665::DOUBLE, 2) AS c
+----
+a decimal128(4, 2)  b float64  c float64
+2.68                2.67       2.67
+
+query
+SELECT round_even(sum(d), 1) AS a, roundbankers(avg(i), 0) AS b, count(*) AS n FROM numbers WHERE id < 4 AND roundbankers(x, 0) <> 1
+----
+a decimal128(38, 1)  b float64  n int64
+2.4                  12.0       3
+
+# Only a row that somebody needs is an error.
+statement error Invalid
+SELECT round_even(t, -1) FROM numbers
+----
+does not fit int8
+
+query
+SELECT id, round_even(t, -1) AS tens, round_even(t, -2) AS hundreds FROM numbers WHERE t BETWEEN -125 AND 125 ORDER BY id
+----
+id int32  tens int8  hundreds int8
+1         120        100
+2         -120       -100
+3         50         0
+4         50         100
+5         50         0
+6         -50        0
+9         0          0
+
+statement error Invalid
+SELECT round_even(2.5)
+----
+round_even requires 2 arguments: a number and how many digits stay after the point
+
+# DuckDB takes another number of digits for each row.
+skipif duckdb
+statement error Invalid
+SELECT roundbankers(x, id) FROM numbers
+----
+roundbankers digits requires a constant integer
