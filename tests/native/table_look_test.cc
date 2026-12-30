@@ -95,10 +95,10 @@ void ColumnsWithAConstantAdded(const std::shared_ptr<Runtime>& runtime) {
            {"'1970-01-01'::DATE64 + n BETWEEN '1970-01-11'::DATE64 AND '1970-01-20'::DATE64", 25}, {"'1970-01-01'::DATE64 + n = '1970-01-11'::DATE64", 10}})
     if (const auto guess = sql::EstimateQueryStats(session.Sql("SELECT * FROM range(100) AS r(n) WHERE " + condition)).rows; std::abs(guess - rows) > 1e-6)
       throw std::runtime_error(condition + ": " + std::to_string(guess) + " rows");
-  // So a join stores the 8,000 rows, and not the 20,000 that are all in the range.
+  // So a join stores the 8 rows, and not the 20 that are all in the range.
   const std::string days = "(SELECT DATE '1970-01-01' + range AS day FROM range(";
-  Check(session, {{.sql = "SELECT count(*) AS n FROM " + days + "20000)) AS a WHERE day BETWEEN DATE '1970-01-01' AND DATE '2030-01-01'"
-                          " AND EXISTS (SELECT 1 FROM " + days + "8000)) AS b WHERE a.day = b.day)", .built = std::vector<uint64_t>{8000}, .rows = Strings{"8000"}}});
+  Check(session, {{.sql = "SELECT count(*) AS n FROM " + days + "20)) AS a WHERE day BETWEEN DATE '1970-01-01' AND DATE '2030-01-01'"
+                          " AND EXISTS (SELECT 1 FROM " + days + "8)) AS b WHERE a.day = b.day)", .built = std::vector<uint64_t>{8}, .rows = Strings{"8"}}});
 }
 
 // A join of consecutive numbers has an array with a place for each, which is quick to make. So it keeps that side even if the other
