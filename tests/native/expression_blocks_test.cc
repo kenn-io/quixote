@@ -690,13 +690,13 @@ void Moments() {
       // Our files take no seconds that large, and no zone but UTC.
       if (kFromParquet && (!count || (moment && (type.unit() == TimeUnit::Second || !type.timezone().empty())))) continue;
       Rows rows(count);
-      const auto far = [&](Int128 number) { return N(date ? Int128(static_cast<int32_t>(number)) : number); };
+      const auto of_type = [&](Int128 number) { return N(date ? Int128(static_cast<int32_t>(number)) : number); };
       // First numbers of all sizes, then blocks in which each fits every unit, but for a single one.
       rows.Add("x", type, [&](size_t r) {
-        if (r < 600) return far(r % 2 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random())));
+        if (r < 600) return of_type(r % 2 ? edges[r / 2 % edges.size()] : Int128(static_cast<int64_t>(random())));
         return N(r == 1000 ? Int128(INT32_MAX) * (date ? 1 : INT32_MAX) : Int128(static_cast<int64_t>(random() % 200'000) - 100'000));
       });
-      rows.Add("y", type, [&](size_t r) { return far(edges[r / 20 % edges.size()]); });
+      rows.Add("y", type, [&](size_t r) { return of_type(edges[r / 20 % edges.size()]); });
       // Under each null lies a number that does not fit.
       const Int128 most = date ? Int128(INT32_MAX) : Int128(INT64_MAX);
       rows.Add("under", type, [&](size_t r) { return N(r % 5 != 3 ? static_cast<Int128>(r) : r % 2 ? most : -most); });
