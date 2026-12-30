@@ -85,7 +85,7 @@ def make_side(turn: Turn, n: int, keys: int, span: int, kind: str) -> Side:
         return (np.arange(n) >= begin) & (np.arange(n) < end)
 
     without_end = None
-    if kind in ENDS and turn.chance(0.2):  # Periods that begin with the smallest number and have no end, beside others whose ends rise.
+    if kind in ENDS and turn.chance(0.3):  # Periods that begin with the smallest number and have no end, beside others whose ends rise.
         without_end = run()
         times["high"] = times["at"].copy()
         if kind != "unsigned":
@@ -243,6 +243,11 @@ def try_all_forms(trial: Trial, turn: Turn) -> None:
     m, n = (turn.pick([0, 1, 7, 60, 400, 3000]) for _ in "tu")
     m = min(m, MOST_PAIRS // max(n, 1))
     keys, span, kind = turn.pick([1, 2, 10, 300, 3000]), turn.pick([5, 200, 10_000, 10**6]), turn.pick(KINDS)
+    if turn.chance(0.25):  # A small table stays in memory, and many threads ask each of its short keys again and again.
+        m, n = turn.pick([3000, 16_000]), turn.pick([100, 500])
+        keys = n // turn.pick([3, 10, 20])
+        if turn.chance(0.3):
+            m, n = n, m
     t, u = make_side(turn, m, keys, span, kind), make_side(turn, n, keys, span, kind)
     for _ in range(6):
         comparisons, on = make_comparisons(turn), turn.pick([["k"], ["k"], ["k"], ["k", "name"], []])
