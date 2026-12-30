@@ -98,7 +98,8 @@ struct ShiftedCol {
 ShiftedCol UnwrapShiftedCol(const BoundExpr* e) {
   if (const auto* col = UnwrapLosslessCol(e)) return {col, col->type};
   if (!e || !e->left || !e->right) return {};
-  const bool sum = (e->op == Op::Add && e->type.integer_bits()) || e->op == Op::DateAddDays;
+  // A DATE64 counts milliseconds, so days are not what is added to it.
+  const bool sum = (e->op == Op::Add && e->type.integer_bits()) || (e->op == Op::DateAddDays && e->type == Type::Date32);
   if (!sum && !(e->op == Op::Subtract && e->type.integer_bits())) return {};
   const auto* left = UnwrapLosslessCol(e->left.get());
   const auto* right = sum ? UnwrapLosslessCol(e->right.get()) : nullptr;

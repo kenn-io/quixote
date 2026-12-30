@@ -90,8 +90,9 @@ void ColumnsWithAConstantAdded(const std::shared_ptr<Runtime>& runtime) {
            {"DATE '1970-01-01' + n BETWEEN DATE '1970-01-11' AND DATE '1970-01-20'", 10}, {"DATE '1970-01-01' + n >= DATE '1970-01-11'", 90},
            {"DATE '1970-01-11' > DATE '1970-01-01' + n", 10}, {"DATE '2000-01-01' + n = DATE '2000-01-11'", 1}, {"DATE '2000-01-01' + n < DATE '1999-01-01'", 0},
            {"n + 5 < 25", 20}, {"94 < 5 + n", 10}, {"n - 5 BETWEEN 0 AND 9", 10}, {"n + 5 >= 20 AND n < 30", 15}, {"n BETWEEN 10 AND 19", 10},
-           // A bound that is no number of 64 bits, and a sum that falls when the column grows: the usual guess.
-           {"n - 9223372036854775807 < 9223372036854775807", 33}, {"5 - n < 0", 33}})
+           // A bound that is no number of 64 bits, a sum that falls when the column grows, and a date in milliseconds: the usual guess.
+           {"n - 9223372036854775807 < 9223372036854775807", 33}, {"5 - n < 0", 33}, {"'1970-01-01'::DATE64 + n >= '1970-01-11'::DATE64", 33},
+           {"'1970-01-01'::DATE64 + n BETWEEN '1970-01-11'::DATE64 AND '1970-01-20'::DATE64", 25}, {"'1970-01-01'::DATE64 + n = '1970-01-11'::DATE64", 10}})
     if (const auto guess = sql::EstimateQueryStats(session.Sql("SELECT * FROM range(100) AS r(n) WHERE " + condition)).rows; std::abs(guess - rows) > 1e-6)
       throw std::runtime_error(condition + ": " + std::to_string(guess) + " rows");
   // So a join stores the 8,000 rows, and not the 20,000 that are all in the range.
