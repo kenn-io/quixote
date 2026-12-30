@@ -761,7 +761,8 @@ also `first_value()`, `last_value()` and `nth_value()` in the order of time. The
 types. Without rows a sum is null and a count zero.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
-floating-point sum can depend on how the left rows are divided into batches.
+floating-point sum or average can depend on the order of the left rows and on how they
+are divided into batches.
 
 The left rows can be in any order. If they are many, it is quicker to sort them by time
 first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
