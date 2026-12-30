@@ -9,6 +9,7 @@
 #include "restored_order.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
+#include "shared_subplan.h"
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
@@ -3510,6 +3511,22 @@ struct JoinSequence {
   bool matches = true;
 };
 
+// Whether no row can fail in what an input computes. That says nothing about data that cannot be read.
+bool CannotFail(const JoinChild& child) {
+  CheckStack();
+  const auto safe = [](const auto& expressions) {
+    return std::ranges::all_of(expressions, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+  };
+  for (const auto* stage = child.plan.get(); stage; stage = stage->upstream.get())
+    if (stage->aggregate || stage->single_row || stage->ExtendsRows() || !safe(stage->predicates) || !safe(stage->values)) return false;
+  const auto& input = *child.input;
+  if (const auto& join = input.join)
+    return !join->asof && (!join->filter || safe(join->filter->predicates)) && CannotFail(join->left) && CannotFail(join->right);
+  if (const auto& set = input.set_op) return CannotFail(set->left) && CannotFail(set->right);
+  // Nothing here tells what the rows of another part of the query took.
+  return !input.shared && !input.iterate && !input.channel;
+}
+
 class JoinState {
  public:
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -3890,8 +3907,7 @@ class JoinState {
     StateLock lock(mutex_, broken_);
     if (broken_) return InvokeResult::Waiting;
     if (ended_) return InvokeResult::Finished;
-    // Without a build row, only three kinds of joins have rows. For the others, nobody needs the rest of the other input.
-    if (!store_->received_rows() && plan_.type != JoinType::Left && plan_.type != JoinType::LeftAnti && plan_.type != JoinType::Full) {
+    if (!store_->received_rows() && EndsWithoutBuildRows()) {
       output.limit_reached = true;
       ended_ = true;
       lock.unlock();
@@ -4059,6 +4075,14 @@ class JoinState {
 
  private:
   friend class SpillableJoinState;
+  // Without a build row, only three kinds of joins have rows. For the others, nobody needs the rest of the other input. But the
+  // join reads it if a row can fail there. Otherwise it would depend on the threads whether the query fails.
+  bool EndsWithoutBuildRows() {
+    if (!ends_without_build_rows_)
+      ends_without_build_rows_ = plan_.type != JoinType::Left && plan_.type != JoinType::LeftAnti && plan_.type != JoinType::Full &&
+                                 CannotFail(plan_.left);
+    return *ends_without_build_rows_;
+  }
   // The probe scan drops every row without a match, so no row needs an index.
   void SettleInScan(std::atomic<bool>& built) {
     filter_only_ = true;
@@ -4489,6 +4513,7 @@ class JoinState {
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
+  std::optional<bool> ends_without_build_rows_;  // Set under mutex_ when it is first asked.
   std::atomic<bool> broken_{false};  // After an error, see StateLock.
   bool filter_non_throwing_ = false;
   bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand

@@ -263,6 +263,112 @@ SELECT count(*) AS n FROM e WHERE NOT EXISTS (SELECT 1 FROM range(1000000000000)
 n int64
 0
 
+# The same below a condition, in a UNION ALL and with a third table.
+query
+SELECT count(*) AS n FROM (SELECT i, i % 7 AS k FROM range(1000000000000) AS r(i) WHERE i > 5 AND i <> 8) x JOIN e ON e.a = x.i AND x.k < 3
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM (SELECT i FROM range(1000000000000) AS r(i) UNION ALL SELECT a FROM t) x JOIN e ON e.a < x.i
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) LEFT JOIN t ON t.a = r.i JOIN e ON e.a = r.i
+----
+n int64
+0
+
+# The condition of a join is for pairs of rows, and there is none.
+query
+SELECT count(*) AS n FROM range(1000000000000) AS r(i) JOIN e ON e.a < 5 // (99999 - r.i)
+----
+n int64
+0
+
+# If a row can fail on the other side, the join reads all of it. So the query fails in each run, and not in some of them.
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT count(*) FROM range(100000) AS r(i) JOIN e ON e.a = r.i WHERE 5 // (99999 - i) = 0
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.d) FROM (SELECT i, 5 // (99999 - i) AS d FROM range(100000) AS r(i)) x, e
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT count(*) FROM range(100000) AS r(i) WHERE 5 // (99999 - i) IN (SELECT a FROM e)
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.d) FROM (SELECT i, 5 // (99999 - i) AS d FROM range(100000) AS r(i)) x RIGHT JOIN e ON e.a = x.i
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.d) FROM (SELECT i, 5 // (99999 - i) AS d FROM range(100000) AS r(i)) x WHERE EXISTS (SELECT 1 FROM e)
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.n) FROM (SELECT i, CAST(CASE WHEN i = 99999 THEN 'x' ELSE '1' END AS INTEGER) AS n FROM range(100000) AS r(i)) x JOIN e ON e.a = x.i
+----
+a string cannot be converted to int32
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT count(*) FROM range(100000) AS r(i) JOIN e ON e.a = i * i * i * i
+----
+overflow
+
+# Also if it is further below.
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.d) FROM (SELECT a AS d FROM t UNION ALL SELECT 5 // (99999 - i) FROM range(100000) AS r(i)) x JOIN e ON e.a = x.d
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.d) FROM (SELECT i, 5 // (99999 - i) AS d FROM range(100000) AS r(i)) x LEFT JOIN t ON t.a = x.i JOIN e ON e.a = x.i
+----
+division by zero
+
+# DuckDB ends the join early.
+skipif duckdb
+statement error Invalid
+SELECT max(x.b) FROM (SELECT r.i, t.b FROM range(100000) AS r(i) LEFT JOIN t ON 5 // (99999 - r.i) = t.a) x JOIN e ON e.a = x.i
+----
+division by zero
+
+statement error Invalid
+WITH x AS (SELECT i, 5 // (99999 - i) AS d FROM range(100000) AS r(i))
+SELECT (SELECT max(d) FROM x JOIN e ON e.a = x.i) AS m, (SELECT min(d) FROM x JOIN e ON e.a = x.d) AS n
+----
+division by zero
+
 # But an outer join and an anti join keep the rows of the side that is not empty, so they read all of it.
 query
 SELECT count(*) AS n, count(e.a) AS found FROM range(100000) AS r(i) LEFT JOIN e ON e.a = r.i
