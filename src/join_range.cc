@@ -271,11 +271,10 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       if (!reading) return;
       const auto columns = Columns(values);
       ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, count});
-      VisitNulls(columns[0], count, [&](size_t i) { absent_[(begin + i) / 64] |= uint64_t{1} << ((begin + i) % 64), has_absent_ = true; });
-      if (terms_.end) {
-        ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, count});
-        VisitNulls(columns[1], count, [&](size_t i) { ends_[begin + i] = INT64_MIN; });
-      }
+      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, count});
+      // Without a begin or an end, a row fits nobody. No number can stand for that, since each can be a value.
+      for (const auto& column : columns)
+        VisitNulls(column, count, [&](size_t i) { absent_[(begin + i) / 64] |= uint64_t{1} << ((begin + i) % 64), has_absent_ = true; });
       begin += count;
       if (query.IsTerminal()) return off_.store(true, std::memory_order_relaxed);
     }

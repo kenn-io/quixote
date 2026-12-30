@@ -209,6 +209,85 @@ SELECT count(*) AS n FROM ends a JOIN ends b ON b.x < a.x
 n int64
 2780
 
+# Periods without an end, and somebody who asks with the smallest number of the type. A NULL is no number, also if it stands where the
+# smallest one would. The other ends ascend.
+statement ok
+CREATE TABLE since AS SELECT i, 1 AS k, 0::UBIGINT AS u, CASE WHEN i >= 100 THEN i::UBIGINT END AS u_end, -9223372036854775808 AS b, CASE WHEN i >= 100 THEN i END AS b_end,
+(-2147483648)::INTEGER AS n, CASE WHEN i >= 100 THEN i::INTEGER END AS n_end, '-Infinity'::DOUBLE AS d, CASE WHEN i >= 100 THEN i::DOUBLE END AS d_end FROM range(400) AS r(i)
+
+statement ok
+CREATE TABLE asks AS SELECT 1 AS k, 0::UBIGINT AS u, -9223372036854775808 AS b, (-2147483648)::INTEGER AS n, '-Infinity'::DOUBLE AS d FROM range(3000) AS r(i)
+
+query
+SELECT count(*) AS n, count(s.u_end) AS ends FROM asks a JOIN since s ON a.k = s.k AND s.u <= a.u AND s.u_end >= a.u
+----
+n int64  ends int64
+900000   900000
+
+query
+SELECT count(*) AS n, count(s.b_end) AS ends FROM asks a JOIN since s ON a.k = s.k AND s.b <= a.b AND s.b_end >= a.b
+----
+n int64  ends int64
+900000   900000
+
+query
+SELECT count(*) AS n, count(s.n_end) AS ends FROM asks a JOIN since s ON a.k = s.k AND s.n <= a.n AND s.n_end >= a.n
+----
+n int64  ends int64
+900000   900000
+
+query
+SELECT count(*) AS n, count(s.d_end) AS ends FROM asks a JOIN since s ON a.k = s.k AND s.d <= a.d AND s.d_end >= a.d
+----
+n int64  ends int64
+900000   900000
+
+query
+SELECT count(*) AS n, count(s.b_end) AS ends FROM asks a JOIN since s ON s.b <= a.b AND s.b_end >= a.b
+----
+n int64  ends int64
+900000   900000
+
+query
+SELECT count(*) AS n, count(s.i) AS found FROM asks a LEFT JOIN (SELECT * FROM since WHERE i < 100) s ON a.k = s.k AND s.u <= a.u AND s.u_end >= a.u
+----
+n int64  found int64
+3000     0
+
+# With the largest number of the type, at each end.
+statement ok
+CREATE TABLE until AS SELECT i, 1 AS k, CASE WHEN i % 4 <> 1 THEN 9223372036854775807 - i % 4 END AS b, CASE WHEN i % 3 <> 1 THEN 9223372036854775807 - i % 3 END AS e FROM range(240) AS r(i)
+
+statement ok
+CREATE TABLE last AS SELECT 1 AS k, 9223372036854775807 - i % 2 AS x FROM range(2000) AS r(i)
+
+query
+SELECT x, count(*) AS n FROM last a JOIN until u ON a.k = u.k AND u.b <= a.x AND u.e >= a.x GROUP BY x ORDER BY x
+----
+x int64              n int64
+9223372036854775806  40000
+9223372036854775807  60000
+
+query
+SELECT x, count(*) AS n FROM last a JOIN until u ON a.k = u.k AND u.b < a.x AND u.e >= a.x GROUP BY x ORDER BY x
+----
+x int64              n int64
+9223372036854775806  40000
+9223372036854775807  40000
+
+query
+SELECT x, count(*) AS n FROM last a JOIN until u ON a.k = u.k AND u.b >= a.x GROUP BY x ORDER BY x
+----
+x int64              n int64
+9223372036854775806  60000
+9223372036854775807  60000
+
+query
+SELECT x, count(*) AS n FROM last a JOIN until u ON a.k = u.k AND u.b <= a.x AND u.e > a.x GROUP BY x ORDER BY x
+----
+x int64              n int64
+9223372036854775806  40000
+
 # A bound that fails counts only for a row with a partner that no other condition drops.
 query
 SELECT count(*) AS n FROM ends a JOIN ends b ON a.i % 4 > 1 AND b.x BETWEEN a.x - 5 AND a.x

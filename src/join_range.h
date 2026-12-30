@@ -192,7 +192,7 @@ class RangeSearch {
   uint32_t* state_ = nullptr;   // Of the first row of a key: the tests so far, kWorking, kLongSort, or kPlaced + its first place.
   int64_t* keys_ = nullptr;     // of each build row
   int64_t* ends_ = nullptr;     // of each build row, if the terms have an `end`
-  uint64_t* absent_ = nullptr;  // a bit for each build row whose key is null
+  uint64_t* absent_ = nullptr;  // a bit for each build row whose key or end is null
   bool has_absent_ = false;
   uint32_t* rows_ = nullptr;    // the build rows in order
   int64_t* times_ = nullptr;    // their keys

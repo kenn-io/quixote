@@ -33,7 +33,7 @@ The nightly job runs each of them for some minutes, always with the same seed.
 ## Do they notice a fault?
 
 A random test that finds nothing proves nothing, unless it finds a fault that somebody has planted. **Whoever adds a script or a fast way to the engine
-plants one,** in a local build that is thrown away. These ten were tried on December 30, 2026, one at a time. Each was found within a minute, but the seventh,
+plants one,** in a local build that is thrown away. These eleven were tried on December 30, 2026, one at a time. Each was found within a minute, but the seventh,
 which needs one or two:
 
 | Planted in | Fault | Found by |
@@ -47,4 +47,5 @@ which needs one or two:
 | `src/grouping.cc`, `MergeDistinctRange` | The last counter of a range is left out when two threads merge theirs | `groupings.py`, with keys without gaps |
 | `src/radix_group.cc`, `FlushLocalGroupState` | The first group of each later piece is lost on the way to the partitions | `groupings.py`, with many groups |
 | `src/pair_filter.cc`, `SetRow` | A NULL counts as the number that lies in memory below it | `joins_with_a_range.py` |
+| `src/join_range.cc`, `Prepare` | A NULL at the end of a range counts as the smallest number of the type | `joins_with_a_range.py` |
 | `src/number_ops.cc`, `FloatLess` | NaN is not greater than all numbers | the same |
