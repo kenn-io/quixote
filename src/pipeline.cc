@@ -2182,7 +2182,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Hands on the next piece that is held back, if its turn has come and the consumer has nothing to do.
-  // While it has, its own context can still combine the piece with those that follow.
+  // While it has, its own context can still combine the piece with those that follow. A consumer that keeps
+  // all rows leaves batches in the channel until it is full, so they do not say that it has something to do.
+  // If the piece waited for them, both could wait for each other.
   bool PushHeld() {
     const auto turn = std::ranges::find_if(*held_, [&](const Held& held) {
       return !held.pieces.empty() && held.pieces.front().ordinal == ordered_.next();
@@ -2191,7 +2193,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto& piece = turn->pieces.front();
     if (piece.batch) {
       std::lock_guard output_lock(output_->mutex);
-      if (output_->failed || output_->batch) return false;
+      if (output_->failed || output_->Unread() || output_->Full()) return false;
       ProfileScope publish(output_->op);
       turn->rows -= piece.batch->num_rows();
       turn->bytes -= piece.bytes;
