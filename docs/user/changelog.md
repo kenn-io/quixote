@@ -35,7 +35,7 @@ quiet dual 64-core EPYC 7763.
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups** no longer change their method shortly before the end. To count ten million rows by user takes 24
-  instead of 49 ms with 16 threads (#1231). <!-- waits for #1231 -->
+  instead of 49 ms with 16 threads (#1231).
 - **Groupings with some ten thousand groups** use all threads to the end. The medians of 16,384 groups in 262,144 rows take 1.5
   instead of 5 ms with 8 threads, on a busy workstation (#1234). <!-- waits for #1234 -->
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
@@ -56,7 +56,7 @@ quiet dual 64-core EPYC 7763.
 
 ### What can disappoint { #disappoint-071 }
 
-- **ClickBench query 15 over a PyArrow table** takes 50 instead of 35 ms with 16 threads (#1233). <!-- waits for #1233; try again with #1231 -->
+- **ClickBench query 15 over a PyArrow table** takes 50 instead of 35 ms with 16 threads (#1233). <!-- waits for #1233; try again, because #1231 is in -->
 - **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
   plan all 22 queries takes 27 instead of 22 ms (#1216).
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
