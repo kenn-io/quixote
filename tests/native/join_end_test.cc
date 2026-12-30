@@ -4,6 +4,7 @@
 // query, and their release function can wait for what the query does next. So these always go last.
 #include "array_fixture.h"
 #include "check.h"
+#include "end_if_stuck.h"
 #include "join.h"
 #include "pipeline.h"
 #include "query.h"
@@ -354,6 +355,7 @@ void AddsUpAllStages() {
 }
 
 int main() {
+  const EndIfStuck watch(std::chrono::seconds(30));
   SaysWhatOnlyItHolds();
   AddsUpAllStages();
   NobodyGoesOnWithAHalfBuiltTable();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Sources and functions of the application can wait for as long as they like. Nothing else waits for them.
-// A test that fails here can also hang, until its time limit. The last name in the output is the one.
+// A test that fails here can also hang, until the watch ends it. The last name in the output is the one.
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -29,6 +29,7 @@
 #include "array_fixture.h"
 #include "c_producer.h"
 #include "controlled_source.h"
+#include "end_if_stuck.h"
 #include "executor.h"
 #include "failing_new.h"
 #include "memory.h"
@@ -1239,6 +1240,7 @@ void AnErrorIsToldFirst(bool throws) {
 }  // namespace
 
 int main(int count, char** names) {
+  const EndIfStuck watch(std::chrono::seconds(80));  // Four threads for twenty seconds.
   const std::vector<std::pair<std::string, void (*)()>> tests = {
       {"sessions", AWaitingSourceStopsNoOtherSession},
       {"itself", AQueryDoesNotStopItself},
