@@ -66,18 +66,18 @@ NULL          NULL         NULL                                0        5000
 query
 SELECT count(*) AS keys, sum(n)::BIGINT AS views, count(*) FILTER (WHERE low = high) AS single, max(n) AS most
 FROM (SELECT upper(k || 'x') || length(upper(k || 'x')) AS key, count(*) AS n, min(k) AS low, max(k) AS high
-      FROM (SELECT CAST(i // 5 AS VARCHAR) AS k FROM range(300000) AS r(i)) AS t GROUP BY 1) AS g
+      FROM (SELECT CAST(i // 5 AS VARCHAR) AS k FROM range(30000) AS r(i)) AS t GROUP BY 1) AS g
 ----
 keys int64  views int64  single int64  most int64
-60000       300000       60000         5
+6000        30000        6000          5
 
 query
 SELECT count(*) AS keys, sum(n)::BIGINT AS views, count(*) FILTER (WHERE low = high) AS single, max(n) AS most
 FROM (SELECT upper(k || 'x') || length(upper(k || 'x')) AS key, count(*) AS n, min(k) AS low, max(k) AS high
-      FROM (SELECT CAST(i * 7919 % 60000 AS VARCHAR) AS k FROM range(300000) AS r(i)) AS t GROUP BY 1) AS g
+      FROM (SELECT CAST(i * 7919 % 6000 AS VARCHAR) AS k FROM range(30000) AS r(i)) AS t GROUP BY 1) AS g
 ----
 keys int64  views int64  single int64  most int64
-60000       300000       60000         5
+6000        30000        6000          5
 
 # A part that cannot be computed fails the query, also behind a long run.
 statement error Invalid

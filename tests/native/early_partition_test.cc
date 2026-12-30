@@ -248,6 +248,26 @@ void ContextsKeepTablesThatPay() {
   CHECK(PartitionsFrom(2560, 1, 1024));
 }
 
+// A key that needs the same part several times. Partitions compute it once for the rows of a tile, and once more for the
+// first rows of its runs. Each group has to get all rows of its key. More rows come than the scan has said, so that keys in
+// runs of four make partitions too.
+void PartitionsKeepRepeatedPartsForTheirRows() {
+  for (const int64_t repeats : {1, 4}) {
+    // The groups, and then those that have rows of another key or not all of their own.
+    for (const std::string& wrong : {std::string(), " WHERE low <> high OR n <> " + std::to_string(repeats) + " OR key <> 'x' || low"}) {
+      PartitionedGroupingActivationGroups() = 64;
+      auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+      Session session(runtime, 384 << 20);
+      session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(repeats, 64))));
+      auto stream = session.Sql("SELECT * FROM (SELECT CASE WHEN lower('X' || k) <> '' THEN lower('X' || k) ELSE trim(lower('X' || k)) END AS key, "
+                                "count(*) AS n, min(k) AS low, max(k) AS high FROM t GROUP BY 1) AS g" + wrong).Stream({.max_contexts = 2, .profile = true});
+      CHECK(order->TakeAll(stream) == (wrong.empty() ? uint64_t(RepeatedKeys::kRows / repeats) : 0));
+      PartitionedGroupingActivationGroups() = 0;
+      CHECK(MadePartitions(stream.profile()));
+    }
+  }
+}
+
 // Like a file with a filter: each context gets slices of which an eighth passes, without the rows between, and after each
 // it skips as many rows. A context finds 125,000 groups that the other does not, which is below the limit of 131,072.
 struct PackedScan : ScanPlan {
@@ -385,6 +405,7 @@ int main() try {
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   ContextsKeepTablesThatPay();
+  PartitionsKeepRepeatedPartsForTheirRows();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();
