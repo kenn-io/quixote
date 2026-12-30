@@ -676,7 +676,19 @@ BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
   if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
 }
 
-void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) { return Take(bytes, alignment, false); }
+
+void* BudgetResource::TryAllocate(std::size_t bytes, std::size_t alignment) {
+  try {
+    return Take(bytes, alignment, true);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  } catch (const EngineError&) {  // The query is over.
+    return nullptr;
+  }
+}
+
+void* BudgetResource::Take(std::size_t bytes, std::size_t alignment, bool optional) {
   CheckAlignment(alignment);
   for (;;) {
     allocating_.fetch_add(1, std::memory_order_seq_cst);
@@ -690,7 +702,8 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
     std::atomic<uint32_t>& count;
     ~Leave() { count.fetch_sub(1, std::memory_order_seq_cst); }
   } leave{allocating_};
-  const auto working = state_->Reserve(bytes);
+  const auto working = state_->Reserve(bytes, optional);
+  if (!working) return nullptr;
   live_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   try {
     return AllocateClaimed(*state_->ledger, *working, *upstream_, bytes, alignment, true);
