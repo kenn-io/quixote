@@ -10,7 +10,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-28T18:30:00Z" }
 We time Quixote and other engines on the 22 queries of TPC-H and the 43 queries of ClickBench. All of them read the same Parquet files from
 memory, and we check every answer. The charts show warm sessions, where each query has run once before.
 
-All times of Quixote on this page are those of 0.6.0. Over the V1 files, 0.7.0 takes [only a little less time](changelog.md#faster-070).
+The charts have Quixote 0.7.0 on the server and on the mini-PC. The first runs on the server are still those of 0.6.0, and so are all times
+of our laptop, which was not free for new measurements.
+The changelog says [how much faster 0.7.0 is](changelog.md#faster-070).
+
+<!-- benchmarks: not_ready -->Not here yet, because their results are not complete: AMD EPYC 7763 with 32, 16 and 8 threads.<!-- /benchmarks -->
 
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-dark.svg#only-dark)
@@ -19,13 +23,13 @@ V1 and V2 files hold the same rows. V2 uses the newer encodings of Parquet. Most
 
 ## TPC-H
 
-Quixote SQL has the lowest total on all three machines, with every number of threads we measured. On the laptop the gap is much smaller.
+Quixote SQL has the lowest total on all three machines. On the laptop, with 0.6.0, the gap is much smaller.
 
-![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-light.svg#only-light)
-![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-dark.svg#only-dark)
+![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines](assets/tpch-next-fastest-light.svg#only-light)
+![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines](assets/tpch-next-fastest-dark.svg#only-dark)
 
-With 64 threads on the server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long as Quixote SQL on V1 files and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache quixote-sql-open -->2.43<!-- /benchmarks --> times on V2 files. The development
-build of DuckDB 2.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->1.72<!-- /benchmarks --> and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->1.97<!-- /benchmarks --> times as long. These are not audited TPC-H results.
+With 64 threads on the server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->2.04<!-- /benchmarks --> times as long as Quixote SQL on V1 files and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache quixote-sql-open -->2.47<!-- /benchmarks --> times on V2 files. The development
+build of DuckDB 2.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->1.82<!-- /benchmarks --> and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->2.02<!-- /benchmarks --> times as long. These are not audited TPC-H results.
 
 All tables: [server](benchmarks-details.md#tpc-h-sf-100-on-a-server), [mini-PC](benchmarks-details.md#tpc-h-on-a-mini-pc),
 [laptop](benchmarks-details.md#tpc-h-on-a-laptop).
@@ -37,10 +41,11 @@ Here it is close, and ClickHouse wins on some machines.
 ![ClickBench: how much less time the faster one of Quixote and ClickHouse takes, on three machines](assets/clickbench-by-machine-light.svg#only-light)
 ![ClickBench: how much less time the faster one of Quixote and ClickHouse takes, on three machines](assets/clickbench-by-machine-dark.svg#only-dark)
 
-ClickHouse is ahead on the server with 8 and 16 threads, and on the laptop. If each query runs in a new process, the two are about even on the
-server. DuckDB and DataFusion take longer than both on every machine.
+ClickHouse is ahead on the laptop, where we measured Quixote 0.6.0. On the server with 8 and 16 threads it was ahead of 0.6.0 as well, and we do not have
+those times for 0.7.0 yet. If each query runs in a new process, Quixote 0.6.0 and ClickHouse are
+about even on the server. DuckDB and DataFusion take longer than both on every machine.
 
-Even where Quixote has the lower total, on the server with 64 threads, ClickHouse is the fastest engine at <!-- benchmarks: wins clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->10<!-- /benchmarks --> of the 43 queries on V1 files. [Which ones](benchmarks-details.md#clickbench-on-a-server).
+Even where Quixote has the lower total, on the server with 64 threads, ClickHouse is the fastest engine at <!-- benchmarks: wins clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->11<!-- /benchmarks --> of the 43 queries on V1 files. [Which ones](benchmarks-details.md#clickbench-on-a-server).
 
 These are not the official ClickBench files, so do not compare times with the public table.
 
@@ -49,10 +54,10 @@ All tables: [server](benchmarks-details.md#clickbench-on-a-server), [mini-PC](be
 
 ## What else to know
 
-- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
+- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL 0.6.0 on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
 - **Settings.** Engines run with their defaults. We change one only if the whole suite gets faster. No engine may reuse a result.
   [All settings](benchmarks-details.md#settings).
-- **Builds.** The laptop runs our package. The server and the mini-PC run a build of our own, within 3% of the package on the server.
+- **Builds.** Every time of 0.7.0 comes from our package on PyPI.
 - **Help us.** If you know a better setting for an engine, please [open an issue](https://github.com/kenn-io/quixote/issues).
 
 <!-- Keep the heading "Corrections" in every later version: the README of 0.6.0 on PyPI links to it, and that text cannot change any more. -->
@@ -64,8 +69,8 @@ gave 30.15 s for DuckDB 2.0.1. Our script made DuckDB plan every query twice. We
 DuckDB's cache for footers, and did not say so. A reader's advice in
 [#357](https://github.com/kenn-io/quixote/issues/357) led us to both, and we [withdrew the numbers](https://github.com/kenn-io/quixote/pull/404).
 
-With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.20 s<!-- /benchmarks --> with its default
-settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> with the cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.65 s<!-- /benchmarks --> on the V2 files. We now compare our script with [each engine's own client](benchmarks-details.md#settings) before we publish a time.
+With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.33 s<!-- /benchmarks --> with its default
+settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.69 s<!-- /benchmarks --> with the cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.55 s<!-- /benchmarks --> on the V2 files. We now compare our script with [each engine's own client](benchmarks-details.md#settings) before we publish a time.
 
 ## Run it yourself
 
