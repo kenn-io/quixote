@@ -245,9 +245,28 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
     if (below.given == 4) *taken = {};
   };
   CHECK(below.Run() >= kRowBytes);
+  // Somebody takes the memory for the order after the last batch. Then all rows go to disk after all.
+  Driver late{.disk = disk};
+  late.before_step = [&, taken = std::make_shared<MutableBuffer>(), steps = 0](QueryBudget& budget) mutable {
+    if (late.given < kBatches) return;
+    if (!steps++) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), Driver::Room(budget) - (60 << 10));
+    if (steps == 30) *taken = {};
+  };
+  CHECK(late.Run() >= kRowBytes);
   // Once any stage has written, a sort makes do with a third.
   Driver after{.disk = disk, .before_step = [](QueryBudget& budget) { budget.state()->on_disk = true; }};
   CHECK(after.Run() >= kRowBytes);
+  // If others have more than that, each batch makes a run. When many sorts merge at the same time, each has room for two runs
+  // only, and writes its rows more often.
+  const auto written = [&](uint64_t sorts) {
+    Driver merges{.disk = disk};
+    merges.before_step = [sorts, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+      if (!taken->size()) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), 360 << 10);
+      budget.state()->sorts_on_disk = sorts;
+    };
+    return merges.Run();
+  };
+  CHECK(written(64) > written(1) * 3 / 2);
 }
 
 // Rows that are longer than a block of a run go to disk one by one, each with its place in the input.
