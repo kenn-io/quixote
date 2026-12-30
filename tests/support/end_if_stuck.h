@@ -22,13 +22,14 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#include <system_error>
 #elif defined(__APPLE__)
 #include <ctime>
 #include <mach/mach.h>
 #include <pthread.h>
 #endif
 
+#include "native_thread_id.h"
 #include "stack_guard.h"
 
 struct ThreadState {
@@ -45,7 +46,7 @@ inline std::optional<std::vector<ThreadState>> OtherThreads() {
   std::error_code error;
   for (std::filesystem::directory_iterator task("/proc/self/task", error), end; !error && task != end; task.increment(error)) {
     ThreadState thread{std::strtoull(task->path().filename().c_str(), nullptr, 10), 0, false};
-    if (thread.id == static_cast<uint64_t>(gettid())) continue;
+    if (thread.id == quixote::detail::NativeThreadID()) continue;
     std::ifstream status(task->path() / "status");  // Empty if the thread has ended meanwhile.
     for (std::string line; std::getline(status, line);) {
       if (line.starts_with("State:")) thread.wants = line.find_first_of("RD", 6) != line.npos && line.find_first_of("RD", 6) < line.find('(');
@@ -121,7 +122,7 @@ class EndIfStuck {
     std::abort();
   }
 
-  void Watch(const Limits& limits, const std::function<void(const std::string&)>& then) {
+  void Watch([[maybe_unused]] const Limits& limits, [[maybe_unused]] const std::function<void(const std::string&)>& then) {
 #if defined(__linux__) || defined(__APPLE__)
     QuietLooks quiet;
     std::unique_lock lock(mutex_);
