@@ -118,6 +118,8 @@ class Reader:
         for (head, *lines) in declared:
             if head[0] in ("let", "parameter"):
                 self.values[head[1]] = head[head.index("=") + 1:] if "=" in head else []
+            elif head[0] == "function":
+                continue  # No role comes from a value that one calculates.
             elif head[0] == "input":
                 self.shapes[head[1]] = [self.input(head[1], lines)]
             else:

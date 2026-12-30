@@ -1,0 +1,10 @@
+function vwap(p, s) = sum(p * s) / sum(s)
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym
+  fair = vwap(sym, size)

@@ -176,7 +176,13 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     assert session.check_sancho(PROGRAM, tables=tables) == []
     # Columns count characters, and not bytes.
     assert session.check_sancho('input trades\n  sym : text\n\ntable result: each group of trades by sym\n  above = max("é" + 1.0)\n') == [
-        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`"}]
+        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`",
+         "uses": []}]
+    inside = "function f(x) = x + 1\nfunction g(x) = 2 * f(x)\n\ninput t\n  sym : text\n\ntable r: each row of t\n  v = g(sym)\n"
+    mistake, = session.check_sancho(inside)
+    assert (mistake["line"], mistake["column"]) == (1, 19)
+    assert mistake["uses"] == [{"function": "f", "line": 2, "column": 21, "end_line": 2, "end_column": 22},
+                               {"function": "g", "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
     mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
     assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})

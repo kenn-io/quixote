@@ -18,7 +18,32 @@ namespace quixote::sancho {
 // Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
 struct Place {
   std::size_t line = 1, column = 1, length = 0;
+  // A function of the program is written out where it is used. This says at which use, as its number among the Uses, or 0.
+  std::uint32_t use = 0;
 };
+
+// A use of a function. If it stands in the body of another one, its place has the use of that. Number 0 is none.
+struct Use {
+  std::string function;
+  Place place;
+};
+using Uses = std::vector<Use>;
+
+// While this lives, messages of this thread about a place find its uses here.
+class UsesScope {
+ public:
+  explicit UsesScope(const Uses& uses);
+  ~UsesScope();
+  UsesScope(const UsesScope&) = delete;
+  UsesScope& operator=(const UsesScope&) = delete;
+
+ private:
+  const Uses* const previous_;
+};
+// Where the function is used that `use` belongs to, and so on, from the inside to a table.
+std::vector<SanchoMistake::Use> UsesOf(const Uses& uses, std::uint32_t use);
+// For a message, such as "\n    in `vwap`, used in line 6, column 11". Nothing for no uses.
+std::string InFunctions(const std::vector<SanchoMistake::Use>& uses);
 
 // What Refuse() throws.
 class Mistake final : public EngineError {
@@ -69,6 +94,8 @@ struct Node {
     Instant,     // `text` is the number of nanoseconds since 1970.
     TimeOfDay,   // `text` is the number of nanoseconds since midnight.
     Name,        // `text`
+    Constant,    // `text` is a value for the whole program, also where a column has the same name.
+    Parameter,   // `text`, only in the body of a function
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
     Arithmetic,  // `text` is the operator between parts[0] and parts[1].
@@ -188,5 +215,6 @@ struct Program {
   std::vector<Table> tables;
 };
 
-Program Parse(std::string_view text);
+// `uses` gets the uses of functions.
+Program Parse(std::string_view text, Uses& uses);
 }  // namespace quixote::sancho
