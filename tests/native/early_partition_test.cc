@@ -204,6 +204,7 @@ struct RepeatedKeys : ScanPlan {
   struct Options {
     int64_t repeats = 1;
     int64_t (*dropped)(int64_t slice) = [](int64_t) { return int64_t{0}; };  // How many slices the filter drops before this one.
+    bool unread = false;         // Whether statistics tell the scan so, and it does not read them.
     uint64_t other_context = 0;  // How many rows the second context drops before the first one begins.
     uint64_t hidden = 0;         // How many more rows of each slice the scan hides, as if they were deleted.
     uint64_t claimed_rows = 0;   // If not all of those.
@@ -234,7 +235,8 @@ struct RepeatedKeys : ScanPlan {
       if (!ended) return {ScanStatus::Yield, {}, 0, 0};
       if (first == kRows) return {ScanStatus::Finished, {}, 0, 0};
       if (const auto slices = plan.options.dropped(first / kSliceRows); slices && !std::exchange(dropped, true))
-        return {ScanStatus::Skipped, {}, uint32_t(slices * kSliceRows), uint64_t(first)};
+        return {.status = ScanStatus::Skipped, .columns = {}, .rows = uint64_t(slices * kSliceRows), .ordinal = uint64_t(first),
+                .unread = plan.options.unread};
       dropped = false;
       const auto groups = kRows / plan.options.repeats;
       std::vector<Cell> keys;
@@ -300,6 +302,12 @@ void FilteredRowsDoNotCountAsRowsToCome() {
   CHECK(PartitionsFrom(1536, eighth) && !PartitionsFrom(2560, eighth));
   // One slice of 32 passes at first, and few seem to come. But then all of the last 56 do, which are most of the rows.
   CHECK(PartitionsFrom(400, {.dropped = [](int64_t slice) { return int64_t{slice < 8 ? 31 : 0}; }}));
+}
+
+// Before the first row the scan leaves out 63 times as many by their statistics. That does not mean that few of the others pass.
+void UnreadRowsDoNotTellWhatPasses() {
+  const RepeatedKeys::Options most{.dropped = [](int64_t slice) { return int64_t{slice ? 0 : 63 * 64}; }, .unread = true};
+  CHECK(PartitionsFrom(1536, most) && !PartitionsFrom(2560, most));
 }
 
 // The scan does not count deleted rows among those that it has, so they are not a part of the input that is read.
@@ -488,6 +496,7 @@ int main() try {
   QueriesPartitionWhenItPays();
   ContextsKeepTablesThatPay();
   FilteredRowsDoNotCountAsRowsToCome();
+  UnreadRowsDoNotTellWhatPasses();
   DeletedRowsAreNotRead();
   RowsOfAContextThatOnlySkipsAreRead();
   TheLatestRowsTellWhatWillCome();

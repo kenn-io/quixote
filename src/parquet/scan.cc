@@ -2581,6 +2581,13 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
   else context.key_backoff = 1;
 }
 
+// Of rows that statistics rule out.
+ScanResult LeaveOut(uint64_t rows, uint64_t ordinal) {
+  ScanResult result{ScanStatus::Skipped, {}, rows, ordinal};
+  result.unread = true;
+  return result;
+}
+
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
   if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0};
@@ -2709,7 +2716,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (excluded || (!summarizes_ && !MayMatch(layout, group, selected_, predicates_))) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      return LeaveOut(static_cast<uint64_t>(group.rows), group.ordinal);
     }
     if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
       if (auto* op = ProfileScope::Current()) {
@@ -2718,14 +2725,14 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         ProfileSlot::Add(op->op.runtime_filter_rows_in, rows);
         ProfileSlot::Add(op->op.runtime_filter_rows_pruned, rows);
       }
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
+      return LeaveOut(static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin);
     }
     context.row = context.begin;
     if (hidden_) context.hidden_at = hidden_->From(group.ordinal + context.begin);
     context.hidden_until = 0;
     if ((hidden_ && NextVisible(context) == context.end) || ((cutoff_ || text_cutoff_) && Excluded(context))) {
       if (auto* op = ProfileScope::Current(); op && !context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
+      return LeaveOut(static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin);
     }
     // Each active context holds at most one partition descriptor. Pruned groups
     // and metadata-only projections need no page reads.
@@ -3014,7 +3021,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     const auto count = page_rows(eager, std::min<uint64_t>(row - context.row, std::max(max_rows, work.unseen_rows)));
     for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
     context.row += count;
-    return {ScanStatus::Skipped, {}, count, group.ordinal + context.row - count};
+    return LeaveOut(count, group.ordinal + context.row - count);
   };
   if ((cutoff_ || text_cutoff_) && !context.filter_rows && !context.key_rows && Excluded(context)) return skip_to(context.end);
   uint64_t range_rows = context.end - context.row;
@@ -3025,7 +3032,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (context.interval == ranges.size()) {
       const auto begin = context.row;
       context.row = context.end;
-      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - begin), group.ordinal + begin};
+      return LeaveOut(static_cast<uint64_t>(context.end - begin), group.ordinal + begin);
     }
     const auto [start, end] = ranges[context.interval];
     if (context.row < start) return pass(start);

@@ -63,6 +63,9 @@ struct ScanResult {
   // How many of `rows` the scan hides from the query. EstimatedRows leaves them out, and so do a profile and
   // whoever compares with the estimate. Only counted if the work asks for it.
   uint64_t hidden = 0;
+  // Of a Skipped slice: nobody has read it, because statistics show that no row passes. A scan passes over many such rows at
+  // once, and they do not tell how many of the others pass.
+  bool unread = false;
 };
 struct ScanOutput {
   std::span<const Column> columns;

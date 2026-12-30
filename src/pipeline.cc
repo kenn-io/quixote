@@ -1030,16 +1030,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
   // what the filter leaves over needs this number: a scan can hand on what passed without the rows between. Rows that the
   // scan hides do not belong to the input, and input_rows_ does not count them either. See ScanWork::count_hidden.
-  void CountInput(std::size_t index, uint64_t rows) {
+  void CountInput(std::size_t index, uint64_t rows, bool unread = false) {
     if (distinct_) distinct_->CountInput(index, rows);
     if (census_) groups_[index].read_rows += rows;
-    if (!groups_.empty()) groups_[index].scanned_rows += rows;
+    if (!groups_.empty()) (unread ? groups_[index].unread_rows : groups_[index].scanned_rows) += rows;
   }
 
   // Adds the rows that this context has read since the last call to the progress. `passed` of them are left to group. Call
   // it with the lock.
   void AddProgress(std::size_t index, uint64_t passed) {
-    if (!groups_.empty() && !radix_) progress_.Add(std::exchange(groups_[index].scanned_rows, 0), passed, input_rows_);
+    if (groups_.empty() || radix_) return;
+    auto& context = groups_[index];
+    progress_.Add(std::exchange(context.scanned_rows, 0), passed, input_rows_, std::exchange(context.unread_rows, 0));
   }
 
   // From so many groups in a context on, the grouping makes partitions.
@@ -1400,7 +1402,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
+        CountInput(index, next.rows - next.hidden, next.unread);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();

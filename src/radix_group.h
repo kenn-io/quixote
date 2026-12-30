@@ -142,18 +142,22 @@ class GroupCensus {
 // file and all of the rest.
 class InputProgress {
  public:
-  void Add(uint64_t read, uint64_t passed, uint64_t input_rows) {
+  // The scan has left out `unread` more rows by their statistics. They do not come any more, but say nothing about the share
+  // of the others that passes: it can leave out most of a file before the first row is read.
+  void Add(uint64_t read, uint64_t passed, uint64_t input_rows, uint64_t unread = 0) {
+    unread_ += unread;
     now_.read += read;
     now_.passed += passed;
-    if (now_.read - newer_.read >= input_rows / 16) older_ = std::exchange(newer_, now_);
+    if (now_.read - newer_.read >= (input_rows - std::min(input_rows, unread_)) / 16) older_ = std::exchange(newer_, now_);
   }
-  uint64_t read() const { return now_.read; }
+  // With those that were left out.
+  uint64_t read() const { return now_.read + unread_; }
   uint64_t passed() const { return now_.passed; }
   // How many rows will pass of those that are left.
   double ToCome(uint64_t input_rows) const {
-    const auto read = now_.read - older_.read;
-    if (!read || now_.read >= input_rows) return 0;
-    return double(input_rows - now_.read) * std::min(1.0, double(now_.passed - older_.passed) / double(read));
+    const auto latest = now_.read - older_.read;
+    if (!latest || read() >= input_rows) return 0;
+    return double(input_rows - read()) * std::min(1.0, double(now_.passed - older_.passed) / double(latest));
   }
   // The GroupCensus has found many groups now. It ends after some rows, and tables that paid until then can cease to pay if
   // more rows pass the filter than before. So the question comes again if more will come than now. Without a filter ever
@@ -163,6 +167,7 @@ class InputProgress {
 
  private:
   struct Rows { uint64_t read = 0, passed = 0; } older_, newer_, now_;
+  uint64_t unread_ = 0;
   std::optional<double> noted_;
 };
 
