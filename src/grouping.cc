@@ -2400,7 +2400,7 @@ uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t roo
   uint64_t sum = 0, most = 0;
   for (const auto* state : states) sum += state->size(), most = std::max<uint64_t>(most, state->size());
   // There is room for twice as many keys as should come.
-  const auto wanted = std::min<uint64_t>(1 << 17, room / (2 * sizeof(uint64_t)));
+  const auto wanted = std::min<uint64_t>(1 << 18, room / (2 * sizeof(uint64_t)));
   if (wanted < 1024) return sum;
   std::pmr::vector<uint64_t> sample(resource);
   try {
