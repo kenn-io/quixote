@@ -141,7 +141,9 @@ struct Input {
 
 Input MakeInput(Random& random, bool damage) {
   Input input;
-  const size_t batches = 1 + random.Below(25), rows = random.OneIn(4) ? 20'000 : 1 + random.Below(2000);
+  // Several threads share a batch of a table from 32,768 rows on.
+  const bool large = random.OneIn(5);
+  const size_t batches = 1 + random.Below(large ? 3 : 25), rows = large ? 30'000 + random.Below(50'000) : 1 + random.Below(2000);
   const size_t damaged_batch = damage ? random.Below(batches) : batches;
   auto words = MakeWords(random, false);
   for (size_t b = 0; b < batches; ++b) {

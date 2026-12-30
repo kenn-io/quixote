@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: MIT
-"""Grouping Arrow streams whose batches can use different numbers for the same text."""
+"""Grouping Arrow streams and tables whose batches can use different numbers for the same text."""
+from array import array
+
 import pyarrow as pa
 import pytest
 import quixote as qe
 from runtime_factory import make_runtime
+
+
+@pytest.fixture(params=["table", "stream"])
+def brought(request):
+    """Brings the rows along as a table, which all threads read in parts, or as a stream."""
+    return (lambda table: table) if request.param == "table" else (lambda table: table.to_reader())
 
 
 @pytest.mark.parametrize("kind", [pa.string(), pa.large_string(), pa.binary(), pa.large_binary()])
@@ -27,7 +35,7 @@ def test_group_keys_are_values_across_batches(kind, index):
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_only_a_key_can_stay_encoded():
+def test_only_a_key_can_stay_encoded(brought):
     values = pa.array(["ONE", "two", "ONE", None])
     codes = pa.array([0, 1, 2, 3, None], pa.int32())
     table = pa.table({"k": pa.DictionaryArray.from_arrays(codes, values), "other": pa.array(["x"] * 5).dictionary_encode()})
@@ -37,11 +45,11 @@ def test_only_a_key_can_stay_encoded():
             "SELECT k, other, count(*) AS n FROM t WHERE lower(k) IN ('one', 'two') GROUP BY k, other",
             "SELECT k, other, count(*) AS n FROM t GROUP BY k, lower(k), other HAVING k IS NOT NULL",
         ):
-            result = session.sql(query + " ORDER BY k", tables={"t": table.to_reader()}).to_arrow()
+            result = session.sql(query + " ORDER BY k", tables={"t": brought(table)}).to_arrow()
             assert result.to_pydict() == {"k": ["ONE", "two"], "other": ["x", "x"], "n": [2, 1]}
 
 
-def test_filters_on_a_dictionary_key():
+def test_filters_on_a_dictionary_key(brought):
     entries = pa.array(["", "z", "", None, "a", "z"])
     codes = pa.array([0, 1, 2, 3, 4, 5, None, 5], pa.int32())
     table = pa.table({"k": pa.DictionaryArray.from_arrays(codes, entries), "v": range(len(codes))})
@@ -54,50 +62,50 @@ def test_filters_on_a_dictionary_key():
             ("k IS NULL", [(None, 9)]),
         ]:
             query = f"SELECT k, sum(v) AS total FROM t WHERE {predicate} GROUP BY k ORDER BY k"
-            out = session.sql(query, tables={"t": table.to_reader()}).to_arrow()
+            out = session.sql(query, tables={"t": brought(table)}).to_arrow()
             assert out.to_pylist() == [{"k": k, "total": total} for k, total in values]
 
 
-def test_invalid_entry_is_checked_even_when_the_rows_are_filtered():
+def test_invalid_entry_is_checked_even_when_the_rows_are_filtered(brought):
     bad = pa.DictionaryArray.from_arrays(pa.array([0, 3], pa.int32()), pa.array(["a"]), safe=False)
     table = pa.table({"k": bad, "keep": [True, False]})
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(ValueError, match="dictionary index out of range"):
-            session.sql("SELECT k, count(*) FROM t WHERE keep GROUP BY k", tables={"t": table.to_reader()}).collect()
+            session.sql("SELECT k, count(*) FROM t WHERE keep GROUP BY k", tables={"t": brought(table)}).collect()
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_uint32_direct_indices_and_bounds():
+def test_uint32_direct_indices_and_bounds(brought):
     ok = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0], pa.uint32()), pa.array(["a", "b"]))
     bad = pa.DictionaryArray.from_arrays(pa.array([0, 2], pa.uint32()), pa.array(["a", "b"]), safe=False)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         out = session.sql("SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY k",
-                          tables={"t": pa.table({"k": ok}).to_reader()}).to_arrow()
+                          tables={"t": brought(pa.table({"k": ok}))}).to_arrow()
         assert out.to_pydict() == {"k": ["a", "b"], "n": [2, 1]}
         with pytest.raises(ValueError, match="dictionary index out of range"):
             session.sql("SELECT k, count(*) FROM t GROUP BY k",
-                        tables={"t": pa.table({"k": bad}).to_reader()}).collect()
+                        tables={"t": brought(pa.table({"k": bad}))}).collect()
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_distinct_and_count_distinct_with_dictionary_key():
+def test_distinct_and_count_distinct_with_dictionary_key(brought):
     values = pa.array(["x", "y", "x", None])
     codes = pa.array([0, 1, 2, 3, None, 0, 1], pa.int32())
     table = pa.table({"k": pa.DictionaryArray.from_arrays(codes, values), "v": [10, 20, 10, 30, 40, 11, 20]})
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         distinct_k = session.sql("SELECT DISTINCT k FROM t WHERE k IS NOT NULL ORDER BY k",
-                                 tables={"t": table.to_reader()}).to_arrow()
+                                 tables={"t": brought(table)}).to_arrow()
         assert distinct_k.to_pydict() == {"k": ["x", "y"]}
         count_distinct_k = session.sql("SELECT count(DISTINCT k) AS n FROM t",
-                                       tables={"t": table.to_reader()}).to_arrow()
+                                       tables={"t": brought(table)}).to_arrow()
         assert count_distinct_k.to_pydict() == {"n": [2]}
         grouped = session.sql("SELECT k, count(DISTINCT v) AS dv, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST",
-                              tables={"t": table.to_reader()}).to_arrow()
+                              tables={"t": brought(table)}).to_arrow()
         assert grouped.to_pydict() == {"k": ["x", "y", None], "dv": [2, 1, 2], "n": [3, 2, 2]}
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_distinct_values_beside_other_aggregates():
+def test_distinct_values_beside_other_aggregates(brought):
     keys = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, 1, None, 0], pa.int32()), pa.array(["p", "q"]))
     counted = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 3, 0, None], pa.int32()), pa.array(["x", "y", "x", None]))
     table = pa.table({"k": keys, "d": counted, "v": [1, 2, 3, 4, 5, 6]})
@@ -110,7 +118,7 @@ def test_distinct_values_beside_other_aggregates():
             ("SELECT k, count(DISTINCT d) AS a, sum(v) AS b FROM t GROUP BY k ORDER BY k NULLS LAST",
              [{"k": "p", "a": 1, "b": 10}, {"k": "q", "a": 1, "b": 6}, {"k": None, "a": 1, "b": 5}]),
         ]:
-            assert session.sql(query, tables={"t": table.to_reader()}).to_arrow().to_pylist() == rows, query
+            assert session.sql(query, tables={"t": brought(table)}).to_arrow().to_pylist() == rows, query
     assert runtime.stats()["working_live_bytes"] == 0
 
 
@@ -143,17 +151,46 @@ def test_dictionary_nullability_matches_plain_import():
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_repeated_wide_string_avoids_offset_overflow():
+def test_repeated_wide_string_avoids_offset_overflow(brought):
     # Expanding 65,536 copies of a 32 KiB string into flat 32-bit offsets would overflow 2 GiB.
     wide = "x" * 32768
     codes = pa.array([0] * 65536, pa.int32())
     table = pa.table({"k": pa.DictionaryArray.from_arrays(codes, pa.array([wide]))})
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        grouped = session.sql("SELECT k, count(*) AS n FROM t GROUP BY k", tables={"t": table.to_reader()}).to_arrow()
+        grouped = session.sql("SELECT k, count(*) AS n FROM t GROUP BY k", tables={"t": brought(table)}).to_arrow()
         assert grouped.to_pydict() == {"k": [wide], "n": [65536]}
         filtered = session.sql("SELECT count(DISTINCT k) AS n FROM t WHERE k <> ''",
-                               tables={"t": table.to_reader()}).to_arrow()
+                               tables={"t": brought(table)}).to_arrow()
         assert filtered.to_pydict() == {"n": [1]}
-        beside_another = session.sql("SELECT count(DISTINCT k) AS d, count(*) AS n FROM t", tables={"t": table.to_reader()}).to_arrow()
+        beside_another = session.sql("SELECT count(DISTINCT k) AS d, count(*) AS n FROM t", tables={"t": brought(table)}).to_arrow()
         assert beside_another.to_pydict() == {"d": [1], "n": [65536]}
     assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_damage_that_no_row_of_the_answer_needs():
+    # The guide says that a table is checked where a query reads it. An entry that no row names is not read either.
+    values = pa.array(["a", "bb", "ccc", "d"])
+    broken = pa.Array.from_buffers(pa.string(), 4, [None, pa.py_buffer(array("i", [0, 1, 900, 6, 7])), values.buffers()[2]])
+    unused = pa.DictionaryArray.from_arrays(pa.array([0, 3, 0], pa.int32()), broken, safe=False)
+    beyond = pa.DictionaryArray.from_arrays(pa.array([0, 9, 1], pa.int32()), values, safe=False)
+    table = pa.table({"k": pa.chunked_array([unused, beyond]), "part": [0, 0, 0, 1, 1, 1]})
+    query = "SELECT k, count(*) AS n FROM t WHERE part = {} GROUP BY k ORDER BY k"
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        # Threads take chunks of a few rows together, but read each by itself.
+        assert session.sql(query.format(0), tables={"t": table}).to_arrow().to_pydict() == {"k": ["a", "d"], "n": [2, 1]}
+        with pytest.raises(ValueError, match="dictionary index out of range"):
+            session.sql(query.format(1), tables={"t": table}).collect()
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_a_condition_on_the_texts_of_a_key(brought):
+    keys = pa.chunked_array([pa.array(["red", "green", None, "red"]).dictionary_encode(), pa.array(["grey", "red"]).dictionary_encode()])
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        for condition, rows in [
+            ("k LIKE 'gr%'", {"k": ["green", "grey"], "n": [1, 1]}),
+            ("length(k) = 3 AND k <> 'x'", {"k": ["red"], "n": [3]}),
+            ("k = 'red' OR k = 'grey'", {"k": ["grey", "red"], "n": [1, 3]}),
+        ]:
+            table = pa.table({"k": keys})
+            result = session.sql(f"SELECT k, count(*) AS n FROM t WHERE {condition} GROUP BY k ORDER BY k", tables={"t": brought(table)})
+            assert result.to_arrow().to_pydict() == rows, condition
