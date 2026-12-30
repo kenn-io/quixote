@@ -272,7 +272,8 @@ void ASortLeavesWaitingRowsAlone() {
   const auto result = rows.session.Sql("SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u ORDER BY n DESC, u LIMIT 10")
                           .Collect({.memory_limit = 26 << 20, .max_contexts = 2, .profile = true});
   CHECK(result.num_rows() == 10 && NumericPartitionHooks().numeric_activations > 0 && !rows.runtime->stats().total_spilled_bytes);
-  for (const auto& span : result.profile()->spans) CHECK(span.name != "Sort.SpillRun");
+  const auto profile = result.profile();
+  for (const auto& span : profile->spans) CHECK(span.name != "Sort.SpillRun");
 }
 
 // The same where the first rows promise too much.
