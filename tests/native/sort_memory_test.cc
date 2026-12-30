@@ -81,7 +81,8 @@ class Queries {
 };
 
 // In KiB: a limit that is enough with the disk, one that is enough without it, and one at which a sort with a third of the
-// memory writes to disk.
+// memory writes to disk. Up to 2441 that goes by the number of rows. Above, it goes by the memory they take, and that is less
+// with a library that lets vectors grow by half.
 struct Case { std::string sql; uint64_t least, fits, thirds; };
 
 // The columns are computed, so they count against the limit. Those of a table do not, only the index for its rows does.
@@ -91,7 +92,7 @@ const std::vector<Case> cases{
     {"SELECT k, x, i, y FROM t ORDER BY k, x", 200, 900, 2300},
     {"SELECT k, x, i FROM one ORDER BY k, x", 200, 900, 2300},  // in one batch, which is longer than some runs
     // Few values for each key, which the sort numbers.
-    {"SELECT y, k, i FROM (SELECT y + 0 AS y, k % 5 AS k, i + 0 AS i FROM t) AS a ORDER BY k, y", 200, 1500, 3400},
+    {"SELECT y, k, i FROM (SELECT y + 0 AS y, k % 5 AS k, i + 0 AS i FROM t) AS a ORDER BY k, y", 200, 1500, 2400},
     {"SELECT i, row_number() OVER (PARTITION BY k ORDER BY x) AS n FROM " + made + " AS a", 250, 1500, 2200},
     // The window keeps all rows, while the sort before it still has them.
     {"SELECT i, x, max(x) OVER () AS m, lag(k) OVER (ORDER BY x, i) AS n FROM " + made + " AS a", 200, 1500, 2200},
