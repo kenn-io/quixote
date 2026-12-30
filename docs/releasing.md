@@ -15,9 +15,8 @@ changelog](user/changelog.md) from the changes merged since the last release as
 part of preparing it. In the same change, name the new release and its Python
 versions in `README.md`, `docs/user/index.md` and `docs/user/installation.md`,
 and remove the note there that the release cannot do all that the guide
-describes. Put the note back with the first feature after the release. See [the
-roadmap](roadmap.md) for remaining work and [development](development.md) for
-toolchain and qualification commands.
+describes. Put the note back with the first feature after the release. See
+[development](development.md) for toolchain and qualification commands.
 
 ## Candidate identity
 
@@ -118,7 +117,7 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    receipt need a new producer run. Do not generate receipts from downloaded
    SDKs.
 
-6. **Finish remaining roadmap gates.** Complete the roadmap's final native,
+6. **Finish the remaining gates.** Complete the native,
    sanitizer, installed SDK, cancellation, write-cleanup, retained-output, and
    exact-Q6 gates on Linux and Apple, using the bounded CTest runner for
    sanitizer suites. Review changed engine paths against their performance
