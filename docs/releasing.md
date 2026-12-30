@@ -188,7 +188,7 @@ of it. In this order no link is ever dead:
 | 4 | Try exactly the files that would be uploaded. The run takes about 40 minutes and then waits. | `publish_check.sh RUN COMMIT VERSION` |
 | 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** | |
 | 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
-| 7 | Put the website of the same commit live. | |
+| 7 | Put the website of the same commit live, as described below. | |
 | 8 | Check the tag, PyPI and the website, then publish the release on GitHub at that tag. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
 
 `RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
@@ -202,6 +202,24 @@ After that commit, only documents and the version may change, and `github_releas
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
 - **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
   then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.
+
+### Put the website live
+
+The website does not go live by itself. It needs somebody with access to its Vercel project.
+
+1. Build it in a clean worktree of the tagged commit, because its pages name the version. The site is then in `build/docs/site`.
+
+   ```sh
+   uv sync --frozen --only-group docs --no-install-project
+   uv run --no-sync zensical build --strict
+   uv run --no-sync python scripts/release/check_site.py build/docs/site
+   ```
+
+2. Deploy that folder as a preview, and look at it: the version on the front page, the changelog, the charts of the benchmarks, and a
+   page of Sancho.
+3. Note the address of the deployment that is live now. Then `vercel promote <address of the preview>` makes live exactly what you looked at.
+4. Load the front page and `/changelog/` from another machine. New pages can answer 404 for the first seconds. The way back is
+   `vercel promote` with the address that you noted.
 
 ## PyPI Trusted Publishing
 
