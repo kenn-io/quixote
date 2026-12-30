@@ -813,6 +813,14 @@ also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.
+
+A join stops reading in the same way. If an inner join finds no rows on the side that
+it keeps in memory, usually the smaller one, it does not read the other table to its
+end. An error in the rest of that table is then not raised, such as the division by zero
+in `FROM orders o JOIN customers c ON c.id = o.customer WHERE c.name = 'nobody' AND
+100 // o.parts > 3`. With several threads, some rows of `orders` can already be computed
+by then, and their errors still count.
+
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file

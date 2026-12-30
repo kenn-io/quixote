@@ -250,3 +250,40 @@ SELECT count(*) AS n FROM range(1000000000000) AS r(i) WHERE i IN (SELECT a FROM
 ----
 n int64
 0
+
+query
+SELECT count(*) AS n FROM e LEFT JOIN range(1000000000000) AS r(i) ON e.a = r.i
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM e WHERE NOT EXISTS (SELECT 1 FROM range(1000000000000) AS r(i) WHERE r.i = e.a)
+----
+n int64
+0
+
+# But an outer join and an anti join keep the rows of the side that is not empty, so they read all of it.
+query
+SELECT count(*) AS n, count(e.a) AS found FROM range(100000) AS r(i) LEFT JOIN e ON e.a = r.i
+----
+n int64  found int64
+100000   0
+
+query
+SELECT count(*) AS n FROM range(100000) AS r(i) LEFT JOIN e ON e.a < r.i
+----
+n int64
+100000
+
+query
+SELECT count(*) AS n FROM range(100000) AS r(i) WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.a = r.i)
+----
+n int64
+100000
+
+query
+SELECT count(*) AS n FROM range(100000) AS r(i) WHERE i NOT IN (SELECT a FROM e)
+----
+n int64
+100000
