@@ -36,7 +36,8 @@ Each change was measured against the code right before it, mostly on workstation
 - **Groupings that have to go to disk** no longer take up to twice as long because of a few MiB less. To count 4 million different numbers with
   4 threads and 28 MiB takes 0.68 instead of 1.17 seconds (#1291).
 - **Joins with a range,** such as `q.sym = t.sym AND q.ts <= t.ts AND q.ts > t.ts - INTERVAL '5' SECOND`, look the range up. A million rows with
-  a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286).
+  a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286). Lookups over a range of time in Sancho do not gain from
+  this yet ([which ones are slow](sancho/reference.md#many-rows)).
 - **`window_join` with left rows in any order.** 2,000 rows with windows over half of a million others take 12 ms instead of 2.7 seconds with one
   thread (#1288).
 - **An inner join with an empty side** ends at once if nothing in it can fail: 0.6 instead of 28 ms for `u.id < m.id` over a Parquet file with 4 million
