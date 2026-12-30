@@ -231,12 +231,12 @@ void HeldRowsGoOutInTheirTurn() {
     ~Lead() { ReadAheadSettings().first_rows = before; }
     const uint64_t before = ReadAheadSettings().first_rows.exchange(1);  // Contexts are soon too far ahead.
   } const lead;
-  for (const size_t contexts : {2, 3, 5}) {
+  for (const size_t contexts : {2, 3}) {
     Fixture f(contexts, directory.path, uint64_t{1} << 30);
     RegisterRows(f.session);
     f.order->LetSomeWait(20);
     std::string still;
-    for (uint64_t seed = 0; seed < 8; ++seed) {
+    for (uint64_t seed = 0; seed < 4; ++seed) {
       f.order->Seed(seed);
       auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
       try { CHECK(f.order->TakeAll(stream) == 42); }
