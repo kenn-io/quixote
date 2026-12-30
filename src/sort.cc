@@ -751,8 +751,8 @@ class SortState {
         return OrderStep(query);
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
-        // Others can have taken memory since the sort looked.
-        if (external_ && !heap_ && !external_->flush) {
+        // Others can have taken memory since the sort looked. Without rows there is nothing to write.
+        if (external_ && !heap_ && !external_->flush && cut_.rows) {
           ForgetOrder();
           BeginRun();
         } else if (!RetryWithHeap()) {

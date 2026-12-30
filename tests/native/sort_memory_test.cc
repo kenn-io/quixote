@@ -137,22 +137,24 @@ struct Driver {
   int64_t long_texts = 0;    // Then a batch has two rows with texts of this many bytes.
   int64_t caller_texts = 0;  // Then the texts belong to the caller. Two of them, next to each other in the output, have this many bytes.
   uint64_t limit = 1 << 20;
+  int64_t batches = kBatches;
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
   int64_t given = 0, got = 0;  // batches in, rows out
   uint64_t most_held = 0;      // what the stage said that it holds
+  bool failed = false;         // whether the memory was not enough for a sort without rows
 
   uint64_t Run() {
     const auto third = long_texts || caller_texts ? Type::Utf8 : Type::Int64;
     const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
-    const int64_t rows = long_texts ? 2 : kBatchRows, all = kBatches * rows;
+    const int64_t rows = long_texts ? 2 : kBatchRows, all = batches * rows;
     const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : 50); };  // Two long rows of a batch are equal.
     const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
     Session session(runtime, limit);
     const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
     channel->ordered_output = ordered;
-    std::vector<int64_t> order(kBatches);
+    std::vector<int64_t> order(batches);
     std::iota(order.begin(), order.end(), 0);
     if (!ordered) std::ranges::shuffle(order, random);
     const auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
@@ -178,11 +180,11 @@ struct Driver {
       else numbers([](int64_t i) { return i * 3; });
       return MakeSinkBatch(budget, schema, rows, columns);
     };
-    RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
       const auto& budget = query.budget();
       before_step(*budget);
       if (!channel->batch && !channel->finished && Room(*budget) > uint64_t(32 << 10) + 4 * long_texts) {
-        if (given == kBatches) channel->finished = true;
+        if (given == batches) channel->finished = true;
         else {
           const auto first = order[given++] * rows;
           channel->PushBatch(batch(budget, first), first);
@@ -200,7 +202,13 @@ struct Driver {
         }
       }
       return result == InvokeResult::Finished ? result : InvokeResult::Ready;
-    })->Wait();
+    });
+    try {
+      query->Wait();
+    } catch (const EngineError& error) {
+      if (all || error.code() != ErrorCode::ResourceLimit) throw;
+      failed = true;
+    }
     CHECK(got == all);
     invoke = nullptr;
     before_step = {};  // With all that it holds.
@@ -276,6 +284,15 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
     return merges.Run();
   };
   CHECK(written(64) > written(1) * 3 / 2);
+}
+
+// Without rows there is nothing to write that would give memory back.
+void NoRowsAndNoMemory(const std::filesystem::path& disk) {
+  Driver sort{.disk = disk, .batches = 0};
+  sort.before_step = [taken = std::make_shared<MutableBuffer>(), steps = 0](QueryBudget& budget) mutable {
+    if (steps++ == 1) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), Driver::Room(budget) / 64 * 64);
+  };
+  CHECK(!sort.Run() && sort.failed);
 }
 
 // Texts of the caller take memory only in the output, and from disk twice: as read and as a copy.
@@ -357,6 +374,7 @@ int main(int argc, char** argv) {
   }
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
+  RUN(NoRowsAndNoMemory(disk.path));
   RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
   RUN(ATableOfTheRows(queries, disk.path));
