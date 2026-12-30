@@ -134,6 +134,200 @@ id int32  x float64
 2         0.0
 2         0.5
 
+# The condition reads a constant, which is the same for all rows of the subquery.
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, 'u' AS origin FROM u WHERE u.a < t.a) l WHERE l.origin = 'v' ORDER BY t.id, l.a
+----
+id int32  a int32
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, 'u' AS origin FROM u WHERE u.a < t.a) l WHERE l.origin = 'u' AND l.a > 2 ORDER BY t.id, l.a
+----
+id int32  a int32
+2         3
+2         4
+2         4
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, NULL AS origin FROM u WHERE u.a < t.a) l WHERE l.origin = 'v' OR l.a = 1 ORDER BY t.id, l.a
+----
+id int32  a int32
+1         1
+2         1
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, CAST(NULL AS VARCHAR) AS origin FROM u WHERE u.a < t.a) l WHERE coalesce(l.origin, 'none') = 'none' AND l.a > 1 ORDER BY t.id, l.a
+----
+id int32  a int32
+1         2
+2         2
+2         3
+2         4
+2         4
+
+query
+SELECT t.id, l.a FROM t LEFT JOIN LATERAL (SELECT u.a, 'u' AS origin FROM u WHERE u.a < t.a) l ON l.origin = 'v' ORDER BY t.id, l.a
+----
+id int32  a int32
+1         NULL
+2         NULL
+3         NULL
+
+query
+SELECT t.id, l.a FROM t LEFT JOIN LATERAL (SELECT u.a, 'u' AS origin FROM u WHERE u.a < t.a) l ON true WHERE l.origin IS NULL ORDER BY t.id, l.a
+----
+id int32  a int32
+3         NULL
+
+# It tells from which part of a set operation a row comes, or has a value in one part only.
+query
+SELECT t.id, l.origin, l.a FROM t, LATERAL (SELECT 'low' AS origin, u.a FROM u WHERE u.a < t.a UNION ALL SELECT 'high', u.a FROM u WHERE u.a > t.a) l WHERE l.origin = 'high' ORDER BY t.id, l.a
+----
+id int32  origin utf8  a int32
+1         high         4
+1         high         4
+
+query
+SELECT t.id, l.k, l.a FROM t, LATERAL (SELECT u.b AS k, u.a FROM u WHERE u.a < t.a UNION ALL SELECT 2, u.a FROM u WHERE u.a > t.a) l WHERE l.k = 2 ORDER BY t.id, l.a
+----
+id int32  k int64  a int32
+1         2        2
+1         2        4
+1         2        4
+2         2        2
+2         2        3
+2         2        4
+
+query
+SELECT t.id, l.day, l.a FROM t, LATERAL (SELECT NULL AS day, u.a FROM u WHERE u.a < t.a UNION ALL SELECT DATE '2026-01-02', u.a FROM u WHERE u.a > t.a UNION ALL SELECT NULL, 0) l WHERE l.day IS NULL AND l.a < 2 OR l.day > '2026-01-01' ORDER BY t.id, l.a
+----
+id int32  day date32  a int64
+1         NULL        0
+1         NULL        1
+1         2026-01-02  4
+1         2026-01-02  4
+2         NULL        0
+2         NULL        1
+3         NULL        0
+
+query
+SELECT t.id, l.origin, l.b FROM t, LATERAL (SELECT 1 AS origin, u.b FROM u WHERE u.a < t.a UNION SELECT 2, u.b FROM u WHERE u.a < t.a EXCEPT SELECT 1, 2) l WHERE l.origin < 2 ORDER BY t.id, l.b NULLS LAST
+----
+id int32  origin int64  b int64
+1         1             1
+2         1             1
+2         1             NULL
+
+query
+SELECT t.id, l.origin FROM t, LATERAL (SELECT 'whole' AS origin, 7 AS k FROM u WHERE u.a < t.a UNION ALL SELECT 'half', 6.5 FROM u WHERE u.a > t.a) l WHERE l.k // 2 = 3.5 AND l.origin = 'whole' ORDER BY t.id
+----
+id int32  origin utf8
+1         whole
+1         whole
+2         whole
+2         whole
+2         whole
+2         whole
+2         whole
+
+# GROUP BY ALL without a column to group by gives a row for no rows, too. If the condition removed these rows, that row would appear.
+query
+SELECT t.id, l.n FROM t, LATERAL (SELECT 'u' AS origin, count(*) AS n FROM u WHERE u.a < t.a GROUP BY ALL) l WHERE l.origin = 'v' ORDER BY t.id
+----
+id int32  n int64
+
+query
+SELECT t.id, l.b, l.n FROM t, LATERAL (SELECT 'u' AS origin, u.b, count(*) AS n FROM u WHERE u.a < t.a GROUP BY ALL) l WHERE l.origin = 'u' AND l.b = 2 ORDER BY t.id
+----
+id int32  b int32  n int64
+1         2        1
+2         2        3
+
+query
+SELECT t.id, l.n FROM t, LATERAL (SELECT 'u' AS origin, count(*) AS n FROM u WHERE u.a < t.a) l WHERE l.origin <> 'u' ORDER BY t.id
+----
+id int32  n int64
+
+# With LIMIT, all rows of the subquery count.
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT u.a, 'u' AS origin FROM u WHERE u.a < t.a ORDER BY u.a DESC LIMIT 1) l WHERE l.origin = 'u' ORDER BY t.id
+----
+id int32  a int32
+1         2
+2         4
+
+# A calculation. 6 // (u.a - 3) fails for a row of u, but for none that is less than t.a.
+query
+SELECT t.id, l.a, l.size FROM t, LATERAL (SELECT u.a, CASE WHEN u.a > 2 THEN 'big' ELSE 'small' END AS size FROM u WHERE u.a < t.a) l WHERE l.size = 'big' ORDER BY t.id, l.a
+----
+id int32  a int32  size utf8
+2         3        big
+2         4        big
+2         4        big
+
+# DuckDB computes it for all rows of u.
+skipif duckdb
+query
+SELECT t.id, l.a, l.q FROM (SELECT * FROM t WHERE id = 1) t, LATERAL (SELECT u.a, 6 // (u.a - 3) AS q FROM u WHERE u.a < t.a) l WHERE l.q < -3 ORDER BY t.id, l.a
+----
+id int32  a int32  q int64
+1         2        -6
+
+query
+SELECT t.id, l.a FROM t, LATERAL (SELECT DISTINCT u.a % 2 AS a FROM u WHERE u.a < t.a) l WHERE l.a = 0 ORDER BY t.id
+----
+id int32  a int64
+1         0
+2         0
+
+query
+SELECT t.id, l.x + 0 AS x FROM t, LATERAL (SELECT DISTINCT CASE WHEN u.a > 0 THEN u.x END AS x FROM u WHERE u.a <= t.a) l WHERE l.x = 0 ORDER BY t.id
+----
+id int32  x float64
+1         0.0
+2         0.0
+
+# In the subquery, b is a column of u for the second output, and not the output before it.
+query
+SELECT t.id, l.b, l.c FROM t, LATERAL (SELECT u.a AS b, b AS c, u.b AS d FROM u WHERE u.a < t.a) l WHERE l.c = 1 ORDER BY t.id, l.b
+----
+id int32  b int32  c int32
+1         1        1
+2         1        1
+
+query
+SELECT t.id, l.p, l.q FROM t, LATERAL (SELECT u.a + 0.5 AS p, p AS q FROM u WHERE u.a < t.a) l WHERE l.q = 1.5 ORDER BY t.id
+----
+id int32  p decimal128(12, 1)  q decimal128(12, 1)
+1         1.5                  1.5
+2         1.5                  1.5
+
+# id is no column of u, so it is the output before it, and not t.id.
+query
+SELECT t.id, l.id AS a, l.c FROM t, LATERAL (SELECT u.a AS id, id AS c FROM u WHERE u.a < t.a) l WHERE l.c = 1 ORDER BY t.id
+----
+id int32  a int32  c int32
+1         1        1
+2         1        1
+
+# A column of the outer row that the subquery passes on. In the second query, t.id is a field of the struct t, and only id is the outer column.
+query
+SELECT t.id, l.a, l.k FROM t, LATERAL (SELECT u.a, t.b AS k FROM u WHERE u.a < t.a) l WHERE l.k = 2 ORDER BY t.id, l.a
+----
+id int32  a int32  k int32
+2         1        2
+2         2        2
+2         3        2
+2         4        2
+2         4        2
+
+query
+SELECT t.id, l.k, l.a FROM t, LATERAL (SELECT id AS k, s.a FROM (SELECT u.a, struct_pack(id := 9) AS t FROM u) s WHERE s.a < 3) l WHERE l.k = 2 ORDER BY l.a
+----
+id int32  k int32  a int32
+2         2        1
+2         2        2
+
 # Names. The column b of the subquery is u.a, a without a table is the one of the subquery, and s is a table of its own.
 query
 SELECT t.id, l.b FROM t, LATERAL (SELECT u.a AS b, u.b AS a2 FROM u WHERE u.a < t.a) l WHERE l.b = 2 ORDER BY t.id
