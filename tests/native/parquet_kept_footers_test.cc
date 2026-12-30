@@ -126,8 +126,9 @@ void ReadsFootersOnce(size_t count) {
 
 // The last file changes between two statements.
 void SeesNewFiles(size_t count) {
-  enum Change { Rewritten, Replaced, Shorter, Deleted };
-  for (const auto change : {Rewritten, Replaced, Shorter, Deleted}) {
+  // With `OldTime`, the new file has the size and the time of writing of the old one, as after `touch -r`.
+  enum Change { Rewritten, RewrittenOldTime, Replaced, ReplacedOldTime, Shorter, Deleted };
+  for (const auto change : {Rewritten, RewrittenOldTime, Replaced, ReplacedOldTime, Shorter, Deleted}) {
     Fixture f;
     const auto paths = Files(f, count);
     for (const auto& path : paths) f.Write(path, 5000);
@@ -137,15 +138,17 @@ void SeesNewFiles(size_t count) {
     const auto& last = paths.back();
     const auto other = f.Path("other");
     f.Write(other, 1000, change == Shorter ? 100 : 300);
-    if (change == Rewritten || change == Shorter) {
-      CHECK((fs::file_size(other) == fs::file_size(last)) == (change == Rewritten));
+    const auto time = fs::last_write_time(last);
+    CHECK((fs::file_size(other) == fs::file_size(last)) == (change != Shorter));
+    if (change == Rewritten || change == RewrittenOldTime || change == Shorter) {
       std::ifstream in(other, std::ios::binary);
       const std::string bytes{std::istreambuf_iterator<char>(in), {}};
       // Clocks of files go in steps. Write until this one has moved.
-      const auto time = fs::last_write_time(last);
       do std::ofstream(last, std::ios::binary | std::ios::trunc) << bytes;
       while (fs::last_write_time(last) == time);
-    } else if (change == Replaced) {
+      if (change == RewrittenOldTime) fs::last_write_time(last, time);
+    } else if (change == Replaced || change == ReplacedOldTime) {
+      if (change == ReplacedOldTime) fs::last_write_time(other, time);
       fs::rename(other, last);
     } else {
       fs::remove(last);
@@ -244,6 +247,23 @@ void FollowsTheWorkingDirectory(size_t count) {
 }
 
 #if !defined(_WIN32)
+// No file changes, but the last path leads to another one, of the same size and time.
+void FollowsALinkThatChanges(size_t count) {
+  Fixture f;
+  auto paths = Files(f, count);
+  for (const auto& path : paths) f.Write(path, 5000);
+  const auto other = f.Path("other"), link = f.Path("link");
+  f.Write(other, 1000);
+  fs::last_write_time(other, fs::last_write_time(paths.back()));
+  fs::create_symlink(paths.back(), link);
+  paths.back() = link;
+  RegisterParquet(*f.session, "t", paths);
+  CHECK(f.Below(2000) == 0 && f.kept() > 0);
+  fs::remove(link);
+  fs::create_symlink(other, link);
+  CHECK(f.Below(2000) == 300 && f.Below(2000) == 300);
+}
+
 // The files are the same, but not where they were.
 void FollowsAFolderThatMoves(size_t count) {
   Fixture f;
@@ -392,6 +412,7 @@ int main() {
     LeavesNewFilesAlone(count);
     FollowsTheWorkingDirectory(count);
 #if !defined(_WIN32)
+    FollowsALinkThatChanges(count);
     FollowsAFolderThatMoves(count);
 #endif
   }
