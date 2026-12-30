@@ -35,12 +35,14 @@ quiet dual 64-core EPYC 7763.
   numbers in steps of 7,919 took 9.1 GB with 16 threads, and now takes 0.14 GB and 57 instead of 171 ms. A `DISTINCT` of such numbers in
   random order can still take 1 GB with 32 threads (#1226).
 - **Groupings with about a million groups** no longer change their method shortly before the end. To count ten million rows by user takes 24
-  instead of 49 ms with 16 threads (#1231).
+  instead of 49 ms with 16 threads (#1231). After a filter it can be half of the time as well, if few rows pass and those with the same key
+  lie close together. To count the rows of one region by address, out of 20 million, takes 7.5 instead of 14.2 ms with 32 threads, on a
+  busy workstation (#1236). <!-- waits for #1236 -->
 - **Groupings with some ten thousand groups** use all threads to the end. The medians of 16,384 groups in 262,144 rows take 1.5
   instead of 5 ms with 8 threads, on a busy workstation (#1234). <!-- waits for #1234 -->
 - **Groupings by long texts with 192 threads** get back what 0.7.0 had cost them, which was 5 and 12 % for two queries of ClickBench (#1219).
 - **A `LATERAL` subquery that reads nothing of the tables before it** is now joined like any other subquery. With 4,000 rows in both tables
-  and 4 threads, `WHERE v.s = 'a'` on such a subquery takes 0.3 instead of 154 ms, on a workstation (#1229). <!-- waits for #1229 -->
+  and 4 threads, `WHERE v.s = 'a'` on such a subquery takes 0.3 instead of 154 ms, on a workstation (#1229).
 - **Sancho calculates with times much faster.** `count(where a - 5 min > t)` over 10 million rows takes 51 instead of 310 ms with one thread.
   A lookup of the last 5 minutes for each of 10,000 rows, in 10,000 others, takes 0.5 instead of 1.6 seconds with 4 threads, on a
   machine that also did other work (#1230).
@@ -61,6 +63,8 @@ quiet dual 64-core EPYC 7763.
 - **TPC-H Q18 over tables in memory** takes 2 to 5 % longer. The gaps in its order numbers mislead the new estimate. To
   plan all 22 queries takes 27 instead of 22 ms (#1216).
 - **ClickBench query 15 with 192 threads** takes 7 % longer than with 0.7.0. It is still 10 % faster than before 0.7.0 (#1219).
+- **A grouping after a filter that first drops most rows and later none** takes 9 to 12 % longer. With 100 million rows and 64 threads it
+  also takes 716 instead of 388 MB (#1236). <!-- waits for #1236 -->
 - **Some large groupings need more memory at their peak,** because their threads wait less for each other: ClickBench query 15 with 64
   threads 1,346 instead of 1,216 MB (#1215). A `GROUP BY` over a stream of unknown length can also
   need more: 919 instead of 378 MB in the one such case that we found, and less time (#1226).
