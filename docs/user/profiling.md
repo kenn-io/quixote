@@ -38,6 +38,8 @@ others for each operator.
   physical reads and bytes.
 - `FilterAggregate` measures a fused predicate and partial sum. Its output row
   count is the number of rows that passed the predicate.
+- A table with 0 rows was not read, because a `LIMIT` had enough rows or the other
+  side of a join had none. Its row groups do not count as skipped.
 - Trace storage grows within the query memory budget. The timeline retains up to
   65,536 phase spans and may retain fewer under memory pressure.
   `spans_dropped` counts the rest, while operator counters continue throughout.

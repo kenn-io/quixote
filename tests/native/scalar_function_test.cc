@@ -184,6 +184,9 @@ const std::vector<Accepted> kAccepted{
     {"SELECT a.s, b.id FROM (SELECT id, @(x) AS s FROM t) a FULL JOIN t b ON a.id = b.g AND a.s > 1 WHERE a.id > 1", kEveryX},
     {"SELECT @(x) FROM t UNION ALL SELECT @(x) FROM t WHERE id = 1", {{}, -5, -5, -2, 0, 3, 3}},
     {"SELECT @(CAST(2 AS BIGINT)) FROM t WHERE id < 3", {2, 2}},
+    // The part of a LATERAL subquery that reads nothing of the other row runs once, also if a condition above asks for the result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT b.x AS s FROM t b WHERE b.id < a.id UNION ALL SELECT @(CAST(-1 AS BIGINT)) FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
     {"SELECT @(CAST(-7 AS BIGINT))", {-7}},
     // Inside expressions, aggregates and window functions.
     {"SELECT id, @(x) + 1 > 3 OR id = 1 FROM t", kEveryX},
@@ -1242,6 +1245,9 @@ const std::vector<Refused> kRefused{
     {"SELECT (SELECT max(b.id + @(a.x)) FROM t b) FROM t a", "correlated"},
     {"SELECT id FROM t a WHERE id IN (SELECT @(b.x) FROM t b WHERE b.g = a.g)", "correlated"},
     {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(b.x) AS s FROM t b WHERE b.id = a.id) l", "correlated"},
+    // Also if the call reads no column, and a condition above asks for its result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l WHERE l.s = 1", "correlated"},
+    {"SELECT a.id, l.s FROM t a LEFT JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l ON l.s = 2", "correlated"},
     // Clauses of such a subquery that Quixote checks but never evaluates.
     {"SELECT id FROM t a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM t b WHERE b.id = a.id)", "correlated"},
     {"SELECT (SELECT b.x AS s FROM t b WHERE b.id = a.id ORDER BY @(s)) FROM t a", "correlated"},

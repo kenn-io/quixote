@@ -10,6 +10,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
@@ -583,6 +584,16 @@ void TestLastWords() {
     std::abort();
   }, nothing, SIGABRT);
   Expect(crash == "\nThese tests had not ended:\n  a.test:0\n  folder/b.test:0\n  c.test:120\n", "three running tests", {0, crash, ""});
+
+  // Another thread that writes all the time does not get between the names.
+  const auto noise = InProcess([] {
+    const sqltest::Running a("a.test"), b("folder/b.test");
+    std::atomic<bool> writes = false;
+    std::thread([&] { while (write(STDOUT_FILENO, ".", 1) == 1) writes = true; }).detach();
+    while (!writes) std::this_thread::yield();
+    std::abort();
+  }, nothing, SIGABRT);
+  Expect(Contains(noise, "\nThese tests had not ended:\n  a.test:0\n  folder/b.test:0\n"), "the names in one piece", {0, noise.substr(noise.size() - std::min<std::size_t>(noise.size(), 500)), ""});
 
   // Two files that would run for hours, and one that ends.
   const std::string slow = "query\nSELECT 1 AS x\n----\nx int64\n1\n\nquery\nSELECT count(*) AS n FROM range(1000000000000) AS r(i) WHERE i % 7 = 3\n----\nn int64\n1\n";

@@ -1046,7 +1046,8 @@ void JoinsTellTheSourceTheirKeys() {
       const auto expected = run(memory, sql);
       if (run(host, sql) != expected) fail(sql, "other rows");
       if (const auto got = opens ? seen : "-"; got != told) fail(sql, "expected '" + std::string(told) + "', got '" + got + "'");
-      if (run(silent, sql) != expected || opens != 1) fail(sql, "other rows without leave");
+      // Without a row on the other side, the join can end before the source has to open.
+      if (run(silent, sql) != expected || opens > 1 || (!opens && !expected.empty())) fail(sql, "other rows without leave");
       // Then the source hears of the query's own filter alone.
       if (seen.find(":2..") != std::string::npos || seen.find("..8") != std::string::npos || seen.find("..11") != std::string::npos)
         fail(sql, "told without leave: " + seen);

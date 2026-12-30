@@ -179,8 +179,13 @@ class ReuseScope {
  public:
   ReuseScope(KernelScratch& scratch, const RepeatedParts::Reads* reads, uint64_t begin, uint64_t count,
              const Selection& selection, bool narrow_decimals = false)
-      : scratch_(scratch), results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
+      : scratch_(scratch), reads_(reads), results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
     if (results_) results_->Begin(*reads, {begin, count, selection, narrow_decimals});
+  }
+  // From here on, the expressions are evaluated for these rows instead, as after a search for runs that has read
+  // the keys. What was kept before is gone.
+  void MoveTo(uint64_t begin, uint64_t count, const Selection& selection) {
+    if (results_) results_->Begin(*reads_, {begin, count, selection, false});
   }
   ~ReuseScope() {
     if (!results_) return;
@@ -199,6 +204,7 @@ class ReuseScope {
 
  private:
   KernelScratch& scratch_;
+  const RepeatedParts::Reads* const reads_;
   KeptResults* const results_;
 };
 }  // namespace quixote::detail
