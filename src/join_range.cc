@@ -31,6 +31,7 @@ struct Comparison {
   bool upper;  // whether `probe` is an upper bound of `build`
   bool inclusive;
   size_t term;
+  unsigned half;  // of a BETWEEN: 1 for its lower bound and 2 for the upper one
 };
 
 // The values as integers in the same order, also as neighbors if no value lies between them. A NaN is greater than all numbers.
@@ -95,11 +96,11 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     VisitColumnRefs(e, [&](size_t column) { (column < left ? sides.first : sides.second) = true; });
     return sides;
   };
-  const auto compare = [&](const Term& less, const Term& greater, bool inclusive) {
+  const auto compare = [&](const Term& less, const Term& greater, bool inclusive, unsigned half = 1) {
     if (!HaveOneOrder(less->type, greater->type)) return;
     const auto a = reads(*less), b = reads(*greater);
-    if (a.second && !a.first && !b.second) comparisons.push_back({less, greater, true, inclusive, terms.size()});
-    else if (b.second && !b.first && !a.second) comparisons.push_back({greater, less, false, inclusive, terms.size()});
+    if (a.second && !a.first && !b.second) comparisons.push_back({less, greater, true, inclusive, terms.size(), half});
+    else if (b.second && !b.first && !a.second) comparisons.push_back({greater, less, false, inclusive, terms.size(), half});
   };
   const auto split = [&](const auto& self, const Term& e) -> void {
     CheckStack();
@@ -111,7 +112,7 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     if (e->op == Op::Less || e->op == Op::LessEqual) compare(e->left, e->right, e->op == Op::LessEqual);
     if (e->op == Op::Between && !e->value) {  // not SYMMETRIC
       compare(e->right, e->left, true);
-      compare(e->left, e->otherwise, true);
+      compare(e->left, e->otherwise, true, 2);
     }
     terms.push_back(e);
   };
@@ -133,21 +134,27 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   RangeTerms out;
   out.key = key->build;
   std::vector<bool> open(terms.size(), true);
-  std::vector<size_t> settled(terms.size()), found(terms.size());
+  std::vector<unsigned> used(terms.size());  // which halves
   for (const auto& c : comparisons) {
-    ++found[c.term];
     if (!BoundExprEqual(c.build, out.key)) continue;
     (c.upper ? out.upper : out.lower).push_back({c.probe, c.inclusive});
-    ++settled[c.term];
+    used[c.term] |= c.half;
   }
   if (end) {
     out.end = end->build;
     out.reach = Bound{end->probe, end->inclusive};
     out.end_term = terms[end->term];
+    used[end->term] |= end->half;
   }
+  // A search leaves out pairs that would be tested one by one. An error in another condition does not count for these, since an AND
+  // is false as soon as one part is. But a BETWEEN with an error in one half fails also if the other half is false. And a semi join
+  // leaves a row at its first match, which is another one in an order. So there it would depend on the time of the order whether
+  // the query fails. The bounds of the range are no such case: the search needs them, and does not begin if one cannot be computed.
+  const bool stops_early = plan.type == JoinType::LeftSemi || plan.type == JoinType::LeftAnti;
   for (size_t i = 0; i < terms.size(); ++i) {
-    const size_t all = terms[i]->op == Op::Between ? 2 : 1;  // A term without any is not settled.
-    if (settled[i] == all || (end && i == end->term && settled[i] + 1 == all)) continue;
+    const auto& term = *terms[i];
+    if (used[i] == (term.op == Op::Between ? 3u : 1u)) continue;
+    if (used[i] ? CanFailOnAnyRow(used[i] == 1 ? *term.otherwise : *term.right) : stops_early && CanFailOnAnyRow(term)) return {};
     out.rest.push_back(terms[i]);
   }
   return out;

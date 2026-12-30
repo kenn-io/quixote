@@ -311,9 +311,14 @@ cost nothing, and no estimate is needed. The others go on testing rows while one
 sorts, and turn to the order in the middle of a row. A key with more than 65,536 rows is
 the exception. Its tests would be a waste, so the contexts that need it wait. If a range
 begins in one column and ends in another, the order is that of the begins, and the
-latest end so far, which never falls, tells where the search can start. An error does not
-depend on this, since an error in one condition does not count for a pair that another
-one drops. Where a bound cannot be computed, all rows are tested as before.
+latest end so far, which never falls, tells where the search can start.
+
+Whether a query fails must not depend on when a key gets its order. An error in one
+condition does not count for a pair that another one drops, so the search can leave out
+such pairs. Where a bound cannot be computed, all rows are tested as before. In two cases
+a join does not search at all: if it could use one half of a `BETWEEN` and the other half
+can fail, since a `BETWEEN` fails also if one half is false, and if a semi or anti join
+has another condition that can fail, since it leaves a row at its first match.
 
 The order is spare memory. It takes at most a quarter of what is free, and when the
 query runs out, `GiveBack` frees it at once, also while a left row is in the middle of its

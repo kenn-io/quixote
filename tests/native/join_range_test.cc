@@ -53,12 +53,13 @@ std::string Statement(const std::string& probe, const std::string& kind, const s
          " AS b ON " + condition;
 }
 
-// Tells sets of pairs apart, in any order: how many there are, and the sum of a hash of each.
+// Tells sets of pairs of BIGINT apart, in any order: how many there are, and the sum of a hash of each.
 struct Pairs {
   uint64_t rows = 0, sum = 0;
   bool operator==(const Pairs&) const = default;
   void Add(const Batch& batch) {
     const auto columns = detail::Columns(batch);
+    for (const auto& field : batch.schema().fields) CHECK(field.type == Type::Int64);
     rows += batch.num_rows();
     for (uint64_t row = 0; row < batch.num_rows(); ++row) {
       uint64_t hash = 0;
@@ -91,6 +92,7 @@ auto OneByOne(const Run& run) {
 struct Shape {
   std::string condition;
   bool searches = true;  // whether the join finds a range in it
+  bool can_fail = false;  // Another condition can, and then a semi or anti join does not search, see TheSameErrorsAsOneByOne.
 };
 const std::vector<Shape> shapes{
     {"p.k = b.k AND b.t <= p.t AND b.t > p.t - 5"},
@@ -108,12 +110,12 @@ const std::vector<Shape> shapes{
     {"p.k = b.k AND b.t < p.t AND b.t > p.t"},
     // With other conditions, also ones that fail on rows outside of the range.
     {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND b.x <> p.w"},
-    {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND (b.x + p.w) % 3 = 0"},
+    {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND (b.x + p.w) % 3 = 0", true, true},
     {"p.k = b.k AND p.t >= b.t AND p.t < b.e AND b.x < p.w"},
-    {"p.k = b.k AND b.t > p.t AND 1000 // (b.t - p.t) > 100"},
-    {"p.k = b.k AND b.t BETWEEN p.t AND p.t + 8 AND b.x BETWEEN p.w AND p.w + 1"},
-    // Only one half of a BETWEEN is a range.
-    {"p.k = b.k AND b.t BETWEEN p.t - 40 AND b.x * 50"}, {"p.k = b.k AND p.t BETWEEN b.t AND p.w * 50"},
+    {"p.k = b.k AND b.t > p.t AND 1000 // (b.t - p.t) > 100", true, true},
+    {"p.k = b.k AND b.t BETWEEN p.t AND p.t + 8 AND b.x BETWEEN p.w AND p.w + 1", true, true},
+    // Only one half of a BETWEEN is a range. If the other one can fail, it is none, see TheSameErrorsAsOneByOne.
+    {"p.k = b.k AND b.t BETWEEN p.t - 40 AND b.j"}, {"p.k = b.k AND p.t BETWEEN b.t AND p.i"}, {"p.k = b.k AND b.t BETWEEN p.t - 40 AND b.x * 50", false},
     // Values of other types.
     {"p.k = b.k AND b.n BETWEEN p.n - 5 AND p.n"}, {"p.k = b.k AND b.n <= p.t AND b.t > p.n - 4"}, {"p.k = b.k AND b.d BETWEEN p.d - 1 AND p.d"},
     {"p.k = b.k AND CAST(b.t AS DECIMAL(9, 1)) BETWEEN p.t - 2.5 AND p.t"}, {"p.k = b.k AND DATE '2026-01-01' + b.n > DATE '2025-12-30' + p.n"},
@@ -126,20 +128,60 @@ const std::vector<Shape> shapes{
 void SameRowsAsOneByOne(std::size_t threads) {
   Session session(MakeTestRuntime({.cpu_threads = threads, .memory_limit = 2 * kMuch}), kMuch);
   MakeTables(session);
-  for (const auto& [condition, searches] : shapes)
+  for (const auto& [condition, finds, can_fail] : shapes)
     for (const auto& kind : threads == 1 ? std::vector<std::string>{"LEFT JOIN"} : kinds)
       // Without a key, a small table is tested faster than it is sorted.
       for (const std::string build : condition.find("p.k = b.k") == condition.npos ? std::vector<std::string>{"one"} : std::vector<std::string>{"b", "f"}) {
         if (build == "f" && kind.find("SEMI") == kind.npos && kind != "JOIN") continue;
         if (build == "f" && (condition.find("b.n") != condition.npos || condition.find("b.d") != condition.npos)) continue;
         const auto sql = Statement("p", kind, build, condition);
+        const bool semi = kind == "SEMI JOIN" || kind == "ANTI JOIN";
+        const bool searches = finds && !(can_fail && semi);
         const auto run = [&] { return PairsOf(session.Sql(sql).Stream()); };
         const auto expected = OneByOne(run);
         const auto before = RangeLimits().orders.load();
         if (run() != expected) throw std::runtime_error(sql);
-        // The planner can put either table into memory. The keys of both have enough rows.
+        // The planner can put either table into memory. The keys of both have enough rows. With p there, such a semi join tests all pairs
+        // of a row and may search. Whether the planner does that depends on the condition.
+        if (can_fail && semi && build == "f") continue;
         if ((RangeLimits().orders > before) != searches) throw std::runtime_error(sql + (searches ? ": no search" : ": a search"));
       }
+}
+
+// Whether a query fails must not depend on how far the join has come with its order, so also not on the number of threads. An AND
+// does not fail if one part is false, but a BETWEEN does. A semi join leaves a row at its first match, and in an order another one is
+// the first.
+void TheSameErrorsAsOneByOne(std::size_t threads) {
+  Session session(MakeTestRuntime({.cpu_threads = threads, .memory_limit = 2 * kMuch}), kMuch);
+  // Every t is above all x, and y is the same for some pairs.
+  for (const std::string rows : {"3", "3000"})
+    session.Execute("CREATE TABLE a" + rows + " AS SELECT i, 1 AS k, 1000 + i AS t, i % 7 AS y, i % 5 AS w FROM range(" + rows + ") AS r(i)");
+  session.Execute("CREATE TABLE b AS SELECT j, 1 AS k, j % 90 AS x, j % 7 AS y, j * 104729 % 2000 AS t FROM range(400) AS r(j)");
+  int errors = 0, answers = 0;
+  for (const std::string condition : {
+           "b.x BETWEEN p.t AND 100 // (b.y - p.y)", "b.x BETWEEN 100 // (b.y - p.y) AND p.t", "b.x BETWEEN p.t AND 100 // (b.y - 3)", "p.t BETWEEN b.x + 5000 AND 100 // (p.y - 3)",
+           "b.x BETWEEN p.t AND 100 // (p.y - 3)", "p.t BETWEEN b.x + 5000 AND 100 // (b.y - 3)", "b.x BETWEEN p.t AND b.y + 9223372036854775804",
+           "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
+           // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.
+           "b.t <= p.t AND 100 // (b.y - p.y) > -200", "b.t BETWEEN p.t - 900 AND p.t AND 100 // (b.x - 5 * p.w) < 500"})
+    for (const std::string rows : {"3", "3000"})
+      for (const std::string sql : {Statement("a" + rows, "JOIN", "b", "p.k = b.k AND " + condition), Statement("a" + rows, "LEFT JOIN", "b", "p.k = b.k AND " + condition),
+                                    Statement("a" + rows, "SEMI JOIN", "b", "p.k = b.k AND " + condition), "SELECT b.j, 0 AS i FROM b ANTI JOIN a" + rows + " AS p ON p.k = b.k AND " + condition,
+                                    Statement("a" + rows, "JOIN", "b", condition)}) {
+        const auto run = [&]() -> std::optional<Pairs> {
+          try {
+            return PairsOf(session.Sql(sql).Stream());
+          } catch (const EngineError& error) {
+            if (error.code() != ErrorCode::Invalid) throw;
+            return {};
+          }
+        };
+        const auto expected = OneByOne(run);
+        for (int i = 0; i < 3; ++i)
+          if (run() != expected) throw std::runtime_error(sql + (expected ? ": an error, or another answer" : ": the error is gone"));
+        ++(expected ? answers : errors);
+      }
+  CHECK(errors > 50 && answers > 30);
 }
 
 // Few rows, or few that ask for them, are not worth an order.
@@ -147,8 +189,8 @@ void NoOrderForLittle() {
   Session session(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
   MakeTables(session);
   const auto before = RangeLimits().orders.load();
-  PairsOf(session.Sql("SELECT * FROM (SELECT * FROM p WHERE k = 3 AND i < 200) p JOIN b ON p.k = b.k AND b.t < p.t").Stream());
-  PairsOf(session.Sql("SELECT * FROM (SELECT * FROM p WHERE i = 100) p JOIN one b ON b.t < p.t").Stream());
+  PairsOf(session.Sql("SELECT p.i, b.j FROM (SELECT * FROM p WHERE k = 3 AND i < 200) p JOIN b ON p.k = b.k AND b.t < p.t").Stream());
+  PairsOf(session.Sql("SELECT p.i, b.j FROM (SELECT * FROM p WHERE i = 100) p JOIN one b ON b.t < p.t").Stream());
   CHECK(RangeLimits().orders == before);
 }
 
@@ -202,12 +244,14 @@ void FewPairsFitIntoABatch() {
   Session session(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
   MakeTables(session);
   session.Execute("CREATE TABLE texts AS SELECT j, 1 AS k, j * 104729 % 200 AS t, j * 104729 % 200 + 20 AS e, repeat('x', 2000 + CAST(j % 7 AS INTEGER)) AS s FROM range(3000) AS r(j)");
-  const auto t = Col("t"), other = Col("t_right"), size = Col("s").Length();
+  // Whole numbers could overflow in the conditions beside the range, and then a semi join does not search.
+  const auto real = [](const Expr& e) { return e.Cast(Type::Float64); };
+  const auto t = Col("t"), other = Col("t_right"), size = real(Col("s").Length()), w = real(Col("w"));
   // Beside the range, each row matches in a narrow window that begins later or earlier than that of the row before. So the join
   // comes from the middle of one row to the next one, and has to read far there.
-  const auto place = Col("w").Multiply(Lit(int64_t{40})).Add(other);
-  const auto window = place.GreaterEqual(Lit(int64_t{170})).And(place.Less(Lit(int64_t{172}))).And(size.Add(Col("w")).Greater(Lit(int64_t{0})));
-  const auto most = size.Add(Col("w")).NotEqual(Lit(int64_t{2003}));
+  const auto place = w.Multiply(Lit(40.0)).Add(real(other));
+  const auto window = place.GreaterEqual(Lit(170.0)).And(place.Less(Lit(172.0))).And(size.Add(w).Greater(Lit(0.0)));
+  const auto most = size.Add(w).NotEqual(Lit(2003.0));
   uint64_t moments = 0;
   for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi})
     for (const auto& filter : {other.LessEqual(t).And(most), other.LessEqual(t).And(window), t.GreaterEqual(other).And(t.Less(Col("e").Add(Lit(int64_t{160})))).And(window)}) {
@@ -232,7 +276,7 @@ void FewPairsFitIntoABatch() {
   // The join gets the order of a key while it is in the middle of a row. Some texts are much longer than the others, so it then has
   // room for a part of the pairs only. With many keys and limits, that ends at many places. Each row has a few partners, which come
   // last in the table and first in the order.
-  const auto lowest = other.Subtract(Col("w")).Equal(Lit(int64_t{0})).And(size.Add(Col("w")).Greater(Lit(int64_t{0})));
+  const auto lowest = real(other).Subtract(w).Equal(Lit(0.0)).And(size.Add(w).Greater(Lit(0.0)));
   session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, 199 - j // 30 AS t, repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, i % 10 AS k, 195 - i % 5 AS t, i // 10 % 5 AS w FROM range(300) AS r(i)");
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti})
@@ -359,6 +403,8 @@ std::size_t StepsWhileOneSorts(bool long_sort) {
 int main() {
   RUN(SameRowsAsOneByOne(1));
   RUN(SameRowsAsOneByOne(4));
+  RUN(TheSameErrorsAsOneByOne(1));
+  RUN(TheSameErrorsAsOneByOne(4));
   RUN(NoOrderForLittle());
   RUN(TheMemoryCanGoAtAnyMoment(1));
   RUN(TheMemoryCanGoAtAnyMoment(4));
