@@ -231,9 +231,9 @@ void FewPairsFitIntoABatch() {
 
   // The join gets the order of a key while it is in the middle of a row. Some texts are much longer than the others, so it then has
   // room for a part of the pairs only. With many keys and limits, that ends at many places. Each row has a few partners, which come
-  // first in the order.
+  // last in the table and first in the order.
   const auto lowest = other.Subtract(Col("w")).Equal(Lit(int64_t{0})).And(size.Add(Col("w")).Greater(Lit(int64_t{0})));
-  session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, j * 104729 % 200 AS t, repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
+  session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, 199 - j // 30 AS t, repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, i % 10 AS k, 195 - i % 5 AS t, i // 10 % 5 AS w FROM range(300) AS r(i)");
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti})
     for (double limit = 3 << 20; limit < (48 << 20); limit *= 1.15) {
