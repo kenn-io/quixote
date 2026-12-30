@@ -487,9 +487,9 @@ struct GroupSpill {
   Files partitions;
   std::pmr::vector<Run> runs;
   std::pmr::vector<NumericPartitions> numeric;
-  // For NumericMemoryPressure: the rows that wait there, and what each context can add with its next batch.
-  uint64_t numeric_rows = 0, kept_free = 0;
-  uint64_t numeric_frame_bytes = 0;
+  // How many rows wait there, what one of their frames takes, and what each context can add with its next batch. See
+  // NumericMemoryPressure, which leaves `kept_free` bytes.
+  uint64_t numeric_rows = 0, numeric_frame_bytes = 0, kept_free = 0;
   std::pmr::vector<uint64_t> numeric_growth;
   std::pmr::vector<Files> distinct_files;
   std::pmr::vector<std::pmr::vector<Run>> distinct_runs;
