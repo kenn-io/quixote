@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Try exactly the files that a run of publish.yml would upload to PyPI, before somebody approves the upload. It approves nothing.
+#
+#   scripts/release/publish_check.sh RUN COMMIT VERSION
+#
+# It waits until the run has built and verified the packages, runs candidate.sh on them, and stages the files as the run does.
+# Their checksums are then in build/release-check/SHA256SUMS-VERSION, for from_pypi.sh. It takes gh and all that candidate.sh takes.
+set -uo pipefail
+
+usage="usage: publish_check.sh RUN COMMIT VERSION"
+run=${1:?$usage} commit=${2:?$usage} version=${3:?$usage}
+repository=kenn-io/quixote
+here=$(cd "$(dirname "$0")" && pwd)
+work=${QUIXOTE_RELEASE_WORK:-$(cd "$here/../.." && pwd)/build}/release-check
+mkdir -p "$work" || exit 1
+
+view() { gh run view "$run" --repo "$repository" --json "$1" --jq "$2"; }
+
+started=$(view workflowName,headBranch,headSha '"\(.workflowName) \(.headBranch) \(.headSha)"') || exit 1
+echo "$started"
+[ "$(view headBranch,headSha '"\(.headBranch) \(.headSha)"')" = "v$version $commit" ] || { echo "The run is not one of v$version at $commit."; exit 1; }
+
+# About 40 minutes, so it asks seldom.
+while true; do
+  verified=$(view jobs '[.jobs[] | select(.name | contains("verify"))][0].conclusion // ""')
+  [ "$verified" = success ] && break
+  failed=$(view jobs '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.databaseId) \(.name)"')
+  [ -z "$failed" ] || { echo "Failed: $failed"; exit 1; }
+  sleep 120
+done
+windows=$(view jobs '[.jobs[] | select(.name | contains("windows"))][0].databaseId')
+gh api "repos/$repository/actions/jobs/$windows/logs" --allow-escape-sequences | grep -a -o -m 1 'QUIXOTE_BARE_WINDOWS_OK [0-9.]*' ||
+  { echo "The Windows job did not use its wheel in a bare container."; exit 1; }
+
+"$here/candidate.sh" "$run" || exit 1
+
+staged=$work/staged
+rm -rf "$staged"
+mkdir -p "$staged/scripts"
+gh run download "$run" -R "$repository" -n quixote-alpha-candidate -D "$staged/candidate" || exit 1
+for script in stage_pypi_dist.py wheel_manifest.py; do
+  git -C "$here" show "$commit:scripts/$script" > "$staged/scripts/$script" || exit 1
+done
+python3 "$staged/scripts/stage_pypi_dist.py" --candidate "$staged/candidate" --output "$staged/dist" --revision "$commit" --tag "v$version" || exit 1
+
+checksums() { find "$@" -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec sha256sum {} + | sed 's|  .*/|  |' | sort; }
+checksums "$staged/dist" > "$work/SHA256SUMS-$version"
+if checksums "$work"/packages/quixote-wheels-* "$work/packages/quixote-source" | cmp - "$work/SHA256SUMS-$version"; then
+  echo "The $(wc -l < "$work/SHA256SUMS-$version") files that would be uploaded are byte for byte those that were tried."
+else
+  echo "OTHER FILES would be uploaded than those that were tried."
+  exit 1
+fi

@@ -174,6 +174,35 @@ artifact, both quickstart results, exact Q6 result, notices, and known limits.
 Include a short release section in the changelog describing supported scope and
 the experimental API, and identify any missing gate explicitly.
 
+## Release day
+
+The scripts in `scripts/release/` try a release the way its users get it, and check everything around it that no workflow checks.
+They need `docker`, `gh`, `readelf` and `uv` on an x86-64 Linux machine. Only the last call in the table changes anything outside
+of it. In this order no link is ever dead:
+
+| | Step | Command |
+| --- | --- | --- |
+| 1 | Merge the release pull request, and nothing else into `main` until the tag is set. When all workflows are green on that commit, try its packages and check the commit. | `candidate.sh RUN`, then `github_release.sh VERSION COMMIT ENGINE` |
+| 2 | The owner agrees to this commit. | |
+| 3 | Set the tag `v<version>` on it and push the tag. **This starts `publish.yml`.** | |
+| 4 | Try exactly the files that would be uploaded. The run takes about 40 minutes and then waits. | `publish_check.sh RUN COMMIT VERSION` |
+| 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** | |
+| 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
+| 7 | Put the website of the same commit live. | |
+| 8 | Check the tag, PyPI and the website, then publish the release on GitHub at that tag. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
+
+`RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
+is the commit that was measured and went through the whole of `scripts/qualify_install.py`; the workflows run only its native part.
+After that commit, only documents and the version may change, and `github_release.sh` refuses anything else.
+
+- **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
+  `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.
+- **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
+  release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
+- **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
+- **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
+  then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.
+
 ## PyPI Trusted Publishing
 
 `.github/workflows/publish.yml` publishes the verified sdist and twenty wheels

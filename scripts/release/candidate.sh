@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Try the packages of one run of wheels.yml as their users do. It takes about five minutes and publishes nothing.
+#
+#   scripts/release/candidate.sh RUN
+#
+# It needs docker, gh, readelf and uv. Everything it fetches and writes is in build/release-check, or in
+# $QUIXOTE_RELEASE_WORK/release-check. Each check writes one file in answers/ there, with its exit code in the
+# last line. With QUIXOTE_RELEASE_MAC=HOST it also tries the packages on that Mac with Apple silicon, by ssh.
+# QUIXOTE_RELEASE_MAC_UV is the path of uv on it, if its shell does not find uv.
+set -uo pipefail
+
+run=${1:?usage: candidate.sh RUN}
+repository=kenn-io/quixote
+here=$(cd "$(dirname "$0")" && pwd)
+work=${QUIXOTE_RELEASE_WORK:-$(cd "$here/../.." && pwd)/build}/release-check
+packages=$work/packages
+answers=$work/answers
+mac=${QUIXOTE_RELEASE_MAC:-}
+pythons=(3.11 3.12 3.13 3.14 3.15)
+planned=()
+
+# answer NAME COMMAND...: run it, and keep what it says and its exit code.
+answer() {
+  local name=$1
+  shift
+  "$@" > "$answers/$name" 2>&1
+  echo "exit $?" >> "$answers/$name"
+}
+
+# Start a check beside at most three others.
+check() {
+  planned+=("$1")
+  while (($(jobs -rp | wc -l) >= 4)); do wait -n; done
+  answer "$@" &
+}
+
+# container IMAGE COMMAND...: as this user, with the packages, the source and these scripts to read, and /work to write.
+container() {
+  local image=$1
+  shift
+  docker run --rm --init --user "$(id -u):$(id -g)" --cpus 4 --memory 6g -w /work \
+    -v "$packages/quixote-wheels-linux/linux:/wheels:ro" -v "$work/source:/source:ro" -v "$here/inside:/inside:ro" \
+    -v "$work/tools/bin:/tools:ro" -v "$work/shared:/work" "$image" timeout 300 "$@"
+}
+
+# distribution IMAGE COMMAND...: as root of a fresh container, because it installs packages of the distribution.
+distribution() {
+  local image=$1
+  shift
+  docker run --rm --init --cpus 4 --memory 6g --tmpfs /tmp:exec,size=2g \
+    -v "$packages/quixote-wheels-linux/linux:/wheels:ro" -v "$work/source:/source:ro" -v "$here/inside:/inside:ro" \
+    -v "$packages/quixote-sdk-linux/sdk-qualified/relocated-parquet:/sdk:ro" "$image" timeout 300 "$@"
+}
+
+on_arm() {
+  local python=$1 libraries=$work/arm/lib-$1
+  local -x UV_PYTHON_INSTALL_DIR=$work/arm/pythons UV_PYTHON_PREFERENCE=only-managed
+  uv python install -q --no-bin "cpython-$python-linux-aarch64-gnu" &&
+    uv pip install -q --only-binary :all: --target "$libraries" --python-version "$python" \
+      --python-platform aarch64-manylinux_2_28 pyarrow \
+      "$packages"/quixote-wheels-linux-aarch64/linux-aarch64/*-cp"${python/./}"-cp"${python/./}"-*.whl &&
+    docker run --rm --init --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 6g --tmpfs /tmp:exec,size=2g \
+      -v "$work/arm:/arm:ro" -v "$here/inside:/inside:ro" quixote-release-arm timeout 200 /inside/arm.sh "$python"
+}
+
+on_mac() {
+  local folder
+  folder=$(ssh "$mac" 'mktemp -d') && [ -n "$folder" ] || return 1
+  ssh "$mac" "mkdir '$folder/wheels' '$folder/inside' '$folder/source'" &&
+    scp -q "$packages"/quixote-wheels-macos/macos/*.whl "$mac:$folder/wheels/" &&
+    scp -q "$here"/inside/* "$mac:$folder/inside/" &&
+    tar -C "$work/source" -cz README.md docs examples | ssh "$mac" "tar -xz -C '$folder/source'" &&
+    ssh "$mac" "UV='${QUIXOTE_RELEASE_MAC_UV:-uv}' bash '$folder/inside/mac.sh'"
+  local code=$?
+  ssh "$mac" "rm -rf '$folder'"
+  return "$code"
+}
+
+pypi_page() {
+  uvx -q --with 'readme-renderer[md]' --from readme-renderer python "$here/readme.py" \
+    "$(ls "$packages"/quixote-wheels-linux/linux/*-cp314-*.whl)" "$site"
+}
+
+rm -rf "$packages" "$answers" "$work/source" "$work/shared/environments" "$work/arm"
+mkdir -p "$packages" "$answers" "$work/source" "$work/shared" "$work/arm"
+for name in quixote-source quixote-release-docs quixote-wheels-{linux,linux-aarch64,macos,windows} quixote-sdk-{linux,linux-aarch64}; do
+  gh run download "$run" -R "$repository" -n "$name" -D "$packages/$name" || echo "missing: $name" &
+done
+wait
+tar -xzf "$packages"/quixote-source/*.tar.gz -C "$work/source" --strip-components 1 || exit 1
+site=$(dirname "$(ls "$packages"/quixote-release-docs/*/build/docs/site/index.html)") || exit 1
+wheels=$(find "$packages" -name '*.whl' | wc -l)
+echo "$wheels wheels, $(basename "$packages"/quixote-source/*.tar.gz)"
+[ "$wheels" = 20 ] || { echo "It should be 20 wheels."; exit 1; }
+
+# The uv of this machine can be a link to a program that a container does not have.
+uv pip install -q --target "$work/tools" "uv==$(uv --version | cut -d ' ' -f 2)" || exit 1
+docker build -q -t quixote-release-arm - < "$here/inside/arm.Dockerfile" > /dev/null || exit 1
+export UV_NO_PROGRESS=1
+
+# Each Python with each set of libraries, on the oldest glibc that the packages promise.
+container almalinux:8 /inside/pythons.sh "${pythons[@]}" || exit 1
+for libraries in all none pyarrow pandas polars adbc; do
+  for python in "${pythons[@]}"; do
+    check "python-$python-$libraries" container almalinux:8 /inside/environment.sh "$python" "$libraries"
+  done
+done
+# As a distribution installs Python packages and builds C++ programs.
+check pip-almalinux-8 distribution almalinux:8 /inside/pip.sh python3.12
+check pip-ubuntu-24.04 distribution ubuntu:24.04 /inside/pip.sh python3
+check pip-debian distribution debian:trixie-slim /inside/pip.sh python3
+check sdk-ubuntu-24.04 distribution ubuntu:24.04 /inside/sdk.sh
+check sdk-debian distribution debian:trixie-slim /inside/sdk.sh
+check sdk-arch distribution archlinux:latest /inside/sdk.sh
+check driver-by-dbc container almalinux:8 /inside/dbc.sh
+# There may be no ARM machine here. The job of the packages has tested them on one. The emulator tries the oldest and the newest Python.
+check arm-files python3 -I "$here/arm_files.py" "$packages/quixote-wheels-linux-aarch64/linux-aarch64" "$packages/quixote-sdk-linux-aarch64"
+check arm-3.11 on_arm 3.11
+check arm-3.15 on_arm 3.15
+[ -z "$mac" ] || check mac on_mac
+check metadata uvx -q twine check --strict "$packages"/quixote-wheels-*/*/*.whl "$packages"/quixote-source/*.tar.gz
+check pypi-page pypi_page
+check website python3 -I "$here/check_site.py" "$site"
+wait
+
+bad=0
+for name in "${planned[@]}"; do
+  [ "$(tail -n 1 "$answers/$name")" = "exit 0" ] && continue
+  bad=$((bad + 1))
+  echo "=== $name"
+  tail -n 12 "$answers/$name" | cut -c 1-300
+done
+echo "$((${#planned[@]} - bad)) of ${#planned[@]} checks are good. Their answers are in $answers"
+[ -n "$mac" ] || echo "NOT TRIED on a Mac: set QUIXOTE_RELEASE_MAC"
+echo "NOT TRIED on Windows: here only twine has seen these packages. The job of the packages uses them there."
+[ "$bad" = 0 ]
