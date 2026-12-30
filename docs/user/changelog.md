@@ -36,17 +36,15 @@ Each change was measured against the code right before it, mostly on workstation
 - **Groupings that have to go to disk** no longer take up to twice as long because of a few MiB less. To count 4 million different numbers with
   4 threads and 28 MiB takes 0.68 instead of 1.17 seconds (#1291).
 - **Joins with a range,** such as `q.sym = t.sym AND q.ts <= t.ts AND q.ts > t.ts - INTERVAL '5' SECOND`, look the range up. A million rows with
-  a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286). <!-- waits for #1286 -->
+  a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286).
 - **`window_join` with left rows in any order.** 2,000 rows with windows over half of a million others take 12 ms instead of 2.7 seconds with one
   thread (#1288).
 - **An inner join with an empty side** ends at once if nothing in it can fail: 0.6 instead of 28 ms for `u.id < m.id` over a Parquet file with 4 million
   rows and 4 threads (#1241).
 - **A table behind a `LATERAL` subquery** that reads nothing outside can be joined to it first: less than 1 instead of 164 ms with two tables of 4,000
   rows, one of 100 and 4 threads (#1245).
-- **`count(DISTINCT x)` beside other aggregates,** over Parquet files with very many groups. With `count(*)` beside it, 100 million rows of 17.6
-  million users take 0.5 instead of 10 seconds with 16 threads (#1301). <!-- waits for #1301 -->
-- **`count(DISTINCT x)` by group** needs less memory. <!-- waits for F1: number, conditions, pull request -->
-- **`EXISTS` and other semi joins on disk** no longer take minutes or hours if a key comes in many rows. <!-- waits for #1298: numbers, pull request -->
+- **`EXISTS` and other semi joins on disk** no longer take minutes or hours if a key comes in many rows. 100,000 rows against 300,000 with 31 keys take
+  0.03 instead of 4.1 seconds with 8 threads and 8 MiB (#1304).
 - **Grouping by a `CASE`** whose conditions share a part, such as `lower(url)`, takes 14 to 32 % less time (#1252).
 
 ### New in SQL
@@ -57,15 +55,14 @@ Each change was measured against the code right before it, mostly on workstation
 
 - **Known problem: with a spill directory, sorts, joins and `count(DISTINCT)` go to disk long before the limit,** and then take 4 to 13 times as long.
   If your data fit into memory, leave the directory out ([#1297](https://github.com/kenn-io/quixote/issues/1297)).
-- **Known problem: `EXISTS` on disk** can take minutes or hours if a key comes in many rows
-  ([#1298](https://github.com/kenn-io/quixote/issues/1298)). <!-- out if #1298 is repaired -->
+- **Still slow: semi, anti and left joins with a further condition on one table,** such as `b ANTI JOIN a ON a.k = b.k AND b.y > 990`, if a key comes
+  in very many rows. For a semi join, filter that table before the join
+  ([#1307](https://github.com/kenn-io/quixote/issues/1307)). For the others that would change the answer.
 - **Groupings on disk whose keys count upwards,** as `range % 1000000` does, can take up to half as long again (#1291).
 - **Groupings that now stay in memory** have a higher peak, such as 4.0 instead of 3.3 GiB for ClickBench query 18. One text as large as a quarter of
   the memory limit can make them fail if it comes late. Very many groups need up to 1 % more instructions (#1246).
-- **The matches of a row can come in another order** after a join, if the query does not ask for one (#1286). <!-- waits for #1286 -->
+- **The matches of a row can come in another order** after a join, if the query does not ask for one (#1286).
 - **The last digits of a `sum` or `avg` over `DOUBLE` in `window_join`** can differ from 0.7.1 if the left rows are not in the order of time (#1288).
-- **`count(DISTINCT x)` beside other aggregates** takes up to twice as long and 4.5 times the memory if the statistics of a file promise many
-  groups and there are few (#1301). <!-- waits for #1301 -->
 
 ## 0.7.1
 
