@@ -168,8 +168,8 @@ void TablesAskForEnough() {
         // With much memory a lookup takes two steps at once.
         lookup.share(tight ? 0 : 1 << 30, 16);
         const auto arrays = table.GrowthOfPartition(ids.size(), tight);
-        const auto asked = arrays.more + arrays.moved + Columns(partials)[0].values.size(), lookup_asked = lookup.GrowthBytes(ids.size());
-        const auto before = memory.live(), lookup_before = lookup_memory.live();
+        const uint64_t asked = arrays.more + arrays.moved + Columns(partials)[0].values.size(), lookup_asked = lookup.GrowthBytes(ids.size());
+        const uint64_t before = memory.live(), lookup_before = lookup_memory.live();
         memory.Mark();
         lookup_memory.Mark();
         if (tight) table.ReserveMore(ids.size());
@@ -209,7 +209,7 @@ void LookupsAskForEverySize() {
           }
         };
         add(first);
-        const auto asked = lookup.GrowthBytes(more), before = uint64_t{resource.live()};
+        const uint64_t asked = lookup.GrowthBytes(more), before = resource.live();
         resource.Mark();
         add(more);
         CHECK(lookup.num_inserted() == first + more);
@@ -235,7 +235,7 @@ void WaitingRowsAskForEnough() {
   NumericPartitions rows(&resource, budget, plan, 16);
   for (uint64_t begin = 0; begin < 40'000;) {
     const auto count = std::min<uint64_t>(40'000 - begin, begin % 3 ? 777 : 5000);
-    const auto asked = rows.GrowthBytes(count), before = budget->state()->Used();
+    const uint64_t asked = rows.GrowthBytes(count), before = budget->state()->Used();
     rows.Append(Columns(input), begin, count, {});
     CHECK(budget->state()->Used() - before <= asked + 4096);
     begin += count;
