@@ -482,8 +482,8 @@ see how to [contribute](contribute.md).
 ## Status
 
 Quixote `0.7.1` is alpha software and runs on a single machine. The Python,
-C++, and SQL APIs will change as development continues. Sancho is experimental,
-and its language and calls can change in every release.
+C++, and SQL APIs can change in every release. So can the language and the
+calls of Sancho, which is experimental.
 
 For agents, the full site is published as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).

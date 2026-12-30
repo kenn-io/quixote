@@ -27,7 +27,7 @@ Problems ready for an agent are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
 Each issue states what is wrong, how it was measured, and what counts as done.
 
-Two main tracks are open right now:
+The two largest problems are:
 
 - **SQL speed.** The [SQL frontend](sql.md#query-optimizer) runs all 22 TPC-H
   queries unmodified, but some of them take longer than the hand-written plans.

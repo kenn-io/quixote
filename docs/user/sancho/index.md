@@ -174,7 +174,7 @@ only reads: it never modifies a table or opens a file.
 ### Find mistakes before there are data
 
 `session.check_sancho(program)` returns a mistake as data, with its line, columns,
-message, and repair hint, or an empty list. For now it gives only the first one.
+message, and repair hint, or an empty list. It gives only the first mistake.
 Empty tables are enough, so an editor or an agent can check a query before touching data:
 
 ```python
