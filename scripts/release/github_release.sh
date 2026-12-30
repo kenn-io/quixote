@@ -32,9 +32,12 @@ for name in "$commit" "$engine"; do
 done
 say "it is on main" git merge-base --is-ancestor "$commit" origin/main
 say "it calls itself $version" grep -qxF "version = \"$version\"" <(git show "$commit:pyproject.toml")
-# Everything else can change what is in a package: the sources, the build scripts, the workflows and the versions of the libraries.
-harmless='^(docs|examples|tests|benchmarks|scripts/release)/|^[A-Z]+\.md$|^zensical\.toml$|^(pyproject\.toml|uv\.lock)$'
-changed=$(git diff --name-only "$engine" "$commit" | grep -vE "$harmless")
+# Everything but these files can change what is in a package: the sources, the build scripts, the workflows that build and publish
+# the packages, and the versions of the libraries.
+matters() {
+  grep -vE '^(docs|examples|tests|benchmarks|scripts/release|\.github/assets)/|^[A-Z]+\.md$|^zensical\.toml$|^(pyproject\.toml|uv\.lock)$|^\.github/workflows/(ci|docs|nightly|sanitizers|windows)\.yml$'
+}
+changed=$(git diff --name-only "$engine" "$commit" | matters)
 say "the packages are built from the sources and with the scripts of ${engine:0:9}${changed:+, but these differ: $changed}" [ -z "$changed" ]
 changed=$(git diff -U0 "$engine" "$commit" -- pyproject.toml uv.lock | grep '^[-+][^-+]' | grep -v '^[-+]version = ')
 say "pyproject.toml and uv.lock differ only in the version${changed:+, but: $changed}" [ -z "$changed" ]
@@ -42,7 +45,7 @@ say "pyproject.toml and uv.lock differ only in the version${changed:+, but: $cha
 # A tag with a text of its own points to an object, and only the line with ^{} names the commit.
 tag=$(git ls-remote --tags origin "refs/tags/v$version" "refs/tags/v$version^{}" | sort -k 2 | tail -n 1 | cut -f 1)
 if [ "$mode" = check ]; then
-  later=$(git diff --name-only "$commit" origin/main | grep -vE "$harmless")
+  later=$(git diff --name-only "$commit" origin/main | matters)
   say "main has changed nothing in the packages since then${later:+, except: $later}" [ -z "$later" ]
   say "there is no tag v$version yet" [ -z "$tag" ]
 else
