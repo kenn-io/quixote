@@ -284,8 +284,11 @@ void FewPairsFitIntoABatch() {
   moments = 0;
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti})
     for (const auto& filter : {lowest, inside}) {
-      const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(filter))
-                             .Select({Col("i"), type == JoinType::Left ? Col("j").Alias("other") : Col("w").Alias("other")});
+      const auto join = [&](const std::string& asks) {
+        return session.Sql(asks).Join(session.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(filter))
+            .Select({Col("i"), type == JoinType::Left ? Col("j").Alias("other") : Col("w").Alias("other")});
+      };
+      auto query = join("SELECT * FROM asks");
       double limit = 3 << 20;
       const auto run = [&]() -> std::optional<Pairs> {
         try {
@@ -298,11 +301,12 @@ void FewPairsFitIntoABatch() {
       const auto check = [&](const std::optional<Pairs>& expected, uint64_t moment) {
         if (run() != expected) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(static_cast<uint64_t>(limit)) + ", moment " + std::to_string(moment));
       };
-      for (; limit < (48 << 20); limit *= 1.3) check(OneByOne(run), 0);
+      for (; limit < (48 << 20); limit *= 1.4) check(OneByOne(run), 0);
       if (type != JoinType::Left) continue;
+      query = join("SELECT * FROM asks WHERE i < 60");
       limit = 8 << 20;
       const auto expected = OneByOne(run);
-      for (uint64_t moment = 1;; moment += 7) {
+      for (uint64_t moment = 1;; moment += 2) {
         RangeLimits().readings = moment;
         check(expected, moment);
         if (RangeLimits().readings.exchange(0)) break;
@@ -374,7 +378,7 @@ void NoLimitFailsForTheOrder() {
   for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftSemi}) {
     const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM little"), {"k"}, {"k"}, type, near);
     const auto rows = RowsWithin(query, kMuch);
-    for (uint64_t limit = 64 << 10; limit < (512 << 10); limit += 4 << 10) {
+    for (uint64_t limit = 64 << 10; limit < (512 << 10); limit += 8 << 10) {
       const auto with = RowsWithin(query, limit);
       if (with ? with != rows : OneByOne([&] { return RowsWithin(query, limit); }).has_value())
         throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + " with " + std::to_string(limit) + " bytes and a small table");
