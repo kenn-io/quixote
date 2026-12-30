@@ -300,13 +300,16 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+
 Conditions such as `b.t <= p.t AND b.t > p.t - 5` give each left row a range of one
 value of the right rows (`RangeTerms`). A join first tests all rows with the same key.
-Once it has tested twice as many as it keeps, it takes memory for an order
-(`RangeSearch`). A key gets one when that costs less than the tests of its rows so far:
-one thread puts its rows in the order of the value, and from then on a binary search
-finds the range. So keys with few rows, or few that ask for them, cost nothing, and no
-estimate is needed. The others go on testing rows while one thread sorts. If a range
+Once it has tested as many as it keeps, or 16 times as many if the keys have few rows, it
+takes memory for an order (`RangeSearch`). A key gets one when that costs less than the
+tests of its rows so far: one thread puts its rows in the order of the value, and from
+then on a binary search finds the range. So keys with few rows, or few that ask for them,
+cost nothing, and no estimate is needed. The others go on testing rows while one thread
+sorts, and turn to the order in the middle of a row. A key with more than 65,536 rows is
+the exception. Its tests would be a waste, so the contexts that need it wait. If a range
 begins in one column and ends in another, the order is that of the begins, and the
 latest end so far, which never falls, tells where the search can start. An error does not
 depend on this, since an error in one condition does not count for a pair that another

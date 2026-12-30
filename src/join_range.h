@@ -57,8 +57,9 @@ RangeSearchLimits& RangeLimits();
 // goes on without the order for good.
 class RangeSearch {
  public:
-  // The fewest rows of a key that are worth an order. With eight, many threads were slower than without.
-  static constexpr uint32_t kFewest = 16;
+  // The fewest rows of a key that are worth an order. If the keys have less than kMany, each has to be asked for more often until
+  // the memory for the order pays: with ten rows for each key and ten that ask for them, many threads were slower with an order.
+  static constexpr uint32_t kFewest = 4, kMany = 16;
   static constexpr uint32_t none = UINT32_MAX;
 
   RangeSearch(const JoinPlan& plan, RangeTerms terms, std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -115,7 +116,8 @@ class RangeSearch {
   void Tested(size_t context, uint64_t tests, uint32_t probes, std::span<const Batch> build, uint32_t build_rows, uint64_t free,
               const QueryState& query) {
     if (tests < uint64_t{kFewest} * probes || off_.load(std::memory_order_relaxed)) return;
-    if (tests_.fetch_add(tests, std::memory_order_relaxed) + tests < build_rows || making_.exchange(true)) return;
+    const uint64_t worth = uint64_t{build_rows} * (tests < uint64_t{kMany} * probes ? 16 : 1);
+    if (tests_.fetch_add(tests, std::memory_order_relaxed) + tests < worth || making_.exchange(true)) return;
     Prepare(context, build, build_rows, free, query);
   }
 
