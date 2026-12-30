@@ -22,7 +22,8 @@ ExprPtr Reduction(Op op, const Type& type, bool nullable, ExprPtr operand) {
   return std::make_shared<const BoundExpr>(std::move(out));
 }
 
-// The most rows that the stage can read. No query reads more than 2^46.
+// The most rows that the stage can read. No query reads more than 2^46. A scan knows its rows exactly or not at all, and
+// a table of the application, which only estimates them, is no scan.
 uint64_t MostRows(const BoundPlan& stage, const Input& input) {
   constexpr uint64_t kMost = uint64_t{1} << 46;
   for (const auto* below = stage.upstream.get(); below; below = below->upstream.get()) if (below->unnest) return kMost;
