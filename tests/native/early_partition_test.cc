@@ -197,23 +197,32 @@ void QueriesPartitionWhenItPays() {
 }
 
 // 4,096 rows in slices of 64, which the contexts take in turn. Each key comes in `repeats` rows, one after the other, and the
-// keys are in no order.
+// keys are in no order. Between the slices lie others that a filter drops.
 struct RepeatedKeys : ScanPlan {
   static constexpr int64_t kRows = 4096, kSliceRows = 64;
+  using Filter = int64_t (*)(int64_t slice);  // How many slices it drops before this one.
   const int64_t groups;
-  const uint64_t claimed_rows;
+  const Filter dropped;
+  uint64_t claimed_rows;
   Schema fields{{{"k", Type::Int64, false, {}}}, {}};
-  RepeatedKeys(int64_t repeats, uint64_t claimed_rows) : groups(kRows / repeats), claimed_rows(claimed_rows) {}
+  RepeatedKeys(int64_t repeats, Filter dropped, uint64_t claimed) : groups(kRows / repeats), dropped(dropped), claimed_rows(claimed) {
+    if (claimed) return;
+    for (int64_t slice = 0; slice < kRows / kSliceRows; ++slice) claimed_rows += (dropped(slice) + 1) * kSliceRows;
+  }
   const Schema& schema() const override { return fields; }
   std::optional<uint64_t> EstimatedRows() const override { return claimed_rows; }
   struct State : ScanState {
     const RepeatedKeys& plan;
-    int64_t first = 0;
+    int64_t first = 0;      // The next row to hand out.
+    bool dropped = false;  // What the filter drops before it has been counted.
     std::array<std::optional<Batch>, 2> outputs;
     explicit State(const RepeatedKeys& plan) : plan(plan) {}
     std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
     ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork&) override {
       if (first == kRows) return {ScanStatus::Finished, {}, 0, 0};
+      if (const auto slices = plan.dropped(first / kSliceRows); slices && !std::exchange(dropped, true))
+        return {ScanStatus::Skipped, {}, uint32_t(slices * kSliceRows), uint64_t(first)};
+      dropped = false;
       std::vector<Cell> keys;
       for (auto row = first; row < first + kSliceRows; ++row) keys.push_back(row * plan.groups / kRows * 1237 % plan.groups * 1'000'003);
       outputs[context] = FixtureBatch(plan.fields, {keys});
@@ -226,11 +235,11 @@ struct RepeatedKeys : ScanPlan {
 };
 
 // Whether two contexts that may hold `limit` groups make partitions.
-bool PartitionsFrom(size_t limit, int64_t repeats, uint64_t claimed_rows = RepeatedKeys::kRows) {
+bool PartitionsFrom(size_t limit, int64_t repeats, RepeatedKeys::Filter dropped = [](int64_t) { return int64_t{0}; }, uint64_t claimed_rows = 0) {
   PartitionedGroupingActivationGroups() = limit;
   auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
   Session session(runtime, 384 << 20);
-  session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(repeats, claimed_rows))));
+  session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<RepeatedKeys>(repeats, dropped, claimed_rows))));
   auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k").Stream({.max_contexts = 2, .profile = true});
   CHECK(order->TakeAll(stream) == uint64_t(RepeatedKeys::kRows / repeats));
   PartitionedGroupingActivationGroups() = 0;
@@ -244,7 +253,53 @@ void ContextsKeepTablesThatPay() {
   // The context that comes first reads all rows, so it has 2,048 groups after half of them.
   CHECK(PartitionsFrom(1536, 1) && !PartitionsFrom(2560, 1));
   // More rows come than the scan has said, so the end can be far away.
-  CHECK(PartitionsFrom(2560, 1, 1024));
+  CHECK(PartitionsFrom(2560, 1, [](int64_t) { return int64_t{0}; }, 1024));
+}
+
+// The same half counts if a filter leaves an eighth of the rows.
+void FilteredRowsDoNotCountAsRowsToCome() {
+  const auto eighth = [](int64_t) { return int64_t{7}; };
+  CHECK(PartitionsFrom(1536, 1, eighth) && !PartitionsFrom(2560, 1, eighth));
+  // One slice of 32 passes at first, and few seem to come. But then all of the last 56 do, which are most of the rows.
+  CHECK(PartitionsFrom(400, 1, [](int64_t slice) { return int64_t{slice < 8 ? 31 : 0}; }));
+}
+
+void TheLatestRowsTellWhatWillCome() {
+  constexpr uint64_t input = 1600;
+  InputProgress few_first, few_last;
+  CHECK(few_first.ToCome(input) == 0);
+  for (int i = 0; i < 8; ++i) {
+    few_first.Add(100, 10, input);
+    few_last.Add(100, 100, input);
+  }
+  CHECK(few_first.ToCome(input) == 80 && few_last.ToCome(input) == 800);
+  // The share of the last sixteenth of the input counts, not that of all rows.
+  few_first.Add(100, 100, input);
+  few_last.Add(100, 10, input);
+  CHECK(few_first.ToCome(input) == 700 && few_last.ToCome(input) == 70);
+  CHECK(few_first.read() == 900 && few_first.passed() == 180);
+  // Nobody knows what comes after the number of rows that the source has said.
+  few_first.Add(800, 800, input);
+  CHECK(few_first.ToCome(input) == 0);
+}
+
+// After the census the question comes again only if the filter lets more rows through than before.
+void MoreRowsThanBeforeAskAgain() {
+  constexpr uint64_t input = 1600;
+  InputProgress filtered, all;
+  filtered.Add(100, 10, input);
+  CHECK(!filtered.MoreThanNoted(input));  // The census has not found many groups yet.
+  filtered.NoteManyGroups(input);
+  for (int i = 0; i < 4; ++i) filtered.Add(100, 10, input);
+  CHECK(!filtered.MoreThanNoted(input));
+  filtered.Add(100, 100, input);
+  CHECK(filtered.MoreThanNoted(input));
+  all.Add(100, 100, input);
+  all.NoteManyGroups(input);
+  for (int i = 0; i < 15; ++i) {
+    all.Add(100, 100, input);
+    CHECK(!all.MoreThanNoted(input));
+  }
 }
 
 // Like a file with a filter: each context gets slices of which an eighth passes, without the rows between, and after each
@@ -384,6 +439,9 @@ int main() try {
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
   ContextsKeepTablesThatPay();
+  FilteredRowsDoNotCountAsRowsToCome();
+  TheLatestRowsTellWhatWillCome();
+  MoreRowsThanBeforeAskAgain();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();

@@ -581,6 +581,8 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // Before any filter, since this context last added them to the InputProgress. Only the context itself reads it.
+  uint64_t scanned_rows = 0;
   // For the GroupCensus: the groups that it has, the rows that this context has read
   // since, before any filter, and those that were left to group.
   size_t counted = 0;

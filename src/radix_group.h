@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace quixote::detail {
@@ -134,6 +135,35 @@ class GroupCensus {
   size_t usual_, limit_, sampled_;
   std::pmr::vector<std::atomic<uint64_t>> bits_;
   std::atomic<uint64_t> rows_{0}, read_rows_{0};
+};
+
+// How many rows of the input all contexts of a grouping have read, and how many of these passed the filter. What will still
+// come follows from the latest rows, a sixteenth to an eighth of the input: a filter can keep few rows of the first part of a
+// file and all of the rest.
+class InputProgress {
+ public:
+  void Add(uint64_t read, uint64_t passed, uint64_t input_rows) {
+    now_.read += read;
+    now_.passed += passed;
+    if (now_.read - newer_.read >= input_rows / 16) older_ = std::exchange(newer_, now_);
+  }
+  uint64_t read() const { return now_.read; }
+  uint64_t passed() const { return now_.passed; }
+  // How many rows will pass of those that are left.
+  double ToCome(uint64_t input_rows) const {
+    const auto read = now_.read - older_.read;
+    if (!read || now_.read >= input_rows) return 0;
+    return double(input_rows - now_.read) * std::min(1.0, double(now_.passed - older_.passed) / double(read));
+  }
+  // The GroupCensus has found many groups now. It ends after some rows, and tables that paid until then can cease to pay if
+  // more rows pass the filter than before. So the question comes again if more will come than now. Without a filter ever
+  // fewer do.
+  void NoteManyGroups(uint64_t input_rows) { noted_ = ToCome(input_rows); }
+  bool MoreThanNoted(uint64_t input_rows) const { return noted_ && ToCome(input_rows) > *noted_; }
+
+ private:
+  struct Rows { uint64_t read = 0, passed = 0; } older_, newer_, now_;
+  std::optional<double> noted_;
 };
 
 // High-cardinality hash-partitioned grouping state.
