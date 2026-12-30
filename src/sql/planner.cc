@@ -1871,6 +1871,24 @@ void FilterInnerJoins(PlannerState& st, std::vector<Relation>& leaves, size_t le
   rel.inputs = nullptr;
 }
 
+// Whether the tables of the inner joins in `leaf` have to join the others, so that all of them get a good order. That needs a
+// condition between them, and none in all of these joins that can fail: in another order, it could see rows that it does not see now.
+bool OrderWithOthers(PlannerState& st, const std::vector<Relation>& leaves, size_t leaf, const std::vector<ExprAst>& preds) {
+  if (leaves.size() - 1 + leaves[leaf].inputs->inputs.size() > kMostTablesBesideLateral) return false;
+  std::vector<ColumnRef> columns;
+  for (const auto& l : leaves) columns.insert(columns.end(), l.columns.begin(), l.columns.end());
+  bool connected = false;
+  for (const auto& p : preds) {
+    if (ContainsSubquery(p)) return false;
+    std::set<size_t> deps;
+    CollectLeafDeps(p, leaves, deps);
+    // One on another table alone is tested on all of its rows in any order.
+    if (CanFail(st, p, columns) && (deps.size() != 1 || deps.contains(leaf))) return false;
+    connected = connected || (deps.size() > 1 && deps.contains(leaf));
+  }
+  return connected && std::ranges::none_of(leaves, [&](const Relation& l) { return JoinsCanFail(st, l); });
+}
+
 // The outer joins among tables that inner joins connect. Each gets the conditions on it alone, which are
 // returned if they cannot fail. One that turns out to be an inner join gives its tables and conditions
 // to the others.
@@ -1879,7 +1897,18 @@ std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, s
   std::vector<std::optional<WaitingConditions>> waiting;
   for (size_t i = 0; i < leaves.size();) {
     if (const auto* joins = InputsOf(leaves[i]); st.inferred_params || !joins || !joins->type) {
-      if (!st.inferred_params && joins) FilterInnerJoins(st, leaves, i, preds);
+      if (!st.inferred_params && joins) {
+        if (OrderWithOthers(st, leaves, i, preds)) {
+          const Relation rel = leaves[i];
+          auto inputs = joins->inputs;  // They can have other names for these columns.
+          for (auto& input : inputs) KeepNames(input.columns, rel.columns);
+          preds.insert(preds.begin(), joins->on.begin(), joins->on.end());
+          const auto at = leaves.erase(leaves.begin() + static_cast<std::ptrdiff_t>(i));
+          leaves.insert(at, std::make_move_iterator(inputs.begin()), std::make_move_iterator(inputs.end()));
+          continue;
+        }
+        FilterInnerJoins(st, leaves, i, preds);
+      }
       waiting.emplace_back();
       ++i;
       continue;
@@ -2044,6 +2073,15 @@ std::vector<ExprAst> Conjuncts(const ExprAst& pred) {
 
 bool CanFail(PlannerState& st, const ExprAst& condition, const std::vector<ColumnRef>& columns) {
   return !IsNonThrowingBound(columns, BindCondition(st, condition, columns));
+}
+
+size_t TablesToOrder(const Relation& rel) {
+  detail::CheckStack();
+  const auto* joins = InputsOf(rel);
+  if (!joins || joins->type) return 1;
+  size_t tables = 0;
+  for (const auto& input : joins->inputs) tables += TablesToOrder(input);
+  return tables;
 }
 
 bool JoinsCanFail(PlannerState& st, const Relation& rel) {

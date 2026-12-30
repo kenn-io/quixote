@@ -550,6 +550,12 @@ correlated subquery is not checked for the rows they remove.
     compares the subquery with the left tables stays above the join. In the subquery
     it would add a column to the domain, which can then have far more rows.
 
+    A subquery that reads nothing of the left tables needs no domain. It joins them
+    as a derived table does, and `OrderWithOthers` in `src/sql/planner.cc` lets the
+    tables behind it join in the same order. It does not if a condition of these
+    joins can fail, which could then see a row that it does not see in the written
+    order, or for more than eight tables.
+
     `PlannerState::subquery_facts` keeps that answer, and the column names of the
     `FROM` of every subquery, for the rest of the statement. The names decide how a
     subquery is planned, and finding them means planning its `FROM`. Doing that each

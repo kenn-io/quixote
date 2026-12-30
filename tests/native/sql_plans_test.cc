@@ -145,7 +145,20 @@ void LateralThatReadsNothingOutside(const std::shared_ptr<Runtime>& runtime) {
            std::string("t, LATERAL (SELECT u.a, row_number() OVER (ORDER BY u.b) AS n FROM u) l WHERE l.a = t.a"),
            "t, " + u + "l JOIN w ON w.c = l.a WHERE l.a = t.a AND l.b = 2", "t CROSS JOIN " + u + "l LEFT JOIN w ON w.c = l.a WHERE l.b = 2"})
     Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
-  // With more tables beside it, the order can be another one. But each condition is still tested on its table, and none on pairs.
+  // With more tables beside it, all of them are put in one order.
+  for (const std::string& rest : {
+           "t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a AND w.d = t.a", "t, " + u + "l, w WHERE l.a = w.c", "t, " + u + "l, w x, w WHERE l.a = x.c AND x.d = w.d AND t.a = w.c",
+           "t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND l.b = 2 AND 6 // w.c = 2"})
+    Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
+  // Not if a condition could then fail for a row that it does not see now.
+  for (const std::string& sql : {"SELECT * FROM t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND 6 // l.b = w.d", "SELECT * FROM t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND 6 // l.b = 3",
+                                 "SELECT * FROM t JOIN " + u + "l ON 6 // l.b > t.a, w WHERE l.a = w.c AND t.a = w.d"})
+    Check(session, {{sql, {{"cross join", 1}}}});
+  // Finding an order takes longer with each table, so more than eight stay as they are written.
+  std::string chain = "SELECT * FROM t", where = " WHERE t.a = w.d AND l0.a = w.c";
+  for (int i = 0; i < 9; ++i) chain += ", " + u + "l" + std::to_string(i), where += i ? " AND l" + std::to_string(i) + ".a = l0.a" : "";
+  Check(session, {{chain + ", w" + where, {{"cross join", 8}}}});
+  // Each condition is still tested on its table, and none on pairs.
   for (const std::string& rest : {"t, " + u + "l, w WHERE l.a = w.c AND l.b = 2", "t, w, " + u + "l WHERE l.a = w.c AND w.d = 5", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a WHERE l.b = 2",
                                   "t, " + u + "l, " + u + "m WHERE l.a = m.a AND m.b = 2", "t, " + u + "l, " + u + "m WHERE l.b = 2 AND m.b = t.b AND l.a = 1"})
     Check(session, {{"SELECT * FROM " + rest, {{"table -> filter", 1}, {") -> filter", 0}}}});
