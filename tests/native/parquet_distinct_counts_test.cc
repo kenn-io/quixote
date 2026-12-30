@@ -26,9 +26,10 @@ const std::string kRows =
 
 class Tables {
  public:
-  Tables(const Folder& folder, bool disk) : session_(MakeTestRuntime({2, 1, 64 << 20, disk ? folder.path : std::filesystem::path()}), 32 << 20) {
-    const auto rows = Make(kRows);
-    const auto path = (folder.path / "rows.parquet").string();
+  Tables(const Folder& folder, bool disk, const std::string& name = "rows", const std::string& sql = kRows)
+      : session_(MakeTestRuntime({2, 1, 64 << 20, disk ? folder.path : std::filesystem::path()}), 32 << 20) {
+    const auto rows = Make(sql);
+    const auto path = (folder.path / (name + ".parquet")).string();
     if (!std::filesystem::exists(path)) WriteParquet(session_.FromTable(rows), path, {.row_group_rows = 30, .page_rows = 30});
     session_.RegisterQuery("file", ScanParquet(session_, path));
     session_.RegisterTable("memory", rows);
@@ -89,6 +90,12 @@ void SumsHaveToBeExact(const Folder& folder) {
   CHECK(two_steps("sum(CASE WHEN b THEN 15000000000000000 ELSE a END)") && !two_steps("sum(CASE WHEN b THEN 16000000000000000 ELSE a END)"));
   CHECK(two_steps("avg(CASE WHEN b THEN 30000000000000 ELSE a END)") && !two_steps("avg(CASE WHEN b THEN 31000000000000 ELSE a END)"));
   CHECK(!two_steps("sum(wide)") && !two_steps("avg(wide)") && !two_steps("sum(CASE WHEN b THEN wide ELSE 0 END)"));
+  // Three times this number is 2^53 + 1, which is not a DOUBLE, and with one less it fits.
+  Tables three(folder, true, "three", "SELECT 1 AS k, range AS x FROM range(3)");
+  const auto average = [&](const std::string& value) {
+    return three.TwoSteps("SELECT k, count(DISTINCT x) AS xs, avg(CASE WHEN x >= 0 THEN " + value + " ELSE 0 END) AS v FROM {} GROUP BY k");
+  };
+  CHECK(!average("3002399751580331") && average("3002399751580330"));
   // Nobody knows how many rows a join or a list makes.
   for (const std::string more : {" JOIN (SELECT range % 2 AS one FROM range(4)) AS j USING (one)", ", unnest([a, i]) AS u(e)"})
     CHECK(two_steps("sum(a)", more) && two_steps("sum(CASE WHEN a > 0 THEN 1 ELSE 0 END)", more) && !two_steps("sum(i)", more) && !two_steps("avg(a)", more));

@@ -23,15 +23,14 @@ ExprPtr Reduction(Op op, const Type& type, bool nullable, ExprPtr operand) {
 }
 
 // The most rows that the stage can read. No query reads more than 2^46.
-double MostRows(const BoundPlan& stage, const Input& input) {
-  constexpr double kMost = 0x1p46;
+uint64_t MostRows(const BoundPlan& stage, const Input& input) {
+  constexpr uint64_t kMost = uint64_t{1} << 46;
   for (const auto* below = stage.upstream.get(); below; below = below->upstream.get()) if (below->unnest) return kMost;
-  const auto rows = input.scan ? input.scan->EstimatedRows() : std::nullopt;
-  return rows ? std::min(kMost, static_cast<double>(*rows)) : kMost;
+  return std::min(kMost, input.scan ? input.scan->EstimatedRows().value_or(kMost) : kMost);
 }
 
 // Whether the sums of parts of the operand give the same as the sum of all rows.
-bool AddsUp(const BoundExpr& reduction, double rows) {
+bool AddsUp(const BoundExpr& reduction, uint64_t rows) {
   const auto& type = reduction.left->type;
   // A sum of `rows` numbers of 18 digits has at most 32.
   if (type.id() == TypeId::Decimal128) return reduction.op == Op::Sum && type.precision() <= 18;
@@ -39,14 +38,14 @@ bool AddsUp(const BoundExpr& reduction, double rows) {
   if (!type.integer_bits()) return false;
   // No part may leave 64 bits where the whole does not. The sum for an average has to be exact as a DOUBLE as well, as the
   // average of all rows is rounded only once.
-  return static_cast<double>(LargestInteger(*reduction.left)) * rows <= (reduction.op == Op::Avg ? 0x1p53 : 0x1p62);
+  return LargestInteger(*reduction.left) * rows <= Int128{1} << (reduction.op == Op::Avg ? 53 : 62);
 }
 }  // namespace
 
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
   if (!stage.many_groups || !stage.aggregate || stage.keys.empty()) return {};
   ExprPtr x;
-  const double rows = MostRows(stage, input);
+  const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {
     switch (value->op) {
       case Op::CountDistinct:
