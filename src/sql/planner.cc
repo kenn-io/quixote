@@ -1231,6 +1231,14 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
       const size_t idx = deps.empty() ? 0 : *deps.begin();
       plan_with_waiting(idx);
       on_leaf[idx].push_back(BindCondition(st, p, leaves[idx].columns));
+      // If it is not true, none of the other tables has to be read either.
+      const auto& bound = detail::ExprAccess::Get(on_leaf[idx].back());
+      if (deps.empty() && (bound.op == detail::Op::TypedNull || (bound.op == detail::Op::Literal && !bound.value))) {
+        for (size_t i = 1; i < leaves.size(); ++i) {
+          plan_with_waiting(i);
+          on_leaf[i].push_back(on_leaf[idx].back());
+        }
+      }
     } else {
       // Extract common equalities across OR arms as join-key candidates; defer per-leaf
       // OR factor pushdown until after checking all multi-leaf predicates for errors.

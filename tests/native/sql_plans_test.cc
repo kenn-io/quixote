@@ -111,6 +111,19 @@ void ConditionsMoveIntoLateral(const std::shared_ptr<Runtime>& runtime) {
                   {"SELECT * FROM t, LATERAL (" + plain + " ORDER BY u.a LIMIT 1) l WHERE l.b = 2", {{scan, 0}}},
                   // With one more column of t, the subquery would be planned for more values.
                   {"SELECT * FROM t, LATERAL (" + plain + ") l WHERE l.b = t.b", {{scan, 0}}}});
+  // So is one on a constant or on a column of t that the subquery passes on. Nothing is left to test on the pairs.
+  const std::string pairs = ") -> filter";
+  const auto item = [](const std::string& s) { return "SELECT u.a, " + s + " AS s FROM u WHERE u.a < t.a"; };
+  for (const std::string s : {"3", "NULL::INTEGER", "NULL", "t.b"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + item(s) + ") l WHERE l.s = 2", {{pairs, 0}}},
+                    {"SELECT * FROM t, LATERAL (" + item("u.b") + " UNION ALL " + item(s == "3" ? "3::INTEGER" : s) + ") l WHERE l.s = 2", {{pairs, 0}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + item("u.b + 1.5::DOUBLE") + ") l WHERE l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + ") l WHERE 6 // l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + " LIMIT 1) l WHERE l.s = 2", {{scan, 0}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + item("3") + ") l ON true WHERE l.s = 2 OR l.s IS NULL", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (SELECT 3 AS s, count(*) FROM u WHERE u.a < t.a GROUP BY ALL) l WHERE l.s = 2", {{pairs, 1}}},
+                  // And if no row can come out, neither of the tables is read.
+                  {"SELECT * FROM t JOIN u ON t.a = u.a WHERE false", {{scan, 2}}}});
 }
 
 // A LATERAL subquery that reads nothing of the tables to its left is joined as if the word was not there.

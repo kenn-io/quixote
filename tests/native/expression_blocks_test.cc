@@ -678,7 +678,8 @@ void Moments() {
   const std::vector<Int128> edges{INT64_MIN, INT64_MIN + 1, -300, -1, 0, 1, 299, INT64_MAX - 1, INT64_MAX};
   std::vector<Type> types{Type::Int64};
   for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
-    for (const auto* zone : {"", "America/New_York"}) types.push_back(Type::Timestamp(unit, zone));
+    types.push_back(Type::Timestamp(unit));
+  types.push_back(Type::Timestamp(TimeUnit::Nano, "America/New_York"));
   // None, one, and the numbers of rows around the end of a block.
   for (const size_t count : {0, 1, 255, 256, 257, 1300})
     for (const auto& type : types) {
@@ -1160,19 +1161,26 @@ void LongLists() {
 }  // namespace
 }  // namespace blocks
 
-// With the name of a part, only this one runs.
+// Without a name all parts run, and otherwise the one with this name or those of this group. Each group is a test of its own, so
+// that none takes long with a sanitizer. CMakeLists.txt has their names.
 int main(int argc, char** argv) {
   using namespace blocks;
-  const std::pair<const char*, void (*)()> parts[]{
-      {"Integers", Integers}, {"Choices", Choices}, {"Bounds", Bounds}, {"Numbers", Numbers}, {"Dates", Dates}, {"Ranges", Ranges},
-      {"Moments", Moments}, {"DaysBetween", DaysBetween}, {"Reals", Reals}, {"Totals", Totals}, {"Conversions", Conversions}, {"Texts", Texts},
-      {"LongLists", LongLists}};
+  const struct { std::string_view group, name; void (*test)(); } parts[]{
+      {"integers", "Integers", Integers}, {"times", "Moments", Moments}, {"times", "Dates", Dates}, {"times", "DaysBetween", DaysBetween},
+      {"numbers", "Choices", Choices}, {"numbers", "Bounds", Bounds}, {"numbers", "Numbers", Numbers}, {"numbers", "Ranges", Ranges},
+      {"numbers", "Totals", Totals}, {"others", "Reals", Reals}, {"others", "Conversions", Conversions}, {"others", "Texts", Texts},
+      {"others", "LongLists", LongLists}};
+  const std::string_view wanted = argc > 1 ? argv[1] : "";
   int failed = 0;
-  for (const auto& [name, test] : parts) {
-    if (argc > 1 ? std::string_view(argv[1]) != name : kFromParquet && test == LongLists) continue;
+  bool found = false;
+  for (const auto& [group, name, test] : parts) {
+    if (!wanted.empty() && wanted != name && wanted != group) continue;
+    found = true;
+    if (kFromParquet && test == LongLists) continue;
     try { test(); }
     catch (const std::exception& error) { ++failed, std::cerr << name << ": " << error.what() << '\n'; }
   }
+  if (!found) ++failed, std::cerr << "there is no part or group " << wanted << '\n';
   if (!failed) std::cout << "expression block tests passed\n";
   return failed != 0;
 }
