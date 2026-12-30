@@ -20,6 +20,8 @@ our Linux machines, so `comparisons` can name suites of a machine that is not re
 their comparisons with the clients count, and not their times. A machine that we could not measure
 again keeps its results of the set before: `[[earlier]]` names it, the `data` if that is not all, and
 the `main`, `also` and `version` of that set. Every table and chart with such results says so.
+Fewer threads take hours more, so `[[later]]` can name a `machine` and the `threads` whose results are
+not there yet. The marker `not_ready` tells a reader.
 
 A marker in a page names one of the functions of `Pages` below and its arguments:
 
@@ -259,12 +261,12 @@ def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
             {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
 
 
-def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine], only_in_text: Iterable[str] = ()) -> list[str]:
+def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine], only_in_text: Iterable[str] = (), later: Iterable[dict] = ()) -> list[str]:
     """What the set lacks to be complete, on any of these machines. It may leave out an engine that is only in a text, but no round of it."""
     found = []
     for machine in machines:
         for cell in cells(machine):
-            if cell.part == RELEASE and not release:
+            if cell.part == RELEASE and not release or any(machine.name == entry["machine"] and cell.threads in entry["threads"] for entry in later):
                 continue
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
@@ -407,11 +409,18 @@ def collect(data: Path) -> dict:
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
     if unused := [entry for entry in spec.get("earlier", []) if not any(_edition(spec, table)["main"] == entry["main"] and table.split("/")[1] == entry["machine"] for table in tables)]:
         raise ValueError(f"published.toml has an [[earlier]] for {unused[0]['machine']}, but none of its results are there")
+    for entry in spec.get("later", []):
+        # Some engines at a thread count that others lack would make a table with holes.
+        if arrived := sorted({n for name, table in tables.items() if name.split("/")[1] == entry["machine"] for result in table["engines"].values() for n in result["threads"] if int(n) in entry["threads"]}, key=int):
+            raise ValueError(f"published.toml has a [[later]] for {entry['machine']}, but results at {', '.join(arrived)} threads are there")
+        if entry["machine"] not in (m.name for m in machines) or not {*entry["threads"]} < {*next(m.threads for m in machines if m.name == entry["machine"])}:
+            raise ValueError(f"a [[later]] in published.toml has to name some thread counts of a machine of this set: {entry}")
     if unknown := {*spec.get("not_in_tables", [])} - {*SHOWN}:
         raise ValueError(f"not_in_tables has {min(unknown)}, which the tables would not show")
-    if lacking := _missing(tables, clients, spec.get("release"), machines, spec.get("not_in_tables", [])):
+    if lacking := _missing(tables, clients, spec.get("release"), machines, spec.get("not_in_tables", []), spec.get("later", [])):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []),
+            "later": [{"machine": e["machine"], "threads": e["threads"]} for e in spec.get("later", [])],
             "earlier": [{"machine": e["machine"], "data": e.get("data", []), "main": e["main"], "also": e.get("also", []), "version": e["version"]} for e in spec.get("earlier", [])],
             "not_in_tables": spec.get("not_in_tables", []),
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
@@ -592,8 +601,9 @@ class Pages:
         return "\n".join([*lines, *self._failures(place, self._rows(place), [threads])])
 
     def not_ready(self) -> str:
-        """The machines of a set that this page does not have yet."""
+        """The machines of a set, or their thread counts, that this page does not have yet."""
         labels = [machine.label for machine in MACHINES.values() if machine.name not in self.summary["machines"]]
+        labels += [f"{LABELS[e['machine']]} with {', '.join(map(str, e['threads'][:-1]))}{' and ' * (len(e['threads']) > 1)}{e['threads'][-1]} threads" for e in self.summary.get("later", [])]
         return f"Not here yet, because their results are not complete: {' and '.join(labels)}." if labels else ""
 
     def disk(self, place: str, threads: str) -> str:

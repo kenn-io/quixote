@@ -363,6 +363,30 @@ def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
         publish.collect(data)
 
 
+def test_a_page_can_begin_with_the_highest_thread_count(data: Path):
+    later = '[[later]]\nmachine = "epyc-7763"\nthreads = [8]\n'
+    describe(data, extra=later)
+    with pytest.raises(ValueError, match="a \\[\\[later\\]\\] for epyc-7763, but results at 8 threads are there"):
+        publish.collect(data)
+    for path in (data / "set").rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["threads"] != 8]))
+        for result in path.parent.glob("*-8t-*.json"):
+            result.unlink()
+    summary = publish.collect(data)
+    assert "| Engine | Files | 64 threads |\n" in publish.render(f"threads {WARM}", summary)
+    assert publish.render("not_ready", summary) == "Not here yet, because their results are not complete: AMD EPYC 7763 with 8 threads."
+    # Without the entry they are missing, and one for all thread counts would hide a machine.
+    describe(data)
+    with pytest.raises(ValueError, match="at 8 threads has 0 of 2 rounds"):
+        publish.collect(data)
+    describe(data, extra=later.replace("[8]", "[64, 8]"))
+    with pytest.raises(ValueError, match="results at 64 threads are there"):
+        publish.collect(data)
+    describe(data, extra=later.replace("[8]", "[7]"))
+    with pytest.raises(ValueError, match="has to name some thread counts of a machine of this set"):
+        publish.collect(data)
+
+
 def test_a_machine_can_keep_its_results_of_the_set_before_and_everything_says_so(data: Path, monkeypatch):
     laptop, before = whole_set.Machine("m5max", "Apple M5 Max", (18,), ("tpch-100",), 0.5), "c" * 40
     monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("arm", 18): laptop})
