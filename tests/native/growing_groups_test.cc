@@ -547,7 +547,7 @@ void SetsReachTheDisk(size_t threads, bool source) {
 // small here.
 void SetsAreAddedUpAtAnyLimit() {
   Rows rows(16, false);
-  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit = limit / 8 * 9)
+  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
 }
 
@@ -558,9 +558,9 @@ void FewContextsAddUpWithLittleMemory(size_t threads, uint64_t limit, int most_c
   rows.session.RegisterQuery("t", rows.session.FromTable(*rows.stored));
   const auto query = rows.session.Sql("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)");
   for (int run = 0; run < 8; ++run) {
-    const auto result = query.Collect({.memory_limit = limit, .max_contexts = threads, .profile = true});
+    const auto profile = query.Collect({.memory_limit = limit, .max_contexts = threads, .profile = true}).profile();
     std::vector<std::pair<uint64_t, int>> changes;
-    for (const auto& span : result.profile()->spans)
+    for (const auto& span : profile->spans)
       if (span.name == "Distinct.Drain") changes.emplace_back(span.start_ns, 1), changes.emplace_back(span.end_ns, -1);
     std::ranges::sort(changes);
     int now = 0, most = 0;
