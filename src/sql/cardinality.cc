@@ -86,6 +86,28 @@ const BoundExpr* UnwrapLiteral(const BoundExpr* e) {
   return nullptr;
 }
 
+// A column and what is added to it: for DATE '1970-01-01' + n the column n and 0. With the bounds of the column, a condition on such
+// a value says as much as one on the column itself.
+struct ShiftedCol {
+  const BoundExpr* col = nullptr;
+  Type type = Type::Int64;  // of literals to compare with
+  Int128 by = 0;
+  explicit operator bool() const { return col; }
+};
+
+ShiftedCol UnwrapShiftedCol(const BoundExpr* e) {
+  if (const auto* col = UnwrapLosslessCol(e)) return {col, col->type};
+  if (!e || !e->left || !e->right) return {};
+  const bool sum = (e->op == Op::Add && e->type.integer_bits()) || e->op == Op::DateAddDays;
+  if (!sum && !(e->op == Op::Subtract && e->type.integer_bits())) return {};
+  const auto* left = UnwrapLosslessCol(e->left.get());
+  const auto* right = sum ? UnwrapLosslessCol(e->right.get()) : nullptr;
+  if (const auto* number = UnwrapLiteral(e->right.get()); left && number)
+    return {left, e->type, sum ? detail::LiteralNumber(*number) : -detail::LiteralNumber(*number)};
+  if (const auto* number = UnwrapLiteral(e->left.get()); right && number) return {right, e->type, detail::LiteralNumber(*number)};
+  return {};
+}
+
 struct ScaledIntBound {
   int64_t value = 0;
   bool open = false;
@@ -175,6 +197,16 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
     return std::nullopt;
   }
   return ScaledIntBound{static_cast<int64_t>(val), eff_open, exact};
+}
+
+// The same for the column of a shifted one.
+std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, const ShiftedCol& shifted, BoundDir dir, bool open) {
+  auto bound = LiteralAsColumnBound(lit, shifted.type, dir, open);
+  if (!bound || !shifted.by) return bound;
+  const auto value = bound->value - shifted.by;
+  if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) return std::nullopt;
+  bound->value = static_cast<int64_t>(value);
+  return bound;
 }
 
 bool IsAlwaysNullPredicate(const BoundExpr& expr) {
@@ -390,7 +422,8 @@ double EstimatePredicateSelectivity(
           expr->otherwise->op == Op::TypedNull) {
         return 0.0;
       }
-      const auto* col = UnwrapLosslessCol(expr->left.get());
+      const auto shifted = UnwrapShiftedCol(expr->left.get());
+      const auto* col = shifted.col;
       const auto* lo_lit = UnwrapLiteral(expr->right.get());
       const auto* hi_lit = UnwrapLiteral(expr->otherwise.get());
       if (col && lo_lit && hi_lit) {
@@ -409,8 +442,8 @@ double EstimatePredicateSelectivity(
               std::swap(first_lit, second_lit);
             }
           }
-          auto lo_v = LiteralAsColumnBound(*first_lit, col->type, BoundDir::Lower, false);
-          auto hi_v = LiteralAsColumnBound(*second_lit, col->type, BoundDir::Upper, false);
+          auto lo_v = LiteralAsColumnBound(*first_lit, shifted, BoundDir::Lower, false);
+          auto hi_v = LiteralAsColumnBound(*second_lit, shifted, BoundDir::Upper, false);
           if (lo_v && hi_v) {
             if (lo_v->value > hi_v->value) {
               r.empty = true;
@@ -434,21 +467,22 @@ double EstimatePredicateSelectivity(
       if (expr->left->op == Op::TypedNull || expr->right->op == Op::TypedNull) {
         return 0.0;
       }
-      const auto* lhs_col = UnwrapLosslessCol(expr->left.get());
-      const auto* rhs_col = UnwrapLosslessCol(expr->right.get());
+      const auto lhs_col = UnwrapShiftedCol(expr->left.get());
+      const auto rhs_col = UnwrapShiftedCol(expr->right.get());
       const auto* lhs_lit = UnwrapLiteral(expr->left.get());
       const auto* rhs_lit = UnwrapLiteral(expr->right.get());
       const bool normal = lhs_col && rhs_lit;
       const bool reversed = !normal && rhs_col && lhs_lit;
       if (normal || reversed) {
-        const BoundExpr* col = normal ? lhs_col : rhs_col;
+        const auto& shifted = normal ? lhs_col : rhs_col;
+        const BoundExpr* col = shifted.col;
         const BoundExpr* lit = normal ? rhs_lit : lhs_lit;
         auto& r = ranges[col->column];
         if (col->column < col_stats.size() && col_stats[col->column].has_int_bounds) {
           const bool open = (expr->op == Op::Less);
           const BoundDir dir = (expr->op == Op::Equal) ? BoundDir::Exact
                              : normal ? BoundDir::Upper : BoundDir::Lower;
-          if (auto iv = LiteralAsColumnBound(*lit, col->type, dir, open)) {
+          if (auto iv = LiteralAsColumnBound(*lit, shifted, dir, open)) {
             if (expr->op == Op::Equal) {
               if (!iv->exact) { r.empty = true; continue; }
               TightenLower(r, iv->value, false);
