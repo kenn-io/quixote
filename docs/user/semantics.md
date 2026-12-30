@@ -961,4 +961,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
+Grouped aggregates go to disk only when their next step does not fit into the budget. Sorts, joins and `count(DISTINCT)` go there much earlier, and then
+take several times as long ([#1297](https://github.com/kenn-io/quixote/issues/1297)). So if your data fit into memory, do not set a directory.
+
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

@@ -422,7 +422,7 @@ By default, Python and ADBC use 80% of the machine's or container's memory,
 with a quarter per query, and you can set explicit bounds per runtime, session,
 or query. With a [spill directory](python.md#disk-spilling), sorts, Grace hash
 joins, grouped aggregates, and set operations write temporary runs to disk when
-the budget is used up. Without one, such a query fails. The budget does not
+the budget runs short. Without one, such a query fails. The budget does not
 cover Arrow data that you pass in or results that you hold
 ([details](semantics.md#memory-budgets)).
 
