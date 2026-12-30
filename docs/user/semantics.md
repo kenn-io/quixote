@@ -27,8 +27,9 @@ NaN if the Float64 calculation overflows.
 `bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
 integers and return their type, or null if there are none.
 
-`any_value()` returns one non-null input with its original type, or null if
-there is none. The chosen value can vary with execution order. Within a group
+`any_value()` returns one non-null input with its original type. It is null only
+if all inputs are null, so it never gives a null where there is a value. The
+chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
 nullable, because no input still returns one row.
 
@@ -130,18 +131,21 @@ group that a later step drops, or one that no later step reads.
 ### Lists, structs and maps
 
 A null list and an empty list are distinct. List length counts null elements.
-Python and C++ count the elements of a list in two ways, and SQL only from 1. A
-negative number counts from the end everywhere. For the list `[10, 20]`:
+Python and C++ count positions as Python does, from 0 and without the end of a
+slice. SQL counts from 1, and with the end. A negative number counts from the end
+everywhere. For the list `[10, 20]`:
 { #positions-in-a-list }
 
-| Expression | First element | Result |
-| --- | --- | --- |
-| `list_element(1)`, C++ `ListElement(1)` | 0 | 20 |
-| `slice(1, 1)`, C++ `Slice`, both ends included | 1 | `[10]` |
-| SQL `l[1]`, `list_element(l, 1)` | 1 | 10 |
-| SQL `l[1:1]`, both ends included | 1 | `[10]` |
+| Python | C++ | SQL | Result |
+| --- | --- | --- | --- |
+| `items[0]` | `ListElement(0)` | `items[1]` | 10 |
+| `items[-1]` | `ListElement(-1)` | `items[-1]` | 20 |
+| `items[0:1]` | `SliceRange(0, 1)` | `items[1:1]` | `[10]` |
+| `items[1:]` | `SliceRange(1)` | `items[2:]` | `[20]` |
 
-An absent element is null, as SQL `l[0]` is, and a slice without elements is empty.
+An absent element is null, as SQL `items[0]` is, and a slice without elements is
+empty. The same slices cut a text by its characters: `name[1:-1]` leaves out the
+first and the last one. The ends of a slice can be expressions, and it has no step.
 
 Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
@@ -679,9 +683,17 @@ For Float32 and Float64 keys, positive and negative zero match, and NaNs match e
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
 row, or `how="full"` to keep unmatched rows from both inputs.
-All four joins retain both sets of columns. On an unmatched row, every
-column from the missing side is null, including its join keys.
-Right fields that share a left name get `suffix` (default `"_right"`).
+All four joins keep the columns of both sides. On an unmatched row, every
+column from the missing side is null.
+
+A key in `on` is one column of the result, as with `USING` in SQL. It stands in its
+place among the left columns and has its value in every row, also where only the
+right side has the row. So a null in the key does not show that a row has no
+match: look at another column that is never null in its own table. To keep the keys
+of both sides, name them twice, as in `left_on="id", right_on="id"`. Then the key of
+the missing side is null.
+
+Other right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
 every pair. Hash joins can spill to disk when the runtime has a spill
 directory; cross joins keep their build input in memory.
@@ -702,9 +714,9 @@ least one key where you can.
 
 `trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
 its symbol at or before the trade's time. It keeps every left row once, in its
-order, and the right columns are null where there is no such row. Like a left
-join it also keeps the right key and time, with the suffix, so that you can tell
-how old the match is.
+order, and the right columns are null where there is no such row. The keys in `by`
+are there once. The time of the right row is a column too, with the suffix if it
+has the same name, so that you can tell how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.

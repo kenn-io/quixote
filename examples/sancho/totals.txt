@@ -1,0 +1,5 @@
+sym   name       trades  volume  highest
+text  text       int     int     float?
+AAPL  Apple      4       750     181.25
+KO    Coca-Cola  0       0       missing
+MSFT  Microsoft  2       300     420.75

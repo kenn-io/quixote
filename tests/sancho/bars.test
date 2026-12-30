@@ -232,3 +232,84 @@ table result: each row of trades
   volume = last(longer of sym known by ts).volume
 ----
 line 9, column 42: a group would be known more than 292 years after its beginning
+
+# A bar over all symbols opens and closes by the time, and not by the symbol. Two trades of one time stand as in the table, so A before B.
+statement ok
+CREATE TABLE market AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:31:00+00', 20.0::DOUBLE, 5::BIGINT), ('B', TIMESTAMPTZ '2026-01-05 14:32:00+00', 21.0, 5), ('B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 22.0, 1),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0, 5), ('A', TIMESTAMPTZ '2026-01-05 14:34:00+00', 11.0, 2), ('A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 12.0, 1)) AS t(sym, ts, price, size)
+
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each group of market by start = floor(ts, 5 min)
+  open  = first(price)
+  close = last(price)
+  big   = arg_max(price, size)
+----
+start timestamp(ns, UTC)  open float64  close float64  big float64
+2026-01-05 14:30:00+00    10.0          11.0           10.0
+2026-01-05 14:35:00+00    12.0          22.0           12.0
+
+query
+SELECT time_bucket(INTERVAL '5 minutes', ts) AS start, first(price ORDER BY ts, sym) AS open, last(price ORDER BY ts, sym) AS close FROM market GROUP BY 1 ORDER BY 1
+----
+start timestamp(us, UTC)  open float64  close float64
+2026-01-05 14:30:00+00    10.0          11.0
+2026-01-05 14:35:00+00    12.0          22.0
+
+# So does `within`, and a group of a sorted table with a time. Without a time `sort by` says which one is the first.
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of market where ts < floor(ts, 1 h) + 35 min
+  hindsight open  = first(price within floor(ts, 5 min))
+  hindsight close = last(price within floor(ts, 5 min))
+----
+sym utf8  ts timestamp(ns, UTC)   open float64  close float64
+A         2026-01-05 14:30:00+00  10.0          11.0
+A         2026-01-05 14:34:00+00  10.0          11.0
+B         2026-01-05 14:31:00+00  10.0          11.0
+B         2026-01-05 14:32:00+00  10.0          11.0
+
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+
+table sorted: each row of market
+  keep price
+  sort by price down
+
+table result: each group of sorted by start = floor(ts, 5 min)
+  open  = first(price)
+  close = last(price)
+----
+start timestamp(ns, UTC)  open float64  close float64
+2026-01-05 14:30:00+00    10.0          11.0
+2026-01-05 14:35:00+00    22.0          12.0
+
+program
+input market
+  sym : text
+  price : float
+
+table sorted: each row of market
+  keep all
+  sort by price down
+
+table result: each group of sorted by sym
+  highest = first(price)
+  lowest  = last(price)
+----
+sym utf8  highest float64  lowest float64
+A         12.0             10.0
+B         22.0             20.0

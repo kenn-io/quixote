@@ -158,6 +158,7 @@ A table is a finite *sequence* of rows. Besides its columns it has
 
 **Nobody checks a key of an input.** Two rows with the same key are an error only for a lookup
 that asks for this key, because there it matters which of the two is meant.
+[A lookup is made](#errors) for every row, also if the value is not needed in the end.
 
 The rows of an input stand by its series and then by its time, a missing value last. Rows of one
 series and one time stay in the order of the source. For an input that is the order of the data:
@@ -171,12 +172,15 @@ Each step takes the finished result of the one before.
 1. **Rows of the source.** A `where` keeps those for which its condition is true. False and
    missing both drop a row. A dropped row computes nothing, also in lines above the `where`.
 2. **Groups.** `each group of T by a, b` makes a group of all rows with the same `a` and `b`. The
-   members keep their order. Every such group has a member. `one group of T` makes one group, also
-   of no rows. From here on a group is one row.
+   members stand [by time](#aggregates). Every such group has a member. `one group of T` makes one
+   group, also of no rows. From here on a group is one row.
 3. **Roles and order.** `each row of T` has the key, the series, the time and the order of `T`. A
    table of groups has the group keys as its key. If one of them is made from the time of `T`, it
    is the time here, and the others are the series; if several are, the program says which one
-   with the word `time`. The rows stand by series and time, or by the keys if there is no time.
+   with the word `time`. If `T` has no clock, a key that is a moment and never missing takes this
+   place, or a date for which the program says `time`. It only puts the groups in order, and is no
+   clock. The header settles that: a `where` in it can say that a key is there, and one in a line
+   below comes too late. The groups stand by series and time, or by the keys if there is no time.
 4. **Columns.** Each line gives every row one value. A line can use only lines above it, so there
    is always an order in which they can be computed.
 5. **`having`** keeps the rows for which a condition on the finished columns is true. It never
@@ -187,8 +191,11 @@ Each step takes the finished result of the one before.
    more. Without one of the series or the time it has neither series nor time, so a timed table is
    then [open](#known-at).
 
-`sort by` changes the sequence in which the rows are given out. It does not change series and
-time: a window or lookup goes by those.
+**`sort by` changes the sequence in which the rows are given out,** in this table and in all that
+have its rows one by one, with `each row of` or `keep only`. The result, `first n rows`, and rows
+that are the same in another `sort by` go by it. It does not change series and time: a window goes
+by those, and takes rows of one series and one time as the source gives them. Aggregates go by the
+time, too, [if there is one](#aggregates).
 
 **The text can be read from top to bottom.** A `where` must stand above every line that looks at
 other rows of the table, because the filter is carried out first.
@@ -199,17 +206,23 @@ In a table of rows: a line above, then a column of the source, then a value of t
 own line, a name means the column of the source. `trades.price` is that column anywhere.
 
 An aggregate in a table of groups goes over the members, so in it a name is a column of the
-member. **If the same name also stands for another value above, the program is refused.** After
-`volume = sum(volume)` nobody could be sure what `sum(volume)` adds up.
+member. The same holds for `where`, which chooses the members. A row of another table that a `let`
+has found belongs to the whole group, so it has no name there. **If the same name also stands for
+another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
+what `sum(volume)` adds up.
 
 ## Looking at other rows
 
 ### Rows of another table
 
-- `last(T of k from a through b)` is one row or none: the last one, in the order of `T`, whose
-  series are the *same as* `k` and whose time lies in the cut. `from` and `through` count the
-  bound itself, `after` and `before` do not, and `at b` is both. A bound that is missing lets
-  nothing through.
+**They stand by time, and rows of one time as the table gives them.** Without a time, all of them
+stand as the table gives them. So rows of several series that have one time stand by series,
+unless a `sort by` says something else.
+
+- `last(T of k from a through b)` is one row or none: the last one, in this order, whose series
+  are the *same as* `k` and whose time lies in the cut. `from` and `through` count the bound
+  itself, `after` and `before` do not, and `at b` is both. A bound that is missing lets nothing
+  through.
 - `known by c` keeps the rows that are [known](#known-at) by `c`.
 - `T[k]` is the row with this key, or none. A cut can stand behind it. If two rows have the key,
   that is an error, whatever the cut lets through: it is no key then.
@@ -230,8 +243,6 @@ member. **If the same name also stands for another value above, the program is r
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
   over one such name. `count(many)` counts the rows, and `exists(…)` is true if there is one.
-- They stand in the order of their table, so by series first and then by time, and `first` and
-  `last` go by that.
 
 ### Rows of this table
 
@@ -258,13 +269,23 @@ refused, because whoever writes `last 20 rows of price` there means the rows of 
 In an aggregate along a window the row that is walked is the current one. So in
 `mean(last 20 rows of price - prior(price))` each of the 20 steps has its own `prior`.
 
+**A window makes another row of this table the current one, and a row of another table does not
+come along.** So `prior(o.price)` in the condition behind `orders as o where`, and `prior` of a
+column of many rows, mean nothing and are refused.
+
 ### Aggregates
 
 An aggregate goes over one sequence of rows. A row takes part if the `where` of the aggregate is
 true for it and all arguments are there.
 
+**The rows stand by time, and those of one time as their table gives them.** Without a time all of
+them stand as the table gives them. This is so for the members of a group, for `within`, and for
+rows of another table. So in bars over all symbols `last(price)` is the last price of all, and not
+that of the last symbol. In a table without a time it is the last one after a `sort by`.
+
 - The `count` and the `sum` of nothing are 0, all others are missing.
 - `first` and `last` are the first and the last value that is there, in the order of the rows.
+
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
   the first one.
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
@@ -291,16 +312,23 @@ other rows, too:
 - **all that a window goes along**, also if the window is still too short. So `prior(x * y, 7)` is
   an error if `x * y` does not fit in one row of the table, even in one of the last 7;
 - **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So
-  `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit.
+  `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit. In a `where`
+  that is every row that reaches the aggregate: the parts of an `and` are gone through one after
+  the other, and a row that one part drops does not reach the next;
+- **a lookup by key**, in the same way. So `0 if x else T[k].y` is an error if two rows of `T`
+  have the key `k`, also where `x` is true.
 
 But if nobody reads the column at all, none of this counts.
 
-**In one case it is open whether the program ends:** if a row has an error and only a later step
-leaves it out. That step can be a second `where`, `having`, `first n rows`, a condition of a table
-further down, or a lookup that asks for other rows. An implementation can make each table whole
-that the last one needs, and then the error counts. Or it can leave out what nobody asks for, as
-the engine often does. So a program must not rely on either. A `where` above the calculation is
-the way to keep such a row out.
+**In two cases it is open whether the program ends.** An implementation can compute a value that
+is not needed, and then the error counts. Or it can leave it out, as the engine often does. So a
+program must not rely on either.
+
+- *A row has an error and only a later step leaves it out.* That step can be a second `where`,
+  `having`, `first n rows`, a condition of a table further down, or a lookup that asks for other
+  rows. A `where` above the calculation is the way to keep such a row out.
+- *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
+  line can have been computed before the condition is.
 
 If there are several errors, it is open which one is reported.
 
@@ -355,15 +383,14 @@ data after a random moment, and compares (`tests/sancho_slow/`).
 
 ### The rule
 
-For each expression `e` the checker finds three numbers, all measured from the time of the row:
+For each expression `e` the checker finds two numbers, both measured from the time of the row:
 
 - **until(e)**: how long after that time the value can still depend on new data. *Never* if it
   cannot, *always* if no bound is known.
-- **low(e)** and **high(e)**, if `e` is a moment: the least and the most that it lies after that
-  time.
+- **high(e)**, if `e` is a moment: the most that it lies after that time.
 
-**What no line below covers has the bounds *always* and no low and high.** So a rule that somebody
-forgets refuses a program, and never lets one look ahead.
+**What no line below covers has the bound *always* and no high.** So a rule that somebody forgets
+refuses a program, and never lets one look ahead.
 
 | `e` | until(e) |
 | --- | --- |
@@ -399,16 +426,16 @@ them and from literals is one value, as if it stood there. So whether `through t
 looks ahead depends on the value of `wait`, and the program can be accepted with one value and
 refused with another.
 
-| `e` | low(e) | high(e) |
-| --- | --- | --- |
-| the time of the row | 0 | 0 |
-| the time of a member of the group | 0 | the delay of this table minus that of the source |
-| `e + D`, `e - D`, for a length `D` that is known before the data are read | low(e) ± `D` | high(e) ± `D` |
-| `floor(e, D)` | low(e) - `D` | high(e) |
-| `prior` of the time | none | 0 |
-| the time of a row found with `through b`, `at b` or `before b` | none | high(b) |
-| `greatest(…)`, `… if … else …`, `… otherwise …` | the smallest | the largest |
-| `least(…)` | the smallest | the smallest one of the operands without a `?`. If there is none, the largest one of all |
+| `e` | high(e) |
+| --- | --- |
+| the time of the row | 0 |
+| the time of a member of the group | the delay of this table minus that of the source |
+| `e + D`, `e - D`, for a length `D` that is known before the data are read | high(e) + `D`, high(e) - `D` |
+| `floor(e, D)` | high(e) |
+| `prior` of the time | 0 |
+| the time of a row found with `through b`, `at b` or `before b` | high(b) |
+| `greatest(…)`, `… if … else …`, `… otherwise …` | the largest |
+| `least(…)` | the smallest one of the operands without a `?`. If there is none, the largest one of all |
 
 A member of a bar has its own time, which lies up to the width of the bar after the beginning. So
 `mean(price - last(quotes of sym through ts).mid)` in a bar needs no mark: every quote that it
@@ -434,18 +461,18 @@ rules:
   a few zones. In St. John's, Goose Bay and Moncton it is not: for years their clocks went back at
   00:01, to 23:01 of the day before.
 
-For a date in a zone, low and high say where its end lies.
+For a date in a zone, high is about its end.
 
-| `e` | low(e) | high(e) |
-| --- | --- | --- |
-| `date(at, Z)` | low(at) | high(at) + longest |
-| `date(at, Z)` minus one or more days or months | none | high(at) + return |
-| any other date `d` minus one or more days or months | none | high(d) |
-| a date plus `n` days, if `n` is at least 0. Else the line for minus holds | its low | its high + `n` times step |
-| `floor(d, 1 month)` and others of a date | none | high(d) |
-| `midnight(d, Z)` | none | high(d - 1 day) |
-| `instant(d, c, Z)` | none | high(d) |
-| `floor(at, 1 day, Z)` and others of a moment | none | high(at) |
+| `e` | high(e) |
+| --- | --- |
+| `date(at, Z)` | high(at) + longest |
+| `date(at, Z)` minus one or more days or months | high(at) + return |
+| any other date `d` minus one or more days or months | high(d) |
+| a date plus `n` days. `n` is at least 0, because there is no other way to write it | its high + `n` times step |
+| `floor(d, 1 month)` and others of a date | high(d) |
+| `midnight(d, Z)` | high(d - 1 day) |
+| `instant(d, c, Z)` | high(d) |
+| `floor(at, 1 day, Z)` and others of a moment | high(at) |
 
 The end of the cut `before b` into a table whose time is a date is high(b - 1 day) plus its delay,
 and if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is
@@ -463,7 +490,9 @@ These lines need two facts about the zones. **A date that is skipped does not co
   come `w` after the start.
 - `each group of T` by `day = date(ts, Z)` has the delay of `T`, because a date counts from its
   end. By the first day of a period of at most `n` days it has that plus `n - 1` times step, and
-  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too.
+  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too. So all
+  periods of a kind count as long as the longest one. A shorter one is known later than it could
+  be, February by more than four days, but never too early.
 - Without such a key a table of groups has no clock, and is constant or open.
 
 **A table with a clock is accepted** if its source is not open, and until(e) is at most
@@ -519,9 +548,10 @@ that is how the delay was made. So if the group is due, all its members are. The
 other run has the same members: one more would have the same key, so it would be due and would
 match.
 
-**In the same order.** The rows stand by series, time and the order before, which are the same for
-due rows. `having` and `sort by` read only values that are the same. `first n rows` for each time
-counts only among rows of one time, and those are all due or none is.
+**In the same order.** The rows stand by series, time and the order before, or below a `sort by`
+as the source gives them. All of these are the same for due rows. `having` and `sort by` read only
+values that are the same. `first n rows` for each time counts only among rows of one time, and
+those are all due or none is.
 
 ## What is guaranteed
 

@@ -1,0 +1,7 @@
+input orders
+  day : date
+  amount : float
+
+table result: each group of orders
+    by month = floor(day, 1 month)
+  total = sum(amount)

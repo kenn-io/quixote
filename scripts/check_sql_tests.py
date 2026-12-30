@@ -163,8 +163,9 @@ class SlowSancho(DuckDB):
     def __init__(self):
         super().__init__()
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+        from sancho_slow import roles
         from sancho_slow.answers import ProgramFails, answer
-        self.answer, self.errors = answer, (ProgramFails, self.errors)
+        self.answer, self.compare_roles, self.errors = answer, roles.compare, (ProgramFails, self.errors)
 
     def leaves_out(self, test):
         return "core" not in test if "program" in test else "answer" in test
@@ -177,6 +178,7 @@ class SlowSancho(DuckDB):
             def __missing__(self, name):
                 return engine.query(f'SELECT * FROM "{name}"')
 
+        self.compare_roles(test["sql"], test["core"])
         return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):

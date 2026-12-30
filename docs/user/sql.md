@@ -14,6 +14,9 @@ column or a missing file is an error here already. The rows are read when you ca
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
 `sink_parquet()`.
 
+To write queries in Sancho alongside SQL on the same tables, see
+[Sancho for SQL users](sancho/from-sql.md).
+
 ## Register tables and run a query
 
 Run `examples/sql.py` to register an Arrow table, create a view and group it.
@@ -960,7 +963,7 @@ order of the list says nothing about the order in which they happen:
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
-all 22 TPC-H queries. On 64 cores SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
+all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
 

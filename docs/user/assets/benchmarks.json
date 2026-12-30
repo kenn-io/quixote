@@ -95,6 +95,45 @@
    ]
   },
   {
+   "name": "tpch-on-the-server",
+   "kind": "overview",
+   "title": "Total time on the server, lower is better",
+   "subtitle": "64 threads, data in memory, every query has run once before",
+   "engines": [
+    "quixote-sql-open",
+    "duckdb-metadata-cache",
+    "duckdb-dev-metadata-cache",
+    "clickhouse-local",
+    "datafusion-pushdown",
+    "polars"
+   ],
+   "at": [
+    [
+     "tpch-100/epyc-7763/warm-session",
+     64
+    ]
+   ]
+  },
+  {
+   "name": "clickbench-on-the-server",
+   "kind": "overview",
+   "title": "Total time on the server, lower is better",
+   "subtitle": "64 threads, data in memory, every query has run once before",
+   "engines": [
+    "quixote-sql-open",
+    "duckdb-metadata-cache",
+    "duckdb-dev-metadata-cache",
+    "clickhouse-local",
+    "datafusion-pushdown"
+   ],
+   "at": [
+    [
+     "clickbench/epyc-7763/warm-session",
+     64
+    ]
+   ]
+  },
+  {
    "name": "tpch-next-fastest",
    "kind": "runner_up",
    "title": "TPC-H: Quixote and the next fastest engine",

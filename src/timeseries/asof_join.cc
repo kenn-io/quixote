@@ -182,13 +182,14 @@ class AsofJoin final : public SeriesProbe {
 
 std::shared_ptr<const JoinPlan> BindAsofJoin(JoinChild left, JoinChild right,
     std::vector<std::string> left_keys, std::vector<std::string> right_keys,
-    const std::string& left_time, const std::string& right_time, const AsofOptions& options) {
+    const std::string& left_time, const std::string& right_time, const AsofOptions& options,
+    const std::vector<std::string>& right_key_names) {
   if (left_keys.size() != right_keys.size())
     throw EngineError(ErrorCode::Invalid, "an as-of join needs as many keys on the left as on the right");
   left_keys.push_back(left_time);
   right_keys.push_back(right_time);
   auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_keys, right_keys,
-                                                   JoinType::Left, {}, options.right_suffix));
+                                                   JoinType::Left, {}, options.right_suffix, right_key_names));
   AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), options.forward, options.strict, {}};
   plan->left_keys.pop_back();
   plan->right_keys.pop_back();

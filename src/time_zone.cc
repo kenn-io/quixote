@@ -58,7 +58,10 @@ size_t Distance(std::string_view a, std::string_view b) {
 
 std::string_view TimeZone::Version() { return kTimeZoneVersion; }
 
-bool TimeZone::Exists(std::string_view name) { return Search(name); }
+std::string_view TimeZone::Spelled(std::string_view name) {
+  const auto* const found = Search(name);
+  return found ? found->name : std::string_view();
+}
 
 std::shared_ptr<const TimeZone> TimeZone::Find(std::string_view name) {
   const auto* const found = Search(name);

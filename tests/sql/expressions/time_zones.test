@@ -116,16 +116,17 @@ hours int64  days int64  first date32  last date32
 24           364         2024-01-01    2024-12-31
 25           1           2024-11-03    2024-11-03
 
-# There and back again, for times in any order. Only the first of two hours with the same local time gives another one.
+# There and back again, for times in any order. Only the first of two hours with the same local time gives another one. The times are
+# the first four hours of each day from 1965 to 1984. In London 17 of these hours come twice, and one summer time lasted for three years.
 query
 SELECT zone, count(*) AS times, count(*) FILTER (WHERE back <> t) AS moved, min(date_diff('minute', back, t)) AS least, max(date_diff('minute', back, t)) AS most
-FROM (SELECT 'London' AS zone, t, t AT TIME ZONE 'Europe/London' AT TIME ZONE 'Europe/London' AS back FROM (SELECT to_timestamp(3600 * (i * 7919 % 700000) - 315617400) AS t FROM range(100000) AS r(i))
-  UNION ALL SELECT 'Tokyo', t, t AT TIME ZONE 'Asia/Tokyo' AT TIME ZONE 'Asia/Tokyo' FROM (SELECT to_timestamp(3600 * (i * 7919 % 700000) - 315617400) AS t FROM range(100000) AS r(i)))
+FROM (SELECT 'London' AS zone, t, t AT TIME ZONE 'Europe/London' AT TIME ZONE 'Europe/London' AS back FROM (SELECT to_timestamp(86400 * (i // 4) + 3600 * (i % 4) - 157764600) AS t FROM (SELECT i * 7919 % 29220 AS i FROM range(29220) AS r(i)))
+  UNION ALL SELECT 'Tokyo', t, t AT TIME ZONE 'Asia/Tokyo' AT TIME ZONE 'Asia/Tokyo' FROM (SELECT to_timestamp(86400 * (i // 4) + 3600 * (i % 4) - 157764600) AS t FROM (SELECT i * 7919 % 29220 AS i FROM range(29220) AS r(i))))
 GROUP BY zone ORDER BY zone
 ----
 zone utf8  times int64  moved int64  least int64  most int64
-London     100000       13           -60          0
-Tokyo      100000       0            0            0
+London     29220        17           -60          0
+Tokyo      29220        0            0            0
 
 # It binds stronger than the operators, and the zone can have a cast.
 query

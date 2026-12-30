@@ -1,0 +1,9 @@
+input customers
+  key id : int
+  name : text
+  country : text?
+
+table result: each row of customers
+  where name like "%n%" or id in (2, 4)
+  cohort = "later" if id > 2 else "early"
+  country = country otherwise "unknown"

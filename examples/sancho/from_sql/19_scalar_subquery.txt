@@ -1,0 +1,5 @@
+id   amount
+int  float
+10   50.0
+11   70.0
+13   90.0

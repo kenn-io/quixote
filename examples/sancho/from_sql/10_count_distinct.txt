@@ -1,0 +1,4 @@
+status  customers
+text    int
+open    1
+paid    4

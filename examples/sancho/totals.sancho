@@ -1,0 +1,15 @@
+input stocks
+  key sym : text
+  name : text
+
+input trades
+  sym : text
+  price : float
+  size : int
+
+table result: each row of stocks
+  let own = trades as t where t.sym == sym
+  keep name
+  trades  = count(own)
+  volume  = sum(own.size)
+  highest = max(own.price)

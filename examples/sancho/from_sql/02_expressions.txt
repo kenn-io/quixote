@@ -1,0 +1,5 @@
+id   cohort  country
+int  text    text
+1    early   DE
+2    early   US
+4    later   unknown

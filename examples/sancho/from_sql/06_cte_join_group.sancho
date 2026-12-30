@@ -1,0 +1,16 @@
+input orders
+  key id : int
+  customer : int
+  amount : float
+
+input customers
+  key id : int
+  country : text?
+
+table with_country: each row of orders
+  country = customers[customer].country
+  keep amount
+
+table result: each group of with_country
+    by country
+  total = sum(amount)

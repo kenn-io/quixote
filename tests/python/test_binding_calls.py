@@ -35,7 +35,7 @@ def test_join_suffix_and_a_named_limit():
         session.register("r", pa.table({"k": [2, 3, 4], "v": [200, 300, 400]}))
         left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
         joined = left.join(right, on="k", suffix="_new").sort("k")
-        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "v_new": [200, 300]}
         assert pa.table(left.join(right, on="k", suffix="_new", filter=qe.col("v_new") > 200).collect())["v"].to_pylist() == [30]
         assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
         with pytest.raises(TypeError):
@@ -97,9 +97,9 @@ def test_an_element_of_a_list():
     v = qe.col("v")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"v": [[1, 2], [], None]}))
-        assert pa.table(query.select(v.list_element(0).alias("a"), v.list_element(-1).alias("b")).collect()).to_pydict() == {"a": [1, None, None], "b": [2, None, None]}
+        assert pa.table(query.select(v[0].alias("a"), v[-1].alias("b")).collect()).to_pydict() == {"a": [1, None, None], "b": [2, None, None]}
         with pytest.raises(TypeError):
-            v.list_element("0")
+            v["0"]
 
 
 def test_python_frames():
