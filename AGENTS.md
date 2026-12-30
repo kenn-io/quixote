@@ -250,6 +250,12 @@ hook.
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
+- TPC-H and ClickBench are alarms, not goals. A change that clearly helps other
+  real work may cost TPC-H a little: a loss of about 1% does not hold it back.
+  Give the loss and the gain in the pull request. If the PR smoke reports a
+  regression (3% in total, or 8% and 100 ms in one query), ask the maintainer.
+- Look for slow and missing parts on real data sets of different kinds, and not
+  only in these two benchmarks.
 
 ## Maintainer research and release qualification
 
