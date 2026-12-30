@@ -697,11 +697,11 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
 std::optional<Relation> FindNamedTable(PlannerState& st, const std::string& name, Position pos);
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds);
+std::vector<ExprAst> Conjuncts(const ExprAst& pred);
 // Whether a condition without subqueries can fail on some row.
 bool CanFail(PlannerState& st, const ExprAst& condition, const std::vector<ColumnRef>& columns);
-// Like ApplyConjuncts, but below the joins that `rel` comes from where that is possible.
-Relation FilterJoins(PlannerState& st, Relation rel, std::vector<ExprAst> preds);
-std::vector<ExprAst> Conjuncts(const ExprAst& pred);
+// Whether a condition of the joins that `rel` comes from can fail.
+bool JoinsCanFail(PlannerState& st, const Relation& rel);
 
 // The common table expressions of a query, in scope until this object goes.
 class CteScope {
@@ -1031,7 +1031,7 @@ struct LateralConditions {
 LateralConditions MoveConditionsInto(PlannerState& st, const TableRefAst& lateral, const std::vector<ColumnRef>& left, const WhereConjuncts& where);
 // Plans such a join. A part of `where` that only reads `left` applies before the subquery is planned.
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
-// Plans FROM and its WHERE. With `remember_joins`, FilterJoins and the tables of a FROM around this one can still open inner joins.
+// Plans FROM and its WHERE. With `remember_joins`, conditions that come later can go below inner joins, as with PlanFromClause.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where, bool remember_joins = false);
 
 // Fails if a function in FROM is written with a schema that is not the session's own.

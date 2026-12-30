@@ -1289,6 +1289,20 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
   return {joined.Select(std::move(clean)), std::move(columns)};
 }
 
+// Whether `test` holds for a condition in the ON of any join in `ref`. A name that means nothing here, or two columns, counts too.
+bool AnyOn(const TableRefAst& ref, const std::function<bool(const ExprAst&)>& test) {
+  detail::CheckStack();
+  if (ref.kind != TableRefKind::Join) return false;
+  if (ref.on) {
+    try {
+      if (std::ranges::any_of(Conjuncts(*ref.on), test)) return true;
+    } catch (const EngineError&) {
+      return true;
+    }
+  }
+  return AnyOn(*ref.left, test) || AnyOn(*ref.right, test);
+}
+
 }  // namespace
 
 bool HasLateral(const TableRefAst& ref) {
@@ -1327,7 +1341,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
     Relation left = !push ? PlanFromClause(st, join.left.get())
                           : PlanFromWhere(st, *join.left, [&](const std::vector<ColumnRef>& cols) {
       return below = ConditionsOn(st, cols, where);
-    }, true);
+    });
     const auto left_names = left.columns;
     std::vector<ExprAst> above;
     std::vector<LateralConditions::Moved> moved;
@@ -1397,18 +1411,28 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
         std::ranges::move(untested(joined.columns), std::back_inserter(above));
         return joined;
       }
+      // The join is planned together with the conditions that cannot fail. One that can comes after it, so that it sees no
+      // more rows than before. If a condition in ON can fail, all of them do: each could change the order of the tables, and so
+      // the rows that ON sees. For the same reason, nothing around this join may take it apart after that.
+      bool fixed = st.inferred_params || JoinsCanFail(st, left), added = false;
       TableRefAst plain = join;
       plain.left = PlannedTable(std::move(left), join.pos);
       plain.right = std::move(right);
-      // The join is planned together with these conditions, as any other. One that can fail comes after it, because it may
-      // only see rows that have met the others.
-      return PlanFromWhere(st, plain, [&](const std::vector<ColumnRef>& columns) {
+      Relation joined = PlanFromWhere(st, plain, [&](const std::vector<ColumnRef>& columns) {
+        const auto can_fail = [&](const ExprAst& p) { return ContainsSubquery(p) || CanFail(st, p, columns); };
+        fixed = fixed || AnyOn(plain, can_fail);
         std::vector<ExprAst> safe;
-        for (auto& p : untested(columns)) (!st.inferred_params && !ContainsSubquery(p) && !CanFail(st, p, columns) ? safe : above).push_back(std::move(p));
+        for (auto& p : untested(columns)) (fixed || can_fail(p) ? above : safe).push_back(std::move(p));
+        added = !safe.empty();
         return safe;
       }, true);
+      if (added) joined.inputs = nullptr;
+      return joined;
     }();
-    if (below.empty() && moved.empty()) return FilterJoins(st, std::move(out), std::move(above));
+    if (below.empty() && moved.empty()) {
+      ApplyConjuncts(st, out, std::move(above));
+      return out;
+    }
     may_push = false;
   }
 }

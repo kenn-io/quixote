@@ -222,6 +222,40 @@ a int64  b int32
 5        8
 5        9
 
+# Four tables, and the condition that can fail is on two others. The key of the first one is part of the rows that it sees.
+statement ok
+CREATE TABLE p AS SELECT * FROM (VALUES (3, 2), (2, 1), (1, 1)) AS v(a, b)
+
+statement ok
+CREATE TABLE q AS SELECT * FROM (VALUES (2, 2, '1'), (1, 1, '3'), (6, 1, 'x'), (8, 2, 'x')) AS v(a, b, s)
+
+statement ok
+CREATE TABLE r AS SELECT * FROM (VALUES (6, 3), (2, 1), (4, 2), (1, 3)) AS v(a, b)
+
+statement ok
+CREATE TABLE s AS SELECT * FROM (VALUES (3), (7), (5), (8), (7), (2)) AS v(a)
+
+# DuckDB computes the casts of all rows.
+skipif duckdb
+query
+SELECT p.a, l.a AS l, q.b, r.b AS rb FROM p, LATERAL (SELECT s.a FROM s) l, q CROSS JOIN r WHERE r.a = l.a AND q.b = p.b AND r.a = q.a AND CAST(q.s AS INTEGER) >= r.b ORDER BY p.a
+----
+a int64  l int64  b int64  rb int64
+3        2        2        1
+
+# An outer join behind the subquery, which WHERE makes an inner one. The condition that can fail is in the ON of the join before.
+statement ok
+CREATE TABLE x AS SELECT * FROM (VALUES (7, 2, 0), (3, 1, 1), (6, 2, 0), (4, 1, 2)) AS v(a, b, z)
+
+statement ok
+CREATE TABLE y AS SELECT * FROM (VALUES (3, 3), (6, 3), (4, 1), (6, 3), (1, 1), (2, 1)) AS v(a, b)
+
+query
+SELECT x.a, l.b, k.b AS kb FROM x JOIN LATERAL (SELECT y.a, y.b FROM y WHERE y.b < 3) l ON 4 // x.z > l.b LEFT JOIN LATERAL (SELECT y.a, y.b FROM y) k ON k.a = l.a, p WHERE x.a = k.a AND x.b = k.b AND l.a = k.a AND p.b > 1 ORDER BY x.a
+----
+a int64  b int64  kb int64
+4        1        1
+
 # Conditions with a subquery. Each leaves another one of the two rows. The last condition reads no table.
 query
 SELECT t.id, l.a FROM t, LATERAL (SELECT u.a FROM u) l WHERE l.a IN (SELECT w.k FROM w WHERE w.b < 8) AND l.a = t.a ORDER BY t.id

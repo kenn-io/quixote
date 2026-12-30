@@ -129,10 +129,13 @@ void LateralThatReadsNothingOutside(const std::shared_ptr<Runtime>& runtime) {
            "t LEFT JOIN " + u + "l ON l.a = t.a WHERE l.b IS NULL", std::string("t, LATERAL (SELECT u.a, u.b FROM u UNION ALL SELECT u.b, u.a FROM u) l WHERE l.b = 2"),
            std::string("t, LATERAL (SELECT u.a, 1 AS one FROM u) l WHERE l.one = 2"), std::string("t, LATERAL (SELECT u.b, count(*) AS n FROM u GROUP BY u.b) l WHERE l.n = 2"),
            std::string("t, LATERAL (SELECT u.a, u.b FROM u ORDER BY u.a LIMIT 2) l WHERE l.b = 2"), std::string("t, LATERAL (SELECT u.a FROM u ORDER BY u.a LIMIT 2) l WHERE l.a = t.a"),
-           std::string("t, LATERAL (SELECT u.a, row_number() OVER (ORDER BY u.b) AS n FROM u) l WHERE l.a = t.a"), "t, " + u + "l, w WHERE l.a = w.c AND l.b = 2", "t, w, " + u + "l WHERE l.a = w.c AND w.d = 5",
-           "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a WHERE l.b = 2", "t CROSS JOIN " + u + "l LEFT JOIN w ON w.c = l.a WHERE l.b = 2",
-           "t, " + u + "l, " + u + "m WHERE l.a = m.a AND m.b = 2", "t, " + u + "l, " + u + "m WHERE l.b = 2 AND m.b = t.b AND l.a = 1"})
+           std::string("t, LATERAL (SELECT u.a, row_number() OVER (ORDER BY u.b) AS n FROM u) l WHERE l.a = t.a"),
+           "t, " + u + "l JOIN w ON w.c = l.a WHERE l.a = t.a AND l.b = 2", "t CROSS JOIN " + u + "l LEFT JOIN w ON w.c = l.a WHERE l.b = 2"})
     Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
+  // With more tables beside it, the order can be another one. But each condition is still tested on its table, and none on pairs.
+  for (const std::string& rest : {"t, " + u + "l, w WHERE l.a = w.c AND l.b = 2", "t, w, " + u + "l WHERE l.a = w.c AND w.d = 5", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a WHERE l.b = 2",
+                                  "t, " + u + "l, " + u + "m WHERE l.a = m.a AND m.b = 2", "t, " + u + "l, " + u + "m WHERE l.b = 2 AND m.b = t.b AND l.a = 1"})
+    Check(session, {{"SELECT * FROM " + rest, {{"table -> filter", 1}, {") -> filter", 0}}}});
 }
 
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
