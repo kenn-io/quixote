@@ -821,8 +821,8 @@ Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
   Use `LATERAL` for several columns or rows.
 - Quixote does not run such a subquery once for each outer row. It joins on the
   equalities, or it answers each distinct combination of the outer values with one
-  join. Without an equality between the two queries that join tests every pair of
-  rows.
+  join. Without an equality or a [range](#joins-and-common-table-expressions) between
+  the two queries that join tests every pair of rows.
 
 - An aggregate that reads only outer columns belongs to the outer query, also in a
   subquery: `HAVING EXISTS (SELECT 1 FROM budgets b WHERE b.amount < sum(o.amount))`.
@@ -843,10 +843,15 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 - `ON` takes any comparison for every kind of join. An equality looks its rows up,
   and so does `a.x IS NOT DISTINCT FROM b.x`, which also finds a `NULL` for a `NULL`,
-  except for `BLOB` and `TIME` columns, lists, structs and maps. Without one of them
-  between the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts. Comparisons of numbers, dates and times are much
-  faster there than functions and texts. The join keeps one of the tables in memory
+  except for `BLOB` and `TIME` columns, lists, structs and maps. A range of a number,
+  date or time is looked up as well, among the rows with equal keys or among all rows:
+  `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
+  only one end. The value to look for can be calculated, but from the columns of one
+  table. For `t.ts - q.ts < ...` or two ranges with `OR`, the join tests all rows with
+  equal keys. Without an equality and a range between the two tables, it tests every
+  pair of rows, so its time grows with the product of their row counts. Comparisons of
+  numbers, dates and times are much faster there than functions and texts. Without an
+  equality, the join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the

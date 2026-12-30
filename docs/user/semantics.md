@@ -705,10 +705,12 @@ inputs, including suffixed names. Only pairs where it evaluates to true count
 as matches. Semi and anti joins return the original columns of the kept side.
 
 With a `filter`, a join of any kind can leave out its keys, as in
-`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It then
-tests every pair of rows, so its time grows with the product of the two row
-counts, and it keeps its right input in memory as a cross join does. Give at
-least one key where you can.
+`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It keeps
+its right input in memory then, as a cross join does. A range like this one is looked
+up: a number, date or time of the right side is compared with something from the left
+side, at one end or at both. For any other condition the join tests every pair of
+rows, so its time grows with the product of the two row counts. Give at least one key
+where you can.
 
 ### The latest row at a time
 

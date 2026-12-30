@@ -1,0 +1,240 @@
+# Joins on a key and a range of a value. With enough rows, the join puts the rows of a key in order and searches there.
+# tests/native/join_range_test.cc looks whether it does.
+
+# Four trades in each second for each of three symbols, and a quote every five seconds.
+statement ok
+CREATE TABLE trades AS SELECT i, i % 3 AS sym, TIMESTAMP '2026-01-05 10:00:00' + i // 12 * INTERVAL '1' SECOND AS ts, i % 7 AS size FROM range(1200) AS r(i)
+
+statement ok
+CREATE TABLE quotes AS SELECT j, j % 3 AS sym, TIMESTAMP '2026-01-05 10:00:00' + j // 3 * 5 * INTERVAL '1' SECOND AS ts, j % 10 AS price FROM range(60) AS r(j)
+
+# The trades of the ten seconds before each quote.
+query
+SELECT count(*) AS n, sum(t.i)::BIGINT AS i, sum(q.j)::BIGINT AS j FROM quotes q JOIN trades t ON t.sym = q.sym AND t.ts <= q.ts AND t.ts > q.ts - INTERVAL '10' SECOND
+----
+n int64  i int64  j int64
+2244     1258662  70500
+
+# The other way round, and with the calculation on the other side.
+query
+SELECT count(*) AS n, sum(t.i)::BIGINT AS i, sum(q.j)::BIGINT AS j FROM trades t JOIN quotes q ON t.sym = q.sym AND q.ts >= t.ts AND q.ts - INTERVAL '10' SECOND < t.ts
+----
+n int64  i int64  j int64
+2244     1258662  70500
+
+# With both ends.
+query
+SELECT count(*) AS n, sum(t.i)::BIGINT AS i, sum(q.j)::BIGINT AS j FROM quotes q, trades t WHERE t.sym = q.sym AND t.ts BETWEEN q.ts - INTERVAL '10' SECOND AND q.ts
+----
+n int64  i int64  j int64
+2460     1370010  77520
+
+# Another condition beside the range.
+query
+SELECT count(*) AS n, sum(t.i)::BIGINT AS i, sum(q.j)::BIGINT AS j FROM quotes q JOIN trades t ON t.sym = q.sym AND t.ts BETWEEN q.ts - INTERVAL '10' SECOND AND q.ts AND t.size > q.price
+----
+n int64  i int64  j int64
+685      367690   20896
+
+# The rows without a partner.
+query
+SELECT count(*) AS n, count(t.i) AS found, sum(q.j)::BIGINT AS j FROM quotes q LEFT JOIN trades t ON t.sym = q.sym AND t.ts BETWEEN q.ts + INTERVAL '80' SECOND AND q.ts + INTERVAL '81' SECOND
+----
+n int64  found int64  j int64
+144      96           2232
+
+query
+SELECT count(*) AS n, count(q.j) AS found, sum(t.i)::BIGINT AS i FROM quotes q RIGHT JOIN trades t ON t.sym = q.sym AND t.ts BETWEEN q.ts AND q.ts + INTERVAL '1' SECOND
+----
+n int64  found int64  i int64
+1200     480          719400
+
+query
+SELECT count(*) AS n, count(q.j) AS q, count(t.i) AS t FROM quotes q FULL JOIN trades t ON t.sym = q.sym AND t.ts BETWEEN q.ts + INTERVAL '80' SECOND AND q.ts + INTERVAL '81' SECOND
+----
+n int64  q int64  t int64
+1248     144      1200
+
+query
+SELECT count(*) AS n, sum(i)::BIGINT AS i FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.ts > t.ts AND q.ts <= t.ts + INTERVAL '2' SECOND)
+----
+n int64  i int64
+456      267900
+
+query
+SELECT count(*) AS n, sum(i)::BIGINT AS i FROM trades t WHERE NOT EXISTS (SELECT 1 FROM quotes q WHERE q.sym = t.sym AND q.ts > t.ts AND q.ts <= t.ts + INTERVAL '2' SECOND)
+----
+n int64  i int64
+744      451500
+
+query
+SELECT sum(s)::BIGINT AS s, count(s) AS n FROM (SELECT (SELECT sum(size) FROM trades t WHERE t.sym = q.sym AND t.ts <= q.ts AND t.ts > q.ts - INTERVAL '3' SECOND) AS s FROM quotes q) x
+----
+s int64  n int64
+2085     60
+
+# Without a key, and one symbol with itself.
+query
+SELECT count(*) AS n, sum(t.i)::BIGINT AS i FROM quotes q JOIN trades t ON t.ts > q.ts AND t.ts < q.ts + INTERVAL '2' SECOND
+----
+n int64  i int64
+720      423000
+
+query
+SELECT count(*) AS n FROM trades a JOIN trades b ON a.sym = b.sym AND b.ts < a.ts AND b.ts >= a.ts - INTERVAL '2' SECOND AND b.i <> a.i
+----
+n int64
+9456
+
+# Periods that overlap, end before they begin or never, and days in them. Every fifth period has no begin.
+statement ok
+CREATE TABLE periods AS SELECT p, p % 4 AS k, CASE WHEN p % 5 <> 3 THEN DATE '2026-01-01' + CAST(p * 37 % 90 AS INTEGER) END AS begins,
+CASE WHEN p % 11 <> 7 THEN DATE '2026-01-01' + CAST(p * 37 % 90 + p % 13 - 2 AS INTEGER) END AS ends FROM range(300) AS r(p)
+
+statement ok
+CREATE TABLE days AS SELECT d, d % 4 AS k, DATE '2025-12-25' + CAST(d // 4 AS INTEGER) AS day FROM range(440) AS r(d)
+
+query
+SELECT count(*) AS n, sum(d)::BIGINT AS d, sum(p)::BIGINT AS p FROM days JOIN periods USING (k) WHERE day >= begins AND day < ends
+----
+n int64  d int64  p int64
+922      198625   139025
+
+query
+SELECT count(*) AS n, sum(d)::BIGINT AS d, sum(p)::BIGINT AS p FROM days JOIN periods ON days.k = periods.k AND day BETWEEN begins AND ends
+----
+n int64  d int64  p int64
+1106     240410   166562
+
+query
+SELECT count(*) AS n, sum(d)::BIGINT AS d FROM days WHERE NOT EXISTS (SELECT 1 FROM periods WHERE periods.k = days.k AND day >= begins AND day < ends)
+----
+n int64  d int64
+77       17204
+
+# Pairs of periods that overlap.
+query
+SELECT count(*) AS n, sum(a.p)::BIGINT AS a, sum(b.p)::BIGINT AS b FROM periods a JOIN periods b ON a.k = b.k AND a.begins < b.ends AND b.begins < a.ends
+----
+n int64  a int64  b int64
+936      140463   140463
+
+# A day beside a time.
+query
+SELECT count(*) AS n, sum(p)::BIGINT AS p FROM trades t JOIN periods ON sym = k AND ts >= begins AND ts < ends
+----
+n int64  p int64
+3200     518800
+
+# Floating point: NaN is greater than all numbers and equal to itself, and 0.0 equals -0.0.
+statement ok
+CREATE TABLE f AS SELECT i, CASE i % 20 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE WHEN 3 THEN 'Infinity'::DOUBLE
+WHEN 4 THEN '-Infinity'::DOUBLE WHEN 5 THEN NULL ELSE (i % 20 - 12) / 4.0 END AS x FROM range(200) AS r(i)
+
+query
+SELECT a.x + 0.0 AS x, count(*) AS n FROM f a JOIN f b ON b.x >= a.x AND b.x <= a.x + 0.25 WHERE a.i < 20 GROUP BY a.x + 0.0 ORDER BY 1
+----
+x float64  n int64
+-inf       10
+-1.5       20
+-1.25      20
+-1.0       20
+-0.75      20
+-0.5       20
+-0.25      40
+0.0        120
+0.25       20
+0.5        20
+0.75       20
+1.0        20
+1.25       20
+1.5        20
+1.75       10
+inf        10
+nan        10
+
+query
+SELECT a.x + 0.0 AS x, count(*) AS n FROM f a JOIN f b ON b.x > a.x WHERE a.i < 20 GROUP BY a.x + 0.0 ORDER BY 1
+----
+x float64  n int64
+-inf       180
+-1.5       170
+-1.25      160
+-1.0       150
+-0.75      140
+-0.5       130
+-0.25      120
+0.0        270
+0.25       80
+0.5        70
+0.75       60
+1.0        50
+1.25       40
+1.5        30
+1.75       20
+inf        10
+
+# Decimals, and integers of different sizes.
+query
+SELECT count(*) AS n, sum(b.i)::BIGINT AS i FROM trades a JOIN trades b ON a.sym = b.sym AND CAST(b.i AS DECIMAL(9, 2)) BETWEEN a.i - 1.5 AND a.i + 4.25
+----
+n int64  i int64
+2397     1438797
+
+query
+SELECT count(*) AS n, sum(b.i)::BIGINT AS i FROM trades a JOIN trades b ON a.sym = b.sym AND CAST(b.i AS SMALLINT) BETWEEN a.i - 5 AND a.i
+----
+n int64  i int64
+2397     1435206
+
+# The largest and the smallest number.
+statement ok
+CREATE TABLE ends AS SELECT i, CASE i % 4 WHEN 0 THEN 9223372036854775807 WHEN 1 THEN -9223372036854775808 WHEN 2 THEN i ELSE -i END AS x FROM range(80) AS r(i)
+
+query
+SELECT count(*) AS n FROM ends a JOIN ends b ON b.x > a.x
+----
+n int64
+2780
+
+query
+SELECT count(*) AS n FROM ends a JOIN ends b ON b.x >= a.x AND b.x <= a.x
+----
+n int64
+840
+
+query
+SELECT count(*) AS n FROM ends a JOIN ends b ON b.x < a.x
+----
+n int64
+2780
+
+# A bound that fails counts only for a row with a partner that no other condition drops.
+query
+SELECT count(*) AS n FROM ends a JOIN ends b ON a.i % 4 > 1 AND b.x BETWEEN a.x - 5 AND a.x
+----
+n int64
+79
+
+statement error Invalid
+SELECT count(*) AS n FROM ends a JOIN ends b ON b.x BETWEEN a.x - 5 AND a.x
+----
+overflow
+
+query
+SELECT count(*) AS n FROM ends a JOIN ends b ON b.x > a.x AND a.x + 5 > b.x AND a.i % 4 <> 0
+----
+n int64
+38
+
+# So does an error in another condition.
+query
+SELECT count(*) AS n FROM trades a JOIN trades b ON a.sym = b.sym AND b.i > a.i AND 100 // (b.i - a.i) > 20
+----
+n int64
+1197
+
+statement error Invalid
+SELECT count(*) AS n FROM trades a JOIN trades b ON a.sym = b.sym AND b.i >= a.i AND 100 // (b.i - a.i) > 20
+----
+division by zero

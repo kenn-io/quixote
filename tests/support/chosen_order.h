@@ -59,6 +59,21 @@ class ChosenOrder : public quixote::detail::Executor {
     for (auto& other : others) other.join();
   }
 
+  // Called by a step, which stands still meanwhile: runs the steps of the others until none of them can go on. Returns how many.
+  std::size_t RunOthers() {
+    std::size_t steps = 0;
+    for (std::unique_lock lock(mutex_); !tasks_.empty(); ++steps) {
+      std::swap(tasks_[random_() % tasks_.size()], tasks_.back());
+      auto task = std::move(tasks_.back());
+      tasks_.pop_back();
+      lock.unlock();
+      task();
+      task = {};
+      lock.lock();
+    }
+    return steps;
+  }
+
   // Called when a step hands over a read or a write (false), and again when that begins (true). With one thread the step has
   // ended by then.
   std::function<void(bool)> on_io;

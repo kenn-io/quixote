@@ -300,6 +300,23 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+Conditions such as `b.t <= p.t AND b.t > p.t - 5` give each left row a range of one
+value of the right rows (`RangeTerms`). A join first tests all rows with the same key.
+Once it has tested twice as many as it keeps, it takes memory for an order
+(`RangeSearch`). A key gets one when that costs less than the tests of its rows so far:
+one thread puts its rows in the order of the value, and from then on a binary search
+finds the range. So keys with few rows, or few that ask for them, cost nothing, and no
+estimate is needed. The others go on testing rows while one thread sorts. If a range
+begins in one column and ends in another, the order is that of the begins, and the
+latest end so far, which never falls, tells where the search can start. An error does not
+depend on this, since an error in one condition does not count for a pair that another
+one drops. Where a bound cannot be computed, all rows are tested as before.
+
+The order is spare memory. It takes at most a quarter of what is free, and when the
+query runs out, `GiveBack` frees it at once, also while a left row is in the middle of its
+range. That row then goes through all rows of its key and leaves out what it had. Joins
+on disk do not search.
+
 A join on disk finishes one partition after the other, so its rows come out in
 another order. A plan can ask for the order of the left rows
 (`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
