@@ -16,9 +16,9 @@ mkdir -p "$work" || exit 1
 
 view() { gh run view "$run" --repo "$repository" --json "$1" --jq "$2"; }
 
-started=$(view workflowName,headBranch,headSha '"\(.workflowName) \(.headBranch) \(.headSha)"') || exit 1
-echo "$started"
-[ "$(view headBranch,headSha '"\(.headBranch) \(.headSha)"')" = "v$version $commit" ] || { echo "The run is not one of v$version at $commit."; exit 1; }
+# A run of wheels.yml at the tag has packages, too, but others than those that wait for the approval.
+started=$(view workflowName,headBranch,headSha '"\(.workflowName), \(.headBranch), \(.headSha)"') || exit 1
+[ "$started" = "Publish to PyPI, v$version, $commit" ] || { echo "This is not a run of publish.yml for v$version at $commit: $started"; exit 1; }
 
 # About 40 minutes, so it asks seldom.
 while true; do
@@ -29,7 +29,7 @@ while true; do
   sleep 120
 done
 windows=$(view jobs '[.jobs[] | select(.name | contains("windows"))][0].databaseId')
-gh api "repos/$repository/actions/jobs/$windows/logs" --allow-escape-sequences | grep -a -o -m 1 'QUIXOTE_BARE_WINDOWS_OK [0-9.]*' ||
+gh api "repos/$repository/actions/jobs/$windows/logs" --allow-escape-sequences | grep -a -o 'QUIXOTE_BARE_WINDOWS_OK [0-9.]*' ||
   { echo "The Windows job did not use its wheel in a bare container."; exit 1; }
 
 "$here/candidate.sh" "$run" || exit 1

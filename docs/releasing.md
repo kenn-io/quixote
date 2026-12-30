@@ -193,7 +193,7 @@ of it. In this order no link is ever dead:
 
 `RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
 is the commit that was measured and went through the whole of `scripts/qualify_install.py`; the workflows run only its native part.
-After that commit, only documents and the version may change, and `github_release.sh` refuses anything else.
+After that commit, only documents, examples, tests and the version may change, and `github_release.sh` refuses anything else.
 
 - **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
   `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.

@@ -18,5 +18,6 @@ from adbc_driver_manager import dbapi
 with dbapi.connect(driver="quixote", autocommit=True) as connection:
     version = connection.adbc_get_info()["driver_version"]
 print("driver", version)
-assert version.removeprefix("v") == wheel.name.split("-")[1], wheel.name
+# The driver writes the version 0.8.0rc1 of a wheel as 0.8.0-rc1.
+assert version.replace("-", "") == wheel.name.split("-")[1], wheel.name
 PYTHON
