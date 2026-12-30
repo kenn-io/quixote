@@ -3593,34 +3593,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return !more || !distinct_->Asks() || !GrowthIsKnown() || !distinct_->KeepRoomForGroups(spill_->GrowthToCome());
   }
 
-  // How many groups the contexts have together, or a little more. Most of them have the same ones, so of a sample of the
-  // keys each counts once. The sum of all their groups can be many times as much. Call it while no context runs.
-  uint64_t DifferentGroups() const {
-    constexpr uint64_t kSample = 1 << 17;
-    uint64_t sum = 0, most = 0;
-    for (const auto& group : groups_) if (group.state) sum += group.state->size(), most = std::max<uint64_t>(most, group.state->size());
-    const int shift = std::bit_width(sum / kSample);  // One key in so many powers of two.
-    std::pmr::vector<uint64_t> sample(resource_.get());
-    for (const auto& group : groups_)
-      for (size_t id = 0; group.state && id < group.state->size(); ++id)
-        if (const auto hash = group.state->KeyHash(id) * 0x9e3779b97f4a7c15; !shift || hash >> (64 - shift) == 0) sample.push_back(hash);
-    std::ranges::sort(sample);
-    const auto found = static_cast<double>(std::ranges::unique(sample).begin() - sample.begin());
-    if (!shift) return static_cast<uint64_t>(found);
-    // The error is that of a random count, and four times as much is as good as never exceeded.
-    return std::clamp(static_cast<uint64_t>((found + 4 * std::sqrt(found) + 16) * std::exp2(shift)), most, sum);
-  }
-
-  // How many bytes the rest of the work takes at most that adds up the sets: the rows that wait, and then for the groups their
-  // numbers. Each context makes a summary of one partition at a time and adds that to its own table, which can get all groups
-  // of the others by that.
-  uint64_t BytesToAddUpSets() const {
+  // How many bytes the rest of the work takes at most that adds up the sets, if all contexts together have so many groups: the
+  // rows that wait, and then for the groups their numbers. Each context makes a summary of one partition at a time and adds
+  // that to its own table, which can get all groups of the others by that.
+  uint64_t BytesToAddUpSets(uint64_t groups) const {
     const auto tuples = distinct_->Tuples();
     uint64_t bytes = distinct_->BytesToFinish(), text = 0;
-    if (groups_.empty()) return bytes;
     for (const auto& group : groups_) if (group.state) text = std::max<uint64_t>(text, group.state->KeyTextBytes());
-    const auto groups = DifferentGroups();
-    bytes += locals_.size() * std::min(groups, tuples.largest) * (distinct_->SummaryBytes() + 2 * text);
+    if (!groups_.empty()) bytes += locals_.size() * std::min(groups, tuples.largest) * (distinct_->SummaryBytes() + 2 * text);
     for (const auto& group : groups_) {
       const auto more = std::min(groups - std::min<uint64_t>(groups, group.state ? group.state->size() : 0), tuples.all);
       const auto arrays = group.state ? group.state->GrowthBytes(more) : std::nullopt;
@@ -3629,12 +3609,26 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return bytes;
   }
 
+  // Whether there is enough memory for that. To count the groups takes a while if there are many, so only if it matters.
+  bool SetsCanBeAddedUp(const QueryState& query) const {
+    std::vector<const GroupState*> states;
+    uint64_t most = 0, sum = 0;
+    for (const auto& group : groups_) {
+      if (!group.state) continue;
+      states.push_back(&*group.state);
+      sum += group.state->size();
+      most = std::max<uint64_t>(most, group.state->size());
+    }
+    const auto fits = [&](uint64_t groups) { return BytesToAddUpSets(groups) + distinct_->KeptFree() / 2 <= GroupHeadroom(); };
+    return fits(sum) || (most < sum && fits(most) &&
+                         fits(DifferentGroups(states, GroupHeadroom() / 8, resource_.get(), [&] { return query.IsTerminal(); })));
+  }
+
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
     if (spill_ && !std::exchange(distinct->finalize_started, true)) {
       // From here on nothing asks for room. Below the usual share there is enough.
-      const bool fits = !distinct->Asks() || !DistinctMemoryPressure() ||
-                        BytesToAddUpSets() + distinct->KeptFree() / 2 <= GroupHeadroom();
+      const bool fits = !distinct->Asks() || !DistinctMemoryPressure() || SetsCanBeAddedUp(query);
       distinct->StopAsking();
       if (!fits) {
         spill_->spilled = true;

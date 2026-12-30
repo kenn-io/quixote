@@ -6,6 +6,7 @@
 #include <barrier>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -221,6 +222,53 @@ void SetsAskForEnough() {
         tuples += rows;
       }
       CHECK(set.size() == tuples);
+    }
+}
+
+// Each thread numbers the texts and wide decimals of its own table as they come. The count must see the values: equal ones
+// once, and different ones apart.
+void GroupsOfSeveralThreadsAreCounted() {
+  struct NoRoom final : std::pmr::memory_resource {
+    void* do_allocate(size_t, size_t) override { throw EngineError(ErrorCode::ResourceLimit, "no room"); }
+    void do_deallocate(void*, size_t, size_t) override {}
+    bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+  } no_room;
+  auto* const memory = std::pmr::new_delete_resource();
+  Session session(MakeTestRuntime({1, 1, uint64_t{2} << 30}), uint64_t{1} << 30);
+  for (const std::string keys : {"v AS a", "'group ' || v AS a", "encode('group ' || v) AS a", "v::DECIMAL(9, 2) AS a", "v::DECIMAL(30, 2) AS a", "v / 8.0 AS a", "v % 2 = 0 AS a, v AS b",
+                                 "DATE '2000-01-01' + v::INTEGER AS a", "TIMESTAMP '2000-01-01' + v * INTERVAL '1' MINUTE AS a", "v % 100 AS a, v::DECIMAL(38, 0) AS b",
+                                 "'x' || v % 300 AS a, NULLIF(v % 7, 3) AS b, v AS c"})
+    // Four tables have `shared` groups in another order each, and each has `apart` groups for itself.
+    for (const auto [shared, apart] : {std::pair{12'000, 0}, {0, 5'000}, {8'000, 4'000}}) {
+      std::deque<BoundPlan> plans;
+      std::deque<GroupState> tables;
+      std::vector<const GroupState*> states;
+      for (int table = 0; table < 4; ++table) {
+        const auto rows = std::to_string(shared + apart);
+        const auto input = session.Sql("SELECT " + keys + " FROM (SELECT CASE WHEN i < " + std::to_string(shared) + " THEN i ELSE i + " + std::to_string(table * apart) +
+                                       " END AS v FROM (SELECT (range * 7919 + " + std::to_string(table * 1013) + ") % " + rows + " AS i FROM range(" + rows + ")))").Collect();
+        std::vector<Expr> columns;
+        for (const auto& field : input.schema().fields) columns.push_back(Col(field.name));
+        plans.push_back(BindGroupBy(BindInput(input.schema()), columns, {CountRows()}));
+        tables.emplace_back(memory, plans.back(), memory);
+        std::pmr::unsynchronized_pool_resource pool;
+        KernelScratch scratch(&pool);
+        for (const auto& batch : input.batches()) AccumulateGroups(scratch, plans.back(), Columns(batch), 0, batch.num_rows(), {}, tables.back());
+        states.push_back(&tables.back());
+      }
+      const uint64_t all = shared + 4 * apart, sum = 4 * (shared + apart);
+      const auto count = [&](uint64_t room, std::pmr::memory_resource* resource = std::pmr::new_delete_resource(), bool stop = false) {
+        return DifferentGroups(states, room, resource, [=] { return stop; });
+      };
+      const auto check = [&](const char* what, uint64_t got, uint64_t least, uint64_t most) {
+        if (got < least || got > most)
+          throw std::runtime_error(keys + ", " + std::to_string(shared) + " shared and " + std::to_string(apart) + " apart, " + what + ": " + std::to_string(got) + " and not " + std::to_string(all));
+      };
+      check("all keys", count(1 << 20), all, all);
+      check("a sample", count(32 << 10), all, std::min(sum, all * 3 / 2));  // Of about 400 keys.
+      check("little room", count(8 << 10), sum, sum);
+      check("no memory", count(1 << 20, &no_room), sum, sum);
+      check("cancelled", count(1 << 20, memory, true), sum, sum);
     }
 }
 
@@ -511,6 +559,7 @@ int main() {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(TablesAskForEnough());
     RUN(SetsAskForEnough());
+    RUN(GroupsOfSeveralThreadsAreCounted());
     RUN(SummariesTakeWhatIsExpected());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());

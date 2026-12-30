@@ -524,6 +524,12 @@ class GroupState {
   // First find the cutoff, then compact in source order in bounded steps.
   size_t top_cursor_ = 0, top_output_ = SIZE_MAX;
 };
+
+// How many groups these states have together, or a little more. Many of them can have the same ones, so of a sample of the keys
+// each counts once. The sample takes at most `room` bytes from `resource`. If that is too little, or `stop` says that nobody
+// waits for the answer any more, it is the sum of them all. Never less than the largest state has, and never more than the sum.
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop);
 // Keep the downstream predicate in place. For sparse HAVING results the
 // group publisher can avoid constructing rows that the next stage discards.
 struct SumFilter {

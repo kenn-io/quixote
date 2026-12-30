@@ -2395,6 +2395,37 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
   return MixRadixHash64(h);
 }
 
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop) {
+  uint64_t sum = 0, most = 0;
+  for (const auto* state : states) sum += state->size(), most = std::max<uint64_t>(most, state->size());
+  // There is room for twice as many keys as should come.
+  const auto wanted = std::min<uint64_t>(1 << 17, room / (2 * sizeof(uint64_t)));
+  if (wanted < 1024) return sum;
+  std::pmr::vector<uint64_t> sample(resource);
+  try {
+    sample.reserve(std::min(sum, 2 * wanted));
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return sum;
+  }
+  const int shift = std::bit_width(sum / wanted);  // One key in so many powers of two.
+  for (const auto* state : states) {
+    for (size_t id = 0; id < state->size(); ++id) {
+      if (id % 65536 == 0 && stop()) return sum;
+      const auto hash = state->RadixKeyHash(id);  // The same in each state, also for texts and wide decimals.
+      if (shift && hash >> (64 - shift)) continue;
+      if (sample.size() == sample.capacity()) return sum;
+      sample.push_back(hash);
+    }
+  }
+  std::ranges::sort(sample);
+  const auto found = static_cast<double>(std::ranges::unique(sample).begin() - sample.begin());
+  // The error is that of a random count, and four times as much is as good as never exceeded.
+  const auto high = shift ? (found + 4 * std::sqrt(found) + 16) * std::exp2(shift) : found;
+  return std::clamp(static_cast<uint64_t>(high), most, sum);
+}
+
 void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack& temp,
                                   std::span<const int64_t> keys, std::span<const uint8_t> valid,
                                   std::span<const uint32_t> hashes, std::span<uint32_t> ids) {
