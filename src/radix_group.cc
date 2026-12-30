@@ -238,6 +238,16 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   return groups;
 }
 
+double ExpectedGroups(double groups, double seen, double rows) {
+  if (groups >= seen) return rows;  // No key came twice, so there could be any number of them.
+  double low = groups, high = seen * seen;
+  for (int i = 0; i < 50; ++i) {
+    const auto keys = std::sqrt(low * high);
+    (keys * -std::expm1(-seen / keys) < groups ? low : high) = keys;
+  }
+  return low * -std::expm1(-rows / low);
+}
+
 void GroupCensus::Add(GroupContext& context) {
   const auto& state = *context.state;
   // All contexts write the shared bits, so each collects its own first.

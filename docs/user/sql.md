@@ -438,7 +438,7 @@ is special about some of them.
 | For | Functions |
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
-| Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
+| Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
 | Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
@@ -467,6 +467,10 @@ is special about some of them.
 - `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
   gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
   `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
+- `round_even(x, n)` rounds like `round(x, n)`, but a number exactly in the middle goes
+  to the even digit and not away from zero: `round_even(2.5, 0)` is 2 and
+  `round_even(3.5, 0)` is 4. The number that is stored counts. So `2.675` is in the
+  middle as a `DECIMAL`, and `2.675::DOUBLE` is not, because it is a little less.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.

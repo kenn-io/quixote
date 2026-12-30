@@ -719,17 +719,17 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (!failed) out.values[row] = micros;
           break;
         }
-        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
+        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::RoundEven: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (expr.op == Op::Abs && value < 0) {
             failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
-          } else if ((expr.op == Op::Round || expr.op == Op::Trunc) && expr.value < 0) {
+          } else if (TakesDigits(expr.op) && expr.value < 0) {
             if (expr.value <= -20) out.values[row] = 0;
             else {
               const auto tens = static_cast<uint64_t>(DecimalPower(static_cast<int>(-expr.value)));
               const auto whole = static_cast<uint64_t>(value < 0 ? -value : value), rest = whole % tens;
-              const bool up = expr.op == Op::Round && rest >= tens / 2;
+              const bool up = expr.op == Op::Round ? rest >= tens / 2 : (expr.op == Op::RoundEven && rest + ((whole / tens) & 1) > tens / 2);
               const auto rounded = whole - rest + (up ? tens : 0);
               if (up) failed = rounded < whole || !FitsInteger(value < 0 ? -Int128{rounded} : Int128{rounded}, expr.type);
               if (!failed) out.values[row] = static_cast<int64_t>(value < 0 ? -rounded : rounded);

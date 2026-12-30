@@ -50,6 +50,10 @@ class ChosenOrder : public quixote::detail::Executor {
   }
 
   void Seed(uint64_t seed) { random_.seed(seed); }
+  // All tasks have the same chance, so no context gets far ahead of the others. With this, only one step in `odds` is drawn
+  // like that, and between them the newest task runs. Some contexts wait for long then, as on a machine that is busy with
+  // other work.
+  void LetSomeWait(std::size_t odds) { odds_ = odds; }
 
   // Runs tasks, on as many threads, until none waits or runs.
   void RunAll(std::size_t threads = 1) {
@@ -150,7 +154,7 @@ class ChosenOrder : public quixote::detail::Executor {
         changed_.notify_all();
         return;
       }
-      auto& chosen = tasks_[random_() % tasks_.size()];
+      auto& chosen = random_() % odds_ ? tasks_.back() : tasks_[random_() % tasks_.size()];
       std::swap(chosen, tasks_.back());
       auto task = std::move(tasks_.back());
       tasks_.pop_back();
@@ -171,4 +175,5 @@ class ChosenOrder : public quixote::detail::Executor {
   std::size_t running_ = 0;
   bool closed_ = false;
   std::mt19937_64 random_;
+  std::size_t odds_ = 1;
 };

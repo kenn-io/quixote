@@ -441,7 +441,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
           fn == "greatest" || fn == "least" || fn == "if" || fn == "iff" || fn == "typeof") return false;
       // Strict scalar functions: NULL if any arg is guaranteed NULL.
       if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round" ||
-          fn == "trunc" || fn == "sqrt" || fn == "ln" || fn == "log10" || fn == "log2" ||
+          fn == "round_even" || fn == "roundbankers" || fn == "trunc" || fn == "sqrt" || fn == "ln" || fn == "log10" || fn == "log2" ||
           fn == "exp" || fn == "sign") {
         return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
       }
@@ -1253,6 +1253,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::Floor:
     case Op::Ceil:
     case Op::Round:
+    case Op::RoundEven:
     case Op::Trunc:
     case Op::Sqrt:
     case Op::Power:
@@ -4279,21 +4280,23 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (fn == "floor") return {v.expr.Floor(), out_t, false, nullptr};
         return {v.expr.Ceil(), out_t, false, nullptr};
       }();
-      if (fn == "round") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      if (fn == "round" || fn == "round_even" || fn == "roundbankers") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const bool to_even = fn != "round";
+        if (to_even && ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments: a number and how many digits stay after the point");
         if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "ROUND requires 1 or 2 arguments");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         int32_t digits = 0;
         if (ast.args.size() == 2) {
-          const int64_t d64 = RequireConstInt(ast.args[1], "ROUND digits");
+          const int64_t d64 = RequireConstInt(ast.args[1], to_even ? fn + " digits" : "ROUND digits");
           if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max())
-            Fail(ast.args[1].pos, "ROUND digits out of range");
+            Fail(ast.args[1].pos, (to_even ? fn : "ROUND") + " digits out of range");
           digits = static_cast<int32_t>(d64);
         }
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
                                : v.type;
-        return {v.expr.Round(digits), out_t, false, nullptr};
+        return {to_even ? detail::ExprAccess::RoundEven(v.expr, digits) : v.expr.Round(digits), out_t, false, nullptr};
       }();
       if (fn == "trunc") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "TRUNC requires 1 or 2 arguments");
