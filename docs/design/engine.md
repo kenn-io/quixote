@@ -320,10 +320,10 @@ a join does not search at all: if it could use one half of a `BETWEEN` and the o
 can fail, since a `BETWEEN` fails also if one half is false, and if a semi or anti join
 has another condition that can fail, since it leaves a row at its first match.
 
-The order is spare memory. It takes at most a quarter of what is free, and when the
-query runs out, `GiveBack` frees it at once, also while a left row is in the middle of its
-range. That row then goes through all rows of its key and leaves out what it had. Joins
-on disk do not search.
+The order and the bounds of the left rows are spare memory. The order takes at most a
+quarter of what is free, and when the query runs out, `GiveBack` frees both at once, also
+while a left row is in the middle of its range. That row then goes through all rows of
+its key and leaves out what it had. Joins on disk do not search.
 
 A join on disk finishes one partition after the other, so its rows come out in
 another order. A plan can ask for the order of the left rows

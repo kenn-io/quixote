@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstring>
 #include <deque>
 #include <numeric>
@@ -2505,17 +2506,16 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
 }
 
 // What a context of a join with a RangeSearch knows about its range of probe rows.
+static_assert(RangeSearch::kBlock == kLookup);
 struct RangeProbe {
-  explicit RangeProbe(std::pmr::memory_resource* r) : bounds(r), visits(r) {}
-  RangeSearch::Bounds bounds;
+  std::optional<bool> bound;      // Whether the search has the bounds of these rows. Nothing before the first of them.
   bool enters = false;            // The probe row at `lane` has not begun.
   uint32_t place = 0, stop = 0;   // where it is in the order, and up to where. Both are zero if its key has none.
+  bool exact = false;             // as in RangeSearch::Place
   uint32_t tested = 0;            // or how many rows of the key were tested one by one, and are not counted yet
   uint32_t last = missing;        // the last build row that it got from the order
   uint32_t from = 0;              // It had all build rows before this one when it turned to the order.
   std::optional<std::pair<int64_t, uint32_t>> after;  // Once the order is gone, leave out what was before this: key and row.
-  struct Visit { uint32_t head, tests; };
-  std::pmr::vector<Visit> visits;
 };
 
 struct ProbeContext {
@@ -2546,7 +2546,7 @@ struct ProbeContext {
   uint32_t step = kRunRows;
   std::pmr::vector<uint32_t> places;
   bool in_runs = false;  // whether the range goes through ExpandRuns
-  std::shared_ptr<RangeProbe> range;  // Only while the join has an order.
+  std::optional<RangeProbe> range;  // Only while the join has an order.
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -4098,13 +4098,13 @@ class JoinState {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
       if (local.range) {
-        local.range->bounds.made = false;
+        local.range->bound.reset();
         local.range->enters = true;
       }
     }
-    if (range_ && UsesOrder(local)) return ExpandRange(local, query, index) ? InvokeResult::Ready : InvokeResult::Waiting;
-    if (range_ && InRuns() && local.next == 0 && !local.matched && local.result.empty() && !range_->ready()) {
-      // The query took back the memory of the order. So the next probe rows go through ExpandRuns again.
+    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? InvokeResult::Ready : InvokeResult::Waiting;
+    if (range_ && InRuns() && local.next == 0 && !local.matched && local.result.empty()) {
+      // The query took back the memory of the order, or the search cannot do these probe rows. So they go through ExpandRuns again.
       local.in_runs = true;
       ExpandRuns(local, query);
       return InvokeResult::Ready;
@@ -4568,20 +4568,17 @@ class JoinState {
       query.Wake();
   }
 
-  // Whether the context goes on in ExpandRange. Before the join has an order, and after the query has taken its memory back, it
-  // does and needs no more than a join without a range.
-  bool UsesOrder(ProbeContext& p) {
+  // Whether the context goes on in ExpandRange. Before the join has an order, after the query has taken its memory back, and for
+  // probe rows whose bounds the search cannot have, it does and needs no more than a join without a range.
+  bool UsesOrder(ProbeContext& p, size_t context) {
     if (range_->ready()) {
-      if (!p.range) try {
-        p.range = std::allocate_shared<RangeProbe>(ResourceAllocator<RangeProbe>(resource_), resource_.get());
-        p.range->visits.reserve(kVisits);
-      } catch (const EngineError&) {  // no memory for it
-        p.range.reset();
-      }
-    } else if (p.range && (p.range->enters || (!p.range->stop && !p.range->after))) {
-      p.range.reset();
+      if (!p.range) p.range.emplace();
+      if (!p.range->bound) p.range->bound = range_->Bind(context, *p.left, p.begin, p.count, p.scratch);
+      return *p.range->bound;
     }
-    return p.range != nullptr;
+    // In the middle of a row, only ExpandRange knows where to go on.
+    if (p.range && (p.range->enters || (!p.range->stop && !p.range->after))) p.range.reset();
+    return p.range.has_value();
   }
 
   // Does what Expand does for a join with a range of a build value. If the key of a probe row has an order, only the build rows in
@@ -4604,35 +4601,42 @@ class JoinState {
       r.after.reset();
     }
     candidates.clear();
-    // Nothing may allocate while there is a Reading.
-    candidates.reserve(p.most);
-    r.visits.clear();
-    if (range_->ready() && !r.bounds.made) range_->Bind(r.bounds, *p.left, begin, count, p.scratch);
-    bool one_by_one = false, exact = true;  // Whether a candidate comes from there, and whether the others need no test for the end.
+    if (range_->ready()) candidates.reserve(p.most);  // Nothing may allocate while there is a Reading.
+    struct Visit { uint32_t head, tests; };
+    std::array<Visit, kVisits> visits;
+    size_t visit_count = 0;
+    std::bitset<kLookup> ordered;           // the probe rows whose candidates come from an order
+    bool one_by_one = false, exact = true;  // Whether other candidates do not, and whether those need no test for the end.
     bool waits = false;
+    const auto find = [&](const RangeSearch::Reading& reading, uint32_t lane) {
+      auto found = range_->Find(reading, p.lookup.groups[lane], lane);
+      if (found && found->begin != found->end && one_is_enough && found->exact) found->end = found->begin + 1;
+      return found;
+    };
     auto after = r.after;
     const auto start = r.place;
     const auto last = r.last;
     auto from = r.from;  // of the row at `first`
     {
-      const auto reading = r.bounds.made && !r.bounds.failed ? range_->Read(context) : RangeSearch::Reading{};
+      const auto reading = range_->Read(context);
       auto lane = p.lane, next = p.next, place = r.place, stop = r.stop, tested = r.tested;
+      const auto count_visit = [&] {
+        if (tested >= RangeSearch::kFewest && visit_count < kVisits) visits[visit_count++] = {p.lookup.groups[lane], std::exchange(tested, 0)};
+      };
       const auto enter = [&] {
         place = stop = tested = r.from = 0;
         r.after.reset();
         r.last = missing;
         const auto head = p.lookup.groups[lane];
-        if (r.bounds.made && !r.bounds.failed) r.bounds.places[lane] = {missing, missing, false};
         if (!reading || head == missing) return head;
-        auto found = range_->Find(reading, head, r.bounds, lane);
+        const auto found = find(reading, lane);
         if (!found) {
           r.enters = waits = range_->IsInLongSort(reading, head);
           return head;
         }
         if (found->begin == found->end) return missing;
-        if (one_is_enough && found->exact) found->end = found->begin + 1;
-        r.bounds.places[lane] = *found;
-        exact &= found->exact;
+        ordered.set(lane);
+        exact &= r.exact = found->exact;
         place = found->begin;
         stop = found->end;
         return range_->RowAt(reading, place);
@@ -4646,18 +4650,18 @@ class JoinState {
           const auto [batch, row] = store_->RowOf(last);
           after = r.after = {range_->KeyOf(store_->BatchAt(batch), row, p.scratch), last};
         }
-        r.bounds.places[lane] = {missing, missing, false};
         place = stop = 0;
         next = from ? from : p.lookup.groups[lane];
       } else if (stop) {
-        exact &= r.bounds.places[lane].exact;
+        ordered.set(lane);
+        exact &= r.exact;
       } else if (reading && next != missing && !after) {
         // It is in the middle of the rows of a key, which come in ascending order one by one. If there is an order by now, it takes the
         // others from there.
-        if (const auto found = range_->Find(reading, p.lookup.groups[lane], r.bounds, lane)) {
+        if (const auto found = range_->Find(reading, p.lookup.groups[lane], lane)) {
           from = r.from = next;
-          r.bounds.places[lane] = *found;
-          exact &= found->exact;
+          ordered.set(lane);
+          exact &= r.exact = found->exact;
           place = found->begin;
           stop = found->end;
           next = place < stop ? range_->RowAt(reading, place) : missing;
@@ -4680,12 +4684,12 @@ class JoinState {
           }
         }
         if (next == missing) {
-          if (tested >= RangeSearch::kFewest && r.visits.size() < kVisits) r.visits.push_back({p.lookup.groups[lane], tested});
+          count_visit();
           place = stop = tested = 0;
           if (++lane < count) next = enter();
         }
       }
-      if (tested >= RangeSearch::kFewest && r.visits.size() < kVisits) r.visits.push_back({p.lookup.groups[lane], std::exchange(tested, 0)});
+      count_visit();
       p.lane = lane, p.next = next;
       r.place = place, r.stop = stop, r.tested = tested;
       if (stop && !candidates.empty() && candidates.back().left == begin + lane) r.last = candidates.back().right;
@@ -4709,20 +4713,25 @@ class JoinState {
         r.place = r.stop = r.tested = 0;
         r.after = lane == first ? after : std::nullopt;
         r.from = lane == first ? from : 0;
-        if (r.from && r.bounds.places[lane].begin != missing) {
+        if (r.from && ordered[lane]) {
           // The place of this one is not known, as the order also has rows that came before. So go on one by one after it.
           const auto before = taken ? candidates[fit - 1].right : last;
           if (before != missing) {
             const auto [build_batch, row] = store_->RowOf(before);
             r.after = {range_->KeyOf(store_->BatchAt(build_batch), row, p.scratch), before};
           }
-          r.bounds.places[lane] = {missing, missing, false};
           p.next = r.from;
-        } else if (r.bounds.made && !r.bounds.failed && r.bounds.places[lane].begin != missing) {
-          // A right semi join can have left out rows here that have a match. Then some come again, which does no harm.
-          r.place = static_cast<uint32_t>((lane == first && start ? start : r.bounds.places[lane].begin) + taken);
-          r.stop = r.bounds.places[lane].end;
+        } else if (ordered[lane]) {
           r.last = taken ? candidates[fit - 1].right : lane == first ? last : missing;
+          if (const auto reading = range_->Read(context)) {
+            const auto found = find(reading, lane);
+            // A right semi join can have left out rows here that have a match. Then some come again, which does no harm.
+            r.place = static_cast<uint32_t>((lane == first && start ? start : found->begin) + taken);
+            r.stop = found->end;
+            r.exact = found->exact;
+          } else {
+            r.stop = 1;  // The next step sees that the order is gone, and goes on after `last`.
+          }
         }
         candidates.resize(fit);
       }
@@ -4743,7 +4752,7 @@ class JoinState {
     if (p.lane != lane) {  // A match settled the row.
       r.enters = true;
     }
-    for (const auto& visit : r.visits)
+    for (const auto& visit : std::span(visits).first(visit_count))
       if (range_->ready()) CountKeyTests(context, visit.head, visit.tests, query);
     return worked || !waits;
   }

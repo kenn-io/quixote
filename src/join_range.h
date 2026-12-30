@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -53,13 +54,16 @@ RangeSearchLimits& RangeLimits();
 //
 // One thread makes the order of a key, and the others test its rows one by one until it is there. Only where that is a waste, since
 // a key has very many rows, they leave their thread to other work until then.
-// The order only takes memory that is free. If the query needs that for something else, it gets it back, and the join
-// goes on without the order for good.
+// The search only takes memory that is free. If the query needs that for something else, it gets all of it back, and the join
+// goes on without the order for good. So no query fails that has enough memory without the search.
 class RangeSearch {
+  struct Reader;
+
  public:
   // The fewest rows of a key that are worth an order. If the keys have less than kMany, each has to be asked for more often until
   // the memory for the order pays: with ten rows for each key and ten that ask for them, many threads were slower with an order.
   static constexpr uint32_t kFewest = 4, kMany = 16;
+  static constexpr uint32_t kBlock = 1024;  // the most probe rows for one Bind
   static constexpr uint32_t none = UINT32_MAX;
 
   RangeSearch(const JoinPlan& plan, RangeTerms terms, std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -73,39 +77,32 @@ class RangeSearch {
     uint32_t begin, end;
     bool exact;  // Every row there fits. Otherwise the condition for `end` still has to be tested.
   };
-  // The bounds of a block of probe rows.
-  struct Bounds {
-    explicit Bounds(std::pmr::memory_resource* r) : low(r), high(r), reach(r), places(r) {}
-    std::pmr::vector<int64_t> low, high, reach;  // all inclusive
-    std::pmr::vector<Place> places;              // for the caller to keep
-    bool made = false, failed = false;           // After an error, the join tests the rows of the block one by one.
-  };
-  // Never throws. Not while the caller has a Reading.
-  void Bind(Bounds& bounds, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept;
+  // Computes the bounds for the next block of probe rows of a context. Returns false if there is no memory for them or one of them is
+  // an error. Then the join tests the rows of the block one by one. Not while the caller has a Reading.
+  bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept;
 
   // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, since the thread that needs the
   // memory waits for it.
   class Reading {
    public:
     Reading() = default;
-    Reading(Reading&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)), flag_(other.flag_) {}
+    Reading(Reading&& other) noexcept : reader_(std::exchange(other.reader_, nullptr)) {}
     Reading& operator=(Reading&&) = delete;
-    ~Reading() { if (owner_) flag_->store(false, std::memory_order_release); }
-    explicit operator bool() const noexcept { return owner_; }
+    ~Reading() { if (reader_) reader_->reads.store(false, std::memory_order_release); }
+    explicit operator bool() const noexcept { return reader_; }
 
    private:
     friend class RangeSearch;
-    Reading(const RangeSearch* owner, std::atomic<bool>* flag) noexcept : owner_(owner), flag_(flag) {}
-    const RangeSearch* owner_ = nullptr;
-    std::atomic<bool>* flag_ = nullptr;
+    explicit Reading(Reader* reader) noexcept : reader_(reader) {}
+    Reader* reader_ = nullptr;
   };
   // Whether keys can have an order. False again once the query has taken the memory back.
   bool ready() const noexcept { return ready_.load(std::memory_order_acquire) && !gone_.load(std::memory_order_relaxed); }
   // Nothing if there is no order, or not any more.
   Reading Read(size_t context) noexcept;
 
-  // Where the rows for a probe row are in the order. Nothing if the key, whose first build row is `head`, has none.
-  std::optional<Place> Find(const Reading&, uint32_t head, const Bounds& bounds, uint32_t row) const noexcept;
+  // Where the rows for a probe row of the block are in the order. Nothing if the key, whose first build row is `head`, has none.
+  std::optional<Place> Find(const Reading& reading, uint32_t head, uint32_t row) const noexcept;
   bool HasOrder(const Reading&, uint32_t head) const noexcept { return State(head).load(std::memory_order_acquire) >= kPlaced; }
   uint32_t RowAt(const Reading&, uint32_t place) const noexcept { return rows_[place]; }
   // Whether another thread is at a long sort of the key. It wakes the query after that.
@@ -179,6 +176,7 @@ class RangeSearch {
   // Whether nobody needs the order any more. A key can have so many rows that work on it takes a while.
   bool Stops(const QueryState& query) const noexcept;
   void GiveBack() noexcept;
+  void Free() noexcept;
 
   const RangeTerms terms_;
   BoundPlan bounds_, build_values_, pair_key_, rest_, rest_with_end_;
@@ -206,8 +204,12 @@ class RangeSearch {
   // See GiveBack. A thread says that it reads and then looks at `gone_`. The other one sets `gone_` and then looks who reads. So one
   // of the two sees the other.
   std::atomic<bool> gone_{false}, freed_{false};
+  struct Bounds {
+    std::array<int64_t, kBlock> low, high, reach;  // all inclusive
+  };
   struct alignas(64) Reader {
     std::atomic<bool> reads{false};
+    Bounds* bounds = nullptr;  // The context uses it only while it reads.
   };
   std::vector<Reader> readers_;
   bool registered_ = false;

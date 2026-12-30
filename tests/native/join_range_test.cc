@@ -243,7 +243,7 @@ void TheMemoryCanGoAtAnyMoment(std::size_t threads) {
 void FewPairsFitIntoABatch() {
   Session session(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
   MakeTables(session);
-  session.Execute("CREATE TABLE texts AS SELECT j, 1 AS k, j * 104729 % 200 AS t, j * 104729 % 200 + 20 AS e, repeat('x', 2000 + CAST(j % 7 AS INTEGER)) AS s FROM range(3000) AS r(j)");
+  session.Execute("CREATE TABLE texts AS SELECT j, 1 AS k, j * 104729 % 200 AS t, j * 104729 % 200 + 20 - j % 2 * 60 AS e, repeat('x', 2000 + CAST(j % 7 AS INTEGER)) AS s FROM range(3000) AS r(j)");
   // Whole numbers could overflow in the conditions beside the range, and then a semi join does not search.
   const auto real = [](const Expr& e) { return e.Cast(Type::Float64); };
   const auto t = Col("t"), other = Col("t_right"), size = real(Col("s").Length()), w = real(Col("w"));
@@ -276,12 +276,17 @@ void FewPairsFitIntoABatch() {
   // room for a part of the pairs only. With many keys and limits, that ends at many places. Each row has a few partners, which come
   // last in the table and first in the order.
   const auto lowest = real(other).Subtract(w).Equal(Lit(0.0)).And(size.Add(w).Greater(Lit(0.0)));
-  session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, 199 - j // 30 AS t, repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
+  // Here the partners are at another place in the order for each row, and next to each of them is a row that has ended.
+  const auto inside = real(other).Subtract(w.Multiply(Lit(37.0))).Equal(Lit(0.0)).And(size.Add(w).Greater(Lit(0.0))).And(Col("e").Greater(t));
+  session.Execute("CREATE TABLE keys AS SELECT j, j % 10 AS k, 199 - j // 30 AS t, CASE WHEN j // 10 % 2 = 0 THEN 500 ELSE 0 END AS e,"
+                  " repeat('x', CASE WHEN j % 50 < 5 THEN 20000 ELSE 200 END) AS s FROM range(6000) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, i % 10 AS k, 195 - i % 5 AS t, i // 10 % 5 AS w FROM range(300) AS r(i)");
+  moments = 0;
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti})
-    for (double limit = 3 << 20; limit < (48 << 20); limit *= 1.3) {
-      const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(lowest))
+    for (const auto& filter : {lowest, inside}) {
+      const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(filter))
                              .Select({Col("i"), type == JoinType::Left ? Col("j").Alias("other") : Col("w").Alias("other")});
+      double limit = 3 << 20;
       const auto run = [&]() -> std::optional<Pairs> {
         try {
           return PairsOf(query.Stream({.memory_limit = static_cast<uint64_t>(limit)}));
@@ -290,8 +295,21 @@ void FewPairsFitIntoABatch() {
           return {};
         }
       };
-      if (run() != OneByOne(run)) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(static_cast<uint64_t>(limit)));
+      const auto check = [&](const std::optional<Pairs>& expected, uint64_t moment) {
+        if (run() != expected) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(static_cast<uint64_t>(limit)) + ", moment " + std::to_string(moment));
+      };
+      for (; limit < (48 << 20); limit *= 1.3) check(OneByOne(run), 0);
+      if (type != JoinType::Left) continue;
+      limit = 8 << 20;
+      const auto expected = OneByOne(run);
+      for (uint64_t moment = 1;; moment += 7) {
+        RangeLimits().readings = moment;
+        check(expected, moment);
+        if (RangeLimits().readings.exchange(0)) break;
+        ++moments;
+      }
     }
+  CHECK(moments > 100);
 }
 
 // Without a key, a block of probe rows is large as long as the join tests all pairs, and small once it searches. The order comes while
@@ -347,6 +365,23 @@ void NoLimitFailsForTheOrder() {
     }
   }
   CHECK(small > 20 && small < limits / 2 && RangeLimits().orders > before);
+
+  // Next to a small table, what a block of asking rows needs for its bounds is more than the order gives back.
+  session.Execute("CREATE TABLE little AS SELECT j, 1 AS k, j * 104729 % 5000 AS t, j % 7 AS x, 'some text ' || j AS s FROM range(150) AS r(j)");
+  session.Execute("CREATE TABLE asks AS SELECT i, 1 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(6000) AS r(i)");
+  const auto orders = RangeLimits().orders.load();
+  int enough = 0;
+  for (const auto type : {JoinType::Inner, JoinType::Left, JoinType::LeftSemi}) {
+    const auto query = session.Sql("SELECT * FROM asks").Join(session.Sql("SELECT * FROM little"), {"k"}, {"k"}, type, near);
+    const auto rows = RowsWithin(query, kMuch);
+    for (uint64_t limit = 64 << 10; limit < (512 << 10); limit += 4 << 10) {
+      const auto with = RowsWithin(query, limit);
+      if (with ? with != rows : OneByOne([&] { return RowsWithin(query, limit); }).has_value())
+        throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + " with " + std::to_string(limit) + " bytes and a small table");
+      enough += with.has_value();
+    }
+  }
+  CHECK(enough > 100 && RangeLimits().orders > orders);
 }
 
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do

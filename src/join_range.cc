@@ -177,22 +177,28 @@ RangeSearch::RangeSearch(const JoinPlan& plan, RangeTerms terms, std::shared_ptr
 
 RangeSearch::~RangeSearch() {
   if (registered_) budget_->state()->RemoveSpare(this);
-  if (block_) resource_->deallocate(block_, block_bytes_, 64);
+  Free();
 }
 
-void RangeSearch::Bind(Bounds& bounds, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept {
-  bounds.made = bounds.failed = true;
+bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count, KernelScratch& scratch) noexcept {
   try {
-    bounds.low.assign(count, INT64_MIN);
-    bounds.high.assign(count, INT64_MAX);
-    if (terms_.reach) bounds.reach.assign(count, INT64_MIN);
-    bounds.places.assign(count, {none, none, false});
     const auto values = Project(budget_, resource_.get(), scratch, bounds_, Columns(probe), begin, count, {});
-    std::pmr::vector<int64_t> bound(count, resource_.get());
+    const auto reading = Read(context);
+    if (!reading) return false;
+    if (!reading.reader_->bounds) {
+      auto* const memory = resource_->TryAllocate(sizeof(Bounds), 64);
+      if (!memory) return false;
+      reading.reader_->bounds = new (memory) Bounds;
+    }
+    auto& bounds = *reading.reader_->bounds;
+    std::fill_n(bounds.low.begin(), count, INT64_MIN);
+    std::fill_n(bounds.high.begin(), count, INT64_MAX);
+    std::fill_n(bounds.reach.begin(), count, INT64_MIN);
+    std::array<int64_t, kBlock> bound;
     size_t at = 0;
-    const auto next = [&](bool inclusive, bool upper, std::pmr::vector<int64_t>& out) {
+    const auto next = [&](bool inclusive, bool upper, std::array<int64_t, kBlock>& out) {
       const auto& column = Columns(values)[at];
-      ReadOrdered(bounds_.schema.fields[at++].type, column, 0, bound);
+      ReadOrdered(bounds_.schema.fields[at++].type, column, 0, std::span(bound).first(count));
       const auto nothing = [&](size_t i) { bounds.low[i] = INT64_MAX, bounds.high[i] = INT64_MIN; };
       for (uint32_t i = 0; i < count; ++i) {
         if (upper) {
@@ -208,10 +214,11 @@ void RangeSearch::Bind(Bounds& bounds, const Batch& probe, uint64_t begin, uint3
     for (const auto& b : terms_.lower) next(b.inclusive, false, bounds.low);
     for (const auto& b : terms_.upper) next(b.inclusive, true, bounds.high);
     if (terms_.reach) next(terms_.reach->inclusive, false, bounds.reach);
-    bounds.failed = false;
+    return true;
   } catch (...) {
     // A bound that is an error counts only if a pair needs it, and the search is no reason to fail for memory. So the join tests
     // the rows one by one and finds out. It does that with bounds that need more than 64 bits, too.
+    return false;
   }
 }
 
@@ -222,9 +229,9 @@ RangeSearchLimits& RangeLimits() {
 
 RangeSearch::Reading RangeSearch::Read(size_t context) noexcept {
   if (RangeLimits().readings.load(std::memory_order_relaxed) && RangeLimits().readings.fetch_sub(1, std::memory_order_relaxed) == 1) GiveBack();
-  auto& flag = readers_[context].reads;
-  flag.store(true, std::memory_order_seq_cst);
-  Reading reading(this, &flag);
+  auto& reader = readers_[context];
+  reader.reads.store(true, std::memory_order_seq_cst);
+  Reading reading(&reader);
   if (gone_.load(std::memory_order_seq_cst)) return {};
   return reading;
 }
@@ -235,10 +242,16 @@ void RangeSearch::GiveBack() noexcept {
   if (!gone_.exchange(true, std::memory_order_seq_cst)) {
     off_.store(true, std::memory_order_relaxed);
     for (auto& reader : readers_) while (reader.reads.load(std::memory_order_seq_cst)) std::this_thread::yield();
-    if (block_) resource_->deallocate(std::exchange(block_, nullptr), block_bytes_, 64);
+    Free();
     freed_.store(true, std::memory_order_release);
   }
   while (!freed_.load(std::memory_order_acquire)) std::this_thread::yield();
+}
+
+void RangeSearch::Free() noexcept {
+  if (block_) resource_->deallocate(std::exchange(block_, nullptr), block_bytes_, 64);
+  for (auto& reader : readers_)
+    if (reader.bounds) resource_->deallocate(std::exchange(reader.bounds, nullptr), sizeof(Bounds), 64);
 }
 
 // One thread does this once. The others see nothing of it before `ready_`.
@@ -375,10 +388,11 @@ void RangeSearch::Publish(uint32_t head, uint32_t place, uint32_t count, const Q
   RangeLimits().orders.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::optional<RangeSearch::Place> RangeSearch::Find(const Reading&, uint32_t head, const Bounds& bounds, uint32_t row) const noexcept {
+std::optional<RangeSearch::Place> RangeSearch::Find(const Reading& reading, uint32_t head, uint32_t row) const noexcept {
   const auto state = State(head).load(std::memory_order_acquire);
   if (state < kPlaced) return {};
   const auto begin = state - kPlaced, header = rows_[begin - 1], end = begin + (header & ~kExact);
+  const auto& bounds = *reading.reader_->bounds;
   const auto low = bounds.low[row], high = bounds.high[row];
   if (low > high) return Place{begin, begin, true};
   auto from = low == INT64_MIN ? begin : FirstFrom(times_, begin, end, low);
