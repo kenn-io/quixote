@@ -37,7 +37,7 @@ Each change was measured against the code right before it, mostly on workstation
   4 threads and 28 MiB takes 0.68 instead of 1.17 seconds (#1291).
 - **Joins with a range,** such as `q.sym = t.sym AND q.ts <= t.ts AND q.ts > t.ts - INTERVAL '5' SECOND`, look the range up. A million rows with
   a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286). Lookups over a range of time in Sancho do not gain from
-  this yet ([which ones are slow](sancho/reference.md#many-rows)).
+  this yet ([which ones are slow](https://quixote.sh/sancho/reference/#many-rows)).
 - **`window_join` with left rows in any order.** 2,000 rows with windows over half of a million others take 12 ms instead of 2.7 seconds with one
   thread (#1288).
 - **An inner join with an empty side** ends at once if nothing in it can fail: 0.6 instead of 28 ms for `u.id < m.id` over a Parquet file with 4 million
@@ -55,10 +55,10 @@ Each change was measured against the code right before it, mostly on workstation
 ### What can disappoint { #disappoint-072 }
 
 - **Known problem: with a spill directory, sorts, joins and `count(DISTINCT)` go to disk long before the limit,** and then take 4 to 13 times as long.
-  If your data fit into memory, leave the directory out ([#1297](https://github.com/kenn-io/quixote/issues/1297)).
+  If your data fit into memory, leave the directory out (#1297).
 - **Still slow: semi, anti and left joins with a further condition on one table,** such as `b ANTI JOIN a ON a.k = b.k AND b.y > 990`, if a key comes
-  in very many rows. For a semi join, filter that table before the join
-  ([#1307](https://github.com/kenn-io/quixote/issues/1307)). For the others that would change the answer.
+  in very many rows. For a semi join, filter that table before the join.
+  For the others that would change the answer (#1307).
 - **Groupings on disk whose keys count upwards,** as `range % 1000000` does, can take up to half as long again (#1291).
 - **Groupings that now stay in memory** have a higher peak, such as 4.0 instead of 3.3 GiB for ClickBench query 18. One text as large as a quarter of
   the memory limit can make them fail if it comes late. Very many groups need up to 1 % more instructions (#1246).
