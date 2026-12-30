@@ -108,6 +108,7 @@ class Reader:
     def __init__(self, program: str, moments: dict[str, list[str]]):
         self.moments = moments
         self.values: dict[str, list[str]] = {}  # Of the whole program.
+        self.functions: dict[str, tuple[list[str], list[str]]] = {}  # The parameters and the body, in which no other function and no value of the program is left.
         self.shapes: dict[str, list[Shape]] = {}  # For each name the table, and one more behind it if `keep only` picks from it.
         declared: list[list[list[str]]] = []
         for belongs, tokens in in_lines(program):
@@ -119,20 +120,42 @@ class Reader:
             if head[0] in ("let", "parameter"):
                 self.values[head[1]] = head[head.index("=") + 1:] if "=" in head else []
             elif head[0] == "function":
-                continue  # No role comes from a value that one calculates.
+                end = head.index(")")
+                parameters = [names[0] for names in split(head[3:end])]
+                self.functions[head[1]] = parameters, self.plain(head[end + 2:], Shape("", "", columns=parameters))
             elif head[0] == "input":
                 self.shapes[head[1]] = [self.input(head[1], lines)]
             else:
                 self.table(head[2:] if head[0] == "hindsight" else head[1:], lines)
 
     def plain(self, tokens: list[str], source: Shape | None) -> list[str]:
-        """An expression with the values of the program put in for their names. A column of the source hides them."""
-        out = []
-        for at, token in enumerate(tokens):
-            unit = at > 0 and tokens[at - 1][0].isdigit() and (token in UNITS or token.rstrip("s") in MOST_DAYS)
-            named = token in self.values and not unit and not (source and token in source.columns) and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] not in (["("], ["."])
+        """An expression with the values and the functions of the program put in for their names. A column of the source hides a value."""
+        out, at = [], 0
+        while at < len(tokens):
+            token, called = tokens[at], tokens[at + 1:at + 2] == ["("]
+            if called and token in self.functions:
+                end = next(n for n in range(at + 2, len(tokens) + 1) if tokens[at + 1:n].count("(") == tokens[at + 1:n].count(")"))
+                parameters, body = self.functions[token]
+                given = dict(zip(parameters, (self.plain(part, source) for part in split(tokens[at + 2:end - 1])), strict=True))
+                out += ["(", *(word for n, part in enumerate(body) for word in self.argument(given, body, n, part)), ")"]
+                at = end
+                continue
+            named = token in self.values and self.names(tokens, at) and not (source and token in source.columns) and tokens[at + 1:at + 2] != ["."]
             out += ["(", *self.plain(self.values[token], None), ")"] if named else [token]
+            at += 1
         return without_brackets(out)
+
+    @staticmethod
+    def names(tokens: list[str], at: int) -> bool:
+        """Whether a word stands for a value, and is no unit, no column behind a point and no function."""
+        unit = at > 0 and tokens[at - 1][0].isdigit() and (tokens[at] in UNITS or tokens[at].rstrip("s") in MOST_DAYS)
+        return not unit and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] != ["("]
+
+    def argument(self, given: dict[str, list[str]], body: list[str], at: int, word: str) -> list[str]:
+        """What stands for one word of a body where the function is used."""
+        if word not in given or not self.names(body, at):
+            return [word]
+        return given[word] if len(given[word]) == 1 else ["(", *given[word], ")"]
 
     def number(self, tokens: list[str], source: Shape) -> int | None:
         """A whole number, which can have a name or be calculated from others. Nothing if it is written in another way."""

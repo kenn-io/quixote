@@ -251,6 +251,13 @@ line 6, column 22: the function `f` cannot look into the table 't'
     a function gets its values from where it is used: make them parameters
 
 program error Invalid
+function f(q) = q["A"].price
+table r: each row of t
+----
+line 1, column 17: 'q' is a parameter, and a function takes values and no tables
+    look into the table where the function is used, as in `f(last(quotes of sym through ts).price)`
+
+program error Invalid
 function f(x, y) = x + 1
 table r: each row of t
 ----
@@ -284,6 +291,17 @@ function sum(x) = x
 table r: each row of t
 ----
 line 1, column 10: the language has a function `sum`
+    choose another name
+
+program error Invalid
+input t
+  key id : int
+  x : int
+table r: each row of t
+  a = abs(x)
+function abs(x) = x
+----
+line 6, column 10: the language has a function `abs`
     choose another name
 
 program error Invalid

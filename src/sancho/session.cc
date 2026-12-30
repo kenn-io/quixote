@@ -6,7 +6,7 @@ namespace quixote {
 sancho::Core sancho::Read(ProgramText& program, const std::map<std::string, quixote::Value>& params, detail::PlanWork& work) {
   work.message =
       "Sancho error: the program is too large to plan: its tables pass on too many columns. Write `keep` with the "
-      "columns that are needed instead of `keep all`, or use fewer lines that build on one another";
+      "columns that are needed instead of `keep all`, or use fewer lines and functions that build on one another";
   const UsesScope scope(program.uses());
   return Check(Parse(program.sql(), program.uses()), params);
 }

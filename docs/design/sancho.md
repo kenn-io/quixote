@@ -211,6 +211,19 @@ has found belongs to the whole group, so it has no name there. **If the same nam
 another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
 what `sum(volume)` adds up.
 
+### Functions of a program
+
+`function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the
+trees of `x` and `y` in the places of `a` and `b`, as if in brackets. It is written out before
+anything else on this page is looked at. So types, missing values and what a row may know are those
+of the tree at the use, and nothing here needs a rule for functions.
+
+- **A name in `E` has one meaning, settled where the function stands:** a parameter, a value for the
+  whole program above it, or a function above it. Nothing at the place of a use can change it.
+  Everything in `x` and `y` means what it means at the use.
+- `E` names no table and no column, so a function gets rows only through its parameters.
+- A function cannot use itself, and what is written out has at most 100,000 parts for each use.
+
 ## Looking at other rows
 
 ### Rows of another table
@@ -594,6 +607,6 @@ For every program that is accepted, on all data on which it runs without an erro
 for every program. They cost more time. Comparing an int column with a float column is refused
 today. It could be allowed later, by the exact value, and would break no program.
 
-**Later.** These parts have a design and are not on this page: functions, definitions and measures
-of a program, and files that share them; tables with parameters; sessions; a table made from
+**Later.** These parts have a design and are not on this page: definitions and measures that travel
+with a table, and files that share these and functions; tables with parameters; sessions; a table made from
 several tables or from pairs of rows; and a row for each point in time.

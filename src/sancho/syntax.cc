@@ -227,7 +227,8 @@ struct Declared {
   std::set<std::string, std::less<>> tables, constants;
   std::map<std::string, Function, std::less<>> functions;
   std::map<std::string, std::size_t, std::less<>> all_functions;  // Also those further down, with their lines.
-  std::string defining;  // The function whose body is being read, or empty.
+  std::string defining;  // The function whose body is being read, or empty, and
+  std::vector<std::string> parameters;  // its own.
   Uses& uses;
 };
 
@@ -640,6 +641,8 @@ class Parser {
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
       if (Sees("(", 1) && declared_.all_functions.contains(t.text)) return OwnCall();
       if (Sees("(", 1)) return Call();
+      if ((Sees("[", 1) || Sees("of", 1)) && std::ranges::find(declared_.parameters, t.text) != declared_.parameters.end())
+        Refuse(t.place, "'" + word + "' is a parameter, and a function takes values and no tables", "look into the table where the function is used, as in `" + declared_.defining + "(last(quotes of sym through ts).price)`");
       if (Sees("[", 1) || Sees("of", 1))
         Refuse(t.place, "there is no table '" + word + "' above", "a table can only look into tables above it");
       auto node = Make(Node::Kind::Name, t.place, word);
@@ -1218,9 +1221,11 @@ class Body {
   std::vector<bool> used_;
 };
 
+bool OfTheLanguage(std::string_view function) { return words::Has(words::kFunctions, function) || words::Has(words::kFunctionsLater, function); }
+
 // A line such as `function vwap(p, s) = sum(p * s) / sum(s)`, behind its name.
 Function ParseFunction(Parser& in, const std::string& name, Place place, Declared& declared) {
-  if (words::Has(words::kFunctions, name) || words::Has(words::kFunctionsLater, name)) Refuse(place, "the language has a function `" + name + "`", "choose another name");
+  if (OfTheLanguage(name)) Refuse(place, "the language has a function `" + name + "`", "choose another name");
   const std::string example = "write for example `function change(x) = x - prior(x)`";
   Function out{place, {}, {}};
   in.Need("(", example);
@@ -1235,8 +1240,10 @@ Function ParseFunction(Parser& in, const std::string& name, Place place, Declare
   in.Need(")", example);
   in.Need("=", example);
   declared.defining = name;
+  declared.parameters = out.parameters;
   out.body = in.Expression();
   declared.defining.clear();
+  declared.parameters.clear();
   if (const auto unused = Body(name, out.parameters, declared).Resolve(*out.body))
     Refuse(place, "the function `" + name + "` does not use its parameter '" + out.parameters[*unused] + "'", "leave it out, or write it into the body");
   return out;
@@ -1249,12 +1256,13 @@ Program Parse(std::string_view text, Uses& uses) {
   Program program;
   uses.assign(1, {});
   Declared declared{.uses = uses};
-  auto& [tables, constants, functions, all_functions, defining, all_uses] = declared;
+  auto& [tables, constants, functions, all_functions, defining, parameters, all_uses] = declared;
   const auto most_levels = detail::DepthLimit(kMostLevels);
   enum class In : uint8_t { Nothing, Input, Table } inside = In::Nothing;
   auto lines = SplitLines(text);
   for (const auto& [belongs, tokens] : lines)
-    if (!belongs && tokens.size() > 2 && tokens[0].text == "function" && tokens[1].kind == Token::Kind::Name) all_functions.emplace(tokens[1].text, tokens[1].place.line);
+    if (!belongs && tokens.size() > 2 && tokens[0].text == "function" && tokens[1].kind == Token::Kind::Name && !OfTheLanguage(tokens[1].text))
+      all_functions.emplace(tokens[1].text, tokens[1].place.line);
   for (auto& [belongs, tokens] : lines) {
     detail::ChargePlanWork();
     Parser in(std::move(tokens), declared, most_levels);

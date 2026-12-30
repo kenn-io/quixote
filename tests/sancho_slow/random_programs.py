@@ -822,25 +822,25 @@ def with_parameters(random, program):
     return "\n".join([*given, *([""] if given else []), *lines])
 
 
-# A line of a table that calculates a column, and in it the names that a function can get as values. A line that looks into a table or along rows stays.
-EQUATION = re.compile(r"^(  (?:hindsight )?\w+ = )(.+)$")
-NAME = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\w.]*(?: (?:ns|us|ms|s|min|h|days?|weeks?|months?|quarters?|years?)\b)?|(?<![\w.])[A-Za-z_]\w*(?:\.\w+)?(?![\w(])')
+# What can stand in a function: the value of a column, the delay of an input, and the key of a group that is made from a time. The table gets its time
+# from the last two. Then the names in it that the function can get as values. A value that looks into a table or along rows stays.
+CALCULATED = re.compile(r"^(?P<column>  (?:hindsight )?\w+ = |  known )(?P<value>.+)$|(?P<key>(?: by |, )\w+ = )(?P<of_time>(?:floor|date)\((?:[^()]|\([^()]*\))*\))(?=,| where |$)")
+NAME = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\w.]*(?: (?:ns|us|ms|s|min|h|days?|weeks?|months?|quarters?|years?)\b)?|(?<![\w.])[A-Za-z_]\w*(?:\.\w+)?(?![\w(\[])')
 NO_NAMES = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "same", "true", "false", "missing", "present"}
-NO_VALUE = re.compile(r"\b(of|as|from|after|before|through|where|within|known|this|rows?|down|at)\b")
+NO_VALUE = re.compile(r"\b(of|as|from|after|before|through|where|within|known|this|rows?|down|at)\b|\[")
 
 
 def with_functions(random, program, share=0.3):
     """The same program with some calculations in functions. Whatever is a name there is a parameter, or stays if it is a value of the whole program."""
     lines, functions = [], 0
     of_program = set(re.findall(r"^(?:let|parameter) (\w+)", program, re.MULTILINE))
-    above = 0  # Where the table that is being read begins.
-    for line in program.split("\n"):
-        if line and not line.startswith(" "):
-            above = len(lines)
-        found = EQUATION.match(line)
-        if not found or NO_VALUE.search(re.sub(r'"[^"]*"', "", found[2])) or random.random() > share:
-            lines.append(line)
-            continue
+    above = 0  # Where the declaration that is being read begins.
+
+    def in_function(found):
+        nonlocal functions, above
+        before, value = (found["column"], found["value"]) if found["column"] else (found["key"], found["of_time"])
+        if NO_VALUE.search(re.sub(r'"[^"]*"', "", value)) or random.random() > share:
+            return found[0]
         given = {}
 
         def one(match):
@@ -852,10 +852,9 @@ def with_functions(random, program, share=0.3):
                 return f"{given.setdefault(row, f'its_{len(given)}')}.{column}"
             return given.setdefault(name, f"its_{len(given)}")
 
-        body = NAME.sub(one, found[2])
+        body = NAME.sub(one, value)
         if not given:
-            lines.append(line)
-            continue
+            return found[0]
         functions += 1
         name, parameters = f"part_{functions}", ", ".join(given.values())
         made = [f"function {name}({parameters}) = {body}"]
@@ -864,7 +863,12 @@ def with_functions(random, program, share=0.3):
             name = f"outer_{functions}"
         lines[above:above] = made
         above += len(made)
-        lines.append(f"{found[1]}{name}({', '.join(given)})")
+        return f"{before}{name}({', '.join(given)})"
+
+    for line in program.split("\n"):
+        if line and not line.startswith(" "):
+            above = len(lines)
+        lines.append(CALCULATED.sub(in_function, line))
     return "\n".join(lines)
 
 
