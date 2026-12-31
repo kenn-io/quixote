@@ -112,8 +112,8 @@ struct KeyColumn {
   const ArrowArray* Array(const ArrowArray& batch) const { return batch.children[texts.places.front()]; }
   std::shared_ptr<const NestedColumns> Describe(const std::shared_ptr<const ForeignBatches>& batches, size_t batch,
                                                 const std::shared_ptr<QueryBudget>& budget) const {
-    return DescribeDictionary(*schema().dictionary, *Array(batches->arrays[batch])->dictionary, field.type,
-                              std::const_pointer_cast<ForeignBatches>(batches), budget);
+    const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
+    return DescribeDictionary(*schema().dictionary, *Array(batches->arrays[batch])->dictionary, field.type, {owner, budget, true});
   }
   Column Read(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin, uint64_t rows,
               const std::shared_ptr<QueryBudget>& budget) const {
@@ -121,8 +121,9 @@ struct KeyColumn {
     auto entries = known ? known->entries : Describe(batches, batch, budget);
     const bool ascends = known ? known->Ascends() : OffsetsAscend(*entries);
     const auto& array = batches->arrays[batch];
+    const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
     return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
-                   std::const_pointer_cast<ForeignBatches>(batches), budget, std::move(entries), ascends);
+                   {owner, budget, true}, std::move(entries), ascends);
   }
   Field field;
   Selected texts;

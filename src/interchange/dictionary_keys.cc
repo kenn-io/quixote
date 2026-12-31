@@ -62,13 +62,13 @@ bool WidenNumbers(const std::byte* numbers, int64_t rows, uint64_t limit, uint32
   }
   return NumbersWithin<Number>(numbers, rows, limit);
 }
-
-auto Borrows(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<void>& owner) {
-  return [&ledger = budget->state()->ledger, &owner](const void* data, size_t bytes) {
-    return bytes ? Buffer::Import(ledger, owner, {static_cast<const std::byte*>(data), bytes}) : Buffer{};
-  };
-}
 }  // namespace
+
+Buffer Lender::operator()(const void* data, size_t bytes) const {
+  if (!bytes) return {};
+  const std::span span(static_cast<const std::byte*>(data), bytes);
+  return copies_small && bytes <= 8192 ? Buffer::Copy(budget, span) : Buffer::Import(budget->state()->ledger, owner, span);
+}
 
 bool HasTextEntries(const ArrowSchema& column) {
   if (!column.dictionary || !column.dictionary->format) return false;
@@ -76,18 +76,16 @@ bool HasTextEntries(const ArrowSchema& column) {
   return format == "u" || format == "U" || format == "z" || format == "Z";
 }
 
-std::shared_ptr<const NestedColumns> DescribeDictionary(const ArrowSchema& field, const ArrowArray& entries, const Type& type,
-                                                        const std::shared_ptr<void>& owner, const std::shared_ptr<QueryBudget>& budget) {
+std::shared_ptr<const NestedColumns> DescribeDictionary(const ArrowSchema& field, const ArrowArray& entries, const Type& type, const Lender& lend) {
   const foreign::Source checked(&field, &entries);
-  const auto borrow = Borrows(budget, owner);
   const auto width = type.offset_width();
   const auto* offsets = static_cast<const std::byte*>(entries.buffers[1]) + CheckedSize(entries.offset, width);
   const auto end = StringOffset(offsets, entries.length, width);
   Column texts;
   texts.offset_width = width;
-  texts.offsets = borrow(offsets, CheckedSize(entries.length + 1, width));
-  if (end && entries.buffers[2]) texts.values = borrow(entries.buffers[2], end);
-  return NestedColumns::MakeDictionary(budget, type, entries.length, std::move(texts));
+  texts.offsets = lend(offsets, CheckedSize(entries.length + 1, width));
+  if (end && entries.buffers[2]) texts.values = lend(entries.buffers[2], end);
+  return NestedColumns::MakeDictionary(lend.budget, type, entries.length, std::move(texts));
 }
 
 bool OffsetsAscend(const NestedColumns& dictionary) {
@@ -98,24 +96,25 @@ bool OffsetsAscend(const NestedColumns& dictionary) {
 }
 
 Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
-               const std::shared_ptr<void>& owner, const std::shared_ptr<QueryBudget>& budget,
-               std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked) {
+               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked) {
   const foreign::Source indices(&field, &column);
   if (skip > column.length || rows > column.length - skip) foreign::Malformed("dictionary column too short");
   const auto& entries = *column.dictionary;
   const foreign::Source texts(field.dictionary, &entries);
-  const auto borrow = Borrows(budget, owner);
   Column out;
   out.children = std::move(dictionary);
   const bool direct = indices.Type() == NANOARROW_TYPE_INT32 || indices.Type() == NANOARROW_TYPE_UINT32;
   const bool nullable = indices.has_validity() || texts.has_validity();
-  const auto first = column.offset + skip;
+  // Everything begins at the byte of the bitmap that has the first row.
+  const auto first = column.offset + skip, lead = first % 8;
+  const auto numbers_as_they_are = [&] {
+    return lend(static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first - lead, sizeof(uint32_t)), CheckedSize(lead + rows, sizeof(uint32_t)));
+  };
+  const auto bitmap_as_it_is = [&] { return lend(static_cast<const std::byte*>(column.buffers[0]) + (first - lead) / 8, (lead + rows + 7) / 8); };
   // Usually every number is within the dictionary, also those of the rows that are NULL. Then nothing depends on a single row.
   if (entries.length && offsets_checked && !texts.has_validity() && (!nullable || target.nullable)) {
-    // The bitmap stays as it is, so the numbers begin at the same bit.
-    const auto lead = direct ? first : first % 8;
     MutableBuffer numbers;
-    if (!direct) numbers = MutableBuffer::Allocate(budget, CheckedSize(lead + rows, sizeof(uint32_t)));
+    if (!direct) numbers = MutableBuffer::Allocate(lend.budget, CheckedSize(lead + rows, sizeof(uint32_t)));
     const auto limit = static_cast<uint64_t>(entries.length);
     const bool within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
       const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
@@ -124,8 +123,8 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
     });
     if (within) {
       out.offset = lead;
-      out.values = direct ? borrow(column.buffers[1], CheckedSize(first + rows, sizeof(uint32_t))) : std::move(numbers).Freeze();
-      if (nullable) out.validity = borrow(static_cast<const std::byte*>(column.buffers[0]) + (first - lead) / 8, (lead + rows + 7) / 8);
+      out.values = direct ? numbers_as_they_are() : std::move(numbers).Freeze();
+      if (nullable) out.validity = bitmap_as_it_is();
       return out;
     }
     if (!nullable) foreign::Malformed("dictionary index out of range");
@@ -134,13 +133,13 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
   const bool as_it_is = direct && !texts.has_validity();
   MutableBuffer numbers, validity;
   if (as_it_is) {
-    out.offset = first;
-    out.values = borrow(column.buffers[1], CheckedSize(first + rows, sizeof(uint32_t)));
-    if (nullable) out.validity = borrow(column.buffers[0], (first + rows + 7) / 8);
+    out.offset = lead;
+    out.values = numbers_as_they_are();
+    if (nullable) out.validity = bitmap_as_it_is();
   } else {
-    numbers = MutableBuffer::Allocate(budget, CheckedSize(rows, sizeof(uint32_t)));
+    numbers = MutableBuffer::Allocate(lend.budget, CheckedSize(rows, sizeof(uint32_t)));
     if (nullable) {
-      validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+      validity = MutableBuffer::Allocate(lend.budget, (rows + 7) / 8);
       std::memset(validity.data(), 0, validity.size());
     }
   }

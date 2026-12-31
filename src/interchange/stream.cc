@@ -107,10 +107,10 @@ std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& wh
       const auto &field = *schema.children[c];
       const auto &column = *all.children[c];
       if (!key->dictionary) {
-        key->dictionary = DescribeDictionary(*field.dictionary, *column.dictionary, native.fields[c].type, owner, read.budget);
+        key->dictionary = DescribeDictionary(*field.dictionary, *column.dictionary, native.fields[c].type, {owner, read.budget});
         key->offsets_checked = OffsetsAscend(*key->dictionary);
       }
-      columns.push_back(ReadKey(field, column, native.fields[c], all.offset, all.length, owner, read.budget, key->dictionary, key->offsets_checked));
+      columns.push_back(ReadKey(field, column, native.fields[c], all.offset, all.length, {owner, read.budget}, key->dictionary, key->offsets_checked));
     } else {
       columns.push_back(Columns(imported)[j++]);
     }
