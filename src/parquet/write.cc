@@ -1496,6 +1496,11 @@ class Writer final : public QuerySink {
           --sealed_;
           front_ = (front_ + 1) % groups_.size();
           work = true;
+          // One moment without memory must not slow down the rest of a long file.
+          if (tight_ && ++calm_groups_ == calm_for_) {
+            tight_ = false;
+            allowed_ = encoders_.size();
+          }
         }
       }
       for (size_t i = 0; i < sealed_; ++i) work |= groups_[(front_ + i) % groups_.size()].HasColumn();
@@ -1618,15 +1623,17 @@ class Writer final : public QuerySink {
     return need.bytes() < all;
   }
   // After a request was refused. The encoder gives back what it has, and so do the finished columns of all groups but the oldest.
-  // From now on there is one group at a time, with fewer encoders. If there was only one of them, the oldest group gives its columns
-  // back as well. False if it had none.
+  // Then there is one group at a time, with fewer encoders, until enough of them went well. If there was only one encoder, the
+  // oldest group gives its columns back as well. False if it had none.
   bool GiveBack(ColumnEncoder& encoder) {
     const auto column = *encoder.column_index;
     encoder.Release();
     std::lock_guard lock(mutex_);
     groups_[encoder.group_slot].again.push_back(uint32_t(column));
     --working_;
-    const bool alone = std::exchange(tight_, true) && allowed_ == 1;
+    const bool alone = tight_ && allowed_ == 1;
+    if (!std::exchange(tight_, true)) calm_for_ *= 2;
+    calm_groups_ = 0;
     allowed_ = std::clamp<size_t>(working_, 1, allowed_);
     bool any = !alone || working_;
     for (size_t i = alone ? 0 : 1; i < sealed_; ++i) any |= groups_[(front_ + i) % groups_.size()].Forget();
@@ -1663,7 +1670,9 @@ class Writer final : public QuerySink {
   uint64_t carry_offset_ = 0;
   std::size_t front_ = 0, sealed_ = 0, next_write_ = 0;
   std::size_t working_ = 0, allowed_ = 1;  // How many encoders have a column, and how many may.
-  bool tight_ = false;                     // Whether a request was refused once.
+  bool tight_ = false;                     // Whether a request was refused, and not enough groups have gone well since.
+  // The groups since the last refusal, and how many it takes to end `tight_`: 16 at first, and each time twice as many.
+  std::size_t calm_groups_ = 0, calm_for_ = 8;
   uint64_t most_bytes_ = 0, most_below_ = 0;  // Of a group, and of the stages below.
   int64_t offset_ = 4;
   bool preparing_footer_ = false;
