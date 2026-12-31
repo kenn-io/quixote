@@ -434,9 +434,9 @@ bool BudgetState::AskForMore(uint64_t seen, bool or_fail) noexcept {
 bool BudgetState::TakeStep(uint64_t seen) noexcept {
   if (ledger->IsForkedChild()) return false;
   const auto all = ledger->memory_limit, step = std::min(std::max<uint64_t>(1, all / 16), most - seen);
-  // The query has reserved more than it uses, and so have others here. That is still to come, and for the system it is free. Four
-  // processes can ask at the same moment, so there has to be a step for each.
-  constexpr uint64_t kProcesses = 4;
+  // What queries here have reserved and do not use yet is free for the system, but it is still to come. The same goes for other
+  // processes, and nobody can see that. By default four queries have 80 % of the machine, so there has to be a quarter for three.
+  constexpr uint64_t kOthers = 3;
   const auto available = AvailableMemory();
   if (!available) return false;
   const auto working = ledger->Working();
@@ -444,10 +444,11 @@ bool BudgetState::TakeStep(uint64_t seen) noexcept {
   if (limit.load(std::memory_order_relaxed) > seen) return true;
   const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
   if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + all / 4 > all) return false;
-  if (const auto kept = ledger->pages ? ledger->pages->kept() : 0; *available + kept < reserved - std::min(reserved, working) + kProcesses * step) {
-    // Then other processes need what is only kept for later queries.
+  const auto kept = ledger->pages ? ledger->pages->kept() : 0, to_come = reserved - std::min(reserved, working);
+  if (*available + kept < to_come + step + kOthers * (all / 4)) {
+    // If not even what is still to come would fit, others need what is only kept for later queries.
     lock.unlock();
-    if (kept) ledger->pages->MakeRoom(UINT64_MAX);
+    if (kept && *available < to_come) ledger->pages->MakeRoom(UINT64_MAX);
     return false;
   }
   Exact exact(*this);

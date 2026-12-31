@@ -153,8 +153,9 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
-`runtime.memory_limit`, as long as no other query waits, a quarter stays free for the next one,
-and the machine has that much memory left. A stream stays at a quarter, and so does a query that
+`runtime.memory_limit`, as long as no other query waits and a quarter stays free for the next one.
+The machine must also have enough free memory for three other processes with a query each, so
+beside large programs a query stays at its quarter. A stream stays at a quarter, and so does a query that
 reads from your own code. `result.profile.memory_limit` says what a query had in the end.
 
 A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or

@@ -2,12 +2,14 @@
 // A query whose limit nobody has set gets more than a quarter of the memory before it goes to disk or fails, if it is alone and the
 // machine has it. No other query may wait for ever, fail or get less because of that, and a limit that is set stays what it is.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -125,13 +127,14 @@ void WhoGetsNoMore() {
   const auto reserved = [](const Rows& rows, const Session& session, const std::string& sql) { return rows.Run(session, sql).reserved; };
   const uint64_t limit = 64 * kMiB, quarter = limit / 4;
   {
-    // The machine has too little left, or does not say. It has to have four steps of 4 MiB, and what is reserved and not used.
-    const Machine machine(15 * kMiB);
+    // The machine has too little left, or does not say. It has to have a step of 4 MiB, what is reserved and not used, and a
+    // quarter for each of three others.
+    const Machine machine(51 * kMiB);
     const Rows rows(4, limit);
     CHECK(reserved(rows, rows.usual, kGroups) == quarter && Machine::asked > 0);
     Machine::left = Machine::kNoAnswer;
     CHECK(reserved(rows, rows.usual, kGroups) == quarter);
-    Machine::left = 40 * kMiB;
+    Machine::left = 76 * kMiB;
     CHECK(reserved(rows, rows.usual, kGroups) > quarter);
   }
   const Machine machine;
@@ -214,36 +217,73 @@ void OthersComeAtAnyTime() {
   if (grown < 5 || not_yet < 5) throw std::runtime_error(std::to_string(grown) + " times after it had grown, and " + std::to_string(not_yet) + " before");
 }
 
-// Four processes on one machine, each with a quarter of it. They do not know of each other, and ask at the same moment. What they
-// take shows only when they use it.
-void FourProcessesDoNotTakeTooMuch() {
-  // All of them have 80 % of the machine as their limit, as by default.
-  constexpr uint64_t memory = 160 * kMiB, limit = memory / 10 * 8, quarter = limit / 4;
-  Machine machine;
-  std::vector<std::shared_ptr<MemoryLedger>> ledgers;
-  std::vector<std::shared_ptr<QueryBudget>> budgets;
-  for (int i = 0; i < 4; ++i) {
-    ledgers.push_back(std::make_shared<MemoryLedger>());
-    ledgers.back()->memory_limit = limit;
-    budgets.push_back(std::make_shared<QueryBudget>(ledgers.back(), quarter, std::nullopt, nullptr, Most(limit)));
-  }
-  std::vector<std::vector<MutableBuffer>> used(4);
-  const auto in_use = [&] { uint64_t all = 0; for (const auto& ledger : ledgers) all += ledger->Working(); return all; };
-  // In turns: all look at the machine and see the same, then each takes what it has got.
-  for (int round = 0; round < 64; ++round) {
-    Machine::left = memory - std::min(memory, in_use());
-    std::vector<uint64_t> room;
-    for (const auto& budget : budgets) {
-      auto& state = *budget->state();
-      (void)state.StaysShort([&] { return state.Room() < kMiB; });
-      room.push_back(state.Room());
+// Four processes on one machine that do not know of each other, with 80 % of it as the limit of each, as by default. What they take
+// shows only when they use it. In any order, and also if some come late, they never use more than there is.
+struct Processes {
+  static constexpr uint64_t kMemory = 160 * kMiB, kLimit = kMemory / 10 * 8, kQuarter = kLimit / 4;
+  explicit Processes(size_t count) : used(count) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto ledger = std::make_shared<MemoryLedger>();
+      ledger->memory_limit = kLimit;
+      budgets.push_back(std::make_shared<QueryBudget>(ledger, kQuarter, std::nullopt, nullptr, Most(kLimit)));
     }
-    for (size_t i = 0; i < 4; ++i) if (room[i] >= kMiB) used[i].push_back(MutableBuffer::Allocate(budgets[i], kMiB));
-    if (in_use() > memory) throw std::runtime_error("together they use " + std::to_string(in_use() / kMiB) + " of " + std::to_string(memory / kMiB) + " MiB");
   }
-  // Each has its quarter in any case, and together they have used what was left for them.
-  for (const auto& budget : budgets) CHECK(budget->state()->limit >= quarter && budget->state()->limit <= Most(limit));
-  CHECK(in_use() >= limit);
+  uint64_t InUse() const {
+    uint64_t all = 0;
+    for (const auto& budget : budgets) all += budget->state()->Used();
+    return all;
+  }
+  uint64_t Limit(size_t i) const { return budgets[i]->state()->limit; }
+  // What all see that look now.
+  void Look() const { Machine::left = kMemory - std::min(kMemory, InUse()); }
+  // Process `i` wants to use a MiB more, and looks.
+  bool Asks(size_t i) const {
+    auto& state = *budgets[i]->state();
+    return !state.StaysShort([&] { return state.Room() < kMiB; });
+  }
+  void Takes(size_t i) {
+    used[i].push_back(MutableBuffer::Allocate(budgets[i], kMiB));
+    if (InUse() > kMemory) throw std::runtime_error("together they use " + std::to_string(InUse() / kMiB) + " of " + std::to_string(kMemory / kMiB) + " MiB");
+  }
+  std::vector<std::shared_ptr<QueryBudget>> budgets;
+  std::vector<std::vector<MutableBuffer>> used;
+};
+void FourProcessesDoNotTakeTooMuch() {
+  const Machine machine;
+  {
+    // One that is alone gets half.
+    Processes one(1);
+    for (one.Look(); one.Asks(0); one.Look()) one.Takes(0);
+    CHECK(one.Limit(0) == Most(Processes::kLimit) && one.InUse() == one.Limit(0));
+  }
+  {
+    // All at the same time: they see the same, and then each takes what it has got.
+    Processes all(4);
+    for (int round = 0; round < 64; ++round) {
+      all.Look();
+      std::vector<size_t> takes;
+      for (size_t i = 0; i < 4; ++i) if (all.Asks(i)) takes.push_back(i);
+      for (const auto i : takes) all.Takes(i);
+    }
+    CHECK(all.InUse() == 4 * Processes::kQuarter);
+  }
+  std::mt19937 random(7);
+  size_t grown = 0;
+  for (int round = 0; round < 200; ++round) {
+    Processes all(4);
+    // Each begins at some time, and some are faster than others.
+    std::array<int, 4> begins, speed;
+    for (size_t i = 0; i < 4; ++i) begins[i] = random() % 150, speed[i] = 1 + random() % 4;
+    for (int time = 0; time < 400; ++time)
+      for (size_t i = 0; i < 4; ++i) {
+        if (time < begins[i] || int(random() % 4) >= speed[i]) continue;
+        all.Look();
+        if (all.Asks(i)) all.Takes(i);
+      }
+    for (size_t i = 0; i < 4; ++i) CHECK(all.budgets[i]->state()->Used() >= Processes::kQuarter);
+    grown += all.InUse() > 4 * Processes::kQuarter;
+  }
+  CHECK(grown > 20);
 }
 }  // namespace
 

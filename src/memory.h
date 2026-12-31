@@ -150,7 +150,8 @@ struct BudgetState {
   // would have to go to disk or to fail. See AskForMore.
   const uint64_t most;
   // Raises the limit by a step if nobody else needs the memory, and says whether it is higher than `seen` now. The steps are
-  // small, because other processes can ask the system at the same moment: what they take shows only when they use it.
+  // small, because other processes can ask the system at the same moment: what they take shows only when they use it. Three of
+  // them that use nothing yet would still get their quarter.
   // A quarter of the runtime's memory always stays for the next query. After a refusal it looks again only now and then, unless
   // the query would fail. Not under the mutex of the ledger.
   bool AskForMore(uint64_t seen, bool or_fail = false) noexcept;

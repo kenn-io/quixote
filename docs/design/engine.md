@@ -607,14 +607,15 @@ If nobody has set the limit of a query, its budget is the usual quarter of R, an
 rise (`BudgetState::AskForMore`). The query asks where a stage would go to disk, and before
 an allocation would fail. It gets R/16 at a time, up to a half (`kMostSixteenths`), if no
 query waits for admission, if R/4 stays unreserved after that, and if the system says that
-the memory is there for four such steps beside all that this runtime has promised. So a
-second and a third query begin as if the first had not grown.
+beside all that this runtime has promised, the memory is there for this step and for three
+times R/4. So a second and a third query begin as if the first had not grown.
 
-The four steps are for other processes, which do not know of each other: what one takes shows
-only when it uses it, and at the next step the others see it. Nobody can see a process that
-has its first quarter and does not use it yet. Memory is never taken back, because a stage
-that has decided to stay in memory cannot always go to disk later. That is why a query must
-come to its end by itself to get more. A stream can stay open for ever, and code of the
+The three quarters are for other processes, which do not know of each other: what one was
+promised shows only when it uses it. By default four queries together have 80 % of the
+machine, in one process or in four. So a query gets more only if it can be alone on the
+machine, and less than a half if other programs use much memory. Memory is never taken back,
+because a stage that has decided to stay in memory cannot always go to disk later. That is
+why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
 application can start another query and wait for it. Whatever is chosen when the pipeline is
 prepared goes by the first budget.
 
