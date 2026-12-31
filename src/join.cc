@@ -1418,7 +1418,8 @@ class BuildStore {
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
   }
-  // Sets `partners` as well. If there are none, it returns false and leaves out both.
+  // Sets `partners` as well. If there are none, it returns false and leaves out both. Whoever calls this may read `groups` only for the
+  // 64 rows of a word in `partners` that has a bit: a row there without a partner has `missing`. The other words may not be filled in.
   bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (!ProbeAny(batch, start, count, scratch)) return false;
     if (!integer_.SetsPartners()) scratch.SetPartners(count);
@@ -2770,38 +2771,33 @@ void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
     if (p.lane == p.probed) {
       const auto n = std::min(kLookup, p.count - p.lane);
       p.probed += n;
-      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) {
-        p.lane = p.probed;
-        continue;
-      }
-      p.next = p.lookup.groups[0];
+      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) p.lane = p.probed;
+      if (p.lane == p.probed) continue;
     }
-    if (p.next == missing) {
-      const auto at = p.lane % kLookup, end = at + (p.probed - p.lane), found = p.lookup.NextPartner(at, end);
-      p.lane += found - at;
-      if (found == end) continue;
-      p.next = p.lookup.groups[found];
-    }
-    const uint32_t head = p.lookup.groups[p.lane % kLookup];
-    if (p.next != head || !matched.Test(head, std::memory_order_acquire)) {
+    // The rows of one word. If the row `lane` has marked a part of its chain before, `next` is where to go on.
+    const auto at = p.lane % kLookup, start = at / 64 * 64, first = p.lane - at, end = std::min(start + 64, at + p.probed - p.lane);
+    auto word = p.lookup.partners[at / 64] & ~uint64_t{0} << (at % 64);
+    for (; word && visited < kPairs; word &= word - 1) {
+      const auto lane = start + static_cast<uint32_t>(std::countr_zero(word));
+      const auto head = p.lookup.groups[lane];
+      if (p.next == missing && matched.Test(head, std::memory_order_acquire)) continue;
       // Mark tail links before the chain head so another context only skips
       // the chain once every duplicate build row in it has been marked.
-      uint32_t cur = p.next == head ? store.Next(head) : p.next;
+      auto cur = p.next == missing ? store.Next(head) : p.next;
       while (cur != missing && visited < kPairs) {
         matched.Set(cur, std::memory_order_relaxed);
         cur = store.Next(cur);
         ++visited;
       }
+      p.next = cur;
       if (cur != missing) {
-        p.next = cur;
+        p.lane = first + lane;
         return;
       }
       matched.Set(head, std::memory_order_release);
       ++visited;
     }
-    p.next = missing;
-    ++p.lane;
-    if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+    p.lane = first + (word ? start + static_cast<uint32_t>(std::countr_zero(word)) : end);
   }
 }
 
