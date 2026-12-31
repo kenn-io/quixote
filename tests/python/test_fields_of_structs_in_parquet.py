@@ -104,6 +104,13 @@ def test_the_whole_struct_is_not_read_twice(session, path):
     assert ask(session, f"SELECT count(note) AS n FROM (SELECT shop, shop.size AS note FROM '{path}' ORDER BY id LIMIT 9000) v")[1] < everything / 2
 
 
+def test_a_query_united_with_itself(session, path):
+    sizes = session.sql(f"SELECT shop.size AS size FROM '{path}' WHERE shop.size = 42")
+    for _ in range(5):
+        sizes = sizes.union_all(sizes)
+    assert pa.table(sizes.collect())["size"].to_pylist() == [42] * 32 * sum(1 for i in range(4200, 4300) if i % 11 and i % 5)
+
+
 def test_the_first_rows_by_a_field(session, path, shops):
     rows, read, _ = ask(session, f"SELECT * FROM '{path}' ORDER BY shop.at.x DESC NULLS LAST LIMIT 3")
     assert rows == shops.take([i for i in range(9990, ROWS) if i % 11 and i % 7][:-4:-1]).to_pylist()

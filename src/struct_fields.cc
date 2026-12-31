@@ -5,6 +5,7 @@
 #include "stack_guard.h"
 #include <algorithm>
 #include <array>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <unordered_map>
@@ -183,6 +184,21 @@ class Rewriter {
   explicit Rewriter(Needed needed) : needed_(std::move(needed)) {}
   JoinChild Visit(const JoinChild& child) {
     CheckStack();
+    // Several branches can read the same part. Each copy of a scan would have the metadata of all files once more.
+    auto& known = done_[{child.input.get(), child.plan.get()}];
+    if (!known) known = Done{child, Rewrite(child)};
+    return known->part;
+  }
+  void Visit(std::vector<SharedProducer>& producers) {
+    for (auto& producer : producers) {
+      auto part = Visit({producer.input, producer.plan});
+      producer.input = std::move(part.input);
+      producer.plan = std::move(part.plan);
+    }
+  }
+
+ private:
+  JoinChild Rewrite(const JoinChild& child) {
     const auto& input = child.input;
     if (input->scan) return ReadAlone(child, needed_);
     if (const auto& join = input->join) {
@@ -208,17 +224,10 @@ class Rewriter {
     }
     return child;
   }
-  void Visit(std::vector<SharedProducer>& producers) {
-    for (auto& producer : producers) {
-      auto part = Visit({producer.input, producer.plan});
-      producer.input = std::move(part.input);
-      producer.plan = std::move(part.plan);
-    }
-  }
-
- private:
   static bool Same(const JoinChild& a, const JoinChild& b) { return a.input == b.input && a.plan == b.plan; }
   const Needed needed_;
+  struct Done { JoinChild old, part; };  // The old one keeps the addresses in use.
+  std::map<std::pair<const Input*, const BoundPlan*>, std::optional<Done>> done_;
 };
 }  // namespace
 

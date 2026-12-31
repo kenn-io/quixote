@@ -255,10 +255,9 @@ void FindInside(const Inside& outer, std::vector<Inside>& out) {
     FindInside(inside, out);
   }
 }
-void CheckFieldsAlone(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
-  std::vector<Inside> all;
-  FindInside({field, Col(field.name), rows}, all);
+void CheckFields(const std::shared_ptr<const Bytes>& file, const std::vector<Inside>& all, const std::string& what) {
   if (all.empty()) return;
+  const auto& rows = all[0].rows;
   std::vector<Expr> exprs;
   for (size_t i = 0; i < all.size(); ++i) exprs.push_back(all[i].expr.Alias(std::to_string(i)));
   Session session(MakeTestRuntime({.cpu_threads = 2}));
@@ -274,6 +273,13 @@ void CheckFieldsAlone(const std::shared_ptr<const Bytes>& file, const Field& fie
         CHECK(false);
       }
   CHECK(row == rows.size());
+}
+void CheckFieldsAlone(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
+  std::vector<Inside> all, innermost;
+  FindInside({field, Col(field.name), rows}, all);
+  std::ranges::copy_if(all, std::back_inserter(innermost), [](const auto& inside) { return inside.field.type.id() != TypeId::kStruct; });
+  CheckFields(file, innermost, what);
+  CheckFields(file, all, what + ", with the structs around them");  // They are read once then, inside of the largest one.
 }
 void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
   CheckFieldsAlone(file, field, rows, what);
