@@ -95,9 +95,9 @@ class PageInput {
   std::span<std::byte> read_buffer();
   void WidenProbe(uint32_t chunk_limit);
   // The range of the pending read and of up to `most` bytes after it, as far as the reader will need them too. With `all`
-  // it needs every page from here to the end of the chunk. Without, it is taken to go on for as many bytes as it has read
-  // without a gap. Leaves out what an earlier call returned.
-  std::pair<int64_t, int64_t> Expected(int64_t most, bool all);
+  // it needs every page from here on. Without, it is taken to go on for as many bytes as it has read without a gap. It needs
+  // no row from `end_row` on, which only matters if it has the locations of the pages. Leaves out what an earlier call returned.
+  std::pair<int64_t, int64_t> Expected(int64_t most, bool all, int64_t end_row);
   // Whether the reader has needed every page of the chunk. If so, it will probably need all of the next chunk of this column.
   bool NeededAll() const { return in_a_row_ && !skipped_ && !remaining_ && locations_.empty(); }
   void ExpectAll() { expects_all_ = true; }

@@ -73,11 +73,14 @@ void PageInput::WidenProbe(uint32_t chunk_limit) {
   Request(static_cast<size_t>(remaining_));
 }
 
-std::pair<int64_t, int64_t> PageInput::Expected(int64_t most, bool all) {
+std::pair<int64_t, int64_t> PageInput::Expected(int64_t most, bool all, int64_t end_row) {
   const auto end = offset_ + read_bytes_;
   if (!all || put_off_ || (skips_ && !expects_all_)) most = std::min(most, in_a_row_);
   auto last = part_end();
-  if (!locations_.empty()) last = std::max(last, locations_.back().offset + locations_.back().size);
+  if (!locations_.empty()) {
+    const auto next = std::ranges::lower_bound(locations_, end_row, {}, &PageLocation::first_row);
+    last = next == locations_.begin() ? end : std::prev(next)->offset + std::prev(next)->size;
+  }
   most = std::clamp<int64_t>(last - end, 0, most);
   const auto begin = std::max(read_offset(), expected_);
   expected_ = std::max(expected_, end + most);

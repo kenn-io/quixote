@@ -85,10 +85,11 @@ std::vector<Range> Inside(const std::vector<Range>& ranges, Range whole) {
 
 struct Fixture {
   explicit Fixture(const PageLayout& layout) {
-    std::vector<int64_t> row(kRows), value(kRows), other(kRows), entry(kRows);
-    for (size_t i = 0; i < kRows; ++i) row[i] = i, value[i] = i * 7, other[i] = i * 13, entry[i] = i % (kGroup * 7 / 10) * 2;
-    std::vector columns{Integers("row", row), Integers("value", value), Integers("other", other), Integers("entry", entry)};
+    std::vector<int64_t> row(kRows), value(kRows), other(kRows), entry(kRows), place(kRows);
+    for (size_t i = 0; i < kRows; ++i) row[i] = i, value[i] = i * 7, other[i] = i * 13, entry[i] = i % (kGroup * 7 / 10) * 2, place[i] = i % kGroup;
+    std::vector columns{Integers("row", row), Integers("value", value), Integers("other", other), Integers("entry", entry), Integers("place", place)};
     columns[3].coding = Coding::Dictionary;
+    columns[4].statistics = true;  // With an index, also of each page.
     file = std::make_shared<SlowFile>(MakeFile(columns, layout, &pages));
     metadata = parquet_scan::ReadMetadata(*file, {});
     CHECK(metadata.groups.size() == kGroups);
@@ -134,8 +135,8 @@ void EndsWithTheColumn(Fixture& f) {
 // All columns, one after the other as in the file.
 void AsksForAllOfACopy(Fixture& f) {
   CHECK(f.Run([](const Query& scan) { return scan; }).num_rows() == kRows);
-  if (kAsks) CHECK(Length(Inside(f.file->asked, {f.Chunk(1, 0).begin, f.Chunk(kGroups - 1, 3).end})) ==
-                   f.Chunk(kGroups - 1, 3).end - f.Chunk(1, 0).begin);
+  if (kAsks) CHECK(Length(Inside(f.file->asked, {f.Chunk(1, 0).begin, f.Chunk(kGroups - 1, 4).end})) ==
+                   f.Chunk(kGroups - 1, 4).end - f.Chunk(1, 0).begin);
 }
 
 // Two rows of each row group are left. The pages between them are not needed.
@@ -153,6 +154,23 @@ void LeavesOutPagesThatNoRowNeeds(Fixture& f) {
     // The filter needs all of its column. Two reads tell that there is no dictionary, which could rule out every page.
     const auto filter = Inside(f.file->asked, f.Chunk(g, 2));
     CHECK(!kAsks || (filter.size() <= 3 && Length(filter) == f.Chunk(g, 2).end - f.Chunk(g, 2).begin));
+  }
+}
+
+// The first rows of each row group pass the filter, and no others. That does not mean that the next pages are needed too.
+void StopsWhereTheRowsEnd(Fixture& f, bool index) {
+  for (const int64_t rows : {kPage / 2, kPage * 5 / 2}) {
+    const auto result = f.Run([&](const Query& scan) { return scan.Filter(Col("place").Less(Lit(rows))).Select({Col("value")}); });
+    CHECK(result.num_rows() == size_t(rows) * kGroups);
+    for (size_t g = 1; kAsks && g < kGroups; ++g) {
+      const auto needed = std::ranges::count_if(f.pages, [&](const PagePlace& page) {
+        return page.group == g && page.column == 1 && page.first_row < g * kGroup + rows;
+      }) * int64_t(kPage * 8 + 100);
+      CHECK(Length(Inside(f.file->asked, f.Chunk(g, 1))) <= needed + (index ? 0 : needed + int64_t(PageInput::kLookahead)));
+      // The index of the filter column rules out its other pages. Without one, only the values tell.
+      const auto filter = Length(Inside(f.file->asked, f.Chunk(g, 4)));
+      CHECK(index ? filter <= needed : filter == f.Chunk(g, 4).end - f.Chunk(g, 4).begin);
+    }
   }
 }
 
@@ -229,6 +247,7 @@ int main() {
     EndsWithTheColumn(f);
     AsksForAllOfACopy(f);
     LeavesOutPagesThatNoRowNeeds(f);
+    StopsWhereTheRowsEnd(f, index);
     GoesOnFromPageToPage(f);
     LearnsFromTheLastRowGroup(f);
     StopsAfterADictionaryWithoutAMatch(f);

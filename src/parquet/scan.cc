@@ -4207,11 +4207,17 @@ void State::ReadPending(Context& context) {
   // So the scan asks for just the bytes that it will need. All columns come first, for the disk can read them at once.
   // But if somebody has set it to read far ahead, it goes on beyond the row group, and that can be worth more.
   if (asks_ahead_ && context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
-    for (auto& column : context.columns) {
+    int64_t end_row = context.end;
+    if (const auto& pages = context.selection; pages && context.interval < pages->ranges.size()) end_row = pages->ranges[context.interval].second;
+    for (size_t slot = 0; slot < context.columns.size(); ++slot) {
       if (context.io_query->IsTerminal()) return;
-      if (!column.input.pending()) continue;
-      const bool all = column.reader.NeedsAllPages() && (context.allow_chunk_read || column.input.expects_all());
-      if (const auto [offset, bytes] = column.input.Expected(PageInput::kReadAhead, all); bytes)
+      auto& [input, reader] = context.columns[slot];
+      if (!input.pending()) continue;
+      // A column that is read after the filter may need only a few pages, and one without an index does not tell where the
+      // rows are that the index of another one has ruled out.
+      const bool all = (slot < eager_columns_ || input.expects_all()) && reader.NeedsAllPages() &&
+          !(context.selection && input.locations().empty());
+      if (const auto [offset, bytes] = input.Expected(PageInput::kReadAhead, all, end_row); bytes)
         context.vectored->Prepare(offset, bytes);
     }
   }
