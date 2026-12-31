@@ -248,6 +248,12 @@ SELECT map_contains(MAP {DATE '2026-01-01': 1}, '2026-01-01') AS a, map_contains
 a boolean  b boolean  c boolean  d boolean  e boolean
 true       true       true       false      false
 
+query
+SELECT map_contains(MAP {}, DATE '2026-01-01') AS a, map_contains(MAP {}, [1]) AS b, map_contains(MAP {}, {'x': 'y'}) AS c, map_contains(MAP {}, 'text') AS d, map_contains(MAP {}, NULL) AS e, map_contains(MAP([], []), 1.5) AS f, map_contains(MAP {}, k) AS g FROM (VALUES (TIME '10:00:00')) AS t(k)
+----
+a boolean  b boolean  c boolean  d boolean  e boolean  f boolean  g boolean
+false      false      false      false      false      false      false
+
 statement error Type
 SELECT map_contains([1], 1)
 ----

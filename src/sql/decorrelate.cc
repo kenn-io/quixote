@@ -5281,9 +5281,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 2) Fail(ast.pos, "MAP_CONTAINS requires 2 arguments");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_CONTAINS requires a map", ErrorCode::Type);
-        BoundVal keys{m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, m.has_param, UntypedPart("", PartOf(m.untyped_parts, "key"))};
-        const bool open = HasNoType(PartOf(keys.untyped_parts, ""));
+        // The keys of an empty map have the type of the one that is looked for.
+        const bool open = HasNoType(PartOf(m.untyped_parts, "key"));
         auto key = BindCompared(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(m.type.key_field().type));
+        if (open && !key.is_untyped_null) m = CoerceTo(st, std::move(m), Type::Map(key.type, m.type.item_field().type), ast.args[0].pos);
+        BoundVal keys{m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, m.has_param};
         return {FindInList(st, std::move(keys), std::move(key), ast.args[1].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_entries") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
