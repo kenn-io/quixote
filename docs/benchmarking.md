@@ -71,7 +71,7 @@ of the other.
 
 We use the Python packages, because that is what most people install. That is the rule for Quixote,
 too: a set measures the wheels as our workflow builds them for PyPI, and no build of our own.
-The set for 0.7.0 does that. In the one for 0.6.0 only the laptop did, and the other machines had a build of our own.
+The sets since 0.7.0 do that. In the one for 0.6.0 only the laptop did, and the other machines had a build of our own.
 ClickHouse runs as
 `clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
 queries written by hand. Quixote's own hand-written plans for TPC-H have a separate row.
