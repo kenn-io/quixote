@@ -1910,9 +1910,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
 RadixGroupState::Room RadixGroupState::MakeRoom(size_t p, size_t rows, size_t text_bytes) {
   auto& state = *targets_[p].state;
   auto& lookup = partitions_[p].swiss;
-  const auto free = FreeBytes();
-  if (lookup) lookup->share(free, num_partitions_);
-  const bool tight = (block_bytes_ || room_) && GrowsTight(state, free);
+  // Small steps copy the arrays often, so the query asks for more memory before it takes them.
+  const bool tight = (block_bytes_ || room_) && budget_->state()->StaysShort([&] { return GrowsTight(state, FreeBytes()); });
+  if (lookup) lookup->share(FreeBytes(), num_partitions_);
   uint64_t bytes = 0;
   if (asks_) {
     const auto arrays = state.GrowthOfPartition(rows, tight);

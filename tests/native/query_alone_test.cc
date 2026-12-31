@@ -6,7 +6,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
-#include <map>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -82,24 +82,162 @@ struct Rows {
   Session usual, set;  // The second one has the same limit, but somebody has asked for it.
 };
 
-const std::map<std::string, std::string> kKinds{
-    {"groups", kGroups},
-    {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t"},
-    {"sets", "SELECT count(DISTINCT u) AS u, count(*) AS n FROM t"},
-    {"sort", "SELECT u, v, t FROM t ORDER BY u"},
-    {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u"},
-    {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t"}};
+// Each kind goes to disk with a quarter of so many MiB, and stays in memory with half. Without a directory it fails with a quarter
+// of `alone`, and half is enough.
+struct Kind { std::string name, sql; uint64_t disk, alone; };
+const std::vector<Kind> kKinds{{"groups", kGroups, 64, 64},
+                               {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t", 192, 96},
+                               {"sort", "SELECT u, v, t FROM t ORDER BY u", 80, 32},
+                               {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u", 64, 40},
+                               {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t", 80, 32}};
+
+void ItGetsHalfBeforeItGoesToDisk() {
+  const Machine machine;
+  for (const auto& kind : kKinds) {
+    const auto fail = [&](const std::string& what) { throw std::runtime_error(kind.name + ": " + what); };
+    const auto limit = kind.disk * kMiB;
+    const Rows rows(4, limit);
+    const auto before = Machine::asked.load();
+    const auto set = rows.Run(rows.set, kind.sql), called = rows.Run(rows.usual, kind.sql, limit / 4);
+    // A limit that somebody has set stays exact, for the session and for one call.
+    if (!set.sums || !set.written || set.reserved != limit / 4 || !called.written || called.reserved != limit / 4) fail("a set limit");
+    if (Machine::asked != before) fail("a set limit asks the system");
+    const auto usual = rows.Run(rows.usual, kind.sql);
+    if (!usual.sums || !usual.sums->SameRows(*set.sums)) fail("other rows");
+    if (usual.written || usual.reserved <= limit / 4 || usual.reserved > limit / 2) fail(std::to_string(usual.written) + " bytes on disk with a limit of " + std::to_string(usual.reserved));
+  }
+}
+
+void ItGetsHalfBeforeItFails() {
+  const Machine machine;
+  for (const auto& kind : kKinds) {
+    const Rows rows(4, kind.alone * kMiB, false);
+    if (rows.Run(rows.set, kind.sql).sums) throw std::runtime_error(kind.name + ": a quarter is enough");
+    const auto usual = rows.Run(rows.usual, kind.sql);
+    if (!usual.sums || usual.reserved > kind.alone * kMiB / 2) throw std::runtime_error(kind.name + ": half is not enough");
+  }
+}
+
+// The same query, and what it reserves at most when it runs like that.
+void WhoGetsNoMore() {
+  const auto reserved = [](const Rows& rows, const Session& session, const std::string& sql) { return rows.Run(session, sql).reserved; };
+  const uint64_t limit = 64 * kMiB, quarter = limit / 4;
+  {
+    // The machine has too little left, or does not say. It has to have four steps of 4 MiB, and what is reserved and not used.
+    const Machine machine(15 * kMiB);
+    const Rows rows(4, limit);
+    CHECK(reserved(rows, rows.usual, kGroups) == quarter && Machine::asked > 0);
+    Machine::left = Machine::kNoAnswer;
+    CHECK(reserved(rows, rows.usual, kGroups) == quarter);
+    Machine::left = 40 * kMiB;
+    CHECK(reserved(rows, rows.usual, kGroups) > quarter);
+  }
+  const Machine machine;
+  const Rows rows(4, limit);
+  // Whoever takes the rows of a stream may never take the last one.
+  auto stream = rows.usual.Sql(kGroups).Stream({.profile = true});
+  while (stream.Next()) {}
+  CHECK(stream.profile()->peak_reserved_bytes == quarter && stream.profile()->total_spilled_bytes > 0);
+  // A source of the application can run a query itself.
+  Session session(rows.runtime, quarter);
+  RuntimeAccess::LetQueriesGrow(session);
+  session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(rows.usual.Sql("SELECT v, u FROM t").Collect())));
+  CHECK(reserved(rows, session, kGroups) == quarter);
+  // Results that the application keeps take a third of the memory, so half and a quarter for the next query do not fit any more.
+  std::optional<Table> kept = rows.set.Sql("SELECT v, u FROM t").Collect();
+  const auto held = rows.runtime->stats().held_bytes;
+  CHECK(held > 0 && rows.usual.Sql(kGroups).Collect({.profile = true}).profile()->peak_reserved_bytes <= limit - limit / 4 - held);
+}
+
+RowSums Sums(const Table& table) {
+  RowSums sums;
+  for (const auto& batch : table.batches()) sums.Add(batch);
+  return sums;
+}
+
+// After any number of steps of a large query, three others arrive. The second and the third one begin at once, as if the first had
+// not grown, and have their quarter. Only the fourth can wait, for one of them to end. All of them end, with the same rows.
+void OthersComeAtAnyTime() {
+  const Machine machine;
+  constexpr uint64_t limit = 32 * kMiB, quarter = limit / 4;
+  const Rows rows(1, limit, true, 100'000);
+  const auto table = rows.set.Sql("SELECT v, u FROM t").Collect();
+  const std::string small = "SELECT v % 10 AS k, count(*) AS n FROM t GROUP BY v % 10";
+  const RowSums large_rows = *rows.Run(rows.set, kGroups).sums, small_rows = *rows.Run(rows.set, small).sums;
+  const Directory directory;
+  size_t grown = 0, not_yet = 0;
+  bool ended = false;
+  for (size_t steps = 0; !ended; steps += 5) {
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, limit, directory.path});
+    order->Seed(steps);
+    {
+      Session session(runtime, quarter);
+      RuntimeAccess::LetQueriesGrow(session);
+      session.RegisterTable("t", table);
+      std::vector<Collection> queries;
+      queries.push_back(QueryAccess::StartCollect(session.Sql(kGroups)));
+      ended = order->RunSteps(steps) < steps;
+      const auto first = runtime->stats().active_reserved_bytes;
+      for (const auto& sql : {kGroups, small, small}) queries.push_back(QueryAccess::StartCollect(session.Sql(sql)));
+      if (!ended) {
+        // Nobody has less than a quarter, and together they have no more than there is.
+        CHECK(first >= quarter && first <= limit / 2);
+        CHECK(runtime->stats().active_reserved_bytes == first + (first > quarter ? 2 : 3) * quarter);
+        ++(first > quarter ? grown : not_yet);
+      }
+      order->RunAll();
+      for (size_t i = 0; i < queries.size(); ++i) {
+        CHECK(queries[i].WaitFor(std::chrono::milliseconds(0)));  // Else it waits for something that never comes.
+        CHECK(Sums(queries[i].Finish()).SameRows(i < 2 ? large_rows : small_rows));
+      }
+    }
+    CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().spilled_bytes == 0);
+  }
+  if (grown < 5 || not_yet < 5) throw std::runtime_error(std::to_string(grown) + " times after it had grown, and " + std::to_string(not_yet) + " before");
+}
+
+// Four processes on one machine, each with a quarter of it. They do not know of each other, and ask at the same moment. What they
+// take shows only when they use it.
+void FourProcessesDoNotTakeTooMuch() {
+  // All of them have 80 % of the machine as their limit, as by default.
+  constexpr uint64_t memory = 160 * kMiB, limit = memory / 10 * 8, quarter = limit / 4;
+  Machine machine;
+  std::vector<std::shared_ptr<MemoryLedger>> ledgers;
+  std::vector<std::shared_ptr<QueryBudget>> budgets;
+  for (int i = 0; i < 4; ++i) {
+    ledgers.push_back(std::make_shared<MemoryLedger>());
+    ledgers.back()->memory_limit = limit;
+    budgets.push_back(std::make_shared<QueryBudget>(ledgers.back(), quarter, std::nullopt, nullptr, limit / 2));
+  }
+  std::vector<std::vector<MutableBuffer>> used(4);
+  const auto in_use = [&] { uint64_t all = 0; for (const auto& ledger : ledgers) all += ledger->Working(); return all; };
+  // In turns: all look at the machine and see the same, then each takes what it has got.
+  for (int round = 0; round < 64; ++round) {
+    Machine::left = memory - std::min(memory, in_use());
+    std::vector<uint64_t> room;
+    for (const auto& budget : budgets) {
+      auto& state = *budget->state();
+      (void)state.StaysShort([&] { return state.Room() < kMiB; });
+      room.push_back(state.Room());
+    }
+    for (size_t i = 0; i < 4; ++i) if (room[i] >= kMiB) used[i].push_back(MutableBuffer::Allocate(budgets[i], kMiB));
+    if (in_use() > memory) throw std::runtime_error("together they use " + std::to_string(in_use() / kMiB) + " of " + std::to_string(memory / kMiB) + " MiB");
+  }
+  // Each has its quarter in any case, and together they have used what was left for them.
+  for (const auto& budget : budgets) CHECK(budget->state()->limit >= quarter && budget->state()->limit <= limit / 2);
+  CHECK(in_use() >= limit);
+}
 }  // namespace
 
 int main() {
-  const Machine machine;
-  for (const auto& [name, sql] : kKinds)
-    for (const bool disk : {true, false})
-      for (const uint64_t mib : {32, 48, 64, 96, 128, 192, 256}) {
-        Rows rows(4, mib * kMiB, disk);
-        const auto set = rows.Run(rows.set, sql), usual = rows.Run(rows.usual, sql);
-        std::fprintf(stderr, "%-18s %-7s %4zu MiB: set %s written %7zu KiB | usual %s written %7zu KiB, reserved %zu KiB\n", name.c_str(), disk ? "disk" : "no disk", size_t(mib), set.sums ? "ok  " : "FAIL",
-                     size_t(set.written >> 10), usual.sums ? "ok  " : "FAIL", size_t(usual.written >> 10), size_t(usual.reserved >> 10));
-        if (set.sums) CHECK(usual.sums && usual.sums->SameRows(*set.sums));
-      }
+  try {
+    RUN(ItGetsHalfBeforeItGoesToDisk());
+    RUN(ItGetsHalfBeforeItFails());
+    RUN(WhoGetsNoMore());
+    RUN(OthersComeAtAnyTime());
+    RUN(FourProcessesDoNotTakeTooMuch());
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
 }
