@@ -63,7 +63,9 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT CAST(sum(p * 1000 + s) AS BIGINT) FROM all_sales WHERE d = 203") == Expected(1, 21003));
   CHECK(read("SELECT CAST(max(before) AS BIGINT) FROM (SELECT lag(p) OVER (ORDER BY d) AS before FROM all_sales WHERE d >= 290)") == Expected(1, 686));
   // A branch of its own kind does not keep the condition from the others.
-  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day % 1000 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
+  // For this one, the footer shows that no day overflows, and so its condition becomes one on the day.
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(1, 1));
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 ORDER BY day LIMIT 30) UNION ALL SELECT day FROM year2) t WHERE day = 5").second == 1);
   CHECK(read("SELECT count(*) FROM ((SELECT day FROM year0 ORDER BY day LIMIT 3) UNION ALL SELECT day FROM year1) t WHERE day = 5").second == 0);
   // Each branch says which year it is. The scans of the other years are not there at all, and no condition is left in this one.
