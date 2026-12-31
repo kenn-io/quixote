@@ -4379,11 +4379,12 @@ class JoinState {
   }
 
   // Called with mutex_ held. Whether this context can have scratch space and a range when each range has made another batch.
-  // That leaves half of the memory to the rest of the query, such as the readers of the probe side. So the scratch space that
-  // contexts have by now counts too, or each further one would take half of what the others have left.
+  // That leaves half of the free memory to the rest of the query, and half of all to the readers of the probe side: the scratch
+  // space that contexts have by now counts too, or each further one would take half of what the others have left.
   bool HasRoom(size_t index) const {
     const uint64_t have = std::ranges::count_if(locals_, [](const auto& local) { return local != nullptr; });
-    return reserved_ + share_ + kScratchBytes * (have + !locals_[index]) <= (Free() + kScratchBytes * have) / 2;
+    const auto free = Free(), ranges = reserved_ + share_;
+    return ranges + kScratchBytes <= free / 2 && ranges + kScratchBytes * (have + !locals_[index]) <= (free + kScratchBytes * have) / 2;
   }
 
   ProbeContext& Local(std::size_t i) {
