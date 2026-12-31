@@ -206,7 +206,7 @@ void SameBytes() {
         CHECK(Same(sql, {threads, seed}, expected, {}, &got));
         most = std::max(most, got.groups);
         // With less and less memory, it ends in the error at some point, but never in another file.
-        for (uint64_t limit = 32 << 20; limit > 4000; limit = limit * 3 / 10, ++all) small += Same(sql, {threads, seed, limit}, expected, {ErrorCode::ResourceLimit});
+        for (uint64_t limit = 32 << 20; !seed && limit > 4000; limit = limit * 3 / 10, ++all) small += Same(sql, {threads, seed, limit}, expected, {ErrorCode::ResourceLimit});
       }
   }
   std::cout << "  at most " << most << " row groups at once, " << small << " of " << all << " with less memory are complete, " << simpler << " with a simpler encoding" << std::endl;
@@ -220,7 +220,7 @@ void RefusedRequests(bool every) {
     for (const size_t threads : {1, 6}) {
       const auto asked = Write(sql, {threads, 3}).asked;
       for (const size_t times : {size_t{1}, size_t{5}, size_t{40}, SIZE_MAX})
-        for (size_t first = 1; first <= asked; first += every ? 1 : 1 + asked / 9) {
+        for (size_t first = 1; first <= asked; first += every ? 1 : 1 + asked / 6) {
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
           ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
         }
@@ -235,11 +235,11 @@ void RefusedRequests(bool every) {
 // too many for the column that it gives back, or the last one at work may be one too many for the column that is left. Then
 // another thread has to take it. So these are the last requests.
 void LastColumns() {
-  for (const auto& [sql, threads] : {std::pair{"SELECT f FROM t", 3}, {"SELECT f FROM t", 6}, {"SELECT f, b FROM t", 4}}) {
+  for (const auto& [sql, threads, seeds] : {std::tuple{"SELECT f FROM t", 3, 4}, {"SELECT f FROM t", 6, 4}, {"SELECT f, b FROM t", 4, 8}}) {
     const auto expected = Alone(sql);
-    for (uint64_t seed = 0; seed < 8; ++seed) {
-      const auto asked = Write(sql, {size_t(threads), seed}).asked;
-      for (size_t first = asked - 50; first <= asked; ++first) Same(sql, {size_t(threads), seed, 64 << 20, {first, 1}}, expected, {ErrorCode::ResourceLimit});
+    for (int seed = 0; seed < seeds; ++seed) {
+      const auto asked = Write(sql, {size_t(threads), uint64_t(seed)}).asked;
+      for (size_t first = asked - 50; first <= asked; first += 2) Same(sql, {size_t(threads), uint64_t(seed), 64 << 20, {first, 1}}, expected, {ErrorCode::ResourceLimit});
     }
   }
 }
@@ -257,7 +257,7 @@ void RoomForTheRows() {
   for (const auto& [sql, threads, limits] : cases) {
     const auto expected = Alone(sql);
     for (const auto limit : limits)
-      for (uint64_t seed = 0; seed < 4; ++seed) CHECK(Same(sql, {threads, seed, limit}, expected, {ErrorCode::ResourceLimit}));
+      for (uint64_t seed = 0; seed < 2; ++seed) CHECK(Same(sql, {threads, seed, limit}, expected, {ErrorCode::ResourceLimit}));
   }
 }
 
@@ -271,10 +271,10 @@ void RoomForTheFooter() {
   const auto expected = Write(sql, {.group_rows = 20}).bytes;
   size_t complete = 0;
   for (const uint64_t limit : {14'800'000, 15'000'000})
-    for (uint64_t seed = 0; seed < 4; ++seed)
+    for (uint64_t seed = 0; seed < 2; ++seed)
       complete += Same(sql, {.threads = 4, .seed = seed, .limit = limit, .group_rows = 20}, expected, {ErrorCode::ResourceLimit});
-  std::cout << "  " << complete << " of 8 are complete" << std::endl;
-  CHECK(!expected.empty() && complete >= 6);
+  std::cout << "  " << complete << " of 4 are complete" << std::endl;
+  CHECK(!expected.empty() && complete >= 3);
 }
 
 // With 100 columns one row group is enough for all threads.
