@@ -117,3 +117,9 @@ def test_refused(query):
             assert message in str(raised), number
         else:
             raise AssertionError(f"number {number} is not refused")
+
+
+@pytest.mark.parametrize("values", [(1, None), (None, 1)])
+def test_none_has_no_type_in_if_else(values):
+    with pytest.raises(TypeError, match=r"write qe.lit_null\(type\), such as qe.lit_null\(qe.Type.float64\)"):
+        qe.if_else(qe.col("x") > 1, *values)
