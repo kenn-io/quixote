@@ -60,14 +60,15 @@ lie in two arrays. At least three places of the memory are read for a row. In
 `NumberCounts` a slot holds the number and its count, so it is one place. The
 slot comes from the upper bits of the hash, the next free one follows, and at
 most three quarters of the slots are taken. Afterwards only the numbers that can
-be among the first become groups.
+be among the first become groups. The table takes up to twice as much memory as
+SwissTable with its arrays, so a partition does without it if memory is short.
 
 Compared with SwissTable for the same waiting rows, best times in turns:
 
 | Query | SwissTable | `NumberCounts` |
 | --- | ---: | ---: |
-| ClickBench 15, `UserID`, x86-64 with 16 threads | 176 ms | 137 ms |
-| ClickBench 35, `ClientIP`, x86-64 with 16 threads | 149 ms | 115 ms |
+| ClickBench 15, `UserID`, x86-64 with 16 threads | 108 ms | 89 ms |
+| ClickBench 35, `ClientIP`, x86-64 with 16 threads | 96 ms | 81 ms |
 | 40 million rows, 8 million numbers, Apple M2 with 8 threads | 176 ms | 134 ms |
 | 40 million rows, 20 million numbers, Apple M2 with 8 threads | 272 ms | 193 ms |
 
