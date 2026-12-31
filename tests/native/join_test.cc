@@ -867,6 +867,85 @@ void SemiJoinHandsOnABatchWhoseRowsAllStay() {
   CHECK(run(4 << 10, 50, true) == 1 && run(1200, 50, true) > 1);
 }
 
+// Unique-key INNER (when all rows match), unique-key LEFT, and single-row keyless joins hand left columns on
+// without copying when the batch fits the budget (or is foreign), and slice charged batches under tight limits.
+void UniqueAndSingleRowJoinsHandOnLeftColumns() {
+  constexpr int64_t kRows = 500;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto keys_of = [&](int64_t rows, int64_t different) {
+    std::vector<std::string> keys;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(std::to_string(i % different));
+    return MakeStrings(budget, rows, 4, [&](size_t i) { return StringValue(keys[i]); });
+  };
+  std::vector<Cell> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  const Schema numbers{{{"id", Type::Int64, false, {}}}, {}},
+      schema{{{"id", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}, {"t", Type::Utf8, false, {}}}, {}},
+      dim_schema{{{"k", Type::Utf8, false, {}}, {"w", Type::Int64, false, {}}}, {}},
+      one_schema{{{"w", Type::Int64, false, {}}}, {}};
+  const std::string text(1000, 'x');
+  const std::vector<Column> columns{Columns(FixtureBatch(numbers, {ids}))[0], keys_of(kRows, 50),
+                                    MakeStrings(budget, kRows, 4, [&](size_t) { return StringValue(text); })};
+  const auto held = MakeBatch(budget, schema, kRows, columns);
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+
+  const auto run_keyed = [&](uint64_t kib, int64_t keys, JoinType type, bool charged, bool expect_zero_copy) {
+    Session session(runtime, kib << 10);
+    std::vector<Cell> ws(keys);
+    for (int64_t i = 0; i < keys; ++i) ws[i] = i * 10;
+    const std::vector<Column> build{keys_of(keys, keys), Columns(FixtureBatch(numbers, {ws}))[0]};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(dim_schema, {MakeBatch(budget, dim_schema, keys, build)})),
+                             {"k"}, {"k"}, type).Stream();
+    std::size_t parts = 0;
+    int64_t rows = 0;
+    while (auto part = stream.Next()) {
+      ++parts;
+      rows += static_cast<int64_t>(part->num_rows());
+      if (expect_zero_copy && !charged) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
+    }
+    const int64_t expected_rows = type == JoinType::Left ? kRows : kRows * keys / 50;
+    CHECK(rows == expected_rows);
+    return parts;
+  };
+
+  // Foreign table: INNER (all match) and LEFT (50% match) hand left text column through zero-copy even at 400 KiB.
+  CHECK(run_keyed(4 << 10, 50, JoinType::Inner, false, true) == 1);
+  CHECK(run_keyed(400, 50, JoinType::Inner, false, true) == 1);
+  CHECK(run_keyed(4 << 10, 25, JoinType::Left, false, true) == 1);
+  CHECK(run_keyed(400, 25, JoinType::Left, false, true) == 1);
+  // Partial-match INNER falls back cleanly without handing on the whole batch.
+  CHECK(run_keyed(1 << 10, 49, JoinType::Inner, false, false) >= 1);
+  // Charged batch: handed on with generous room, sliced into smaller pieces under tight limit.
+  CHECK(run_keyed(16 << 10, 50, JoinType::Inner, true, false) == 1);
+  CHECK(run_keyed(1200, 50, JoinType::Inner, true, false) > 1);
+  CHECK(run_keyed(16 << 10, 25, JoinType::Left, true, false) == 1);
+  CHECK(run_keyed(1200, 25, JoinType::Left, true, false) > 1);
+
+  // Single-row keyless cross join (scalar subquery shape): zero-copy on foreign table, bounded on charged table.
+  const auto run_single = [&](uint64_t kib, bool charged) {
+    Session session(runtime, kib << 10);
+    const std::vector<Column> one_cols{Columns(FixtureBatch(numbers, {{Cell{42}}}))[0]};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(one_schema, {MakeBatch(budget, one_schema, 1, one_cols)})),
+                             {}, {}, JoinType::Cross).Stream();
+    std::size_t parts = 0;
+    int64_t rows = 0;
+    while (auto part = stream.Next()) {
+      ++parts;
+      rows += static_cast<int64_t>(part->num_rows());
+      if (!charged) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
+    }
+    CHECK(rows == kRows);
+    return parts;
+  };
+  CHECK(run_single(4 << 10, false) == 1 && run_single(400, false) == 1);
+  CHECK(run_single(16 << 10, true) == 1 && run_single(1200, true) > 1);
+}
+
 // Keeps the last batches, like threads of a next step that hold one each while they wait for a core.
 class KeepingSink final : public QuerySink {
  public:
@@ -1450,6 +1529,7 @@ int main() {
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
     for (bool filtered : {false, true}) RUN(LimitedJoinTakesFewerContexts(type, filtered));
   RUN(SemiJoinHandsOnABatchWhoseRowsAllStay());
+  RUN(UniqueAndSingleRowJoinsHandOnLeftColumns());
   RUN(LeavesRoomForBatchesOfTheNextStep());
   RUN(LeavesRoomBehindAJoinOnDisk());
   RUN(RightSemiAndRightAntiTests());
