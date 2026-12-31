@@ -288,8 +288,13 @@ struct ExternalSort {
   std::shared_ptr<SpillFile> destination;
   uint64_t begin = 0, rows_before = 0;  // What the file had before the run that is written now.
   std::vector<Shared> shared;  // The file of each level that takes the next run.
-  // The level of the run that is written now: one more than those that are merged, or a new run.
-  unsigned level() const { return merge_count ? runs[runs.size() - merge_count].level + 1 : 0; }
+  // The level of the run that is written now: zero for a new one, or one more than the highest of those that are merged. At the
+  // end they can have different ones. The new run must not go into the file of one of them, which has to go after the merge.
+  unsigned level() const {
+    unsigned level = 0;
+    for (const auto& run : std::span(runs).last(merge_count)) level = std::max(level, run.level + 1);
+    return level;
+  }
   std::optional<RunIndex> index;  // Of the blocks in there.
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
@@ -2758,7 +2763,7 @@ class SortState {
         return ext.final_merge ? Publish(std::move(*batch)) : WriteFrame(query, std::move(*batch));
       }
     }
-    const auto level = runs.front().level + 1;
+    const auto level = ext.level();
     while (ext.runs.size() > first) ext.runs.pop_back();
     ext.merge_count = ext.emitted = 0;
     if (ext.final_merge) {

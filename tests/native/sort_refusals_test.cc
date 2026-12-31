@@ -38,10 +38,16 @@ struct Directory {
 
 // The memory of a query that says no to some requests: to `times` of them from number `first` on. Only those of at least so many
 // bytes have a number.
-struct Refused { size_t first = SIZE_MAX, times = 0; uint64_t bytes = 0; size_t cancel = SIZE_MAX; };  // Or the query is cancelled in that step.
+struct Refused {
+  size_t first = SIZE_MAX, times = 0;
+  uint64_t bytes = 0;
+  size_t cancel = SIZE_MAX;  // Or the query is cancelled in that step.
+  bool plan = false;         // Or a sort cannot plan to merge its runs in parts. It says that it needs a quarter of the limit just then.
+};
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
+    if (refused.plan && will_need.load() == limit / 4) throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     if (counts && bytes >= refused.bytes && ++asked >= refused.first && asked - refused.first < refused.times) {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
@@ -313,6 +319,11 @@ int main(int argc, char** argv) {
   const Shape longer{"longer batches", std::vector<int64_t>(60, 1600)};
   const auto twice = Sort{longer, By::Numbers, {}, false, 4, true}.Run(260 << 10, disk.path);
   CHECK(!twice.failed && twice.written > 1500 << 10 && twice.peak < twice.written / 6 * 5);
+  // Also if there is no memory to merge them in parts, so that one context merges runs that are merged already with others that are not.
+  const Shape most{"most batches", std::vector<int64_t>(180, 4000)};
+  const auto divided = MergeParts::Divided().load();
+  const auto alone = Sort{most, By::Numbers, {}, false, 4, true}.Run(1700 << 10, disk.path, {.plan = true});
+  CHECK(!alone.failed && MergeParts::Divided() == divided && alone.written > 15'000 << 10 && alone.peak < alone.written / 5 * 4);
   std::cout << MergeParts::Divided() << " merges divided, " << RunWriter::Shared() << " runs written by several contexts" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
   CHECK(all || (tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs));
