@@ -1,0 +1,11 @@
+let NY = "America/New_York"
+
+input trades
+  series sym : text
+  time   ts : instant
+
+table result: each row of trades where sym == "MSFT"
+  let d = date(ts, NY)
+  clock = time_of_day(ts, NY)
+  start = midnight(d, NY)
+  open  = instant(d, 09:30, NY)

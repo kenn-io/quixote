@@ -1,0 +1,4 @@
+sym   ts                   has_quote
+text  instant              bool
+MSFT  2026-03-02 14:30:15  false
+MSFT  2026-03-02 14:35:30  true

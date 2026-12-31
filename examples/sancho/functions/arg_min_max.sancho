@@ -1,0 +1,9 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym
+  price_at_largest = arg_max(price, size)
+  size_at_lowest   = arg_min(size, price)

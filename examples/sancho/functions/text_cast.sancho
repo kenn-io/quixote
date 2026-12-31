@@ -1,0 +1,10 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each row of trades where sym == "MSFT"
+  t_size  = text(size)
+  t_price = text(price)
+  t_ts    = text(ts)
