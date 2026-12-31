@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <tuple>
 
 using namespace quixote;
 
@@ -63,6 +64,17 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 ORDER BY day LIMIT 30) UNION ALL SELECT day FROM year2) t WHERE day = 5").second == 1);
   CHECK(read("SELECT count(*) FROM ((SELECT day FROM year0 ORDER BY day LIMIT 3) UNION ALL SELECT day FROM year1) t WHERE day = 5").second == 0);
+  // Each branch says which year it is. The scans of the other years are not there at all, and no condition is left in this one.
+  const std::string years = "(SELECT 2010 AS year, * FROM year0 UNION ALL SELECT 2011, * FROM year1 UNION ALL SELECT 2012, * FROM year2) t";
+  for (const auto& [condition, scans, rows] : std::vector<std::tuple<std::string, uint64_t, int64_t>>{
+           {"year = 2012", 1, 100}, {"year <> 2010 AND shop = 1", 2, 50}, {"year IN (2010, 2012) AND day < 3", 2, 3}, {"year >= 2010", 3, 300},
+           {"year = 2011 AND day > 1000", 1, 0}, {"year > 2012", 0, 0}, {"year = 2012 OR day = 5", 3, 101}}) {
+    const auto run = Run(session, "SELECT count(*) FROM " + years + " WHERE " + condition);
+    CHECK(run.groups_total == 10 * scans && run.result == rows);
+  }
+  // From one year into the next, five row groups of the last one and one of that before.
+  const auto across = Run(session, "SELECT count(*) FROM " + years + " WHERE (year > 2011 AND day >= 250) OR (year = 2011 AND day < 110)");
+  CHECK(across.groups_total == 20 && across.groups_pruned == 14 && across.result == 60);
   // The first branch has none of these days, but that spares little beside a join.
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT a.day FROM year1 a JOIN year2 b ON a.day = b.day - 100 "
              "JOIN year1 c ON a.day = c.day) t WHERE day >= 100") == Expected(40, 100));

@@ -483,14 +483,65 @@ bool ReadsFile(const Input& input) {
   return input.scan && !IsInMemory(input);
 }
 
-// Moves the conditions above a UNION ALL of files into its branches, if the footers rule out enough of the rows there. The
-// others have to be copied to come up through the union, so a condition that most rows pass is faster above it.
+// Whether it reads nothing but tables and files.
+bool OnlyReads(const Input& input) {
+  CheckStack();
+  if (IsUnionAll(input)) return OnlyReads(*input.set_op->left.input) && OnlyReads(*input.set_op->right.input);
+  return input.scan || input.table;
+}
+
+bool ReadsColumns(const BoundExpr& expr) {
+  bool any = false;
+  VisitColumnRefs(expr, [&](size_t) { any = true; });
+  return any;
+}
+
+// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
+bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
+
+// Whether a condition without columns holds.
+bool Holds(const ExprPtr& condition) {
+  BoundPlan test;
+  test.predicates = {condition};
+  std::pmr::monotonic_buffer_resource memory;
+  KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
+}
+
+// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
+// A part that is null passes no row, as one that is false.
+ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
+  CheckStack();
+  if (!ReadsColumns(*condition)) {
+    holds = Holds(condition);
+    return nullptr;
+  }
+  if (condition->op != Op::And && condition->op != Op::Or) return condition;
+  const bool both = condition->op == Op::And;
+  bool left_holds = false, right_holds = false;
+  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
+  if (left && right) return Both(condition->op, std::move(left), std::move(right));
+  // Here at most one of them has columns. What the other one says can be enough.
+  const bool other = left ? right_holds : left_holds;
+  if (left || right) {
+    if (other == both) return left ? left : right;
+    holds = other;
+    return nullptr;
+  }
+  holds = both ? left_holds && right_holds : left_holds || right_holds;
+  return nullptr;
+}
+
+// Moves the conditions above a UNION ALL into its branches. One that only reads constants of a branch is decided here: the
+// branch goes, or the condition does. The rows that pass any other have to be copied to come up through the union, so a
+// condition that most rows pass is faster above it. Those only move if the footers of files rule out enough of the rows.
 class UnionFilter {
  public:
-  // Whether there is a condition right above a union of files. Most plans have none.
+  // Whether there is a condition right above such a union. Most plans have none.
   static bool Has(const JoinChild& part) {
     CheckStack();
-    if (IsUnionAll(*part.input) && !Bottom(*part.plan).predicates.empty() && ReadsFile(*part.input)) return true;
+    if (IsUnionAll(*part.input) && !Bottom(*part.plan).predicates.empty() && (ReadsFile(*part.input) || TestsConstant(part))) return true;
     if (const auto* join = part.input->join.get()) return Has(join->left) || Has(join->right);
     return part.input->set_op && (Has(part.input->set_op->left) || Has(part.input->set_op->right));
   }
@@ -498,14 +549,25 @@ class UnionFilter {
   JoinChild Move(const JoinChild& part) {
     CheckStack();
     if (!part.input->join && !part.input->set_op) return part;
-    if (auto moved = ReadsFile(*part.input) ? MoveDown(part) : std::nullopt) {
-      RowCount rows{0, 0};
-      if (Count(part, *moved, rows) && rows.all - rows.passed > rows.all / 4) return std::move(*moved);
+    if (auto moved = IsUnionAll(*part.input) && (ReadsFile(*part.input) || TestsConstant(part)) ? MoveDown(part) : std::nullopt) {
+      Savings rows;
+      if (Count(part, *moved, rows) && (!rows.tested || rows.spared > rows.tested / 4)) return std::move(*moved);
     }
     return {MoveInside(part.input), part.plan};
   }
 
  private:
+  // Whether a condition above the union reads a column that is a constant in the first branch. Looking at all of them would
+  // take longer than it saves if there are many.
+  static bool TestsConstant(const JoinChild& part) {
+    const auto* first = &part.input->set_op->left;
+    while (IsUnionAll(*first->input) && PassesOn(*first->plan) && !first->plan->upstream) first = &first->input->set_op->left;
+    bool any = false;
+    for (const auto& predicate : Bottom(*part.plan).predicates)
+      VisitColumnRefs(*predicate, [&](size_t c) { any = any || (c < first->plan->values.size() && IsConstant(*first->plan->values[c])); });
+    return any;
+  }
+
   // The part with the conditions of its first stage in the branches of the union that it reads, or none if it has nothing
   // to move.
   std::optional<JoinChild> MoveDown(const JoinChild& part) {
@@ -531,27 +593,37 @@ class UnionFilter {
                      WithBottom(part.plan, narrowed)};
   }
 
-  // Adds the rows of the tables and files that the branches read, and how many of them stay if the footers rule out some with
-  // the conditions of `after` that `before` does not have. False if that is not known of a branch.
-  static bool Count(const JoinChild& before, const JoinChild& after, RowCount& rows) {
+  // The rows of the branches that get a condition, and how many are not read any more, in those or in others.
+  struct Savings { uint64_t tested = 0, spared = 0; };
+
+  // False if that is not known.
+  static bool Count(const JoinChild& before, const JoinChild& after, Savings& rows) {
     CheckStack();
     const auto& input = *before.input;
+    if (after.input != before.input && !IsUnionAll(*after.input) && after.input->table) {  // The branch is gone.
+      rows.spared += RowsRead(input).value_or(0);
+      return true;
+    }
     if (IsUnionAll(input))
       return Count(input.set_op->left, after.input->set_op->left, rows) && Count(input.set_op->right, after.input->set_op->right, rows);
+    if (Conditions(*after.plan) == Conditions(*before.plan)) return true;
     const auto all = RowsRead(input);
     if (!all) return false;
-    auto passed = *all;
-    if (ReadsFile(input)) {
-      const auto left = [&](const JoinChild& part) {
-        return part.input->scan->EstimateScan(Bottom(*part.plan).predicates, std::vector<bool>(input.schema.fields.size()));
-      };
-      // Not every kind of file has footers that say it.
-      const auto now = left(before), then = left(after);
-      if (now && then) passed -= std::min(passed, now->surviving_rows - std::min(now->surviving_rows, then->surviving_rows));
-    }
-    rows.all += *all;
-    rows.passed += passed;
+    rows.tested += *all;
+    if (!ReadsFile(input)) return true;
+    const auto left = [&](const JoinChild& part) {
+      return part.input->scan->EstimateScan(Bottom(*part.plan).predicates, std::vector<bool>(input.schema.fields.size()));
+    };
+    // Not every kind of file has footers that say it.
+    const auto now = left(before), then = left(after);
+    if (now && then) rows.spared += now->surviving_rows - std::min(now->surviving_rows, then->surviving_rows);
     return true;
+  }
+
+  static size_t Conditions(const BoundPlan& plan) {
+    size_t all = 0;
+    for (const auto* stage = &plan; stage; stage = stage->upstream.get()) all += stage->predicates.size();
+    return all;
   }
 
   // The rows of the tables and files below, or none if there is something else.
@@ -572,9 +644,7 @@ class UnionFilter {
       Split(expr->left, moved, kept);
       Split(expr->right, moved, kept);
     } else {
-      bool any = false;
-      VisitColumnRefs(*expr, [&](size_t) { any = true; });
-      (any && !CanFailOnAnyRow(*expr) ? moved : kept).push_back(expr);
+      (ReadsColumns(*expr) && !CanFailOnAnyRow(*expr) ? moved : kept).push_back(expr);
     }
   }
 
@@ -584,6 +654,14 @@ class UnionFilter {
     auto copy = std::make_shared<BoundPlan>(*plan);
     copy->upstream = WithBottom(plan->upstream, bottom);
     return copy;
+  }
+
+  // A branch with these columns and no rows. A file is not opened for it.
+  static JoinChild Nothing(const Schema& schema, const std::vector<size_t>& columns) {
+    Schema left{{}, schema.metadata};
+    for (const auto c : columns) left.fields.push_back(schema.fields[c]);
+    auto plan = std::make_shared<BoundPlan>(BindInput(left));
+    return {std::make_shared<Input>(Table::FromBatches(std::move(left), {})), std::move(plan)};
   }
 
   // These columns of the branch, for those of its rows that pass the conditions on its output.
@@ -597,10 +675,19 @@ class UnionFilter {
       out = std::make_shared<BoundPlan>(plan);
       for (const auto& condition : conditions) {
         bool plain = true;
-        VisitColumnRefs(*condition, [&](size_t c) { plain = plain && (plan.values.at(c)->op == Op::Column || plan.values.at(c)->op == Op::Literal); });
+        VisitColumnRefs(*condition, [&](size_t c) { plain = plain && (plan.values.at(c)->op == Op::Column || IsConstant(*plan.values.at(c))); });
+        if (!plain) {
+          later.push_back(condition);
+          continue;
+        }
         ExprCopies copies;
-        if (plain) out->predicates.push_back(ReplaceColumns(condition, plan.values, false, copies));
-        else later.push_back(condition);
+        const auto own = ReplaceColumns(condition, plan.values, false, copies);
+        bool holds = false;
+        if (auto left = Undecided(own, holds)) out->predicates.push_back(std::move(left));
+        else if (holds) continue;
+        // A subquery in the branch can still be an error, if it has two rows for one value.
+        else if (!OnlyReads(*branch.input)) out->predicates.push_back(own);
+        else return Nothing(plan.schema, columns);
       }
     } else {
       later = conditions;
