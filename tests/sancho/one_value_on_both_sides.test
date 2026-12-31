@@ -251,7 +251,7 @@ table r: each row of trades
   let twice = size * 2
   y = 1 if size from 3 through size else 2
 ----
-line 10, column 18: both sides are the same value
+line 10, column 17: both sides are the same value
     so this is the same for all rows
 
 # Where a value can be missing, this said whether it is there. There are words for that.
