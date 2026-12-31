@@ -1259,6 +1259,7 @@ void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool pub
   if (profiler) context.io_profile = ProfileScope::Current();
   context.io = std::move(body);
   context.io_pending = true;
+  ++context.begun_io;
   IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
   if (publish) {
     // This context still runs. When its task ends, and with each one after it, QueuePublishLocked looks again.
@@ -1324,6 +1325,8 @@ bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
   return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
 }
+uint32_t QueryState::BegunIO(std::size_t index) const { return (*contexts_)[index].begun_io; }
+
 bool QueryState::HasOutstandingIO(std::size_t index) const {
   if (index >= context_count_ || (index >= 64 && !extra_io_ready_.load(std::memory_order_acquire))) return false;
   const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];

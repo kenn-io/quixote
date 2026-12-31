@@ -6149,6 +6149,30 @@ struct Stage {
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
   std::shared_ptr<OpenBranches> parts;  // of a union whose branches run at the same time
+  // The unions with such branches whose rows this stage works on.
+  std::vector<std::shared_ptr<ReaderCounts>> uses = {};
+};
+// A step of a stage that works on rows of such unions.
+class UseOfRows {
+ public:
+  UseOfRows(QueryState& query, const Stage& stage) : query_(query), counts_(stage.uses) {
+    for (const auto& counts : counts_) counts->steps.fetch_add(1, std::memory_order_seq_cst);
+  }
+  UseOfRows(const UseOfRows&) = delete;
+  UseOfRows& operator=(const UseOfRows&) = delete;
+  ~UseOfRows() {
+    for (const auto& counts : counts_) {
+      counts->steps.fetch_sub(1, std::memory_order_seq_cst);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (!counts->held_back.load(std::memory_order_seq_cst) || counts->InUse() || !counts->held_back.exchange(false)) continue;
+      counts->room.fetch_add(1, std::memory_order_seq_cst);
+      query_.Wake();
+    }
+  }
+
+ private:
+  QueryState& query_;
+  const std::vector<std::shared_ptr<ReaderCounts>>& counts_;
 };
 // Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
 void StopStages(std::span<Stage> stages) {
@@ -7490,6 +7514,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         if (at_once && !alone) {
           stage.output->joined = joined;
           stage.output->reader_counts = counts;
+          counts->queues.push_back(&stage.output->has_batch);
+          if (j > first) stage.uses.push_back(counts);
         }
       }
       if (at_once) parts.push_back({branch, alone, seats, std::move(joined), first, stages.size()});
@@ -7505,6 +7531,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       branches.clear();
       for (auto& part : parts) part.branch.channel->consumer = stages.size();
       channel->ordered_output = false;
+      channel->reader_counts = counts;
+      counts->queues.push_back(&channel->has_batch);
       auto open = std::make_shared<OpenBranches>(std::move(parts), schema, channel, counts, contexts);
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
@@ -7790,6 +7818,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       }
     }
   }
+  for (size_t at = 0; at < stages->size(); ++at) {
+    if (!(*stages)[at].parts) continue;
+    for (auto& above : std::span(*stages).subspan(at + 1)) if (above.begin <= at) above.uses.push_back((*stages)[at].output->reader_counts);
+  }
   auto cancel = [graph = std::weak_ptr(stages)] {
     const auto stages = graph.lock();
     if (!stages) return;
@@ -7871,8 +7903,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
       if (stage.output->keeps_rows && !stage.output->kept_for.load(std::memory_order_relaxed))
         stage.output->kept_for = query.budget().get();
+      const auto begun = query.BegunIO(index);
       auto result = [&] {
         const Seated seated(index);
+        const UseOfRows use(query, stage);
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
       flush_deferred();
@@ -7902,6 +7936,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         i = stage.output->consumer + 1;
         continue;
       }
+      // It waits for a read that has ended by now. Another file must not come before that, because nobody else can go on here.
+      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return InvokeResult::Ready;
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;

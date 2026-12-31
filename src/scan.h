@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "expression.h"
 #include "batch.h"
+#include <algorithm>
 #include <atomic>
 #include <optional>
 
@@ -95,6 +96,13 @@ class ScanOwner {
 struct ReaderCounts {
   std::atomic<uint32_t> readers{0}, resting{0}, room{0};
   std::atomic<uint64_t> starting{0};
+  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them.
+  bool InUse() const {
+    return steps.load(std::memory_order_seq_cst) || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); });
+  }
+  std::vector<const std::atomic<bool>*> queues;
+  std::atomic<uint32_t> steps{0};
+  std::atomic<bool> held_back{false};  // Nobody reads, and somebody waits until nothing is in use.
 };
 
 class ScanState {

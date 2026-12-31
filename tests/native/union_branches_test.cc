@@ -10,6 +10,7 @@
 #include "runtime_factory.h"
 #include "scan.h"
 #include "test_platform.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -32,6 +33,8 @@ constexpr uint64_t kLimit = 512 << 20;  // With less for each thread, one branch
 // What the scans of a query have done so far.
 struct Seen {
   std::atomic<int> open{0}, most{0}, opened{0};
+  bool reads_end_at_once = false;  // Then a context has to take what it has read before it begins another read.
+  std::array<std::atomic<bool>, kThreads> unread{};
 };
 
 // Gives a batch with the same number `rows` times, after a read of nothing. As with a small file, only one context finds
@@ -66,11 +69,17 @@ struct SmallScan : ScanPlan {
     }
     ScanResult Next(QueryState& query, size_t index, uint64_t, ScanWork&) override {
       if (index) return {ScanStatus::Finished, {}, 0};
+      const auto context = RunningContext(index);
       if (!step++) {
-        query.StartIO(RunningContext(index), [] {});
+        query.StartIO(context, [] {});
+        if (plan.seen->reads_end_at_once) {
+          while (query.HasOutstandingIO(context)) std::this_thread::yield();
+          CHECK(!plan.seen->unread.at(context).exchange(true));
+        }
         return {.status = ScanStatus::Waiting, .columns = {}, .rows = 0, .ordinal = 0, .first_in_group = true};
       }
       if (step > 2) return {ScanStatus::Finished, {}, 0};
+      plan.seen->unread.at(context) = false;
       if (plan.on_read) plan.on_read();
       auto data = MutableBuffer::Allocate(budget, plan.rows * sizeof(int64_t));
       for (uint64_t i = 0; i < plan.rows; ++i) std::memcpy(data.data() + i * sizeof(int64_t), &plan.number, sizeof(int64_t));
@@ -126,6 +135,15 @@ void RunAtTheSameTime() {
   };
   CHECK(Total(fixture.Union(12, {}, wait)) == 100 * 78);
   CHECK(!alone);
+  fixture.CheckAllFreed();
+}
+
+// A read can end before the context that began it looks whether it still runs. The context has to take the rows then, and not
+// begin with the next file, because nobody else can go on with the first one.
+void OneReadAfterTheOther() {
+  const Fixture fixture;
+  fixture.seen->reads_end_at_once = true;
+  CHECK(Total(fixture.Union(50)) == 100 * 1275);
   fixture.CheckAllFreed();
 }
 
@@ -204,6 +222,7 @@ void ErrorsEndAll() {
 
 int main() {
   RunAtTheSameTime();
+  OneReadAfterTheOther();
   NoMoreThanThreads();
   ThoseWithMemoryRunAlone();
   OneAfterTheOther();
