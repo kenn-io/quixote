@@ -99,15 +99,17 @@ void RowsThatGetLongerStopWaiting() {
   CHECK(Group(text, kRows, 6 << 20).waiting < 0.4);
 }
 
-// In the first quarter each key comes twice, which takes less memory than the groups. In the end it comes eight times. If all
-// groups stay, the rows must stop waiting before that, unless a key comes only three times in the end.
+// In the first eighth of the input few keys come twice, so the rows take less memory than the groups. In the end each comes three
+// or six times. If all groups stay, the rows must see that ahead. If a limit drops them, only the first quarter counts.
 void KeysThatComeOftenStopWaiting() {
   const auto waiting = [](size_t keys, bool groups_stay) {
-    return Group([&](size_t row) { return Padded(row % keys, 1); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, groups_stay).waiting;
+    const auto random = [](uint64_t row) { return (row * 0x9E3779B97F4A7C15 ^ row << 20) >> 24; };
+    return Group([&](size_t row) { return Padded(random(row) % keys, 1); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, groups_stay).waiting;
   };
-  CHECK(waiting(kRows / 8, false) > 0.6);
-  CHECK(waiting(kRows / 8, true) < 0.2);
-  CHECK(waiting(kRows / 3, true) > 0.6);
+  CHECK(waiting(kRows / 3, true) > 0.6 && waiting(kRows / 6, true) < 0.05);
+  CHECK(waiting(kRows / 6, false) > 0.3);
+  // Far more rows are to come, but these keys are too frequent already.
+  CHECK(Group([](size_t row) { return Padded(row % 2000, 1); }, 16 * kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, true).waiting < 0.1);
 }
 
 // So few bytes that it does not matter how often a key comes. Here the same keys come so close together that most rows are added
