@@ -85,6 +85,8 @@ class ColumnReader {
   bool constant() const { return constant_.size() != 0; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
+  // Reads nothing but the dictionary, with which the input has to begin, and says what is in it. For REAL and DOUBLE.
+  FloatEntries ReadFloatEntries(PageInput& dictionary);
   void StartAt(int64_t row, int64_t page_start = 0) {
     rows_left_ -= page_start;
     prefix_ = row - page_start;
@@ -187,6 +189,7 @@ class ColumnReader {
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   bool AdvanceDecoder(size_t& quantum);
+  void FinishDecoded();
   void CheckDictionary(const Page&) const;
   void LoadPage(Page);
   void CheckPageEnd() const;

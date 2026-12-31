@@ -11,10 +11,14 @@ It needs PyArrow and numpy.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 from importlib import metadata
+from pathlib import Path
+import tempfile
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import quixote as qe
 from quixote import col
 
@@ -41,6 +45,7 @@ def texts_and_times() -> None:
         sql(f"regexp_replace, {options}", f"SELECT regexp_replace('aAbA', 'a', '-', '{options}') AS x")
     sql("regexp_replace, (?i)", "SELECT regexp_replace('aAbA', '(?i)a', '-', 'g') AS x")
     sql("upper, lower, initcap", "SELECT upper('café') AS u, lower('ZOË') AS l, initcap('éa') AS i, upper('ß') AS s")
+    sql("abs(DISTINCT x)", "SELECT abs(DISTINCT x) AS y FROM (VALUES (-1), (-1)) AS t(x)")
     sql("contains NULL", "SELECT contains('a', NULL) AS x")
     sql("a time in a zone", "SELECT TIMESTAMPTZ '2024-07-01 12:00Z' AT TIME ZONE 'America/New_York' AS x")
     sql("time_bucket with an origin", "SELECT time_bucket(INTERVAL 7 DAY, DATE '2024-01-03', DATE '2024-01-02') AS x")
@@ -106,6 +111,11 @@ def sancho() -> None:
     say("Sancho, a wrong name", lambda: session.check_sancho(program.replace("size)", "sise)"), tables={"trades": trades}))
     two = "input trades\n  sym : text\n\ninput quotes\n  sym : text\n\ntable t: each row of trades, quotes\n  x = trades.sym\n"
     say("Sancho, two tables", lambda: session.sancho(two, tables={"trades": trades, "quotes": trades}))
+    columns = "  series sym : text\n  time ts : instant\n  size : int\n\n"
+    names = f"input a\n{columns}input b\n{columns}table t: each row of a\n  n = count(b of sym through ts where size > 100)\n"
+    moment = pa.array([dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)], pa.timestamp("us", "UTC"))
+    small, large = (pa.table({"sym": ["A"], "ts": moment, "size": [size]}) for size in (5, 500))
+    say("Sancho, a name that both tables have", lambda: session.sancho(names, tables={"a": small, "b": large}).select("n"))
 
 
 def arrow_data() -> None:
@@ -136,6 +146,45 @@ def arrow_data() -> None:
         say(f"a slice ends beyond its data, {name}", lambda: register(pa.table({"s": inside(texts(300, 200, 100_000)).slice(100, 100)})))
 
 
+def lengths_of_time(folder: Path) -> None:
+    took = pa.array([dt.timedelta(minutes=5), dt.timedelta(hours=2)], pa.duration("us"))
+    pq.write_table(pa.table({"id": [1, 2], "took": took}), folder / "took.parquet")
+    files = f"FROM '{folder}/took.parquet'"
+    sql("a stored timedelta", f"SELECT took {files}")
+    sql("  compared with a number", f"SELECT id {files} WHERE took > 600000000")
+    sql("  divided by a number, no error", f"SELECT took / 1000000 AS x {files}")
+    sql("  its seconds", f"SELECT epoch(took) AS x {files}")
+    sql("one time minus another", "SELECT TIMESTAMP '2024-01-02' - TIMESTAMP '2024-01-01 12:00' AS x")
+    second = pa.table({"ts": pa.array([dt.datetime(2024, 1, 1, 0, 0, 1)], pa.timestamp("ms"))})
+    sql("a quoted time with more digits", "SELECT count(*) AS n FROM t WHERE ts = '2024-01-01 00:00:01.0005'", t=second)
+    sql("  as the result", "SELECT greatest(ts, '2024-01-01 00:00:01.0000005') AS x FROM t", t=second)
+    nanoseconds = pa.table({"ts": pa.array([10_000], pa.timestamp("ns")), "a": [1]})
+    sql("a far date beside nanoseconds", "SELECT count(*) AS n FROM t WHERE ts < '9999-12-31'", t=nanoseconds)
+    sql("TIMESTAMP + NULL", "SELECT TIMESTAMP '2024-01-01' + NULL AS x")
+
+    class Timedelta(dt.timedelta):  # That of pandas counts nanoseconds beside the microseconds of Python.
+        nanoseconds = 500
+
+    earlier = qe.from_arrow(pa.table({"ts": pa.array([8_600], pa.timestamp("ns")), "b": [2]}))
+    within = Timedelta(microseconds=1)
+    say("asof_join within 1500 ns", lambda: qe.from_arrow(nanoseconds).asof_join(earlier, on="ts", within=within).select("a", "b"))
+    say("time_bucket of 1500 ns", lambda: qe.from_arrow(nanoseconds).select(col("ts").time_bucket(within).alias("x")))
+
+
+def files(folder: Path) -> None:
+    say("COPY to a name that ends in .csv", lambda: session.execute(f"COPY (SELECT 1 AS x) TO '{folder}/result.csv'"))
+    for name, columns in {"a": {"id": [1], "x": ["7"], "riders": [1]}, "b": {"id": [2], "x": ["no"], "riders": [1.5]}}.items():
+        pq.write_table(pa.table(columns), folder / f"{name}.parquet")
+    both = " UNION ALL ".join(f"SELECT id, x::INTEGER AS n FROM '{folder}/{name}.parquet'" for name in "ab")
+    sql("a cast that fails in a row left out", f"SELECT sum(n) AS n FROM ({both}) AS t WHERE id = 1")
+    sql("files with two types, not read", f"SELECT sum(id) AS s FROM '{folder}/[ab].parquet'")
+    sql("  read", f"SELECT sum(riders) AS s FROM '{folder}/[ab].parquet'")
+    sql("  union_by_name", f"SELECT sum(riders) AS s FROM read_parquet('{folder}/[ab].parquet', union_by_name => true)")
+
+
 print("quixote-engine", metadata.version("quixote-engine"))
 for part in (texts_and_times, queries, python, sancho, arrow_data):
     part()
+with tempfile.TemporaryDirectory() as folder:
+    lengths_of_time(Path(folder))
+    files(Path(folder))

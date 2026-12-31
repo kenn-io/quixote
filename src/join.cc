@@ -255,6 +255,27 @@ struct Lookup {
   std::array<uint8_t, kLookup> slots, valid;
   std::array<uint8_t, kLookup / 8> matches;
   std::array<uint16_t, kLookup> absent;
+  std::array<uint64_t, kLookup / 64> partners;  // a bit for each row that has one
+
+  // Sets `partners` from `groups`.
+  void SetPartners(uint32_t count) {
+    const RangeColumn none{reinterpret_cast<const std::byte*>(groups.data()), nullptr, 0, 4, -1, -1};  // `missing`
+    for (uint32_t i = 0; i < count; i += 64) {
+      const auto n = std::min(64u, count - i);
+      partners[i / 64] = ~RangeMask(none, i, n) & ~uint64_t{0} >> (64 - n);
+    }
+  }
+  // The first of the rows from `lane` to `end` that has a partner, or `end`.
+  uint32_t NextPartner(uint32_t lane, uint32_t end) const {
+    if (lane >= end) return end;
+    auto i = lane / 64;
+    auto word = partners[i] & ~uint64_t{0} << (lane % 64);
+    while (!word) {
+      if (++i * 64 >= end) return end;
+      word = partners[i];
+    }
+    return i * 64 + static_cast<uint32_t>(std::countr_zero(word));
+  }
 };
 
 struct Row { uint32_t batch, offset; };
@@ -998,45 +1019,36 @@ class IntegerIndex {
     }
   }
 
-  void Probe(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start,
+  // Whether Probe sets `partners` as well.
+  bool SetsPartners() const { return consecutive_ && !paired_; }
+  // Returns false if no row has a partner. Then it leaves out `groups`.
+  bool Probe(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start,
              uint32_t count, Lookup& s) const {
+    if (consecutive_) return ProbeSequence(batch, columns, start, count, s);
+    if (!slots_.empty() && !paired_) return ProbeSlots(batch, columns.front(), start, count, s);
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     Load(batch, columns, start, count, lanes, s);
-    if (consecutive_) {
-      for (uint32_t i = 0; i < count; ++i) {
-        const auto pos = uint64_t(lanes.first[i]) - uint64_t(range_.low);
-        const bool match = s.valid[i] && pos < KeyCount() &&
-            (!paired_ || second_[pos] == lanes.second[i]);
-        s.groups[i] = match ? (membership_ ? 0 : Payload(pos)) : missing;
-      }
-      return;
-    }
     if (!slots_.empty()) {
-      const auto slots = std::span(slots_).first(slots_.size() - size_t(paired_));
-      LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data());
-      if (paired_) {
-        if (second_.size() >= kPrefetchRows) {
-          for (const auto row : std::span(s.groups).first(count)) {
-            if (row == missing) continue;
-            __builtin_prefetch(second_.data() + row, 0, 1);
-          }
+      const auto slots = std::span(slots_).first(slots_.size() - 1);
+      if (!LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data())) return false;
+      if (second_.size() >= kPrefetchRows) {
+        for (const auto row : std::span(s.groups).first(count)) {
+          if (row == missing) continue;
+          __builtin_prefetch(second_.data() + row, 0, 1);
         }
-        for (uint32_t i = 0; i < count; ++i) {
-          const auto start = s.groups[i];
-          if (!s.valid[i] || start == missing) {
-            s.groups[i] = missing;
-            continue;
-          }
-          const auto slot = uint64_t(lanes.first[i]) - uint64_t(range_.low);
-          const auto row = FindPair(start, slots_[slot + 1], lanes.second[i]);
-          s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
-        }
-        return;
       }
-      if (Columns(batch)[columns.front()].validity.size())
-        for (uint32_t i = 0; i < count; ++i) if (!s.valid[i]) s.groups[i] = missing;
-      return;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto start = s.groups[i];
+        if (!s.valid[i] || start == missing) {
+          s.groups[i] = missing;
+          continue;
+        }
+        const auto slot = uint64_t(lanes.first[i]) - uint64_t(range_.low);
+        const auto row = FindPair(start, slots_[slot + 1], lanes.second[i]);
+        s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
+      }
+      return true;
     }
     if (ordered_) {
       auto it = first_.begin();
@@ -1056,7 +1068,7 @@ class IntegerIndex {
             membership_ ? 0 : Payload(it - first_.begin());
         previous = key;
       }
-      return;
+      return true;
     }
     std::fill_n(lanes.result.begin(), count, missing);
     for (const auto& part : parts_) {
@@ -1072,9 +1084,76 @@ class IntegerIndex {
       });
     }
     std::copy_n(lanes.result.begin(), count, s.groups.begin());
+    return true;
   }
 
  private:
+  // With no gaps between the keys, whoever is in their range has a partner. A single row is the most common case. Of two keys,
+  // that goes for the first one.
+  bool ProbeSequence(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start, uint32_t count, Lookup& s) const {
+    const auto& col = Columns(batch)[columns.front()];
+    const bool wide = batch.schema().fields[columns.front()].type == Type::Int64;
+    const auto low = wide ? range_.low : std::max<int64_t>(range_.low, INT32_MIN);
+    const auto high = wide ? range_.high : std::min<int64_t>(range_.high, INT32_MAX);
+    if (low > high) return false;
+    const unsigned width = wide ? 8 : 4;
+    const RangeColumn keys{col.values.data() + col.offset * width,
+                           col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, col.offset, width, low, high};
+    uint64_t any = 0;
+    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, start + i, std::min(64u, count - i));
+    if (!any) return false;
+    const auto fill = [&]<class T>() {
+      for (uint32_t i = 0; i < count; i += 64) {
+        const auto n = std::min(64u, count - i);
+        auto* const groups = s.groups.data() + i;
+        const auto mask = s.partners[i / 64];
+        if (!mask) {
+          std::fill_n(groups, n, missing);
+          continue;
+        }
+        const auto* const values = keys.data + size_t(start + i) * sizeof(T);
+        for (uint32_t j = 0; j < n; ++j) {
+          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + j * sizeof(T)))) - uint64_t(range_.low);
+          groups[j] = mask >> j & 1 ? static_cast<uint32_t>(place) : missing;
+        }
+      }
+    };
+    if (wide) fill.template operator()<int64_t>();
+    else fill.template operator()<int32_t>();
+    if (paired_) {
+      swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+      auto& lanes = *storage.mutable_data();
+      Load(batch, columns, start, count, lanes, s);
+      for (uint32_t i = 0; i < count; ++i)
+        if (s.groups[i] != missing && (!s.valid[i] || second_[s.groups[i]] != lanes.second[i])) s.groups[i] = missing;
+    }
+    if (membership_ || !payload_.empty())
+      for (auto& group : std::span(s.groups).first(count)) if (group != missing) group = membership_ ? 0 : payload_[group];
+    return true;
+  }
+
+  bool ProbeSlots(const Batch& batch, std::size_t column, uint32_t start, uint32_t count, Lookup& s) const {
+    const auto& col = Columns(batch)[column];
+    const auto type = batch.schema().fields[column].type;
+    const auto find = [&](const int64_t* keys) { return LookupJoinSlots(slots_, range_.low, std::span(keys, count), s.groups.data()); };
+    // Most columns can be read where they are.
+    const auto* values = col.values.data() + (col.offset + start) * 8;
+    bool any;
+    if (type == Type::Int64 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
+      any = find(reinterpret_cast<const int64_t*>(values));
+    } else {
+      swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+      auto* const keys = storage.mutable_data()->first.data();
+      LoadKey(col, type, start, count, keys);
+      any = find(keys);
+    }
+    if (any && col.validity.size()) {
+      const auto* bits = reinterpret_cast<const uint8_t*>(col.validity.data());
+      for (uint32_t i = 0; i < count; ++i) if (!bits::GetBit(bits, col.offset + start + i)) s.groups[i] = missing;
+    }
+    return any;
+  }
+
   uint32_t FindPair(size_t start, size_t end, int64_t second) const {
     for (size_t i = start; i < end; ++i)
       if (second_[i] == second) return static_cast<uint32_t>(i);
@@ -1335,20 +1414,29 @@ class BuildStore {
     }
   }
 
+  // Puts the first partner of each row into `groups`.
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
+    if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
+  }
+  // Sets `partners` as well. If there are none, it returns false and leaves out both.
+  bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
+    if (!ProbeAny(batch, start, count, scratch)) return false;
+    if (!integer_.SetsPartners()) scratch.SetPartners(count);
+    return true;
+  }
+  // Returns false if no row has a partner. Then it leaves out `groups`.
+  bool ProbeAny(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (keyless_) {
       std::fill_n(scratch.groups.begin(), count, rows_.size() == 0 ? missing : 0u);
-      return;
+      return true;
     }
-    if (integer_.enabled) {
-      integer_.Probe(batch, plan_.left_keys, start, count, scratch);
-      return;
-    }
+    if (integer_.enabled) return integer_.Probe(batch, plan_.left_keys, start, count, scratch);
     KeyBatch keys{*this, Columns(batch), plan_.left_keys.data(), start};
     Find(keys, count, scratch);
     for (uint32_t i = 0; i < count; ++i)
       scratch.groups[i] = scratch.valid[i] && swiss_util::GetBit(scratch.matches.data(), i)
           ? chains_[scratch.groups[i]].first : missing;
+    return true;
   }
 
   // All scan filters of a join together stay within a share of the working
@@ -2620,32 +2708,37 @@ void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
   while (p.lane < p.count && visited < kPairs) {
     if (p.lane == p.probed) {
       const auto n = std::min(kLookup, p.count - p.lane);
-      store.Probe(*p.left, p.begin + p.lane, n, p.lookup);
       p.probed += n;
+      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) {
+        p.lane = p.probed;
+        continue;
+      }
       p.next = p.lookup.groups[0];
     }
-    if (p.next != missing) {
-      const uint32_t head = p.lookup.groups[p.lane % kLookup];
-      if (p.next == head && matched.Test(head, std::memory_order_acquire)) {
-        p.next = missing;
-      } else {
-        // Mark tail links before the chain head so another context only skips
-        // the chain once every duplicate build row in it has been marked.
-        uint32_t cur = p.next == head ? store.Next(head) : p.next;
-        while (cur != missing && visited < kPairs) {
-          matched.Set(cur, std::memory_order_relaxed);
-          cur = store.Next(cur);
-          ++visited;
-        }
-        if (cur != missing) {
-          p.next = cur;
-          return;
-        }
-        matched.Set(head, std::memory_order_release);
-        ++visited;
-        p.next = missing;
-      }
+    if (p.next == missing) {
+      const auto at = p.lane % kLookup, end = at + (p.probed - p.lane), found = p.lookup.NextPartner(at, end);
+      p.lane += found - at;
+      if (found == end) continue;
+      p.next = p.lookup.groups[found];
     }
+    const uint32_t head = p.lookup.groups[p.lane % kLookup];
+    if (p.next != head || !matched.Test(head, std::memory_order_acquire)) {
+      // Mark tail links before the chain head so another context only skips
+      // the chain once every duplicate build row in it has been marked.
+      uint32_t cur = p.next == head ? store.Next(head) : p.next;
+      while (cur != missing && visited < kPairs) {
+        matched.Set(cur, std::memory_order_relaxed);
+        cur = store.Next(cur);
+        ++visited;
+      }
+      if (cur != missing) {
+        p.next = cur;
+        return;
+      }
+      matched.Set(head, std::memory_order_release);
+      ++visited;
+    }
+    p.next = missing;
     ++p.lane;
     if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
   }
@@ -4273,6 +4366,7 @@ class JoinState {
     }
     if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
+      local.lookup.SetPartners(local.count);
       local.next = local.lookup.groups[0];
       if (local.range) {
         local.range->bound.reset();
@@ -4442,12 +4536,17 @@ class JoinState {
       while (p.lane < p.count) {
         const auto n = std::min(kLookup, p.count - p.lane);
         const auto begin = p.begin + p.lane;
-        store_->Probe(*p.left, begin, n, p.lookup);
+        p.lane += n;
+        if (!store_->ProbeAny(*p.left, begin, n, p.lookup)) {
+          if (semi) continue;
+          std::iota(p.selection.begin() + staying, p.selection.begin() + staying + n, begin);
+          staying += n;
+          continue;
+        }
         for (uint32_t i = 0; i < n; ++i) {
           p.selection[staying] = begin + i;
           staying += (p.lookup.groups[i] != missing) == semi;
         }
-        p.lane += n;
       }
       p.staying = static_cast<uint32_t>(staying);
       p.taken = 0;
@@ -4484,7 +4583,7 @@ class JoinState {
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
-    const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    if (!KeepUnmatchedLeft(plan_.type)) return ExpandInner(p, query);
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
@@ -4493,15 +4592,48 @@ class JoinState {
         p.next = p.lookup.groups[0];
       }
       const auto left = p.begin + p.lane;
-      if (p.next != missing) {
-        p.result.push_back({left, p.next});
-        p.next = store_->Next(p.next);
-        if (p.next != missing) continue;
-      } else if (keep_left) {
-        p.result.push_back({left, missing});
-      }
+      p.result.push_back({left, p.next});
+      if (p.next != missing) p.next = store_->Next(p.next);
+      if (p.next != missing) continue;
       ++p.lane;
       if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+    }
+    Emit(p, query);
+  }
+
+  // Of an inner join without other conditions. In `next` is the next partner of the row `lane` if it had one already, or else nothing.
+  void ExpandInner(ProbeContext& p, const QueryState& query) {
+    while (p.lane < p.count && p.result.size() < p.most) {
+      if (p.next != missing) {
+        p.result.push_back({p.begin + p.lane, p.next});
+        p.next = store_->Next(p.next);
+        p.lane += p.next == missing;
+        continue;
+      }
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        p.probed += n;
+        if (!store_->ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) p.lane = p.probed;
+        if (p.lane == p.probed) continue;
+      }
+      // The rows of one word. Whether a single one has a partner is hard to foresee, so nothing here depends on that.
+      const auto at = p.lane % kLookup, end = std::min(at / 64 * 64 + 64, at + p.probed - p.lane), first = p.begin + p.lane - at;
+      auto word = p.lookup.partners[at / 64] & ~uint64_t{0} << (at % 64);
+      std::array<Pair, 64> pairs;
+      const auto room = p.most - p.result.size();
+      size_t n = 0;
+      auto next = missing;
+      auto lane = at;
+      while (word && n < room && next == missing) {
+        lane = at / 64 * 64 + static_cast<uint32_t>(std::countr_zero(word));
+        word &= word - 1;
+        const auto right = p.lookup.groups[lane];
+        pairs[n++] = {first + lane, right};
+        next = store_->Next(right);
+      }
+      p.result.insert(p.result.end(), pairs.begin(), pairs.begin() + n);
+      p.next = next;
+      p.lane += (next != missing ? lane : word ? lane + 1 : end) - at;
     }
     Emit(p, query);
   }
@@ -4644,7 +4776,7 @@ class JoinState {
             candidates.push_back({begin + lane, next});
           next = store_->Next(next);
         }
-        if (next == missing && ++lane < count) next = p.lookup.groups[lane];
+        if (next == missing && (lane = p.lookup.NextPartner(lane + 1, count)) < count) next = p.lookup.groups[lane];
       }
       p.lane = lane;
       p.next = next;
@@ -4674,6 +4806,11 @@ class JoinState {
       return;
     }
     const bool keep_left = KeepUnmatchedLeft(plan_.type), left_only = LeftOnly(plan_.type);
+    if (!keep_left && !left_only) {
+      for (const auto i : selected) p.result.push_back(pairs[i]);
+      p.matched = false;
+      return Emit(p, query);
+    }
     const bool semi = plan_.type == JoinType::LeftSemi, keep_unmatched = keep_left || plan_.type == JoinType::LeftAnti;
     std::size_t i = 0, selected_at = 0;
     bool matched = p.matched;
