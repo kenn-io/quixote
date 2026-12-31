@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <map>
@@ -35,18 +34,19 @@ constexpr uint64_t kDictFilterBlock = 4096;
 struct Dictionary;
 
 // Cached result of one single-column non-throwing predicate over one Dictionary.
+// Built lock-free across workers in 4,096-entry blocks; workers never sleep waiting for a peer.
 struct DictFilterCache {
-  std::atomic<uint8_t> state{0};  // 0 = pending/running, 1 = ready, 2 = fallback/failed
+  std::atomic<uint8_t> state{0};       // 0 = pending/running, 1 = ready, 2 = fallback/failed
+  std::atomic<uint8_t> init_state{0};  // 0 = uninitialized, 1 = initializing, 2 = initialized, 3 = disabled
   std::atomic<uint64_t> rows_reaching{0};
   std::atomic<uint64_t> next_entry{0};
-  std::mutex mu;
-  std::condition_variable cv;
-  bool initialized = false;
+  std::atomic<uint64_t> done_blocks{0};
   bool null_passes = false;
   uint64_t entries = 0;
   uint64_t total_blocks = 0;
-  std::atomic<uint64_t> done_blocks{0};
   std::optional<MutableBuffer> bits;
+  std::atomic<bool> has_error{false};
+  std::mutex error_mu;
   std::exception_ptr error;
 
   bool EnsureReady(const QueryState& query, const Dictionary& dict, const BoundPlan& entry_plan,
@@ -92,36 +92,42 @@ struct Dictionary {
 
 bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dict, const BoundPlan& entry_plan,
                                   const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch) {
+  auto rethrow_if_error = [&] {
+    if (has_error.load(std::memory_order_acquire)) {
+      std::lock_guard lock(error_mu);
+      if (error) std::rethrow_exception(error);
+    }
+  };
   if (const auto s = state.load(std::memory_order_acquire); s != 0) {
     if (s == 1) return true;
-    std::lock_guard lock(mu);
-    if (error) std::rethrow_exception(error);
+    rethrow_if_error();
     return false;
   }
-  // Check offsets and buffer bounds outside the lock so no per-entry scan blocks other workers.
-  if (!dict.entries->length || !dict.Ascends()) {
-    state.store(2, std::memory_order_release);
-    return false;
-  }
-  const Column& dict_texts = dict.entries->columns.front();
-  if (const uint64_t end = StringOffset(dict_texts.offsets.data(), dict.entries->length, dict_texts.offset_width);
-      end && dict_texts.values.size() < end) {
-    state.store(2, std::memory_order_release);
-    return false;
-  }
-  {
-    std::lock_guard lock(mu);
-    if (const auto s = state.load(std::memory_order_acquire); s != 0) {
-      if (error) std::rethrow_exception(error);
-      return s == 1;
+
+  auto ist = init_state.load(std::memory_order_acquire);
+  if (ist == 1 || ist == 3) return false;  // Peer is allocating or cache is disabled; run this slice lazily.
+  if (ist == 0) {
+    // Check offsets and buffer bounds before claiming initialization.
+    if (!dict.entries->length || !dict.Ascends()) {
+      state.store(2, std::memory_order_release);
+      init_state.store(3, std::memory_order_release);
+      return false;
     }
-    if (!initialized) {
+    const Column& dict_texts = dict.entries->columns.front();
+    if (const uint64_t end = StringOffset(dict_texts.offsets.data(), dict.entries->length, dict_texts.offset_width);
+        end && dict_texts.values.size() < end) {
+      state.store(2, std::memory_order_release);
+      init_state.store(3, std::memory_order_release);
+      return false;
+    }
+    uint8_t expected = 0;
+    if (init_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
       entries = dict.entries->length;
       const size_t word_count = static_cast<size_t>((entries + 63) / 64);
       const uint64_t bytes = static_cast<uint64_t>(word_count) * sizeof(uint64_t);
       if (budget->state()->Available() < bytes * 4) {
         state.store(2, std::memory_order_release);
-        cv.notify_all();
+        init_state.store(3, std::memory_order_release);
         return false;
       }
       try {
@@ -133,20 +139,30 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
         null_passes = !SelectRows(scratch, entry_plan, {&null_col, 1}, 0, 1, sel, nullptr).empty();
       } catch (const EngineError& e) {
         bits.reset();
-        if (e.code() != ErrorCode::ResourceLimit) error = std::current_exception();
+        if (e.code() != ErrorCode::ResourceLimit) {
+          std::lock_guard lock(error_mu);
+          error = std::current_exception();
+          has_error.store(true, std::memory_order_release);
+        }
         state.store(2, std::memory_order_release);
-        cv.notify_all();
+        init_state.store(3, std::memory_order_release);
         if (e.code() != ErrorCode::ResourceLimit) throw;
         return false;
       } catch (...) {
         bits.reset();
-        error = std::current_exception();
+        {
+          std::lock_guard lock(error_mu);
+          error = std::current_exception();
+          has_error.store(true, std::memory_order_release);
+        }
         state.store(2, std::memory_order_release);
-        cv.notify_all();
+        init_state.store(3, std::memory_order_release);
         throw;
       }
       total_blocks = (entries + kDictFilterBlock - 1) / kDictFilterBlock;
-      initialized = true;
+      init_state.store(2, std::memory_order_release);
+    } else if (expected != 2) {
+      return false;
     }
   }
 
@@ -156,9 +172,7 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
   const Column& dict_col = dict.entries->columns.front();
   while (true) {
     if (query.IsTerminal()) {
-      std::lock_guard lock(mu);
-      if (state.load(std::memory_order_relaxed) == 0) state.store(2, std::memory_order_release);
-      cv.notify_all();
+      state.store(2, std::memory_order_release);
       return false;
     }
     if (state.load(std::memory_order_acquire) != 0) break;
@@ -173,30 +187,35 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
         words[idx >> 6] |= (uint64_t{1} << (idx & 63));
       }
     } catch (const EngineError& e) {
-      std::lock_guard lock(mu);
-      if (e.code() != ErrorCode::ResourceLimit && !error) error = std::current_exception();
+      if (e.code() != ErrorCode::ResourceLimit) {
+        std::lock_guard lock(error_mu);
+        if (!error) error = std::current_exception();
+        has_error.store(true, std::memory_order_release);
+      }
       state.store(2, std::memory_order_release);
-      cv.notify_all();
       if (e.code() != ErrorCode::ResourceLimit) throw;
       return false;
     } catch (...) {
-      std::lock_guard lock(mu);
-      if (!error) error = std::current_exception();
+      {
+        std::lock_guard lock(error_mu);
+        if (!error) error = std::current_exception();
+        has_error.store(true, std::memory_order_release);
+      }
       state.store(2, std::memory_order_release);
-      cv.notify_all();
       throw;
     }
     if (done_blocks.fetch_add(1, std::memory_order_acq_rel) + 1 == total_blocks) {
-      std::lock_guard lock(mu);
-      if (state.load(std::memory_order_relaxed) == 0) state.store(1, std::memory_order_release);
-      cv.notify_all();
+      uint8_t expected = 0;
+      state.compare_exchange_strong(expected, 1, std::memory_order_release, std::memory_order_relaxed);
     }
   }
 
-  std::unique_lock lock(mu);
-  cv.wait(lock, [&] { return state.load(std::memory_order_acquire) != 0; });
-  if (error) std::rethrow_exception(error);
-  return state.load(std::memory_order_acquire) == 1;
+  // Never park waiting on a peer finishing the last block: if the bitset is not ready yet, return false so
+  // this worker evaluates its current morsel lazily and picks up the finished bitset on the next morsel.
+  const auto s = state.load(std::memory_order_acquire);
+  if (s == 1) return true;
+  if (s == 2) rethrow_if_error();
+  return false;
 }
 
 Column GatherCodedColumn(const std::shared_ptr<QueryBudget>& budget, const Column& col,
@@ -812,35 +831,33 @@ class State final : public ScanState {
                         all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
           .size();
     }
-    // Otherwise materialize only the active rows in L2-friendly blocks (never touches unused entries).
+    // Otherwise materialize only the active rows in bounded blocks (never touches unused entries).
     const StringColumnView view(col);
     const uint8_t width = dict_col->offset_width;
     constexpr size_t kLazyBlock = 4096;
+    constexpr uint64_t kLazyBytes = 256 * 1024;
+    const size_t total = all ? static_cast<size_t>(count) : active;
+    uint32_t* out = selection.data();
     std::pmr::monotonic_buffer_resource local_mem;
     std::pmr::vector<uint32_t> sub(&local_mem);
-    if (all) {
-      if (count <= kLazyBlock) {
-        const Column decoded = MakeStrings(budget_, static_cast<size_t>(count), width,
-                                           [&](size_t r) { return view.Get(r); });
-        return SelectRows(scratch, entry.plan, {&decoded, 1}, 0, count, selection, nullptr).size();
-      }
-      uint32_t* out = selection.data();
-      size_t kept = 0;
-      for (uint64_t off = 0; off < count; off += kLazyBlock) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(kLazyBlock, count - off));
-        const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) { return view.Get(off + i); });
-        const auto matched = SelectRows(scratch, entry.plan, {&decoded, 1}, 0, n, sub, nullptr);
-        for (const uint32_t r : matched) out[kept++] = static_cast<uint32_t>(off + r);
-      }
-      return kept;
-    }
-    uint32_t* out = selection.data();
     size_t kept = 0;
-    for (size_t off = 0; off < active; off += kLazyBlock) {
-      const size_t n = std::min<size_t>(kLazyBlock, active - off);
-      const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) { return view.Get(out[off + i]); });
+    for (size_t off = 0; off < total;) {
+      size_t n = 0;
+      uint64_t bytes = 0;
+      const size_t limit = std::min<size_t>(kLazyBlock, total - off);
+      while (n < limit) {
+        const auto v = view.Get(all ? (off + n) : out[off + n]);
+        const uint64_t sz = v ? v->size() : 0;
+        if (n && bytes + sz > kLazyBytes) break;
+        bytes += sz;
+        ++n;
+      }
+      const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) {
+        return view.Get(all ? (off + i) : out[off + i]);
+      });
       const auto matched = SelectRows(scratch, entry.plan, {&decoded, 1}, 0, n, sub, nullptr);
-      for (const uint32_t r : matched) out[kept++] = out[off + r];
+      for (const uint32_t r : matched) out[kept++] = all ? static_cast<uint32_t>(off + r) : out[off + r];
+      off += n;
     }
     return kept;
   }
@@ -991,11 +1008,14 @@ class State final : public ScanState {
       output_keys_.push_back((is_len || decode_sel) ? nullptr : output.key);
     }
     // Keep only entry filters whose filter column actually resolved to a KeyColumn.
+    // Allocate a cache slot only for non-throwing predicates on dictionaries that repeat enough to use one.
     std::erase_if(entry_filters_, [&](const EntryFilter& f) { return !filter_keys_[f.column]; });
     for (size_t fi = 0; fi < entry_filters_.size(); ++fi) {
+      if (entry_filters_[fi].can_fail) continue;
       const auto* key = filter_keys_[entry_filters_[fi].column];
-      for (const auto& dict : key->dictionaries) {
-        if (!dict) continue;
+      for (size_t d = 0; d < key->dictionaries.size(); ++d) {
+        const auto& dict = key->dictionaries[d];
+        if (!dict || key->dict_rows[d] < dict->entries->length) continue;
         if (dict->filter_caches.size() <= fi) dict->filter_caches.resize(entry_filters_.size());
         dict->filter_caches[fi] = std::make_unique<DictFilterCache>();
       }
