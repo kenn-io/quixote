@@ -2311,7 +2311,7 @@ namespace {
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
 BoundVal BindConstant(PlannerState& st, const ExprAst& ast, const Type& type, const std::string& what) {
   const auto varies = [](const auto& self, const ExprAst& a) -> bool {
-    return a.kind == ExprKind::Column || a.subquery ||
+    return a.kind == ExprKind::Column || a.kind == ExprKind::Element || a.subquery ||
            std::ranges::any_of(a.args, [&](const ExprAst& child) { return self(self, child); });
   };
   if (varies(varies, ast)) Fail(ast.pos, what + " must be a constant");
@@ -3330,6 +3330,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       return BindColumnRef(st, *c, expected_type, ast.pos);
     }();
+
+    case ExprKind::Element:
+      for (size_t i = st.elements.size(); i-- > 0;) {
+        const auto& [number, element] = st.elements[i];
+        if (number != ast.param_index / 2) continue;
+        if (ast.param_index % 2) return {detail::ExprAccess::ElementPlace(static_cast<int64_t>(i)), Type::Int64, false, nullptr};
+        st.CountPart(element.whole);
+        return element;
+      }
+      // An aggregate or a window function gets its argument for each row, before there are elements.
+      Fail(ast.pos, "'" + ast.text + "' is an element of a list, which an aggregate or a window function inside of the lambda cannot read. "
+                    "Take the list apart with unnest for that");
 
     case ExprKind::Outer:
       for (const auto& c : cols) {
@@ -4756,6 +4768,24 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires (struct, field_name)");
         auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
         return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
+      }();
+      if (fn == "__list_apply") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        auto list = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (list.is_untyped_null) list = CoerceTo(st, std::move(list), Type::List(Type::Int32), ast.args[0].pos);
+        if (!list.type.is_list()) Fail(ast.args[0].pos, ast.extra + " requires a list, got " + list.type.ToString(), ErrorCode::Type);
+        const auto id = static_cast<int64_t>(st.elements.size());
+        const PlannerState::ElementScope scope(st, ast.param_index, ElementOf(list, detail::ExprAccess::Element(id)));
+        auto value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        if (value.is_untyped_null) value = DefaultUntypedNull(st, std::move(value), Type::Int32);
+        bool has_param = list.has_param || value.has_param;
+        std::optional<Expr> condition;
+        if (ast.args.size() > 2) {
+          auto passes = CoerceTo(st, BindExpr(st, ast.args[2], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.args[2].pos);
+          has_param |= passes.has_param;
+          condition = std::move(passes.expr);
+        }
+        return {detail::ExprAccess::ListApply(list.expr, id, value.expr, std::move(condition)),
+                list.type.offset_width() == 8 ? Type::LargeList(value.type) : Type::List(value.type), false, nullptr, {}, has_param};
       }();
       if (fn == "unnest" || fn == "unlist") return BindUnnestCall(st, ast, cols, group_env, windows);
       if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

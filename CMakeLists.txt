@@ -91,7 +91,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_apply.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc src/sql/lateral_conditions.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
@@ -1474,6 +1474,11 @@ if(BUILD_TESTING)
   target_link_libraries(nested_moves_test PRIVATE Quixote::core)
   add_test(NAME nested_moves COMMAND nested_moves_test)
   set_tests_properties(nested_moves PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
+  add_executable(list_apply_test tests/native/list_apply_test.cc)
+  target_include_directories(list_apply_test PRIVATE src tests/support)
+  target_link_libraries(list_apply_test PRIVATE Quixote::core)
+  add_test(NAME list_apply COMMAND list_apply_test)
+  set_tests_properties(list_apply PROPERTIES LABELS core TIMEOUT 60)
   add_executable(nested_reads_test tests/native/nested_reads_test.cc)
   target_include_directories(nested_reads_test PRIVATE src tests/support)
   target_link_libraries(nested_reads_test PRIVATE Quixote::core)

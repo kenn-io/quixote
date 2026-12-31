@@ -5980,7 +5980,7 @@ std::vector<std::optional<Type>> InferParameterTypes(
 
 bool IsStandaloneExpr(const ExprAst& ast, bool no_columns) {
   if (no_columns && IsCurrentDateOrTimestamp(ast)) return true;
-  if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
+  if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star || ast.kind == ExprKind::Element ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
       ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;

@@ -45,6 +45,11 @@ Expr detail::ExprAccess::WithStrictStep(const Expr& series) {
   if (node.op == Op::Series) node.value |= kStrictStep;
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::ListApply(Expr list, int64_t id, Expr value, std::optional<Expr> condition) {
+  ExprNode node{.op = Op::ListApply, .value = id, .left = list.node_, .right = value.node_};
+  if (condition) node.otherwise = condition->node_;
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Split(Expr text, Expr separator) { return Make({Op::Split, {}, 0, {}, text.node_, separator.node_}); }
 Expr detail::ExprAccess::ListConcat(Expr first, Expr second, bool skips_nulls) {
   return Make({Op::ListConcat, {}, skips_nulls, {}, first.node_, second.node_});
@@ -897,6 +902,72 @@ Type UnifyTerms(std::span<Binding> terms, Op op);
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr);
 
+// What the names of a ListApply stand for while its value and its condition are bound.
+struct ElementScope {
+  explicit ElementScope(int64_t id, const Field& field)
+      : id(id), element(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable, 0})),
+        place(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, Type::Int64, false, 1})), field(field), outer(std::exchange(innermost, this)) {}
+  ~ElementScope() { innermost = outer; }
+  ElementScope(const ElementScope&) = delete;
+  ElementScope& operator=(const ElementScope&) = delete;
+  const int64_t id;
+  const std::shared_ptr<const BoundExpr> element, place;
+  const Field field;
+  ElementScope* const outer;
+  static thread_local ElementScope* innermost;
+};
+thread_local ElementScope* ElementScope::innermost = nullptr;
+
+// Takes everything out of the value or condition of a ListApply that is the same for all elements of a list. That is computed
+// once for each row, and the elements read it as parts from number 2 on.
+class ElementParts {
+ public:
+  explicit ElementParts(const ElementScope& scope) : scope_(scope) {}
+  std::vector<TreePtr<const BoundExpr>> of_row;
+  bool reads_place = false;
+  std::shared_ptr<const BoundExpr> Of(const std::shared_ptr<const BoundExpr>& whole) {
+    alive_.push_back(whole);
+    return In(whole);
+  }
+
+ private:
+  std::shared_ptr<const BoundExpr> In(const std::shared_ptr<const BoundExpr>& expr) {
+    CheckStack();
+    reads_place = reads_place || expr == scope_.place;
+    if (!expr || expr == scope_.element || expr == scope_.place || expr->op == Op::Literal || expr->op == Op::TypedNull) return expr;
+    auto& known = done_[expr.get()];
+    if (known) return known;
+    std::shared_ptr<BoundExpr> copy;
+    if (Reads(*expr)) {
+      copy = std::make_shared<BoundExpr>(*expr);
+      copy->left = In(expr->left);
+      copy->right = In(expr->right);
+      copy->otherwise = In(expr->otherwise);
+      for (auto& field : copy->fields) field = In(field);
+    } else {
+      auto at = std::ranges::find_if(of_row, [&](const auto& other) { return BoundExprEqual(other, expr); }) - of_row.begin();
+      if (at == std::ssize(of_row)) of_row.emplace_back(expr);
+      copy = std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, expr->type, expr->nullable, static_cast<size_t>(at) + 2});
+    }
+    return done_[expr.get()] = std::move(copy);
+  }
+
+  // Whether the expression reads the element or its place. Another ListApply inside has what it reads of this one in its fields.
+  bool Reads(const BoundExpr& expr) {
+    CheckStack();
+    if (&expr == scope_.element.get() || &expr == scope_.place.get()) return true;
+    if (const auto known = reads_.find(&expr); known != reads_.end()) return known->second;
+    const auto part = [&](const auto& e) { return e && Reads(*e); };
+    const bool reads = part(expr.left) || part(expr.right) || part(expr.otherwise) || std::ranges::any_of(expr.fields, part);
+    return reads_[&expr] = reads;
+  }
+  const ElementScope& scope_;
+  // The parts are known by their addresses, which others could get once these are gone.
+  std::vector<std::shared_ptr<const BoundExpr>> alive_;
+  std::unordered_map<const BoundExpr*, bool> reads_;
+  std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>> done_;
+};
+
 // The field of a struct that a cast puts into the field `name`, or null if that is a new one.
 // SQL does not look at the case of a name.
 const Field* SameField(std::span<const Field> fields, std::string_view name, int64_t mode) {
@@ -1039,6 +1110,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
     }
     ThrowUnknown("unknown field: ", std::span(input.schema.fields).first(input.schema.fields.size() - input.hidden), node.name);
+  }
+  if (node.op == Op::CastPart) {
+    const auto* scope = ElementScope::innermost;
+    while (scope && scope->id != node.value / 2) scope = scope->outer;
+    if (!scope) throw EngineError(ErrorCode::Invalid, "an element is used outside of the function that takes the list apart");
+    if (node.value % 2) return {scope->place, {"place", Type::Int64, false, {}}};
+    return {scope->element, scope->field};
   }
   if (node.op == Op::Alias) {
     auto bound = Bind(*node.left, input, reduction, extract);
@@ -1239,6 +1317,25 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->fields.push_back(std::move(value.expr));
     }
     return {result, {name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::ListApply) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto list = Bind(*node.left, input, false, extract);
+    if (!list.field.type.is_list()) throw EngineError(ErrorCode::Type, "list_transform and list_filter require a list");
+    const ElementScope scope(node.value, list.field.type.value_field());
+    ElementParts parts(scope);
+    if (node.otherwise) {
+      const auto condition = Bind(*node.otherwise, input, false, extract);
+      if (condition.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "list_filter requires a boolean expression");
+      result->part_casts.emplace_back(parts.Of(condition.expr));
+    }
+    auto value = Bind(*node.right, input, false, extract);
+    result->part_casts.emplace_back(parts.Of(value.expr));
+    result->length = parts.reads_place;
+    result->fields = std::move(parts.of_row);
+    result->left = list.expr;
+    result->nullable = list.field.nullable;
+    result->type = list.field.type.offset_width() == 8 ? Type::LargeList(value.field.type) : Type::List(value.field.type);
+    return {result, {std::string(node.otherwise ? "list_filter(" : "list_transform(") + list.field.name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
@@ -2513,14 +2610,15 @@ Int128 LargestInteger(const BoundExpr& e) {
 }
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
-  return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||
-         (e.otherwise && MayOverflow(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& field) { return MayOverflow(*field); });
+  const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 
 bool MakesSeries(const BoundExpr& e) {
   CheckStack();
-  return e.op == Op::Series || (e.left && MakesSeries(*e.left)) || (e.right && MakesSeries(*e.right)) || (e.otherwise && MakesSeries(*e.otherwise)) ||
-         std::ranges::any_of(e.fields, [](const auto& field) { return MakesSeries(*field); });
+  const auto makes = [](const auto& part) { return part && MakesSeries(*part); };
+  return e.op == Op::Series || makes(e.left) || makes(e.right) || makes(e.otherwise) || std::ranges::any_of(e.fields, makes) ||
+         std::ranges::any_of(e.part_casts, makes);
 }
 bool MakesSeries(const ExprNode& e) {
   CheckStack();
@@ -2551,7 +2649,8 @@ bool CanMakeLongText(const BoundExpr& e) {
   if (e.op == Op::Replace && e.type.offset_width() == 4 && (e.right->op != Op::Literal || e.right->text.size() > e.text.size())) return true;
   return (e.left && CanMakeLongText(*e.left)) || (e.right && CanMakeLongText(*e.right)) ||
          (e.otherwise && CanMakeLongText(*e.otherwise)) ||
-         std::ranges::any_of(e.fields, [](const auto& field) { return CanMakeLongText(*field); });
+         std::ranges::any_of(e.fields, [](const auto& field) { return CanMakeLongText(*field); }) ||
+         std::ranges::any_of(e.part_casts, [](const auto& part) { return CanMakeLongText(*part); });
 }
 
 namespace {
@@ -2891,7 +2990,8 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>& a, const std::shared
   if (!a || !b) return false;
   if (a->op != b->op || a->type != b->type || a->nullable != b->nullable || a->column != b->column ||
       a->value != b->value || a->decimal != b->decimal || a->text != b->text || a->length != b->length ||
-      a->membership != b->membership || a->regex != b->regex || a->fields.size() != b->fields.size()) {
+      a->membership != b->membership || a->regex != b->regex || a->fields.size() != b->fields.size() ||
+      a->part_casts.size() != b->part_casts.size()) {
     return false;
   }
   if (!BoundExprEqual(a->left, b->left) || !BoundExprEqual(a->right, b->right) ||
@@ -2901,6 +3001,8 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>& a, const std::shared
   for (size_t i = 0; i < a->fields.size(); ++i) {
     if (!BoundExprEqual(a->fields[i], b->fields[i])) return false;
   }
+  for (size_t i = 0; i < a->part_casts.size(); ++i)
+    if (!BoundExprEqual(a->part_casts[i], b->part_casts[i])) return false;
   return true;
 }
 
@@ -2941,7 +3043,7 @@ void CheckReductions(const std::vector<Expr>& aggregates) {
 bool MakesNested(const ExprNode& node) {
   CheckStack();
   ChargePlanWork();
-  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.type.is_nested()) return true;
+  if (node.op == Op::StructPack || node.op == Op::ListPack || node.op == Op::MapPack || node.op == Op::Split || node.op == Op::Series || node.op == Op::ListApply || node.type.is_nested()) return true;
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child && MakesNested(*child)) return true;
   return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });

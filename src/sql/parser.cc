@@ -865,6 +865,7 @@ class Parser {
 
   QueryAst ParseQuery() {
     DepthGuard guard(depth_, Peek().pos);
+    const CountScope inside(queries_);
     std::vector<CteAst> ctes;
     if (MatchKw("with")) {
       const bool recursive = MatchKw("recursive");
@@ -2184,8 +2185,144 @@ class Parser {
     return call;
   }
 
+  // While it lives, the count is one higher.
+  struct CountScope {
+    explicit CountScope(size_t& count) : count_(count) { ++count_; }
+    ~CountScope() { --count_; }
+    CountScope(const CountScope&) = delete;
+    CountScope& operator=(const CountScope&) = delete;
+
+   private:
+    size_t& count_;
+  };
+
+  // The names that a lambda, or a list comprehension, gives an element and its place. The second one can be empty.
+  struct ElementNames {
+    std::string element, place;
+    size_t queries;  // Subqueries around it.
+  };
+  static constexpr std::string_view kTransforms[] = {"list_transform", "list_apply", "array_transform", "array_apply", "apply"};
+  static constexpr std::string_view kFilters[] = {"list_filter", "array_filter", "filter"};
+
+  // x, or x, i
+  ElementNames ParseElementNames() {
+    ElementNames names{detail::FoldAscii(ParseIdent()), {}, queries_};
+    if (MatchSym(",")) {
+      const auto pos = Peek().pos;
+      names.place = detail::FoldAscii(ParseIdent());
+      if (names.place == names.element) Fail(pos, "an element and its place need two names");
+    }
+    return names;
+  }
+
+  ExprAst ParseWith(const ElementNames& names) {
+    element_names_.push_back(names);
+    auto body = ParseExpr();
+    element_names_.pop_back();
+    return body;
+  }
+
+  // The name of an element at `p`, which was read, or nothing if that is another name. The innermost lambda goes first.
+  std::optional<ExprAst> ElementNamed(const std::string& folded, Position p) {
+    for (size_t i = element_names_.size(); i-- > 0;) {
+      const auto& names = element_names_[i];
+      if (folded != names.element && folded != names.place) continue;
+      if (names.queries != queries_)
+        Fail(p, "'" + folded + "' is an element of a list, which a subquery inside the function cannot read. Take the list apart in the subquery, "
+                "as in (SELECT max(t.v) FROM unnest(list) AS u(v) JOIN t ON t.k = u.v), or give the element another name than the column",
+             ErrorCode::NotImplemented);
+      auto element = Node(ExprKind::Element, p, folded);
+      element.param_index = static_cast<int64_t>(2 * i + (folded == names.place ? 1 : 0));
+      return element;
+    }
+    return std::nullopt;
+  }
+
+  // The call that computes `value` for each element of a list, or for those that meet the condition. Its number is how many
+  // lambdas are around it, so that two equal ones look the same. `fn` is what the user has written.
+  ExprAst MakeListApply(Position p, std::string_view fn, ExprAst list, ExprAst value, std::optional<ExprAst> condition) {
+    auto call = Node(ExprKind::Call, p, "__list_apply");
+    call.extra = fn;
+    call.param_index = static_cast<int64_t>(element_names_.size());
+    SetArgs(call, std::move(list), std::move(value));
+    if (condition) call.args.push_back(std::move(*condition));
+    FinalizeExpr(call);
+    return call;
+  }
+
+  bool AtName(size_t offset = 0) const { return Peek(offset).kind == TokKind::Ident || Peek(offset).kind == TokKind::QuotedIdent; }
+
+  bool AtLambdaArgument() const {
+    size_t open = 0;
+    for (size_t i = pos_; i + 2 < tokens_.size(); ++i) {
+      const auto& t = tokens_[i];
+      if (t.kind != TokKind::Symbol) continue;
+      if (t.text == "(" || t.text == "[" || t.text == "{") ++open;
+      else if (t.text == ")" || t.text == "]" || t.text == "}") {
+        if (!open--) return false;
+      } else if (t.text == "," && !open) return tokens_[i + 1].kind == TokKind::Ident && tokens_[i + 1].folded == "lambda" && tokens_[i + 2].kind != TokKind::Symbol;
+    }
+    return false;
+  }
+
+  // The second argument of such a function: lambda x: x + 1, or lambda x, i: x + i
+  QUIXOTE_OWN_FRAME ExprAst ParseLambdaCall(Position p, const std::string& fn, bool filters) {
+    auto list = ParseExpr();
+    const auto example = fn + "(l, lambda x: x " + (filters ? "> 1)" : "+ 1)");
+    if (!MatchSym(",")) Fail(Peek().pos, fn + " needs a lambda, as in " + example);
+    const auto pos = Peek().pos;
+    const size_t arrow = AtName() ? 1 : AtSym("(") && AtName(1) ? (AtSym(",", 2) ? 5 : 3) : 0;
+    if (arrow && AtSym("-", arrow) && AtSym(">", arrow + 1)) Fail(pos, "the arrow of a lambda is not supported; write " + example);
+    if (!AtKw("lambda") || !AtName(1)) Fail(pos, fn + " needs a lambda, as in " + example);
+    Advance();
+    const auto names = ParseElementNames();
+    if (AtSym(",")) Fail(Peek().pos, "a lambda for a list has one or two names: the element and its place");
+    ExpectSym(":");
+    auto body = ParseWith(names);
+    ExpectSym(")");
+    if (!filters) return MakeListApply(p, fn, std::move(list), std::move(body), std::nullopt);
+    auto element = Node(ExprKind::Element, pos, names.element);
+    element.param_index = static_cast<int64_t>(2 * element_names_.size());
+    return MakeListApply(p, fn, std::move(list), std::move(element), std::move(body));
+  }
+
+  // Whether what follows a bracket is [value for x in list], where the names come after their first use. Returns the place of FOR.
+  std::optional<size_t> AtComprehension() const {
+    if (!has_for_) return std::nullopt;  // Each of many nested lists would look through all of them.
+    size_t open = 0;
+    for (size_t i = pos_; i < tokens_.size() && tokens_[i].kind != TokKind::Eof; ++i) {
+      const auto& t = tokens_[i];
+      if (t.kind == TokKind::Symbol) {
+        if (t.text == "(" || t.text == "[" || t.text == "{") ++open;
+        else if (t.text == ")" || t.text == "]" || t.text == "}") {
+          if (!open--) return std::nullopt;
+        } else if (t.text == "," && !open) return std::nullopt;
+      } else if (!open && i > pos_ && t.kind == TokKind::Ident && t.folded == "for") return i - pos_;
+    }
+    return std::nullopt;
+  }
+
+  // [value for x in list if condition], after the bracket.
+  QUIXOTE_OWN_FRAME ExprAst ParseComprehension(Position p, size_t at_for) {
+    const auto start = pos_;
+    pos_ += at_for + 1;
+    const auto names = ParseElementNames();
+    pos_ = start;
+    auto value = ParseWith(names);
+    ExpectKw("for");
+    ParseElementNames();
+    ExpectKw("in");
+    auto list = ParseExpr();
+    std::optional<ExprAst> condition;
+    if (MatchKw("if")) condition = ParseWith(names);
+    if (AtKw("for")) Fail(Peek().pos, "a list comprehension has one FOR; put another one inside of it, as in [[a + b for a in x] for b in y]");
+    ExpectSym("]");
+    return MakeListApply(p, "a list comprehension", std::move(list), std::move(value), std::move(condition));
+  }
+
   // [a, b], after the bracket.
   QUIXOTE_OWN_FRAME ExprAst ParseListLiteral(Position p) {
+    if (const auto at_for = AtComprehension()) return ParseComprehension(p, *at_for);
     auto list = Node(ExprKind::Call, p, "__list_literal");
     if (!AtSym("]")) {
       do { list.args.push_back(ParseExpr()); } while (MatchSym(","));
@@ -2587,7 +2724,19 @@ class Parser {
       const std::string folded = detail::FoldAscii(name);
       // Function call
       if (!quoted && MatchSym("(")) {
+        const bool filters = std::ranges::find(kFilters, folded) != std::end(kFilters);
+        // A host can have a function of its own that is called apply() or filter().
+        if ((filters || std::ranges::find(kTransforms, folded) != std::end(kTransforms)) && (folded.find('_') != folded.npos || AtLambdaArgument()))
+          return ParseLambdaCall(p, folded, filters);
         return ParseFunctionCall(p, folded);
+      }
+      if (auto element = ElementNamed(folded, p)) {
+        size_t dot_links = 0;
+        while (MatchSym(".")) {
+          CountChain(dot_links, Peek().pos);
+          *element = ParseFieldAccess(std::move(*element));
+        }
+        return std::move(*element);
       }
       // Qualified column or table.* or struct field access (a.b or a.b.c)
       if (MatchSym(".")) {
@@ -2841,6 +2990,9 @@ class Parser {
   size_t pos_ = 0;
   size_t depth_ = 0;
   size_t param_count_ = 0;
+  size_t queries_ = 0;  // The one at hand and those around it.
+  std::vector<ElementNames> element_names_;  // The innermost last.
+  const bool has_for_ = std::ranges::any_of(tokens_, [](const Token& t) { return t.kind == TokKind::Ident && t.folded == "for"; });
   bool seen_qmark_ = false;
   bool seen_numbered_ = false;
   std::vector<LimitParam> limit_params_;
