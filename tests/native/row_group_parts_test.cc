@@ -97,7 +97,7 @@ Outcome Stages(const std::string& path, uint64_t ahead, const std::function<Quer
 }
 
 // A scan with a filter divides its row groups as if all rows passed.
-void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values) {
+void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values, const std::string& small, const std::string& large) {
   const auto at_most = [](int64_t most) { return [=](Query query) { return query.Filter(Col("x").LessEqual(Lit(most))); }; };
   const auto passing = [&](int64_t most) {
     std::vector<Cell> some;
@@ -114,6 +114,16 @@ void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values) 
   CHECK(few.values == passing(200) && few.parts < 3 * kGroups);
   // One context can hold a row group.
   CHECK(Stages(path, kGroupBytes, at_most(100'003)).parts == 0);
+  // Also behind twelve of these, a larger one is divided. Some rows of each page pass, so the page index rules out nothing.
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto both = parquet_scan::MakeScan(std::vector<parquet_scan::ScanFile>{{.path = small}, {.path = small}, {.path = large}},
+      RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  ReadAheadSettings().ahead_bytes = kGroupBytes;
+  auto batches = at_most(95'000)(QueryAccess::Make(session, std::make_shared<Input>(both))).Stream({.max_contexts = 4, .profile = true});
+  size_t rows = 0;
+  while (const auto batch = batches.Next()) rows += batch->num_rows();
+  CHECK(rows == 3 * passing(95'000).size() && std::ranges::count(batches.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == kGroups);
   // The statistics rule out all row groups, so none is divided.
   const auto none = Stages(path, kGroupBytes / 5, at_most(-1));
   CHECK(none.values.empty() && none.parts == 0);
@@ -277,7 +287,7 @@ int main() {
              one_group = (dir / "one_group.parquet").string(), one_group_and_page = (dir / "one_group_and_page.parquet").string(),
              one_group_of_two = (dir / "one_group_of_two.parquet").string(),
              one_group_of_ten = (dir / "one_group_of_ten.parquet").string(), two = (dir / "two.parquet").string(),
-             five = (dir / "five.parquet").string();
+             five = (dir / "five.parquet").string(), small = (dir / "small.parquet").string(), large = (dir / "large.parquet").string();
   std::vector<Cell> values, two_values, five_values;
   for (int64_t i = 0; i < kGroups * kGroupRows; ++i) {
     values.push_back(i * 7919 % 100'003);
@@ -293,7 +303,7 @@ int main() {
     // The writer makes dictionaries for doubles, but not for integers of 64 bits.
     struct File { std::string path; uint32_t group_rows, page_rows; const std::vector<Cell>& values; Type type = Type::Int64; };
     for (const auto& [name, group_rows, page_rows, column, type] :
-         {File{path, kGroupRows, 1, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
+         {File{path, kGroupRows, 1, values}, File{small, kGroupRows, 14, values}, File{large, kGroups * kGroupRows, 14, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
           File{one_group_and_page, kGroups * kGroupRows, kGroups * kGroupRows, values}, File{one_group_of_two, kGroupRows, 5, first_two, Type::Float64},
           File{one_group_of_ten, kGroupRows, 14, first_ten, Type::Float64},
           File{two, kGroupRows, 14, two_values, Type::Float64}, File{five, kGroupRows, 14, five_values, Type::Float64}}) {
@@ -353,7 +363,7 @@ int main() {
     const auto [read, found] = Read(one_group, ahead, 1, Other::None, 4, 10, stream);
     CHECK(read == values && found == parts);
   }
-  PartsWithAFilter(path, values);
+  PartsWithAFilter(path, values, small, large);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);

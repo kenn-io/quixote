@@ -3192,7 +3192,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                           FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
                         });
           if (use_bounds) {
-            uint64_t left = 0;
+            uint64_t left = selection.locations.empty() ? context.end - context.begin : 0;  // Without any, all pages are left.
             for (const auto& [begin, end] : selection.ranges) left += end - begin;
             indexed_rows_.fetch_add(context.end - context.begin, std::memory_order_relaxed);
             rows_left_.fetch_add(left, std::memory_order_relaxed);
