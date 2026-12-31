@@ -143,8 +143,6 @@ class ScanState {
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
   // The caller takes the rows as they come, and may want only the first ones. Comes before the first pull.
   virtual void CallerMayStop() {}
-  // A limit can end the query before all rows are read. Comes before the first Next.
-  virtual void LimitMayStop() {}
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.

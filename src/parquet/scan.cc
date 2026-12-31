@@ -709,9 +709,6 @@ class State final : public ScanState {
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
-  // The first rows can need many small reads, one after the other. Each would wait for all that other contexts have
-  // asked for, which maybe nobody needs.
-  void LimitMayStop() override { asks_ahead_ = false; }
   size_t Readers(const QueryState&) const;
   bool IsSurplus(const QueryState&, std::size_t index) const;
 #if defined(__APPLE__)
@@ -903,7 +900,6 @@ class State final : public ScanState {
   const RequestTimes* times_ = nullptr;  // Of the files of the application.
   std::atomic<size_t> allowed_{1};       // As Readers() said when a context last took a row group.
   bool caller_may_stop_ = false;
-  bool asks_ahead_ = true;
   std::atomic<bool> empty_checked_{false};
   std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
@@ -4340,17 +4336,21 @@ void State::ReadPending(Context& context) {
   // Linux guesses what comes next from the last reads, but does not know where a column ends or which pages no row needs.
   // So the scan asks for just the bytes that it will need. All columns come first, for the disk can read them at once.
   // But if somebody has set it to read far ahead, it goes on beyond the row group, and that can be worth more.
-  if (asks_ahead_ && context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
+  if (context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
     int64_t end_row = context.end;
     if (const auto& pages = context.selection; pages && context.interval < pages->ranges.size()) end_row = pages->ranges[context.interval].second;
+    // A limit can end inside this row group.
+    const auto first_row = plan_.metadata.groups[context.group].ordinal, limit = std::max(end_row_.load(std::memory_order_relaxed), first_row) - first_row;
+    const bool ends_early = limit < static_cast<uint64_t>(end_row);
+    if (ends_early) end_row = static_cast<int64_t>(limit);
     for (size_t slot = 0; slot < context.columns.size(); ++slot) {
       if (context.io_query->IsTerminal()) return;
       auto& [input, reader] = context.columns[slot];
       if (!input.pending()) continue;
       // A column that is read after the filter may need only a few pages, and one without an index does not tell where the
-      // rows are that the index of another one has ruled out.
+      // rows are that a limit or the index of another one has ruled out.
       const bool all = (slot < eager_columns_ || input.expects_all()) && reader.NeedsAllPages() &&
-          !(context.selection && input.locations().empty());
+          !((context.selection || ends_early) && input.locations().empty());
       if (const auto [offset, bytes] = input.Expected(PageInput::kReadAhead, all, end_row); bytes)
         context.vectored->Prepare(offset, bytes);
     }
