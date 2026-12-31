@@ -43,9 +43,9 @@ change: look at the list below first.**
 - **Memory:** a query gets up to half of the runtime's limit instead of a quarter. That happens only with the default limits, if no other one waits and the
   machine has the memory. Set `query_memory_limit` to keep it lower. `profile.memory_limit` says what it had (#1385).
 - **Fewer errors.** Above a `UNION ALL`, a cast that fails is no error any more in rows that your condition drops (#1340, #1364, #1398).
-  `ts < '9999-12-31'` works beside nanoseconds, and `TIMESTAMP + NULL` is NULL (#1394). A condition on `date_trunc` or `ts::DATE` works for times at the
-  very end of what their type can hold. Only a comparison of `date_trunc` with exactly the first nanosecond of the type is an error now, if there is a row
-  so early (#1407).
+  `ts < '9999-12-31'` works beside nanoseconds, and `TIMESTAMP + NULL` is NULL (#1394). A condition on `ts::DATE` or `date_trunc` that comes from a view or
+  a subquery works for times at the very end of what their type can hold. Only a comparison of `date_trunc` with exactly the first nanosecond of the type
+  is an error now, if there is a row so early (#1407).
 
 ### New in SQL { #sql-080 }
 
