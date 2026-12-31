@@ -82,9 +82,9 @@ else.
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
 | `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
-| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
-| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
-| `corr(x, y)` | missing if one side does not vary |
+| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion. `q` is the same for all rows, and 0.5 for a median |
+| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value, and exactly 0 if all are the same |
+| `corr(x, y)` | over the rows that have both. Missing for one row, and if one side does not vary |
 | `left`, `right`, `substring` | count characters from 1. What lies outside of the text is left out |
 | `replace(x, a, b)` | leaves the text as it is if `a` is empty |
 | `length`, `lower`, `upper` | go by code points, one for one: `ß` stays `ß` |
@@ -321,8 +321,12 @@ that of the last symbol. In a table without a time it is the last one after a `s
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
 - **A sum of floats depends on the order in which it is added up,** and threads add up in another
   order each time. Mostly only the last digits differ from run to run. Where large numbers cancel
-  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean.
-  This is the one place where the same data do not always give the same result.
+  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean,
+  a `std` and a `corr`. This is the one place where the same data do not always give the same result.
+- `median`, `quantile`, `std` and `corr` round ints and decimals to floats first. So two ints above
+  2^53 can be one value for them. A NaN or an infinity among the values makes `std` and `corr` NaN,
+  also where the other side does not vary. The squares behind them have to fit a float too: numbers
+  that differ by less than about 1e-162 count as the same.
 
 ### Errors
 
@@ -608,6 +612,7 @@ For every program that is accepted, on all data on which it runs without an erro
 | A lookup finds a missing key by a missing key | never matched it, as a join in SQL does | Groups put missing keys together. A lookup in the table of groups would not find this group |
 | `NaN` equals itself | followed IEEE 754 | Sorting and grouping need an order |
 | `x / 0` is missing | given infinity, or an error | One row with an infinity makes a mean over all rows infinite, and one row without volume should not end a program |
+| `corr` is missing where a side does not vary | been `NaN`, as in SQL | It is a division by 0, and `NaN` would be the largest of all correlations |
 | A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |

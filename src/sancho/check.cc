@@ -1374,7 +1374,7 @@ class TableChecker {
     }
     if (aggregate == aggregates.end()) {
       static const std::map<std::string, std::string, std::less<>> others{
-          {"avg", "mean(x)"}, {"average", "mean(x)"}, {"stddev", "std(x)"}, {"len", "length(x)"}, {"coalesce", "x otherwise y"}, {"ifnull", "x otherwise y"},
+          {"avg", "mean(x)"}, {"average", "mean(x)"}, {"stddev", "std(x)"}, {"percentile", "quantile(x, 0.9)"}, {"len", "length(x)"}, {"coalesce", "x otherwise y"}, {"ifnull", "x otherwise y"},
           {"lag", "prior(x)"}, {"shift", "prior(x)"}, {"lead", "next(x)"}, {"date_trunc", "floor(ts, 5 min)"}, {"time_bucket", "floor(ts, 5 min)"},
           {"row_number", "count(history of this)"}, {"cumsum", "sum(history of x)"}, {"cummax", "max(history of x)"}, {"cummin", "min(history of x)"}};
       if (const auto other = others.find(node.text); other != others.end()) Refuse(node.place, "there is no function '" + node.text + "'", "write `" + other->second + "`");
@@ -1386,6 +1386,7 @@ class TableChecker {
 
   static const std::map<std::string, Op, std::less<>>& kAggregates() {
     static const std::map<std::string, Op, std::less<>> all{{"count", Op::Count}, {"sum", Op::Sum}, {"mean", Op::Mean}, {"min", Op::Min}, {"max", Op::Max},
+                                                            {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr},
                                                             {"first", Op::First}, {"last", Op::Last}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
     return all;
   }
@@ -1456,7 +1457,7 @@ class TableChecker {
   // One value of many rows: the members of a group, or rows of this table.
   QUIXOTE_OWN_FRAME ValuePtr Aggregate(const Node& node, Op op) {
     const auto& name = node.text;
-    const bool pair = op == Op::ArgMin || op == Op::ArgMax;
+    const bool pair = Pair(node, op);
     if (!node.along && scope_ == Scope::Line) {
       const auto itself = node.parts.size() == 1 ? Many(*node.parts[0]) : node.over && op == Op::Count && node.parts.empty() ? Many(*node.over) : std::nullopt;
       if (itself && op != Op::Count) Refuse(node.place, "`" + name + "` takes values", "name a column of the rows, such as `" + name + "(" + (node.parts[0]->kind == Node::Kind::Name ? node.parts[0]->text : "rows") + "." + Seen(*itself).columns.front().name + ")`");
@@ -1476,7 +1477,7 @@ class TableChecker {
       if (rows && rows->kind == Node::Kind::Between) rows = rows->parts[0].get();
       if (rows && rows->kind == Node::Kind::Name && places_.contains(rows->text)) ManyRows(*rows, name);
       if ((op == Op::Min || op == Op::Max) && node.parts.size() > 1) Refuse(node.place, "`" + name + "` is for many rows", std::string("write `") + (op == Op::Min ? "least" : "greatest") + "(a, b)` for values of one row");
-      const std::string x = pair ? "price, size" : "price";
+      const std::string x = pair ? (op == Op::Quantile ? "price, 0.9" : "price, size") : "price";
       Refuse(node.place, "`" + name + "` needs many rows", "write for example `" + name + "(last 20 rows of " + x + ")` or `" + name + "(history of " + x + ")`; a table of groups has the rows of each group");
     }
     Window window;
@@ -1498,10 +1499,25 @@ class TableChecker {
     return Aggregated(node, op, window, 0, some, true);
   }
 
+  // Whether an aggregate takes two arguments. A median is a quantile that has its share by itself.
+  static bool Pair(const Node& node, Op op) { return op == Op::ArgMin || op == Op::ArgMax || op == Op::Corr || node.text == "quantile"; }
+
   static void NeedArguments(const Node& node, Op op) {
-    const bool pair = op == Op::ArgMin || op == Op::ArgMax;
-    if (node.parts.size() > (pair ? 2 : 1) || (node.parts.size() < (pair ? 2 : 1) && op != Op::Count))
-      Refuse(node.place, "`" + node.text + "` takes " + (pair ? "two values" : "one value"), pair ? "`" + node.text + "(price, size)` is the price where the size is " + (op == Op::ArgMin ? "smallest" : "largest") : "");
+    const bool pair = Pair(node, op);
+    if (node.parts.size() <= (pair ? 2 : 1) && (node.parts.size() == (pair ? 2 : 1) || op == Op::Count)) return;
+    if (op == Op::Quantile && pair) Refuse(node.place, "`quantile` takes a value and a number from 0 to 1", "write for example `quantile(price, 0.9)`, which 90% of the prices are below");
+    if (op == Op::Corr) Refuse(node.place, "`corr` takes two values", "write for example `corr(price, size)`");
+    Refuse(node.place, "`" + node.text + "` takes " + (pair ? "two values" : "one value"), pair ? "`" + node.text + "(price, size)` is the price where the size is " + (op == Op::ArgMin ? "smallest" : "largest") : "");
+  }
+
+  // How many of the values lie below a quantile, as the program writes it.
+  std::string Share(const Node& node) {
+    const auto value = Bind(node);
+    if ((value->op != Op::Literal && value->op != Op::Given) || !Number(value->type.kind))
+      Refuse(node.place, "the second value of `quantile` is a number that is the same for all rows", "write it out, or use a `let` or a parameter of the program");
+    if (const auto share = NearestFloat(value->text); !(share >= 0 && share <= 1))
+      Refuse(node.place, "the second value of `quantile` is a number from 0 to 1", "write for example `quantile(price, 0.9)`, which 90% of the prices are below");
+    return value->text;
   }
 
   // The same over rows of another table. The current row stays as it is.
@@ -1526,24 +1542,30 @@ class TableChecker {
     auto condition = node.condition ? Condition(*node.condition, asked) : nullptr;
     const Knowing knowing(known_, asked.yes);
     std::vector<ValuePtr> parts;
+    const bool quantile = op == Op::Quantile, of_floats = quantile || op == Op::Std || op == Op::Corr;
     if (values)
-      for (const auto& part : node.parts) parts.push_back(Finished(Bind(*part), part->place));
+      for (const auto& part : node.parts)
+        if (!quantile || parts.empty()) parts.push_back(Finished(Bind(*part), part->place));
+    auto share = !quantile ? "" : node.parts.size() == 1 ? "0.5" : Share(*node.parts[1]);
     Type type{Kind::Int};
     if (op != Op::Count) {
       const auto of = parts[0]->type;
-      const auto place = node.parts[0]->place;
-      if (op == Op::Mean && of.kind == Kind::Duration) NotYet(node.place, "a mean of lengths of time", "a mean of numbers is there: `mean(gap / 1 s)`");
-      if ((op == Op::Sum || op == Op::Mean) && !Number(of.kind) && of.kind != Kind::Duration)
-        Refuse(place, "`" + name + "` is for numbers, and this is " + Name(of.kind), of.kind == Kind::Bool ? "`count(where …)` counts the rows for which it is true" : "");
-      type = op == Op::Mean ? Type{Kind::Float} : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
+      for (std::size_t i = 0; i < (of_floats ? parts.size() : op == Op::Sum || op == Op::Mean ? 1 : 0); ++i) {
+        const auto kind = parts[i]->type.kind;
+        if (op != Op::Sum && kind == Kind::Duration) NotYet(node.place, "`" + name + "` of lengths of time", "it takes numbers, such as `gap / 1 s`");
+        if (!Number(kind) && kind != Kind::Duration)
+          Refuse(node.parts[i]->place, "`" + name + "` is for numbers, and this is " + Name(kind), kind == Kind::Bool ? "`count(where …)` counts the rows for which it is true" : "");
+        if (of_floats) parts[i] = ToFloat(std::move(parts[i]), node.parts[i]->place);
+      }
+      type = op == Op::Mean || of_floats ? Type{Kind::Float} : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
     }
     // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
-    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional;
+    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional || op == Op::Std || op == Op::Corr;
     std::ranges::move(peers, std::back_inserter(parts));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));
-    return Make({.op = op, .type = type, .step = step, .parts = std::move(parts), .window = window, .filtered = filtered, .place = node.place});
+    return Make({.op = op, .type = type, .step = step, .text = std::move(share), .parts = std::move(parts), .window = window, .filtered = filtered, .place = node.place});
   }
 
   const Table& table_;

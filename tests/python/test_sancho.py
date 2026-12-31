@@ -95,8 +95,8 @@ def test_the_result_is_a_query_like_any_other(session):
 def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
     with pytest.raises(ValueError, match="line 2, column 7: there is no table 'trades'"):
         session.sancho(PROGRAM)
-    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `median`"):
-        session.sancho(PROGRAM.replace("count()", "median(above)"), tables={"trades": TRADES, "quotes": QUOTES})
+    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `rank`"):
+        session.sancho(PROGRAM.replace("count()", "rank(above)"), tables={"trades": TRADES, "quotes": QUOTES})
     with pytest.raises(TypeError, match="which is no float"):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
     with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
@@ -189,8 +189,8 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     ahead = "input t\n  series sym : text\n  time ts : instant\n  x : float\n  define y = last(t of sym through ts + 1 h).x\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(ahead)
     assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
-    mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
-    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
+    mistake, = session.check_sancho(PROGRAM.replace("count()", "rank(above)"), tables=tables)
+    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `rank` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})
     assert mistake["kind"] == "type" and PROGRAM.splitlines()[mistake["line"] - 1][mistake["column"] - 1:mistake["end_column"] - 1] == "price"
     assert session.check_sancho(GIVEN.format("int"), params={"value": 2}, tables={"t": pa.table({"x": [1]})}) == []
