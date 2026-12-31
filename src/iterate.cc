@@ -80,7 +80,18 @@ InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
     if (context < round_->invocations.size()) {
       auto& invoke = round_->invocations[context];
       if (!invoke) invoke = round_->pipeline.invoke;
-      result = invoke(query, context);
+      {
+        // Nobody but the contexts of the round can wait for what happens in it, except for memory that it gives back. So if less
+        // than half of that is free, all others wake as well. The parts that the round asks for are news for all, see below.
+        const auto contexts = round_->invocations.size();
+        const auto few = [&] {
+          const auto& memory = query.budget()->state();
+          return contexts < contexts_ && !HaveSeats() && memory->Available() >= memory->limit / 2;
+        };
+        std::optional<QueryState::Team> team;
+        if (few()) team.emplace(query, contexts);
+        result = invoke(query, context);
+      }
       WakeForParts(query);
     }
     // A pipeline that collects ends with a table.

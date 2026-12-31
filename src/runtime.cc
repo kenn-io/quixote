@@ -216,7 +216,8 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
-  bool WakeComes(const QueryState& query, uint64_t generation) const {
+  static uint64_t NewsOf(ExecutionContext& context) noexcept { return std::atomic_ref(context.news).load(std::memory_order_seq_cst); }
+  bool WakeComes(const QueryState& query, uint64_t generation, ExecutionContext& context, uint64_t news) const {
     // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
     // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
     // had stopped looking would then need a new task, for nothing.
@@ -237,7 +238,7 @@ struct RuntimeState : MemoryObserver {
       if (query.IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (owner && owner != self) ||
           query.has_cpu_ready_.load(std::memory_order_acquire) ||
           !cpu->CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) return false;
-      if ((query.wake_state_.load(std::memory_order_acquire) >> 1) != generation) return true;
+      if ((query.wake_state_.load(std::memory_order_acquire) >> 1) != generation || NewsOf(context) != news) return true;
       if (std::chrono::steady_clock::now() >= end) return false;
       std::this_thread::yield();
     }
@@ -396,8 +397,10 @@ struct RuntimeState : MemoryObserver {
           query->metadata_.Resize(sizeof(QueryState) + words * sizeof(query->first_io_word_));
           query->extra_io_ready_.store(true, std::memory_order_release);
         }
-        if (query->serial_start_ && query->context_count_ > 1)
+        if (query->serial_start_ && query->context_count_ > 1) {
+          query->first_parked_ = 1;
           query->wake_state_.fetch_or(1);
+        }
         query->phase_ = QueryState::Phase::Active;
         WaitsNoMore(*query);
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
@@ -422,6 +425,7 @@ struct RuntimeState : MemoryObserver {
     std::size_t context;
     bool cpu_task;
     uint64_t wake_generation;
+    uint64_t news = 0;
     InvokeResult result = InvokeResult::Cancelled;
     std::exception_ptr error;
     // Memory of the application that the step has let go of.
@@ -432,7 +436,7 @@ struct RuntimeState : MemoryObserver {
       if (query->profiler) {
         query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
       }
-      return query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, can_handoff, released, lost);
+      return query->runtime_->Complete(query, context, cpu_task, wake_generation, news, result, error, can_handoff, released, lost);
     }
   };
 
@@ -518,7 +522,9 @@ struct RuntimeState : MemoryObserver {
             slice_began.reset();
             for (unsigned turn = 0;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
+              const auto news = NewsOf(context);
               completion.wake_generation = gen;
+              completion.news = news;
               {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
@@ -529,7 +535,7 @@ struct RuntimeState : MemoryObserver {
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
-                    (query->wake_state_.load(std::memory_order_acquire) >> 1) != gen &&
+                    ((query->wake_state_.load(std::memory_order_acquire) >> 1) != gen || NewsOf(context) != news) &&
                     !query->ShouldYield() &&
                     !query->has_cpu_ready_.load(std::memory_order_acquire) &&
                     turn < 4) {
@@ -538,7 +544,7 @@ struct RuntimeState : MemoryObserver {
                 // The end of its own read is no wake, but Complete() lets it go on at once. And Complete() releases memory of
                 // the application, which can be waited for.
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
-                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen)) continue;
+                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen, context, news)) continue;
                 break;
               }
               if (completion.result != InvokeResult::Ready ||
@@ -730,16 +736,24 @@ struct RuntimeState : MemoryObserver {
     Pump(lock, nullptr);
   }
 
-  void WakeLocked(QueryState& query) noexcept {
+  // Of the first `team` contexts, those that sleep.
+  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
+    std::size_t index = 0, first_parked = SIZE_MAX;
     for (auto& context : *query.contexts_) {
+      const auto place = index++;
       if (context.phase != ExecutionContext::Phase::Waiting) continue;
+      if (place >= team) {
+        first_parked = place;
+        break;
+      }
       context.phase = ExecutionContext::Phase::Ready;
       UpdateReadyCount(query, false, CpuReady(context));
       QUIXOTE_TRACE(if (CpuReady(context))
         task_trace::Record(task_trace::Kind::context_ready, &query, 0, ((&context - query.contexts_->data()) << 1) | 1);)
     }
-    query.wake_state_.fetch_and(~uint64_t{1});
+    query.first_parked_.store(first_parked, std::memory_order_seq_cst);
+    if (first_parked == SIZE_MAX) query.wake_state_.fetch_and(~uint64_t{1});
     RefreshCpu(query);
   }
 
@@ -771,7 +785,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   NextCpuTask Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
-                       uint64_t wake_generation, InvokeResult result, std::exception_ptr error,
+                       uint64_t wake_generation, uint64_t news, InvokeResult result, std::exception_ptr error,
                        bool can_handoff, std::vector<std::shared_ptr<void>>& released, bool lost) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
     NextCpuTask next;
@@ -795,9 +809,13 @@ struct RuntimeState : MemoryObserver {
             // Only mark the parked bit if no wake has arrived since invoke began.
             if (context.io_wake ||
                 (query->wake_state_.load(std::memory_order_acquire) >> 1) != wake_generation ||
-                (query->wake_state_.fetch_or(1) >> 1) != wake_generation)
+                (query->wake_state_.fetch_or(1) >> 1) != wake_generation) {
               context.phase = ExecutionContext::Phase::Ready;
-            else context.phase = ExecutionContext::Phase::Waiting;
+              break;
+            }
+            // First it says that it sleeps, and then it looks for news of its team. WakeTeam does both the other way round.
+            if (index < query->first_parked_.load(std::memory_order_relaxed)) query->first_parked_.store(index, std::memory_order_seq_cst);
+            context.phase = NewsOf(context) != news ? ExecutionContext::Phase::Ready : ExecutionContext::Phase::Waiting;
             break;
           case InvokeResult::Finished:
             context.phase = ExecutionContext::Phase::Finished;
@@ -1245,7 +1263,29 @@ bool QueryState::ShouldYield() const {
   return others && runtime_->SliceIsOver();
 }
 
+static thread_local const QueryState::Team* team_here = nullptr;
+
+QueryState::Team::Team(QueryState& query, std::size_t size) noexcept
+    : query_(&query), size_(size), before_(team_here) {
+  if ((!team_here || team_here->query_ != &query) && size < query.context_count_) team_here = this;
+}
+QueryState::Team::~Team() { team_here = before_; }
+
+void QueryState::WakeTeam(std::size_t size) noexcept {
+  for (std::size_t i = 0; i < size; ++i) std::atomic_ref((*contexts_)[i].news).fetch_add(1, std::memory_order_seq_cst);
+  if (first_parked_.load(std::memory_order_seq_cst) < size) {
+    std::unique_lock lock(runtime_->mutex);
+    runtime_->WakeLocked(*this, size);
+    runtime_->PumpTasksLocked(lock);
+    return;
+  }
+  // As in Wake().
+  const auto active = runtime_->runnable.load(std::memory_order_acquire);
+  if (has_cpu_ready_.load(std::memory_order_acquire) || (active && active != reinterpret_cast<uintptr_t>(this))) runtime_->PumpTasks();
+}
+
 void QueryState::Wake() noexcept {
+  if (team_here && team_here->query_ == this) return WakeTeam(team_here->size_);
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
