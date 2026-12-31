@@ -507,6 +507,21 @@ void TheDiskIsInReachAtAnyLimit(size_t threads, bool source) {
   CHECK(in_memory && on_disk);
 }
 
+// The tables leave an eighth of the memory free, because writing them needs some. So a query that goes to disk never comes near
+// its limit. Without that it would only fail now and then.
+void AnEighthStaysFree() {
+  Rows rows(2, false);
+  rows.session.RegisterQuery("t", rows.session.FromTable(*rows.stored));
+  const auto query = rows.session.Sql("SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u ORDER BY n DESC, u LIMIT 3");
+  for (const uint64_t limit : {uint64_t{8} << 20, (uint64_t{32} << 20) / 3})
+    for (int run = 0; run < 6; ++run) {
+      const auto before = rows.runtime->stats().total_spilled_bytes;
+      const auto peak = query.Collect({.memory_limit = limit, .max_contexts = 2, .profile = true}).profile()->peak_working_bytes;
+      CHECK(rows.runtime->stats().total_spilled_bytes > before);
+      if (peak > limit / 16 * 15) throw std::runtime_error("a grouping on disk took " + std::to_string(peak) + " of " + std::to_string(limit) + " bytes");
+    }
+}
+
 void WaitingRowsReachTheDisk() {
   const FewRowsWait wait;
   Rows rows(2, true, 400'000);
@@ -656,6 +671,7 @@ int main() {
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
+    RUN(AnEighthStaysFree());
     RUN(WaitingRowsReachTheDisk());
     RUN(ASortLeavesWaitingRowsAlone());
     RUN(PartsThatGoToDiskAreNotHeld());
