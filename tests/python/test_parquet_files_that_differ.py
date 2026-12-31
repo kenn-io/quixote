@@ -200,6 +200,27 @@ def test_names_that_differ_in_letter_case(session, tmp_path):
     assert rows(session.scan_parquet(apart, union_by_name=True)).to_pylist() == [{"Ab": 1, "aB": 10}, {"Ab": 2, "aB": None}]
 
 
+@pytest.mark.parametrize("kinds", [(pa.float32(), pa.float32(), pa.int64(), pa.float32()), (pa.float32(), pa.float32(), pa.float32(), pa.float64()),
+                                   (pa.int64(), pa.int16(), pa.float32(), pa.float64()), (pa.int16(), pa.int64(), pa.int64(), pa.int16())], ids=["narrow", "alike", "mixed", "whole"])
+def test_every_pair_of_files_with_such_names(session, tmp_path, kinds):
+    """If a file has both names, each is a column of its own, and it is NULL where a file has only the other one. Else both are one."""
+    sets = [(), ("a",), ("A",), ("a", "A"), ("A", "a")]
+    for number, names in enumerate(itertools.product(sets, sets)):
+        cells = [{name: 10 * (file + 1) + place for place, name in enumerate(own)} for file, own in enumerate(names)]
+        types = [dict(zip(("a", "A"), pair)) for pair in (kinds[:2], kinds[2:])]
+        paths = write(tmp_path, **{f"{number}_{file}": {"k": [file], **{name: pa.array([value], types[file][name]) for name, value in own.items()}} for file, own in enumerate(cells)})
+        apart = any(len(own) == 2 for own in names)
+        found = dict.fromkeys(names[0] + names[1]) if apart else dict.fromkeys((names[0] or names[1])[:1])
+        expected = {name: [own.get(name) if apart else next(iter(own.values()), None) for own in cells] for name in found}
+        every = rows(session.scan_parquet(paths, union_by_name=True).sort("k"))
+        assert every.to_pydict() == {"k": [0, 1], **expected}, names
+        for name, values in expected.items():
+            assert rows(session.scan_parquet(paths, columns=["k", name], union_by_name=True).sort("k")).to_pydict() == {"k": [0, 1], name: values}, (names, name)
+            if not apart:
+                sql = f"SELECT {name.swapcase()} AS v FROM {read(paths, union_by_name='true')} ORDER BY k"
+                assert rows(session.sql(sql))["v"].to_pylist() == values, (names, name)
+
+
 @pytest.mark.parametrize("form", ["dictionary", "plain", "delta"])
 def test_a_number_never_changes(session, tmp_path, form):
     """2^53 + 1 is no DOUBLE. DuckDB and ClickHouse return 2^53."""
