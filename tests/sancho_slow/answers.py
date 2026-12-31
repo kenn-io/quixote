@@ -20,8 +20,11 @@ STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64(), 
 
 def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
     """The rows of the last table of a program, or `ProgramFails`."""
+    # Two files can each have an input of one name, with the columns that they need. Here each is a table of its own.
+    named = {f"{printed['name']} {at}": printed["name"] for at, printed in enumerate(core)}
+    core = [{**printed, "name": name} for name, printed in zip(named, core)]
     tables = read(core)
-    inputs = {table.name: data[table.name] for table in tables if table.kind == "input"}
+    inputs = {table.name: data[named[table.name]] for table in tables if table.kind == "input"}
     for printed in core:
         if printed["name"] in inputs:
             must_fit(printed, inputs[printed["name"]])
