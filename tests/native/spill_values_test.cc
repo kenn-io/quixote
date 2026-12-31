@@ -201,6 +201,19 @@ void DividesPartitionsInFewWrites() {
     if (!bytes || bytes > step.most) throw std::runtime_error(step.sql + ": " + std::to_string(bytes) + " bytes went to disk");
   }
 }
+
+// A sort that merges its runs once reads what it has written, and no byte twice. The reader fetches some KiB ahead for the short
+// fields between two columns. They must not come from the disk again with the next column, and none may go to waste at the end.
+void BlocksAreReadOnce() {
+  const Directory directory;
+  const Session session(MakeTestRuntime({1, 1, 64 << 20, directory.path}), 8 << 20);
+  const auto result = session.Sql("SELECT sum(b) AS b, sum(c) AS c FROM (SELECT b, c, row_number() OVER (ORDER BY a) AS n FROM (SELECT range * 7919 % 200003 AS a,"
+                                  " range AS b, range * 3 AS c FROM range(200000)) AS t) AS s WHERE n % 2 = 0").Collect({.profile = true});
+  uint64_t written = 0, read = 0;
+  for (const auto& step : result.profile()->operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
+  CHECK(written >= 200'000 * 24 && written < 200'000 * 25);  // Each row once.
+  CHECK(read >= written && read < written / 50 * 51);
+}
 }  // namespace
 
 int main() {
@@ -209,6 +222,7 @@ int main() {
     EveryBatchComesBack(rows);
     EveryStepGetsItsRowsBack(rows);
     DividesPartitionsInFewWrites();
+    BlocksAreReadOnce();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
