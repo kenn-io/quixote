@@ -1378,6 +1378,8 @@ Function ParseFunction(Parser& in, const std::string& name, Place place, Declare
 
 // Behind the name of a table with parameters, up to the colon. As long as its text is read, the parameters count as tables.
 Pattern ParsePattern(Parser& in, const std::string& name, Place place, Declared& declared) {
+  // It is used like a function, so `count(…)` could mean either.
+  if (OfTheLanguage(name)) Refuse(place, "the language has a function `" + name + "`", "choose another name");
   const std::string example = "write for example `table bars(T, width): each group of T by sym, start = floor(ts, width)`";
   detail::ChargePlanWork(declared.tables.size() + declared.constants.size());
   Pattern out{.name = name, .place = place, .tables = declared.tables, .constants = declared.constants};

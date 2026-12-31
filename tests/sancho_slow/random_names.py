@@ -17,7 +17,8 @@ import itertools
 import json
 from types import SimpleNamespace
 
-POOL = ["price", "size", "fee", "near", "top", "note", "low", "bid", "q", "id", "total"]
+POOL = ["price", "size", "fee", "near", "top", "note", "low", "bid", "q", "id", "total", "count", "last"]
+FUNCTIONS = ["count", "last"]  # Those of the language. What is used like a function cannot have their names.
 KINDS = {  # Everything that has a name, and what else can have the same one.
     "value": "a `let` in the first column. It is apart from tables and functions",
     "function": "with parameters of its own", "parameter of a function": "",
@@ -66,7 +67,8 @@ def give_names(random, things, alone):
     for thing in things:
         thing.name = ""
     for thing in random.sample(things, len(things)):
-        free = [name for name in POOL if all(other.name != name for other in thing.apart)]
+        called = thing.kind in ("function", "measure", "pattern") or thing.kind.endswith("parameter")
+        free = [name for name in POOL if all(other.name != name for other in thing.apart) and not (called and name in FUNCTIONS)]
         thing.name = random.choice(free) if free and random.randrange(100) >= alone else thing.only
 
 
@@ -225,13 +227,18 @@ class Reader:
                 return thing.name
         if otherwise is None:
             raise Clash
-        return otherwise
+        return otherwise()
+
+    def of_its_table(self, thing):
+        """`T.price`, unless a row of a condition around it has the name of the table."""
+        if self.meaning(self.table_name, True) not in (self, *self.parameters):  # In the text of the pattern this name is a parameter.
+            raise Clash
+        return f"{self.table_name}.{thing.name}"
 
     def of_table(self, thing, whole, condition):
         # `volume(where price > 1)` can only be a measure. A function with this name would be called without the word.
-        plain = f"{self.table_name}.{thing.name}"
         taken = any(parameter.name == thing.name for parameter in self.parameters)
-        name = plain if whole or condition and taken else thing.name if condition else self.means(thing, False, plain)
+        name = self.of_its_table(thing) if whole or condition and taken else thing.name if condition else self.means(thing, False, lambda: self.of_its_table(thing))
         return f"{name}(where {condition.write(self)})" if condition else name
 
     def own(self, thing):
@@ -254,7 +261,7 @@ class Reader:
         return thing.name  # In front of `of` or `as` nothing else can stand.
 
     def front(self, thing):
-        return self.means(thing, True, f"{self.table_name}.{thing.name}" if thing.kind == "row" else None)
+        return self.means(thing, True, (lambda: self.of_its_table(thing)) if thing.kind == "row" else None)
 
     def call(self, function, arguments):
         return f"{function.name}({', '.join(arguments)})"
@@ -396,13 +403,14 @@ def a_program(random):
         there = [thing for thing in (*columns, *shared) if thing.kind in kinds]
         return [lambda: Of(pick(there), chance() < whole)] if there else []
 
-    def count(reads, tables, now, its_columns=None):
+    def count(reads, tables, now, its_columns=None, given=False):
         """`count(quotes as q through ts where q.bid > price)`: what stands in the condition can be about both rows."""
         def made():
             table, alias = pick(tables), new("alias")
             row = [lambda: ColumnOf(alias, pick(its_columns or look_columns))]
             condition = Joined("({} " + pick(["<", ">", ">="]) + " {})", row[0](), make.expression([*simple(reads), *row], 1))
-            aliases.append(alias)
+            if not given:  # What is given can have any name for a row, whatever the text calls so.
+                aliases.append(alias)
             return Rows(table, None, now, pick(["through", "before"]), alias, condition)
         return [made]
 
@@ -506,8 +514,12 @@ def a_program(random):
     # What the uses give. A default is about the given table, too.
     of_argument = [*of_source(["column", "definition"]), *value_of(early), *one_row_of(only)]
 
-    def argument_for(value):
-        return make.expression(simple(of_argument) if value.simple else of_argument, 1)
+    def argument_for(value, table=None):
+        """Of a use for this table, or a default. The functions of the language have to work below the text, too."""
+        if value.simple:
+            return make.expression(simple(of_argument), 1)
+        looks = [*last([look], series, now), *count(of_argument, [look], now, given=table is not None)] if (table.timed if table else timed) else []
+        return make.expression([*of_argument, *looks], 1)
     default = {}
     if values and not width and chance() < 0.5:
         default[values[-1]] = argument_for(values[-1])
@@ -529,7 +541,7 @@ def a_program(random):
                 arguments[value] = Joined("({} otherwise 0)", arguments[value])
                 arguments[value].ahead = True
             else:
-                arguments[value] = argument_for(value)
+                arguments[value] = argument_for(value, table)
         uses.append(new("made", of=table, arguments=arguments, width=pick(["2", "3"])))
 
     # Which lines use later data, for each use. The text has a mark where one of them does.

@@ -349,6 +349,52 @@ line 15, column 7: 'bars' is a value above and also a column of 'trades'
     in `p`, used in line 18, column 16
     write `T.bars` for the column, or choose another name for the value
 
+# What is used like a function cannot be called like one of the language. An ordinary table can.
+program error Invalid
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table count(T): each row of T
+  keep all
+
+table result = count(trades)
+----
+line 12, column 7: the language has a function `count`
+    choose another name
+
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table count: one group of trades
+  last = count()
+
+table p(T): each row of T
+  y = count.last + count(rates as last where last.price > T.price)
+
+table result = p(trades)
+----
+k int64  y int64
+1        4
+2        4
+3        3
+
 # The name of a table in front of a dot is that table. So nothing else in it can be read by that name.
 program error Invalid
 input rates
