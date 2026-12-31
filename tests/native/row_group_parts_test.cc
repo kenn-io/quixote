@@ -38,8 +38,9 @@ enum class Other {
   HoldsThread,  // It keeps one thread, and nothing of it waits.
 };
 
-// Reads the file in order with contexts that may each read `ahead` bytes ahead.
-Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other kind, size_t contexts, uint32_t range_rows = 10) {
+// Reads the file in order with contexts that may each read `ahead` bytes ahead, all of it or batch by batch.
+Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other kind, size_t contexts, uint32_t range_rows = 10,
+             bool stream = false) {
   ReadAheadSettings().ahead_bytes = ahead;
   std::atomic<bool> started{false}, done{false};  // Outlive the session, which waits for the other query.
   auto runtime = MakeTestRuntime({threads, 1, 2 * kLimit});
@@ -64,11 +65,22 @@ Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other ki
   }
   const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path),
       RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, range_rows);
-  const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Collect({.max_contexts = contexts, .profile = true});
+  const auto query = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  const ExecutionOptions options{.max_contexts = contexts, .profile = true};
+  std::vector<Cell> values;
+  std::optional<QueryProfile> profile;
+  if (stream) {
+    auto batches = query.Stream(options);
+    while (const auto batch = batches.Next()) std::ranges::copy(Values(Table::FromBatches(batches.schema(), {*batch})), std::back_inserter(values));
+    profile = batches.profile();
+  } else {
+    const auto result = query.Collect(options);
+    values = Values(result);
+    profile = *result.profile();
+  }
   release.reset();
   if (other) other->Wait();
-  const auto profile = result.profile();
-  return {Values(result), std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name)};
+  return {std::move(values), std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name)};
 }
 
 // One query asks the scan for ranges, and where the next one would begin. All of it runs on one thread, so the
@@ -141,7 +153,7 @@ class CountedFile final : public parquet_scan::File {
 
 // One context reads all parts of all row groups. It knows the pages of a row group after its first part, and
 // small pages that follow each other come in one read.
-void PartsShareReads(const std::string& path) {
+void PartsShareReads(const std::string& path, int64_t groups) {
   auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
   Session session(runtime, kLimit);
   const auto file = std::make_shared<CountedFile>(parquet_scan::OpenFile(path));
@@ -164,7 +176,7 @@ void PartsShareReads(const std::string& path) {
   }, kLimit / 2, {}, 1);
   query->Wait();
   CHECK(rows == kGroups * kGroupRows && parts == 5 * kGroups);
-  CHECK(file->index_reads == kGroups);
+  CHECK(file->index_reads == groups);
   CHECK(file->page_reads == 5 * kGroups);
 }
 
@@ -295,7 +307,14 @@ int main() {
     CHECK(read == (file == one_group_of_two ? first_two : file == one_group_of_ten ? first_ten : values));
     CHECK(found == parts);
   }
-  PartsShareReads(path);
+  // A context can keep all that it has of a table until its turn comes. In a stream it can only keep `ahead` bytes, so there the
+  // parts are not larger than that. But there are always enough for all contexts.
+  for (const auto& [stream, ahead, parts] : {std::tuple{false, kGroupBytes, 4}, {true, kGroupBytes, 6}, {true, kGroupBytes / 5, 30}, {true, kGroups * kGroupBytes, 4}}) {
+    const auto [read, found] = Read(one_group, ahead, 1, Other::None, 4, 10, stream);
+    CHECK(read == values && found == parts);
+  }
+  PartsShareReads(path, kGroups);
+  PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);
   EachRangeAsksAnew(path);
   NobodyTakesRowsBehindALimit(path);

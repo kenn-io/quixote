@@ -972,6 +972,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool host = input_->scan->ReadsHostFiles();
       // The application would have to read the dictionaries again for each part.
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      parts.keeps_rows = collect_;
       parts.end_row = RowsEnd();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
