@@ -734,6 +734,7 @@ class LookFinder {
     CheckStack();
     bool limited = false;  // Whether a LIMIT above ends the grouping as soon as it has a few groups.
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
       if (stage->look && !limited && seen_.insert(stage->look.get()).second && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty())
         looks.push_back({stage->look, CostsOfTwoSteps(*stage), stage->many_groups});

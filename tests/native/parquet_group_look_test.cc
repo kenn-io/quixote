@@ -180,6 +180,11 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
     CHECK(near(guess(table, "mostly").groups, kRows / 10, 1.5));
     CHECK(guess(table, "each", "WHERE r % 2 = 5").rows == 0);
   }
+  // Seven of eight rows are hidden: positions go on to the end of the file, far beyond the number of rows that are left.
+  std::vector<RowRange> hidden;
+  for (uint64_t row = 0; row < kRows; row += 8) hidden.push_back({row + 1, row + 8});
+  session.RegisterQuery("seen", ScanParquet(session, std::vector<ParquetFile>{{.path = folder.File("rows"), .hidden = hidden}}));
+  CHECK(near(guess("seen", "each").rows, kRows / 8, 1.01));
 }
 
 // From more than enough down to where nothing works.
@@ -242,7 +247,107 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
   if (all != 5 || some != 4) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(some) + " groupings");
 }
 
-// A look can end at any time, and with any error, like the query.
+// A filter can keep other rows than those that the look sees. Then it says that they are few, and the limit must not rely on that.
+void RowsThatNobodySawNeedMemory() {
+  const Looks looks(true);
+  const auto groupings = [&](uint64_t limit) {
+    Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
+    session.RegisterTable("t", session.Sql("SELECT range AS r, range * range % 1009 AS x FROM range(100000)").Collect());
+    // It looks at 4,096 rows from each multiple of 13,700 on, and finds 300 rows. In all there are 61,907.
+    return Groupings(*session.Sql("SELECT rpad(r::VARCHAR, 400, '.') AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t "
+                                  "WHERE r < 300 OR (r % 13700 BETWEEN 4200 AND 13000 AND r < 95900) GROUP BY 1").Collect({.profile = true}).profile());
+  };
+  // The tables need 134 MB, and 100,000 rows 56 MB more. Half of the limit has to be enough.
+  const auto all = groupings(480 << 20), none = groupings(320 << 20);
+  if (all != 2 || none != 1) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(none) + " groupings");
+}
+
+// Counts the reads, and fails at one that the test chooses.
+struct WatchedFile final : parquet_scan::File {
+  explicit WatchedFile(const std::string& path) : file(parquet_scan::OpenFile(path)) {}
+  int64_t size() const override { return file->size(); }
+  bool CanReadAvailable() const noexcept override { return false; }
+  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> out) const override {
+    if (reads++ == fails_at) throw EngineError(ErrorCode::IO, "the read fails");
+    file->Read(offset, out);
+  }
+  const std::shared_ptr<parquet_scan::File> file;
+  mutable std::atomic<int> reads{0};
+  int fails_at = -1;
+};
+std::shared_ptr<WatchedFile> Register(Session& session, const std::string& path) {
+  const auto file = std::make_shared<WatchedFile>(path);
+  session.RegisterQuery("rows", QueryAccess::Make(session, std::make_shared<Input>(parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session))))));
+  file->reads = 0;
+  return file;
+}
+
+// A look reads rows that the query may never get to, and some that are deleted. If it fails, the query goes on without its answer.
+void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
+  const Looks looks(true);
+  const std::string grouping = "SELECT {} AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
+  // The first reads are those of the look, and then come those of the query.
+  int forgiven = 0, failed = 0;
+  for (int fails_at = 0;; ++fails_at) {
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
+    order->Seed(fails_at);
+    bool ends = false, ok = true;
+    {
+      Session session(runtime, 64 << 20);
+      const auto file = Register(session, folder.File("rows"));
+      file->fails_at = fails_at;
+      auto stream = session.Sql(With(grouping, "upper(each)") + " HAVING count(*) = 1").Stream();
+      try { CHECK(order->TakeAll(stream) == kRows); } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::IO);
+        ok = false;
+      }
+      order->RunAll();
+      ends = file->reads <= fails_at;
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    if (ends) break;
+    CHECK(!ok || !failed);
+    ++(ok ? forgiven : failed);
+  }
+  if (forgiven < 8 || failed < 8) throw std::runtime_error(std::to_string(forgiven) + " reads of the look, and " + std::to_string(failed) + " others");
+
+  // Some keys are no numbers.
+  Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 256 << 20);
+  tables.Register(session, folder);
+  WriteParquet(session.Sql("SELECT CASE WHEN r % 100 = 7 THEN 'none' ELSE each END AS t, x FROM rows"), folder.File("texts"), {.row_group_rows = 3000, .page_rows = 1000});
+  std::vector<RowRange> hidden;
+  for (uint64_t row = 7; row < kRows; row += 100) hidden.push_back({row, row + 1});
+  session.RegisterQuery("deleted", ScanParquet(session, std::vector<ParquetFile>{{.path = folder.File("texts"), .hidden = hidden}}));
+  RegisterParquet(session, "texts", folder.File("texts"));
+  const std::string numbers = "SELECT CAST(substr(t, 6) AS INTEGER) AS k, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY 1";
+  const auto rows = [&](const std::string& sql) { return session.Sql(sql).Collect().num_rows(); };
+  Fails(ErrorCode::Invalid, [&] { rows(With(numbers, "texts")); });
+  CHECK(rows(With(numbers, "deleted")) == kRows - kRows / 100);
+  CHECK(rows("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + With(numbers, "texts") + ") LIMIT 1") == 1);
+}
+
+// Programs ask with LIMIT 0 which columns a query has.
+void NobodyLooksForNoRows(const Folder& folder) {
+  const Looks looks(true);
+  Session session(MakeTestRuntime({3, 1, uint64_t{1} << 30}), 256 << 20);
+  const auto file = Register(session, folder.File("rows"));
+  // A result that is taken as a whole shares the groups that are read twice, and a stream does not.
+  const auto reads = [&](const std::string& sql) {
+    file->reads = 0;
+    session.Sql(sql).Collect();
+    auto stream = session.Sql(sql).Stream();
+    while (stream.Next()) {}
+    return file->reads.load();
+  };
+  const std::string grouping = "SELECT upper(each) AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1", sorted = "SELECT * FROM (" + grouping + ") ORDER BY k";
+  const std::string twice = "WITH g AS (" + grouping + ") SELECT a.k, a.xs, b.n FROM g AS a JOIN g AS b ON a.k = b.k";
+  CHECK(reads(grouping) > 0 && reads(sorted) > 0 && reads(twice) > 0);
+  CHECK(reads(grouping + " LIMIT 0") == 0 && reads(sorted + " LIMIT 0") == 0 && reads(twice + " LIMIT 0") == 0);
+  CHECK(reads("SELECT 'one' AS k, 2 AS xs, 3 AS n UNION ALL SELECT * FROM (" + sorted + " LIMIT 0)") == 0);
+}
+
+// A look can end at any time, like the query. The error is the one that the query would have.
 void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
   const std::string sql = "SELECT word || three AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
@@ -393,6 +498,9 @@ int main() {
     RUN(TheGuessIsNear(folder, tables));
     RUN(NoQueryFailsBecauseOfTwoSteps(folder, tables));
     RUN(GroupingsShareTheLimit(folder, tables));
+    RUN(RowsThatNobodySawNeedMemory());
+    RUN(NoQueryFailsBecauseOfALook(folder, tables));
+    RUN(NobodyLooksForNoRows(folder));
     RUN(ItEndsLikeAQuery(folder, tables));
     RUN(SourcesHearOfACancel(folder, tables));
     RUN(PlansRunManyTimes(folder, tables));

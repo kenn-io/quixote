@@ -60,7 +60,7 @@ std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<boo
     auto positions = std::make_shared<std::pmr::vector<uint64_t>>();
     uint64_t next = 0;
     for (const auto begin : begins) {
-      const auto end = std::min(RowsOf(input), begin + rows);
+      const auto end = std::min(look.end, begin + rows);
       for (next = std::max(next, begin); next < end; ++next) positions->push_back(next);
     }
     return std::make_shared<Input>(input.scan->FetchPositions(std::move(positions)));
@@ -149,6 +149,7 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   if (count < least || HasFewValues(*rows, keys)) return {};
   auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
   look->all_rows = count;
+  look->end = reads.end;
   ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
   look->filtered = filtered;
@@ -246,16 +247,27 @@ class Looks {
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Between(query);
-    if (std::exchange(gate_.Held(context), false) && gate_.Leave()) return Between(query);
+    if (std::exchange(gate_.Held(context), false)) {
+      if (failed_.load(std::memory_order_acquire)) gate_.Close();
+      if (gate_.Leave()) return Between(query);
+    }
     if (context >= looking_.size() || !gate_.Enter()) return InvokeResult::Waiting;
-    auto& invoke = looking_[context];
-    if (!invoke) invoke = look_.invoke;
-    const auto result = invoke(query, context);
+    auto result = InvokeResult::Ready;
+    try {
+      auto& invoke = looking_[context];
+      if (!invoke) invoke = look_.invoke;
+      result = invoke(query, context);
+    } catch (...) {
+      if (query.IsTerminal()) throw;
+      failed_.store(true, std::memory_order_release);
+    }
     if (look_output_->sink_wake.exchange(false)) {
       std::lock_guard lock(look_output_->mutex);
       if (look_output_->table) gate_.Close();
     }
-    if (query.HasOutstandingIO(context)) {
+    const bool reads = query.HasOutstandingIO(context);
+    if (failed_.load(std::memory_order_acquire)) gate_.Close();  // Also if the read has just ended.
+    if (reads) {
       gate_.Held(context) = true;
       return InvokeResult::Waiting;
     }
@@ -278,30 +290,47 @@ class Looks {
   InvokeResult Between(QueryState& query) {
     if (look_output_) {
       const auto& at = looks_[next_];
-      const auto& table = *look_output_->table;
-      if (!std::exchange(counts_, false)) two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, table)));
+      const bool counts = std::exchange(counts_, false);
+      if (failed_.exchange(false)) two_steps_.emplace(at.look.get(), at.many);
+      else if (const auto& table = *look_output_->table; !counts) two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, table)));
       else if (IsSmall(CountedRows(*at.look, table))) two_steps_.emplace(at.look.get(), at.many);
       else counted_ = true;
       if (!counted_) ++next_;
-      std::ranges::fill(looking_, Invocation());
-      SetPipeline(look_, {});
-      look_output_.reset();
+      EndLook();
     }
-    if (next_ < looks_.size()) {
-      look_output_ = std::make_shared<OutputState>();
-      look_output_->internal_sink = true;
-      const auto& look = *looks_[next_].look;
-      counts_ = !std::exchange(counted_, false) && look.filtered;
-      SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
+    for (; next_ < looks_.size(); ++next_) {
+      try {
+        PrepareLook(*looks_[next_].look);
+      } catch (...) {
+        if (query.IsTerminal()) throw;
+        two_steps_.emplace(looks_[next_].look.get(), looks_[next_].many);
+        EndLook();
+        continue;
+      }
+      query.ForgiveReads(&failed_);
       gate_.Open();
-    } else {
-      SetPipeline(pipeline_, prepare_({spill_, std::make_shared<const std::unordered_map<const GroupLook*, bool>>(std::move(two_steps_))}));
-      prepare_ = {};
-      if (output_->op && output_->op_above) output_->op->Parent(output_->op_above);
-      prepared_.store(true, std::memory_order_release);
+      query.Wake();
+      return InvokeResult::Ready;
     }
+    query.ForgiveReads(nullptr);
+    SetPipeline(pipeline_, prepare_({spill_, std::make_shared<const std::unordered_map<const GroupLook*, bool>>(std::move(two_steps_))}));
+    prepare_ = {};
+    if (output_->op && output_->op_above) output_->op->Parent(output_->op_above);
+    prepared_.store(true, std::memory_order_release);
     query.Wake();
     return InvokeResult::Ready;
+  }
+
+  void PrepareLook(const GroupLook& look) {
+    look_output_ = std::make_shared<OutputState>();
+    look_output_->internal_sink = true;
+    counts_ = !std::exchange(counted_, false) && look.filtered;
+    SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
+  }
+  void EndLook() {
+    std::ranges::fill(looking_, Invocation());
+    SetPipeline(look_, {});
+    look_output_.reset();
   }
 
   void SetPipeline(PreparedPipeline& to, PreparedPipeline pipeline) {
@@ -323,7 +352,8 @@ class Looks {
   // One step has a set of (group, x) for all groups. With many groups each thread has a part of nearly every one, and to put these
   // together takes longer than the first of two steps, which groups by the keys and x. With few groups it is the other way
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
-  // enough even if no two rows are alike, for all groupings of the query together. So no query fails because of two steps.
+  // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
+  // leave: a filter can drop the pieces that the look sees and keep most others. Only the length of the keys is a guess.
   bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
@@ -333,7 +363,7 @@ class Looks {
     if (!spill_) {
       if (alone || !at.costs.row_bytes) return false;
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
-      const auto bytes = kTables + guess.rows * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));
+      const auto bytes = kTables + static_cast<double>(at.look->all_rows) * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }
@@ -349,6 +379,7 @@ class Looks {
   std::unordered_map<const GroupLook*, bool> two_steps_;
   size_t next_ = 0;
   bool counts_ = false, counted_ = false;  // Whether the look that runs only counts, and whether that has come before this one.
+  std::atomic<bool> failed_{false};        // The look that runs.
   std::atomic<bool> begun_{false};
   RoundGate gate_;
   std::shared_ptr<OutputState> look_output_;

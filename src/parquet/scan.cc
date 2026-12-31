@@ -1416,6 +1416,7 @@ class Plan final : public ScanPlan {
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
   CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
     CheapReads out;
+    out.end = AllRows();
     const auto survives = Survivors(predicates);
     for (size_t g = 0; g < metadata.groups.size(); ++g) {
       if (!survives[g]) continue;

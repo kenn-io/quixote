@@ -28,7 +28,7 @@ struct GroupLook {
   // Some of the rows below that: so many from each of these positions, which increase. Their number is even. They stand for as many
   // rows as statistics leave for the filter.
   std::vector<uint64_t> begins;
-  uint64_t piece_rows = 0, all_rows = 0;
+  uint64_t piece_rows = 0, all_rows = 0, end = 0;  // No position reaches `end`. A file can have rows that are hidden, and these count only there.
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
@@ -63,7 +63,9 @@ struct LookAt {
   TwoStepCosts costs;
   bool many;  // BoundPlan::many_groups
 };
-// The query looks before it prepares its pipeline with the answers.
+// The query looks before it prepares its pipeline with the answers. A look can fail where the query does not: it reads rows that the
+// query may never get to, and some that are hidden. Then it has no answer, and nobody hears of the error. If the query meets it as
+// well, it fails by itself.
 PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
                            std::function<PreparedPipeline(const StageChoices&)> prepare);
 }  // namespace quixote::detail

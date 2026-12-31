@@ -343,9 +343,11 @@ starts, compares the number of groups in half of them with that in all, and prep
 pipelines after that (`group_look.h`). If there is a filter, it counts what that leaves
 first, because with few rows neither way takes long. This is not a part of planning. A look takes
 threads and memory, and while the application plans a query, these can belong to another
-one whose rows it has not taken yet. Without a directory for the disk, half of the memory
-limit has to be enough for two steps even if no two rows are alike, because no query may
-fail on account of this choice.
+one whose rows it has not taken yet. No query may fail on account of this choice. A look
+reads rows that the query may never get to, and some that are hidden, so an error in it only
+means that nothing is known. Without a directory for the disk, half of the memory limit has
+to be enough for two steps even if no two rows are alike, and even if the filter keeps all
+rows that the statistics leave.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
