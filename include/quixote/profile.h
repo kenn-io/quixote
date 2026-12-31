@@ -66,6 +66,10 @@ struct QUIXOTE_EXPORT QueryProfile {
   uint64_t total_wall_ns = 0, total_cpu_ns = 0, start_unix_ns = 0;
   uint64_t peak_working_bytes = 0, peak_reserved_bytes = 0, peak_spilled_bytes = 0, total_spilled_bytes = 0;
   uint32_t cpu_threads = 0, io_threads = 0;
+  // How many of `cpu_threads` the query took at most. If it took fewer because it has little to do, this is the CPU time
+  // that was estimated before it ran, else 0.
+  uint32_t query_threads = 0;
+  uint64_t estimated_cpu_ns = 0;
   uint64_t spans_dropped = 0;
   std::vector<OperatorProfile> operators;
   std::vector<TraceSpan> spans;

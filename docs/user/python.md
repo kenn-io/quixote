@@ -137,7 +137,8 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
 - `cpu_threads`: the hardware threads that the process may use, which are two for each core on
-  many machines. With two CPU sockets, fewer are often faster, so try one for each core or less
+  many machines. It is the most that queries can use, and [a query can take
+  fewer](#how-many-threads-a-query-takes)
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
@@ -157,6 +158,19 @@ reports = qe.Session(query_memory_limit=limit)
 
 Four large queries then reserve only a quarter of the memory. A query that needs more than
 its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill_directory`.
+
+### How many threads a query takes
+
+On a machine with many cores, a query often leaves some of them idle. That is no fault. Each
+thread has to be woken and its groups have to be merged at the end, so a query of a tenth of a
+second is slower with 192 threads than with 32. Quixote estimates the work of a query over
+Parquet files or tables before it runs, and takes the number of threads that should be fastest:
+at least 16, more the more work there is, and the second thread of a core only for much work.
+It takes all threads if it cannot know the work, for a stream for example, and to write a file.
+
+The [profile](profiling.md) has the number as `query_threads`, and as `estimated_cpu_ns` the estimate
+behind it, which is 0 if the query took all. To set the number yourself, pass `max_contexts` to
+`collect()`: it counts exactly.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.

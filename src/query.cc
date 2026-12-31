@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
+#include "query_work.h"
+#include "host_defaults.h"
 #include "composed_reductions.h"
 #include "iterate.h"
 #include "kernels_ext.h"
@@ -45,9 +47,9 @@ struct StreamData {
   uint64_t handed_over = 0;
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<ProfileCompletion> completion;
-  void StartProfile(const SessionBinding& binding) {
+  void StartProfile(const SessionBinding& binding, std::size_t threads, std::optional<double> seconds) {
     profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), RuntimeAccess::CpuCapacity(binding),
-                                               RuntimeAccess::IoCapacity(binding));
+                                               RuntimeAccess::IoCapacity(binding), threads, seconds);
     completion = std::make_shared<ProfileCompletion>();
     output->profiler = profiler.get();
   }
@@ -390,17 +392,29 @@ std::atomic<uint64_t>& HeapsBytes() {
 
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
-struct Contexts { std::size_t usual, all; };
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
-  const auto usual = InputContexts(data, options, collect);
-  if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual};
+// `seconds` is the estimated work, if that is why there are no more.
+struct Contexts {
+  std::size_t usual, all;
+  std::optional<double> seconds = {};
+};
+// What a sink does with the rows is not in the estimate, and to encode a file can be most of the work.
+Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect, bool to_sink = false) {
+  auto usual = InputContexts(data, options, collect);
+  std::optional<double> seconds;
+  if (usual > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext) {
+    seconds = EstimateSeconds(data);
+    const auto worth = seconds ? WorthThreads(*seconds, usual, PhysicalCores()) : usual;
+    if (worth == usual) seconds.reset();
+    usual = worth;
+  }
+  if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual, seconds};
   // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly
   // have nothing to do. But each needs memory for what it decodes and for its part of the result.
   constexpr uint64_t kMostReads = 32, kContextBytes = 32 << 20;
   const auto most = std::min(kMostReads, RuntimeAccess::MemoryLimit(data.binding, options.memory_limit) / kContextBytes);
-  if (options.max_contexts || usual >= most) return {usual, usual};
+  if (options.max_contexts || usual >= most) return {usual, usual, seconds};
   const auto reads = HostReads(data, most);
-  if (reads <= usual) return {usual, usual};
+  if (reads <= usual) return {usual, usual, seconds};
   // Each read that waits keeps a thread waiting. With many queries, the store and the CPU have enough to do anyway.
   constexpr std::size_t kMostWaiting = 256;
   return {usual, std::max(usual, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)))};
@@ -419,7 +433,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
     execution->schema = data.plan->schema;
     execution->output->may_stop = OutputState::kCaller;
   }
-  if (options.profile) execution->StartProfile(data.binding);
+  if (options.profile) execution->StartProfile(data.binding, contexts, counts.seconds);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
                                RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
@@ -1074,7 +1088,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto counts = QueryContexts(data, options, false);
+  const auto counts = QueryContexts(data, options, false, /*to_sink=*/true);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
@@ -1085,7 +1099,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
   execution->output->internal_sink = true;
-  if (options.profile) execution->StartProfile(data.binding);
+  if (options.profile) execution->StartProfile(data.binding, producers, counts.seconds);
   auto output = execution->output;
   output->retained_rows = overlap.working_bytes ? overlap.retained_rows : 0;
   struct LazySink {

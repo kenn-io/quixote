@@ -227,6 +227,22 @@ std::vector<std::size_t> DetectLastCaches() {
   }
   return caches;
 }
+
+std::size_t DetectCores() {
+  std::vector<std::size_t> covered;
+  std::size_t cores = 0;
+  for (const auto cpu : AffinityCpus()) {
+    if (std::ranges::binary_search(covered, cpu)) continue;
+    std::string siblings;
+    if (!(std::ifstream("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") >> siblings)) return 0;
+    const auto cpus = ParseCpuList(siblings);
+    if (std::ranges::find(cpus, cpu) == cpus.end()) return 0;
+    ++cores;
+    covered.insert(covered.end(), cpus.begin(), cpus.end());
+    std::ranges::sort(covered);
+  }
+  return cores;
+}
 #endif
 
 std::size_t DetectHostCpuThreads(
@@ -317,6 +333,20 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
     largest = std::max(largest, bytes);
   }
   return all ? std::min(largest, all / std::max<std::size_t>(1, threads)) : std::size_t{4} << 20;
+}
+
+std::size_t PhysicalCores() {
+  return MadeOnce([]() -> std::size_t {
+#ifdef __linux__
+    return DetectCores();
+#elif defined(__APPLE__)
+    uint32_t cores = 0;
+    std::size_t size = sizeof(cores);
+    return sysctlbyname("hw.physicalcpu", &cores, &size, nullptr, 0) ? 0 : cores;
+#else
+    return 0;
+#endif
+  });
 }
 
 std::size_t LastCacheBytes(std::size_t threads) {

@@ -58,6 +58,8 @@ std::size_t ThreadCacheBytes();
 // cores that this process may use: their part of all such caches, but no more than one whole cache. 4 MiB if the system
 // does not say.
 std::size_t LastCacheBytes(std::size_t threads);
+// Of the CPUs that the process may use, or 0 if the system does not say. A core can have two hardware threads.
+std::size_t PhysicalCores();
 std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> caches);
 // The CPUs of a list as Linux writes it, such as "0-3,8". Empty if it is not one.
 std::vector<std::size_t> ParseCpuList(std::string_view text);
