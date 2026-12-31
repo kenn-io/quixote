@@ -76,7 +76,7 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         break;
       case Op::CountRows: case Op::Count: break;
       case Op::Sum: case Op::Avg:
-        if (!AddsUp(*value, rows)) return {};
+        if (!AddsUp(*value, rows) || (value->op == Op::Avg && value->type == Type::Int64)) return {};
         break;
       case Op::Min: case Op::Max:
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
@@ -105,7 +105,7 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
   // The total of a part. An average reads a sum and a count that other aggregates can have as well.
   std::vector<ExprPtr> total_of;
   const auto total = [&](Op op, const ExprPtr& part, bool nullable) {
-    const auto same = std::ranges::find_if(parts.values, [&](const auto& other) { return other->op == part->op && BoundExprEqual(other->left, part->left); });
+    const auto same = std::ranges::find_if(parts.values, [&](const auto& other) { return SameReduction(*other, *part); });
     if (same != parts.values.end()) return total_of[same - parts.values.begin()];
     parts.schema.fields.push_back({"part" + std::to_string(parts.values.size()), part->type, part->nullable, {}});
     parts.values.push_back(part);

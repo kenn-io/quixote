@@ -547,7 +547,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
   p.writeListEnd();
-  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8 || f.type.is_nested(); })) {
+  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8 || f.type.is_nested() || f.type.is_duration(); })) {
     p.writeFieldBegin("key_value_metadata", T_LIST, 5);
     p.writeListBegin(T_STRUCT, 1);
     p.writeStructBegin("KeyValue");

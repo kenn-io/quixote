@@ -153,6 +153,7 @@ std::string Type::ToString() const {
     }
     case TypeId::kTime32: case TypeId::kTime64:
       return std::string(id() == TypeId::kTime32 ? "time32(" : "time64(") + UnitName(unit()) + ")";
+    case TypeId::kDuration: return std::string("duration(") + UnitName(unit()) + ")";
     case TypeId::kDate64: return "date64";
     case TypeId::kLargeUtf8: return "large_utf8";
     case TypeId::kLargeBinary: return "large_binary";
@@ -193,6 +194,7 @@ std::size_t ValueBitWidth(Type type) {
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: return 64;
     case TypeId::kTime32: return 32;
     case TypeId::Int8: case TypeId::UInt8: return 8;
@@ -335,6 +337,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
@@ -653,13 +656,14 @@ Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column,
 }
 }  // namespace
 
-std::optional<Type> TypeForBoth(const Type& a, const Type& b) {
+std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths) {
   CheckStack();
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return Type::LargeUtf8();
   if (a.is_binary() && b.is_binary()) return Type::LargeBinary();
-  const auto both = [](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
-    auto type = TypeForBoth(x.type, y.type);
+  if ((a.is_duration() && b == Type::Int64) || (a == Type::Int64 && b.is_duration())) return keep_lengths == a.is_duration() ? a : b;
+  const auto both = [&](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
+    auto type = TypeForBoth(x.type, y.type, keep_lengths);
     if (!type) return {};
     return Field{x.name == y.name ? x.name : name, std::move(*type), x.nullable || y.nullable};
   };

@@ -60,7 +60,7 @@ Expr IsWithin(const Expr& time, const Expr& since, const FrameBound& within, uin
     throw EngineError(ErrorCode::NotImplemented, "fill_gaps carries values along a time of day only in steps of whole microseconds");
   const auto number = [&](const Expr& value) {
     if (type.integer_bits()) return value;
-    if (type.id() == TypeId::Timestamp) return value.Cast(Type::Int64);
+    if (type.id() == TypeId::Timestamp || type.is_duration()) return value.Cast(Type::Int64);
     if (type == Type::Date32) return value.DateDiff("day", Lit(std::chrono::sys_days{}));
     if (type.is_date()) return value.DateDiff("millisecond", Lit(std::chrono::sys_days{}));
     return value.DateDiff(type.unit() == TimeUnit::Second ? "second" : type.unit() == TimeUnit::Milli ? "millisecond" : "microsecond",

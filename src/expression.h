@@ -137,6 +137,9 @@ enum class Op {
   AtTimeZone,
   DateAddInterval,
   DateDiff,
+  // The arithmetic operator `value` for times and lengths of time that is computed in more than 64 bits, as only the result has to
+  // fit into its type: for two units, which are those of the operands, or for a length and a number, a UInt64 or a Decimal128.
+  WideTicks,
   Strftime,
   Strptime,
   MakeDate,
@@ -306,6 +309,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
+    case Op::WideTicks:
     case Op::Strptime:
     case Op::MakeDate:
     case Op::MakeTime:
@@ -328,6 +332,8 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
+// The `value` of an Avg whose result is an Int64: the nearest integer to the exact average, and the even one of two that are as near.
+constexpr int64_t kWholeAverage = 1;
 // The `value` of a FindText node.
 enum class TextPlace { Anywhere, Begin, End };
 // The `value` of a MathFunction node.
@@ -613,6 +619,11 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
+// Whether one of two aggregates of one operand can stand for the other. The average of a length of time and that of its number are both
+// an Avg of the same column, and differ in how they round and in their type.
+inline bool SameReduction(const BoundExpr& a, const BoundExpr& b) {
+  return a.op == b.op && a.type == b.type && a.value == b.value && BoundExprEqual(a.left, b.left);
+}
 // A plan that counts, sums or averages distinct values keeps those aggregates as
 // CountDistinct, SumDistinct and AvgDistinct. This is the same plan with each
 // one as its base reduction, which is how its result is stored, merged and
@@ -624,7 +635,9 @@ using NestedKeys = std::vector<std::optional<Type>>;
 NestedKeys NestedTypes(const Schema& schema);
 // The input with keys for its nested columns, and the plan with values again for such keys.
 BoundPlan BindNestedKeys(const BoundPlan& input);
+// The sum or average of lengths of time is a number until then, and `types` has its Duration.
 BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
+std::shared_ptr<const BoundExpr> LengthFromTicks(std::shared_ptr<const BoundExpr> number, const Type& type);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);

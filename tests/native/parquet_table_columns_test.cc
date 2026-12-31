@@ -187,6 +187,39 @@ void FieldsInsideAColumnHaveIdsToo() {
   CHECK(f.Ask("SELECT sum(c[1]), sum(c[2]) FROM t") == std::vector<std::string>{"1124250|1125750"});
 }
 
+// A file notes the unit of a length of time beside a number of 64 bits. The numbers of one unit are not those of another one.
+void LengthsKeepTheirUnit() {
+  Fixture f;
+  const std::pair<TimeUnit, const char*> units[]{{TimeUnit::Second, "0"}, {TimeUnit::Milli, "3"}, {TimeUnit::Micro, "6"}, {TimeUnit::Nano, "9"}};
+  const auto columns = [](const Type& type) {
+    return std::vector<ParquetColumn>{{.name = "l", .type = type}, {.name = "list", .type = Type::List(Field{"item", type})}, {.name = "st", .type = Type::Struct({{"a", type}})}};
+  };
+  const std::string nested = " AS l, [v] AS list, {'a': v} AS st FROM (SELECT ";
+  const auto plain = f.Write("SELECT v" + nested + "3::BIGINT AS v)");
+  for (const auto& [of_file, digits] : units) {
+    const auto file = f.Write("SELECT v" + nested + "CAST('3 seconds' AS INTERVAL(" + digits + ")) AS v)");
+    const auto in_file = Type::Duration(of_file).ToString();
+    for (const auto& [asked, ignored] : units) {
+      const auto type = Type::Duration(asked);
+      if (asked == of_file) {
+        f.session.RegisterQuery("t", ScanParquet(f.session, {{.path = file}}, {.columns = columns(type)}));
+        CHECK(f.Ask("SELECT count(*) FROM t WHERE epoch(l) = 3 AND epoch(list[1]) = 3 AND epoch(st.a) = 3") == std::vector<std::string>{"1"});
+      } else {
+        for (const auto& column : columns(type)) {
+          const auto message = FailsWith(f, {{.path = file}}, {column});
+          CHECK(Has(message, "of the table is " + type.ToString() + ", and the field '" + column.name) && Has(message, "is " + in_file) && Has(message, file));
+        }
+      }
+      // A file that notes nothing has the unit of the table.
+      f.session.RegisterQuery("p", ScanParquet(f.session, {{.path = plain}}, {.columns = columns(type)}));
+      CHECK(f.Ask("SELECT count(*) FROM p WHERE l = list[1] AND l = st.a AND epoch(l) = 3") == std::vector<std::string>{asked == TimeUnit::Second ? "1" : "0"});
+    }
+    // As a number, it is what the file holds.
+    f.session.RegisterQuery("n", ScanParquet(f.session, {{.path = file}}, {.columns = columns(Type::Int64)}));
+    CHECK(f.Ask("SELECT l FROM n WHERE l = list[1] AND l = st.a") == std::vector<std::string>{"3" + std::string(static_cast<size_t>(digits[0] - '0'), '0')});
+  }
+}
+
 // Rows of `sql`, whose column 1 is a list of pairs, with a map in its place.
 Query WithMap(Session& session, const std::string& sql) {
   Schema schema;
@@ -446,6 +479,7 @@ int main() {
       {"only IDs", OnlyTheIdsDecide},
       {"doubts", ADoubtIsAnError},
       {"nested", FieldsInsideAColumnHaveIdsToo},
+      {"lengths", LengthsKeepTheirUnit},
       {"maps", MapsHaveIdsForKeysAndValues},
       {"names for IDs", ANameCanStandForAnId},
       {"names inside", NamesReachInsideAColumn},
