@@ -1790,6 +1790,8 @@ class BuildStore {
   }
 
   size_t row_count() const { return rows_.size(); }
+  // Of a join without keys, which keeps all columns.
+  std::span<const Column> FirstRow() const { return Columns(batches_.front()); }
   // Whether any row came in, also one of which only the key is kept.
   bool received_rows() const { return received_rows_; }
   size_t batch_count() const { return rows_.batches(); }
@@ -3717,6 +3719,7 @@ class JoinState {
 
   // A build side that spills tells the source nothing.
   void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
+  void SetOnlyRow(std::shared_ptr<OnlyRow> row) { only_row_ = std::move(row); }
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -3730,6 +3733,7 @@ class JoinState {
           if (store_->row_count() >= RangeSearch::kFewest)
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
+          if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -4904,6 +4908,7 @@ class JoinState {
   bool deferred_keys_ = false;
   bool filter_only_ = false;
   JoinBounds bounds_;
+  std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;
@@ -5045,7 +5050,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
-    JoinBounds bounds) {
+    JoinBounds bounds, std::shared_ptr<OnlyRow> only_row) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
@@ -5070,6 +5075,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
       lazy->state->SetBounds(bounds);
+      lazy->state->SetOnlyRow(only_row);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());

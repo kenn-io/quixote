@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+// A comparison with a value that the query has to find first, such as that of a subquery. The scan that waits for the value
+// reads only the row groups that can have a row for it, as if the value stood in the statement.
+#include "array_fixture.h"
+#include "check.h"
+#include "quixote/error.h"
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "test_platform.h"
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace quixote;
+
+namespace {
+struct Read { int64_t answer; uint64_t groups; };  // The only value, and how many row groups were read for it.
+Read Run(const Query& query) {
+  const auto table = query.Collect({.profile = true});
+  Read read{*Values(table).at(0), 0};
+  const auto profile = *table.profile();
+  for (const auto& op : profile.operators) if (op.name == "ParquetScan") read.groups += op.row_groups_total - op.row_groups_pruned;
+  return read;
+}
+
+struct Case { std::string sql; int64_t answer; uint64_t groups; };
+// `f` has the numbers 0 to 999 in ten row groups, and `half` twice that in halves. `one` has a row with 950, `three` has the
+// numbers 0 to 2, and `none` has no row.
+const std::vector<Case> kCases = {
+    {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM f WHERE id = (SELECT v FROM one)", 1, 1},
+    {"SELECT count(*) FROM f WHERE id < (SELECT v FROM one) - 900", 50, 1},
+    {"SELECT count(*) FROM f WHERE (SELECT v FROM one) <= id", 50, 1},
+    {"SELECT count(*) FROM f WHERE id > (SELECT max(v) FROM three)", 997, 10},
+    {"SELECT count(*) FROM f WHERE id <> (SELECT v FROM one)", 999, 10},
+    {"SELECT count(*) FROM f WHERE id BETWEEN (SELECT max(v) FROM three) AND (SELECT v - 900 FROM one)", 49, 1},
+    {"SELECT count(*) FROM f WHERE id > (SELECT v FROM one) AND half < (SELECT v FROM one) / 2 + 5", 9, 1},
+    {"SELECT count(*) FROM f WHERE id = (SELECT v FROM one) OR id = (SELECT min(v) FROM three)", 2, 2},
+    {"SELECT count(*) FROM f WHERE ts >= (SELECT max(at) FROM moment) - INTERVAL 5 SECOND", 56, 1},
+    {"SELECT count(*) FROM f WHERE day = (SELECT max(at)::DATE FROM moment)", 1000, 10},
+    {"SELECT count(*) FROM f WHERE name >= (SELECT 'n950')", 50, 1},
+    {"SELECT count(*) FROM f WHERE price >= (SELECT 95.0::DECIMAL(9, 2))", 50, 1},
+    // The value is NULL, so there is nothing to read. If only a part of the condition is, the statistics do not help.
+    {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM none)", 0, 0},
+    {"SELECT count(*) FROM f WHERE id BETWEEN (SELECT v FROM none) AND 7", 0, 0},
+    {"SELECT count(*) FROM f WHERE id = (SELECT NULL::BIGINT) OR id = (SELECT v FROM one)", 1, 10},
+    // A small table that has one row, without any subquery.
+    {"SELECT count(*) FROM f, one WHERE id >= v", 50, 1},
+    {"SELECT count(*) FROM f JOIN one ON id >= v", 50, 1},
+    {"SELECT count(*) FROM f, three WHERE id < v", 3, 10},
+    // Through the steps between the scan and the comparison.
+    {"SELECT count(*) FROM (SELECT id AS n, half FROM f) WHERE n >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM (SELECT id, count(*) FROM f GROUP BY id) WHERE id >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM (SELECT * FROM f UNION ALL SELECT * FROM f) WHERE id >= (SELECT v FROM one)", 100, 2},
+    {"SELECT count(*) FROM f JOIN three ON f.id % 3 = three.v WHERE id >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM f LEFT JOIN three ON f.id = three.v WHERE id >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM f WHERE id NOT IN (SELECT v FROM three) AND id < (SELECT v FROM one) - 900", 47, 1},
+    {"SELECT sum(id) FROM (SELECT id FROM f WHERE id >= (SELECT v FROM one) LIMIT 3)", 2853, 1},
+    // Of a grouping, only what is the same for the whole group can be known before.
+    {"SELECT count(*) FROM (SELECT id // 100 AS g, max(id) AS most FROM f GROUP BY 1) WHERE most >= (SELECT v FROM one)", 1, 10},
+    // The rows that a LIMIT takes do not depend on what comes later.
+    {"SELECT count(*) FROM (SELECT * FROM f LIMIT 960) WHERE id >= (SELECT v FROM one)", 10, 10},
+};
+
+struct Failure { std::string sql, message; };
+const std::vector<Failure> kFailures = {
+    {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM three)", "more than one row"},
+    {"SELECT count(*) FROM f WHERE id >= (SELECT 1 // (v - v) FROM one)", "division"},
+    // The same if no row asks for the value.
+    {"SELECT count(*) FROM f WHERE id < 0 AND half >= (SELECT 1 // (v - v) FROM one)", "division"},
+    // The first row fails the division, and so it does if the other condition would drop it.
+    {"SELECT count(*) FROM f WHERE 100 // id = (SELECT v FROM one)", "division"},
+    // What is computed of the value belongs to the comparison, which a row has to reach.
+    {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM one) + 9223372036854775807", "overflow"},
+};
+const std::vector<Case> kNoFailures = {
+    {"SELECT count(*) FROM none WHERE v >= (SELECT v FROM one) + 9223372036854775807", 0, 0},
+};
+
+void Tables(Session& session, const std::string& path) {
+  WriteParquet(session.Sql("SELECT range AS id, range / 2 AS half, TIMESTAMP '2024-01-01' + range * INTERVAL 1 SECOND AS ts, DATE '2024-01-01' AS day,"
+                           " 'n' || lpad(range::VARCHAR, 3, '0') AS name, (range / 10)::DECIMAL(9, 2) AS price FROM range(1000)"),
+               path, {.row_group_rows = 100, .page_rows = 100});
+  session.RegisterQuery("f", ScanParquet(session, path));
+  session.Execute("CREATE TABLE one AS SELECT 950::BIGINT AS v");
+  session.Execute("CREATE TABLE three AS SELECT range AS v FROM range(3)");
+  session.Execute("CREATE TABLE none AS SELECT v FROM one WHERE v < 0");
+  session.Execute("CREATE TABLE moment AS SELECT TIMESTAMP '2024-01-01 00:15:49' AS at");
+}
+
+int Answers(Session& session) {
+  int wrong = 0;
+  const auto check = [&](const Case& expected) {
+    const auto read = Run(session.Sql(expected.sql));
+    if (read.answer == expected.answer && read.groups == expected.groups) return;
+    std::cerr << expected.sql << "\n  " << read.answer << " from " << read.groups << " row groups, not " << expected.answer << " from " << expected.groups << '\n';
+    ++wrong;
+  };
+  for (const auto& expected : kCases) check(expected);
+  for (const auto& expected : kNoFailures) check(expected);
+  for (const auto& [sql, message] : kFailures) {
+    std::string got = "no error";
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    if (got.find(message) != std::string::npos) continue;
+    std::cerr << sql << "\n  " << got << '\n';
+    ++wrong;
+  }
+  return wrong;
+}
+
+// A table of the application that has one row.
+class OneRow final : public BatchSource {
+ public:
+  explicit OneRow(int64_t value) : value_(value) {}
+  static Schema Of() { return {{{"v", Type::Int64, false, {}}}}; }
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (std::exchange(done_, true)) return {};
+    return FixtureBatch(schema_, {{value_}});
+  }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const Schema schema_ = Of();
+  const int64_t value_;
+  bool done_ = false;
+};
+
+// The value belongs to the run. A query that runs again reads its tables again, and runs at the same time do not see the
+// values of each other.
+void EachRunHasItsValue(Session& session) {
+  std::atomic<int64_t> next{0};
+  session.RegisterQuery("next", session.FromSource(OneRow::Of(), [&](const ScanRequest&) { return std::make_shared<OneRow>(next.fetch_add(100)); }));
+  const auto query = session.Sql("SELECT min(id) AS least FROM f WHERE id >= (SELECT v FROM next)");
+  for (const int64_t expected : {0, 100, 200}) CHECK(Run(query).answer == expected);
+  std::vector<int64_t> answers(4);
+  {
+    std::vector<std::jthread> threads;
+    for (auto& answer : answers) threads.emplace_back([&] { answer = Run(query).answer; });
+  }
+  std::ranges::sort(answers);
+  CHECK(answers == std::vector<int64_t>({300, 400, 500, 600}));
+  // A table that has changed. Each statement sees the rows of its time.
+  session.Execute("CREATE TABLE change AS SELECT 950::BIGINT AS v");
+  const std::string since = "SELECT count(*) FROM f WHERE id >= (SELECT v FROM change)";
+  CHECK(Run(session.Sql(since)).answer == 50);
+  session.Execute("UPDATE change SET v = 990");
+  CHECK(Run(session.Sql(since)).answer == 10);
+}
+
+// The subquery does not end before the query is over, so the scan never starts.
+class NoEnd final : public BatchSource {
+ public:
+  explicit NoEnd(std::atomic<int>& waiting) : waiting_(waiting) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    ++waiting_;
+    waiting_.notify_all();
+    over_.wait(false);
+    return {};
+  }
+  void RequestCancel() noexcept override {
+    over_ = true;
+    over_.notify_all();
+  }
+
+ private:
+  const Schema schema_ = OneRow::Of();
+  std::atomic<int>& waiting_;
+  std::atomic<bool> over_{false};
+};
+
+void EndsWhileTheScanWaits(Session& session) {
+  std::atomic<int> waiting{0};
+  session.RegisterQuery("no_end", session.FromSource(OneRow::Of(), [&](const ScanRequest&) { return std::make_shared<NoEnd>(waiting); }));
+  const std::string sql = "SELECT id FROM f WHERE id >= (SELECT max(v) FROM no_end)";
+  {
+    auto stream = session.Sql(sql).Stream();
+    const std::jthread cancel([&] {
+      waiting.wait(0);
+      session.Cancel();
+    });
+    auto code = ErrorCode::Internal;
+    try { (void)stream.Next(); }
+    catch (const EngineError& error) { code = error.code(); }
+    CHECK(code == ErrorCode::Cancelled);
+  }
+  // Closed with rows left, after the value was there.
+  auto stream = session.Sql("SELECT id FROM f WHERE id >= (SELECT min(v) FROM three)").Stream();
+  CHECK(stream.Next());
+  stream.Close();
+  CHECK(Run(session.Sql("SELECT count(*) FROM f WHERE id >= (SELECT v FROM one)")).answer == 50);
+}
+}  // namespace
+
+int main() {
+  const auto dir = MakeTestDirectory("quixote-one-row-filter");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  int wrong = 0;
+  for (const size_t threads : {1, 3}) {
+    Session session(MakeTestRuntime({threads, 1, 64 << 20}), 32 << 20);
+    Tables(session, (dir / ("f" + std::to_string(threads) + ".parquet")).string());
+    wrong += Answers(session);
+    EachRunHasItsValue(session);
+    EndsWhileTheScanWaits(session);
+  }
+  return wrong != 0;
+}

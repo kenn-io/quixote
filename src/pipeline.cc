@@ -20,6 +20,7 @@
 #include "group_choice.h"
 #include "distinct_group.h"
 #include "distinct_steps.h"
+#include "filter_pushdown.h"
 #include "radix_group.h"
 #include "spill.h"
 #include "state_lock.h"
@@ -963,6 +964,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                                   Page()->rows, contexts);
       BindChoiceScan(projection);
     }
+    if (plan_->row_limit == 0) eof_ = true;
     if (input_->scan && !eof_) {
       ProfileScope open(output_->scan_op);
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
@@ -993,7 +995,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
     FindLongTexts(projection);
-    if (plan_->row_limit == 0) eof_ = true;
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
   }
@@ -5788,6 +5789,7 @@ struct LazyPipeline {
   // Nobody needs more rows of its scan. Can come before it is ready, and then counts from there on.
   std::atomic<bool> stop_scan{false};
   ScanProjection projection{};
+  std::shared_ptr<const BoundPlan> plan;  // Has what `projection` points to, if the stage got more conditions when it began.
   std::optional<SharedReader> reader;
 };
 }  // namespace
@@ -5906,18 +5908,63 @@ static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& pla
   return needs;
 }
 
+// What the stage reads from its scan. The plan gets the numbers that its columns have there.
+static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const OutputState& output, bool joined) {
+  SplitScanConjunctions(plan);
+  auto* cutoff = output.cutoff.get();
+  // The scan reads an integer key for the rows it can drop. A text key only
+  // decides which row groups it reads, and in which order.
+  const bool selects_rows = cutoff && !cutoff->is_text();
+  auto projection = PruneInput(plan, selects_rows ? std::optional(cutoff->column) : std::nullopt);
+  projection.cutoff = cutoff;
+  projection.filtering |= selects_rows;
+  scan.ProjectByteLengths(plan, projection);
+  scan.ProjectCodedText(plan, projection);
+  ProjectCounts(plan, projection);
+  projection.predicates = plan.predicates;
+  projection.preserve_storage = output.internal_sink;
+  projection.require_positions = plan.emit_row_position;
+  if (!joined) projection.summaries = SummariesFor(plan, projection);
+  return projection;
+}
+
+// A condition that holds for every row needs no look at the rows, and the simple ones come first.
+static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std::shared_ptr<const BoundPlan> plan) {
+  if (plan->predicates.empty()) return plan;
+  if (!input.scan) {
+    auto conditions = OrderConditions(plan->predicates);
+    if (!conditions) return plan;
+    auto ordered = std::make_shared<BoundPlan>(*plan);
+    ordered->predicates = std::move(*conditions);
+    return ordered;
+  }
+  auto rest = std::make_shared<BoundPlan>(*plan);
+  SplitScanConjunctions(*rest);
+  const auto count = rest->predicates.size();
+  input.scan->DropSettled(rest->predicates);
+  if (rest->predicates.size() < count) return rest;
+  return plan;
+}
+
+// The plan with the conditions whose values are known now, if they are worth it.
+static std::shared_ptr<const BoundPlan> AddKnown(const Input& input, std::shared_ptr<const BoundPlan> plan, const WaitingConditions& waiting,
+                                                 const std::shared_ptr<QueryBudget>& budget) {
+  auto known = waiting.WithConstants(budget);
+  if (known && (known->empty() || !DropsMany(input, plan->predicates, *known))) return plan;
+  auto more = std::make_shared<BoundPlan>(*plan);
+  if (!known) {
+    more->row_limit = 0;
+    return more;
+  }
+  std::ranges::move(*known, std::back_inserter(more->predicates));
+  return SettleConditions(input, std::move(more));
+}
+
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
-    std::optional<SharedReader> reader = {}) {
+    std::optional<SharedReader> reader = {}, WaitingConditions waiting = {}) {
   auto* op = output->op;
-  if (!input->scan) {
-    if (auto conditions = OrderConditions(plan->predicates)) {
-      auto ordered = std::make_shared<BoundPlan>(*plan);
-      ordered->predicates = std::move(*conditions);
-      plan = std::move(ordered);
-    }
-  }
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
@@ -5930,23 +5977,10 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();
   if (reader) lazy->reader.emplace(std::move(*reader));
+  const auto whole = waiting.empty() ? nullptr : plan;
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
-    SplitScanConjunctions(*bound);
-    auto* cutoff = output->cutoff.get();
-    // The scan reads an integer key for the rows it can drop. A text key only
-    // decides which row groups it reads, and in which order.
-    const bool selects_rows = cutoff && !cutoff->is_text();
-    lazy->projection = PruneInput(*bound, selects_rows ? std::optional(cutoff->column) : std::nullopt);
-    lazy->projection.cutoff = cutoff;
-    lazy->projection.filtering |= selects_rows;
-    input->scan->ProjectByteLengths(*bound, lazy->projection);
-    input->scan->ProjectCodedText(*bound, lazy->projection);
-    ProjectCounts(*bound, lazy->projection);
-    lazy->projection.predicates = bound->predicates;
-    lazy->projection.preserve_storage = output->internal_sink;
-    lazy->projection.require_positions = bound->emit_row_position;
-    if (!filters) lazy->projection.summaries = SummariesFor(*bound, lazy->projection);
+    lazy->projection = ProjectScan(*input->scan, *bound, *output, filters != nullptr);
     plan = std::move(bound);
   }
   // Only this single-stage path owns the entire producer budget. A channel,
@@ -6016,7 +6050,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   const bool stops_reads = cancel != nullptr;
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output), stops_reads,
           collect, contexts, lazy = std::move(lazy), restrict_memory, group_output = std::move(group_output),
-          filters = std::move(filters)](QueryState& query, std::size_t index) {
+          filters = std::move(filters), whole, waiting = std::move(waiting)](QueryState& query, std::size_t index) {
     // The invocation owns lazy throughout Invoke. Publish its immutable
     // owning pointer once so later batches need neither a lock nor a copy.
     if (!lazy->ready.load(std::memory_order_acquire)) {
@@ -6046,6 +6080,13 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
           lazy->projection.preserve_storage = output->internal_sink;
           stage = std::move(bound);
           source = std::make_shared<Input>(ScanStoredRows(input->schema, std::move(stored)));
+        } else if (whole) {
+          // The scan has waited for these values, and can go by them as if they stood in the query.
+          if (const auto more = AddKnown(*input, whole, waiting, query.budget()); more != whole) {
+            auto bound = std::make_shared<BoundPlan>(*more);
+            if (input->scan) lazy->projection = ProjectScan(*input->scan, *bound, *output, filters != nullptr);
+            stage = lazy->plan = std::move(bound);
+          }
         }
         ProfileScope init(output->op);
         auto budget = query.budget();
@@ -6087,17 +6128,10 @@ void Connect(ProfileSlot* child, ProfileSlot* parent) {
 PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
-    std::optional<SharedReader> reader = {}) {
+    std::optional<SharedReader> reader = {}, WaitingConditions waiting = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
-  if (input->scan && !plan->predicates.empty()) {
-    // A condition that holds for every row needs no look at the rows.
-    auto rest = std::make_shared<BoundPlan>(*plan);
-    SplitScanConjunctions(*rest);
-    const auto count = rest->predicates.size();
-    input->scan->DropSettled(rest->predicates);
-    if (rest->predicates.size() < count) plan = std::move(rest);
-  }
+  plan = SettleConditions(*input, std::move(plan));
   if (input->channel) output->below[0] = input->channel;
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
@@ -6109,7 +6143,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
           input->scan ? input->scan->ProfileName() :
           input->table ? "TableScan" : "StreamScan");
     }
-    if (!plan->predicates.empty()) {
+    if (!plan->predicates.empty() || !waiting.empty()) {
       output->filter_op = profiler->Operator("Filter");
       Connect(previous, output->filter_op);
       previous = output->filter_op;
@@ -6127,7 +6161,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     Connect(previous, output->op);
   }
   return PrepareStage(std::move(input), std::move(plan), std::move(output), collect, contexts, limit,
-                      restrict_memory, std::move(filters), std::move(group_output), std::move(reader));
+                      restrict_memory, std::move(filters), std::move(group_output), std::move(reader), std::move(waiting));
 }
 struct UnionWork {
   std::vector<Invocation> invocations;
@@ -7401,7 +7435,7 @@ bool KeepsRows(const BoundPlan& plan) {
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
-    const StageChoices& choices = {}) {
+    const StageChoices& choices = {}, WaitingConditions waiting = {}) {
   CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
@@ -7410,6 +7444,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (size_t at = plans.size(); at-- > 0;) ExtremesBeforeSelect(plans, input->schema, at);
   SplitDistinctCounts(plans, *input, choices);
   plan = plans.front();
+  // On the rows of the input. A join has more to say about the last stage.
+  waiting = BelowStages(std::span(plans).first(plans.size() - (input->join != nullptr)), std::move(waiting));
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An
   // unnest keeps it if its consumer asks for it.
@@ -7492,7 +7528,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const bool alone = !OnlyReads(leaf);
       auto joined = std::make_shared<std::atomic<size_t>>(0);
       const auto seats = at_once && !alone ? Seats(*leaf.input, contexts) : contexts;
-      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, choices);
+      // All branches wait for what the first one waits for.
+      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, choices, waiting);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
@@ -7595,8 +7632,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
+    // A shared part does not wait for the join.
+    const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
+    const auto only_row = pairs ? std::make_shared<OnlyRow>() : nullptr;
+    if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
-                 probe_filters ? probe_filters : filters, choices);
+                 probe_filters ? probe_filters : filters, choices, std::move(waiting));
+    waiting = {};
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
     // nested right branch can read and build its index independently.
@@ -7637,7 +7679,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts)
                       : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
                                    : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
-                                                      BindSourceBounds(*join)),
+                                                      BindSourceBounds(*join), only_row),
                       joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
@@ -7750,8 +7792,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       groups.pruning = *top;
     else if (auto page = BindGroupPage(*stage, next, plans.rend()))
       groups.pruning = *page;
+    const bool reads = (input->scan || input->table || input->source) && stage->order.empty();
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
-                                      contexts, limit, false, filters, std::move(groups), std::move(reader));
+                                      contexts, limit, false, filters, std::move(groups), std::move(reader),
+                                      reads ? std::exchange(waiting, {}) : WaitingConditions{});
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
     stages.back().cancel = std::move(prepared.cancel_sources);
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);

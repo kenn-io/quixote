@@ -5,6 +5,7 @@
 #include "query.h"
 #include "scan_predicate.h"
 #include "some_rows.h"
+#include "sql/cardinality.h"
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
@@ -170,6 +171,14 @@ class Pusher {
   explicit Pusher(bool overflows) : overflows_(overflows) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
+  // What conditions on the rows of a stage say about the rows that pass its own conditions.
+  std::vector<ExprPtr> Through(const BoundPlan& stage, const std::vector<ExprPtr>& conditions) const {
+    std::vector<ExprPtr> below;
+    if (LetsThrough(stage))
+      for (const auto& condition : conditions) if (auto moved = Below(stage, {condition, 0})) below.push_back(std::move(moved->expr));
+    return below;
+  }
+
   // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
   JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
     const auto found = wanted_.find(result);
@@ -282,6 +291,7 @@ class Pusher {
     const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
     const auto& columns = stage.aggregate ? stage.keys : stage.values;
     auto expr = Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
+      if (c >= WaitingConditions::kFirstValue) return c;
       // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
       // and shows one of them.
       if (c >= columns.size() || columns[c]->op != Op::Column) return {};
@@ -740,6 +750,79 @@ class UnionFilter {
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
 };
 }  // namespace
+
+WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> stages, WaitingConditions conditions) {
+  const Pusher pusher(false);
+  for (const auto& stage : stages) {
+    if (conditions.empty()) break;
+    if (std::ranges::all_of(stage->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) conditions.exprs = pusher.Through(*stage, conditions.exprs);
+    else conditions.exprs.clear();
+  }
+  return conditions;
+}
+
+WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later, const std::shared_ptr<OnlyRow>& row) {
+  WaitingConditions out{{}, later.values};
+  const bool every_pair = join.type == JoinType::Inner || join.type == JoinType::Cross;
+  // The other joins give right rows that have no left one, which are more if a left row is missing. One that adds up a range of
+  // time can fail.
+  if ((!every_pair && join.type != JoinType::Left && join.type != JoinType::LeftSemi && join.type != JoinType::LeftAnti) ||
+      (join.asof && join.asof->aggregates)) return out;
+  const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
+  if (!every_pair && join.filter && !std::ranges::all_of(join.filter->predicates, safe)) return out;
+  const size_t left_columns = join.left.plan->schema.fields.size();
+  bool goes_on = true;
+  // `output` tells whether the condition reads the rows that the join gives, and not all columns of both sides.
+  const auto add = [&](const ExprPtr& condition, bool output) {
+    if (!goes_on) return;
+    bool all = true, reads_row = false, reads_value = false;
+    const auto place = [&](size_t c) -> std::optional<size_t> {
+      if (c >= WaitingConditions::kFirstValue) return c;
+      if (output && !join.output_columns.empty()) c = join.output_columns.at(c);
+      if (c < left_columns) return c;
+      if (!row) return {};
+      c -= left_columns;
+      auto value = std::ranges::find_if(out.values, [&](const auto& v) { return v.row == row && v.column == c; });
+      if (value == out.values.end()) {
+        row->Want(c);
+        value = out.values.insert(value, {row, c});
+      }
+      return WaitingConditions::kFirstValue + (value - out.values.begin());
+    };
+    VisitColumnRefs(*condition, [&](size_t c) {
+      const auto at = place(c);
+      all = all && at;
+      (at && *at < WaitingConditions::kFirstValue ? reads_row : reads_value) |= at.has_value();
+    });
+    const auto moved = all ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
+    // A row that fails here must come here, so no later condition can go ahead of this one.
+    goes_on = moved ? FailsOnlyByValues(moved) : IsNonThrowingScanExpr(*condition);
+    if (goes_on && moved && reads_row && reads_value) out.exprs.push_back(moved);
+  };
+  const auto add_all = [&](const std::vector<ExprPtr>& conditions, bool output) {
+    Conditions parts;
+    for (const auto& condition : conditions) AddConjuncts(condition, parts);
+    for (const auto& part : parts) add(part.expr, output);
+  };
+  if (every_pair && join.filter) add_all(join.filter->predicates, false);
+  if (Computes(above)) add_all(above.predicates, true);
+  else goes_on = goes_on && std::ranges::all_of(above.predicates, safe);
+  for (const auto& condition : Pusher(false).Through(above, later.exprs)) add(condition, true);
+  return out;
+}
+
+bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
+  // To test a row in the scan took 68 instructions with one condition, and to give it to a join and to test it there 170.
+  constexpr double kMostLeft = 0.6;
+  if (IsInMemory(input)) {
+    auto all = own;
+    const auto before = own.empty() ? std::nullopt : CountInSample(input, own);
+    all.insert(all.end(), conditions.begin(), conditions.end());
+    const auto after = CountInSample(input, all);
+    return !after || static_cast<double>(after->passed) <= kMostLeft * static_cast<double>(before ? before->passed : after->all);
+  }
+  return !input.scan || sql::EstimateShare(*input.scan, own, conditions) <= kMostLeft;
+}
 
 void MoveFiltersIntoUnions(JoinChild& root, std::vector<SharedProducer>& producers) {
   if (!UnionFilter::Has(root) && std::ranges::none_of(producers, [](const auto& p) { return UnionFilter::Has({p.input, p.plan}); })) return;

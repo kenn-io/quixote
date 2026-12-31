@@ -1304,6 +1304,23 @@ std::atomic<uint64_t>& RowsWorthALook() {
   return rows;
 }
 
+double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const BoundExpr>> own,
+                     std::span<const std::shared_ptr<const BoundExpr>> conditions) {
+  std::vector<std::shared_ptr<const BoundExpr>> all(own.begin(), own.end());
+  all.insert(all.end(), conditions.begin(), conditions.end());
+  std::vector<bool> read(scan.schema().fields.size());
+  std::vector<const BoundExpr*> parts;
+  for (const auto& condition : conditions) {
+    detail::VisitColumnRefs(*condition, [&](size_t c) { read[c] = true; });
+    FlattenAnd(*condition, parts);
+  }
+  const auto left = scan.EstimateScan(all, read);
+  if (!left) return EstimatePredicateSelectivity(parts, 0, {});
+  const auto before = own.empty() ? left->total_rows : scan.EstimateScan(own, std::vector<bool>(read.size()))->surviving_rows;
+  const auto rows = static_cast<double>(left->surviving_rows);
+  return rows / std::max(1.0, static_cast<double>(before)) * EstimatePredicateSelectivity(parts, rows, left->columns);
+}
+
 double EstimateCardinality(const Query& query) {
   return EstimateQueryStats(query).rows;
 }
