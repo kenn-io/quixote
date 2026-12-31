@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "merge_parts.h"
 #include "pipeline.h"
 #include "sort.h"
 #include "window.h"
@@ -258,13 +259,16 @@ struct ExternalSort {
     uint64_t row = 0;
     bool eof = false;
     std::optional<Batch> head;
+    std::optional<RunIndex> index;  // Not if there was no memory for it.
   };
-  ExternalSort(std::pmr::memory_resource* resource, const BoundPlan& plan) : words(plan), sizes(plan.schema), runs(resource) {}
+  ExternalSort(std::pmr::memory_resource* resource, const BoundPlan& plan) : words(plan), sizes(plan.schema), keys(plan), runs(resource) {}
   Schema spill_schema;
   const KeyWords words;
   const RowSizes sizes;
+  const KeyBytes keys;
   std::pmr::vector<Run> runs;
   std::optional<SpillFile> destination;
+  std::optional<RunIndex> index;  // Of the blocks in there.
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
@@ -415,42 +419,47 @@ KeyWords::KeyWords(const BoundPlan& plan) : plan_(plan), count_(std::min(plan.or
 
 std::size_t KeyWords::keys() const { return plan_.order.size(); }
 
+KeyWords::Source SourceOf(const Type& type, const Column& column) {
+  using Load = KeyWords::Source::Load;
+  const auto load = [&] {
+    switch (type.id()) {
+      case TypeId::Boolean: return Load::Bool;
+      case TypeId::Int8: return Load::I8;
+      case TypeId::Int16: return Load::I16;
+      case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32: return Load::I32;
+      case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: return Load::I64;
+      case TypeId::UInt8: return Load::U8;
+      case TypeId::UInt16: return Load::U16;
+      case TypeId::UInt32: return Load::U32;
+      case TypeId::UInt64: return Load::U64;
+      case TypeId::Float32: return Load::F32;
+      case TypeId::Float64: return Load::F64;
+      // A run can have a wider block after a narrow one.
+      case TypeId::Decimal128: return column.value_width == 4 ? Load::I32 : column.value_width == 8 ? Load::I64 : Load::Decimal;
+      default:
+        if (!type.has_byte_offsets()) throw EngineError(ErrorCode::Internal, "unsupported sort type");
+        return column.offset_width == 8 ? Load::LongText : Load::Text;
+    }
+  }();
+  return {load, column.values.data(), column.offsets.data(),
+          column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr, column.offset};
+}
+
 void KeyWords::Open(Row& row, const Batch& batch, uint64_t number) const {
-  using Load = Source::Load;
   row.columns = Columns(batch);
   row.row = number;
-  for (size_t k = 0; k < count_; ++k) {
-    const auto& column = row.columns[keys_[k].column];
-    const auto load = [&] {
-      switch (plan_.schema.fields[keys_[k].column].type.id()) {
-        case TypeId::Boolean: return Load::Bool;
-        case TypeId::Int8: return Load::I8;
-        case TypeId::Int16: return Load::I16;
-        case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32: return Load::I32;
-        case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: return Load::I64;
-        case TypeId::UInt8: return Load::U8;
-        case TypeId::UInt16: return Load::U16;
-        case TypeId::UInt32: return Load::U32;
-        case TypeId::UInt64: return Load::U64;
-        case TypeId::Float32: return Load::F32;
-        case TypeId::Float64: return Load::F64;
-        // A run can have a wider block after a narrow one.
-        case TypeId::Decimal128: return column.value_width == 4 ? Load::I32 : column.value_width == 8 ? Load::I64 : Load::Decimal;
-        default:
-          if (!keys_[k].text) throw EngineError(ErrorCode::Internal, "unsupported sort type");
-          return column.offset_width == 8 ? Load::LongText : Load::Text;
-      }
-    }();
-    row.sources[k] = {load, column.values.data(), column.offsets.data(),
-                      column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr, column.offset};
-  }
+  for (size_t k = 0; k < count_; ++k)
+    row.sources[k] = SourceOf(plan_.schema.fields[keys_[k].column].type, row.columns[keys_[k].column]);
   Read(row);
 }
 
 uint64_t KeyWords::Word(const Key& key, const Source& source, uint64_t row) {
-  using Load = Source::Load;
+  return source.valid && !bits::GetBit(source.valid, source.offset + row) ? key.null : WordOf(source, row) ^ key.flip;
+}
+
+uint64_t WordOf(const KeyWords::Source& source, uint64_t row) {
+  using Load = KeyWords::Source::Load;
   const auto at = source.offset + row;
-  if (source.valid && !bits::GetBit(source.valid, at)) return key.null;
   const auto value = [&]<class T>(T) {
     T v;
     std::memcpy(&v, source.values + at * sizeof(T), sizeof(T));
@@ -471,27 +480,24 @@ uint64_t KeyWords::Word(const Key& key, const Source& source, uint64_t row) {
     for (uint64_t i = 0; i < bytes; ++i) word |= uint64_t(from[i]) << (56 - 8 * i);
     return word | bytes;
   };
-  const auto word = [&]() -> uint64_t {
-    switch (source.load) {
-      case Load::Bool: return integer(bits::GetBit(reinterpret_cast<const uint8_t*>(source.values), at));
-      case Load::I8: return integer(value(int8_t{}));
-      case Load::I16: return integer(value(int16_t{}));
-      case Load::I32: return integer(value(int32_t{}));
-      case Load::I64: return integer(value(int64_t{}));
-      case Load::U8: return integer(value(uint8_t{}));
-      case Load::U16: return integer(value(uint16_t{}));
-      case Load::U32: return integer(value(uint32_t{}));
-      case Load::U64: return value(uint64_t{});
-      case Load::F32: return FloatWord(value(float{}));
-      case Load::F64: return FloatWord(value(double{}));
-      // Those beyond 64 bits get the least or the greatest word.
-      case Load::Decimal: return integer(int64_t(std::clamp<Int128>(value(Int128{}), INT64_MIN, INT64_MAX)));
-      case Load::Text: return text(int32_t{});
-      case Load::LongText: return text(int64_t{});
-    }
-    return 0;
-  }();
-  return word ^ key.flip;
+  switch (source.load) {
+    case Load::Bool: return integer(bits::GetBit(reinterpret_cast<const uint8_t*>(source.values), at));
+    case Load::I8: return integer(value(int8_t{}));
+    case Load::I16: return integer(value(int16_t{}));
+    case Load::I32: return integer(value(int32_t{}));
+    case Load::I64: return integer(value(int64_t{}));
+    case Load::U8: return integer(value(uint8_t{}));
+    case Load::U16: return integer(value(uint16_t{}));
+    case Load::U32: return integer(value(uint32_t{}));
+    case Load::U64: return value(uint64_t{});
+    case Load::F32: return FloatWord(value(float{}));
+    case Load::F64: return FloatWord(value(double{}));
+    // Those beyond 64 bits get the least or the greatest word.
+    case Load::Decimal: return integer(int64_t(std::clamp<Int128>(value(Int128{}), INT64_MIN, INT64_MAX)));
+    case Load::Text: return text(int32_t{});
+    case Load::LongText: return text(int64_t{});
+  }
+  return 0;
 }
 
 bool KeyWords::IsOpen(const Key& key, uint64_t word) {
@@ -763,6 +769,7 @@ class SortState {
     if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
+    if (merges_in_parts_.load(std::memory_order_acquire)) return MergePartsStep(query, index);
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
     if (cut_remaining_.load(std::memory_order_acquire)) return CutSlice(query);
     if (index != 0) return InvokeResult::Waiting;
@@ -2337,11 +2344,20 @@ class SortState {
 
   InvokeResult WriteFrame(QueryState& query, Batch batch) {
     query.StartIO(0, [this, batch = std::move(batch)] {
-      if (!external_->destination) external_->destination.emplace(resource_->ledger());
+      if (!external_->destination) {
+        external_->destination.emplace(resource_->ledger());
+        external_->index.emplace(resource_.get());
+      }
       auto& file = *external_->destination;
       const auto start = file.size();
       SpillWriter::Write(file, batch, budget_);
       external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
+      if (contexts_ < 2 || !external_->index) return;
+      const auto columns = Columns(batch);
+      KeyBytes::Made key;
+      external_->keys.Make(columns, 0, key);
+      const auto place = spill_ordinals_ ? Load<uint64_t>(columns.back(), 0) : 0;
+      if (!GetsMemory([&] { external_->index->Add(start, batch.num_rows(), key, place); })) external_->index.reset();
     });
     return InvokeResult::Ready;
   }
@@ -2394,8 +2410,7 @@ class SortState {
       });
       return WriteFrame(query, std::move(batch));
     }
-    ext.runs.push_back({std::move(*ext.destination), 0, {}});
-    ext.destination.reset();
+    AddRun(0);
     ext.flush = false;
     ForgetOrder();
     ext.run_position = 0;
@@ -2418,6 +2433,74 @@ class SortState {
     return InvokeResult::Ready;
   }
 
+  // What has been written becomes a run.
+  void AddRun(unsigned level) {
+    auto& ext = *external_;
+    ext.runs.push_back({std::move(*ext.destination), level, {}});
+    ext.runs.back().index = std::move(ext.index);
+    ext.destination.reset();
+    ext.index.reset();
+  }
+
+  // Lets several contexts do the last merge, if there are enough blocks and memory for them.
+  void DivideMerge() {
+    auto& ext = *external_;
+    if (contexts_ < 2 || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return;
+    const auto fits = GetsMemory([&] {
+      std::vector<MergeParts::Run> runs;
+      for (const auto& run : ext.runs) runs.push_back({&run.file, &*run.index});
+      const auto& state = *budget_->state();
+      // As much as all sorts of the query may take for their merges, but of what is free, and without the reserve. The others
+      // hear of it before this one looks.
+      const auto most = state.limit / 2 / std::max<uint64_t>(1, state.sorts_on_disk.load());
+      claims_.Needs(most);
+      const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
+      parts_ = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
+          budget_, *plan_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
+          [this](const Batch& batch) { return Give(batch); },
+          [this](const Batch& batch, uint64_t begin, uint64_t rows) { return SliceBatch(batch, begin, rows); },
+          [this](uint64_t bytes) { claims_.Needs(bytes); }});
+      if (!parts_->Plan(runs, contexts_, std::min(most, free - std::min(free, kept)), ext.largest_frame)) parts_.reset();
+    });
+    if (!fits) parts_.reset();
+    claims_.Needs(parts_ ? parts_->bytes() : 0);
+    if (parts_) merges_in_parts_.store(true, std::memory_order_release);
+  }
+
+  MergeParts::Given Give(const Batch& batch) {
+    std::lock_guard lock(output_->mutex);
+    if (output_->failed) return MergeParts::Given::Failed;
+    if (!collect_ && (output_->max_buffered > 1 ? output_->Full() : output_->batch.has_value())) {
+      output_->BlockProducer();
+      return MergeParts::Given::Full;
+    }
+    output_->CountOutput(batch.num_rows());
+    if (collect_) collected_.push_back(batch);
+    else if (output_->max_buffered > 1) output_->PushBatch(batch);
+    else output_->batch.emplace(batch);
+    output_->Notify();
+    return MergeParts::Given::Yes;
+  }
+
+  InvokeResult MergePartsStep(QueryState& query, std::size_t index) {
+    const auto state = parts_->state();
+    if (state == MergeParts::State::Working) {
+      if (!index && !std::exchange(parts_begun_, true)) query.Wake();  // The other contexts still wait for a turn.
+      return parts_->Step(query, index);
+    }
+    if (index) return InvokeResult::Waiting;
+    claims_.Needs(0);
+    if (state == MergeParts::State::Done) {
+      external_->merge_count = 0;
+      external_->runs.clear();
+      claims_.OnDisk(false);
+      sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
+    }
+    merges_in_parts_.store(false, std::memory_order_release);
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
   void ScheduleMerge() {
     auto& ext = *external_;
     // A single long string can exceed the normal frame target. Leave room for
@@ -2435,6 +2518,7 @@ class SortState {
     // At the end only so many that the last merge can take the rest. The newest runs are the shortest.
     ext.merge_count = input_finished_ && n > fan_in ? std::min(fan_in, n - fan_in + 1) : std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
+    if (ext.final_merge) DivideMerge();
   }
 
   // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back
@@ -2497,49 +2581,18 @@ class SortState {
       }
       // Gather only from current heads. Stop before crossing a frame boundary
       // so all selected rows remain valid through materialization.
-      struct Head {
-        ExternalSort::Run* run;
-        KeyWords::Row row;
-        RowSizes::Of size;
-        const std::byte* places;
-        uint64_t place(uint64_t at) const {
-          uint64_t value;
-          std::memcpy(&value, places + at * sizeof(value), sizeof(value));
-          return value;
-        }
-      };
-      std::array<Head, ExternalSort::max_fan_in> heads;
+      std::array<MergeHead, ExternalSort::max_fan_in> heads;
+      std::array<ExternalSort::Run*, ExternalSort::max_fan_in> run_of;
       size_t active = 0;
       for (auto& run : runs) {
         if (!run.head) continue;
-        auto& head = heads[active++];
-        head.run = &run;
-        external_->words.Open(head.row, *run.head, run.row);
-        head.size = external_->sizes(*run.head);
-        const auto& last = Columns(*run.head).back();
-        head.places = spill_ordinals_ ? last.values.data() + last.offset * sizeof(uint64_t) : nullptr;
+        heads[active].Open(ext.words, ext.sizes, *run.head, spill_ordinals_, run.row, run.head->num_rows());
+        run_of[active++] = &run;
         batches_.push_back(*run.head);
       }
-      // Rows with equal keys follow their places in the input, or the order in which the runs came.
-      const auto before = [&](size_t a, size_t b) {
-        const auto &left = heads[a], &right = heads[b];
-        const bool earlier = spill_ordinals_ ? left.place(left.row.row) < right.place(right.row.row) : a < b;
-        return external_->words.Before(left.row, right.row, earlier);
-      };
-      LeastRow<ExternalSort::max_fan_in> least;
-      least.Begin(active, before);
-      const auto most = std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted), budget = FrameBudget();
-      for (uint64_t bytes = 0; active && order_.rows.size() < most;) {
-        auto& head = heads[*least];
-        auto& row = head.row.row;
-        bytes += head.size(row);
-        if (!order_.rows.empty() && (bytes > budget || !RoomForRow())) break;
-        order_.rows.push_back({*least, row++});
-        if (row == head.run->head->num_rows()) break;
-        external_->words.Read(head.row);
-        least.Next(before);
-      }
-      for (auto& head : std::span(heads).first(active)) head.run->row = head.row.row;
+      MergeRows<ExternalSort::max_fan_in>(std::span(heads).first(active), ext.words, std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted),
+                                          FrameBudget(), [&] { return RoomForRow(); }, order_.rows);
+      for (size_t i = 0; i < active; ++i) run_of[i]->row = heads[i].row.row;
       if (!order_.rows.empty()) {
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
@@ -2570,8 +2623,7 @@ class SortState {
       claims_.OnDisk(false);
       sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
     } else {
-      ext.runs.push_back({std::move(*ext.destination), level, {}});
-      ext.destination.reset();
+      AddRun(level);
       ScheduleMerge();
     }
     return InvokeResult::Ready;
@@ -2691,6 +2743,9 @@ class SortState {
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
   std::shared_ptr<ExternalSort> external_;
+  std::shared_ptr<MergeParts> parts_;
+  std::atomic<bool> merges_in_parts_{false};
+  bool parts_begun_ = false;
   std::optional<SortRanks> ranks_;
   // The keys for `keys_`, which orders the rows unless a key's type or a batch's
   // size is beyond it. `compared_` says this run fell back to comparing rows.

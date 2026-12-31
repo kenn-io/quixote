@@ -108,6 +108,9 @@ class KeyWords {
   std::array<Key, most> keys_{};
   std::size_t count_ = 0;
 };
+// Where the values of a key are, and the word of one that is not null, as an ascending key orders it.
+KeyWords::Source SourceOf(const Type& type, const Column& column);
+uint64_t WordOf(const KeyWords::Source& source, uint64_t row);
 
 // The first of several rows, again and again, while the row that was first moves on. `before(a, b)` is a total order of
 // their numbers, and the least row costs one comparison for each doubling of their count.

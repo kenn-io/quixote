@@ -12,6 +12,7 @@
 
 #include "check.h"
 #include "expression.h"
+#include "merge_parts.h"
 #include "nested.h"
 #include "nested_rows.h"
 #include "run_test.h"
@@ -38,7 +39,7 @@ Item Edge(std::mt19937& random, const Type& type) {
     // The word has seven bytes.
     static const std::vector<std::string> texts{"", std::string(1, '\0'), std::string(2, '\0'), std::string(7, '\0'), std::string(8, '\0'), "a", std::string("a\0", 2), "abcdef",
         "abcdefg", std::string("abcdefg\0", 8), "abcdefgh", "abcdefgi", "abcdefgh and more", "abcdefgh and less", "abcdefh", "b", "\x7f", "\xc3\xa9",
-        "\xff", std::string(7, '\xff'), std::string(8, '\xff'), std::string(9, '\xff')};
+        "\xff", std::string(7, '\xff'), std::string(8, '\xff'), std::string(9, '\xff'), std::string(300, 'l'), std::string(300, 'l') + "a", std::string(130, '\0'), std::string(200, 'l')};
     item.text = pick(texts);
     if (type == Type::Utf8 || type == Type::LargeUtf8()) while (item.text.find('\xff') != item.text.npos) item.text = pick(texts);
   } else if (type.is_floating()) {
@@ -79,7 +80,7 @@ void Narrow(nested_rows::Maker& maker, Column& column, uint64_t rows) {
 
 void WordsOrderLikeValues() {
   const auto types = Types();
-  size_t decided = 0, all = 0;
+  size_t decided = 0, all = 0, cut = 0;
   for (unsigned seed = 0; seed < 4000; ++seed) {
     nested_rows::Maker maker(seed);
     auto& random = maker.random;
@@ -110,7 +111,9 @@ void WordsOrderLikeValues() {
       blocks.push_back(MakeSinkBatch(maker.budget, schema, rows, columns));
     }
     const KeyWords words(plan);
+    const KeyBytes bytes(plan);
     std::vector<KeyWords::Row> read;
+    std::vector<KeyBytes::Made> made;
     for (const auto& block : blocks) {
       KeyWords::Row row;
       words.Open(row, block, 0);
@@ -118,6 +121,19 @@ void WordsOrderLikeValues() {
         row.row = i;
         words.Read(row);
         read.push_back(row);
+        bytes.Make(row.columns, i, made.emplace_back());
+      }
+    }
+    // The bytes that stand for a border order the rows in the same way. The place decides if the keys are equal.
+    for (size_t a = 0; a < read.size(); ++a) for (size_t b = 0; b < read.size(); ++b) {
+      const auto place = [&](size_t i) { return RowPlace{std::span(made[i].bytes).first(made[i].size), made[i].cut, i % 3, i}; };
+      const auto order = place(a).Compare(place(b));
+      const bool earlier = std::pair(a % 3, a) < std::pair(b % 3, b);
+      if (made[a].cut || made[b].cut) {
+        ++cut;
+        CHECK(!(order < 0) || RowBefore(plan, read[a].columns, read[a].row, read[b].columns, read[b].row, false));
+      } else {
+        CHECK((order < 0) == RowBefore(plan, read[a].columns, read[a].row, read[b].columns, read[b].row, earlier) && (order == 0) == (a == b));
       }
     }
     for (const auto& a : read) for (const auto& b : read) {
@@ -132,6 +148,7 @@ void WordsOrderLikeValues() {
     }
   }
   CHECK(decided > all / 2);  // Most comparisons need no values.
+  CHECK(cut > 1000);
 }
 
 void LeastRowOfSeveral() {
