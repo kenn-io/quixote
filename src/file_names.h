@@ -22,7 +22,8 @@ inline std::string_view OtherKindOfFile(std::string_view path) {
     if (dot == name.npos || dot == 0) return {};
     std::string ending(name.substr(dot + 1));
     for (auto& c : ending) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
-    if (const auto* const kind = std::ranges::find(kinds, ending, [](const auto& k) { return k.first; }); kind != kinds.end()) return kind->second;
+    for (const auto& [known, kind] : kinds)
+      if (known == ending) return kind;
     if (std::ranges::find(packed, ending) == packed.end()) return {};
     name = name.substr(0, dot);
   }
