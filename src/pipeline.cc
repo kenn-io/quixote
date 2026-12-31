@@ -7740,6 +7740,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 }  // namespace
 
 std::size_t RunningContext(std::size_t index) { return running_context == SIZE_MAX ? index : running_context; }
+bool RunsAStep() { return running_context != SIZE_MAX; }
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,

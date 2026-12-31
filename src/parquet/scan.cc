@@ -665,7 +665,10 @@ class State final : public ScanState {
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
   void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
-  void ShareCounts(std::shared_ptr<ReaderCounts> counts) override { counts_ = std::move(counts); }
+  void ShareCounts(std::shared_ptr<ReaderCounts> counts) override {
+    counts_ = std::move(counts);
+    has_seats_ = true;
+  }
   void RequestCancel() noexcept override;
   bool IsReading(std::size_t index) const override {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
@@ -817,6 +820,12 @@ class State final : public ScanState {
   const size_t threads_;  // The memory is shared among all of them, also if they do not read.
   // See MayRead(). Other scans can have the same.
   std::shared_ptr<ReaderCounts> counts_ = std::make_shared<ReaderCounts>();
+  bool has_seats_ = false;  // Of a union. Its contexts have other numbers here than in the query.
+  // The number in the query of the context that calls. Only a step can begin a read, and not another read.
+  std::size_t Caller(std::size_t index) const {
+    assert(!has_seats_ || RunsAStep());
+    return RunningContext(index);
+  }
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
   const HiddenRows* hidden_ = nullptr;  // Null as well if the rows were chosen by an earlier scan.
@@ -2323,7 +2332,7 @@ void State::StartRead(QueryState& query, std::size_t index) {
   auto& context = contexts_[index];
   context.reading = true;
   context.io_query = &query;
-  query.StartIO(RunningContext(index), [this, &context] {
+  query.StartIO(Caller(index), [this, &context] {
     if (context.io_query->IsTerminal()) return;
     context.OpenForRead();
     for (auto& column : context.columns) {
@@ -3752,7 +3761,7 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
 template <class Body>
 void State::StartStorageRead(QueryState& query, std::size_t index, Context& context, Body body) {
   if (!context.host) {
-    query.StartIO(RunningContext(index), std::move(body));
+    query.StartIO(Caller(index), std::move(body));
     return;
   }
   auto& reads = host_reads_[index];
