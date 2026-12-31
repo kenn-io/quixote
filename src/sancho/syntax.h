@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // The text of a Sancho program as a tree.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -130,6 +132,7 @@ struct Node {
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
+  bool table = false;                 // Of a Name in a table with parameters: it is that of a table, whatever else has the name there.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
   bool accepted = false;               // Of an Otherwise in a definition. It was checked where it stands, and can be of no use where that is used.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
@@ -203,6 +206,7 @@ struct GroupKey {
   NodePtr value = {};  // Null for a column of the source.
 };
 
+struct Pattern;
 struct Table {
   enum class Kind : uint8_t { Rows, Groups, OneGroup };
   std::string name;
@@ -215,6 +219,33 @@ struct Table {
   bool hindsight = false;
   std::vector<Line> lines = {};
   std::vector<Definition> definitions = {};
+  // Of `table minutes = bars(trades, 1 min)`: what is made, and what each of its parameters gets, or null for a default. Such a table has
+  // nothing else until it is written out. Then `use` is the number of this use among the Uses, which all places in its text have.
+  std::shared_ptr<const Pattern> pattern = {};
+  Place pattern_place = {};
+  std::vector<NodePtr> given = {};
+  std::uint32_t use = 0;
+};
+
+// A table with parameters, such as `table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)`.
+struct Pattern {
+  struct Parameter {
+    std::string name;
+    Place place;
+    NodePtr value = {};  // Its default, or null.
+    bool table = false;  // Whether it stands for a table, and else for a value.
+  };
+  std::string name;
+  Place place;
+  std::vector<Parameter> parameters;
+  Table body;
+  // What stood above it. The body knows no other tables and values of the program.
+  std::set<std::string, std::less<>> tables, constants;
+  std::set<std::string, std::less<>> columns = {};  // Those that whoever reads the body sees in it.
+  const Parameter* Find(std::string_view parameter) const {
+    const auto at = std::ranges::find(parameters, parameter, &Parameter::name);
+    return at == parameters.end() ? nullptr : &*at;
+  }
 };
 
 // A name for a value in the whole program below it: a `let` in the first column, or a parameter, which has a type.
@@ -239,13 +270,17 @@ class WrittenOut {
  public:
   using At = std::function<NodePtr(const Node&, WrittenOut&)>;
   // `accepted` says that the body has been checked where it stands.
-  WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at);
+  // `tables` has the names of tables that stand for others in it, or is null.
+  using Names = std::map<std::string, std::string, std::less<>>;
+  WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at, const Names* tables = nullptr);
   // For the aggregates over the rows that the body is about: one more condition, and the name of these rows. Both can be null.
   NodePtr Body(const Node& body, const Node* also = nullptr, const Node* over = nullptr);
   // A copy of what the caller has written. That keeps its place.
   NodePtr Given(const Node& node);
   // A place in the body, as one of this use.
   Place Moved(Place place);
+  // The number of this use.
+  std::uint32_t use() const { return use_; }
 
  private:
   NodePtr Copy(const Node& node, bool given);
@@ -255,11 +290,16 @@ class WrittenOut {
   const std::size_t most_levels_;
   const bool accepted_;
   const At at_;
+  const Names* const tables_;
   const Node *also_ = nullptr, *over_ = nullptr;
   std::size_t written_ = 0;
   std::unordered_map<std::uint32_t, std::uint32_t> moved_;
   std::unordered_map<const Node*, const Node*> copies_;
 };
+// The names of the tables that its parameters stand for. An argument that is null has its default.
+WrittenOut::Names TablesOf(const Pattern& pattern, const std::vector<NodePtr>& arguments);
+// The table that a use of a Pattern makes. `arguments` has one for each parameter. For a value its names have been settled.
+Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& uses);
 // How deep a tree can be on this thread.
 std::size_t MostLevels();
 // Sets the levels below a node whose parts are in place. Refuses it if there are more than so many.

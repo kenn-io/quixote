@@ -121,8 +121,8 @@ NodePtr WithDepth(Node node, std::size_t most_levels) {
   return std::make_unique<Node>(std::move(node));
 }
 
-WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at)
-    : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), accepted_(accepted), at_(std::move(at)), moved_{{0, use_}} {
+WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at, const Names* tables)
+    : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), accepted_(accepted), at_(std::move(at)), tables_(tables), moved_{{0, use_}} {
   uses_.push_back(std::move(use));
 }
 NodePtr WrittenOut::Body(const Node& body, const Node* also, const Node* over) {
@@ -151,6 +151,12 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
             .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
+  made.table = node.table;
+  if (tables_ && !given && (node.kind == Node::Kind::Name || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
+    if (const auto stands_for = tables_->find(node.text); stands_for != tables_->end()) {
+      made.text = stands_for->second;
+      made.table = true;
+    }
   for (const auto& part : node.parts) made.parts.push_back(copy(part));
   if (const auto& along = node.along) {
     made.along = std::make_unique<Along>(Along{along->way, place(along->place), copy(along->size), along->rows, {}});
@@ -175,6 +181,44 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   auto out = WithDepth(std::move(made), most_levels_);
   copies_[&node] = out.get();
   return out;
+}
+
+WrittenOut::Names TablesOf(const Pattern& pattern, const std::vector<NodePtr>& arguments) {
+  WrittenOut::Names tables;
+  for (std::size_t i = 0; i < pattern.parameters.size(); ++i)
+    if (pattern.parameters[i].table) tables[pattern.parameters[i].name] = (arguments[i] ? arguments[i] : pattern.parameters[i].value)->text;
+  return tables;
+}
+
+Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& uses) {
+  const auto& pattern = *use.pattern;
+  const auto& body = pattern.body;
+  auto tables = TablesOf(pattern, arguments);
+  tables[pattern.name] = use.name;  // In its definitions the table can look into itself.
+  const auto argument = [&](const Node& parameter, WrittenOut& out) {
+    auto value = out.Given(*arguments[static_cast<std::size_t>(pattern.Find(parameter.text) - pattern.parameters.data())]);
+    value->bracketed = true;
+    return value;
+  };
+  WrittenOut out(uses, {std::make_shared<const std::string>(pattern.name), use.pattern_place}, MostLevels(), true, argument, &tables);
+  const auto copy = [&](const NodePtr& node) { return node ? out.Body(*node) : nullptr; };
+  const auto source = tables.find(body.source);
+  Table made{.name = use.name, .place = use.place, .kind = body.kind, .source = source == tables.end() ? body.source : source->second,
+             .source_place = out.Moved(body.source_place), .where = copy(body.where), .hindsight = body.hindsight, .pattern = use.pattern,
+             .pattern_place = use.pattern_place, .use = out.use()};
+  for (const auto& key : body.keys) made.keys.push_back({key.name, out.Moved(key.place), key.time, copy(key.value)});
+  const auto names = [&](const std::vector<std::pair<std::string, Place>>& from) {
+    std::vector<std::pair<std::string, Place>> moved;
+    for (const auto& [name, place] : from) moved.emplace_back(name, out.Moved(place));
+    return moved;
+  };
+  for (const auto& line : body.lines) {
+    detail::ChargePlanWork();
+    auto& written = made.lines.emplace_back(Line{line.kind, out.Moved(line.place), line.name, copy(line.value), line.all, names(line.names), {}, line.hindsight});
+    for (const auto& [key, down] : line.keys) written.keys.emplace_back(copy(key), down);
+  }
+  for (const auto& [name, place, measure, value] : body.definitions) made.definitions.push_back({name, out.Moved(place), measure, copy(value)});
+  return made;
 }
 
 // If a function that is written out in the body has brought this place, then so did this use.
@@ -346,6 +390,7 @@ struct Declared {
   std::map<std::string, Function, std::less<>> functions;
   std::map<std::string, std::size_t, std::less<>> all_functions;  // Also those further down, with their lines.
   std::set<std::string, std::less<>> measures;  // Of all tables.
+  std::map<std::string, std::shared_ptr<const Pattern>, std::less<>> patterns;  // The tables with parameters.
   std::string defining;  // The function whose body is being read, or empty, and
   std::vector<std::string> parameters;  // its own.
   Uses& uses;
@@ -411,11 +456,15 @@ class Parser {
     return names;
   }
   // The name of a table above.
+  [[noreturn]] static void NeedsName(const std::string& pattern, Place place) {
+    NotYet(place, "a table with parameters that has no name of its own here", "write a line such as `table made = " + pattern + "(…)` above, and `made` here");
+  }
   std::pair<std::string, Place> TableName() {
     auto name = Name("a table");
+    if (declared_.patterns.contains(name.first)) NeedsName(name.first, name.second);
     if (!tables_.contains(name.first))
       Refuse(name.second, "there is no table '" + name.first + "' above", "a table can only be made from tables above it");
-    if (Sees("(")) NotYet(name.second, "a table with parameters");
+    if (Sees("(")) Fail("unexpected '('", "'" + name.first + "' is a table and has no parameters");
     return name;
   }
 
@@ -752,6 +801,7 @@ class Parser {
       if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
       if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !(Sees("where", 2) && declared_.measures.contains(t.text))) return OwnCall();
+      if (declared_.patterns.contains(t.text) && ((Sees("(", 1) && !Sees("where", 2)) || Sees("[", 1) || Sees("of", 1) || Sees("as", 1))) NeedsName(word, t.place);
       if (Sees("(", 1)) return Call();
       if ((Sees("[", 1) || Sees("of", 1)) && std::ranges::find(declared_.parameters, t.text) != declared_.parameters.end())
         Refuse(t.place, "'" + word + "' is a parameter, and a function takes values and no tables", "look into the table where the function is used, as in `" + declared_.defining + "(last(quotes of sym through ts).price)`");
@@ -1314,6 +1364,155 @@ Function ParseFunction(Parser& in, const std::string& name, Place place, Declare
   NeedSettled(*out.body, name);
   return out;
 }
+
+// Behind the name of a table with parameters, up to the colon.
+Pattern ParsePattern(Parser& in, const std::string& name, Place place, const Declared& declared) {
+  const std::string example = "write for example `table bars(T, width): each group of T by sym, start = floor(ts, width)`";
+  detail::ChargePlanWork(declared.tables.size() + declared.constants.size());
+  Pattern out{.name = name, .place = place, .tables = declared.tables, .constants = declared.constants};
+  in.Need("(", example);
+  if (in.Sees(")")) Refuse(in.place(), "`" + name + "` has no parameters", "a table without any has no brackets: `table " + name + ": …`");
+  do {
+    const auto [parameter, at] = in.Name("a parameter");
+    if (parameter == name || out.Find(parameter)) Refuse(at, "'" + parameter + "' is there twice", "choose another name for one of them");
+    if (declared.constants.contains(parameter)) Refuse(at, "'" + parameter + "' has a value above", "choose another name for the parameter");
+    if (declared.tables.contains(parameter) || declared.patterns.contains(parameter)) Refuse(at, "there is a table '" + parameter + "' above", "choose another name for the parameter");
+    if (declared.functions.contains(parameter)) Refuse(at, "there is a function '" + parameter + "' above", "choose another name for the parameter");
+    if (in.Sees(":")) Refuse(in.place(), "a parameter of a table has no type", "what it is comes from where the table is made");
+    Pattern::Parameter made{parameter, at};
+    if (in.Take("=")) made.value = in.Expression();
+    else if (!out.parameters.empty() && out.parameters.back().value) Refuse(at, "'" + parameter + "' has no default, and one before it has", "put those with a default last");
+    out.parameters.push_back(std::move(made));
+  } while (in.Take(","));
+  in.Need(")", example);
+  return out;
+}
+
+template <class Visit>
+void ForEachNode(Node& node, const Node* above, const Visit& visit) {
+  detail::CheckStack();
+  visit(node, above);
+  for (const auto& part : node.parts) ForEachNode(*part, &node, visit);
+  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition, &node.over})
+    if (*bound) ForEachNode(**bound, &node, visit);
+  if (!node.along) return;
+  if (node.along->size) ForEachNode(*node.along->size, &node, visit);
+  for (const auto& peer : node.along->peers) ForEachNode(*peer, &node, visit);
+}
+
+// Once its last line is there: what each parameter stands for, and which names whoever reads it sees.
+void FinishPattern(Pattern& out) {
+  auto& body = out.body;
+  const auto stands = [&](const std::string& text) { return const_cast<Pattern::Parameter*>(out.Find(text)); };
+  std::map<const Pattern::Parameter*, std::pair<Place, bool>> found;  // Where it stands first, and whether for a table.
+  const auto use = [&](Pattern::Parameter& parameter, Place place, bool table) {
+    const auto [at, added] = found.try_emplace(&parameter, place, table);
+    if (!added && at->second.second != table)
+      Refuse(place, "'" + parameter.name + "' stands for a " + (table ? "table" : "value") + " here, and for a " + (table ? "value" : "table") + " in line " + std::to_string(at->second.first.line), "use two parameters");
+    parameter.table = table;
+  };
+  const auto new_name = [&](const std::string& name, Place place) {
+    if (stands(name)) Refuse(place, "'" + name + "' is a parameter of `" + out.name + "`", "choose another name");
+  };
+  const auto columns = [&](const std::vector<std::pair<std::string, Place>>& names) {
+    for (const auto& [name, place] : names)
+      if (stands(name)) Refuse(place, "'" + name + "' is a parameter, and here stands the name of a column", "give its value a name first, as in `amount = " + name + "`, and write that");
+  };
+  if (auto* source = stands(body.source)) use(*source, body.source_place, true);
+  const auto settle = [&](const NodePtr& value) {
+    if (value) ForEachNode(*value, nullptr, [&](Node& node, const Node* above) {
+      if (!node.alias.empty()) new_name(node.alias, node.place);
+      if (node.kind == Node::Kind::Call && stands(node.text))
+        Refuse(node.place, "'" + node.text + "' is a parameter and no function", stands(body.source) ? "for a measure of the table write `" + body.source + "." + node.text + "(where …)`" : "choose another name for the parameter");
+      const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey;
+      auto* parameter = rows || node.kind == Node::Kind::Name ? stands(node.text) : nullptr;
+      if (!parameter) return;
+      const bool table = rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node);
+      use(*parameter, node.place, table);
+      if (!table) node.kind = Node::Kind::Parameter;
+    });
+  };
+  for (const auto& key : body.keys) {
+    if (stands(key.name)) Refuse(key.place, "'" + key.name + "' is a parameter, and a group key has a name of its own", "write for example `by group = " + key.name + "`");
+    settle(key.value);
+    out.columns.insert(key.name);
+  }
+  settle(body.where);
+  for (const auto& line : body.lines) {
+    if (line.kind == Line::Kind::Let || line.kind == Line::Kind::Equation) new_name(line.name, line.place);
+    if (line.kind == Line::Kind::Equation) out.columns.insert(line.name);
+    if (line.kind == Line::Kind::Keep && !line.all)
+      for (const auto& [name, place] : line.names) out.columns.insert(name);
+    columns(line.names);
+    settle(line.value);
+    for (const auto& [key, down] : line.keys) settle(key);
+  }
+  for (const auto& definition : body.definitions) {
+    new_name(definition.name, definition.place);
+    settle(definition.body);
+  }
+  for (const auto& parameter : out.parameters) {
+    if (!found.contains(&parameter)) Refuse(parameter.place, "the table `" + out.name + "` does not use its parameter '" + parameter.name + "'", "leave it out, or write it into the table");
+    if (parameter.value) ForEachNode(*parameter.value, nullptr, [&](const Node& node, const Node* above) {
+      if (!node.alias.empty()) new_name(node.alias, node.place);
+      const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey, name = node.kind == Node::Kind::Name;
+      const auto* other = rows || name ? stands(node.text) : nullptr;
+      if (!other || (other->table && (rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node)))) return;
+      const auto* source = stands(body.source);
+      Refuse(node.place, "'" + node.text + "' is a parameter, and the default of another one cannot use it", source ? "for the column of the table write `" + source->name + "." + node.text + "`" : "a default is a value or a column of the table");
+    });
+  }
+}
+
+// Behind `table minutes =`.
+void ParseUse(Parser& in, Table& table, const Declared& declared) {
+  const auto [name, place] = in.Name("a table with parameters");
+  const auto found = declared.patterns.find(name);
+  if (found == declared.patterns.end()) {
+    if (declared.tables.contains(name)) Refuse(place, "'" + name + "' is a table and has no parameters", "write `table " + table.name + ": each row of " + name + "`, and `keep all` below it");
+    if (declared.functions.contains(name)) Refuse(place, "'" + name + "' is a function, and gives a value and no table", "a table is made as in `table minutes = bars(trades, 1 min)`");
+    Refuse(place, "there is no table '" + name + "' with parameters above", "it is made as in `table bars(T, width): each group of T by sym, start = floor(ts, width)`");
+  }
+  const auto& pattern = *found->second;
+  const auto shown = "`" + name + "`";
+  std::string form = name + "(";
+  for (const auto& parameter : pattern.parameters) form += (&parameter == &pattern.parameters.front() ? "" : ", ") + parameter.name;
+  form = "write `" + form + ")`, with a table or a value for each";
+  table.pattern = found->second;
+  table.pattern_place = place;
+  table.given.resize(pattern.parameters.size());
+  in.Need("(", form);
+  bool named = false;
+  std::size_t next = 0;
+  if (!in.Sees(")")) do {
+    const auto at = in.place();
+    auto which = next++;
+    if (in.SeesName() && in.Sees(":", 1)) {
+      named = true;
+      const auto [parameter, here] = in.Name();
+      in.Skip();
+      const auto* known = pattern.Find(parameter);
+      if (!known) Refuse(here, shown + " has no parameter '" + parameter + "'", form);
+      which = static_cast<std::size_t>(known - pattern.parameters.data());
+    } else if (named) {
+      Refuse(at, "an argument without a name stands behind one that has a name", "write its name too, as in `width: 1 min`");
+    }
+    if (which >= pattern.parameters.size()) Refuse(at, shown + " has only " + std::to_string(pattern.parameters.size()) + (pattern.parameters.size() == 1 ? " parameter" : " parameters"), form);
+    const auto& parameter = pattern.parameters[which];
+    if (table.given[which]) Refuse(at, "'" + parameter.name + "' is given twice");
+    table.given[which] = in.Expression();
+  } while (in.Take(","));
+  in.Need(")", form);
+  for (std::size_t i = 0; i < table.given.size(); ++i) {
+    const auto& parameter = pattern.parameters[i];
+    const auto& value = table.given[i] ? table.given[i] : parameter.value;
+    if (!value) Refuse(place, shown + " needs " + (parameter.table ? "a table" : "a value") + " for '" + parameter.name + "'", form);
+    const auto at = table.given[i] ? value->place : place;
+    if (parameter.table && (value->kind != Node::Kind::Name || !declared.tables.contains(value->text)))
+      Refuse(at, "'" + parameter.name + "' of " + shown + " stands for a table" + (value->kind == Node::Kind::Name ? ", and there is no table '" + value->text + "' above" : ""), "write the name of one that stands above");
+    if (!parameter.table && value->kind == Node::Kind::Rows) Refuse(at, "these are rows of a table, and '" + parameter.name + "' of " + shown + " stands for a value", "give the table, and choose its rows in " + shown);
+  }
+}
 }  // namespace
 
 Program Parse(std::string_view text, Uses& uses) {
@@ -1322,9 +1521,18 @@ Program Parse(std::string_view text, Uses& uses) {
   Program program;
   uses.assign(1, {});
   Declared declared{.uses = uses};
-  auto& [tables, constants, functions, all_functions, measures, defining, parameters, all_uses] = declared;
+  auto& [tables, constants, functions, all_functions, measures, patterns, defining, parameters, all_uses] = declared;
   const auto most_levels = MostLevels();
-  enum class In : uint8_t { Nothing, Input, Table } inside = In::Nothing;
+  enum class In : uint8_t { Nothing, Input, Table, Pattern, Made } inside = In::Nothing;
+  std::optional<Pattern> pattern;  // The one whose lines are being read. Its names are those of tables as long as that lasts.
+  const auto finish = [&] {
+    if (!pattern) return;
+    FinishPattern(*pattern);
+    tables = pattern->tables;
+    auto name = pattern->name;
+    patterns.emplace(std::move(name), std::make_shared<const Pattern>(std::move(*pattern)));
+    pattern.reset();
+  };
   auto lines = SplitLines(text);
   for (const auto& [belongs, tokens] : lines)
     if (!belongs && tokens.size() > 2 && tokens[0].text == "function" && tokens[1].kind == Token::Kind::Name && !OfTheLanguage(tokens[1].text))
@@ -1335,9 +1543,11 @@ Program Parse(std::string_view text, Uses& uses) {
     const auto start = in.place();
     if (belongs) {
       if (inside == In::Nothing) Refuse(start, "this line belongs to no table", "the first line of a declaration is not indented");
+      if (inside == In::Made) Refuse(start, "'" + program.tables.back().name + "' has its lines in `" + program.tables.back().pattern->name + "`", "for more of them make a table below: `table more: each row of " + program.tables.back().name + "`, and `keep all`");
       if (inside == In::Input) ParseInputLine(in, program.inputs.back(), declared);
-      else ParseTableLine(in, program.tables.back(), declared);
+      else ParseTableLine(in, inside == In::Pattern ? pattern->body : program.tables.back(), declared);
     } else {
+      finish();
       if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
       const bool hindsight = in.Take("hindsight");
       if (hindsight && !in.Sees("table")) in.Fail("expected 'table', found " + in.Found(), "`hindsight` in the first column marks a whole table");
@@ -1349,7 +1559,7 @@ Program Parse(std::string_view text, Uses& uses) {
                 in.Sees("=", 1) ? "the lines of a table are indented by two spaces"
                                 : "a program is made of tables, such as `table t: each row of trades`, and indented lines below that give each row its values");
       auto [name, place] = in.Name();
-      if (tables.contains(name)) Refuse(place, "there is a table '" + name + "' above", "choose another name");
+      if (tables.contains(name) || patterns.contains(name)) Refuse(place, "there is a table '" + name + "' above", "choose another name");
       if (constants.contains(name)) Refuse(place, "'" + name + "' has a value above", "choose another name");
       if (functions.contains(name)) Refuse(place, "there is a function '" + name + "' above", "choose another name");
       if (function) {
@@ -1377,20 +1587,35 @@ Program Parse(std::string_view text, Uses& uses) {
         program.inputs.push_back({name, place});
         inside = In::Input;
       } else {
-        if (in.Sees("(") || in.Sees("=")) NotYet(in.place(), "a table with parameters");
-        in.Need(":");
         Table table{.name = name, .place = place};
+        if (in.Take("=")) {
+          if (hindsight) Refuse(start, "this mark stands where the table has its lines", "write `hindsight table " + std::string(in.token().text) + "(…): …`");
+          ParseUse(in, table, declared);
+          program.tables.push_back(std::move(table));
+          tables.insert(std::move(name));
+          inside = In::Made;
+          in.End();
+          continue;
+        }
+        if (in.Sees("(")) {
+          pattern = ParsePattern(in, name, place, declared);
+          for (const auto& parameter : pattern->parameters) tables.insert(parameter.name);
+        }
+        in.Need(":");
         table.hindsight = hindsight;
         ParseHeader(in, table);
-        program.tables.push_back(std::move(table));
-        inside = In::Table;
+        if (pattern) pattern->body = std::move(table);
+        else program.tables.push_back(std::move(table));
+        inside = pattern ? In::Pattern : In::Table;
       }
       tables.insert(std::move(name));
     }
     in.End();
   }
+  finish();
   for (const auto& input : program.inputs)
     if (input.columns.empty()) Refuse(input.place, "the input '" + input.name + "' has no columns");
+  if (program.tables.empty() && !patterns.empty()) Refuse({}, "the program makes no table", "write one with `" + patterns.begin()->first + "`, as in `table made = " + patterns.begin()->first + "(…)`");
   if (program.tables.empty()) Refuse({}, "the program has no table", "for example `table fills: each row of trades`");
   return program;
 }
