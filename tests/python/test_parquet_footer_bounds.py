@@ -93,7 +93,9 @@ def test_floating_point_limits(tmp_path, kind):
         marked = db.execute("SELECT row_group_id FROM parquet_metadata(?) WHERE path_in_schema = 'few' AND min_is_exact AND max_is_exact", [str(path)])
         assert {g for g, in marked.fetchall()} == {g for g, group in enumerate(groups) if nan not in group and group != [None]}
 
-        def text(answers):  # Two zeros are the same here, and so is NaN with itself.
+        # NaN is the same as itself here, and so are two zeros. DuckDB takes an exact limit for the answer, and the format wants -0.0 for a
+        # smallest zero and 0.0 for a largest one, whichever the column has. So it says min() = -0.0 here, as it does over files of PyArrow.
+        def text(answers):
             return [str(x if x is None else x + 0.0) for x in answers]
 
         def ask(arrow, frame, relation, column):
