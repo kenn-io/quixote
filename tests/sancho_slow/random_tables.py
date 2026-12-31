@@ -55,7 +55,7 @@ class Lines(Maker):
 
     def atom(self, kind):
         pick = self.random.choice
-        lines, values = [line for line in self.above if line[1] == kind], [name for name, is_a in self.values if is_a == kind]
+        lines, values = [line for line in self.above if line[1] == kind and line[0] not in self.shared], [name for name, is_a in self.values if is_a == kind]
         way = pick(["line", "value", "value", "other", "other"])
         if way == "line" and lines and not self.members:
             name, _, is_column = pick(lines)

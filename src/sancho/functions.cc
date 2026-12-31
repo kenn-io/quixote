@@ -41,10 +41,14 @@ int64_t WholeNumber(const std::string& text) {
   std::from_chars(text.data(), text.data() + text.size(), number);
   return number;
 }
-// A number that is written out and is the same for all rows, such as the digits of a `round`.
-int64_t Constant(const Called& call, std::size_t place, std::string_view what) {
+// A number that is written out and is the same for all rows, such as the digits of a `decimal`. A parameter can only be one that no type depends on,
+// so that a program is right or wrong whatever is given.
+int64_t Constant(const Called& call, std::size_t place, std::string_view what, bool of_type = true) {
   Need(call, place, Kind::Int);
-  if (!Written(*call.arguments[place])) Refuse(call.places[place], std::string(what) + " is the same for all rows, and stands here as a number", "write for example `" + std::string(FindFunction(call.name)->form) + "`");
+  const auto& value = *call.arguments[place];
+  if (!Written(value) && (of_type || value.op != Value::Op::Given))
+    Refuse(call.places[place], std::string(what) + " is the same for all rows" + (of_type ? ", and stands here as a number" : ""),
+           "write for example `" + std::string(FindFunction(call.name)->form) + "`" + (of_type ? "" : ", or use a `let` or a parameter of the program"));
   return WholeNumber(call.arguments[place]->text);
 }
 const auto& kInt = quixote::Type::Int64;
@@ -156,8 +160,10 @@ ValuePtr CheckWhole(Called call) {
 ValuePtr CheckRound(Called call) {
   if (call.arguments.size() == 1) return CheckWhole(std::move(call));
   NeedNumber(call, 0);
-  const auto digits = Constant(call, 1, "how many digits stay after the point");
+  const auto digits = Constant(call, 1, "how many digits stay after the point", false);
   if (digits < 0) Refuse(call.places[1], "the number of digits after the point is not below 0");
+  // It is there, also if the type of the parameter allows that it is not.
+  if (auto known = *call.arguments[1]; known.type.optional) known.type.optional = false, known.nodes = Value{}.nodes, call.arguments[1] = Make(std::move(known));
   const auto type = call.arguments[0]->type;
   // No float has more digits after the point than 1074.
   if (type.kind == Kind::Int || (type.kind == Kind::Decimal && digits >= type.scale) || digits >= 1074) return std::move(call.arguments[0]);
