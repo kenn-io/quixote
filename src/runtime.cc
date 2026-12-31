@@ -215,8 +215,10 @@ struct RuntimeState : MemoryObserver {
     return now - *slice_began >= length.load(std::memory_order_relaxed);
   }
 
-  // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
   static uint64_t NewsOf(ExecutionContext& context) noexcept { return std::atomic_ref(context.news).load(std::memory_order_seq_cst); }
+
+  // Whether the query gets a wake after `generation`, or the context news after `news`, within the time to look, while nobody
+  // else could use this thread.
   bool WakeComes(const QueryState& query, uint64_t generation, ExecutionContext& context, uint64_t news) const {
     // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
     // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
