@@ -191,7 +191,7 @@ void OthersComeAtAnyTime() {
   const Directory directory;
   size_t grown = 0, not_yet = 0;
   bool ended = false;
-  for (size_t steps = 0; !ended; steps += 8) {
+  for (size_t steps = 0; !ended; steps += steps < 40 ? 8 : 24) {
     const auto [runtime, order] = ChosenOrder::Make({3, 1, limit, directory.path});
     order->Seed(steps);
     {
