@@ -293,7 +293,8 @@ class Looks {
     if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8.0 : 1.0) / (at.many ? 4.0 : 1.0)) return false;
     if (!spill_) {
       if (alone || !at.costs.row_bytes) return false;
-      const auto bytes = guess.rows * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));
+      constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
+      const auto bytes = kTables + guess.rows * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }

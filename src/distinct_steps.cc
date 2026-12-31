@@ -46,17 +46,18 @@ bool AddsUp(const BoundExpr& reduction, uint64_t rows) {
 TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
   uint64_t bytes = 0, parts = 0;
   bool text = false, unknown = false;
-  const auto wide = [](const Type& type) { return type.id() == TypeId::Decimal128; };
+  // By measurement. A group has more beside a wide number than beside others.
+  const auto size = [](const Type& type) { return type.id() == TypeId::Decimal128 ? 32 : 8; };
   for (const auto& key : stage.keys) {
     text |= key->type.has_byte_offsets();
     unknown |= key->type.is_nested();
-    bytes += wide(key->type) ? 16 : 8;
+    bytes += size(key->type);
   }
   for (const auto& value : stage.values) {
     const auto& type = value->left ? value->left->type : value->type;
     const bool pair = value->op == Op::CountDistinct, average = value->op == Op::Avg;
     unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && (type.has_byte_offsets() || type.is_nested());
-    bytes += average || wide(type) ? 16 : 8;
+    bytes += average ? 16 : size(type);
     parts += pair ? 0 : average ? 2 : 1;
   }
   // A thread keeps a pair in a table of its own, and hands it on in a chunk. Both can be there.

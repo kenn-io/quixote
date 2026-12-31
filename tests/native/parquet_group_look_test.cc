@@ -174,11 +174,11 @@ void NoQueryFailsBecauseOfTwoSteps(const Folder& folder, const Tables& tables) {
       for (const size_t contexts : {1, 4}) {
         if (contexts == 1 && &sql != &cases[0]) continue;
         size_t two = 0, failed = 0;
-        for (const uint64_t kib : {32768, 12800, 7168, 4096, 2048, 1024, 512}) {
+        for (const uint64_t kib : {409600, 32768, 12800, 7168, 4096, 2048, 1024, 512}) {
           std::optional<RowSums> answers[2];
           for (const bool on : {false, true}) {
             const Looks looks(on);
-            const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
+            const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 512 << 20, disk});
             order->Seed(kib);
             {
               Session session(runtime, kib << 10);
@@ -219,8 +219,8 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
     tables.Register(session, folder);
     return Groupings(*session.Sql("SELECT sum(xs) AS xs, sum(n) AS n FROM (" + With(part, "three") + " UNION ALL " + With(part, "third") + ")").Collect({.profile = true}).profile());
   };
-  // Each needs 564 bytes for a row at most, so 13.5 MB. The sums over both are a grouping as well.
-  const auto all = groupings(64 << 20), some = groupings(40 << 20);
+  // Each needs 564 bytes for a row at most, so 13.5 MB, and 134 MB for the tables. The sums over both are a grouping as well.
+  const auto all = groupings(600 << 20), some = groupings(400 << 20);
   if (all != 5 || some != 4) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(some) + " groupings");
 }
 
@@ -301,7 +301,7 @@ void SourcesHearOfACancel(const Folder& folder, const Tables& tables) {
 // The same query many times at once, and into a file. What the look finds does not stay in the plan.
 void PlansRunManyTimes(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
-  Session session(MakeTestRuntime({8, 2, uint64_t{2} << 30}), 128 << 20);
+  Session session(MakeTestRuntime({8, 2, uint64_t{2} << 30, folder.disk}), 128 << 20);
   tables.Register(session, folder);
   const auto query = session.Sql("SELECT three, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY three");
   const auto expected = Sums(query.Collect());
