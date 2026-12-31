@@ -37,6 +37,13 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest) {
+  ExprNode node{Op::ListZip};
+  node.value = to_shortest;
+  node.fields.reserve(lists.size());
+  for (auto& [name, list] : lists) AddField(node, std::move(name), std::move(list));
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
   return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
 }
@@ -1464,6 +1471,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }();
+  if (node.op == Op::ListZip) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    std::vector<Field> fields;
+    for (const auto& [name, expr] : node.fields) {
+      auto list = Bind(*expr, input, false, extract);
+      if (!list.field.type.is_list()) throw EngineError(ErrorCode::Type, "list_zip requires lists");
+      fields.push_back({name, list.field.type.value_field().type, true, {}});
+      result->fields.push_back(std::move(list.expr));
+    }
+    result->value = node.value;
+    result->type = Type::List(Type::Struct(std::move(fields)));
+    return {result, {"list_zip", result->type, false}};
+  }();
   if (node.op == Op::ListPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     std::vector<Binding> values;
     values.reserve(node.fields.size());
@@ -1639,6 +1658,38 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::MapEntries) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    if (left.field.type.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map_entries requires a map");
+    result->left = left.expr;
+    result->nullable = left.field.nullable;
+    result->type = Type::List(left.field.type.fields().front().type);
+    return {result, {"map_entries(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::ListOrder || node.op == Op::ListFlatten || node.op == Op::ListMeet) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto& type = left.field.type;
+    if (!type.is_list()) throw EngineError(ErrorCode::Type, "list expression requires a list");
+    result->left = left.expr;
+    result->value = node.value;
+    result->nullable = left.field.nullable;
+    result->type = type;
+    std::string name = node.op == Op::ListOrder ? node.value & kListOnce ? "list_distinct" : node.value & kListReverses ? "list_reverse" : "list_sort"
+                       : node.op == Op::ListFlatten ? "flatten" : node.value == kFirstHasAny ? "list_has_any" : node.value == kFirstHasAll ? "list_has_all" : "list_intersect";
+    if (node.op == Op::ListFlatten) {
+      if (!type.value_field().type.is_list()) throw EngineError(ErrorCode::Type, "flatten requires a list of lists");
+      result->type = Type(type.value_field().type);
+    }
+    name += "(" + left.field.name;
+    if (node.op == Op::ListMeet) {
+      const auto right = Bind(*node.right, input, false, extract);
+      if (!right.field.type.is_list() || right.field.type.value_field().type != type.value_field().type)
+        throw EngineError(ErrorCode::Type, "two lists are compared only with elements of the same type");
+      result->right = right.expr;
+      result->nullable = result->nullable || right.field.nullable;
+      if (node.value != kListsShare) result->type = Type::Boolean;
+      name += ", " + right.field.name;
+    }
+    return {result, {name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::ListReduce) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const auto op = static_cast<Op>(node.value);

@@ -4,6 +4,7 @@
 #include "expression_reuse.h"
 #include "list_apply.h"
 #include "list_join.h"
+#include "list_order.h"
 #include "list_reduce.h"
 #include "list_search.h"
 #include "list_series.h"
@@ -572,6 +573,12 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListApply) return ApplyToLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListOrder) return OrderLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListFlatten) return FlattenLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListMeet) return MeetLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListZip) return ZipLists(scratch, slot, expr, batch, begin, count, selection);
+  // A map is stored as the list of its entries.
+  if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
   if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||

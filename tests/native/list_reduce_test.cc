@@ -18,24 +18,6 @@ const std::vector<Type> kTypes{
     Type::Decimal128(9, 2), Type::Decimal128(38, 3), Type::Utf8, Type::LargeUtf8(), Type::Binary(), Type::List(Type::Int32),
     Type::Struct({{"x", Type::Int64}, {"y", Type::Utf8}})};
 
-// An item has the bits of an unsigned number as those of a signed one.
-Int128 ValueOf(const Type& type, const Item& item) {
-  return type.is_unsigned_integer() ? item.number & ((Int128{1} << type.integer_bits()) - 1) : item.number;
-}
-// The order of the values of a type, with NULL last inside of a list or struct.
-int Order(const Type& type, const Item& a, const Item& b) {
-  if (a.null || b.null) return static_cast<int>(a.null) - static_cast<int>(b.null);
-  if (type.has_byte_offsets()) return a.text.compare(b.text);
-  if (!type.is_nested()) return (ValueOf(type, a) > ValueOf(type, b)) - (ValueOf(type, a) < ValueOf(type, b));
-  for (size_t i = 0; i < std::min(a.parts.size(), b.parts.size()); ++i)
-    if (const int order = Order(type.fields()[type.has_list_offsets() ? 0 : i].type, a.parts[i], b.parts[i])) return order;
-  return (a.parts.size() > b.parts.size()) - (a.parts.size() < b.parts.size());
-}
-Items Valid(const Item& list) {
-  Items out;
-  if (!list.null) std::ranges::copy_if(list.parts, std::back_inserter(out), [](const Item& e) { return !e.null; });
-  return out;
-}
 // The first of the least or greatest elements.
 Item Extreme(const Type& type, const Item& list, bool greatest) {
   Item best = Null();
@@ -46,16 +28,6 @@ Item Extreme(const Type& type, const Item& list, bool greatest) {
 Item FirstValid(const Item& list) {
   const auto valid = Valid(list);
   return valid.empty() ? Null() : valid.front();
-}
-Item Part(const Item& list, size_t from, size_t to) {
-  Item out{list.null};
-  if (!list.null) for (size_t i = from; i < std::min(to, list.parts.size()); ++i) out.parts.push_back(list.parts[i]);
-  return out;
-}
-Item Of(Items parts) {
-  Item out{false};
-  out.parts = std::move(parts);
-  return out;
 }
 Item Fields(const Item& list, size_t field) {
   Item out{list.null};
