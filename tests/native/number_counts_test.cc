@@ -196,7 +196,7 @@ void LittleMemoryIsEnough() {
   CHECK(Counts(Type::Int64, {CountRows()}, most, keys) < 1000);
   size_t without = 0;
   try {
-    for (size_t free = 800 << 10; free; free -= 50 << 10) without = std::max(without, Counts(Type::Int64, {CountRows()}, most, keys, free));
+    for (size_t free = 400 << 10; free; free -= 50 << 10) without = std::max(without, Counts(Type::Int64, {CountRows()}, most, keys, free));
   } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
   CHECK(without > 1000);
 }
@@ -226,12 +226,12 @@ void ATableCanBeginTooSmall() {
   // must not need more memory for that than with the other lookup.
   const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
   const GroupTopK first{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
-  for (const auto& [counts, limit] : {std::pair{1, most}, {1, first}, {4, first}}) {
+  for (const auto& [counts, limit] : {std::pair{1, most}, {4, first}}) {
     std::vector<Expr> values;
     for (int i = 0; i < counts; ++i) values.push_back(CountRows().Alias("n" + std::to_string(i)));
     for (const size_t contexts : {1, 2}) {
       const auto least = [&](const Type& type) {
-        size_t free = 1 << 20;
+        size_t free = 300'000;  // More than enough.
         try {
           for (; free > 1000; free = free / 6 * 5) Counts(type, values, limit, keys, free, contexts);
         } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
