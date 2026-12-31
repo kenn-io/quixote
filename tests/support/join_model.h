@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -317,6 +318,7 @@ class Joins {
     return {std::move(rows), stats.total_spilled_bytes > before};
   }
   bool OnDisk(const std::shared_ptr<Runtime>& runtime, uint64_t limit, JoinType type, bool condition, const Pairs& expected) const {
+    const detail::JoinsGoToDisk always;
     auto [rows, spilled] = Run(runtime, limit, type, condition);
     if (!rows) return false;
     std::ranges::sort(*rows);

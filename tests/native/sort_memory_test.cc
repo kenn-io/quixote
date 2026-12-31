@@ -250,10 +250,10 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
   // Another sort needs half of the memory soon. While rows come in, that is a reason to write what there is, and after the
   // first rows are out, to write the others.
   Driver input{.disk = disk};
-  input.before_step = [&](QueryBudget& budget) { budget.state()->sorts_need = input.given < kBatches - 1 ? 512 << 10 : 0; };
+  input.before_step = [&](QueryBudget& budget) { budget.state()->will_need = input.given < kBatches - 1 ? 512 << 10 : 0; };
   CHECK(input.Run() >= kRowBytes / 2);
   Driver output{.disk = disk};
-  output.before_step = [&](QueryBudget& budget) { if (output.got) budget.state()->sorts_need = 512 << 10; };
+  output.before_step = [&](QueryBudget& budget) { if (output.got) budget.state()->will_need = 512 << 10; };
   const auto rest = output.Run();
   CHECK(rest && rest < kRowBytes);
   // The stages below took a third of the memory once and can do so again.
