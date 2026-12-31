@@ -101,10 +101,11 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "zero", "empty", "empty, zero", "CASE WHEN few > 0 THEN price + k END"})
       if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
     // Each type has a value that stands for NULL in the join, such as the first day of 1970. A group with that value stays apart.
+    // Without a directory, nobody knows how long the texts are that an expression makes.
     for (const std::string key : {"DATE '1970-01-01' + zero::INTEGER", "epoch_ms(zero)", "epoch_ms(zero * 1000)::TIMESTAMP_S", "epoch_ms(zero)::TIMESTAMP_NS", "to_timestamp(zero)", "zero::SMALLINT", "zero::USMALLINT", "zero::INTEGER",
                                   "zero::UINTEGER", "zero::UBIGINT", "zero::DECIMAL(9, 2)", "zero::DECIMAL(38, 0)", "zero::VARCHAR", "ltrim(zero::VARCHAR, '0')::BLOB", "nullif(zero, 5) = 0, k"}) {
       const auto took = joins(key, two);
-      if (took != 1) throw std::runtime_error(std::to_string(took) + " joins by " + key);
+      if (took != (disk || key.find("VARCHAR") == std::string::npos)) throw std::runtime_error(std::to_string(took) + " joins by " + key);
     }
     // Lists and structs are grouped by their bytes. Nobody knows how many these are, so without a directory there is one step.
     for (const std::string keys : {"[k, v] AS l", "CASE WHEN n IS NOT NULL THEN [n / 2.0, 0.0] END AS l", "struct_pack(a := nt, b := n) AS s"}) CHECK(joins(keys, two) == disk);
@@ -285,7 +286,7 @@ void RandomQueries(const Folder& folder) {
   constexpr int kQueries = 16;
   for (int i = 0; i < kQueries; ++i) {
     std::string keys, values;
-    for (size_t k = 0, n = 1 + random() % 2; k < n; ++k) keys += pick({"k", "n", "t", "nt", "b", "day", "k // 2", "lower(nt)", "n + 1"}) + " AS k" + std::to_string(k) + ", ";
+    for (size_t k = 0, n = 1 + random() % 2; k < n; ++k) keys += pick({"k", "n", "t", "nt", "b", "day", "DATE '1970-01-01' + zero::INTEGER", "k // 2", "lower(nt)", "n + 1"}) + " AS k" + std::to_string(k) + ", ";
     for (size_t v = 0, n = 2 + random() % 4; v < n; ++v)
       values += (v ? ", " : "") + pick({"count(DISTINCT x)", "count(DISTINCT y)", "count(DISTINCT z)", "count(DISTINCT v)", "count(DISTINCT x) FILTER (WHERE b)", "count(DISTINCT k)", "count(*)", "sum(w)", "avg(price)", "min(z)", "count(v)"}) + " AS v" + std::to_string(v);
     joined += (i % 2 ? disk : memory).Joins("SELECT " + keys + values + " FROM {}" + pick({"", "", " WHERE b", " WHERE x > 3"}) + " GROUP BY ALL") > 0;
