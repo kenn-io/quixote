@@ -116,6 +116,41 @@ int Answers(Session& session) {
   return wrong;
 }
 
+// A row fails a condition that comes before the cutoff, which no row passes. The scan must not leave out the row for the cutoff,
+// also if it cannot test the condition: because the side has several rows, or because it reads a value that a step above computes.
+int FailsBeforeTheCutoff(Session& session) {
+  const auto table = [&](const std::string& sql) { return session.Sql(sql); };
+  const auto f = table("SELECT id, half FROM f"), cutoff = table("SELECT 5000::BIGINT AS w"), none = table("SELECT v FROM none");
+  const auto zero = table("SELECT 0::BIGINT AS v"), several = table("SELECT range - 1 AS v FROM range(3)");
+  const auto hundredth = Lit(int64_t{100}).IntDivide(Col("v")), late = Col("id").GreaterEqual(Col("w"));
+  const auto twice = f.Select({Col("id"), Col("id").Multiply(Lit(int64_t{2})).Alias("twice")});
+  const auto beside = [](const Query& left, const Query& right, const Expr& filter) { return left.Join(right, {}, {}, JoinType::Inner, filter); };
+  struct Order { std::string name; Query fails_first, cutoff_first; };
+  const std::vector<Order> orders = {
+      {"a row beside the only value", beside(beside(f, zero, Col("id").Less(hundredth)), cutoff, late), beside(beside(f, cutoff, late), zero, Col("id").Less(hundredth))},
+      {"a row beside several values", beside(beside(f, several, Col("id").Less(hundredth)), cutoff, late), beside(beside(f, cutoff, late), several, Col("id").Less(hundredth))},
+      {"the only value alone", beside(beside(f, zero, hundredth.Greater(Lit(int64_t{5}))), cutoff, late), beside(beside(f, cutoff, late), zero, hundredth.Greater(Lit(int64_t{5})))},
+      {"several values alone", beside(beside(f, several, hundredth.Greater(Lit(int64_t{5}))), cutoff, late), beside(beside(f, cutoff, late), several, hundredth.Greater(Lit(int64_t{5})))},
+      {"a computed value beside the only value", beside(beside(twice, zero, Col("twice").Less(hundredth)), cutoff, late), beside(beside(twice, cutoff, late), zero, Col("twice").Less(hundredth))},
+      {"a part of a condition", beside(beside(twice, zero, Col("id").Less(Lit(int64_t{0})).Or(Col("twice").Less(hundredth).And(Col("id").GreaterEqual(Col("v"))))), cutoff, late),
+       beside(beside(twice, cutoff, late), zero, Col("twice").Less(hundredth).And(Col("id").GreaterEqual(Col("v"))))},
+      {"the row alone", beside(beside(f, zero, Lit(int64_t{100}).IntDivide(Col("id")).Greater(Col("v"))), cutoff, late), beside(beside(f, cutoff, late), zero, Lit(int64_t{100}).IntDivide(Col("id")).Greater(Col("v")))},
+      {"above the join", beside(f.Join(zero, {}, {}, JoinType::Cross).Filter(Col("id").Less(hundredth)), cutoff, late), beside(f, cutoff, late).Join(zero, {}, {}, JoinType::Cross).Filter(Col("id").Less(hundredth))},
+  };
+  int wrong = 0;
+  const auto got = [](const Query& query) -> std::string {
+    try { return std::to_string(query.Collect().num_rows()); }
+    catch (const EngineError& error) { return error.what(); }
+  };
+  for (const auto& [name, fails_first, cutoff_first] : orders) {
+    if (const auto first = got(fails_first); first.find("division") == std::string::npos) std::cerr << name << ", then the cutoff: " << first << " rows and no error\n", ++wrong;
+    if (const auto last = got(cutoff_first); last != "0") std::cerr << name << ", behind the cutoff: " << last << '\n', ++wrong;
+  }
+  // Without a row beside it nothing is computed.
+  CHECK(got(beside(beside(f, none, Col("id").Less(hundredth)), cutoff, late)) == "0");
+  return wrong;
+}
+
 // A table of the application that has one row.
 class OneRow final : public BatchSource {
  public:
@@ -137,17 +172,18 @@ class OneRow final : public BatchSource {
 // The value belongs to the run. A query that runs again reads its tables again, and runs at the same time do not see the
 // values of each other.
 void EachRunHasItsValue(Session& session) {
-  std::atomic<int64_t> next{0};
-  session.RegisterQuery("next", session.FromSource(OneRow::Of(), [&](const ScanRequest&) { return std::make_shared<OneRow>(next.fetch_add(100)); }));
+  // Each run needs rows that the one before it could do without.
+  std::atomic<int64_t> next{900};
+  session.RegisterQuery("next", session.FromSource(OneRow::Of(), [&](const ScanRequest&) { return std::make_shared<OneRow>(next.fetch_sub(100)); }));
   const auto query = session.Sql("SELECT min(id) AS least FROM f WHERE id >= (SELECT v FROM next)");
-  for (const int64_t expected : {0, 100, 200}) CHECK(Run(query).answer == expected);
+  for (const int64_t expected : {900, 800, 700}) CHECK(Run(query).answer == expected);
   std::vector<int64_t> answers(4);
   {
     std::vector<std::jthread> threads;
     for (auto& answer : answers) threads.emplace_back([&] { answer = Run(query).answer; });
   }
   std::ranges::sort(answers);
-  CHECK(answers == std::vector<int64_t>({300, 400, 500, 600}));
+  CHECK(answers == std::vector<int64_t>({300, 400, 500, 600}));  // 600 to 300, in any order.
   // A table that has changed. Each statement sees the rows of its time.
   session.Execute("CREATE TABLE change AS SELECT 950::BIGINT AS v");
   const std::string since = "SELECT count(*) FROM f WHERE id >= (SELECT v FROM change)";
@@ -209,6 +245,7 @@ int main() {
     Session session(MakeTestRuntime({threads, 1, 64 << 20}), 32 << 20);
     Tables(session, (dir / ("f" + std::to_string(threads) + ".parquet")).string());
     wrong += Answers(session);
+    wrong += FailsBeforeTheCutoff(session);
     EachRunHasItsValue(session);
     EndsWhileTheScanWaits(session);
   }

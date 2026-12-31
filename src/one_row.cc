@@ -96,11 +96,13 @@ class Replacer {
   const Whole& whole_;
 };
 
-// Whether a condition is false or NULL for every row, because one of its constants is NULL.
+// Whether a condition is false or NULL for every row, because of its constants.
 bool NeverHolds(const BoundExpr& e) {
   CheckStack();
   const auto null = [](const auto& operand) { return operand && operand->op == Op::TypedNull; };
   switch (e.op) {
+    case Op::TypedNull: return true;
+    case Op::Literal: return !e.value;
     case Op::And: return NeverHolds(*e.left) || NeverHolds(*e.right);
     case Op::Or: return NeverHolds(*e.left) && NeverHolds(*e.right);
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::Between:
@@ -119,6 +121,12 @@ ExprPtr OnlyRow::Value(size_t column) const {
   return found == values_.end() ? nullptr : found->second;
 }
 
+void WaitingConditions::Add(const BoundExpr& condition, ExprPtr copy, Copy says) {
+  if (closed) return;
+  closed = (!copy || says == Copy::Weaker) && !IsNonThrowingScanExpr(condition);
+  if (copy && !closed) exprs.push_back(std::move(copy));
+}
+
 std::optional<std::vector<ExprPtr>> WaitingConditions::WithConstants(const std::shared_ptr<QueryBudget>& budget) const {
   const DroppedErrors dropped;
   const auto value = [&](const BoundExpr& column) {
@@ -127,19 +135,21 @@ std::optional<std::vector<ExprPtr>> WaitingConditions::WithConstants(const std::
   };
   const auto whole = [&](const ExprPtr& expr) { return expr->op == Op::Literal || expr->op == Op::TypedNull ? expr : Compute(expr, budget); };
   const Replacer replacer(value, whole);
-  std::vector<ExprPtr> known;
+  WaitingConditions known;
   for (const auto& expr : exprs) {
     ExprPtr condition;
     try {
       condition = replacer.Replace(expr);
     } catch (const EngineError&) {
-      break;
+      // The same as a value that is not known: only a row that comes to the condition makes that an error.
     }
-    if (!condition) continue;
-    if (NeverHolds(*condition)) return {};
-    known.push_back(std::move(condition));
+    known.Add(*expr, std::move(condition), Copy::Complete);
+    if (known.closed) break;
+    if (!known.empty() && NeverHolds(*known.exprs.back())) return {};
   }
-  return known;
+  // What is left of a condition on the values alone says nothing about the rows.
+  std::erase_if(known.exprs, [](const auto& condition) { return condition->op == Op::Literal; });
+  return std::move(known.exprs);
 }
 
 bool FailsOnlyByValues(const ExprPtr& condition) {

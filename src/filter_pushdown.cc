@@ -172,10 +172,15 @@ class Pusher {
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
   // What conditions on the rows of a stage say about the rows that pass its own conditions.
-  std::vector<ExprPtr> Through(const BoundPlan& stage, const std::vector<ExprPtr>& conditions) const {
-    std::vector<ExprPtr> below;
-    if (LetsThrough(stage))
-      for (const auto& condition : conditions) if (auto moved = Below(stage, {condition, 0})) below.push_back(std::move(moved->expr));
+  WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
+    WaitingConditions below{{}, conditions.values};
+    if (!LetsThrough(stage)) return below;
+    for (const auto& condition : conditions.exprs) {
+      bool all = true;
+      VisitColumnRefs(*condition, [&](size_t c) { all = all && (c >= WaitingConditions::kFirstValue || !stage.order.empty() || ColumnBelow(stage, c)); });
+      auto moved = Below(stage, {condition, 0});
+      below.Add(*condition, moved ? std::move(moved->expr) : nullptr, all ? WaitingConditions::Copy::Complete : WaitingConditions::Copy::Weaker);
+    }
     return below;
   }
 
@@ -285,21 +290,24 @@ class Pusher {
     return std::ranges::any_of(keys, [](const auto& key) { return key->type.has_byte_offsets(); }) ? 48 : 4;
   }
 
+  // The column of the rows that a stage reads which it hands on as this one, or none if it computes it.
+  static std::optional<size_t> ColumnBelow(const BoundPlan& stage, size_t c) {
+    const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
+    const auto& columns = stage.aggregate ? stage.keys : stage.values;
+    // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
+    // and shows one of them.
+    if (c >= columns.size() || columns[c]->op != Op::Column) return {};
+    if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
+    return columns[c]->column;
+  }
+
   // The condition on the rows that the stage reads. None if it says something else there.
   static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
     if (!stage.order.empty()) return condition;
     const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
-    const auto& columns = stage.aggregate ? stage.keys : stage.values;
-    auto expr = Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
-      if (c >= WaitingConditions::kFirstValue) return c;
-      // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
-      // and shows one of them.
-      if (c >= columns.size() || columns[c]->op != Op::Column) return {};
-      if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
-      return columns[c]->column;
-    });
+    auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); });
     if (!expr) return {};
-    return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
+    return Condition{std::move(*expr), groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves};
   }
 
   // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
@@ -755,9 +763,10 @@ WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> 
   const Pusher pusher(false);
   for (const auto& stage : stages) {
     if (conditions.empty()) break;
-    // A row that fails one of the stage's own conditions must come there.
-    const bool safe = std::ranges::all_of(stage->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
-    conditions.exprs = safe ? pusher.Through(*stage, conditions.exprs) : std::vector<ExprPtr>{};
+    // The stage's own conditions come first, and nothing here copies them.
+    WaitingConditions own;
+    for (const auto& predicate : stage->predicates) own.Add(*predicate, nullptr, WaitingConditions::Copy::Weaker);
+    conditions = own.closed ? WaitingConditions{} : pusher.Through(*stage, conditions);
   }
   return conditions;
 }
@@ -769,14 +778,11 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
   // time can fail.
   if ((!every_pair && join.type != JoinType::Left && join.type != JoinType::LeftSemi && join.type != JoinType::LeftAnti) ||
       (join.asof && join.asof->aggregates)) return out;
-  const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
-  if (!every_pair && join.filter && !std::ranges::all_of(join.filter->predicates, safe)) return out;
   const size_t left_columns = join.left.plan->schema.fields.size();
-  bool goes_on = true;
   // `output` tells whether the condition reads the rows that the join gives, and not all columns of both sides.
   const auto add = [&](const ExprPtr& condition, bool output) {
-    if (!goes_on) return;
-    bool all = true, reads_row = false, reads_value = false;
+    if (out.closed) return;
+    bool all = true, reads_value = false;
     const auto place = [&](size_t c) -> std::optional<size_t> {
       if (c >= WaitingConditions::kFirstValue) return c;
       if (output && !join.output_columns.empty()) c = join.output_columns.at(c);
@@ -793,22 +799,27 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
     VisitColumnRefs(*condition, [&](size_t c) {
       const auto at = place(c);
       all = all && at;
-      (at && *at < WaitingConditions::kFirstValue ? reads_row : reads_value) |= at.has_value();
+      reads_value = reads_value || (at && *at >= WaitingConditions::kFirstValue);
     });
-    const auto moved = all ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
-    // A row that fails here must come here, so no later condition can go ahead of this one.
-    goes_on = moved ? FailsOnlyByValues(moved) : IsNonThrowingScanExpr(*condition);
-    if (goes_on && moved && reads_row && reads_value) out.exprs.push_back(moved);
+    // One that reads the rows alone is tested where the planner wanted it.
+    auto moved = all && reads_value ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
+    if (moved && !FailsOnlyByValues(moved)) moved = nullptr;
+    out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
+  };
+  // For a condition that says nothing about the left rows of the join, but can fail.
+  const auto pass = [&](const std::vector<ExprPtr>& conditions) {
+    for (const auto& condition : conditions) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
   };
   const auto add_all = [&](const std::vector<ExprPtr>& conditions, bool output) {
     Conditions parts;
     for (const auto& condition : conditions) AddConjuncts(condition, parts);
     for (const auto& part : parts) add(part.expr, output);
   };
-  if (every_pair && join.filter) add_all(join.filter->predicates, false);
+  if (join.filter && every_pair) add_all(join.filter->predicates, false);
+  else if (join.filter) pass(join.filter->predicates);
   if (Computes(above)) add_all(above.predicates, true);
-  else goes_on = goes_on && std::ranges::all_of(above.predicates, safe);
-  for (const auto& condition : Pusher(false).Through(above, later.exprs)) add(condition, true);
+  else pass(above.predicates);
+  for (const auto& condition : Pusher(false).Through(above, later).exprs) add(condition, true);
   return out;
 }
 

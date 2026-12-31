@@ -31,7 +31,8 @@ class OnlyRow {
 
 // Conditions that rows have to pass further up in the plan, and that need the values of such rows. A scan that starts after these are
 // known tests a copy of the conditions. The conditions themselves stay where they are, so a copy that says less, or none, only
-// costs time.
+// costs time. But a row that fails a condition has to come there. So behind one that can fail there are only copies if its own is
+// complete, and is computed first: copies are missing at the end of the list, and never in the middle.
 struct WaitingConditions {
   // A column from this one on stands for one of `values`.
   static constexpr size_t kFirstValue = SIZE_MAX / 2;
@@ -41,12 +42,16 @@ struct WaitingConditions {
   };
   std::vector<std::shared_ptr<const BoundExpr>> exprs;  // In the order in which rows come to them.
   std::vector<Value> values;
+  bool closed = false;  // Nothing comes behind these.
 
   bool empty() const { return exprs.empty(); }
-  // The conditions with constants in place of the values, as far as these are known. One that computes something of a value which
-  // fails ends the list: only a row that comes to it makes that an error. Nothing if no row can pass, because a value is NULL.
+  // Adds the next condition, or what it says about other rows. Everything that gets into the list, on the way down and when the
+  // values are known, comes through here.
+  enum class Copy { Complete, Weaker };
+  void Add(const BoundExpr& condition, std::shared_ptr<const BoundExpr> copy, Copy says);
+  // The conditions with constants in place of the values. Nothing if no row can pass, because a value is NULL or does not pass itself.
   std::optional<std::vector<std::shared_ptr<const BoundExpr>>> WithConstants(const std::shared_ptr<QueryBudget>& budget) const;
 };
-// Whether a condition with such columns cannot fail on a row if what it computes of the values alone does not.
+// Whether a condition with such columns cannot fail on a row if what it computes of the values alone does not fail.
 bool FailsOnlyByValues(const std::shared_ptr<const BoundExpr>& condition);
 }  // namespace quixote::detail
