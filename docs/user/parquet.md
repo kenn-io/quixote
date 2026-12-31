@@ -292,13 +292,10 @@ can skip whole row groups before reading those children.
 
 A query that needs one field of a struct, as in `SELECT sum(shop.size) FROM 'visits.parquet'`,
 reads this field and not the rest of the struct. This is also so for a field of
-a struct in a struct, such as `shop.address.city`, and for a field that is a list
-or a map. Two cases still read the whole struct:
-
-- The query asks for a field of the structs in a list or a map.
-- Only a step after a join, a window function, a `UNION ALL` or a `LIMIT` takes the field out.
-  Take it out in a subquery below that step:
-  `SELECT sum(v.size) FROM (SELECT town, shop.size AS size FROM 'visits.parquet') v JOIN towns ON v.town = towns.id`.
+a struct in a struct, such as `shop.address.city`, for a field that is a list or
+a map, and if a join, a view or a `LIMIT` stands between the file and the field.
+The whole struct is read if the query needs all of it, as with `SELECT shop` or
+`GROUP BY shop`. A field of the structs in a list or a map is not read alone.
 
 The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow

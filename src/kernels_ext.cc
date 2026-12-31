@@ -657,6 +657,6 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
 }
 
 void ThrowSumOverflow(const Place& sum) {
-  ThrowAt(sum, ErrorCode::Invalid, "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. For lengths of time, add up their seconds, as in sum(epoch(x))");
+  ThrowAt(sum, ErrorCode::Invalid, kIntegerSumOverflow);
 }
 }  // namespace quixote::detail
