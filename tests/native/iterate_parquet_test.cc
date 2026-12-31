@@ -171,8 +171,9 @@ void TestGroupedFileIsKept(const Files& files, std::size_t workers) {
   CheckIdle(*runtime);
 }
 
-// Parts of the step that read the same WITH read its file once, and so does the query around the recursion. But rows of which it may
-// need only the first few come from a scan of their own, so that they do not wait for the last one.
+// Parts of the step that keep all rows of the same WITH, with the same columns, read its file once. If one of them, or the query around
+// the recursion, keeps only a few of these rows, each reads the file for itself. So nobody has to hold all of them, to wait for the last
+// one, or to compute a column that it does not need.
 void TestAWithThatPartsOfTheStepRead(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
   Session session(runtime, 32 << 20);
@@ -190,9 +191,14 @@ void TestAWithThatPartsOfTheStepRead(const Files& files, std::size_t workers) {
   CHECK(scans(walk("r", 0) + ", u(n, d) AS (SELECT 1::BIGINT, 0 UNION SELECT z.b, d + 1 FROM u" + step.substr(0, step.find(" WHERE")) +
               " JOIN f z ON z.a = y.b WHERE d < 4) SELECT n FROM u") == 1);
   CHECK(scans(walk("r", 0) + walk("u", 1) + " SELECT r.n FROM r JOIN u ON r.d = u.d") == 1);
-  CHECK(scans(walk("r", 0) + " SELECT n FROM r UNION ALL SELECT a FROM f") == 1);
-  CHECK(scans(walk("r", 0) + " SELECT count(*) FROM r JOIN f ON a = n") == 1);
+  CHECK(scans(walk("r", 0) + " SELECT count(*) FROM r JOIN f ON a = n") == 1);  // A join shares it in any case.
   CHECK(scans(walk("r", 0) + " SELECT a FROM f UNION ALL SELECT n FROM r LIMIT 3") == 3);
+  CHECK(scans(", r(n, d) AS (SELECT 0::BIGINT, 0 UNION SELECT y.a, d + 1 FROM r JOIN f x ON x.a = n JOIN (SELECT a, a % 100 AS b FROM f) y ON y.b = x.b"
+              " WHERE d < 4) SELECT n FROM r") == 2);
+  for (const std::string part : {"(SELECT a, max(b) AS b FROM f GROUP BY a)", "(SELECT DISTINCT b AS a, b FROM f)", "(SELECT * FROM f WHERE b > 9)",
+                                 "(SELECT * FROM f ORDER BY a LIMIT 9)", "(SELECT * FROM f WHERE a IN (SELECT 5 * i FROM range(9) AS t(i)))"})
+    CHECK(scans(", r(n, d) AS (SELECT 0::BIGINT, 0 UNION SELECT y.b, d + 1 FROM r JOIN f x ON x.a = n JOIN " + part + " y ON y.a = x.b WHERE d < 4)"
+                " SELECT n FROM r") == 2);
   CheckIdle(*runtime);
 }
 

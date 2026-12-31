@@ -1,4 +1,5 @@
-# The step of a recursion can use a WITH several times. It is computed once for all of them, and each use still gets its own rows.
+# The step of a recursion can use a WITH several times. If all uses keep all of its rows and need the same columns, it is computed
+# once for them. Each still gets its own rows.
 statement ok
 CREATE TABLE works AS SELECT i AS person, i // 4 AS team, i % 5 AS day FROM range(40) AS r(i) UNION ALL SELECT i * 4 + 3, i + 1, 9 FROM range(9) AS r(i)
 
@@ -118,3 +119,21 @@ WITH RECURSIVE f AS (SELECT team, person, 90 // (max(person) - 39) AS share FROM
 SELECT count(*) AS n FROM s
 ----
 division by zero
+
+# But not in one that nobody needs. Here the LIMIT ends the query before the recursion begins that reads the sum, which is too large.
+query
+WITH RECURSIVE f AS (SELECT x, count(*) AS n, sum(v) AS total FROM (VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, 1)) AS t(x, v) GROUP BY x),
+     s(m) AS (SELECT 1::BIGINT UNION ALL SELECT b.total::BIGINT FROM s JOIN f a ON a.x = s.m JOIN f b ON b.x = a.x WHERE s.m = 1)
+SELECT count(*) AS n FROM f UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+2
+
+query
+WITH RECURSIVE f AS (SELECT x, count(*) AS n, sum(v) AS total FROM (VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, 1)) AS t(x, v) GROUP BY x),
+     s(m, d) AS (SELECT 1::BIGINT, 0 UNION ALL SELECT b.n, d + 1 FROM s JOIN f a ON a.x = s.m JOIN f b ON b.x = a.x AND a.n = b.n WHERE d < 2),
+     u(m, d) AS (SELECT 1::BIGINT, 0 UNION ALL SELECT b.total::BIGINT, d + 1 FROM u JOIN f a ON a.x = u.m JOIN f b ON b.x = a.x AND a.total = b.total WHERE d < 2)
+SELECT count(*) AS n FROM s UNION ALL SELECT count(*) FROM u LIMIT 1
+----
+n int64
+3

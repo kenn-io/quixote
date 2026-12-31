@@ -314,6 +314,23 @@ bool HasSharedWork(const QueryData& node) {
   return false;
 }
 
+// The columns of its input that a node needs for these ones of its own, if it gives all rows and does no more than choose columns.
+std::optional<std::vector<size_t>> ChosenColumns(const QueryData& node, std::vector<size_t> columns) {
+  if (!node.left || node.right || node.IsRecursion()) return {};
+  const auto own = node.bind(BindInput(node.left->plan->schema));
+  for (auto stage = &own; stage; stage = stage->upstream.get()) {
+    if (stage->ExtendsRows() || stage->aggregate || stage->distinct != BoundPlan::Distinct::None || stage->row_limit || stage->single_row ||
+        !stage->predicates.empty() || !stage->order.empty()) return {};
+    for (auto& column : columns) {
+      if (stage->values[column]->op != Op::Column) return {};
+      column = stage->values[column]->column;
+    }
+  }
+  std::ranges::sort(columns);
+  columns.erase(std::ranges::unique(columns).begin(), columns.end());
+  return columns;
+}
+
 // An unfused consumer needs every value. A fused aggregate may require
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
@@ -452,15 +469,16 @@ class SharedPlanner {
   // then comes without sharing too. A total, which is one row, is shared if every reader is sure to read it, as in the
   // arms of a UNION ALL without a LIMIT. It comes only after all rows below it, so nobody waits longer for it. That is
   // not so simple for groups: there can be many to hold, and a reader with a filter on the keys may do without some
-  // that are large, or fail. A recursion takes all rows of the parts of its step that it keeps, before a round goes on. So
-  // what they read is shared as in a join, unless another reader may stop early or gives its first rows sooner alone.
+  // that are large, or fail. A recursion holds all rows of the parts of its step that it keeps. If all readers are such
+  // parts and need the same columns, sharing holds these once and not for each reader. Any other reader may hold only a few
+  // rows, or need a value that fails and never run, and a query must not end in an error because it saves time.
   // `whole` is whether the caller takes all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
     Read(uses_.at(order_.back()), 0, whole ? Sure::Values : Sure::Nothing);
-    uses_.at(order_.back()).leaves_rows = uses_.at(order_.back()).early = !whole;
+    uses_.at(order_.back()).leaves_rows = !whole;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
@@ -469,12 +487,13 @@ class SharedPlanner {
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (use.needs_values && ((optional && !use.streams_to_union) || (use.kept && !use.early))) ||
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) || use.kept ||
                          (use.repeated >= kRepeated && use.sure == Sure::Values) ||
                          (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
       const size_t scope = use.runs ? use.scope : NewScope(use.scope);
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
+      const auto needed = node.IsRecursion() ? NeededOf({node.input->iterate->step->input, node.input->iterate->step->plan}, {}) : NeededColumns{};
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
@@ -497,8 +516,16 @@ class SharedPlanner {
         const bool may_not_run = (!use.share && use.may_not_run) || MayNotRun(node, place, !leaves_rows);
         upstream.may_not_run |= may_not_run;
         upstream.leaves_values |= !needs_values;
-        upstream.kept |= use.kept || (node.IsRecursion() && place > 0);
-        upstream.early |= stops || (!use.share && use.early && !ReadsAll(node, place));
+        std::optional<std::vector<size_t>> kept;
+        if (const auto part = needed.find(input.plan.get()); place > 0 && part != needed.end()) {
+          kept.emplace();
+          for (size_t c = 0; c < part->second.size(); ++c)
+            if (part->second[c]) kept->push_back(c);
+        } else if (use.kept) {
+          kept = ChosenColumns(node, *use.kept);
+        }
+        if (upstream.reads == 1) upstream.kept = std::move(kept);
+        else if (upstream.kept != kept) upstream.kept.reset();
         upstream.leaves_rows |= may_not_run || stops || (leaves_rows && !ReadsAll(node, place));
         ++place;
       });
@@ -593,9 +620,8 @@ class SharedPlanner {
     Sure sure = Sure::Nothing;
     // Whether some reader may not run, may leave rows, or may leave values.
     bool may_not_run = false, leaves_rows = false, leaves_values = false;
-    // Whether a part that a recursion keeps reads it, and whether some reader that runs may stop before the last row, or
-    // hand on its first rows before that.
-    bool kept = false, early = false;
+    // The columns that each reader needs, if all are parts of a step whose rows a recursion keeps as they are here.
+    std::optional<std::vector<size_t>> kept;
     JoinChild result;
   };
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
