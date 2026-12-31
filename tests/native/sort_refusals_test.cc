@@ -224,10 +224,10 @@ struct Tally {
   size_t runs = 0, failed = 0, wrote = 0;  // `wrote` counts the runs that gave all rows and went to disk only because of a refusal.
 };
 
-// Refuses one request of the sort after another, or only a sample of them, and as many after it.
-void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, bool sample, Tally& tally) {
+// Refuses one request of the sort after another, or only a sample of about so many, and as many after it.
+void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, size_t sample, Tally& tally) {
   const auto usual = sort.Run(memory, disk);
-  const auto step = sample ? 1 + usual.asked / 10 : 1;
+  const auto step = sample ? 1 + usual.asked / sample : 1;
   size_t start = 1;
   for (const size_t times : {size_t{1}, size_t{3}, size_t{12}, SIZE_MAX}) {
     for (size_t first = start++;; first += step) try {
@@ -287,11 +287,20 @@ int main(int argc, char** argv) {
           const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
           const auto before = tally;
           RefuseLargePieces(sort, disk.path);
-          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, !all, tally), CancelEach(sort, memory, disk.path, !all);
+          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, all ? 0 : 10, tally), CancelEach(sort, memory, disk.path, !all);
           if (all) std::cout << sort.Show(fits) << ": " << tally.runs - before.runs << " runs, " << tally.failed - before.failed << " failed, " << tally.wrote - before.wrote << " wrote" << std::endl;
         }
       }
     }
+  }
+  // A merge of many small parts by several contexts. The first part has to go on where it was, and the others begin again.
+  sort_step_rows.piece = 1 << 10;
+  const Shape many{"many batches", std::vector<int64_t>(60, 400)};
+  for (const bool ordered : {true, false}) {
+    const Sort sort{many, By::Numbers, {}, false, 4, ordered};
+    const auto divided = MergeParts::Divided().load();
+    for (const uint64_t memory : {320 << 10, 380 << 10}) RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
+    CHECK(MergeParts::Divided() - divided > 100);
   }
   std::cout << MergeParts::Divided() << " merges divided" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
