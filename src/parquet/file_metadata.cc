@@ -2695,6 +2695,7 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
       // A guess, and what is certain: a text is at most as long as all that is encoded.
       decoded += std::max(0.0, values * 32 - plain);
       most = values * plain;
+      extent.text_certain = false;
     }
     if (text) decoded += text_bytes, extent.text += text_bytes;
     extent.decoded += decoded;

@@ -253,15 +253,16 @@ class TextSizes {
   // pieces of the same text, and each of them can be nearly all of it.
   bool Add(const BoundPlan& alone) {
     if (!alone.values.front()->type.has_byte_offsets()) return true;
-    if (alone.upstream || !IsStored(*alone.values.front())) return false;
+    // Rows that two parts of the query share come from another part, and there is nothing yet that could tell.
+    if (alone.upstream || !IsStored(*alone.values.front()) || (!input_.scan && !input_.table)) return false;
     const auto wanted = ColumnsFor(input_, alone, false);
     for (size_t c = 0; c < wanted.size(); ++c) {
       const auto type = input_.schema.fields[c].type;
       if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
       if (input_.scan) {
         const auto all = input_.scan->TextBytes(c, bottom_->predicates);
-        certain &= all.has_value();
-        bytes += all.value_or(0);
+        certain &= all.certain;
+        bytes += all.bytes;
         continue;
       }
       for (const auto& batch : input_.table->batches()) {

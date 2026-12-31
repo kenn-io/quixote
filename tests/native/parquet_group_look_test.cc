@@ -14,6 +14,7 @@
 #include "chosen_order.h"
 #include "group_look.h"
 #include "parquet_answers.h"
+#include "parquet_pages.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "run_test.h"
@@ -313,6 +314,50 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
     if (steps(480 << 20, "substr(k, 2) AS other, k") != 2 || steps(380 << 20, "substr(k, 2) AS other, k") != 1 || steps(380 << 20) != 2) throw std::runtime_error("two pieces of a key, every " + apart + " rows");
     if (steps(480 << 20, "k", "substr(k, 2)") != 2 || steps(380 << 20, "k", "substr(k, 2)") != 1) throw std::runtime_error("texts that are counted, every " + apart + " rows");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
+  }
+}
+
+// Two parts of a query can share the rows that a filter leaves of a table. Then a grouping reads rows that no file and no table has,
+// and without a directory nobody knows how long its texts are. Each part reads a file by itself.
+void SharedRowsHaveNoLengths(const Folder& folder, const Tables& tables) {
+  const std::string some = "WITH s AS (SELECT three, word, x FROM {} WHERE r % 3 < 2) ", part = "(SELECT three, count(DISTINCT word) AS words, max(word) AS m FROM s GROUP BY three)";
+  for (const auto& disk : {folder.disk, std::filesystem::path()})
+    for (const std::string table : {"rows", "memory"})
+      for (const auto& rest : {"SELECT s.x, g.* FROM s JOIN " + part + " AS g ON s.three = g.three",
+                               "SELECT g.*, h.n FROM " + part + " AS g JOIN (SELECT word, count(*) AS n FROM s GROUP BY word) AS h ON g.m = h.word"}) {
+        Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30, disk}), 512 << 20);
+        tables.Register(session, folder);
+        std::optional<RowSums> answers[2];
+        for (const bool on : {false, true}) {
+          const Looks looks(on);
+          const auto answer = session.Sql(With(some, table) + rest).Collect({.profile = true});
+          answers[on] = Sums(answer);
+          const auto more = Groupings(*answer.profile()) - (rest.find(" AS h ") == std::string::npos ? 1 : 2);
+          if (more != (on && (!disk.empty() || table == "rows")))
+            throw std::runtime_error(std::to_string(more) + " more steps with" + (disk.empty() ? "out" : "") + " a directory: " + table + ", " + rest);
+        }
+        CHECK(answers[0]->rows && answers[0]->SameRows(*answers[1]));
+      }
+}
+
+// A file can have each text once, in a dictionary, and not say how long all of them are together. A text that a file does not have
+// but its list does, such as a partition, is in no metadata either. Two steps need memory for each copy, so without a directory
+// they need to know.
+void RepeatedTextsNeedMemory() {
+  const Looks looks(true);
+  std::vector<int64_t> keys, numbers;
+  std::vector<std::optional<std::string>> texts;
+  for (int64_t r = 0; r < kRows; ++r) keys.push_back(r * 7919 % 8000), numbers.push_back(r), texts.push_back(std::to_string(r % 50) + std::string(300, '.'));
+  for (const auto& [coding, sizes, steps] : {std::tuple{Coding::Dictionary, true, 2}, {Coding::Dictionary, false, 1}, {Coding::EndsEarly, false, 1}, {Coding::Plain, false, 2}}) {
+    const auto bytes = MakeFile({Integers("k", keys), Integers("x", numbers), Texts("t", texts, coding)}, {.group_rows = 3000, .page_rows = 1000, .text_sizes = sizes});
+    Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), 512 << 20);
+    auto file = InMemory(bytes);
+    file.values = {{"place", Value::Utf8(std::string(300, 'p'))}};
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{"k", Type::Int64}, {"x", Type::Int64}, {"t", Type::Utf8}, {"place", Type::Utf8}}}));
+    for (const std::string more : {"count(DISTINCT t)", "count(DISTINCT x), min(t)", "count(DISTINCT x), max(place)", "count(DISTINCT x)"}) {
+      const auto took = Groupings(*session.Sql("SELECT k, count(*) AS n, " + more + " FROM t GROUP BY k").Collect({.profile = true}).profile());
+      if (took != (more.find("place") != std::string::npos ? 1 : more == "count(DISTINCT x)" ? 2 : steps)) throw std::runtime_error(std::to_string(took) + " steps for " + more + ", coding " + std::to_string(static_cast<int>(coding)));
+    }
   }
 }
 
@@ -620,6 +665,8 @@ int main() {
     RUN(NoQueryFailsBecauseOfTwoSteps(folder));
     RUN(GroupingsShareTheLimit(folder, tables));
     RUN(WhatNobodySawNeedsMemory(folder));
+    RUN(SharedRowsHaveNoLengths(folder, tables));
+    RUN(RepeatedTextsNeedMemory());
     RUN(NoQueryFailsBecauseOfALook(folder, tables));
     RUN(ProfilesKnowTheStepsOfEachBranch(folder, tables));
     RUN(NobodyLooksForNoRows(folder));
