@@ -32,6 +32,7 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <array>
+#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <chrono>
