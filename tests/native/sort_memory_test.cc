@@ -317,6 +317,25 @@ void LongRowsKeepTheirPlaces(const std::filesystem::path& disk) {
   }
 }
 // A sorted table stands beside the rows that it is made of. The sort knows how large it will be.
+// A sort that just misses its memory has nearly as many rows as fit. One context alone must not order them all, so the sort takes
+// fewer of them at once. A context that orders alone does that in many steps. The others share out larger parts.
+void AllContextsOrderARun(Queries& queries, const std::filesystem::path& disk) {
+  const Free free(1 << 10);
+  sort_step_rows.order = 100;
+  size_t alone = 0, shared = 0, on_disk = 0;
+  for (uint64_t limit = 2 << 20; limit > 500'000; limit -= limit / 50) {
+    Session session(MakeTestRuntime({4, 1, 64 << 20, disk}), limit);
+    queries.Register(session);
+    const auto profile = *session.Sql("SELECT sum(n * y) AS s FROM (SELECT y, row_number() OVER (ORDER BY k, x) AS n FROM t) AS q").Collect({.profile = true}).profile();
+    if (std::ranges::none_of(profile.operators, [](const auto& step) { return step.spill_bytes_written > 0; })) continue;
+    ++on_disk;
+    alone += std::ranges::count(profile.spans, "Sort.Order", &TraceSpan::name);
+    shared += std::ranges::count(profile.spans, "Sort.Radix", &TraceSpan::name);
+  }
+  std::cout << "  " << on_disk << " sorts on disk, " << alone << " steps of one context, " << shared << " shared ones" << std::endl;
+  CHECK(on_disk > 10 && alone < shared);
+}
+
 void ATableOfTheRows(Queries& queries, const std::filesystem::path& disk) {
   const std::string sql = "SELECT k, x, i, y FROM " + made + " AS a ORDER BY k, x";
   const auto expected = queries.Run(sql, 1, 64 << 20, disk);
@@ -378,6 +397,7 @@ int main(int argc, char** argv) {
   RUN(NoRowsAndNoMemory(disk.path));
   RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
+  RUN(AllContextsOrderARun(queries, disk.path));
   RUN(ATableOfTheRows(queries, disk.path));
   RUN(MoreMemoryNeverFails(queries, disk.path));
 }
