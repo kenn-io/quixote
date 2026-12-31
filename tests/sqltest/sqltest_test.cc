@@ -504,12 +504,15 @@ void TestArguments() {
   refuses({"--list", good + ":1"}, "--list needs whole files");
   refuses({"--list", "--complete", good}, "--list needs whole files");
   const auto list = Call({"--list", Write("list.test", "foreach x a b\n\n# Why\nskipif duckdb\nquery rowsort\nSELECT '\t${x}' AS \"y\"\n----\ny utf8\n\"\\t${x}\"\n\nendloop\n\n"
-                                                       "statement count 1\nCREATE TABLE t AS SELECT 1\n\nstatement error Invalid\nSELECT 1 +\n----\nSQL\n")});
+                                                       "statement count 1\nCREATE TABLE t AS SELECT 1\n\nstatement error Invalid\nSELECT 1 +\n----\nSQL\n\n"
+                                                       "file a\nlet x = \"y\"\n----\n\nfile b\n----\n\nprogram error Invalid\nuse z from \"a\"\n----\nz\n")});
   const std::string file = "{\"file\": \"" + (kFolder / "list.test").generic_string() + "\", ";
   Expect(list.code == 0 && list.out == file + R"("line": 5, "loop": "x = a", "sql": "SELECT '\u0009a' AS \"y\"", "duckdb_differs": "Why", "rowsort": true, "answer": [["y utf8"], ["\"\\ta\""]]})" "\n" +
                                            file + R"("line": 5, "loop": "x = b", "sql": "SELECT '\u0009b' AS \"y\"", "duckdb_differs": "Why", "rowsort": true, "answer": [["y utf8"], ["\"\\tb\""]]})" "\n" +
                                            file + R"("line": 13, "loop": "", "sql": "CREATE TABLE t AS SELECT 1", "duckdb_differs": "", "count": 1})" "\n" +
-                                           file + R"("line": 16, "loop": "", "sql": "SELECT 1 +", "duckdb_differs": "", "kind": "Invalid", "error": "SQL"})" "\n", "the tests as JSON", list);
+                                           file + R"("line": 16, "loop": "", "sql": "SELECT 1 +", "duckdb_differs": "", "kind": "Invalid", "error": "SQL"})" "\n" +
+                                           file + R"("line": 28, "loop": "", "sql": "use z from \"a\"", "duckdb_differs": "", "kind": "Invalid", "error": "z", "program": true, )"
+                                                  R"("refused": "Sancho error at line 1, column 5: there is no 'z' in a\u000a    it has x", "files": {"a": "let x = \"y\"", "b": ""}})" "\n", "the tests as JSON", list);
   const auto help = Call({"--help"});
   Expect(help.code == 0 && Contains(help.out, "usage: sqltest"), "help", help);
 

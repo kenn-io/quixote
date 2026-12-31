@@ -220,7 +220,7 @@ class Quixote:
         return False
 
     def program(self, test):
-        return self.valid(self.session.sancho(test["sql"]))
+        return self.valid(self.session.sancho(test["sql"], files=test["files"]))
 
     def collect(self, session, sql):
         return self.valid(session.sql(sql))
@@ -267,7 +267,7 @@ class QuixoteCopies(Quixote):
         return self.collect(self.copy(), sql)
 
     def program(self, test):
-        return self.valid(self.copy().sancho(test["sql"]))
+        return self.valid(self.copy().sancho(test["sql"], files=test["files"]))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
