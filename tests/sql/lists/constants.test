@@ -33,6 +33,20 @@ SELECT quantile_disc(id, list_max([y / 10 FOR y IN [1, 5]])) AS q, string_agg(id
 q int64  s utf8            a utf8
 2        0-+1-+2-+3-+4-+5  1-.2
 
+query
+SELECT id, lag(id, list_unique([5, 5, 6])::BIGINT) OVER (ORDER BY id) AS a, nth_value(k, list_sort([3, 2])[1]) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS b, sum(k) OVER (ORDER BY id ROWS len(list_intersect([1, 2], [2])) PRECEDING)::BIGINT AS c FROM t WHERE id < 3 ORDER BY id
+----
+id int64  a int64  b int64  c int64
+0         NULL     10       0
+1         NULL     10       10
+2         0        10       30
+
+query
+SELECT quantile_disc(id, flatten([[0.1], [0.5]])[2]) AS q, string_agg(id::VARCHAR, list_reverse(['-', '+'])[1] ORDER BY id) AS s, quantile_disc(id, len(list_zip([1, 2], [3], true))) AS most FROM t
+----
+q int64  s utf8       most int64
+2        0+1+2+3+4+5  5
+
 statement error Invalid
 SELECT quantile_disc(id, len([y FOR y IN [id]])) FROM t
 ----

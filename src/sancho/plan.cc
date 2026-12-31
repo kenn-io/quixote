@@ -267,7 +267,7 @@ class Planner {
   }
 
   Rows ReadInput(const TableCore& input, const Needs& needs) {
-    const auto found = sql::FindNamedTable(catalog_, input.name, text_.At(input.place.line, input.place.column));
+    const auto found = sql::FindNamedTable(catalog_, Shown(input.name), text_.At(input.place.line, input.place.column));
     if (!found) Refuse(input.place, "there is no table '" + input.name + "'", "register it in the session, or give it with the call");
     const auto visible = [](const sql::ColumnRef& column) { return !column.hidden && !column.second_name; };
     std::vector<Expr> checks, columns;

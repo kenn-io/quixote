@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,10 @@
 
 #include "quixote/query.h"
 
+namespace quixote::detail {
+class ScanPlan;
+struct BoundExpr;
+}  // namespace quixote::detail
 namespace quixote::sql {
 
 struct QueryStats {
@@ -38,6 +43,10 @@ struct JoinCardEstimate {
 // rows of each table in memory, which has no metadata but its number of rows.
 QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
 double EstimateCardinality(const Query& query);
+// The share of those rows of a scan that pass its `own` conditions which pass these too. It is a guess, apart from the parts of the scan
+// that the metadata rule out.
+double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const detail::BoundExpr>> own,
+                     std::span<const std::shared_ptr<const detail::BoundExpr>> conditions);
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();

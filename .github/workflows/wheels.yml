@@ -73,24 +73,24 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux
-            ccache-archive: ccache-4.14.2-linux-x86_64-glibc.tar.xz
+            ccache-archive: v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz
             ccache-sha: bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160
             mold-archive: v3.0.0/mold-3.0.0-x86_64-linux.tar.gz
             mold-sha: 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
             # These run with glibc 2.28, which the image of the wheels has. The usual ccache and mold 3.0.0 need a newer one on ARM.
-            ccache-archive: ccache-4.14.2-linux-aarch64-musl-static.tar.xz
+            ccache-archive: v4.14.2/ccache-4.14.2-linux-aarch64-musl-static.tar.xz
             ccache-sha: b1b583cd76980b291c4a25b95d8cb2cf1637b4a58083b9c53014780c7548f8d0
             mold-archive: v2.42.0/mold-2.42.0-aarch64-linux.tar.gz
             mold-sha: 3c9a0a3624aac8a2007569ae50c33b3129a0f0ae8bcc974aeee2f8939d295190
           - runner: macos-15
             platform: macos
-            ccache-archive: ccache-4.14.2-darwin.tar.gz
+            ccache-archive: v4.14.2/ccache-4.14.2-darwin.tar.gz
             ccache-sha: cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc
           - runner: windows-2025
             platform: windows
-            ccache-archive: ccache-4.14.2-windows-x86_64.zip
+            ccache-archive: v4.14.2/ccache-4.14.2-windows-x86_64.zip
             ccache-sha: 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84
     runs-on: ${{ matrix.runner }}
     env:
@@ -151,7 +151,7 @@ jobs:
           uv python install --no-bin 3.14.4
           uv sync --frozen --no-install-project --group release
           mkdir -p prefix/ccache
-          curl -fL "https://github.com/ccache/ccache/releases/download/v4.14.2/$CCACHE_ARCHIVE" -o prefix/ccache/archive
+          curl -fL "https://github.com/ccache/ccache/releases/download/$CCACHE_ARCHIVE" -o prefix/ccache/archive
           printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/archive | shasum -a 256 --check
           tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
           rm prefix/ccache/archive
@@ -170,7 +170,7 @@ jobs:
           printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
           "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
           rm prefix/llvm.tar.xz
-          curl -fL "https://github.com/ccache/ccache/releases/download/v4.14.2/$CCACHE_ARCHIVE" -o prefix/ccache/ccache.zip
+          curl -fL "https://github.com/ccache/ccache/releases/download/$CCACHE_ARCHIVE" -o prefix/ccache/ccache.zip
           printf '%s  %s\n' "$CCACHE_SHA" prefix/ccache/ccache.zip | sha256sum --check
           "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
           rm prefix/ccache/ccache.zip

@@ -430,6 +430,7 @@ void AnalyzeProducers(std::span<const SharedProducer> producers, Analysis& analy
 }
 
 void AnalyzeRound(const IteratePlan& plan, Analysis& analysis) {
+  if (!plan.round.root.plan) return;  // Not planned yet, see NeededOf.
   (void)AnalyzeChild(plan.round.root, ColMask(plan.round.root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(plan.round.producers, analysis);
   AnalyzeProducers(plan.inputs, analysis);
@@ -813,6 +814,7 @@ bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
 NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers) {
   NeededColumns needed;
   Analysis analysis;
+  analysis.unions = 1;  // Before its shared parts are found, a plan can read one part very often.
   analysis.needed = &needed;
   (void)AnalyzeChild(root, ColMask(root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(producers, analysis);

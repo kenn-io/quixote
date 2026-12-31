@@ -188,22 +188,22 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     assert session.check_sancho(PROGRAM, tables=tables) == []
     # Columns count characters, and not bytes.
     assert session.check_sancho('input trades\n  sym : text\n\ntable result: each group of trades by sym\n  above = max("é" + 1.0)\n') == [
-        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`",
+        {"kind": "invalid", "file": None, "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`",
          "uses": []}]
     inside = "function f(x) = x + 1\nfunction g(x) = 2 * f(x)\n\ninput t\n  sym : text\n\ntable r: each row of t\n  v = g(sym)\n"
     mistake, = session.check_sancho(inside)
     assert (mistake["line"], mistake["column"]) == (1, 19)
-    assert mistake["uses"] == [{"function": "f", "line": 2, "column": 21, "end_line": 2, "end_column": 22},
-                               {"function": "g", "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
+    assert mistake["uses"] == [{"function": "f", "file": None, "line": 2, "column": 21, "end_line": 2, "end_column": 22},
+                               {"function": "g", "file": None, "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
     defined = "input t\n  sym : text\n  x : float\n  define y = concat(sym, x)\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(defined)  # It is found where it stands, also without a use.
     assert (mistake["line"], mistake["column"], mistake["uses"]) == (4, 26, [])
     ahead = "input t\n  series sym : text\n  time ts : instant\n  x : float\n  define y = last(t of sym through ts + 1 h).x\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(ahead)
-    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "file": None, "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
     made = "input t\n  sym : text\n\ntable f(T, v): each row of T\n  y = v + 1\n\ntable r = f(t, sym)\n"
     mistake, = session.check_sancho(made)
-    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "f", "line": 7, "column": 11, "end_line": 7, "end_column": 12}])
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "f", "file": None, "line": 7, "column": 11, "end_line": 7, "end_column": 12}])
     mistake, = session.check_sancho(PROGRAM.replace("count()", "rank(above)"), tables=tables)
     assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `rank` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})

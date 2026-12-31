@@ -48,6 +48,15 @@ struct ScanSummary {
   std::pmr::vector<Column> extremes;  // Two rows for each output: its least and its greatest value, or two NULLs.
   std::pmr::vector<uint64_t> present;  // For each output, how many values are not NULL.
 };
+// What metadata say of all values of a column.
+struct ColumnTotals {
+  uint64_t present = 0;  // How many are not NULL.
+  std::shared_ptr<const BoundExpr> least, greatest;  // Constants, or null if there is no value.
+};
+struct ScanTotals {
+  uint64_t rows = 0;
+  std::vector<std::optional<ColumnTotals>> columns;  // For each that was asked for. Nothing if the metadata do not tell.
+};
 struct ScanResult {
   ScanStatus status;
   // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
@@ -346,6 +355,9 @@ class ScanPlan {
       const std::vector<bool>& /*wanted*/) const {
     return {};
   }
+  // What the metadata alone say of all rows, so that a query need not read them. It fails like a scan if a file is no longer
+  // the one that was planned. Nothing if that cannot be told, or if the metadata do not describe the rows of a query.
+  virtual std::optional<ScanTotals> Totals(std::span<const std::pair<size_t, SummaryNeed>> /*columns*/) const { return {}; }
   // Whether the rows are in memory, like those of a table.
   virtual bool IsInMemory() const { return false; }
   // So many rows from each of `begins`, which increase. A piece can come in several batches, and each says to which one it

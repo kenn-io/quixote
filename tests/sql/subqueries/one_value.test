@@ -1,0 +1,72 @@
+# A comparison with the value of a subquery. The scan of the table gets the value before it starts and leaves out rows that do not
+# pass. The answers have to be those of the comparison itself, also for values that a scan could compare in another way.
+statement ok
+CREATE TABLE t (n INTEGER, f DOUBLE, d DECIMAL(9, 2), s VARCHAR, ts TIMESTAMP, small SMALLINT)
+
+statement ok
+INSERT INTO t VALUES (1, 'NaN', 1.25, 'a', '2024-01-01', 1), (2, 0.0, 1.26, 'b', '2024-01-02', 2), (3, -0.0::DOUBLE, -1.25, '', '2024-01-03', 3), (4, 'inf', 0, NULL, NULL, NULL), (5, '-inf', NULL, 'ü', '2024-01-05', 32767), (6, NULL, 9999999.99, 'ab', '2024-01-06 12:00:00', -32768)
+
+# NaN is equal to itself and above all other numbers, and the two zeros are equal.
+query
+SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f = (SELECT 'NaN'::DOUBLE)) AS nan, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f < (SELECT 'NaN'::DOUBLE)) AS below, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f > (SELECT max(f) FROM t WHERE n > 1)) AS above, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f = (SELECT f FROM t WHERE n = 2)) AS zero, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f = (SELECT f FROM t WHERE n = 3)) AS minus, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE f < (SELECT f FROM t WHERE n = 2)) AS under
+----
+nan utf8  below utf8  above utf8  zero utf8  minus utf8  under utf8
+1         2 3 4 5     1           2 3        2 3         5
+
+# A decimal of another scale and an integer of another width.
+query
+SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE d = (SELECT 1.250)) AS same, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE d > (SELECT 1.255)) AS finer, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE d <= (SELECT 1)) AS whole, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE small < (SELECT 3000000000)) AS wide, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE small = (SELECT 65537)) AS wraps, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE small > (SELECT 1.5)) AS part
+----
+same utf8  finer utf8  whole utf8  wide utf8  wraps utf8  part utf8
+1          2 6         3 4         1 2 3 5 6  NULL        2 3 5
+
+query
+SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE s >= (SELECT 'ab')) AS text, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE s = (SELECT '')) AS empty, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE ts >= (SELECT max(ts) - INTERVAL 4 DAY FROM t)) AS days, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE ts > (SELECT DATE '2024-01-05')) AS day, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE ts::DATE = (SELECT max(ts)::DATE FROM t)) AS last
+----
+text utf8  empty utf8  days utf8  day utf8  last utf8
+2 5 6      3           3 5 6      6         6
+
+# No row passes a comparison with NULL, whether the subquery finds one or finds no row.
+query
+SELECT (SELECT count(*) FROM t WHERE n > (SELECT NULL::INTEGER)) AS nothing, (SELECT count(*) FROM t WHERE n <> (SELECT n FROM t WHERE n > 9)) AS no_row, (SELECT count(*) FROM t WHERE n BETWEEN 2 AND (SELECT NULL::INTEGER)) AS ends, (SELECT count(*) FROM t WHERE NOT (n BETWEEN 5 AND (SELECT NULL::INTEGER))) AS outside, (SELECT count(*) FROM t WHERE n = 2 OR n > (SELECT NULL::INTEGER)) AS either, (SELECT count(*) FROM t WHERE n IS DISTINCT FROM (SELECT NULL::INTEGER)) AS differ
+----
+nothing int64  no_row int64  ends int64  outside int64  either int64  differ int64
+0              0             0           4              1             6
+
+# A column of a LEFT JOIN, the key of a grouping, each branch of a UNION ALL and the rows of a LIMIT.
+query
+SELECT (SELECT count(*) FROM t a LEFT JOIN t b ON a.n = b.n + 3 WHERE a.n >= (SELECT 3)) AS left_side, (SELECT count(*) FROM t a LEFT JOIN t b ON a.n = b.n + 3 WHERE b.n >= (SELECT 3)) AS right_side, (SELECT string_agg(k, ' ' ORDER BY k) FROM (SELECT n % 3 AS k, count(*) FROM t GROUP BY 1) WHERE k < (SELECT 2)) AS grouped, (SELECT count(*) FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE n < 3) WHERE n <= (SELECT 2)) AS both, (SELECT count(*) FROM (SELECT * FROM t ORDER BY n LIMIT 3) WHERE n >= (SELECT 3)) AS first_three
+----
+left_side int64  right_side int64  grouped utf8  both int64  first_three int64
+4                1                 0 1           4           1
+
+# A table that happens to have one row, or two.
+query
+SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t, (SELECT 4 AS least) p WHERE n >= least) AS one, (SELECT string_agg(n, ' ' ORDER BY n) FROM t, (VALUES (4), (6)) p(least) WHERE n >= least) AS two, (SELECT count(*) FROM t, (SELECT 4 AS least WHERE false) p WHERE n >= least) AS none
+----
+one utf8  two utf8  none int64
+4 5 6     4 5 6 6   0
+
+# If the subquery fails, so does the query, also if the table has no row for it.
+statement error Invalid
+SELECT count(*) FROM t WHERE n > 9 AND n < (SELECT n FROM t)
+----
+more than one row
+
+statement error Invalid
+SELECT count(*) FROM t WHERE n < (SELECT 1 // (n - 1) FROM t WHERE n = 1)
+----
+division by zero
+
+# What is computed of the value is an error only for a row that comes there. DuckDB computes it in any case.
+skipif duckdb
+query
+SELECT count(*) FROM (SELECT * FROM t WHERE n > 9) WHERE n < (SELECT max(n) FROM t) + 9223372036854775807
+----
+count(*) int64
+0
+
+statement error Invalid
+SELECT count(*) FROM t WHERE n < (SELECT max(n) FROM t) + 9223372036854775807
+----
+overflow
