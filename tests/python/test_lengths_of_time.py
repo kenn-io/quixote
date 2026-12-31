@@ -2,6 +2,7 @@
 """Lengths of time in Python: as `timedelta`, in Arrow and Parquet, and in expressions. What SQL answers is in
 tests/sql/expressions/lengths_of_time.test."""
 from datetime import date, datetime, time, timedelta
+import itertools
 
 import pytest
 
@@ -168,6 +169,23 @@ def test_zones(session):
     assert answer(query.select((col("utc") - col("paris")).alias("v"))).column("v").to_pylist() == [timedelta(0)]
     with pytest.raises(TypeError, match="cast one of them"):
         query.select(col("utc") - col("plain"))
+
+
+@pytest.mark.parametrize("unit", UNITS)
+def test_sorted_through_disk(tmp_path, unit):
+    """With so little memory that the sorted runs are merged from files. Equal lengths keep the order of their rows."""
+    rows = 60_000
+    ticks = [None if i % 11 == 3 else (i * 7919 % 30_011 - 15_000) * 10**12 for i in range(rows)]
+    table = pa.table({"i": pa.array(range(rows), pa.int64()), "x": pa.array(ticks, pa.duration(unit)), "wide": pa.array([f"{i:0100}" for i in range(rows)])})
+    with qe.Runtime(cpu_threads=2, spill_directory=tmp_path) as runtime, qe.Session(runtime, query_memory_limit=3 << 20) as session:
+        session.register("t", table)
+        for direction, nulls in itertools.product(("ASC", "DESC"), ("FIRST", "LAST")):
+            before = runtime.stats()["total_spilled_bytes"]
+            found = answer(session.sql(f"SELECT i, x, wide FROM t ORDER BY x {direction} NULLS {nulls}, i"))
+            sign = 1 if direction == "ASC" else -1
+            order = sorted(range(rows), key=lambda i: ((ticks[i] is None) == (nulls == "LAST"), 0 if ticks[i] is None else sign * ticks[i], i))
+            assert found["i"].to_pylist() == order and found["x"].cast(pa.int64()).to_pylist() == [ticks[i] for i in order], (direction, nulls)
+            assert runtime.stats()["total_spilled_bytes"] > before
 
 
 def nearest(total, count):
