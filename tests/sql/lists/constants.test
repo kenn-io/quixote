@@ -27,6 +27,23 @@ id int64
 4
 5
 
+query
+SELECT quantile_disc(id, list_max([y / 10 FOR y IN [1, 5]])) AS q, string_agg(id::VARCHAR, array_to_string([y FOR y IN ['-', '+']], '') ORDER BY id) AS s, array_to_string([1, 2], list_max([y || '.' FOR y IN ['-', '+']])) AS a FROM t
+----
+q int64  s utf8            a utf8
+2        0-+1-+2-+3-+4-+5  1-.2
+
+statement error Invalid
+SELECT quantile_disc(id, len([y FOR y IN [id]])) FROM t
+----
+a quantile must be a constant
+
+# The element of a function around it is none either.
+statement error Invalid
+SELECT [array_to_string([1, 2], y) FOR y IN ['-', '+']]
+----
+array_to_string separator must be a constant
+
 # One that reads a column is none. DuckDB takes another offset for each row.
 skipif duckdb
 statement error Invalid

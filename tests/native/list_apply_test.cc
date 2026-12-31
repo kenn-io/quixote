@@ -153,10 +153,27 @@ void OneLongList() {
   const auto few = session.Sql("SELECT [x FOR x IN l IF x % 500000 = 7] AS v, len([x::VARCHAR || '!' FOR x IN l IF x < 2]) AS n FROM t", {{"t", session.FromTable(table)}});
   CheckRows(few.Collect({.memory_limit = 7 << 20}), {"[7, 500007] | 2"}, "a condition that drops nearly all");
 }
+
+// Long texts for each element. The size of a batch is a guess of what they take, wherever they are made, so that they fit into the
+// memory at once and no step has to be done again.
+void LongTexts() {
+  constexpr uint64_t kMemory = 32ULL << 20;
+  const std::string rows = " FROM range(800) AS r(id)", list = "[1, 2, 3, 4, 5, 6, 7, 8]";
+  for (const std::string text : {"[repeat('x', 25000) || x || id FOR x IN " + list + "]", "[repeat('x', 25000) || id || x FOR x IN " + list + "]",
+                                 "[y || 'z' FOR y IN [repeat('x', 25000) || x || id FOR x IN " + list + "]]",
+                                 "[x FOR x IN " + list + " IF length(repeat('x', 25000) || id || x) > 9]"}) {
+    const auto runtime = MakeTestRuntime({1, 1, 1ULL << 30});
+    const Session session(runtime, kMemory);
+    CheckRows(session.Sql("SELECT sum(len(v)) AS n FROM (SELECT " + text + " AS v" + rows + " OFFSET 1) q").Collect(), {"6392"}, text);
+    const auto peak = runtime->stats().peak_working_bytes;
+    if (peak > kMemory * 2 / 5) throw std::runtime_error(text + " takes " + std::to_string(peak) + " bytes");
+  }
+}
 }  // namespace
 
 int main() {
   for (const auto& type : kTypes)
     for (const unsigned nulls : {0, 3}) RUN(ElementsOfAnyType(type, nulls));
   RUN(OneLongList());
+  RUN(LongTexts());
 }

@@ -2463,7 +2463,7 @@ namespace {
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
 BoundVal BindConstant(PlannerState& st, const ExprAst& ast, const Type& type, const std::string& what) {
   const auto varies = [](const auto& self, const ExprAst& a) -> bool {
-    return a.kind == ExprKind::Column || a.kind == ExprKind::Element || a.subquery ||
+    return a.kind == ExprKind::Column || a.subquery ||
            std::ranges::any_of(a.args, [&](const ExprAst& child) { return self(self, child); });
   };
   if (varies(varies, ast)) Fail(ast.pos, what + " must be a constant");
