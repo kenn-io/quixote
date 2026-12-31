@@ -63,6 +63,9 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 ORDER BY day LIMIT 30) UNION ALL SELECT day FROM year2) t WHERE day = 5").second == 1);
   CHECK(read("SELECT count(*) FROM ((SELECT day FROM year0 ORDER BY day LIMIT 3) UNION ALL SELECT day FROM year1) t WHERE day = 5").second == 0);
+  // The first branch has none of these days, but that spares little beside a join.
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT a.day FROM year1 a JOIN year2 b ON a.day = b.day - 100 "
+             "JOIN year1 c ON a.day = c.day) t WHERE day >= 100") == Expected(40, 100));
   // Any row can have this shop.
   CHECK(read("SELECT count(*) FROM (" + all("*") + ") t WHERE shop = 1") == Expected(30, 75));
   // Day 50 has an amount that is no number. Who does not want this day gets an answer, as with one file.

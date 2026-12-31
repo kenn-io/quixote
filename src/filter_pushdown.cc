@@ -500,8 +500,7 @@ class UnionFilter {
     if (!part.input->join && !part.input->set_op) return part;
     if (auto moved = ReadsFile(*part.input) ? MoveDown(part) : std::nullopt) {
       RowCount rows{0, 0};
-      Count(part, *moved, rows);
-      if (rows.all - rows.passed > rows.all / 4) return std::move(*moved);
+      if (Count(part, *moved, rows) && rows.all - rows.passed > rows.all / 4) return std::move(*moved);
     }
     return {MoveInside(part.input), part.plan};
   }
@@ -532,25 +531,38 @@ class UnionFilter {
                      WithBottom(part.plan, narrowed)};
   }
 
-  // Adds the rows of the tables and files that a union reads, and how many of them the footers leave with the conditions
-  // of `after` that `before` does not have.
-  static void Count(const JoinChild& before, const JoinChild& after, RowCount& rows) {
+  // Adds the rows of the tables and files that the branches read, and how many of them stay if the footers rule out some with
+  // the conditions of `after` that `before` does not have. False if that is not known of a branch.
+  static bool Count(const JoinChild& before, const JoinChild& after, RowCount& rows) {
     CheckStack();
-    if (IsUnionAll(*before.input)) {
-      Count(before.input->set_op->left, after.input->set_op->left, rows);
-      Count(before.input->set_op->right, after.input->set_op->right, rows);
-    } else if (ReadsFile(*before.input)) {
-      const auto left = [&](const JoinChild& part) -> uint64_t {
-        const auto estimate = part.input->scan->EstimateScan(Bottom(*part.plan).predicates, std::vector<bool>(part.input->schema.fields.size()));
-        return estimate ? estimate->surviving_rows : 0;
+    const auto& input = *before.input;
+    if (IsUnionAll(input))
+      return Count(input.set_op->left, after.input->set_op->left, rows) && Count(input.set_op->right, after.input->set_op->right, rows);
+    const auto all = RowsRead(input);
+    if (!all) return false;
+    auto passed = *all;
+    if (ReadsFile(input)) {
+      const auto left = [&](const JoinChild& part) {
+        return part.input->scan->EstimateScan(Bottom(*part.plan).predicates, std::vector<bool>(input.schema.fields.size()));
       };
-      const auto all = Bottom(*before.plan).predicates.empty() ? before.input->scan->EstimatedRows().value_or(0) : left(before);
-      rows.all += all;
-      rows.passed += std::min(left(after), all);
-    } else if (IsInMemory(*before.input)) {
-      rows.all += RowsInMemory(*before.input);
-      rows.passed += RowsInMemory(*before.input);
+      // Not every kind of file has footers that say it.
+      const auto now = left(before), then = left(after);
+      if (now && then) passed -= std::min(passed, now->surviving_rows - std::min(now->surviving_rows, then->surviving_rows));
     }
+    rows.all += *all;
+    rows.passed += passed;
+    return true;
+  }
+
+  // The rows of the tables and files below, or none if there is something else.
+  static std::optional<uint64_t> RowsRead(const Input& input) {
+    CheckStack();
+    if (IsInMemory(input)) return RowsInMemory(input);
+    if (input.scan) return input.scan->EstimatedRows();
+    if (!input.join && !input.set_op) return {};
+    const auto left = RowsRead(input.join ? *input.join->left.input : *input.set_op->left.input);
+    const auto right = RowsRead(input.join ? *input.join->right.input : *input.set_op->right.input);
+    return left && right ? std::optional(*left + *right) : std::nullopt;
   }
 
   // A condition that can fail stays, since a branch would test it for rows that another condition here drops.
