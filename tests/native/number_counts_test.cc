@@ -112,6 +112,10 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
     while (!radix.DrainPartitionFinal(p, 50, limit ? &*limit : nullptr)) {}
     auto& state = *radix.targets()[p].state;
     if (p) made += state.size();
+    // Only numbers that can be among the best become groups, and the arrays have room for just these. If they grew, the last
+    // ones would lie beside the table for a time.
+    const bool only_best = limit && limit->column && limit->descending && !limit->having && !free;
+    if (p && only_best && type != Type::UInt64) CHECK(state.ReservedBytes() <= (state.size() + 1) * (sizeof(int64_t) + 1 + sizeof(Accumulator)));
     while (limit && !state.KeepTopK(*limit)) {}
     if (limit) state.ShrinkToFit();
     for (size_t id = 0; id < state.size(); ++id) {

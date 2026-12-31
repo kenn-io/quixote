@@ -22,6 +22,9 @@ class NumberCounts {
     return static_cast<uint32_t>(MixRadixHash64(RadixStepHash(0, RadixNumericLaneHash(number, true))));
   }
 
+  // A hash of 32 bits can choose from 2^32 slots.
+  static constexpr size_t kMostNumbers = size_t{1} << 31;
+
   // What a table for so many numbers takes.
   static size_t Bytes(size_t numbers) { return SlotsFor(numbers) * sizeof(Slot); }
 
