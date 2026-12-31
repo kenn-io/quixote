@@ -95,6 +95,8 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     // Keys of all kinds, also with NULL, and several.
     for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "CASE WHEN few > 0 THEN price + k END"})
       if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
+    // Lists and structs are grouped by their bytes. Nobody knows how many these are, so without a directory there is one step.
+    for (const std::string keys : {"[k, v] AS l", "CASE WHEN n IS NOT NULL THEN [n / 2.0, 0.0] END AS l", "struct_pack(a := nt, b := n) AS s"}) CHECK(joins(keys, two) == disk);
     CHECK(joins("k", "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(DISTINCT z) AS zs") == 2);
     // Everything else is computed once, and the columns stay in their order.
     CHECK(joins("n", "sum(w) AS sw, count(DISTINCT y) AS ys, count(*) AS n, count(DISTINCT z) AS zs, avg(w) AS aw, max(z) AS mz, min(r) AS lr, sum(price) AS sp") == 1);
@@ -122,7 +124,7 @@ void EachArgumentHasAGrouping(const Folder& folder) {
 void OthersStayInOneStep(const Folder& folder) {
   Tables tables(folder, true);
   const std::string two = "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys";
-  for (const std::string sql : {"SELECT few, " + two + " FROM {} GROUP BY few", "SELECT d, " + two + " FROM {} GROUP BY d", "SELECT [k] AS l, " + two + " FROM {} GROUP BY 1",
+  for (const std::string sql : {"SELECT few, " + two + " FROM {} GROUP BY few", "SELECT d, " + two + " FROM {} GROUP BY d",
                                 "SELECT k, " + two + ", count(DISTINCT z) AS zs, count(DISTINCT v) AS vs FROM {} GROUP BY k", "SELECT k, " + two + ", sum(d) AS s FROM {} GROUP BY k", "SELECT " + two + " FROM {}",
                                 "SELECT k, " + two + " FROM (SELECT k, x, y FROM {} GROUP BY k, x, y) AS q GROUP BY k", "SELECT u, " + two + " FROM {}, unnest([k, r]) AS e(u) GROUP BY u",
                                 "SELECT k, " + two + " FROM (SELECT k, x, y, row_number() OVER (ORDER BY r) AS i FROM {}) AS q WHERE i > 9 GROUP BY k"})
@@ -180,6 +182,53 @@ void NoQueryFailsBecauseOfTheJoin(const Folder& folder) {
   }
 }
 
+// The file is read once for each argument, and somebody can replace it in between. All parts see the rows of the old one, or the query
+// fails like any other whose file has changed.
+void AFileIsReplacedBetweenItsReads(const Folder& folder) {
+  const Looks looks(true);
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto path = folder.File("replaced"), other = folder.File("other");
+  const std::string sql = "SELECT k, count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(*) AS n FROM file GROUP BY k";
+  size_t kept = 0, failed = 0;
+  std::optional<RowSums> expected;
+  bool ended = false;
+  for (size_t steps = 0; !ended; steps += 1 + steps / 4) {
+    WriteParquet(maker.Sql(kRows), path, {.row_group_rows = 500, .page_rows = 250});
+    WriteParquet(maker.Sql("SELECT r, k, few AS x, r AS y FROM (" + kRows + ") AS q"), other, {.row_group_rows = 500, .page_rows = 250});
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, uint64_t{1} << 30});
+    order->Seed(steps);
+    {
+      Session session(runtime, 900 << 20);
+      RegisterParquet(session, "file", path);
+      auto query = QueryAccess::StartCollect(session.Sql(sql), {.profile = true});
+      ended = order->RunSteps(steps) < steps;
+      std::filesystem::rename(other, path);
+      order->RunAll();
+      try {
+        const auto table = query.Finish();
+        RowSums rows;
+        for (const auto& batch : table.batches()) rows.Add(batch);
+        CHECK(Tables::Steps(table, "HashJoin") == 1 && table.num_rows() == 2000);
+        if (!expected) {  // From the file before anybody replaces it.
+          WriteParquet(maker.Sql(kRows), other, {});
+          RegisterParquet(maker, "file", other);
+          const Looks none(false);
+          expected.emplace();
+          const auto before = maker.Sql(sql).Collect();
+          for (const auto& batch : before.batches()) expected->Add(batch);
+        }
+        CHECK(rows.SameRows(*expected));
+        ++kept;
+      } catch (const EngineError& error) {
+        CHECK(std::string(error.what()).find("changed") != std::string::npos);
+        ++failed;
+      }
+      order->RunAll();
+    }
+  }
+  CHECK(kept && failed);
+}
+
 void RandomQueries(const Folder& folder) {
   std::mt19937 random(5);
   const auto pick = [&](const std::vector<std::string>& all) { return all[random() % all.size()]; };
@@ -202,6 +251,7 @@ int main() try {
   RUN(EachArgumentHasAGrouping(folder));
   RUN(OthersStayInOneStep(folder));
   RUN(NoQueryFailsBecauseOfTheJoin(folder));
+  RUN(AFileIsReplacedBetweenItsReads(folder));
   RUN(RandomQueries(folder));
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());

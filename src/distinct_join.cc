@@ -26,7 +26,7 @@ bool IsKey(const BoundPlan& stage, const BoundExpr& count) {
   return std::ranges::any_of(stage.keys, [&](const auto& key) { return BoundExprEqual(key, count.left); });
 }
 
-// Whether equal keys are the same, and NULL can have a value that stands for it.
+// Whether equal keys are the same, and NULL can have a value that stands for it. The key of a list, a struct or a map is a BLOB here.
 bool CanJoinBy(const Type& type) {
   return type.integer_bits() || type == Type::Boolean || type.has_byte_offsets() || type == Type::Date32 || type.id() == TypeId::Timestamp ||
          type.id() == TypeId::Decimal128;
