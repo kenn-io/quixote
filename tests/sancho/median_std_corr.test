@@ -22,16 +22,16 @@ table result: each group of trades by sym
   quarter = quantile(price, 0.25)
   most    = quantile(price, 0.9)
   ends    = quantile(size, 1) - quantile(size, 0)
-  spread  = std(size)
+  spread  = round(std(size), 6)
   both    = round(corr(size, price), 6)
   paid    = median(cost)
-  same    = std(cost)
+  same    = round(std(cost), 6)
   none    = corr(cost, size)
   early   = median(size where price < 3)
 ----
 sym utf8  middle float64  quarter float64  most float64  ends float64  spread float64?     both float64?  paid float64?  same float64?         none float64?  early float64?
-A         3.0             2.0              4.6           4.0           1.5811388300841898  0.8            0.155          0.07778174593052022  1.0            1.5
-B         7.5             0.1              3.53          3.0           1.2909944487358056  -0.258199      1.0            0.0                  NULL           8.0
+A         3.0             2.0              4.6           4.0           1.581139            0.8            0.155          0.077782             1.0            1.5
+B         7.5             0.1              3.53          3.0           1.290994            -0.258199      1.0            0.0                  NULL           8.0
 C         4.0             6.0              6.0           0.0           NULL                NULL           NULL           NULL                 NULL           NULL
 
 # Along the rows of a table. What stood in a window before leaves nothing behind: where only 0.1 is left, the spread is 0.
@@ -46,8 +46,8 @@ table result: each row of trades where sym != "C"
   keep price
   middle = median(last 3 rows of price)
   few    = median(last up to 3 rows of price)
-  spread = std(last 3 rows of price)
-  recent = std(last 20 s of size)
+  spread = round(std(last 3 rows of price), 6)
+  recent = round(std(last 20 s of size), 6)
   both   = round(corr(last 3 rows of size, price), 6)
   all_   = quantile(history of size, 0.5)
   hindsight whole = median(price within sym)
@@ -55,14 +55,14 @@ table result: each row of trades where sym != "C"
 ----
 sym utf8  ts timestamp(ns, UTC)   price float64  middle float64?  few float64  spread float64?     recent float64?     both float64?  all_ float64  whole float64  next_ float64?
 A         2026-01-05 14:30:00+00  2.0            NULL             2.0          NULL                NULL                NULL           1.0           3.0            1.0
-A         2026-01-05 14:30:10+00  1.0            NULL             1.5          NULL                0.7071067811865476  NULL           1.5           3.0            1.0
-A         2026-01-05 14:30:20+00  3.0            2.0              2.0          1.0                 0.7071067811865476  0.5            2.0           3.0            -1.0
-A         2026-01-05 14:30:30+00  5.0            3.0              3.0          2.0                 0.7071067811865476  1.0            2.5           3.0            NULL
-A         2026-01-05 14:30:40+00  4.0            4.0              4.0          1.0                 0.7071067811865476  0.5            3.0           3.0            NULL
+A         2026-01-05 14:30:10+00  1.0            NULL             1.5          NULL                0.707107            NULL           1.5           3.0            1.0
+A         2026-01-05 14:30:20+00  3.0            2.0              2.0          1.0                 0.707107            0.5            2.0           3.0            -1.0
+A         2026-01-05 14:30:30+00  5.0            3.0              3.0          2.0                 0.707107            1.0            2.5           3.0            NULL
+A         2026-01-05 14:30:40+00  4.0            4.0              4.0          1.0                 0.707107            0.5            3.0           3.0            NULL
 B         2026-01-05 14:30:00+00  5.0            NULL             5.0          NULL                NULL                NULL           7.0           0.1            NULL
-B         2026-01-05 14:30:10+00  0.1            NULL             2.55         NULL                0.7071067811865476  NULL           7.5           0.1            NULL
-B         2026-01-05 14:30:20+00  0.1            0.1              0.1          2.8290163190291664  0.7071067811865476  -0.866025      8.0           0.1            NULL
-B         2026-01-05 14:30:30+00  0.1            0.1              0.1          0.0                 2.1213203435596424  NULL           7.5           0.1            NULL
+B         2026-01-05 14:30:10+00  0.1            NULL             2.55         NULL                0.707107            NULL           7.5           0.1            NULL
+B         2026-01-05 14:30:20+00  0.1            0.1              0.1          2.829016            0.707107            -0.866025      8.0           0.1            NULL
+B         2026-01-05 14:30:30+00  0.1            0.1              0.1          0.0                 2.12132             NULL           7.5           0.1            NULL
 
 # Over rows of another table: around a time, all of a series, and all there are.
 statement ok
