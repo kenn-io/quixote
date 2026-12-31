@@ -3340,7 +3340,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr
         distinct_inputs.push_back(reduction->left);
       // The same aggregate of the same operand is computed once.
       for (size_t i = 0; i < group.values.size(); ++i) {
-        if (group.values[i]->op == node.op && BoundExprEqual(group.values[i]->left, reduction->left))
+        if (SameReduction(*group.values[i], *reduction))
           return {ColumnRef(keys.size() + i, reduction->type, reduction->nullable), binding.field};
       }
     }

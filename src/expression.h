@@ -608,6 +608,11 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
+// Whether one of two aggregates of one operand can stand for the other. The average of a length of time and that of its number are both
+// an Avg of the same column, and differ in how they round and in their type.
+inline bool SameReduction(const BoundExpr& a, const BoundExpr& b) {
+  return a.op == b.op && a.type == b.type && a.value == b.value && BoundExprEqual(a.left, b.left);
+}
 // A plan that counts, sums or averages distinct values keeps those aggregates as
 // CountDistinct, SumDistinct and AvgDistinct. This is the same plan with each
 // one as its base reduction, which is how its result is stored, merged and

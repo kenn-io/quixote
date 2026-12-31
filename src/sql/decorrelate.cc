@@ -2126,7 +2126,8 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
   const auto open = [](const BoundVal& v) { return v.is_untyped_null || IsQuotedStringLiteral(v); };
   // What has no type gets the one that goes with the other side, and a text also a unit that holds all its digits.
   const auto give = [&](BoundVal& v, const Type& other) {
-    const bool scales = op == "*" || op == "/", quoted = IsQuotedStringLiteral(v);
+    // A length can be multiplied and divided by a number, but what is divided by a length is one, too.
+    const bool scales = op == "*" || (op == "/" && &v == &r), quoted = IsQuotedStringLiteral(v);
     if (scales && other.is_duration()) v = CoerceTo(st, std::move(v), Type::Float64, pos);
     else if (quoted && other.is_duration()) v = LengthOfText(*v.literal_ast, other);
     else if (quoted && other.is_time()) v = CoerceTo(st, std::move(v), Type::Time(UnitOfText(v.literal_ast->text, other, pos)), pos);

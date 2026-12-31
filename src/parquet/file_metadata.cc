@@ -1925,6 +1925,18 @@ class ColumnCheck {
   size_t next_ = 0, leaf_ = 0;
 };
 
+bool HasLength(const Type& type) {
+  CheckStack();
+  return type.is_duration() || std::ranges::any_of(FieldsInside(type), [](const Field* child) { return HasLength(child->type); });
+}
+
+// Lengths of time with the units that a file notes, wherever a table has some.
+void TakeUnits(ArrowFieldHint& table, const ArrowFieldHint& file) {
+  CheckStack();
+  if (table.kind == TypeId::kDuration && file.kind == TypeId::kDuration) table.unit = file.unit;
+  for (size_t i = 0; i < std::min(table.children.size(), file.children.size()); ++i) TakeUnits(table.children[i], file.children[i]);
+}
+
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
     const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread,
@@ -2022,7 +2034,9 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   const auto& leaves = plan->leaves;
   const auto& selected = plan->selected;
   std::vector<ArrowFieldHint> hints;
-  if (!table) for (const auto& kv : parsed.key_value_metadata)
+  // A table says what its columns are, but not that the ticks in the file are of its unit.
+  const bool lengths = table && std::ranges::any_of(table->columns(), [](const auto& column) { return HasLength(column.type); });
+  if (!table || lengths) for (const auto& kv : parsed.key_value_metadata)
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
@@ -2045,9 +2059,12 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     std::vector<ValueEncoding> encodings;
     FieldIds ids{plan->element_ids};
     const auto column = result.schema.fields.size();
+    const auto* noted = hint == hints_by_name.end() ? nullptr : hint->second;
+    ArrowFieldHint wanted_hint;
+    if (table && noted) TakeUnits(wanted_hint = table->hint(column), *noted);
     Field field;
     try {
-      field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
+      field = ResolveField(roots[index], !table ? noted : noted ? &wanted_hint : &table->hint(column),
                            encodings, ids, binary_as_string && !table);
       if (table) {
         const auto& wanted = table->columns()[column];

@@ -2,6 +2,7 @@
 """Every way into a length of time and out of one, in each unit and at both ends of its range: numbers of all types that multiply and
 divide it, texts with any number of digits, constants and parameters. The answers come from the integers of Python."""
 import datetime
+import re
 from decimal import Decimal
 
 import pytest
@@ -154,6 +155,37 @@ def test_parameters(session):
         session.register("t", pa.table({"x": pa.array(ENDS, pa.duration("us"))}))
         assert one(session, "SELECT x FROM t WHERE x = ?", params=[length]) == ("us", [micros])
         assert one(session, "SELECT x FROM t WHERE x IN (?, ?)", params=[length, None]) == ("us", [micros])
+
+
+LENGTH, SAME, WHOLE_NUMBER, REAL, TRUTH = "length", "same", pa.int64(), pa.float64(), pa.bool_()
+# What a NULL or a parameter beside the length x is, and the type of the result.
+WITHOUT_TYPE = {
+    "{} + x": (LENGTH, SAME), "x + {}": (LENGTH, SAME), "{} - x": (LENGTH, SAME), "x - {}": (LENGTH, SAME), "{} % x": (LENGTH, SAME), "x % {}": (LENGTH, SAME), "{} // x": (LENGTH, WHOLE_NUMBER), "x // {}": (LENGTH, WHOLE_NUMBER),
+    "{} / x": (LENGTH, REAL), "x / {}": (REAL, SAME), "{} * x": (REAL, SAME), "x * {}": (REAL, SAME), **{f"x {o} {{}}": (LENGTH, TRUTH) for o in ("=", "<>", "<", ">=")}, **{f"{{}} {o} x": (LENGTH, TRUTH) for o in ("=", "<>", "<", ">=")},
+    "x BETWEEN {} AND x": (LENGTH, TRUTH), "{} BETWEEN x AND x": (LENGTH, TRUTH), "{} IN (x)": (LENGTH, TRUTH), "nullif({}, x)": (LENGTH, SAME), "list_contains([x], {})": (LENGTH, TRUTH),
+}
+
+
+@pytest.mark.parametrize("unit", NANOS)
+def test_null_without_a_type(session, unit):
+    session.register("t", pa.table({"x": pa.array([2], pa.duration(unit))}))
+    for form, (_, kind) in WITHOUT_TYPE.items():
+        for length in ("x", "INTERVAL 1 SECOND"):
+            if length != "x" and ("+" in form or form == "{} - x"):
+                continue  # INTERVAL beside a bare NULL shifts a timestamp.
+            text = re.sub(r"\bx\b", length, form)
+            wanted = kind if kind != SAME else pa.duration(unit if length == "x" else "us")
+            for sql, options in ((text.format("NULL"), {}), (text.format("?"), {"params": [None]})):
+                result = pa.table(session.sql(f"SELECT {sql} AS v FROM t", **options).collect())["v"]
+                assert result.type == wanted and result.to_pylist() == [None], (sql, options, str(result.type))
+
+
+def test_the_type_of_a_parameter():
+    adbc = pytest.importorskip("quixote.adbc")
+    with adbc.connect() as connection, connection.cursor() as cursor:
+        cursor.adbc_ingest("t", pa.table({"x": pa.array([2], pa.duration("ms"))}))
+        for form, (kind, _) in WITHOUT_TYPE.items():
+            assert cursor.adbc_prepare(f"SELECT {form.format('?')} FROM t").types == [pa.duration("ms") if kind == LENGTH else kind], form
 
 
 @pytest.mark.parametrize("unit", NANOS)
