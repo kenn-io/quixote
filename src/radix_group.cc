@@ -689,11 +689,11 @@ void RadixGroupState::ReleaseDropped(size_t p) {
   // The texts of all groups lie in one arena. So the groups that are left move to another one, and back to where the pipeline
   // looks for them.
   GroupContext kept;
-  kept.Init(table_resource_, plan_);
+  InitGroups(kept);
   const auto move = [](const GroupState& from, GroupState& to) { for (size_t id = 0; id < from.size(); ++id) to.AppendGroup(from, id); };
   move(state, *kept.state);
   targets_[p].state.reset();
-  targets_[p].Init(table_resource_, plan_);
+  InitGroups(targets_[p]);
   move(*kept.state, *targets_[p].state);
 }
 
@@ -1726,12 +1726,14 @@ uint32_t GroupState::MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid
   return id;
 }
 
+void RadixGroupState::InitGroups(GroupContext& context) const {
+  context.Init(table_resource_, plan_);
+  if (has_dict_codes_) context.state->SetKeyDictionaries(key_dictionaries_);
+}
+
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
-  if (!targets_[p].state) {
-    targets_[p].Init(table_resource_, plan_);
-    if (has_dict_codes_) targets_[p].state->SetKeyDictionaries(key_dictionaries_);
-  }
+  if (!targets_[p].state) InitGroups(targets_[p]);
   if (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text) return;
   if (!part.swiss) {
     part.swiss.emplace(table_resource_);
@@ -2295,7 +2297,7 @@ bool RadixGroupState::FinishCounts(size_t p, const GroupTopK* limit, size_t max_
     }
     if (last.at < before.size()) return false;
     targets_[p].state.reset();
-    targets_[p].Init(table_resource_, plan_);
+    InitGroups(targets_[p]);
     if (part.null_rows) targets_[p].state->AppendCountedGroup(0, false, part.null_rows);
     last.at = 0;
     last.step = Step::Count;

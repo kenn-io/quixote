@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -473,6 +476,69 @@ void TestMultiKeyAndTopK() {
       CHECK(*k1.Get(r) == std::get<1>(sorted[idx]));
       CHECK(*k2.Get(r) == std::get<2>(sorted[idx]));
     }
+  }
+  runtime->Close();
+}
+
+// A key that is a number of a dictionary beside one whose texts are stored. When the limit has dropped most groups of a
+// partition, those that are left move to new memory. A number must stay one of its dictionary then, and not be taken for the
+// place of a stored text.
+void TestCodedKeysBesideStoredTexts() {
+  MinEntriesGuard guard(128);
+  auto dict1 = std::make_shared<DictStrings>(), dict2 = std::make_shared<DictStrings>();
+  for (int i = 0; i < 200; ++i) {
+    dict1->Add("a_" + std::to_string(i));
+    dict2->Add("b_" + std::to_string(i));
+  }
+  constexpr int kChunkRows = 2000;
+  std::vector<ChunkSpec> chunks(4);
+  using Group = std::array<std::string, 3>;  // As the keys k, k2 and s.
+  std::map<Group, int64_t> all, without_k2;
+  for (int b = 0; b < 4; ++b) {
+    auto& chunk = chunks[b];
+    chunk.dict = dict1;
+    chunk.dict2 = dict2;
+    chunk.code_valid.assign(kChunkRows / 8 + 1, 0);
+    for (int r = 0; r < kChunkRows; ++r) {
+      const int row = b * kChunkRows + r, c1 = row * 7 % 200, c2 = row * 13 % 200;
+      const bool valid = row % 19 != 0;
+      // Every 50th row belongs to one of a few groups.
+      const int64_t v = row % 50 ? 1000 + row : row % 3;
+      chunk.codes.push_back(row % 50 ? c1 : 5);
+      chunk.codes2.push_back(row % 50 ? c2 : 6);
+      if (valid) chunk.code_valid[r / 8] |= uint8_t(1 << r % 8);
+      chunk.values.push_back(v);
+      const Group group{valid ? "a_" + std::to_string(chunk.codes.back()) : "NULL", "b_" + std::to_string(chunk.codes2.back()),
+                        v % 17 ? "text " + std::to_string(v) : "NULL"};
+      ++all[group];
+      ++without_k2[{group[0], "", group[2]}];
+    }
+  }
+  const auto runtime = MakeTestRuntime(RuntimeOptions{.cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20});
+  Session session(runtime, 128ULL << 20);
+  session.RegisterQuery("t", MakeTableQuery(session, chunks, true));
+  struct Case { std::string keys; std::array<int, 3> places; const std::map<Group, int64_t>& expected; };  // Where each key is.
+  for (const auto& c : {Case{"k, s", {0, -1, 1}, without_k2}, Case{"s, k", {1, -1, 0}, without_k2}, Case{"k, s, k2", {0, 2, 1}, all}}) {
+    const auto result = session.Sql("SELECT " + c.keys + ", COUNT(*) AS n FROM (SELECT *, CASE WHEN v % 17 = 0 THEN NULL ELSE 'text ' || v END AS s FROM t) u "
+                                    "GROUP BY " + c.keys + " ORDER BY n DESC LIMIT 10").Collect(ExecutionOptions{.profile = true});
+    CHECK(HasProfilePhase(result, "GroupBy.DictCanon"));
+    std::vector<int64_t> best, found;
+    for (const auto& [group, count] : c.expected) best.push_back(count);
+    std::ranges::sort(best, std::greater{});
+    for (const auto& batch : result.batches()) {
+      const auto& columns = detail::Columns(batch);
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        Group group;
+        for (size_t key = 0; key < 3; ++key) {
+          if (c.places[key] < 0) continue;
+          const auto text = detail::StringColumnView(columns[c.places[key]]).Get(r);
+          group[key] = text ? std::string(*text) : "NULL";
+        }
+        std::memcpy(&found.emplace_back(), columns.back().values.data() + (columns.back().offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(c.expected.contains(group) && c.expected.at(group) == found.back());
+      }
+    }
+    CHECK(found.size() == 10 && std::ranges::equal(found, std::span(best).first(10)));
   }
   runtime->Close();
 }
@@ -1156,6 +1222,7 @@ int main() {
   TestSharedUniqueAndEmptyFilter();
   TestDuplicateDictAndNulls();
   TestMultiKeyAndTopK();
+  TestCodedKeysBesideStoredTexts();
   TestSkippedWhenMultiDictOrTooFewRowsOrMalformed();
   TestSpillAndTightBudget();
   TestDirectCountTopKAndDistinct();

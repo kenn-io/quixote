@@ -1311,9 +1311,13 @@ void GroupState::AppendGroup(const GroupState& other, size_t id) {
   const size_t place = size();
   partition_indexed_ = true;
   for (size_t c = 0; c < key_count_; ++c) {
-    const auto key = other.Key(id)[c];
+    auto key = other.Key(id)[c];
     const bool valid = other.Valid(id)[c];
-    keys_.push_back(valid && InternedGroupKey(plan.keys[c]->type) ? strings.Intern(other.strings, static_cast<size_t>(key)) : key);
+    if (valid && InternedGroupKey(plan.keys[c]->type)) {
+      if (!other.KeyDictionary(c)) key = strings.Intern(other.strings, static_cast<size_t>(key));
+      else if (KeyDictionary(c) != other.KeyDictionary(c)) throw EngineError(ErrorCode::Internal, "a group moved to a state with another dictionary");
+    }
+    keys_.push_back(key);
     valid_.push_back(valid);
   }
   accumulators_.resize(accumulators_.size() + aggregate_count_);
