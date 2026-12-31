@@ -126,6 +126,16 @@ def test_bind_errors_do_not_consume_source():
         assert pa.table(q.window(n).collect()).to_pydict() == {"k": [1], "v": [2], "n": [1]}
 
 
+def test_a_window_over_rows_without_columns():
+    # The filter takes a field out of a struct below the limit, so the steps above get other columns, and one of them has none.
+    t = pa.table({"shop": [{"size": i % 4, "note": "x"} for i in range(9)]})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        rows = session.from_arrow(t).limit(7).filter(qe.col("shop").struct_field("size") > 1).select()
+        for function in (qe.row_number(), qe.count_rows()):
+            assert sorted(pa.table(rows.window(function.alias("n")).collect())["n"].to_pylist()) in ([1, 2, 3], [3, 3, 3])
+        assert pa.table(rows.window(qe.row_number().alias("n"), qe.count_rows().alias("c")).filter(qe.col("n") > 1).collect()).to_pydict() == {"n": [2, 3], "c": [3, 3]}
+
+
 def test_bound_parameters_as_frame_offsets():
     adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc as qadbc
