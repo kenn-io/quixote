@@ -15,7 +15,7 @@ INSERT INTO t VALUES (1, '2024-01-01 00:00:01', '2024-01-01', '2024-01-01'), (2,
 # All digits count, also those that the other side does not have. INTERVAL '...' is in microseconds, and a month has 30 days here.
 skipif duckdb
 query
-SELECT id, a - b = '1.0 seconds' AS same, a - b = '1.5 seconds' AS cut, a - b < '1.000000001 seconds' AS less, a - b IN ('1 second', '30 days') AS any, a - b BETWEEN '0.9 seconds' AND '1.1 seconds' AS between, a - b = '1 month' AS month, a - n = '0.000000001 seconds' AS nano, nullif(a - b, '1 second') AS other FROM t ORDER BY id
+WITH s AS (SELECT id, a::TIMESTAMP_S AS a, b::TIMESTAMP_S AS b, n FROM t) SELECT id, a - b = '1.0 seconds' AS same, a - b = '1.5 seconds' AS cut, a - b < '1.000000001 seconds' AS less, a - b IN ('1 second', '30 days') AS any, a - b BETWEEN '0.9 seconds' AND '1.1 seconds' AS between, a - b = '1 month' AS month, a - n = '0.000000001 seconds' AS nano, nullif(a - b, '1 second') AS other FROM s ORDER BY id
 ----
 id int32  same boolean  cut boolean  less boolean  any boolean  between boolean  month boolean  nano boolean  other duration(s)
 1         true          false        true          true         true             false          false         NULL
@@ -25,7 +25,7 @@ id int32  same boolean  cut boolean  less boolean  any boolean  between boolean 
 # The result has a unit that holds the text. As a number, a text multiplies or divides.
 skipif duckdb
 query
-SELECT id, coalesce(a - b, '1.5 seconds') AS filled, greatest(a - b, '1.25 seconds') AS most, (a - b) + '0.5 seconds' AS longer, (a - b) % '0.3 seconds' AS rest, (a - b) // '0.4 seconds' AS times, (a - b) * '1.5' AS more FROM t ORDER BY id
+WITH s AS (SELECT id, a::TIMESTAMP_S AS a, b::TIMESTAMP_S AS b, n FROM t) SELECT id, coalesce(a - b, '1.5 seconds') AS filled, greatest(a - b, '1.25 seconds') AS most, (a - b) + '0.5 seconds' AS longer, (a - b) % '0.3 seconds' AS rest, (a - b) // '0.4 seconds' AS times, (a - b) * '1.5' AS more FROM s ORDER BY id
 ----
 id int32  filled duration(ms)  most duration(ms)  longer duration(ms)  rest duration(ms)  times int64  more duration(s)
 1         00:00:01             00:00:01.25        00:00:01.5           00:00:00.1         2            00:00:02
