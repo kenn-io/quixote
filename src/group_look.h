@@ -25,9 +25,10 @@ struct OutputState;
 struct GroupLook {
   std::shared_ptr<const QueryData> rows;  // What the grouping reads.
   std::vector<Expr> keys;
-  // Some of the rows below that: so many from each of these positions, which increase. Their number is even.
+  // Some of the rows below that: so many from each of these positions, which increase. Their number is even. They stand for as many
+  // rows as statistics leave for the filter.
   std::vector<uint64_t> begins;
-  uint64_t piece_rows = 0;
+  uint64_t piece_rows = 0, all_rows = 0;
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
@@ -36,7 +37,7 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
 bool HasMemoryFor(const GroupLook& look, uint64_t limit);
 // Its plan. The result has a row for each different group among these few rows, see Guess().
 std::shared_ptr<const QueryData> LookQuery(const GroupLook& look);
-// The plan that only counts them, in each second place. CountedRows() says from its result how many rows the grouping reads.
+// The plan that only counts some of them. CountedRows() says from its result how many rows the grouping reads.
 std::shared_ptr<const QueryData> CountQuery(const GroupLook& look);
 double CountedRows(const GroupLook& look, const Table& result);
 struct GroupGuess {

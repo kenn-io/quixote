@@ -250,8 +250,10 @@ class ScanPlan {
   virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
-  // Such positions, spread over all rows, from which on it reads some rows without much work for those before them.
-  virtual std::vector<uint64_t> CheapPositions() const { return {}; }
+  // Such positions from which on it reads some rows without much work for those before them. They are spread over all rows that
+  // the metadata do not rule out for these conditions, `rows` in all.
+  struct CheapReads { std::vector<uint64_t> begins; uint64_t rows = 0; };
+  virtual CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.

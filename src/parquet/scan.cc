@@ -1414,15 +1414,35 @@ class Plan final : public ScanPlan {
     }
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
-  std::vector<uint64_t> CheapPositions() const override {
-    std::vector<uint64_t> begins;
-    for (const auto& group : metadata.groups)
-      if (group.rows > 0) begins.push_back(group.ordinal);
-    return begins;
+  CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+    CheapReads out;
+    const auto survives = Survivors(predicates);
+    for (size_t g = 0; g < metadata.groups.size(); ++g) {
+      if (!survives[g]) continue;
+      out.begins.push_back(metadata.groups[g].ordinal);
+      out.rows += VisibleRows(metadata.groups[g]);
+    }
+    return out;
+  }
+  // Which row groups can have a row for the predicates, and have any at all.
+  std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates) const {
+    std::vector<size_t> identity(metadata.schema.fields.size());
+    std::iota(identity.begin(), identity.end(), size_t{0});
+    ScanProjection proj;
+    proj.filtering = true;
+    proj.filters = identity;
+    proj.predicates = predicates;
+    std::vector<bool> survives(metadata.groups.size());
+    if (predicates.empty() || !ContradictoryRanges(proj))
+      for (size_t g = 0; g < metadata.groups.size(); ++g) {
+        const auto& group = metadata.groups[g];
+        survives[g] = (predicates.empty() || MayMatch(Layout(group), group, identity, predicates)) && VisibleRows(group) > 0;
+      }
+    return survives;
   }
   bool HasFewValues(size_t c) const override {
-    // A few row groups stand for all. A value takes eight bytes or more in a dictionary, a text four for its length. If a
-    // dictionary has gone too far, a writer goes on without, but one that small has not.
+    // A few row groups stand for all. A value takes about eight bytes in a dictionary: a text has four for its length alone. A
+    // writer goes on without a dictionary that has become too large, but not without one so small.
     constexpr double kValueBytes = 8, kRowsPerValue = 256;
     const auto& groups = metadata.groups;
     if (metadata.schema.fields[c].type.is_nested()) return false;
@@ -1527,24 +1547,16 @@ class Plan final : public ScanPlan {
     };
     for (const auto& predicate : predicates) VisitColumnRefs(*predicate, keep);
     out.total_rows = *EstimatedRows();
-    std::vector<size_t> identity(ncols);
-    for (size_t c = 0; c < ncols; ++c) identity[c] = c;
-    ScanProjection proj;
-    proj.filtering = true;
-    proj.filters = identity;
-    proj.predicates = predicates;
     std::vector<bool> survives(metadata.groups.size());
     if (positions) {
       out.surviving_rows = positions->size();
       out.surviving_groups = out.surviving_rows ? out.total_groups : 0;
-    } else if (predicates.empty() || !ContradictoryRanges(proj)) {
-      for (size_t g = 0; g < metadata.groups.size(); ++g) {
-        const auto& group = metadata.groups[g];
-        if (!predicates.empty() && !MayMatch(Layout(group), group, identity, predicates)) continue;
-        const auto rows = VisibleRows(group);
+    } else {
+      survives = Survivors(predicates);
+      for (size_t g = 0; g < survives.size(); ++g) {
+        if (!survives[g]) continue;
         ++out.surviving_groups;
-        out.surviving_rows += rows;
-        survives[g] = rows > 0;
+        out.surviving_rows += VisibleRows(metadata.groups[g]);
       }
     }
 

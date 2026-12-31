@@ -30,16 +30,15 @@ uint64_t RowsOf(const Input& input) {
   return input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
 }
 
-// Chooses the pieces of a look at these columns. None if the input cannot give rows from several places without much work.
-void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& wanted) {
-  const auto all = RowsOf(input);
+// Chooses the pieces of a look at these columns, from these positions in a file. None if there are too few of them.
+void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t> begins, const std::vector<bool>& wanted) {
+  const auto all = look.all_rows;
   auto rows = PieceRows(all);
   if (IsInMemory(input)) {
     look.piece_rows = std::min(rows, all / kPieces);
     for (size_t i = 0; i < kPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kPieces - 1));
     return;
   }
-  const auto begins = input.scan->CheapPositions();
   if (begins.size() < kFewestPieces) return;
   // Long texts take time to unpack. A quarter of the rows is enough for a good guess.
   constexpr double kLookBytes = 2 << 20;
@@ -52,16 +51,16 @@ void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& 
   for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
-// The rows of each second piece, from the first or the second one on.
-std::shared_ptr<Input> RowsOfHalf(const GroupLook& look, const std::vector<bool>& wanted, size_t half) {
+// So many rows of each piece, or of each second one, from the first or the second one on.
+std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<bool>& wanted, uint64_t rows, size_t first = 0, size_t step = 1) {
   const auto& input = *look.rows->input;
   std::vector<uint64_t> begins;
-  for (size_t i = half; i < look.begins.size(); i += 2) begins.push_back(look.begins[i]);
+  for (size_t i = first; i < look.begins.size(); i += step) begins.push_back(look.begins[i]);
   if (!IsInMemory(input)) {
     auto positions = std::make_shared<std::pmr::vector<uint64_t>>();
     uint64_t next = 0;
     for (const auto begin : begins) {
-      const auto end = std::min(RowsOf(input), begin + look.piece_rows);
+      const auto end = std::min(RowsOf(input), begin + rows);
       for (next = std::max(next, begin); next < end; ++next) positions->push_back(next);
     }
     return std::make_shared<Input>(input.scan->FetchPositions(std::move(positions)));
@@ -69,7 +68,7 @@ std::shared_ptr<Input> RowsOfHalf(const GroupLook& look, const std::vector<bool>
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
   const auto resource = std::make_shared<BudgetResource>(budget);
   std::pmr::vector<Batch> batches(resource.get());
-  VisitSomeRows(input, wanted, begins, look.piece_rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
+  VisitSomeRows(input, wanted, begins, rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
     std::vector<Column> part(columns.begin(), columns.end());
     for (auto& column : part) column.offset += row;
     batches.push_back(MakeUncheckedBatch(budget, input.schema, count, part));
@@ -141,13 +140,16 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
     filtered |= !stage->predicates.empty();
     bottom = stage;
   }
-  // Statistics can rule out most row groups. Then the query reads few rows, and the look would find hardly any of them.
-  if (input.scan && !bottom->predicates.empty())
-    if (const auto left = input.scan->EstimateScan(bottom->predicates, std::vector<bool>(input.schema.fields.size())))
-      count = std::min(count, left->surviving_rows);
+  // Statistics can rule out most row groups. Then the query reads few rows, and the look should find them.
+  ScanPlan::CheapReads reads;
+  if (!IsInMemory(input)) {
+    reads = input.scan->CheapPositions(bottom->predicates);
+    count = reads.rows;
+  }
   if (count < least || HasFewValues(*rows, keys)) return {};
   auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
-  ChoosePieces(*look, input, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
+  look->all_rows = count;
+  ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
   look->filtered = filtered;
   return look;
@@ -172,27 +174,31 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
   const auto half = [&](size_t half) {
     auto all = columns;
     all.push_back(Lit(static_cast<int64_t>(half)).Alias("half"));
-    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfHalf(look, wanted, half), after)).Select(std::move(all));
+    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfPieces(look, wanted, look.piece_rows, half, 2), after)).Select(std::move(all));
   };
   return QueryAccess::Share(half(0).UnionAll(half(1)).GroupBy(std::move(keys), {CountRows().Alias("rows"), Col("half").Min().Alias("first"), Col("half").Max().Alias("last")}));
 }
 
+// How many rows it takes from each piece to count. The columns of a filter are often those by which a table is sorted, and then all
+// rows of a piece pass or none. So the number of pieces matters, and not that of their rows.
+static uint64_t CountedOfPiece(const GroupLook& look) { return std::max<uint64_t>(1, look.piece_rows / 4); }
+
 std::shared_ptr<const QueryData> CountQuery(const GroupLook& look) {
   const auto& [binding, input, plan] = std::tie(look.rows->binding, look.rows->input, look.rows->plan);
   const std::vector count{CountRows().Alias("rows")};
-  auto rows = RowsOfHalf(look, ColumnsFor(*input, BindSelect(*plan, count)), 0);
+  auto rows = RowsOfPieces(look, ColumnsFor(*input, BindSelect(*plan, count)), CountedOfPiece(look));
   return QueryAccess::Share(QueryAccess::Of(std::make_shared<QueryData>(binding, std::move(rows), AfterReading(*plan, input->schema))).Select(count));
 }
 
 namespace {
-// How many rows of the table stand behind one that the look reads.
-double RowsForEach(const GroupLook& look) {
-  return std::max(1.0, static_cast<double>(RowsOf(*look.rows->input)) / static_cast<double>(look.begins.size() * look.piece_rows));
+// How many rows of the table stand behind one of those that it reads, so many from each piece.
+double RowsForEach(const GroupLook& look, uint64_t rows) {
+  return std::max(1.0, static_cast<double>(look.all_rows) / static_cast<double>(look.begins.size() * rows));
 }
 }  // namespace
 
 double CountedRows(const GroupLook& look, const Table& result) {
-  return static_cast<double>(Int64At(Columns(result.batches().front()).front(), 0)) * 2.0 * RowsForEach(look);
+  return static_cast<double>(Int64At(Columns(result.batches().front()).front(), 0)) * RowsForEach(look, CountedOfPiece(look));
 }
 
 GroupGuess Guess(const GroupLook& look, const Table& result) {
@@ -213,7 +219,7 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   if (!rows) return {};
   const auto part = static_cast<double>(rows), different = static_cast<double>(groups);
   GroupGuess guess;
-  guess.rows = part * RowsForEach(look);
+  guess.rows = part * RowsForEach(look, look.piece_rows);
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
@@ -274,7 +280,7 @@ class Looks {
       const auto& at = looks_[next_];
       const auto& table = *look_output_->table;
       if (!std::exchange(counts_, false)) two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, table)));
-      else if (IsSmall(CountedRows(*at.look, table))) two_steps_.emplace(at.look.get(), false);
+      else if (IsSmall(CountedRows(*at.look, table))) two_steps_.emplace(at.look.get(), at.many);
       else counted_ = true;
       if (!counted_) ++next_;
       std::ranges::fill(looking_, Invocation());
@@ -310,7 +316,7 @@ class Looks {
     if (cancelled && cancel) (*cancel)();
   }
 
-  // Whether a filter leaves so few rows that both are fast.
+  // Whether a filter leaves so few rows that both are fast. That can be wrong in a sorted table, so statistics come first.
   static bool IsSmall(double rows) { return rows < static_cast<double>(RowsForGroupLook().load(std::memory_order_relaxed) / 4); }
 
   // One step has a set of (group, x) for all groups. With many groups each thread has a part of nearly every one, and to put these
@@ -318,7 +324,7 @@ class Looks {
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
   // enough even if no two rows are alike, for all groupings of the query together. So no query fails because of two steps.
   bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
-    if (IsSmall(guess.rows)) return false;
+    if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
     const bool alone = invocations_.size() == 1;
     // A guess is often too low if rows with one key lie together. So statistics that say otherwise weigh something too.

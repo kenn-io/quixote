@@ -42,7 +42,7 @@ constexpr int64_t kRows = 24'000;
 const std::string kMade =
     "SELECT r, 'page ' || (r * 7919 % 24000) AS each, 'of three ' || (r * 7919 % 8000) AS three, 'of many ' || (r * 7919 % 24) AS many, "
     "'block ' || (r // 1000) AS block, CASE WHEN r % 10 = 3 THEN 'page ' || r END AS mostly, CASE WHEN r % 7 > 0 THEN 'word ' || (r * r % 12007) END AS word, "
-    "(r % 24000)::DECIMAL(30, 2) AS price, r % 2 = 0 AS even, CASE WHEN r % 2 = 0 THEN 'left' ELSE 'right' END AS side, (r * 7919 % 24000)::INTEGER AS number, r * 1000003 % 8000 AS third, "
+    "(r % 24000)::DECIMAL(30, 2) AS price, r % 2 = 0 AS even, CASE WHEN r % 2 = 0 THEN 'left' ELSE 'right' END AS side, (r * 7919 % 24000)::INTEGER AS number, r * 1000003 % 8000 AS third, r // 100 AS run, "
     "r * r % 1009 AS x, (r % 50)::INTEGER AS fifty, (r % 1000)::SMALLINT AS a, 'x' || (r * r % 13) AS s, r::DOUBLE / 4 AS d FROM (SELECT range AS r FROM range(24000)) AS q";
 
 struct Tables {
@@ -89,6 +89,8 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
       if (disk.empty() && table == "small") continue;
       for (const std::string many : {"each", "three", "word", "mostly", "price", "number", "third", "even, three", "many, block, a", "upper(three)", "r // 2"}) takes(2, table, many);
       for (const std::string few : {"many", "block", "even", "many, even", "substr(three, 1, 6)", "r % 40"}) takes(1, table, few);
+      // Rows with one key lie together, so the guess can be too low. Statistics that promise many groups weigh something too.
+      takes(table != "memory" && !disk.empty() ? 2 : 1, table, "run");
       // A filter can leave few rows for each group.
       takes(2, table, "three", "count(*) AS n", "WHERE number < 100");
       takes(2, table, "many", "count(*) AS n", "WHERE r % 201 = 7");
@@ -113,13 +115,13 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
     takes(1, "two", "each");
     // Statistics can say that there are few groups, but not that there are many.
     const Looks looks(true);
-    const auto plan = [&](const std::string& key, const std::string& where = "") {
-      return session.Sql("SELECT " + key + ", count(DISTINCT x) AS xs, count(*) AS n FROM four " + where + " GROUP BY " + key).Explain();
+    const auto plan = [&](const std::string& key, const std::string& from = "four") {
+      return session.Sql("SELECT " + key + ", count(DISTINCT x) AS xs, count(*) AS n FROM " + from + " GROUP BY " + key).Explain();
     };
     CHECK(plan("number").find("-> group in one or two steps [") != std::string::npos && plan("fifty").find("-> group [") != std::string::npos);
-    // They also rule out all rows but those of one row group here.
+    // They also rule out a quarter of the rows here, or all others.
     RowsForGroupLook() = 10000;
-    CHECK(plan("each", "WHERE r >= 6000").find("in one or two steps") != std::string::npos && plan("each", "WHERE r < 6000").find("in one or two steps") == std::string::npos);
+    CHECK(plan("each", "rows WHERE r >= 6000").find("in one or two steps") != std::string::npos && plan("each", "rows WHERE r < 6000").find("in one or two steps") == std::string::npos);
     // The file has a small dictionary for this one. The other is in order, and takes even less.
     CHECK(plan("side").find("-> group [") != std::string::npos && plan("mostly").find("-> group in one or two steps [") != std::string::npos);
   }
@@ -157,6 +159,11 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
     CHECK(near(guess(table, "four").groups, 100'000, 4) && near(guess(table, "mostly").groups, 40'000, 1.1));
     CHECK(near(guess(table, "substr(word, 1, 40)").groups, 4000, 1.3) && near(guess(table, "substr(block, 1, 40)").groups, 400, 1.5));
   }
+  // The rows are in order, and the last five of 13 row groups can have these. All places lie in those five.
+  const auto late = MakeGroupLook(QueryAccess::Share(session.Sql("SELECT each AS k FROM large_file WHERE x >= 256000")), std::vector{Col("k")});
+  CHECK(late && late->all_rows == 144'000 && std::ranges::all_of(late->begins, [](uint64_t begin) { return begin >= 256'000; }));
+  CHECK(CountedRows(*late, QueryAccess::Of(CountQuery(*late)).Collect()) == 144'000);
+  CHECK(guess("large_file", "each", "WHERE x >= 256000").rows == 144'000);
   for (const std::string table : {"small", "memory"}) {
     const auto each = guess(table, "each"), three = guess(table, "three"), many = guess(table, "substr(many, 1, 40)"), filtered = guess(table, "each", "WHERE even");
     CHECK(each.rows == kRows && each.groups == kRows && near(each.key_bytes, 9.8, 1.05));
