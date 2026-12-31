@@ -459,8 +459,18 @@ parts go out in their order, and those that are ready too early wait in memory, 
 to a limit. All of this takes at most Q/4, because the stages above need room for
 the rows as well. If memory is refused, the later parts give theirs back and fewer
 contexts go on. One context merges at most 16 runs at once, several up to 64.
+
+Several contexts also make a run. They order its rows together. Then each takes
+the next stretch of them (`RunWriter`), copies the rows, makes the bytes of a block
+and writes these behind what the others have written so far. So the blocks of a run
+lie in the file in any order, and the list of blocks says which comes first. The
+stages below the sort go on meanwhile. So only as many contexts write as fit into
+what is free without the bytes that these stages may ask for again. A context that
+is refused memory leaves the rest of its stretch to the others. The last one can
+write a block without a copy of its bytes.
+
 With less than 8 MiB a block has to be shorter than 256 KiB, and every kilobyte
-counts. There one context merges and no blocks are noted.
+counts. There one context writes and merges, and no blocks are noted.
 
 16 runs of a level share a file, because a process may have only a few hundred
 files open. A merge takes that many of them at once, so the disk gets the space
