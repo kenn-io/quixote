@@ -466,8 +466,8 @@ files are unsupported.
   `WHERE ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)`. The subquery runs first, and the
   scan then skips what cannot match. That is also so for a table that turns out to have one row,
   as in `FROM trips, settings WHERE ts >= settings.since`. The condition can convert the column, as
-  in `ts::DATE = (SELECT max(ts)::DATE FROM trips)`. It does not yet work for a table on the right
-  side of a join.
+  in `ts::DATE = (SELECT max(ts)::DATE FROM trips)`. In a join it works for the tables on both
+  sides.
 
 A surviving row may still require reading and decompressing a whole page.
 A large page or dictionary can exceed the query's memory budget.
