@@ -2926,8 +2926,8 @@ class GraceJoin {
     if (spilled_) AddPartitions(0);
   }
 
-  // What the index will take. Others leave that out when they look for free memory, so they have to hear of it before this join
-  // looks at them.
+  // What the index will take, from the decision to make it until it is there. Others leave that out when they look for free
+  // memory, so they have to hear of it before this join looks at them. Before that it can still make room for them.
   void Claim(uint64_t bytes) {
     auto& all = budget_->state()->will_need;
     if (const auto old = claimed_.exchange(bytes); bytes > old) all.fetch_add(bytes - old);
@@ -2947,8 +2947,7 @@ class GraceJoin {
 
   // While rows come in, they can go to disk at any time. So wait unless the index cannot fit any more. The stages below hold
   // much of their memory until their last row is out, such as a sort, and the index comes only after that.
-  bool MayFit(const BuildStore& store, const OutputState& right) {
-    Claim(store.IndexBytes(build_rows_, all_contexts_, null_keys_, nullptr) + key_bytes_);
+  bool MayFit(const BuildStore& store, const OutputState& right) const {
     const auto least = build_rows_ * (store.SingleInteger() && !null_keys_ ? BuildStore::kClosestRow : BuildStore::kIndexRow);
     return least + key_bytes_ + probe_bytes_ < FreeForIndex(right.Held());
   }
