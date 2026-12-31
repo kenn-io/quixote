@@ -120,13 +120,15 @@ def test_extreme_values_over_time(session):
     wide = Decimal("9" * 38)
     assert over_time(session, [wide, wide], [-year, -5], (-year, 0), dtype=pa.decimal128(38, 0)) == float(wide)
     assert over_time(session, [5e-324, 5e-324], [-9, -5], (-10, 0)) == 5e-324
-    # What has left the window leaves nothing behind.
-    values = [0.1, 1e300, float("inf"), float("nan"), 0.1, 0.1, 0.3]
-    right = session.from_arrow(pa.table({"ts": pa.array(range(0, 70, 10), pa.timestamp("us")), "x": values}))
-    left = session.from_arrow(pa.table({"ts": pa.array([10, 30, 40, 60, 70], pa.timestamp("us"))}))
-    means = left.window_join(right, qe.col("x").time_mean().alias("x"), on="ts", start=-timedelta(microseconds=10), end=0, closed="left")
-    first, infinite, unknown, same, last = means.collect().to_arrow()["x"].to_pylist()
-    assert (first, infinite, same, last) == (0.1, float("inf"), 0.1, 0.3) and unknown != unknown
+    # What has left the window leaves nothing behind. Each window has four quotes that hold equally long, and the next one begins a quote later. So each
+    # value is the last one, then in the middle, which windows share, and then the first one.
+    nan, inf = float("nan"), float("inf")
+    values = [1.0, 2.0, 3.0, 1e300, 4.0, 8.0, 16.0, 32.0, inf, 1.0, 2.0, 4.0, 8.0, nan, 1.0, 2.0, 3.0, 4.0, 5.0]
+    right = session.from_arrow(pa.table({"ts": pa.array(range(0, 190, 10), pa.timestamp("us")), "x": values}))
+    left = session.from_arrow(pa.table({"ts": pa.array(range(40, 200, 10), pa.timestamp("us"))}))
+    means = left.window_join(right, qe.col("x").time_mean().alias("x"), on="ts", start=-timedelta(microseconds=40), end=0, closed="left")
+    expected = [2.5e299] * 4 + [15.0] + [inf] * 4 + [3.75] + [nan] * 4 + [2.5, 3.5]
+    assert list(map(repr, means.collect().to_arrow()["x"].to_pylist())) == list(map(repr, expected))
 
 
 def test_where_a_mean_over_time_is_refused(session):
