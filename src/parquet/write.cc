@@ -1420,6 +1420,7 @@ class Writer final : public QuerySink {
       result = std::allocate_shared<EncodedColumn>(ResourceAllocator<EncodedColumn>(resource_), std::move(static_cast<EncodedColumn&>(encoder)));
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit || !GiveBack(encoder)) throw;
+      query.Wake();  // This context may be one too many for a single group. Then another one has to take the column.
       return InvokeResult::Ready;
     }
     encoder.column_index.reset();
@@ -1682,10 +1683,10 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
     if (before) before(*budget);
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer);
-  }, SIZE_MAX, execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
+  }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, encoding](const SinkProducerBound& input, size_t workers, uint64_t limit) {
         return WriterWorkingBytes(schema, encoding, input, workers, limit);
-      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application});
+      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding)});
 }
 }  // namespace quixote::detail::parquet_write
 

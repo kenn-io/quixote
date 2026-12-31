@@ -226,6 +226,18 @@ void RefusedRequests(bool every) {
   CHECK(alone < single / 3);
 }
 
+// At the end there is one group with one column. If the thread that encodes it is refused memory, it may be one too many for that,
+// and then another one has to take the column. So these are the last requests.
+void LastColumn() {
+  const auto& sql = kSources[6];
+  const auto expected = Alone(sql);
+  for (const size_t threads : {3, 6})
+    for (uint64_t seed = 0; seed < 6; ++seed) {
+      const auto asked = Write(sql, {threads, seed}).asked;
+      for (size_t first = asked - 70; first <= asked; ++first) Same(sql, {threads, seed, 64 << 20, {first, 1}}, expected, {ErrorCode::ResourceLimit});
+    }
+}
+
 // Rows cannot be given back. So a further group must not begin if the stages before the writer could need its memory. These texts
 // take 600 KB for each group, and with a second one beside it the query fails.
 void RoomForTheRows() {
@@ -256,6 +268,7 @@ void Cancelled() {
 int main(int argc, char**) {
   RUN(SameBytes());
   RUN(RefusedRequests(argc > 1));
+  RUN(LastColumn());
   RUN(RoomForTheRows());
   RUN(BrokenFiles());
   RUN(Cancelled());

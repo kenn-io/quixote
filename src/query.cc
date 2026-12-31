@@ -1126,6 +1126,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   const auto counts = QueryContexts(data, options, false);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
+  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+  if (overlap.preparation_bytes) preparations = std::max<uint64_t>(preparations, limit / 3 / overlap.preparation_bytes);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
       producers > std::numeric_limits<std::size_t>::max() - preparations - 1)
@@ -1143,7 +1145,6 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     bool cancelled = false;
   };
   auto lazy = std::make_shared<LazySink>();
-  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
   auto pipeline = PrepareQuery(data, output, false, producers, limit);
   ProfileSlot* writer = nullptr;
   if (execution->profiler) {
@@ -1155,7 +1156,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     auto& bound = *output->producer_bound;
     const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
     const auto overlaps = [&](uint64_t producer_bytes) {
-      return producer_bytes < limit && count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
+      return producer_bytes < limit && count < std::numeric_limits<size_t>::max() - producers &&
              overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
     };
     // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
