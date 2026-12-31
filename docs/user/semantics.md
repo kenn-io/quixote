@@ -405,7 +405,8 @@ with the sign of the length.
 
 Two lengths with different units compare by how long they are, wherever values are compared:
 in conditions, `IN`, `CASE`, joins and searches in lists and maps. That is exact, and works for
-lengths that do not fit into the unit of the other one. A result that can be either of two, as
+lengths that do not fit into the unit of the other one. Only if whole lists or structs with
+different units inside are compared, such a length is an error. A result that can be either of two, as
 of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does not fit.
 In the C++ and Python API, the keys of a join need the same unit.
 

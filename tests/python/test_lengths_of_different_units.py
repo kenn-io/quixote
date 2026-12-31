@@ -2,6 +2,7 @@
 """Two lengths of time are compared by how long they are, whatever their units are: everywhere, exactly, and also if one of them does
 not fit into the unit of the other. The answers come from whole numbers of nanoseconds in Python."""
 import itertools
+import re
 
 import pytest
 
@@ -135,9 +136,9 @@ def test_columns(session, a, b):
         for text, model in operations.items():
             result = pa.table(session.sql(f"SELECT n, {text} AS v FROM t ORDER BY n").collect())
             check(nanos(result["v"]), [model(*row) for row in rows], rows, (text, a, b))
-        for text in [text for text in operations if operations is SCALARS and pa.types.is_boolean(session.sql(f"SELECT {text} AS v FROM t").to_arrow().schema.field("v").type)][::3]:
-            kept = pa.table(session.sql(f"SELECT n FROM t WHERE {text} ORDER BY n").collect())["n"].to_pylist()
-            assert kept == [n for n, row in enumerate(rows) if operations[text](*row) is True], (text, a, b)
+            if result["v"].type == pa.bool_():
+                kept = pa.table(session.sql(f"SELECT n FROM t WHERE {text} ORDER BY n").collect())["n"].to_pylist()
+                assert kept == [n for n, row in enumerate(rows) if model(*row) is True], (text, a, b)
 
 
 @pytest.mark.parametrize(("a", "b"), PAIRS)
@@ -151,12 +152,7 @@ def test_constants(session, tmp_path, a, b):
     right = [*values(b, False), None]
     for number, y in enumerate(right):
         z = right[(number * 5 + 2) % len(right)]
-        if number % 4 != PAIRS.index((a, b)) % 4 and y is not None:  # All of them for all operations would take minutes.
-            some = OPERATORS
-        else:
-            some = [text for text in SCALARS if text not in OPERATORS]
-        names = [f"x {o} y" for o in OPERATORS] if some is OPERATORS else some
-        written = {text: "".join({"y": constant(y, b), "z": constant(z, b)}.get(part, part) for part in __import__("re").split(r"\b([yz])\b", text)) for text in names}
+        written = {text: "".join({"y": constant(y, b), "z": constant(z, b)}.get(part, part) for part in re.split(r"\b([yz])\b", text)) for text in SCALARS}
         if y is None or z is None:
             written = {text: sql for text, sql in written.items() if "list_" not in text and "NULL = NULL" not in sql}
         result = pa.table(session.sql(f"SELECT {', '.join(f'{sql} AS v{i}' for i, sql in enumerate(written.values()))} FROM t ORDER BY n").collect())
