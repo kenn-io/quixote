@@ -1245,6 +1245,10 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ListContains:
     case Op::ListPosition:
     case Op::ListAny:
+    case Op::ListOrder:
+    case Op::ListFlatten:
+    case Op::ListMeet:
+    case Op::ListZip:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
@@ -1846,6 +1850,17 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
         if (open) list = CastUntyped(list, Type::List(FieldNamed(from.value_field().type, name)->type), UntypedPart("", open), Type::List(FieldNamed(known.value_field().type, name)->type), try_cast);
       }
       const auto value = detail::ExprAccess::ListZip(std::move(lists), node.value != 0);
+      return known == type ? value : cast(value);
+    }
+    case detail::Op::MapKeys: case detail::Op::MapValues: {
+      // Of a map that is written out. It has its keys and values as two lists.
+      if (node.left->op != detail::Op::MapPack) return cast(expr);
+      const auto known = ResolveUntyped(from, untyped, type);
+      auto map = *node.left;
+      auto& side = node.op == detail::Op::MapKeys ? map.left : map.right;
+      side = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*side), from, untyped, known, try_cast));
+      const auto typed = detail::ExprAccess::Make(std::move(map));
+      const auto value = node.op == detail::Op::MapKeys ? typed.MapKeys() : typed.MapValues();
       return known == type ? value : cast(value);
     }
     case detail::Op::MapEntries: {
@@ -5280,7 +5295,21 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
-        return {m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr};
+        return {m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, false, UntypedPart("", PartOf(m.untyped_parts, "key"))};
+      }();
+      if (fn == "map_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        if (ast.args.size() != 2) Fail(ast.pos, "MAP_CONTAINS requires 2 arguments");
+        auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_CONTAINS requires a map", ErrorCode::Type);
+        // The keys of an empty map have the type of the one that is looked for.
+        const bool open = HasNoType(PartOf(m.untyped_parts, "key"));
+        auto key = BindCompared(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(m.type.key_field().type));
+        if (open && !key.is_untyped_null) {
+          const auto type = Type::Map(key.type, m.type.item_field().type);
+          m = CoerceTo(st, std::move(m), type, ast.args[0].pos);
+        }
+        BoundVal keys{m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, m.has_param, UntypedPart("", PartOf(m.untyped_parts, "key"))};
+        return {FindInList(st, std::move(keys), std::move(key), ast.args[1].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_entries") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_ENTRIES requires 1 argument");
@@ -5308,7 +5337,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_VALUES requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
-        return {m.expr.MapValues(), ListOfSide(m.type.item_field()), false, nullptr};
+        return {m.expr.MapValues(), ListOfSide(m.type.item_field()), false, nullptr, {}, false, UntypedPart("", PartOf(m.untyped_parts, "value"))};
       }();
       if (fn == "map_extract" || fn == "element_at") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

@@ -584,7 +584,7 @@ void RandomQueries(const Folder& folder, const Tables& tables) {
     for (size_t k = 0, n = 1 + random() % 3; k < n; ++k)
       keys += pick({"each", "three", "many", "block", "mostly", "word", "price", "even", "number", "third", "a", "r // 3", "lower(word)", "d", "[a, x]", "DATE '2020-01-01' + r::INTEGER"}) + " AS k" + std::to_string(k) + ", ";
     for (size_t v = 0, n = 1 + random() % 3; v < n; ++v)
-      values += ", " + pick({"count(*)", "count(word)", "sum(a)", "avg(number)", "min(word)", "max(price)", "min(a)", "sum(number)", "count(mostly)", "max(s)"}) + " AS v" + std::to_string(v);
+      values += ", " + pick({"count(*)", "count(word)", "sum(a)", "avg(number)", "min(word)", "max(price)", "min(a)", "sum(number)", "count(mostly)", "max(s)", "sum(third)", "avg(r)", "avg(price)", "sum(r * -1000000007)"}) + " AS v" + std::to_string(v);
     const auto x = pick({"x", "word", "a", "s", "price", "x + a", "[x]"});
     const auto sql = "SELECT " + keys + "count(DISTINCT " + x + ") AS xs" + values + " FROM " + pick({"rows", "small", "memory"}) +
                      pick({"", "", " WHERE even", " WHERE number < 1500", " WHERE word LIKE '%7%'"}) + " GROUP BY ALL";

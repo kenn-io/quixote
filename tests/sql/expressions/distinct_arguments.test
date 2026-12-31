@@ -1,4 +1,5 @@
-# DISTINCT is for the rows of an aggregate. Other functions once ignored the word: abs(DISTINCT x) gave a value for each row.
+# DISTINCT, FILTER and ORDER BY are for the rows of an aggregate. Other functions once ignored DISTINCT: abs(DISTINCT x) gave a
+# value for each row.
 statement ok
 CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (-2, 'b')) AS v(x, s)
 
@@ -26,6 +27,57 @@ statement error Invalid
 SELECT date_trunc(DISTINCT 'month', DATE '2026-12-31')
 ----
 DISTINCT is only valid on aggregate functions
+
+foreach call "list_sum(DISTINCT [1, 1])" "list_max(DISTINCT [1, 1])" "list_sort(DISTINCT [1, 1])" "list_distinct(DISTINCT [1, 1])" "list_zip(DISTINCT [1], [1])" "map_entries(DISTINCT MAP {'a': 1})"
+
+statement error Invalid
+SELECT ${call}
+----
+DISTINCT is only valid on aggregate functions
+
+endloop
+
+foreach call "abs(x) FILTER (WHERE x > 0)" "coalesce(x, 1) FILTER (WHERE x > 0)" "list_sum([x, 1]) FILTER (WHERE x > 0)" "position('a' IN s) FILTER (WHERE x > 0)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+FILTER is only valid on aggregate functions
+
+endloop
+
+foreach call "abs(x ORDER BY x)" "concat(s, s ORDER BY x)" "list_sum([x, 1] ORDER BY x)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+which is not an aggregate
+
+endloop
+
+statement error NotImplemented
+SELECT abs(x) WITHIN GROUP (ORDER BY x) FROM t
+----
+WITHIN GROUP is not supported for abs
+
+statement error Invalid
+SELECT abs(x IGNORE NULLS) FROM t
+----
+IGNORE NULLS and RESPECT NULLS require an OVER clause
+
+foreach call "abs(x)" "list_sum([x, 1])" "abs(DISTINCT x)" "abs(x) FILTER (WHERE x > 0)"
+
+statement error NotImplemented
+SELECT ${call} OVER () FROM t
+----
+window function
+
+endloop
+
+statement error Invalid
+SELECT abs(x IGNORE NULLS) OVER () FROM t
+----
+IGNORE NULLS is not supported for the window function abs
 
 # Wherever the function stands.
 statement error Invalid

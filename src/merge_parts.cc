@@ -68,6 +68,19 @@ void RunIndex::Add(uint64_t offset, uint64_t rows, const KeyBytes::Made& key, ui
   rows_ += rows;
 }
 
+void RunIndex::MakeRoom() {
+  if (blocks_.size() == blocks_.capacity()) blocks_.reserve(std::max<std::size_t>(16, 2 * blocks_.capacity()));
+  if (keys_.capacity() - keys_.size() < KeyBytes::most) keys_.reserve(2 * keys_.capacity() + KeyBytes::most);
+}
+
+void RunIndex::Append(const RunIndex& from, std::size_t block) {
+  const auto& b = from.blocks_[block];
+  const auto begin = block ? from.blocks_[block - 1].key_end : 0;
+  keys_.insert(keys_.end(), from.keys_.begin() + std::ptrdiff_t(begin), from.keys_.begin() + std::ptrdiff_t(b.key_end));
+  blocks_.push_back({b.offset, rows_, b.place, keys_.size(), b.cut});
+  rows_ += from.rows(block);
+}
+
 MergeParts::MergeParts(std::pmr::memory_resource* resource, Sort sort)
     : sort_(std::move(sort)), keys_(sort_.plan), resource_(resource), runs_(resource), borders_(resource), workers_(resource), window_(resource) {}
 
