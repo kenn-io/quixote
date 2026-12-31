@@ -73,7 +73,7 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
               std::optional<size_t> free = {}, size_t contexts = 2) {
   const Schema schema{{{"k", type, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, values);
-  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
   RadixGroupState radix(&resource, &resource, budget, plan, contexts, kPartitions, 64, 64 << 10);
@@ -222,18 +222,23 @@ void ATableCanBeginTooSmall() {
     keys.push_back(sampled ? last : number);
   }
   Counts(Type::Int64, {CountRows()}, {}, keys);
-  // The table grows then, for which it needs a second one. The query must not need more memory for that than with the other
-  // lookup, which grows too.
+  // The table grows then, for which it needs a second one. And where all numbers become groups, these lie beside it. The query
+  // must not need more memory for that than with the other lookup.
   const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
-  for (const size_t contexts : {1, 2}) {
-    const auto least = [&](const Type& type) {
-      size_t free = 1 << 20;
-      try {
-        for (; free > 1000; free = free / 5 * 4) Counts(type, {CountRows()}, most, keys, free, contexts);
-      } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
-      return free;
-    };
-    CHECK(least(Type::Int64) <= least(Type::UInt64));
+  const GroupTopK first{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
+  for (const auto& [counts, limit] : {std::pair{1, most}, {1, first}, {4, first}}) {
+    std::vector<Expr> values;
+    for (int i = 0; i < counts; ++i) values.push_back(CountRows().Alias("n" + std::to_string(i)));
+    for (const size_t contexts : {1, 2}) {
+      const auto least = [&](const Type& type) {
+        size_t free = 1 << 20;
+        try {
+          for (; free > 1000; free = free / 6 * 5) Counts(type, values, limit, keys, free, contexts);
+        } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+        return free;
+      };
+      CHECK(least(Type::Int64) <= least(Type::UInt64));
+    }
   }
 }
 }  // namespace
