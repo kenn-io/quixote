@@ -49,6 +49,10 @@ input quotes
 """
 SHARED = {"int": ["size", "size", "limit", "fee"], "bool": ["open", "large", "halted"], "text": ["venue", "venue", "sym"]}
 MISSING = ["size", "open", "large"]  # These can be.
+# What looks along the rows of the trades, or finds rows by itself, has names of its own. No name in there can be meant for the quotes around it.
+OF_ITS_OWN = ["(prior(1 if size is present else 2) otherwise 0)", "(prior(price if halted else 3) otherwise 0)", "(next(price if halted else 3) otherwise 0)",
+              "max(history of (1 if size is present else 2))", "count(history of this where size > 100)",
+              "sum(last up to 3 rows of (price if halted else 2))", "count(this within ts where size > 1)", "(max(size within ts) otherwise 1)", "count(quotes of sym as z through ts where z.size > size)"]
 COLUMNS = ["size", "open", "large", "halted", "venue", "sym"]  # Those that `trades.` can stand in front of.
 
 
@@ -135,14 +139,17 @@ def has_to_be_refused(conditions, arguments):
 # --- The programs.
 
 class Maker:
-    def __init__(self, random, above):
+    def __init__(self, random, above, looks):
         self.random = random
         self.above = above  # Whether there are lines above, so that `fee` is one of them.
+        self.looks = looks  # Whether something can look along the rows here, or find others.
 
     def leaf(self, kind):
         pick = self.random.choice
         name = pick(SHARED[kind])
         of = pick(["theirs", "theirs", "theirs", "bare", "other", "other"])
+        if kind == "int" and self.looks and self.random.random() < 0.15:
+            return Leaf(kind, "other", pick(OF_ITS_OWN))
         if of == "bare" and name == "fee" and not self.above:
             of = "theirs"
         if of == "other":
@@ -243,7 +250,7 @@ def a_pair(random):
     """A right program, and the same where one column has lost the name of its rows, each with whether it has to be refused. There is none if nothing can lose it."""
     pick = random.choice
     place = pick(["line", "line", "let", "alias", "exists", "define", "define", "made"])
-    maker = Maker(random, above=place not in ("define",))
+    maker = Maker(random, above=place != "define", looks=place in ("line", "let", "made"))
     if place in ("alias", "exists"):  # The condition of the rows themselves.
         asked = SimpleNamespace(form="", arguments=[], conditions=[maker.condition()])
     else:
@@ -267,6 +274,8 @@ def a_pair(random):
             if value.startswith("count(quotes"):
                 rows = "near"
             body = [f"  n = {value.format(*(root.write(rows) for root in roots))}"]
+        if any("next(" in leaf.name for leaf in every):
+            body[0] = body[0].replace("  n =", "  hindsight n =")
         above = ["  let near = quotes of sym through ts"] if place in ("line", "made") else []
         if place == "define":
             return "\n".join([HEAD, "table more: each row of trades", "  keep all", "", body[0].replace("  n =", "  define n ="), "", "table result: each row of more", "  m = n"]).replace("trades.", "more.")
