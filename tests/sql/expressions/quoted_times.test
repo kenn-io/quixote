@@ -72,8 +72,7 @@ id int32  after boolean  any boolean
 2         true           false
 3         NULL           NULL
 
-# A comparison of date_trunc() becomes a range of the column. The range has all digits as well. As above.
-skipif duckdb
+# A comparison of date_trunc() becomes a range of the column. The range has all digits as well.
 query
 SELECT id, date_trunc('second', s) BETWEEN '2024-01-01 00:00:01.5' AND '2024-01-01 00:00:02.5' AS between, date_trunc('second', s) <= '2024-01-01 00:00:01.5' AS until, date_trunc('second', s) IN ('2024-01-01 00:00:01.5', '2024-01-01 00:00:01') AS any FROM t ORDER BY id
 ----
