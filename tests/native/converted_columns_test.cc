@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+// A condition on a conversion of a column, such as a view makes, is tested as one on the column itself. It passes the same rows as
+// one on a table that stores the converted values, and the scan reads only the row groups that can have such rows.
+#include "array_fixture.h"
+#include "check.h"
+#include "quixote/error.h"
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "test_platform.h"
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace quixote;
+
+namespace {
+struct Read { int64_t rows; std::optional<int64_t> ids; uint64_t groups; };
+Read Run(Session& session, const std::string& table, const std::string& condition) {
+  const auto result = session.Sql("SELECT count(*), sum(id) FROM " + table + " WHERE " + condition).Collect({.profile = true});
+  Read read{*Values(result, 0).at(0), Values(result, 1).at(0), 0};
+  const auto profile = *result.profile();
+  for (const auto& op : profile.operators) if (op.name == "ParquetScan") read.groups += op.row_groups_total - op.row_groups_pruned;
+  return read;
+}
+
+// A column, what a view makes of it, and constants on, beside and between the values that this has.
+struct Conversion { std::string column, value; std::vector<std::string> constants; };
+const std::vector<std::string> kDays = {"DATE '1969-12-31'", "DATE '1970-01-01'", "DATE '2024-02-29'", "DATE '2024-03-01'", "DATE '0001-01-01'", "DATE '9999-12-31'"};
+const std::vector<std::string> kTimes = {"TIMESTAMP '1969-12-31 23:59:59.999999'", "TIMESTAMP '1970-01-01'", "TIMESTAMP '2024-02-29 12:00:00'", "TIMESTAMP '2024-03-01'", "DATE '2024-02-01'"};
+const std::vector<std::string> kSmall = {"0", "1", "7", "-1", "100", "-100", "2147483647", "-2147483648", "3000000000", "9223372036854775807", "7::UTINYINT", "18446744073709551615"};
+const std::vector<Conversion> kConversions = {
+    {"ts", "ts::DATE", kDays},
+    {"ts", "ts::DATE", kTimes},
+    {"ns", "ns::DATE", kDays},
+    {"sec", "sec::DATE", kDays},
+    {"ts", "date_trunc('month', ts)", kTimes},
+    {"ts", "date_trunc('week', ts)", {"TIMESTAMP '1969-12-29'", "TIMESTAMP '2024-02-26'", "TIMESTAMP '2024-02-27'"}},
+    {"ts", "date_trunc('hour', ts)::DATE", kDays},
+    {"ts", "date_trunc('year', ts::DATE)", kDays},
+    {"d", "date_trunc('quarter', d)", kDays},
+    {"d", "year(d)", {"1969", "1970", "2024", "-1", "0", "100000", "9223372036854775807"}},
+    {"ts", "year(ts) - 2000", {"24", "-30", "-31", "0"}},
+    {"ts", "10 * year(ts) + 3", {"20243", "20240", "19693", "0"}},
+    {"ts", "ts::DATE + 1", kDays},
+    {"ts", "ts::TIMESTAMP_S", kTimes},
+    {"d", "d::TIMESTAMP_S", kTimes},
+    {"small", "DATE '1970-01-01' + small::INTEGER", {"DATE '1970-01-01'", "DATE '1970-01-08'", "DATE '2149-06-06'", "DATE '2149-06-07'", "DATE '1969-12-31'"}},
+    {"small", "small::INTEGER", kSmall},
+    {"i", "i + 1::BIGINT", kSmall},
+    {"i", "5 - i", kSmall},
+    {"i", "i * 10", kSmall},
+    {"i", "i * -3 + 1", kSmall},
+    {"i", "-(i::BIGINT)", kSmall},
+    {"i", "epoch_ms(i)", kTimes},
+    {"tiny", "2 * (tiny + 1) - 7", kSmall},
+};
+const std::vector<std::string> kOperators = {"=", "<>", "<", "<=", ">", ">="};
+
+int SameRows(Session& session) {
+  int wrong = 0;
+  const auto check = [&](const Conversion& conversion, const std::string& condition) {
+    const auto got = Run(session, "seen", condition), expected = Run(session, "stored", condition);
+    if (got.rows == expected.rows && got.ids == expected.ids) return;
+    std::cerr << conversion.value << " AS c WHERE " << condition << "\n  " << got.rows << " rows, not " << expected.rows << '\n';
+    ++wrong;
+  };
+  for (const auto& conversion : kConversions) {
+    session.Execute("CREATE OR REPLACE TEMP VIEW seen AS SELECT id, " + conversion.value + " AS c FROM t");
+    session.Execute("CREATE OR REPLACE TABLE stored AS SELECT id, " + conversion.value + " AS c FROM t");
+    for (const auto& a : conversion.constants) {
+      for (const auto& op : kOperators) {
+        check(conversion, "c " + op + " " + a);
+        check(conversion, a + " " + op + " c");
+        check(conversion, "NOT (c " + op + " " + a + ")");
+      }
+      check(conversion, "(c < " + a + ") IS NULL");
+      for (const auto& b : conversion.constants) {
+        check(conversion, "c BETWEEN " + a + " AND " + b);
+        check(conversion, "c NOT BETWEEN " + a + " AND " + b);
+        check(conversion, "c IN (" + a + ", " + b + ")");
+        check(conversion, "c NOT IN (" + a + ", " + b + ")");
+        check(conversion, "c IN (" + a + ", " + b + ", NULL) IS NULL");
+      }
+    }
+  }
+  return wrong;
+}
+
+struct Case { std::string value, condition; uint64_t groups; };
+// The file has the numbers 0 to 999 in ten row groups, and as many days from the first of 1970 on.
+const std::vector<Case> kReads = {
+    {"ts::DATE", "c = DATE '1970-01-05'", 1},
+    {"ts::DATE", "c <= DATE '1970-04-10'", 1},
+    {"date_trunc('month', ts)", "c = DATE '1970-02-01'", 1},
+    {"year(ts)", "c = 1971", 5},
+    {"year(ts::DATE) - 1970", "c >= 2", 3},
+    {"DATE '2000-01-01' + small::INTEGER", "c = DATE '2000-01-31'", 1},
+    {"i + 1", "c = 1", 1},
+    {"1000 - i", "c BETWEEN 1 AND 100", 1},
+    {"i * 10", "c > 9000", 1},
+    {"i * 10", "c = 9005", 0},
+    {"epoch_ms(i)", "c < TIMESTAMP '1970-01-01 00:00:00.05'", 1},
+    {"i * 10", "c IN (5000, 9000)", 2},
+    // More than a few constants are looked up in a list, and the computed value with them.
+    {"i * 10", "c IN (0, 10, 20, 30, 40)", 10},
+    // These stay as they are: the value can leave its type, or two columns are in it, or it is no longer a whole number.
+    {"id + 1", "c = 1", 10},
+    {"id + i", "c = 0", 10},
+    {"i::DOUBLE", "c = 0", 10},
+    {"timezone('Europe/Paris', ts)::DATE", "c = DATE '1970-01-05'", 10},
+};
+
+int RowGroupsRead(Session& session, const std::string& path) {
+  WriteParquet(session.Sql("SELECT range AS id, range::INTEGER AS i, range::USMALLINT AS small, TIMESTAMP '1970-01-01' + range * INTERVAL 1 DAY AS ts FROM range(1000)"),
+               path, {.row_group_rows = 100, .page_rows = 100});
+  session.RegisterQuery("f", ScanParquet(session, path));
+  int wrong = 0;
+  for (const auto& [value, condition, groups] : kReads) {
+    session.Execute("CREATE OR REPLACE TEMP VIEW seen AS SELECT id, " + value + " AS c FROM f");
+    session.Execute("CREATE OR REPLACE TABLE stored AS SELECT id, " + value + " AS c FROM f");
+    const auto got = Run(session, "seen", condition), expected = Run(session, "stored", condition);
+    if (got.groups == groups && got.rows == expected.rows && got.ids == expected.ids) continue;
+    std::cerr << value << " AS c WHERE " << condition << "\n  " << got.rows << " rows from " << got.groups << " row groups, not " << expected.rows << " from " << groups << '\n';
+    ++wrong;
+  }
+  return wrong;
+}
+
+// A value that leaves its type is an error if the query needs it, whatever the condition says of it.
+void ErrorsStay(Session& session) {
+  session.Execute("CREATE TABLE large AS SELECT range AS id, CASE WHEN range = 7 THEN 9223372036854775807 ELSE range END AS n FROM range(20)");
+  for (const std::string sql : {"SELECT id FROM (SELECT id, n + 1 AS c FROM large) WHERE c < 5", "SELECT id FROM (SELECT id, n * 1000 AS c FROM large) WHERE c = 0",
+                                "SELECT id FROM (SELECT id, epoch_ms(n) AS c FROM large) WHERE c < TIMESTAMP '1970-01-01 00:00:00.002'"}) {
+    std::string got = "no error";
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    if (got.find("overflow") == std::string::npos) throw std::runtime_error(sql + ": " + got);
+  }
+}
+}  // namespace
+
+int main() {
+  const auto dir = MakeTestDirectory("quixote-converted-columns");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
+  // Values around the edges of days, months and years, around zero, and at the ends of each type. The last row has none.
+  session.Execute("CREATE TABLE t AS SELECT id, ts, ts::TIMESTAMP_NS AS ns, ts::TIMESTAMP_S AS sec, ts::DATE AS d, i, small, tiny FROM (VALUES "
+                  "(1, TIMESTAMP '1969-12-28 23:59:59.999999', -2147483648, 0::USMALLINT, (-128)::TINYINT), (2, TIMESTAMP '1969-12-31 23:59:59.999999', -1, 1, -1), "
+                  "(3, TIMESTAMP '1970-01-01', 0, 7, 0), (4, TIMESTAMP '1970-01-01 00:00:00.000001', 1, 8, 1), (5, TIMESTAMP '2024-02-29', 7, 100, 3), "
+                  "(6, TIMESTAMP '2024-02-29 23:59:59.999999', 6, 65535, 7), (7, TIMESTAMP '2024-03-01', 2147483647, 65534, 127), (8, TIMESTAMP '2023-12-31 23:59:59', -100, 9, 100), "
+                  "(9, TIMESTAMP '2024-01-01', 100, 10, -100), (10, NULL, NULL, NULL, NULL)) v(id, ts, i, small, tiny)");
+  const int wrong = SameRows(session) + RowGroupsRead(session, (dir / "f.parquet").string());
+  ErrorsStay(session);
+  return wrong != 0;
+}

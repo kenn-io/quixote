@@ -1485,10 +1485,13 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
 class TickComparison {
  public:
   // Nothing if `value` is no timestamp, no time and no length of time, if `constants` are not all of its kind, dates for a
-  // timestamp, quoted ones or NULL, or if none of them has another unit.
+  // timestamp, quoted ones or NULL, or if none of them has another unit. The day of a timestamp, or the first one of a month, is a
+  // timestamp whose ticks are days.
   static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
     const bool time = value.type.is_time(), length = value.type.is_duration();
-    if (!value.type.has_unit() || value.is_untyped_null) return {};
+    const auto computed = detail::ExprAccess::Get(value.expr).op;
+    const bool day = value.type == Type::Date32 && (computed == detail::Op::Cast || computed == detail::Op::DateTrunc);
+    if ((!value.type.has_unit() && !day) || value.is_untyped_null) return {};
     // A quoted constant has the common type of the others.
     auto common = value.type;
     bool converted = false;
@@ -1504,7 +1507,7 @@ class TickComparison {
     }
     if (!converted) return {};
     TickComparison found{value};
-    const auto to = kNanos / detail::TicksPerSecond(value.type.unit());
+    const auto to = day ? 86'400 * kNanos : kNanos / detail::TicksPerSecond(value.type.unit());
     for (const auto& constant : constants) {
       const auto c = IsQuotedStringLiteral(constant) ? CoerceTo(st, constant, common, pos) : constant;
       const auto& node = detail::ExprAccess::Get(c.expr);
@@ -1552,7 +1555,12 @@ class TickComparison {
       null |= !c;
       if (c && c->first == c->last && Fits(c->first)) ticks.push_back(c->first);
     }
-    return ticks.empty() && !null ? Never() : InTicks(value_, type_, std::move(ticks), null);
+    if (ticks.empty() && !null) return Never();
+    if (!type_.is_date()) return InTicks(value_, type_, std::move(ticks), null);
+    std::vector<Expr> any;
+    for (const auto tick : ticks) any.push_back(value_.Equal(Tick(tick)));
+    if (null) any.push_back(LitNull(Type::Boolean));
+    return FoldBalanced(std::move(any), &Expr::Or);
   }
 
  private:
@@ -1561,12 +1569,15 @@ class TickComparison {
   struct Around { Wide first, last; };  // The first tick from the constant on, and the last one up to it.
 
   explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {
-    if (type_.id() != TypeId::kTime32) return;
+    if (type_.id() != TypeId::kTime32 && !type_.is_date()) return;
     least_ = std::numeric_limits<int32_t>::min();
     most_ = std::numeric_limits<int32_t>::max();
   }
   bool Fits(Wide tick) const { return tick >= least_ && tick <= most_; }
-  Expr Tick(Wide tick) const { return LitTicks(static_cast<int64_t>(tick), type_); }
+  Expr Tick(Wide tick) const {
+    if (type_.is_date()) return Lit(std::chrono::sys_days{std::chrono::days{static_cast<int>(tick)}});
+    return LitTicks(static_cast<int64_t>(tick), type_);
+  }
   // NULL for a NULL, as every comparison.
   Expr Never() const { return value_.Less(Tick(least_)); }
   Expr Always() const { return value_.GreaterEqual(Tick(least_)); }
@@ -1578,13 +1589,10 @@ class TickComparison {
 };
 
 // Apart from BindExpr, whose frames add up in a deep expression.
-QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r,
-                                                   const std::vector<ColumnRef>& cols, Position pos) {
+QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r, Position pos) {
   constexpr std::pair<std::string_view, std::string_view> kTurned[] = {{"=", "="}, {"!=", "!="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
   const auto turned = std::ranges::find(kTurned, op, &std::pair<std::string_view, std::string_view>::first);
   if (turned == std::end(kTurned)) return {};
-  if (const auto steps = StepComparison::Find(st, l, {&r, 1}, cols, pos)) return steps->Compare(op);
-  if (const auto steps = StepComparison::Find(st, r, {&l, 1}, cols, pos)) return steps->Compare(turned->second);
   if (const auto ticks = TickComparison::Find(st, l, {&r, 1}, pos)) return ticks->Compare(op);
   if (const auto ticks = TickComparison::Find(st, r, {&l, 1}, pos)) return ticks->Compare(turned->second);
   return {};
@@ -4118,7 +4126,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }();
       // Comparisons
-      if (auto compared = CompareTicks(st, op, l, r, cols, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
       NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
@@ -4147,10 +4155,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       const auto side = [&](const ExprAst& arg) { return BindCompared(st, arg, cols, group_env, windows); };
       std::array<BoundVal, 3> ops{side(ast.args[0]), side(ast.args[1]), side(ast.args[2])};
       ReadQuotedTimes(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
-      if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
-        Expr res = steps->Between();
-        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
-      }
       if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
@@ -4306,11 +4310,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::vector<BoundVal*> compared{&probe};
       for (auto& item : items) compared.push_back(&item);
       ReadQuotedTimes(st, compared, ast.pos);
-      // A test of many ranges would cost more than the function and one look into a list.
-      if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
-        Expr res = steps->In();
-        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
-      }
       if (const auto ticks = TickComparison::Find(st, probe, items, ast.pos)) {
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
