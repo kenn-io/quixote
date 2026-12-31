@@ -65,6 +65,7 @@ struct Driver {
   uint64_t claimed = 0;         // what it claimed when it had all rows
   uint64_t claimed_after = 0;   // and once the index was there
   uint64_t peak = 0;            // of the whole query
+  int64_t given_then = 0;       // batches when the first bytes were on disk
 
   int64_t batches() const { return (rows + kBatchRows - 1) / kBatchRows; }
 
@@ -105,6 +106,7 @@ struct Driver {
       const auto query = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
         const auto& budget = query.budget();
         before_step(budget, *all[0].right);
+        if (!given_then && runtime->stats().total_spilled_bytes) given_then = given;
         if (std::ranges::none_of(all, [](const One& one) { return one.right->batch.has_value(); }) && !all[0].right->finished) {
           // The last rows of all joins come at the same moment.
           if (given == batches()) for (auto& one : all) one.right->finished = true;
@@ -135,6 +137,7 @@ struct Driver {
         return finished ? InvokeResult::Finished : InvokeResult::Ready;
       });
       query->Wait();
+      // Of the probe rows, which are each tenth one, none has a 7 at its end.
       const bool twice = type == JoinType::Inner && (keys == Keys::CloseTwice || keys == Keys::FarTwice);
       // A full join gives out each build row once.
       const auto expected = type == JoinType::Full ? rows : std::min<int64_t>(500, rows / 10) * (twice ? 2 : 1);
@@ -155,6 +158,9 @@ void DecidesByWhatIsFree(const std::filesystem::path& disk) {
   CHECK(!fits.Run() && large.Run() >= 60'000 * kRowBytes);
   // It says what the index will take until that is there, and not after that.
   CHECK(fits.claimed > 28'000 * 20 && !fits.claimed_after && !large.claimed_after);
+  // It is clear long before the last row that these do not fit. So the join does not wait for that to begin to write.
+  Driver early{.disk = disk, .limit = 16 << 20, .rows = 200'000, .keys = Keys::SomeMissing};
+  CHECK(early.Run() && early.given_then < early.batches() * 2 / 3);
   // As many keys that lie close together need far less.
   for (const auto keys : {Keys::Close, Keys::CloseTwice}) {
     Driver close{.disk = disk, .rows = 60'000, .keys = keys};

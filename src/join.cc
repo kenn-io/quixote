@@ -2944,11 +2944,12 @@ class GraceJoin {
     return state.limit - (used - below);
   }
 
-  // While rows come in, they can go to disk at any time. So wait unless the index cannot fit any more. The stages below hold
-  // much of their memory until their last row is out, such as a sort, and the index comes only after that.
+  // While rows come in, they can go to disk at any time. So wait unless Fits() will say no in any case: the sooner the join
+  // begins to write, the less it waits for that. The stages below hold much of their memory until their last row is out, such
+  // as a sort, and the index comes only after that.
   bool MayFit(const BuildStore& store, const OutputState& right) const {
     const auto least = build_rows_ * (store.SingleInteger() && !null_keys_ ? BuildStore::kClosestRow : BuildStore::kIndexRow);
-    return least + key_bytes_ + probe_bytes_ < FreeForIndex(right.Held());
+    return least + key_bytes_ + probe_bytes_ < FreeForIndex(right.Held()) / 2;
   }
 
   // With all rows, whether to keep them and make the index. That is for good: once the probe has begun, nothing of it can go to

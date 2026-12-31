@@ -423,8 +423,8 @@ A run takes the memory to order it in one step, and if there is not enough, a pa
 of the rows goes first.
 
 A hash join with a spill directory decides once it has all rows of its build side.
-Until then these can go to disk at any time, so it only looks whether their index
-can still fit. It leaves out what the stages below hold, because a sort, for example,
+Until then these can go to disk at any time, so it only looks whether the answer
+is already clear. It leaves out what the stages below hold, because a sort, for example,
 lets go of its rows with the last one. After the decision nothing of the join can go
 to disk, and it keeps the build side until its end. So it leaves half of Q to the
 others, and its index takes at most half of what is free. If other joins or sorts
