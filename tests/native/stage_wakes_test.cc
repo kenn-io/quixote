@@ -443,7 +443,7 @@ void LongTextsWaitForRoom() {
   // In any order, also if both have a long text, for which there is never room at the same time.
   for (const bool both : {false, true}) {
     if (both) counts[0] = kLong;
-    for (uint64_t seed = 0; seed < 3; ++seed) {
+    for (uint64_t seed = 0; seed < 4; ++seed) {
       Fixture f(2);
       f.order->Seed(seed);
       run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
