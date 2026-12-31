@@ -1,0 +1,62 @@
+# An outer join has a column of the other side for each row, also if hardly any row has a partner there. Such a column begins as all NULL, and only the
+# values of the partners go into it. So here are columns of all kinds, partners in the first and in the last row, and partners whose own value is NULL.
+statement ok
+CREATE TABLE a AS SELECT i AS id, i % 3 AS m FROM range(3000) AS r(i)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES
+  (0::BIGINT, 7::BIGINT, true, 1.5::DECIMAL(12, 1), 'first', DATE '2026-01-01', 0.5::DOUBLE, [1::BIGINT, NULL], {'x': 1::BIGINT, 'y': 'p'}),
+  (1023, NULL, false, NULL, '', NULL, NULL, NULL, NULL), (1024, -3, NULL, 2.5, NULL, DATE '2026-01-02', -0.5, []::BIGINT[], {'x': NULL::BIGINT, 'y': 'q'}),
+  (2999, 9, true, -7.0, 'the last one, with a longer text', DATE '2026-01-03', 2.0, [3::BIGINT], {'x': 3::BIGINT, 'y': NULL}), (-1, 1, true, 1.0, 'nobody', NULL, 1.0, [1::BIGINT], NULL)) AS v(id, h, f, g, t, day, x, l, s)
+
+query
+SELECT a.id, h, f, g, t, day, x, l, s FROM a LEFT JOIN b USING (id) WHERE a.id IN (0, 1, 1022, 1023, 1024, 1025, 2998, 2999) ORDER BY a.id
+----
+id int64  h int64  f boolean  g decimal128(12, 1)  t utf8                            day date32  x float64  l list<item: int64>  s struct<x: int64, y: utf8>
+0         7        true       1.5                  first                             2026-01-01  0.5        [1, NULL]            {x: 1, y: "p"}
+1         NULL     NULL       NULL                 NULL                              NULL        NULL       NULL                 NULL
+1022      NULL     NULL       NULL                 NULL                              NULL        NULL       NULL                 NULL
+1023      NULL     false      NULL                 ""                                NULL        NULL       NULL                 NULL
+1024      -3       NULL       2.5                  NULL                              2026-01-02  -0.5       []                   {x: NULL, y: "q"}
+1025      NULL     NULL       NULL                 NULL                              NULL        NULL       NULL                 NULL
+2998      NULL     NULL       NULL                 NULL                              NULL        NULL       NULL                 NULL
+2999      9        true       -7.0                 the last one, with a longer text  2026-01-03  2.0        [3]                  {x: 3, y: NULL}
+
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS i, count(h) AS h, sum(h)::BIGINT AS h2, count(f) AS f, count(*) FILTER (WHERE f) AS f2, sum(g) AS g, count(t) AS t, max(t) AS t2, min(day) AS day, sum(x) AS x, count(l) AS l, count(s) AS s
+FROM a LEFT JOIN b USING (id)
+----
+n int64  i int64  h int64  h2 int64  f int64  f2 int64  g decimal128(38, 1)  t int64  t2 utf8                           day date32  x float64  l int64  s int64
+3000     4498500  3        13        3        2         -3.0                 3        the last one, with a longer text  2026-01-01  2.0        3        3
+
+# Three rows of the small side have nobody. They come after the others.
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, string_agg(t, '|' ORDER BY b.id) AS t, count(l) AS l FROM a FULL JOIN (SELECT * FROM b UNION ALL SELECT id - 10, h, f, g, t, day, x, l, s FROM b WHERE id < 1000) b ON a.id = b.id
+----
+n int64  i int64  j int64  t utf8                                                       l int64
+3003     3000     7        nobody|first|nobody|first||the last one, with a longer text  6
+
+# With a further condition, and with two partners for some rows.
+query
+SELECT count(*) AS n, count(t) AS t, count(f) AS f, sum(g) AS g, sum(h)::BIGINT AS h FROM a LEFT JOIN b ON a.id = b.id AND a.m = 0
+----
+n int64  t int64  f int64  g decimal128(38, 1)  h int64
+3000     2        2        1.5                  7
+
+query
+SELECT count(*) AS n, count(b.id) AS j, count(t) AS t, sum(x) AS x FROM a LEFT JOIN (SELECT * FROM b UNION ALL SELECT * FROM b) b ON a.id = b.id
+----
+n int64  j int64  t int64  x float64
+3004     8        6        4.0
+
+# Half of the rows have a partner, almost all, and all.
+query
+SELECT k, count(*) AS n, count(w) AS w, sum(w)::BIGINT AS s, count(t) AS t, sum(length(t))::BIGINT AS l
+FROM (SELECT 2 AS k, w, t FROM a LEFT JOIN (SELECT i * 2 AS id, i AS w, 'text ' || i AS t FROM range(1500) AS r(i)) b USING (id)
+  UNION ALL SELECT 3, w, t FROM a LEFT JOIN (SELECT i AS id, i AS w, CASE WHEN i % 7 > 0 THEN 'text ' || i END AS t FROM range(2990) AS r(i)) b USING (id)
+  UNION ALL SELECT 4, w, t FROM a LEFT JOIN (SELECT i AS id, i AS w, 'text ' || i AS t FROM range(3000) AS r(i)) b USING (id)) u GROUP BY k ORDER BY k
+----
+k int64  n int64  w int64  s int64  t int64  l int64
+2        3000     1500     1124250  1500     12390
+3        3000     2990     4468555  2562     22108
+4        3000     3000     4498500  3000     25890

@@ -52,6 +52,7 @@ struct WaitingConditions {
   // The conditions with constants in place of the values. Nothing if no row can pass, because a value is NULL or does not pass itself.
   std::optional<std::vector<std::shared_ptr<const BoundExpr>>> WithConstants(const std::shared_ptr<QueryBudget>& budget) const;
 };
-// Whether a condition with such columns cannot fail on a row if what it computes of the values alone does not fail.
+// Whether a condition with such columns cannot fail on a row if what it computes of the values alone does not fail. A conversion of a
+// column that is compared with a value counts as the column: see OnColumn(). WithConstants() finds out if that is so for the value.
 bool FailsOnlyByValues(const std::shared_ptr<const BoundExpr>& condition);
 }  // namespace quixote::detail
