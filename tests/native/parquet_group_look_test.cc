@@ -107,11 +107,27 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
     takes(1, "two", "each");
     // Statistics can say that there are few groups, but not that there are many.
     const Looks looks(true);
-    const auto plan = [&](const std::string& key) { return session.Sql("SELECT " + key + ", count(DISTINCT x) AS xs, count(*) AS n FROM four GROUP BY " + key).Explain(); };
+    const auto plan = [&](const std::string& key, const std::string& where = "") {
+      return session.Sql("SELECT " + key + ", count(DISTINCT x) AS xs, count(*) AS n FROM four " + where + " GROUP BY " + key).Explain();
+    };
     CHECK(plan("number").find("-> group in one or two steps [") != std::string::npos && plan("fifty").find("-> group [") != std::string::npos);
+    // They also rule out all rows but those of one row group here.
+    RowsForGroupLook() = 10000;
+    CHECK(plan("each", "WHERE r >= 6000").find("in one or two steps") != std::string::npos && plan("each", "WHERE r < 6000").find("in one or two steps") == std::string::npos);
     // The file has a small dictionary for this one. The other is in order, and takes even less.
     CHECK(plan("side").find("-> group [") != std::string::npos && plan("mostly").find("-> group in one or two steps [") != std::string::npos);
   }
+}
+
+// A single thread has no parts of others to put together. So two steps pay only with a few rows for each group.
+void OneThreadTakesOneStepForLonger(const Folder& folder, const Tables& tables) {
+  const Looks looks(true);
+  Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30, folder.disk}), 512 << 20);
+  tables.Register(session, folder);
+  const auto groupings = [&](const std::string& key) {
+    return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1").Collect({.profile = true}).profile());
+  };
+  CHECK(groupings("r // 40") == 1 && groupings("r // 3") == 2);
 }
 
 // How near the number of groups is, from a few thousand rows.
@@ -125,6 +141,16 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
     return Guess(*look, QueryAccess::Of(LookQuery(*look)).Collect());
   };
   const auto near = [](double value, double truth, double factor) { return value <= truth * factor && value >= truth / factor; };
+  // The look sees one row of twelve here, and has to say what the others are like.
+  session.RegisterTable("large", session.Sql("SELECT 'page ' || r AS each, 'page ' || (r * 7919 % 400000 // 4) AS four, 'word ' || (r * 7919 % 4000) AS word, 'block ' || (r // 1000) AS block, "
+                                             "CASE WHEN r % 10 = 3 THEN 'page ' || r END AS mostly, r AS x FROM (SELECT range AS r FROM range(400000)) AS q").Collect());
+  WriteParquet(session.Sql("SELECT * FROM large"), folder.File("large"), {.row_group_rows = 32000, .page_rows = 4000});
+  RegisterParquet(session, "large_file", folder.File("large"));
+  for (const std::string table : {"large", "large_file"}) {
+    CHECK(near(guess(table, "each").groups, 400'000, 1.02) && near(guess(table, "each").rows, 400'000, 1.02));
+    CHECK(near(guess(table, "four").groups, 100'000, 4) && near(guess(table, "mostly").groups, 40'000, 1.1));
+    CHECK(near(guess(table, "substr(word, 1, 40)").groups, 4000, 1.3) && near(guess(table, "substr(block, 1, 40)").groups, 400, 1.5));
+  }
   for (const std::string table : {"small", "memory"}) {
     const auto each = guess(table, "each"), three = guess(table, "three"), many = guess(table, "substr(many, 1, 40)"), filtered = guess(table, "each", "WHERE even");
     CHECK(each.rows == kRows && each.groups == kRows && near(each.key_bytes, 9.8, 1.05));
@@ -134,7 +160,7 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
     // Rows with one key lie together. So each place has other keys, but not more than one for each thousand rows.
     CHECK(near(guess(table, "block || ''").groups, 24, 2));
     CHECK(near(guess(table, "mostly").groups, kRows / 10, 1.5));
-    CHECK(guess(table, "each", "WHERE r < 0").rows == 0);
+    CHECK(guess(table, "each", "WHERE r % 2 = 5").rows == 0);
   }
 }
 
@@ -235,6 +261,43 @@ void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
   CHECK(!with.empty() && with.substr(0, 20) == message("CAST(word AS INTEGER)").substr(0, 20));
 }
 
+// Another part of the query reads from the application. It hears of a cancel, though its pipeline begins only after the look.
+struct Endless final : BatchSource {
+  explicit Endless(Schema schema) : schema_(std::move(schema)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    std::unique_lock lock(mutex);
+    asked = true;
+    changed.notify_all();
+    changed.wait(lock, [&] { return cancelled; });
+    return {};
+  }
+  void RequestCancel() noexcept override {
+    std::lock_guard lock(mutex);
+    cancelled = true;
+    changed.notify_all();
+  }
+  const Schema schema_;
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool asked = false, cancelled = false;
+};
+void SourcesHearOfACancel(const Folder& folder, const Tables& tables) {
+  const Looks looks(true);
+  Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), 256 << 20);
+  tables.Register(session, folder);
+  const auto groups = session.Sql("SELECT three, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY three");
+  const auto source = std::make_shared<Endless>(groups.schema());
+  auto stream = session.FromSource(source).UnionAll(groups).Stream();
+  {
+    std::unique_lock lock(source->mutex);
+    source->changed.wait(lock, [&] { return source->asked; });
+  }
+  session.Cancel();
+  try { while (stream.Next()) {} } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+  CHECK(source->cancelled);
+}
+
 // The same query many times at once, and into a file. What the look finds does not stay in the plan.
 void PlansRunManyTimes(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
@@ -253,7 +316,9 @@ void PlansRunManyTimes(const Folder& folder, const Tables& tables) {
     });
   for (auto& thread : threads) thread.join();
   CHECK(good == 32);
-  WriteParquetWithProfile(query, folder.File("out"), {}, {.profile = true});
+  // The step that writes knows the step below it only after the look.
+  const auto profile = WriteParquetWithProfile(query, folder.File("out"), {}, {.profile = true});
+  CHECK(Groupings(profile) == 2 && std::ranges::count_if(profile.operators, [](const auto& step) { return !step.parent_id; }) == 1);
   CHECK(Sums(ScanParquet(session, folder.File("out")).Collect()).SameRows(expected));
 }
 
@@ -306,10 +371,12 @@ int main() {
     const Folder folder;
     const Tables tables(folder);
     RUN(ManyGroupsTakeTwoSteps(folder, tables));
+    RUN(OneThreadTakesOneStepForLonger(folder, tables));
     RUN(TheGuessIsNear(folder, tables));
     RUN(NoQueryFailsBecauseOfTwoSteps(folder, tables));
     RUN(GroupingsShareTheLimit(folder, tables));
     RUN(ItEndsLikeAQuery(folder, tables));
+    RUN(SourcesHearOfACancel(folder, tables));
     RUN(PlansRunManyTimes(folder, tables));
     RUN(ItNeedsNoSql(folder, tables));
     RUN(RandomQueries(folder, tables));

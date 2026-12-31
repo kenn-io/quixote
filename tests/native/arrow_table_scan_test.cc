@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Reads a table of the application that is in memory with several threads at once. The answers for tables of PyArrow and
 // Polars are in tests/python/test_arrow_scan.py.
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <iostream>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "check.h"
+#include "group_look.h"
 #include "interchange/table_scan.h"
 #include "query.h"
 #include "shared_subplan.h"
@@ -204,6 +206,27 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
 }
+// A grouping looks at a few rows first (group_look.h). It asks the application only for the columns of its keys, and can do without.
+void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  Host host(session, {3000, 5000});
+  const auto before = detail::RowsForGroupLook().exchange(1);
+  for (const bool gives : {true, false}) {
+    auto table = std::make_shared<interop::TableInMemory>(*host.Table());
+    std::vector<std::vector<size_t>> looks;
+    table->look = [&, look = table->look](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t rows) {
+      looks.emplace_back(columns.begin(), columns.end());
+      return gives ? look(columns, begins, rows) : nullptr;
+    };
+    session.RegisterQuery("t", interop::ScanTable(session, table));
+    const auto result = session.Sql("SELECT text, count(DISTINCT id) AS ids, count(*) AS n FROM t WHERE twice >= 0 GROUP BY text").Collect({.profile = true});
+    CHECK(result.num_rows() == 8000);
+    CHECK((looks == std::vector<std::vector<size_t>>{{1, 2}, {1, 2}}));
+    CHECK(std::ranges::count(result.profile()->operators, "GroupBy", &OperatorProfile::name) == (gives ? 2 : 1));
+  }
+  detail::RowsForGroupLook() = before;
+}
+
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
 struct Damaged {
   static constexpr int32_t kRows = 1000, kBad = 700;
@@ -397,6 +420,7 @@ int main() {
   try {
     RUN(ManyThreads(runtime));
     RUN(ThePlannerSeesTheSameRows(runtime));
+    RUN(AGroupingLooksAtItsKeys(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
     RUN(DamageAtTheEndOfAPart(runtime));

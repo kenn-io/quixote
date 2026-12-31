@@ -135,6 +135,12 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
     if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
         stage->host_groups || stage->distinct != BoundPlan::Distinct::None) return {};
   if (HasFewValues(*rows, keys)) return {};
+  // Statistics can rule out most row groups. Then the query reads few rows, and the look would find hardly any of them.
+  const auto* bottom = rows->plan.get();
+  while (bottom->upstream) bottom = bottom->upstream.get();
+  if (input.scan && !bottom->predicates.empty())
+    if (const auto left = input.scan->EstimateScan(bottom->predicates, std::vector<bool>(input.schema.fields.size())))
+      if (left->surviving_rows < static_cast<double>(RowsForGroupLook().load(std::memory_order_relaxed))) return {};
   auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
   ChoosePieces(*look, input, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
