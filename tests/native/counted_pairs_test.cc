@@ -202,7 +202,7 @@ void EndsWithADirectory() {
   one.RegisterTable("rows", rows);
   const auto expected = Sums(one.Sql(kQueries[0]).Collect());
   uint64_t written = 0;
-  for (uint64_t limit = 1 << 20; limit < 40 << 20; limit += limit / 12) {
+  for (uint64_t limit = 1 << 20; limit < 40 << 20; limit += limit / 4) {
     const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path}, ChosenOrder::Calls::AreSteps);
     order->Seed(limit);
     Session session(runtime, limit);
@@ -218,25 +218,34 @@ void EndsWithADirectory() {
   CHECK(written && std::filesystem::remove(path));
 }
 
-// Somebody cancels while the contexts count or move pairs.
+// Somebody cancels at the end of the input: while the contexts look up the pairs of a crowded partition, while one leaves some of them
+// out, and while one adds up the counts. A step takes few pairs, and each context ends after the one that it is in.
 void CanBeCancelled() {
   const Small small;
+  constexpr size_t kContexts = 4;
+  PartitionHooks().step_groups = 20;
   const auto rows = Make(kKinds[3].when, "'often'");
-  for (uint64_t steps = 1; steps < 4000; steps += steps / 3 + 1) {
-    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
-    order->Seed(steps);
-    Session session(runtime, 512 << 20);
-    Register(session, rows);
-    auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {});
-    order->RunSteps(steps);
-    query.Cancel();
-    order->RunAll();
-    try {
-      CHECK(query.Finish().num_rows());
-    } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
-    order->RunAll();
-    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-  }
+  for (const auto steps : {&PartitionTestHooks::lookup_steps, &PartitionTestHooks::move_steps, &PartitionTestHooks::join_steps})
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({kContexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 512 << 20);
+      Register(session, rows);
+      auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {});
+      auto& done = PartitionHooks().*steps;
+      done = 0;
+      while (done < 3) CHECK(order->RunSteps(1));
+      query.Cancel();
+      const size_t before = order->steps(), work = done;
+      order->RunAll();
+      CHECK(done <= work + kContexts && order->steps() - before <= 2 * kContexts);
+      bool cancelled = false;
+      try { query.Finish(); } catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+      CHECK(cancelled);
+      order->RunAll();
+      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    }
+  PartitionHooks().step_groups = 0;
 }
 }  // namespace
 

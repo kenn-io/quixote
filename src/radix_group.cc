@@ -2482,16 +2482,16 @@ RadixGroupState::Progress RadixGroupState::RunLookup(size_t step, size_t max_row
     if (step < crowds_.size() ? !DrainPartitionFinal(p, max_rows) : !DrainQueue(p, max_rows)) return {false, false};
     if (finished() < drains) return {true, false};
     // Nobody else works on these partitions now.
-    constexpr size_t kStep = 32768;
     for (const auto crowd : crowds_) {
       const auto size = targets_[crowd].state ? targets_[crowd].state->size() : 0;
       partitions_[crowd].elsewhere.resize(size);
-      for (size_t at = 0; at < size; at += kStep) lookups_.push_back({crowd, at, std::min(kStep, size - at)});
+      for (size_t at = 0; at < size; at += max_rows) lookups_.push_back({crowd, at, std::min(max_rows, size - at)});
     }
     looked_up_.store(lookups_.empty(), std::memory_order_release);
     lookups_ready_.store(true, std::memory_order_release);
     return {true, true};
   }
+  PartitionHooks().lookup_steps.fetch_add(1, std::memory_order_relaxed);
   const auto& [crowd, begin, count] = lookups_[step - drains];
   const auto& tuples = *targets_[crowd].state;
   // The tuples of a block in the order of their further partitions, so that each lookup is in the cache for some of them.
@@ -2529,6 +2529,7 @@ RadixGroupState::Progress RadixGroupState::RunLookup(size_t step, size_t max_row
 
 bool RadixGroupState::JoinCounts(const BoundPlan& count, size_t max_rows) {
   if (crowds_.empty() || uncounted_.load(std::memory_order_relaxed)) return true;
+  PartitionHooks().join_steps.fetch_add(1, std::memory_order_relaxed);
   auto& target = targets_.back();
   if (!target.state) target.Init(table_resource_, count);
   for (size_t rows = 0; join_next_ < LookupDrains(); ++join_next_, join_at_ = 0) {
@@ -2548,6 +2549,7 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   auto& part = partitions_[p];
   auto& target = targets_[p];
   if (!part.elsewhere.empty()) {
+    PartitionHooks().move_steps.fetch_add(1, std::memory_order_relaxed);
     const auto checked = std::min(part.elsewhere.size(), part.checked + max_rows);
     part.kept = target.state->MoveGroups(part.elsewhere, part.checked, checked, part.kept);
     part.checked = checked;
