@@ -526,6 +526,23 @@ to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
 and mixed scalar/reduction projections are errors.
 
+#### Aggregates in one expression
+
+`agg()`, `select()` without keys, `window()` and `window_join()` take expressions over several
+aggregates or window functions, as in `price.max() - price.min()` or `price - price.lag()`. The engine
+computes each different one once and puts the results together afterwards. So the types and nulls are
+those of the parts: `sum() / sum()` is null if a sum is.
+
+Outside of the aggregates only some columns have one value:
+
+- in `agg()` the keys, by their names in the result,
+- in `window()` those of the row,
+- in `window_join()` those of the left row. If both sides have a `price`, `price - price.max()` takes the left row's
+  own `price` and the largest one of the other side.
+
+An aggregate inside of another one, as in `price.max().sum()`, is refused. Compute the inner one in a query
+of its own first. `window()` and `window_join()` need an `alias()` for each result.
+
 `sort("key", "other", descending=[False, True])` orders rows by named columns.
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
@@ -760,7 +777,7 @@ takes the five minutes before the news and leaves out trades at its own time.
 
 It takes the aggregates of [window functions](#window-functions) that read one column, and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
-types. Without rows a sum is null and a count zero.
+types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they

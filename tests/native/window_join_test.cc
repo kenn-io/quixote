@@ -182,6 +182,20 @@ void OrdersWindows() {
     }
 }
 
+// One value can put several aggregates together, also with the row's own columns. Each aggregate is added once.
+void ComposedValues() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  const Rows left{{1, 1, 2, 3}, {10, 13, 10, 10}, {100, 200, 300, 400}}, right{{1, 1, 1, 2}, {8, 10, 12, 9}, {3, 5, 9, 4}};
+  const auto v = Col("v");
+  const auto joined = Source(session, left, 2).WindowJoin(Source(session, right, 2), {"sym"}, {"sym"}, "ts", "ts",
+      {v.LastValue().Subtract(v.FirstValue()).Alias("move"), Col("v").Subtract(v.Sum()).Add(Col("sym")).Alias("own"),
+       v.Sum().Multiply(CountRows()).Alias("product"), v.Sum().Alias("sum")}, {-3, 0});
+  const auto result = joined.Collect();
+  CHECK(Values(result, 2) == left[2]);  // The left rows keep their own `v`.
+  CHECK(Values(result, 3) == (V{2, 4, 0, {}}) && Values(result, 4) == (V{93, 187, 298, {}}));
+  CHECK(Values(result, 5) == (V{16, 28, 4, {}}) && Values(result, 6) == (V{8, 14, 4, {}}));
+}
+
 // Each function reads a column of its own below the join. They must stay together when some are not needed.
 void PrunedFunctions() {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
@@ -335,6 +349,7 @@ int main() {
   ExtremeTimes();
   AgreesWithAllPairs();
   OrdersWindows();
+  ComposedValues();
   PrunedFunctions();
   PreparesFewRows();
   SharedInput();

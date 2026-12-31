@@ -195,7 +195,8 @@ class QUIXOTE_EXPORT Query {
   Query Filter(Expr predicate) const;
   Query Select(std::vector<Expr> expressions) const;
   Query Distinct() const;
-  // Without keys all rows are one group, and the result has one row, also for an empty input.
+  // Without keys all rows are one group, and the result has one row, also for an empty input. An aggregate can stand inside of
+  // another expression, with constants and the names of the keys, as in Col("p").Sum().Divide(CountRows()).
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query UnionAll(Query other) const;
   Query Intersect(Query other, bool all = false) const;
@@ -218,7 +219,8 @@ class QUIXOTE_EXPORT Query {
                       AsofOptions options = {}) const;
   // Adds to each row named aggregates over the rows of `right` with equal keys whose time lies in `range`
   // around its own. Keeps all rows in their order. FirstValue() and LastValue() take rows in the order of
-  // time. `right` has to fit in memory, but needs no order.
+  // time. `right` has to fit in memory, but needs no order. An expression can hold several aggregates; a column outside
+  // of them is one of the row itself.
   Query WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                    std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
   // Adds the rows that are missing in time series: between two times of a series, one for each step of `every`.
