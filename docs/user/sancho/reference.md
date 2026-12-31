@@ -342,7 +342,7 @@ another order.
   `price * (1 - 0.25)` is refused, because the brackets give a decimal. Write
   `price * float(1 - 0.25)`.
 - If a side is missing, the result is missing.
-- `x ^ y` has type `float?`, and is missing where there is no real value, such as `0 ^ -1` or `(-1) ^ 0.5`.
+- `x ^ y` is a `float`, and missing where there is none, such as `0 ^ -1` or `(-1) ^ 0.5`.
 - Texts have no operators except comparisons and `like`. [`concat`](functions.md#concat) joins them.
 
 **With times:**

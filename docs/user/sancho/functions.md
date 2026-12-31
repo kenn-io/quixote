@@ -46,8 +46,9 @@ Shared rules for every function in this section (each entry notes only what diff
 - **Filter inside with `where`:** `sum(size where size >= 200)` or `count(where size >= 200)`. See [Where in four places](reference.md#where-in-four-places) for how this differs from table and lookup `where`.
 - **In a group table,** every source column not behind `by` needs an aggregate; expressions like `max(price * size)` are fine, and an aggregate cannot read another aggregate line defined above it.
 - **Missing values:** rows where any argument is `missing` are skipped (for two-argument functions such as `arg_max(x, y)`, a row takes part only when **both** `x` and `y` are present).
-- **When the result type has `?`:** `count` and `sum` return `0` for no rows and have `?` only in `last n rows of`. Every other aggregate returns `missing` for no rows and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
-- **Full windows (`last n rows of`):** every aggregate—including `count` and `sum`—returns `missing` until `n` rows exist in the series. Write `last up to n rows of` to include partial windows.
+- **When the result type has `?`:** `count` and `sum` return `0` for no values (`sum(last up to 2 rows of size)` is `int`, and `sum(history of size where …)` is `int` and `0` when no row matches). Every other aggregate returns `missing` for no values and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
+- **Full windows (`last n rows of`):** every aggregate—including `count` and `sum`—returns `missing` while fewer than `n` rows exist in the series, so `sum(last 2 rows of size)` has type `int?`. That is the full-window rule, not the rule for no values; write `last up to n rows of` to include partial windows.
+- **Last row vs last present value:** `last(quotes of sym through ts).bid` reads `bid` from the last matching row even if that `bid` is missing; `last((quotes of sym through ts).bid)` is the aggregate over those rows and returns the last present `bid`.
 - **Row order:** in a table with a `time`, `first`, `last`, and ties in `arg_min`/`arg_max` follow `time` (breaking equal times by source order), even across series and after `sort by`. Without a `time`, they follow table order.
 
 ### `count`
@@ -210,7 +211,7 @@ Returns the last matching **row** of table `T` in series `k` within the time cut
 Returns `x` from the row with the smallest or largest `y`. Ties pick the first row by `time` (or table order). Works for any types `T` and `U`; `NaN` is the largest float.
 
 - **Windows:** write the window before both arguments or `within` after both: `arg_max(last 5 rows of price, size)`, `arg_max(price, size within ts)`.
-- **Missing values:** skips any row where **either `x` or `y` is missing**—a row with the largest `y` is ignored if its `x` is missing.
+- **Missing values:** both `x` and `y` must be present; a row missing either one does not count, as in SQL.
 
 ```sancho
 --8<-- "examples/sancho/functions/arg_min_max.sancho"
@@ -259,7 +260,7 @@ Returns `x` from the row `n` places earlier (`prior`, SQL `lag`) or later (`next
 
 Returns `true` if the named rows of another table contain at least one row, and `false` otherwise.
 
-- **Where it works:** any table, on rows of another table (`quotes of sym through ts`, `orders as o where o.customer == id`, or a `let` name for many rows). To filter a series lookup, bind it first (`let q = quotes of sym through ts`, then `exists(q where q.bid > 180)`) or use `as`.
+- **Where it works:** any table, on rows of another table (`quotes of sym through ts`, `orders as o where o.customer == id`, or a `let` name for many rows). To filter a series lookup, give the rows a name: `exists(quotes of sym as q through ts where q.bid > 180)`, or bind `let q = quotes of sym through ts` and write `exists(q where q.bid > 180)`.
 - **Missing values and no rows:** never returns `missing`; returns `false` for zero rows.
 
 ```sancho
@@ -330,7 +331,7 @@ Rounds `x` down (`floor`) or up (`ceil`) to an `int`. Fails if the result does n
 
 Rounds `x` to the nearest integer (1 argument) or to `digits` decimal places in the same type (2 arguments). Halves round away from zero: `round(2.5)` is `3` and `round(-2.5)` is `-3`.
 
-- **Second argument:** `digits` must be a non-negative integer literal or `let` constant (`parameter` is not accepted here). `round(x, 0)` keeps `float` or `decimal(p, s)` rather than returning `int`. For the nearest quarter, write `round(price * 4) / 4`.
+- **Second argument:** `digits` is a non-negative whole number, the same for all rows. `round(x, 0)` keeps `float` or `decimal(p, s)` rather than returning `int`. For the nearest quarter, write `round(price * 4) / 4`.
 
 ```sancho
 --8<-- "examples/sancho/functions/round.sancho"
@@ -352,7 +353,7 @@ Rounds `x` to the nearest integer (1 argument) or to `digits` decimal places in 
 
 Returns the remainder `a - b * floor(a / b)`, which always has the sign of `b`: `mod(-7, 3)` is `2`.
 
-- **Missing values:** returns `missing` when `b == 0`. The result type has `?` whenever `b` is a column or `0`, and no `?` when `b` is a non-zero literal or `let`.
+- **Missing values:** returns `missing` when `b == 0`. `mod(x, 3)` has type `int`, whereas `mod(x, y)` has type `int?` because `y` can be `0`.
 
 ```sancho
 --8<-- "examples/sancho/functions/mod.sancho"
@@ -695,7 +696,7 @@ All conversion functions work on one row and return `missing` if their argument 
 
 - `int(x : number) -> int`, `int(x : text) -> int?` — converts a whole number to `int` (fails at run time if a float or decimal has a fractional part: write `round(x)` first). Parses integer text (`"42"`, `"-7"`, `"1_000"`); anything else—including spaces, `"+"`, or `"1.0"`—gives `missing`.
 - `float(x : number) -> float`, `float(x : text) -> float?` — converts a number to the nearest `float`, or parses text (digits, optional decimal point, optional `e` exponent).
-- `decimal(x : number, p : int, s : int) -> decimal(p, s)`, `decimal(x : text, p : int, s : int) -> decimal(p, s)?` — `p` (1–38) and `s` (0–`p`) are integer literals or `let` constants. Fails if an `int` or `decimal` would lose digits; rounds a `float` to `s` digits. For text, returns `missing` if the string has spaces, an exponent, or non-zero digits past scale `s` (use `trim(x)` first if padded).
+- `decimal(x : number, p : int, s : int) -> decimal(p, s)`, `decimal(x : text, p : int, s : int) -> decimal(p, s)?` — `p` (1–38) and `s` (0–`p`) are written-out whole numbers (or `let` constants), because the column type depends on them. Fails if an `int` or `decimal` would lose digits; rounds a `float` to `s` digits. For text, returns `missing` if the string has spaces, an exponent, or non-zero digits past scale `s` (use `trim(x)` first if padded).
 
 ```sancho
 --8<-- "examples/sancho/functions/numeric_casts.sancho"
