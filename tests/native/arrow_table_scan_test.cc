@@ -834,6 +834,84 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     CHECK(Number(bounded.Sql("SELECT count(*) AS n FROM rec WHERE CAST(v AS BIGINT) > 0 AND k LIKE '%needle%'").Collect()) == 10);
     CHECK(interop::DictFilterHooks().error_recovery_blocks.load() > 1);
   }
+
+  // 8. A single 64 KiB outlier entry in a short-text dictionary must not over-slice short-text scans
+  // (whether referenced by one row or by zero surviving rows).
+  {
+    constexpr int64_t kRows = 131072;  // 4 x 32,768-row parts
+    constexpr int kShort = 1000;
+    const std::string outlier(65536, 'y');
+    std::string d_bytes;
+    std::vector<int32_t> d_off{0};
+    for (int i = 0; i < kShort; ++i) {
+      d_bytes.append("word_" + std::to_string(i));
+      d_off.push_back(static_cast<int32_t>(d_bytes.size()));
+    }
+    d_bytes.append(outlier);
+    d_off.push_back(static_cast<int32_t>(d_bytes.size()));
+
+    std::vector<int32_t> codes(kRows);
+    std::vector<int64_t> ids(kRows), vs(kRows);
+    for (int64_t i = 0; i < kRows; ++i) {
+      ids[i] = i;
+      vs[i] = i % 50;
+      codes[i] = (i == 12345) ? kShort : static_cast<int32_t>(i % kShort);
+    }
+    const void* dict_bufs[3] = {nullptr, d_off.data(), d_bytes.data()};
+    const void* code_bufs[2] = {nullptr, codes.data()};
+    const void* id_bufs[2] = {nullptr, ids.data()};
+    const void* v_bufs[2] = {nullptr, vs.data()};
+    const void* r_bufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "d", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+    ArrowSchema is{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema vs_s{"l", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema* fps[3] = {&ks, &is, &vs_s};
+    ArrowSchema rs{"+s", "", nullptr, 0, 3, fps, nullptr, drop_s, nullptr};
+    ArrowArray da{kShort + 1, 0, 0, 3, 0, dict_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, code_bufs, nullptr, &da, drop_a, nullptr};
+    ArrowArray ia{kRows, 0, 0, 2, 0, id_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray va{kRows, 0, 0, 2, 0, v_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray* ch[3] = {&ka, &ia, &va};
+    ArrowArray ra{kRows, 0, 0, 1, 3, r_bufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"d", Type::Utf8, true, {}}, Field{"id", Type::Int64, true, {}}, Field{"v", Type::Int64, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+
+    Session sess(runtime, 256 << 20);
+    sess.RegisterQuery("out_t", interop::ScanTable(sess, table));
+
+    // One row (id=12345, v=45) has the 64 KiB outlier; v < 25 drops it, so every survivor is short.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r1 = sess.Sql("SELECT max(octet_length(d))::BIGINT AS m, max(d) AS mx FROM out_t WHERE v < 25").Collect();
+    CHECK(Number(r1) == 8);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 32);
+
+    // Outlier row survives (v = 45): still slices only around the outlier, not every 8 rows.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r2 = sess.Sql("SELECT max(octet_length(d))::BIGINT AS m, max(d) AS mx FROM out_t WHERE v >= 25").Collect();
+    CHECK(Number(r2) == 65536);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 32);
+
+    // Selective filter where 99%+ of parts have zero survivors: must not over-slice.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r3 = sess.Sql("SELECT count(d || 'x')::BIGINT AS c FROM out_t WHERE v = 7 AND id > 130000").Collect();
+    CHECK(Number(r3) > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 16);
+  }
 }
 
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.

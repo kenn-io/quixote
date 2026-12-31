@@ -18,6 +18,7 @@ struct DictFilterTestHooks {
   std::atomic<uint64_t> cache_refusals{0};
   std::atomic<uint64_t> lazy_blocks{0};
   std::atomic<uint64_t> error_recovery_blocks{0};
+  std::atomic<uint64_t> decode_slices{0};
 };
 DictFilterTestHooks& DictFilterHooks();
 // Record batches as a producer gave them. Nothing in them is checked or converted.
