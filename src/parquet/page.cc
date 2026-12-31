@@ -76,15 +76,16 @@ bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_
       const auto wanted = std::min<uint64_t>(to.size(), std::max<int64_t>(chunk_end - offset, 0));
       if (!wanted || file.ReadAvailable(offset, to.first(wanted)) < wanted) return false;
       size = ReadHeader(to.first(wanted), header);
-      if (!size && (!larger.empty() || wanted < to.size())) return false;
+      if (!size && (to.size() > usual.size() || wanted < to.size())) return false;
       if (!size) larger.resize(PageInput::kLookahead);
     }
     const auto next = offset + static_cast<int64_t>(size) + header.compressed_page_size;
-    if (header.compressed_page_size < 0 || next > chunk_end) return false;
+    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end) return false;
     int64_t here = 0;
     if (header.type == parquet_format::PageType::DATA_PAGE && header.__isset.data_page_header) here = header.data_page_header.num_values;
-    else if (header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2) here = header.data_page_header_v2.num_rows;
-    else if (header.type != parquet_format::PageType::DICTIONARY_PAGE || row) return false;
+    else if (header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2 &&
+             header.data_page_header_v2.num_rows == header.data_page_header_v2.num_values) here = header.data_page_header_v2.num_rows;
+    else if (header.type != parquet_format::PageType::DICTIONARY_PAGE || !header.__isset.dictionary_page_header || row) return false;
     if (here < 0 || here > rows - row) return false;
     for (; mark != marks.end() && mark->row < row + here; ++mark) mark->Set(offset, row);
     if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(next - offset), static_cast<int32_t>(here)});
@@ -104,7 +105,7 @@ bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_
     }
   }
   if (mark != marks.end() && mark->row == row) mark->Set(offset, row);
-  return true;
+  return row < rows || offset == chunk_end;
 } catch (const EngineError&) {
   // The reader of these pages finds out, and only if a row needs them.
   return false;

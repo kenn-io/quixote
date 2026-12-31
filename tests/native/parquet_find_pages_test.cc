@@ -53,20 +53,6 @@ class SomeInMemory final : public parquet_scan::File {
   const size_t available_;
 };
 
-// PyArrow says in the footer how many data pages a column has. Without that nobody would divide a row group.
-std::shared_ptr<const Bytes> WithPageCounts(const Bytes& file, const Places& places) {
-  return WithFooter(file, [&](format::FileMetaData& footer) {
-    for (size_t g = 0; g < footer.row_groups.size(); ++g)
-      for (size_t c = 0; c < footer.row_groups[g].columns.size(); ++c) {
-        format::PageEncodingStats pages;
-        pages.__set_page_type(format::PageType::DATA_PAGE);
-        pages.__set_encoding(format::Encoding::PLAIN);
-        pages.__set_count(static_cast<int32_t>(std::ranges::count_if(places, [&](const auto& p) { return p.group == g && p.column == c; })));
-        footer.row_groups[g].columns[c].meta_data.__set_encoding_stats({pages});
-      }
-  });
-}
-
 struct Outcome {
   std::vector<Cells> cells;
   std::string error;
@@ -98,8 +84,9 @@ const auto kAll = [](Query query) { return query; };
 Query Most(Query query) { return query.Filter(Col("id").Greater(Lit(int64_t{99}))); }
 
 // Finds exactly the pages that the file was made of, for each type and with nulls, for parts that come in any order. In their
-// order, each part finds a mark at its front, so it reads only the front of the column and the headers of its own pages.
-void AllPages(const KindRows& rows, const PageLayout& layout) {
+// order, each part finds a mark at its front, so it reads only the front of the column and the headers of its own pages, each of
+// them in `reads` steps.
+void AllPages(const KindRows& rows, const PageLayout& layout, size_t reads = 1) {
   Places places;
   const auto file = MakeFile(rows.columns, layout, &places);
   const SomeInMemory all(file);
@@ -134,10 +121,13 @@ void AllPages(const KindRows& rows, const PageLayout& layout) {
             return a.offset == b.offset && a.first_row == b.first_row && a.size == b.size && a.rows == b.rows;
           }));
           const bool dictionary = made[0].offset != column.offset;
-          if (in_order) CHECK(all.asked - before == expected.size() + dictionary);
+          if (in_order) CHECK(all.asked - before == expected.size() * reads + dictionary);
         }
-        // The header of the last page is not in memory, so its reader gives up.
         std::pmr::vector<parquet_scan::PageLocation> pages;
+        // One page is left behind the last row.
+        CHECK(!parquet_scan::FindPages(all, column, made.back().first_row, 0, made.back().first_row, {}, pages));
+        // The header of the last page is not in memory, so its reader gives up.
+        pages.clear();
         CHECK(!parquet_scan::FindPages(SomeInMemory(file, made.back().offset + 1), column, group.rows, begins[7], group.rows, marks, pages));
       }
     }
@@ -145,8 +135,7 @@ void AllPages(const KindRows& rows, const PageLayout& layout) {
 
 void SameRows(const KindRows& rows, const PageLayout& layout) {
   Places places;
-  const auto made = MakeFile(rows.columns, layout, &places);
-  const auto file = WithPageCounts(*made, places);
+  const auto file = MakeFile(rows.columns, layout, &places);
   const auto expected = Ask(file, 0, kAll), most = Ask(file, 0, Most);
   CHECK(expected.cells == rows.cells && expected.error.empty() && most.cells[0].size() == kRows - 100);
   // Without the pages a filter divides nothing, and other scans make eight parts of a row group at most.
@@ -167,8 +156,7 @@ void SameRows(const KindRows& rows, const PageLayout& layout) {
 // A damaged page gives the same error as without the walk, and none if no row needs it.
 void DamagedPages(const KindRows& rows, const PageLayout& layout) {
   Places places;
-  const auto made = MakeFile(rows.columns, layout, &places);
-  const auto file = WithPageCounts(*made, places);
+  const auto file = MakeFile(rows.columns, layout, &places);
   const auto first_rows = [](Query query) { return query.Filter(Col("id").Less(Lit(int64_t{100}))); };
   size_t errors = 0, runs = 0;
   for (size_t p = 0; p < places.size(); p += 1 + places.size() / 12)
@@ -186,20 +174,36 @@ void DamagedPages(const KindRows& rows, const PageLayout& layout) {
   std::printf("  %zu of %zu queries fail\n", errors, runs);
   CHECK(errors > runs / 5 && errors < runs);
 }
+// A page that says it has too many rows, so one is left at the end. In version 2 it says that twice, and here the numbers differ.
+void WrongRows(const KindRows& rows, bool version_2) {
+  const PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = version_2, .page_counts = true, .page = [&](PageParts& page, size_t row) {
+    if (row == 1200 && page.definition) (version_2 ? page.rows : page.count) += 100;  // Not in the column of the filter.
+  }};
+  const auto file = MakeFile(rows.columns, layout);
+  for (const int64_t from : {99, 1250, 1900}) {
+    const auto above = [&](Query query) { return query.Filter(Col("id").Greater(Lit(from))); };
+    const auto as_before = Ask(file, 0, above);
+    CHECK(!as_before.error.empty() && as_before == Ask(file, SIZE_MAX, above));
+  }
+}
 }  // namespace
 
 int main() {
   for (const bool nulls : {false, true}) {
     const auto rows = AnyRows(kRows, kGroup, nulls, 5 + nulls);
     for (const bool v2 : {false, true}) {
-      const PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = v2};
+      PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = v2, .page_counts = true};
       RUN(AllPages(rows, layout));
       RUN(SameRows(rows, layout));
+      layout.page = [](PageParts& page, size_t) { page.greatest.assign(1500, 'x'); };
+      RUN(AllPages(rows, layout, 2));
     }
   }
   auto rows = AnyRows(kRows, kGroup, true, 7);
   std::vector<PageColumn> few;
   for (const size_t c : {0, 1, 12, 25, 40}) few.push_back(std::move(rows.columns[c]));
   rows.columns = std::move(few);
-  RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = 100}));
+  RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = 100, .page_counts = true}));
+  RUN(WrongRows(rows, false));
+  RUN(WrongRows(rows, true));
 }
