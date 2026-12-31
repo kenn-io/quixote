@@ -57,3 +57,22 @@ statement error Invalid
 SELECT count(*) FROM (SELECT i::BIGINT * 9223372036854775807 AS n FROM t) WHERE n = 0
 ----
 overflow
+
+# A day beside times. No day is at noon, but the text has to be a day all the same, also if NULL is in the list.
+query
+SELECT x::DATE IN (TIMESTAMP '2024-02-29 12:00:00', NULL) AS noon, x::DATE IN (TIMESTAMP '2024-02-29', NULL) AS midnight, x::DATE NOT IN (TIMESTAMP '2024-02-29 12:00:00', TIMESTAMP '2024-03-01') AS neither FROM (VALUES ('2024-02-29')) v(x)
+----
+noon boolean  midnight boolean  neither boolean
+NULL          true              true
+
+statement error Invalid
+SELECT x::DATE IN (TIMESTAMP '2024-02-29 12:00:00', NULL) FROM (VALUES ('no day')) v(x)
+----
+a string cannot be converted
+
+# More days than a condition has ranges for.
+query
+SELECT string_agg(id, ' ' ORDER BY id) AS ids FROM t WHERE ts::DATE IN (TIMESTAMP '2024-02-29', TIMESTAMP '2024-02-29 12:00:00', TIMESTAMP '1970-01-01', TIMESTAMP '2025-01-01', TIMESTAMP '1999-01-01', TIMESTAMP '1999-01-02')
+----
+ids utf8
+2 3 4 7

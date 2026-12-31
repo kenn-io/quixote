@@ -8,6 +8,7 @@
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "utf8.h"
 #include "test_platform.h"
 #include <filesystem>
 #include <iostream>
@@ -91,6 +92,35 @@ int SameRows(Session& session) {
   return wrong;
 }
 
+// The first and the last times of a type. Some conversions of these are errors, or NULL with TRY_CAST.
+int EndsOfTheTypes(Session& session) {
+  session.Execute("CREATE TABLE ends AS SELECT id, ns, ns::TIMESTAMP AS us FROM (VALUES (1, TIMESTAMP_NS '1677-09-21 00:12:43.145224193'), "
+                  "(2, TIMESTAMP_NS '1677-09-21 00:12:44'), (3, TIMESTAMP_NS '2262-04-11 23:47:16.854775807'), (4, NULL)) v(id, ns)");
+  const auto answer = [&](const std::string& value, const std::string& condition) -> std::string {
+    try {
+      const auto table = session.Sql("SELECT string_agg(id || CASE WHEN " + condition + " THEN 't' WHEN NOT (" + condition + ") THEN 'f' ELSE '-' END, ' ' ORDER BY id) AS v FROM (SELECT id, " +
+                                     value + " AS c FROM ends)").Collect();
+      return std::string(*detail::StringAt(detail::Columns(FirstBatch(table))[0], 0));
+    } catch (const EngineError& error) { return std::string(error.what()).find("overflow") == std::string::npos ? error.what() : "overflow"; }
+  };
+  struct End { std::string value, condition, answer; };
+  const std::vector<End> ends = {
+      // The second in which the type begins starts before its first value.
+      {"TRY_CAST(ns::TIMESTAMP_S AS TIMESTAMP_NS)", "c < TIMESTAMP_NS '1970-01-01'", "1- 2t 3f 4-"},
+      {"TRY_CAST(ns::TIMESTAMP AS TIMESTAMP_NS)", "c < TIMESTAMP_NS '1970-01-01'", "1- 2t 3f 4-"},
+      {"ns::TIMESTAMP_S::TIMESTAMP_NS", "c < TIMESTAMP_NS '1970-01-01'", "overflow"},
+      {"ns::TIMESTAMP::TIMESTAMP_NS", "c <> TIMESTAMP_NS '1970-01-01'", "overflow"},
+      {"TRY_CAST(ns::DATE AS TIMESTAMP_NS)", "c >= TIMESTAMP_NS '1677-09-22'", "1- 2- 3t 4-"},
+      {"ns::DATE::TIMESTAMP_NS", "c >= TIMESTAMP_NS '1677-09-22'", "overflow"},
+      {"us::TIMESTAMP_S::TIMESTAMP", "c < TIMESTAMP '1970-01-01'", "1t 2t 3f 4-"},
+      {"ns::DATE", "c = DATE '1677-09-21'", "1t 2t 3f 4-"},
+  };
+  int wrong = 0;
+  for (const auto& [value, condition, expected] : ends)
+    if (const auto got = answer(value, condition); got != expected) std::cerr << value << " AS c, " << condition << "\n  " << got << ", not " << expected << '\n', ++wrong;
+  return wrong;
+}
+
 struct Case { std::string value, condition; uint64_t groups; };
 // The file has the numbers 0 to 999 in ten row groups, and as many days from the first of 1970 on.
 const std::vector<Case> kReads = {
@@ -128,6 +158,10 @@ int RowGroupsRead(Session& session, const std::string& path) {
     std::cerr << value << " AS c WHERE " << condition << "\n  " << got.rows << " rows from " << got.groups << " row groups, not " << expected.rows << " from " << groups << '\n';
     ++wrong;
   }
+  // The same for days beside times: four of them are ranges, and five are looked up in one list.
+  const std::string days = "ts::DATE IN (TIMESTAMP '1970-01-01', TIMESTAMP '1970-01-02', TIMESTAMP '1970-01-03', TIMESTAMP '1970-01-04'";
+  const auto four = Run(session, "f", days + ")"), five = Run(session, "f", days + ", TIMESTAMP '1970-01-05')");
+  if (four.rows != 4 || four.groups != 1 || five.rows != 5 || five.groups != 10) std::cerr << "days beside times: " << four.groups << " and " << five.groups << " row groups\n", ++wrong;
   return wrong;
 }
 
@@ -154,7 +188,7 @@ int main() {
                   "(3, TIMESTAMP '1970-01-01', 0, 7, 0), (4, TIMESTAMP '1970-01-01 00:00:00.000001', 1, 8, 1), (5, TIMESTAMP '2024-02-29', 7, 100, 3), "
                   "(6, TIMESTAMP '2024-02-29 23:59:59.999999', 6, 65535, 7), (7, TIMESTAMP '2024-03-01', 2147483647, 65534, 127), (8, TIMESTAMP '2023-12-31 23:59:59', -100, 9, 100), "
                   "(9, TIMESTAMP '2024-01-01', 100, 10, -100), (10, NULL, NULL, NULL, NULL)) v(id, ts, i, small, tiny)");
-  const int wrong = SameRows(session) + RowGroupsRead(session, (dir / "f.parquet").string());
+  const int wrong = SameRows(session) + EndsOfTheTypes(session) + RowGroupsRead(session, (dir / "f.parquet").string());
   ErrorsStay(session);
   return wrong != 0;
 }

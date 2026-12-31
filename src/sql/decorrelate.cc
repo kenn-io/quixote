@@ -1557,10 +1557,8 @@ class TickComparison {
     }
     if (ticks.empty() && !null) return Never();
     if (!type_.is_date()) return InTicks(value_, type_, std::move(ticks), null);
-    std::vector<Expr> any;
-    for (const auto tick : ticks) any.push_back(value_.Equal(Tick(tick)));
-    if (null) any.push_back(LitNull(Type::Boolean));
-    return FoldBalanced(std::move(any), &Expr::Or);
+    for (auto& day : ticks) day *= 86'400'000;  // A list of days has them in milliseconds.
+    return InTicks(value_, Type::Date64(), std::move(ticks), null);
   }
 
  private:

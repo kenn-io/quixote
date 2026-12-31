@@ -2,10 +2,13 @@
 // Many conversions never go down when their value goes up, or never go up: a cast to DATE, date_trunc(), year(), and sums and products
 // with constants. So the values that give a result between two others are a range.
 //
-// The new condition has to be exactly equal to the old one, with the same errors. So a conversion counts only if no value of the
-// column's type can leave the type of a result. There are two exceptions, for times that no calendar has: the days of a time in seconds
-// or milliseconds that a DATE cannot have, and the first month, day or other step of a type, which begins before the first value. For
-// such a time the function is an error, and here it is compared like every other.
+// The new condition has to be exactly equal to the old one, with the same errors. So a conversion counts only if it is on the list in
+// Conversion::Of(), and if each of its steps has a result for every value that can come there, starting with all values of the column's
+// type: none may fail, and none may give NULL. Holds() is the only question that decides this. Everything else stays as it was.
+//
+// There are two exceptions, kCalendar, for times that no calendar has: the days of a time in seconds or milliseconds that a DATE cannot
+// have, and the first year, day or other step of date_trunc() in a type, which begins before the first value. For such a time the
+// function is an error, and here it is compared like every other. TRY_CAST is no exception, because it gives NULL there.
 #include "column_range.h"
 
 #include <algorithm>
@@ -122,8 +125,15 @@ class Conversion {
     Values operand;  // All that it can be.
   };
 
-  bool Do(Kind kind, Wide number, const std::optional<Type>& type, DateUnit unit = DateUnit::Day);
+  // What a step does with results that its type does not have. All steps but those of the calendar count only without any.
+  enum class Beyond { kNone, kCalendar };
+  bool Do(Kind kind, Wide number, const std::optional<Type>& type, Beyond beyond = Beyond::kNone, DateUnit unit = DateUnit::Day);
   static std::optional<Values> Undo(const Step& step, const Values& results, Values wanted);
+  // Whether the type has all results so far.
+  bool Holds(const Type& type) const {
+    const auto all = AllOf(type);
+    return all && results_.Within(*all);
+  }
 
   std::shared_ptr<const BoundExpr> column_;
   std::vector<Step> steps_;
@@ -131,7 +141,7 @@ class Conversion {
 };
 
 // Adds a step whose result has this type, or none if it is only a part of a computation. False if the type does not hold all results.
-bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, DateUnit unit) {
+bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Beyond beyond, DateUnit unit) {
   const auto [least, most] = results_;
   Values results = results_;
   switch (kind) {
@@ -147,17 +157,10 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Dat
       results = {1969 + std::min(FloorDiv(first, 365), FloorDiv(first, 366)), 1971 + std::max(FloorDiv(last, 365), FloorDiv(last, 366))};
     }
   }
-  if (type) {
-    const auto fits = *AllOf(*type);
-    // See above for these. A day that becomes a time again is the start of the first one.
-    const bool starts = kind == Kind::Truncate || (kind == Kind::Times && !steps_.empty() && steps_.back().kind == Kind::Floor && fits.least - results.least < number);
-    if (starts || (kind == Kind::Floor && *type == Type::Date32)) results.least = std::max(results.least, fits.least);
-    if (kind == Kind::Floor && *type == Type::Date32) results.most = std::min(results.most, fits.most);
-    if (!results.Within(fits)) return false;
-  }
+  if (beyond == Beyond::kCalendar) results = {std::max(results.least, AllOf(*type)->least), std::min(results.most, AllOf(*type)->most)};
   steps_.push_back({kind, number, unit, results_});
   results_ = results;
-  return true;
+  return !type || Holds(*type);
 }
 
 std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
@@ -179,23 +182,23 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
     case Op::Cast: {
       const auto &from = e.left->type, &to = e.type;
       const bool to_day = IsTime(from) && to == Type::Date32;
-      // TRY_CAST gives NULL for a day that DATE cannot have.
-      if (to_day && (e.value & kCastTries) && TicksPerSecond(from.unit()) <= 1000) return {};
       // An integer is compared with a UBIGINT as a decimal.
       const bool numbers = from.integer_bits() && (to.integer_bits() || (to.id() == TypeId::Decimal128 && to.scale() == 0));
       if (!numbers && !(IsDateOrTime(from) && IsDateOrTime(to))) return {};
       auto found = Of(*e.left);
       if (!found) return {};
-      if (numbers) return found->results_.Within(*AllOf(to)) ? found : std::nullopt;
+      if (numbers) return found->Holds(to) ? found : std::nullopt;
       const auto a = NanosPerTick(from), b = NanosPerTick(to);
       if (a == b) return found;
-      return (a < b ? found->Do(Kind::Floor, b / a, to) : found->Do(Kind::Times, a / b, to)) ? found : std::nullopt;
+      const auto beyond = to_day && !(e.value & kCastTries) ? Beyond::kCalendar : Beyond::kNone;
+      return (a < b ? found->Do(Kind::Floor, b / a, to, beyond) : found->Do(Kind::Times, a / b, to)) ? found : std::nullopt;
     }
     case Op::DateTrunc: case Op::Year: {
       if (!IsDateOrTime(e.left->type) || (e.op == Op::DateTrunc && e.type != e.left->type)) return {};
       auto found = Of(*e.left);
-      const bool done = found && found->Do(e.op == Op::Year ? Kind::Year : Kind::Truncate, NanosPerTick(e.left->type), e.type,
-                                           e.op == Op::Year ? DateUnit::Year : static_cast<DateUnit>(e.value));
+      const bool year = e.op == Op::Year;
+      const bool done = found && found->Do(year ? Kind::Year : Kind::Truncate, NanosPerTick(e.left->type), e.type, year ? Beyond::kNone : Beyond::kCalendar,
+                                           year ? DateUnit::Year : static_cast<DateUnit>(e.value));
       return done ? found : std::nullopt;
     }
     case Op::DateAddDays: {
