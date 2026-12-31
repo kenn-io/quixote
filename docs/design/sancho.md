@@ -75,10 +75,10 @@ else.
 
 | Function | Result |
 | --- | --- |
-| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/` |
+| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/`. A whole `y` from 0 on that is written out always has one |
 | `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0`. Two decimals are first written with the same number of digits after the point, as for a sum, and one that has no room for them is an error |
 | `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
-| `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
+| `round(x, n)` | the type of `x`, and `n` is the same for all rows: a number, a `let` or a parameter. Halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
 | `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
@@ -295,7 +295,12 @@ unless a `sort by` says something else.
   without the word, and the [rule](#the-rule) stays as it is. `for up to D` keeps the row only if it is at most `D` older than `a`. A condition on the
   rows chooses before that. So it reads the other table alone, or asks whether one of its columns equals a value of the current row.
 - `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names
-  the row that is asked about. Everything else is the current row. The condition can be of any
+  the row that is asked about. Everything else is the current row. A comparison that names no
+  column of the rows is refused if it has a name that both tables have: it would be true for all
+  rows or for none, and whoever wrote it meant the rows. So is an argument, as in
+  `arg_max(o.price, size)`. Each comparison counts by itself, also inside of an `if`, an
+  `otherwise` or a value. Only a name can stand for what is missing about the rows, as in
+  `o.open otherwise open`. The condition can be of any
   kind. Without an equality each row is compared with all rows of the other table, which takes
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
