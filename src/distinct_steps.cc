@@ -22,12 +22,12 @@ ExprPtr Reduction(Op op, const Type& type, bool nullable, ExprPtr operand) {
   return std::make_shared<const BoundExpr>(std::move(out));
 }
 
-// The most rows that the stage can read. No query reads more than 2^46. A scan knows its rows exactly or not at all, and
-// a table of the application, which only estimates them, is no scan.
+// The most rows that the stage can read. No query reads more than 2^46. A table in memory knows its rows, and a scan knows them
+// exactly or not at all. A table of the application, which only estimates them, is neither.
 uint64_t MostRows(const BoundPlan& stage, const Input& input) {
   constexpr uint64_t kMost = uint64_t{1} << 46;
   for (const auto* below = stage.upstream.get(); below; below = below->upstream.get()) if (below->unnest) return kMost;
-  return std::min(kMost, input.scan ? input.scan->EstimatedRows().value_or(kMost) : kMost);
+  return std::min(kMost, input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows().value_or(kMost) : kMost);
 }
 
 // Whether the sums of parts of the operand give the same as the sum of all rows.
@@ -43,8 +43,29 @@ bool AddsUp(const BoundExpr& reduction, uint64_t rows) {
 }
 }  // namespace
 
+TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
+  uint64_t bytes = 0, parts = 0;
+  bool text = false, unknown = false;
+  // By measurement. A group has more beside a wide number than beside others.
+  const auto size = [](const Type& type) { return type.id() == TypeId::Decimal128 ? 32 : 8; };
+  for (const auto& key : stage.keys) {
+    text |= key->type.has_byte_offsets();
+    unknown |= key->type.is_nested();
+    bytes += size(key->type);
+  }
+  for (const auto& value : stage.values) {
+    const auto& type = value->left ? value->left->type : value->type;
+    const bool pair = value->op == Op::CountDistinct, average = value->op == Op::Avg;
+    unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && (type.has_byte_offsets() || type.is_nested());
+    bytes += average ? 16 : size(type);
+    parts += pair ? 0 : average ? 2 : 1;
+  }
+  // A thread keeps a pair in a table of its own, and hands it on in a chunk. Both can be there.
+  return {unknown ? std::nullopt : std::optional(2 * bytes + 16), static_cast<double>(std::max<uint64_t>(1, parts)) / (text ? 256 : 64)};
+}
+
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
-  if (!stage.many_groups || !stage.aggregate || stage.keys.empty()) return {};
+  if (!stage.aggregate || stage.keys.empty()) return {};
   ExprPtr x;
   const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {

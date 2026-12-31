@@ -135,7 +135,9 @@ void AFileThatCannotBeReadComesBeforeOneThatDoesNotFit() {
     CHECK(ErrorOf(session, files) == missing);
   }
   files.Restore(20);
-  CHECK(Has(ErrorOf(session, files), "incompatible Parquet type for column a"));
+  const auto differs = ErrorOf(session, files);
+  CHECK(Has(differs, "cannot read the column 'a' of these Parquet files together") && Has(differs, fs::path(files.paths[0]).filename().string()) &&
+        Has(differs, fs::path(files.paths[3]).filename().string()));
 }
 
 void FootersOfVeryDifferentLength() {

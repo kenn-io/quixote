@@ -230,6 +230,8 @@ inline bool FitsResult(const Accumulator& a, const Type& type) {
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
+inline constexpr const char* kIntegerSumOverflow = "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. "
+                                                   "For lengths of time, add up their seconds, as in sum(epoch(x))";
 [[noreturn]] void ThrowSumOverflow(const Place& sum);
 
 // The first row, or with `errors` all rows, where an operator with `can_overflow` leaves its type.

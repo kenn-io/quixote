@@ -7357,8 +7357,9 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
   }
 }
 
-void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input) {
+void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input, const StageChoices& choices) {
   for (size_t at = plans.size(); at-- > 0;) {
+    if (!choices.InTwoSteps(*plans[at])) continue;
     const auto steps = DistinctInTwoSteps(*plans[at], input);
     if (steps.empty()) continue;
     plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
@@ -7381,14 +7382,14 @@ bool KeepsRows(const BoundPlan& plan) {
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
-    bool spill_enabled = false) {
+    const StageChoices& choices = {}) {
   CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   LimitBeforeSelect(plans, input->schema);
   for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
   for (size_t at = plans.size(); at-- > 0;) ExtremesBeforeSelect(plans, input->schema, at);
-  if (spill_enabled) SplitDistinctCounts(plans, *input);
+  SplitDistinctCounts(plans, *input, choices);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An
@@ -7424,7 +7425,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto counts = CountSetInputs(*input->set_op, input->schema);
     auto groups = Channel(output->profiler), rows = Channel(output->profiler);
     groups->set_counts = true;
-    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit, {}, spill_enabled);
+    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit, {}, choices);
     if (output->profiler) {
       rows->op = output->profiler->Operator(input->set_op->kind == SetKind::Except || input->set_op->kind == SetKind::ExceptAll ? "Except" : "Intersect");
       Connect(groups->op, rows->op);
@@ -7472,7 +7473,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const bool alone = !OnlyReads(leaf);
       auto joined = std::make_shared<std::atomic<size_t>>(0);
       const auto seats = at_once && !alone ? Seats(*leaf.input, contexts) : contexts;
-      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
+      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, choices);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
@@ -7521,10 +7522,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       if (page.row_offset <= UINT64_MAX - *page.row_limit) quota = *page.row_limit + page.row_offset;
     }
     auto seed = Channel(output->profiler), channel = Channel(output->profiler);
-    AppendStages(stages, iterate->seed.input, iterate->seed.plan, seed, false, contexts, limit, {}, spill_enabled);
+    AppendStages(stages, iterate->seed.input, iterate->seed.plan, seed, false, contexts, limit, {}, choices);
     for (const auto& kept : iterate->inputs) {
       kept.result->output->profiler = output->profiler;
-      AppendStages(stages, kept.input, kept.plan, kept.result->output, true, contexts, limit, {}, spill_enabled);
+      AppendStages(stages, kept.input, kept.plan, kept.result->output, true, contexts, limit, {}, choices);
       stages.back().producer = kept.result;
     }
     if (output->profiler) {
@@ -7537,7 +7538,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     for (const auto& part : iterate->inputs) kept.push_back(ReadPart(stages, part.result, channel));
     for (const auto& part : iterate->borrowed) kept.push_back(ReadPart(stages, part, channel));
     auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), std::move(kept), channel, input->schema, contexts,
-                                                 limit, quota, spill_enabled);
+                                                 limit, quota, choices.spill);
     auto cancel = [weak = std::weak_ptr(iteration)] { if (const auto running = weak.lock()) running->RequestCancel(); };
     stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
                         return iteration->Invoke(query, index);
@@ -7576,7 +7577,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
-                 probe_filters ? probe_filters : filters, spill_enabled);
+                 probe_filters ? probe_filters : filters, choices);
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
     // nested right branch can read and build its index independently.
@@ -7602,7 +7603,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, spill_enabled);
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices);
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
@@ -7634,7 +7635,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->may_stop = stage_stops[std::distance(limit_it, plans.rend()) - 1];
       }
       if (TryAppendLateTopK(stages, begin, input, stage, *next, *limit_it,
-                            destination, last && collect, contexts, limit, filters, spill_enabled)) {
+                            destination, last && collect, contexts, limit, filters, choices.spill)) {
         it = limit_it;
         input = std::make_shared<Input>((*it)->schema, destination);
         continue;
@@ -7740,14 +7741,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 }  // namespace
 
 std::size_t RunningContext(std::size_t index) { return running_context == SIZE_MAX ? index : running_context; }
+bool RunsAStep() { return running_context != SIZE_MAX; }
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+    std::span<const SharedProducer> producers, const StageChoices& choices, bool round) {
   if (!plan->upstream) {
     std::vector plans{std::move(plan)};
     ExtremesBeforeSelect(plans, input->schema, 0);
-    if (spill_enabled) SplitDistinctCounts(plans, *input);
+    SplitDistinctCounts(plans, *input, choices);
     plan = std::move(plans.front());
   }
   // A single stage sizes the memory reservation of its query. A round has none of its own.
@@ -7762,21 +7764,21 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   for (const auto& producer : producers) {
     const auto& part = producer.result;
     part->output->profiler = output->profiler;
-    if (spill_enabled && !round && !part->in_memory) {
+    if (choices.spill && !round && !part->in_memory) {
       auto rows = Channel(output->profiler);
       rows->keeps_rows = true;
       rows->max_buffered = std::max<size_t>(64, 2 * contexts);
       const auto begin = stages->size();
-      AppendStages(*stages, producer.input, producer.plan, rows, false, contexts, limit, {}, spill_enabled);
+      AppendStages(*stages, producer.input, producer.plan, rows, false, contexts, limit, {}, choices);
       part->output->op = rows->op;
       rows->consumer = stages->size();
       stages->push_back({StoreRows(rows, part, producer.plan->schema, contexts), part->output, begin});
     } else {
-      AppendStages(*stages, producer.input, producer.plan, part->output, true, contexts, limit, {}, spill_enabled);
+      AppendStages(*stages, producer.input, producer.plan, part->output, true, contexts, limit, {}, choices);
     }
     stages->back().producer = part;
   }
-  AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, spill_enabled);
+  AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, choices);
   if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {
     std::unordered_map<BatchSource*, std::vector<Stage*>> uses;
     for (auto& stage : *stages)

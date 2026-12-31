@@ -141,6 +141,7 @@ struct Fixture {
   Fixture() {
     session.RegisterTable("t", rows);
     session.Execute("CREATE TABLE m AS SELECT * FROM t");
+    session.Execute("CREATE TABLE p AS SELECT id, struct_pack(x := x, g := g) AS s FROM t");
     session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64, open()});
   }
   OpenEvaluator open() {
@@ -198,6 +199,10 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, avg(@(x)) FROM t GROUP BY g", kEveryX},
     {"SELECT sum(@(x)) + sum(x) FILTER (WHERE id > 3) FROM t", kEveryX},
     {"SELECT id, sum(@(x)) OVER (ORDER BY id) FROM t", kEveryX},
+    // Fields of a struct, for the call and beside it, which come from below other steps.
+    {"SELECT s.g, @(s.x) FROM p", kEveryX},
+    {"SELECT id, s.g, n FROM (SELECT *, @(s.x) AS n FROM p) v WHERE n > 1 OR s.x IS NULL", kEveryX},
+    {"SELECT v.s.g, @(v.s.x) + w.s.g FROM (SELECT * FROM p ORDER BY id LIMIT 6) v JOIN p w ON v.id = w.id", kEveryX},
     // A call inside a call sees the results of the inner one. Equal calls run once.
     {"SELECT @(@(x) - 4) FROM t", {{}, {}, -5, -4, -2, -2, -1, -1, 0, 1, 3, 3}},
     {"SELECT @(x) * @(x) - @(t.x) FROM t", kEveryX},

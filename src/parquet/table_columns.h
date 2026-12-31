@@ -24,6 +24,9 @@ class TableColumns {
  public:
   // Fails if the columns contradict each other. A `ledger` counts the values of missing columns.
   explicit TableColumns(ParquetScanOptions options, std::shared_ptr<MemoryLedger> ledger = {});
+  // The columns that some files have in common, as CompareFiles() says.
+  static TableColumns OfFiles(std::vector<ParquetColumn> columns, std::shared_ptr<MemoryLedger> ledger);
+  bool of_files() const { return of_files_; }
   // With those for the number of the file and of the row, which come last.
   const std::vector<ParquetColumn>& columns() const { return columns_; }
   // Whether a column holds such numbers, and nothing from a file.
@@ -40,11 +43,12 @@ class TableColumns {
                                                           std::span<const int64_t> rows, size_t file) const;
 
  private:
+  TableColumns() = default;
   std::shared_ptr<MemoryLedger> ledger_;
   std::vector<std::shared_ptr<const ConstantColumn>> missing_;  // Of ParquetColumn::missing, or null.
   std::vector<ParquetColumn> columns_;
   std::vector<ArrowFieldHint> hints_;
-  size_t stored_;  // How many of the columns are not numbers.
-  bool numbers_files_, by_id_;
+  size_t stored_ = 0;  // How many of the columns are not numbers.
+  bool numbers_files_ = false, by_id_ = false, of_files_ = false;
 };
 }  // namespace quixote::detail::parquet_scan

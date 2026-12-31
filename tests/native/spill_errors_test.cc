@@ -179,6 +179,7 @@ void EachCallThatFails(unsigned threads) try {
     };
     const auto fails = [&](Call& call, Fault fault, int64_t all, const std::string& message) {
       for (const auto from : {int64_t{0}, int64_t{1}, all / 2, all - 1}) {
+        if (from >= all) continue;  // A sort can do with a single file.
         const auto [reached, error] = run(call, fault, from);
         CHECK(reached ? error.find(message) != error.npos : error.empty());
         CHECK(reached || threads > 1);

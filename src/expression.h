@@ -209,6 +209,7 @@ enum class Op {
   ListContains,
   ListPosition,  // of a value in a list, from 1, or of a NULL
   ListAny,       // whether a value and any element of a list are in one of the orders in `value`, see ExprAccess::ListAny
+  ListReduce,    // one value of a list, by the aggregate in `value`, see ExprAccess::ListReduce
   // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
   // whole value of a column in a projection, never a part of another expression.
   EncodeKey,
@@ -264,6 +265,8 @@ inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
 inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
+// Of a count, sum, average or variance of values of this type, or of one of them.
+Type AggregateType(Op op, const Type& value);
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:
@@ -464,6 +467,9 @@ struct ExprAccess {
   // NULL and that could be, and else false, also for no list.
   enum Order : int64_t { kBefore = 1, kSame = 2, kAfter = 4 };
   static Expr ListAny(Expr list, Expr value, int64_t orders);
+  // Count, Sum, Avg, Min, Max, AnyValue or StringAgg of the elements, with the type and the value that this aggregate has for a
+  // group of rows. `separator` stands between two texts. With `empty_text`, the text of a list without elements is empty and not NULL.
+  static Expr ListReduce(Expr list, Op aggregate, std::string separator = {}, bool empty_text = false);
   // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
   static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);
@@ -576,6 +582,7 @@ struct WindowPlan;
 struct CallPlan;
 struct UnnestPlan;
 struct HostGroupPlan;
+struct GroupLook;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -585,6 +592,8 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
   bool many_groups = false;
+  // If there is one, the query looks at some rows and goes by that instead.
+  std::shared_ptr<const GroupLook> look;
   TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
