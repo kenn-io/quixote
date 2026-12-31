@@ -47,8 +47,10 @@ class PageHeap {
   // While there are requests, it gives back what was left over all the time during this many ticks. That is longer, because a large
   // query that comes every few seconds would otherwise get all of its pages from the system again, and need a fifth more CPU time.
   static constexpr unsigned kSpareTicks = 20;
-  // It asks how much the system has free at each tick, and after so many freed bytes: between two ticks, queries can free some GB.
-  static constexpr uint64_t kAskEvery = 64 << 20;
+  // It asks how much the system has free at each tick. Between two ticks queries can free some GB, so it also asks once they
+  // have freed half of what was free beyond the kept memory at the last answer, and at least so many bytes. A question can
+  // take milliseconds: for a group with a limit the kernel first adds up the counts of all processors.
+  static constexpr int64_t kAskAfter = 64 << 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -176,7 +178,7 @@ class PageHeap {
   const uint64_t fork_epoch_;
   std::unique_ptr<Shard[]> shards_;
   alignas(64) std::atomic<uint64_t> stored_{0};  // In the parts now.
-  std::atomic<uint64_t> freed_{0};               // All bytes that ever came.
+  std::atomic<int64_t> until_question_{kAskAfter};  // The bytes that may still come before the next one.
   // All bytes that ever left the parts for the system, counted before they leave stored_, and
   // all that the system has. The two only grow. Their difference is on its way.
   alignas(64) std::atomic<uint64_t> leaving_{0};

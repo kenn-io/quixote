@@ -370,6 +370,19 @@ void KeptMemoryYieldsToTheSystem() {
   CHECK(machine.asked == 1 && heap->kept() <= 80 * MiB + guards);
   for (int i = 0; i < 30; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(kBlock).data), kBlock);
   CHECK(machine.asked == 1);
+  // With much room it asks again only after half of that has been freed: here about 1 GB.
+  machine.memory = 2048 * MiB;
+  CHECK(!heap->Tick() && machine.asked == 2);
+  const auto free = [&](int times) { for (int i = 0; i < times; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(large).data), large); };
+  free(25);
+  CHECK(machine.asked == 2);
+  free(10);
+  CHECK(machine.asked == 3);
+  // And as often as before once there is little.
+  machine.memory = 100 * MiB;
+  heap->Tick(), machine.asked = 0;
+  free(4);
+  CHECK(machine.asked == 2);
   // If the system does not say how much it has, nothing changes.
   const auto before = heap->kept();
   AvailableMemoryForTests() = []() noexcept { return std::optional<uint64_t>(); };

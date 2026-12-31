@@ -288,7 +288,9 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
   // Then its pages go back at once, and its addresses stay unused.
   if (!stored) return Return(at, size);
   if (stored_.load(std::memory_order_seq_cst) > cap_) Shrink(WithSlack(cap_));
-  if (freed_.fetch_add(size, std::memory_order_relaxed) % kAskEvery + size >= kAskEvery) YieldToOthers();
+  // Only one thread sees the count end. The others go on while it asks.
+  const auto until = until_question_.fetch_sub(static_cast<int64_t>(size), std::memory_order_relaxed);
+  if (until > 0 && until <= static_cast<int64_t>(size)) YieldToOthers();
   Watch();
 }
 
@@ -358,10 +360,11 @@ void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
 
 void PageHeap::YieldToOthers() noexcept {
   const auto stored = stored_.load(std::memory_order_seq_cst);
-  if (!stored) return;
   const int saved = errno;
-  const auto available = AvailableMemory(FilePages::All);
+  const auto available = stored ? AvailableMemory(FilePages::All) : std::nullopt;
   errno = saved;
+  const uint64_t beyond = available && *available > stored ? *available - stored : 0;
+  until_question_.store(std::max(kAskAfter, static_cast<int64_t>(beyond / 2)), std::memory_order_relaxed);
   if (available && *available < stored) Shrink(*available + (stored - *available) / 2);
 }
 
