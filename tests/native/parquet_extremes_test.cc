@@ -231,7 +231,8 @@ void OnlyActualExtremesCount() {
   }
 }
 
-// Another file has the column as a DOUBLE. That must not make bounds count that say nothing about an unsigned number.
+// Another file has the column in a type with a sign. The numbers of this one are still read without, and so are its old bounds, which
+// have the wrong order then and do not count.
 void OldBoundsOfUnsignedNumbersInAWiderColumn() {
   const auto session = MakeSession();
   const auto kind = [](const std::string& name) { return std::ranges::find(Kinds(), name, &Kind::name)->type; };

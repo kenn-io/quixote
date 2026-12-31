@@ -100,7 +100,7 @@ void FilesOfOneTableNeedTheSameUnit() {
       kind.type.__set_name("t");
       files.push_back(InMemory(MakeFile({{kind.type, {kind.any(random)}}})));
     }
-    CHECK(Fails(ErrorCode::Invalid, [&] { ScanParquet(session, files).Collect(); }).find("incompatible Parquet type") != std::string::npos);
+    CHECK(Fails(ErrorCode::Invalid, [&] { ScanParquet(session, files).Collect(); }).find("cannot read the column 't' of these Parquet files together") != std::string::npos);
   }
 }
 
