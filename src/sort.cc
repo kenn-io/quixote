@@ -276,7 +276,7 @@ struct ExternalSort {
   const KeyBytes keys;
   std::pmr::vector<Run> runs;
   std::shared_ptr<SpillFile> destination;
-  uint64_t begin = 0;  // Of the run that is written now.
+  uint64_t begin = 0, rows_before = 0;  // What the file had before the run that is written now.
   std::vector<Shared> shared;  // The file of each level that takes the next run.
   // The level of the run that is written now: one more than those that are merged, or a new run.
   unsigned level() const { return merge_count ? runs[runs.size() - merge_count].level + 1 : 0; }
@@ -2364,6 +2364,7 @@ class SortState {
         ++shared.runs;
         ext.destination = shared.file;
         ext.begin = ext.destination->size();
+        ext.rows_before = ext.destination->rows();
         if (HasRoomForParts()) external_->index.emplace(resource_.get());
       }
       auto& file = *external_->destination;
@@ -2574,6 +2575,7 @@ class SortState {
   // stage has already got some of the rows.
   bool MergeFewer(size_t have) {
     auto& ext = *external_;
+    const auto level = ext.level();
     const auto count = std::max<size_t>(have / 2, 2);
     if ((ext.emitted && ext.final_merge) || have < 2 || count >= ext.merge_count) return false;
     const auto others = ext.runs.size() - count;
@@ -2589,6 +2591,11 @@ class SortState {
     ext.final_merge = false;
     ext.fan_in = count;
     ext.emitted = 0;
+    if (ext.destination) {  // The other runs in the file stay.
+      ext.destination->Truncate(ext.begin, ext.rows_before);
+      --ext.shared[level].runs;
+      ext.index.reset();
+    }
     ext.destination.reset();
     return true;
   }
