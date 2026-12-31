@@ -2,6 +2,7 @@
 #include "shared_subplan.h"
 #include "column_pruning.h"
 #include "filter_pushdown.h"
+#include "known_totals.h"
 #include "late_overflow.h"
 #include "host_function.h"
 #include "iterate.h"
@@ -736,6 +737,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
   MoveFiltersIntoUnions(root, producers);
+  TakeKnownTotals(root, producers);
   UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);

@@ -1498,6 +1498,60 @@ class Plan final : public ScanPlan {
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
+  std::optional<ScanTotals> Totals(std::span<const std::pair<size_t, SummaryNeed>> columns) const override {
+    if (positions || coverage || reuse || hidden || ReadsHostFiles()) return {};
+    ScanTotals out{.rows = AllRows()};
+    for (const auto& [c, need] : columns) out.columns.push_back(TotalsOf(c, need));
+    if (!columns.empty() && std::ranges::none_of(out.columns, [](const auto& column) { return column.has_value(); })) return {};
+    CheckFile();
+    for (const auto& part : bound->parts) part->CheckVersion();
+    return out;
+  }
+  std::optional<ColumnTotals> TotalsOf(size_t c, const SummaryNeed& need) const {
+    const auto& type = metadata.schema.fields[c].type;
+    if (type.is_nested()) return {};
+    if (file) metadata.columns->Keep(c);
+    else for (const auto& part : bound->parts) part->layout.columns->Keep(c);
+    ColumnTotals out;
+    std::optional<std::pair<Int128, Int128>> numbers;
+    std::optional<std::pair<std::string_view, std::string_view>> texts;
+    for (const auto& group : metadata.groups) {
+      if (group.rows <= 0) continue;
+      const auto stats = group.Column(c);
+      if (stats.null_count < 0) return {};
+      out.present += static_cast<uint64_t>(group.rows - stats.null_count);
+      if (!need.extremes) continue;
+      if (stats.null_count == group.rows) {
+        if (stats.lower || stats.upper) return {};
+        continue;
+      }
+      const auto& layout = Layout(group);
+      if (layout.schema.fields[c].type != type) return {};
+      if (type.has_byte_offsets()) {
+        const auto own = ExtremeStrings(stats, type);
+        if (!own) return {};
+        texts = texts ? std::pair{std::min(texts->first, own->first), std::max(texts->second, own->second)} : *own;
+      } else {
+        const auto own = ExtremeNumbers(stats, layout.encodings[c], type);
+        if (!own) return {};
+        numbers = numbers ? std::pair{std::min(numbers->first, own->first), std::max(numbers->second, own->second)} : *own;
+      }
+    }
+    const auto text = [&](std::string_view value) {
+      BoundExpr out{Op::Literal, type, false};
+      out.text = value;
+      return std::make_shared<const BoundExpr>(std::move(out));
+    };
+    const auto number = [&](Int128 value) {
+      BoundExpr out{Op::Literal, type, false};
+      if (type.id() == TypeId::Decimal128) out.decimal = value;
+      else out.value = static_cast<int64_t>(value);
+      return std::make_shared<const BoundExpr>(std::move(out));
+    };
+    if (texts) out.least = text(texts->first), out.greatest = text(texts->second);
+    if (numbers) out.least = number(numbers->first), out.greatest = number(numbers->second);
+    return out;
+  }
   bool HasNoNulls(size_t column) const override {
     return !metadata.schema.fields[column].type.is_nested() &&
            std::ranges::all_of(metadata.groups, [&](const auto& group) { return group.rows <= 0 || group.Column(column).null_count == 0; });
@@ -1637,6 +1691,11 @@ class Plan final : public ScanPlan {
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
       const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys) const override {
     return std::make_unique<State>(*this, std::move(budget), projection, contexts, keys);
+  }
+  // This file is still open. So its footer can be read there, also if nobody may open the path any more.
+  void CheckFile() const {
+    if (const auto* local = dynamic_cast<const LocalFile*>(file.get()))
+      if (!Untouched(LocalFile::VersionAt(path), local->version(), path) && !metadata.columns->IsFooterOf(*local)) FileChanged(path);
   }
   std::shared_ptr<File> file;
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
@@ -1828,10 +1887,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // Of several, the contexts check those that they do not open when they get to them.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions && !no_rows) {
-    // This file is still open. So its footer can be read there, also if nobody may open the path any more.
-    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      if (!Untouched(LocalFile::VersionAt(plan.path), local->version(), plan.path) && !plan.metadata.columns->IsFooterOf(*local))
-        FileChanged(plan.path);
+    plan.CheckFile();
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
