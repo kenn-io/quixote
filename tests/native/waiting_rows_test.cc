@@ -149,41 +149,45 @@ void MovedTextsStayTheSame() {
 void TextsMoveOnlyIfThatHelps() {
   const Schema schema{{{"a", Type::Utf8, false, {}}, {"b", Type::Utf8, false, {}}, {"c", Type::Utf8, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("a"), Col("b"), Col("c")}, {CountRows()});
-  enum class Texts { Stay, Move };
-  // `frequent` of the 1,000 groups have two rows, so these are left.
-  const auto check = [&](size_t frequent, size_t most_groups, bool memory, Texts expected) {
-    constexpr size_t kGroups = 1000;
+  constexpr size_t kGroups = 1000;
+  // `frequent` groups have two rows, so these are left. A partition may move one group less than it has if `too_many`.
+  const auto check = [&](size_t frequent, bool too_many, bool memory, bool moves) {
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
-    RadixGroupState radix(&resource, &resource, budget, plan, 1, 1, kChunkRows, 64 << 10);
-    std::vector<std::string> names;
-    const auto column = [&](char name) {
-      return MakeStrings(budget, kGroups + frequent, 4, [&, name](size_t row) -> StringValue { return names.emplace_back(name + Padded(row % kGroups, 40)); });
-    };
-    names.reserve(3 * (kGroups + frequent));
-    const std::array columns{column('a'), column('b'), column('c')};
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    std::vector<std::string> names[3];
+    for (size_t c = 0; c < 3; ++c)
+      for (size_t row = 0; row < kGroups + frequent; ++row) names[c].push_back(Padded(3 * (row % kGroups) + c, 40));
+    const auto column = [&](size_t c) { return MakeStrings(budget, names[c].size(), 4, [&, c](size_t row) -> StringValue { return names[c][row]; }); };
+    const std::array columns{column(0), column(1), column(2)};
     CHECK(radix.ScatterBatch(0, scratch, columns, 0, kGroups + frequent, {}, 4 * kGroups).empty());
     radix.FinishWorkerFlush(0);
-    while (!radix.DrainPartitionFinal(0)) {}
-    auto& state = *radix.targets()[0].state;
-    while (!state.KeepTopK({.column = 3, .rows = 10, .descending = true, .nulls_first = false, .keep_ties = true})) {}
-    CHECK(state.size() == frequent && state.strings.size() == 3 * kGroups);
-    const auto rows = [&] { return plans::ShowRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, state, 0, state.size())})); };
-    const auto before = rows();
-    const auto* place = state.KeyText(0, state.Key(0)[0]).data();
-    std::pmr::vector<std::byte> others(&resource);
-    if (!memory) others.resize(budget->state()->Available());
-    state.ShrinkToFit(most_groups);
-    std::pmr::vector<std::byte>(&resource).swap(others);
-    CHECK((state.KeyText(0, state.Key(0)[0]).data() == place) == (expected == Texts::Stay));
-    CHECK(state.strings.size() == 3 * (expected == Texts::Stay ? kGroups : frequent));
-    CHECK(rows() == before);
+    size_t left = 0;
+    for (size_t p = 0; p < kPartitions; ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      auto& state = *radix.targets()[p].state;
+      const auto groups = state.size();
+      while (!state.KeepTopK({.column = 3, .rows = 10, .descending = true, .nulls_first = false, .keep_ties = true})) {}
+      left += state.size();
+      CHECK(state.strings.size() == 3 * groups);
+      const auto rows = [&] { return plans::ShowRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, state, 0, state.size())})); };
+      const auto before = rows();
+      const auto* place = state.KeyText(0, state.Key(0)[0]).data();
+      std::pmr::vector<std::byte> others(&resource);
+      if (!memory) others.resize(budget->state()->Available());
+      state.ShrinkToFit(state.size() - too_many);
+      std::pmr::vector<std::byte>(&resource).swap(others);
+      CHECK((state.KeyText(0, state.Key(0)[0]).data() != place) == moves);
+      CHECK(state.strings.size() == 3 * (moves ? state.size() : groups));
+      CHECK(rows() == before);
+    }
+    CHECK(left == frequent);
   };
-  check(100, 100, true, Texts::Move);
-  check(100, 99, true, Texts::Stay);    // It would take too long.
-  check(100, 100, false, Texts::Stay);  // There is no memory for a copy.
-  check(1000, 1000, true, Texts::Stay);  // No group was dropped.
+  check(100, false, true, true);
+  check(100, true, true, false);       // It would take too long.
+  check(100, false, false, false);     // There is no memory for a copy.
+  check(kGroups, false, true, false);  // No group was dropped.
 }
 }  // namespace
 
