@@ -822,6 +822,56 @@ def with_parameters(random, program):
     return "\n".join([*given, *([""] if given else []), *lines])
 
 
+# What can stand in a function: the value of a column, the delay of an input, and the key of a group that is made from a time. The table gets its time
+# from the last two. Then the names in it that the function can get as values. A value that looks into a table or along rows stays.
+CALCULATED = re.compile(r"^(?P<column>  (?:hindsight )?\w+ = |  known )(?P<value>.+)$|(?P<key>(?: by |, )\w+ = )(?P<of_time>(?:floor|date)\((?:[^()]|\([^()]*\))*\))(?=,| where |$)")
+NAME = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\w.]*(?: (?:ns|us|ms|s|min|h|days?|weeks?|months?|quarters?|years?)\b)?|(?<![\w.])[A-Za-z_]\w*(?:\.\w+)?(?![\w(\[])')
+NO_NAMES = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "same", "true", "false", "missing", "present"}
+NO_VALUE = re.compile(r"\b(of|as|from|after|before|through|where|within|known|this|rows?|down|at)\b|\[")
+
+
+def with_functions(random, program, share=0.3):
+    """The same program with some calculations in functions. Whatever is a name there is a parameter, or stays if it is a value of the whole program."""
+    lines, functions = [], 0
+    of_program = set(re.findall(r"^(?:let|parameter) (\w+)", program, re.MULTILINE))
+    above = 0  # Where the declaration that is being read begins.
+
+    def in_function(found):
+        nonlocal functions, above
+        before, value = (found["column"], found["value"]) if found["column"] else (found["key"], found["of_time"])
+        if NO_VALUE.search(re.sub(r'"[^"]*"', "", value)) or random.random() > share:
+            return found[0]
+        given = {}
+
+        def one(match):
+            name = match[0]
+            if not (name[0].isalpha() or name[0] == "_") or name in NO_NAMES or name in of_program and random.random() < 0.7:
+                return name
+            row, dot, column = name.partition(".")
+            if dot and random.random() < 0.4:  # The row itself.
+                return f"{given.setdefault(row, f'its_{len(given)}')}.{column}"
+            return given.setdefault(name, f"its_{len(given)}")
+
+        body = NAME.sub(one, value)
+        if not given:
+            return found[0]
+        functions += 1
+        name, parameters = f"part_{functions}", ", ".join(given.values())
+        made = [f"function {name}({parameters}) = {body}"]
+        if random.random() < 0.3:  # One that uses the other.
+            made.append(f"function outer_{functions}({parameters}) = {name}({parameters})")
+            name = f"outer_{functions}"
+        lines[above:above] = made
+        above += len(made)
+        return f"{before}{name}({', '.join(given)})"
+
+    for line in program.split("\n"):
+        if line and not line.startswith(" "):
+            above = len(lines)
+        lines.append(CALCULATED.sub(in_function, line))
+    return "\n".join(lines)
+
+
 def with_other_letters(random, program):
     """The same program with the names of some time zones in other letters. Their case does not matter."""
     return re.sub(r'"[A-Z]\w+/\w+"', lambda zone: random.choice([zone[0], zone[0].lower(), zone[0].upper()]), program)
@@ -930,6 +980,7 @@ def write_file(sqltest, path, seed, count, counts):
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
     programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
+    programs = [with_functions(random, program) if random.random() < 0.3 else program for program in programs]
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()

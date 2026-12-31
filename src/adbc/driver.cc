@@ -1069,7 +1069,8 @@ void CheckSancho(StatementState& st) {
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
   }};
   const detail::PlanWorkScope scope(work);
-  (void)sancho::Read(program, {}, work);
+  sancho::ProgramText text(program);
+  (void)sancho::Read(text, {}, work);
 }
 
 // Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,

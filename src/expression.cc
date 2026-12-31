@@ -1019,9 +1019,7 @@ bool CanOverflow(const BoundExpr& e);
 uint64_t SaturatingNodes(const BoundExpr& e);
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
-  if (!e.type.integer_bits()) return false;
-  const auto [least, most] = IntegerBounds(e);
-  return least >= -(Int128{1} << 16) && most <= Int128{1} << 16;
+  return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
 }
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
@@ -2494,6 +2492,10 @@ std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const Boun
   return copy;
 }
 
+Int128 LargestInteger(const BoundExpr& e) {
+  const auto [least, most] = IntegerBounds(e);
+  return std::max(-least, most);
+}
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||

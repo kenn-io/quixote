@@ -300,6 +300,31 @@ orders publication even when probes complete out of order. A context waiting
 for its ordinal or for output capacity keeps its pending range and yields
 without starting another input read. Both children, the index and all probe
 contexts share the query's admission and budget.
+
+Conditions such as `b.t <= p.t AND b.t > p.t - 5` give each left row a range of one
+value of the right rows (`RangeTerms`). A join first tests all rows with the same key.
+Once it has tested as many as it keeps, or 16 times as many if the keys have few rows, it
+takes memory for an order (`RangeSearch`). A key gets one when that costs less than the
+tests of its rows so far: one thread puts its rows in the order of the value, and from
+then on a binary search finds the range. So keys with few rows, or few that ask for them,
+cost nothing, and no estimate is needed. The others go on testing rows while one thread
+sorts, and turn to the order in the middle of a row. A key with more than 65,536 rows is
+the exception. Its tests would be a waste, so the contexts that need it wait. If a range
+begins in one column and ends in another, the order is that of the begins, and the
+latest end so far, which never falls, tells where the search can start.
+
+Whether a query fails must not depend on when a key gets its order. An error in one
+condition does not count for a pair that another one drops, so the search can leave out
+such pairs. Where a bound cannot be computed, all rows are tested as before. In two cases
+a join does not search at all: if it could use one half of a `BETWEEN` and the other half
+can fail, since a `BETWEEN` fails also if one half is false, and if a semi or anti join
+has another condition that can fail, since it leaves a row at its first match.
+
+The order and the bounds of the left rows are spare memory. The order takes at most a
+quarter of what is free, and when the query runs out, `GiveBack` frees both at once, also
+while a left row is in the middle of its range. That row then goes through all rows of
+its key and leaves out what it had. Joins on disk do not search.
+
 A join on disk finishes one partition after the other, so its rows come out in
 another order. A plan can ask for the order of the left rows
 (`JoinPlan::keeps_order`). If the next stage looks at the order too, each left row
@@ -379,6 +404,23 @@ after cleanup, and the EOF wake also runs unlocked. Sort comparisons check
 cancellation every 4096 comparisons, and each invocation checks cancellation
 before doing more work. Parallel and external sorting require separate workload evidence. No sort
 performance target is claimed here.
+
+With a spill directory, a sort stays in memory as long as its rows fit. It knows
+what it takes to order them: 32 bytes for each. While it uses less than a third of
+Q, there is nothing to decide. After that it takes more rows only if that and a
+reserve are free. The reserve is 16 MiB for each context, or Q/16, or twice the
+most that the stages below have taken so far, whichever is largest. It takes the
+memory for its index while the rows come in, so that a scan does not count on it.
+What is missing then, several sorts of a query add up (`BudgetState::sorts_need`).
+Once any stage of the query has written to disk, a third of Q is the limit again.
+
+A stage above can need the memory while the sort still has all its rows, and it
+does not ask before: a list that is full asks for twice its size at once. So
+before each batch of output the sort looks whether twice what the query has taken
+since the first one is still free. If not, it writes the rows that are left as one
+run and reads that. A sort that never had more than a third of Q does not do that.
+A run takes the memory to order it in one step, and if there is not enough, a part
+of the rows goes first.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
 rotation. Sources and functions of the application can wait without end, so they run

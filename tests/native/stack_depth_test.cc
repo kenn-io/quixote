@@ -476,6 +476,11 @@ void SanchoTest() {
   const std::string input = "input t\n  series s : text\n  time ts : instant\n  x : float\n\n";
   const auto row = [&](const std::string& value) { return input + "table r: each row of t\n  y = " + value + "\n"; };
   const auto last = [&](const std::string& value) { return row("last(" + value + ").x"); };
+  // f0 has the body `first`, and each other function uses the one before it.
+  const auto functions = [&](size_t n, const std::string& first, const std::string& more) {
+    return Join(n, "", [&](size_t i) { return "function f" + std::to_string(i) + "(a) = " + (i ? "f" + std::to_string(i - 1) + "(a)" + more : first) + "\n"; }) +
+           row("f" + std::to_string(n - 1) + "(x)");
+  };
   RunForms("sancho", {
       {"sum", [&](size_t n) { return row("x" + Repeat(" + x", n)); }, 150},
       {"sum of whole numbers", [&](size_t n) { return row("x" + Repeat(" * 1", n)); }, 150},
@@ -493,6 +498,8 @@ void SanchoTest() {
       {"conditions in brackets", [&](size_t n) { return row(Repeat("(x > 0) == (", n) + "x > 1" + Repeat(")", n)); }, 40},
       {"negations", [&](size_t n) { return row(Repeat("not ", n) + "x > 1"); }, 60},
       {"choices", [&](size_t n) { return row(Repeat("1 if x > 2 else ", n) + "2"); }, 40},
+      {"functions that build on one another", [&](size_t n) { return functions(n, "a + 1", " + 1"); }, 60},
+      {"functions that pass on a value", [&](size_t n) { return functions(n, "a + 1", ""); }, 5000},
       {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
@@ -516,6 +523,8 @@ void SanchoTest() {
   refused("rows of rows in brackets", [&](size_t n) { return last(Repeat("t of (", n) + "s" + Repeat(")", n) + " through ts"); });
   refused("columns of columns", [&](size_t n) { return row("x" + Repeat(".x", n)); });
   refused("aggregates of aggregates", [&](size_t n) { return input + "table r: each group of t by s\n  y = " + Repeat("max(", n) + "x" + Repeat(")", n) + "\n"; });
+  // The message says for each function where it is used.
+  refused("a mistake below many functions", [&](size_t n) { return functions(n, "a + \"b\"", ""); });
   refused("sum of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + x", n)); });
   refused("power of powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ ", n) + "nope"); });
   refused("power of negative powers and an unknown name", [&](size_t n) { return row(Repeat("x ^ -", n) + "nope"); });

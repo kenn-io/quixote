@@ -97,7 +97,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
           cmake --build build/tsan --target sqltest query_test sort_test window_frame_test window_join_test topk_cutoff_test \
-            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test \
+            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test join_range_test \
             arrow_dictionary_keys_test
           # The limits of the tests are for a build that is many times faster.
           sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
@@ -107,7 +107,7 @@ jobs:
         if: always() && steps.tsan.outcome == 'success'
         run: |
           ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
-            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|arrow_dictionary_keys)$'
+            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|arrow_dictionary_keys)$'
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'

@@ -1241,17 +1241,6 @@ size_t GroupState::StoredTexts() const {
   return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
 }
 
-namespace {
-// How a vector grows until `need` entries have room: its last size, and the one before, which stands beside it while the
-// entries move. Most libraries double a full one, and Microsoft's adds half. This is enough for both.
-struct VectorGrowth { size_t last, before; };
-VectorGrowth GrowVector(size_t capacity, size_t need) {
-  if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
-  if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
-  return {2 * need, need};
-}
-}  // namespace
-
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
   size_t bytes = 0;
@@ -1273,22 +1262,14 @@ std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
 }
 
-GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
-  Growth growth;
-  const auto groups = size() + rows;
-  const auto add = [&](const auto& array, size_t per_group, bool in_steps) {
-    const auto need = array.size() + rows * per_group;
-    if (need <= array.capacity()) return;
-    const auto [last, before] = in_steps ? VectorGrowth{std::max(groups, size() + size() / 8) * per_group, array.capacity()} : GrowVector(array.capacity(), need);
-    growth.more += (last - array.capacity()) * sizeof(array[0]);
-    growth.moved = std::max(growth.moved, before * sizeof(array[0]));
-  };
-  add(keys_, key_count_, tight);
-  add(valid_, key_count_, tight);
-  add(accumulators_, aggregate_count_, tight);
-  add(decimal_sums_, decimal_count_, tight);
-  add(aggregate_storage.numbers, StoredNumbers(), false);
-  add(aggregate_storage.strings, StoredTexts(), false);
+ArrayGrowth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
+  ArrayGrowth growth;
+  growth.Add(keys_, rows * key_count_, tight);
+  growth.Add(valid_, rows * key_count_, tight);
+  growth.Add(accumulators_, rows * aggregate_count_, tight);
+  growth.Add(decimal_sums_, rows * decimal_count_, tight);
+  growth.Add(aggregate_storage.numbers, rows * StoredNumbers(), false);
+  growth.Add(aggregate_storage.strings, rows * StoredTexts(), false);
   if (const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); }))
     growth.more += strings.GrowthBytes(rows * texts);
   return growth;
@@ -2412,6 +2393,37 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     h = RadixStepHash(h, lane);
   }
   return MixRadixHash64(h);
+}
+
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop) {
+  uint64_t sum = 0, most = 0;
+  for (const auto* state : states) sum += state->size(), most = std::max<uint64_t>(most, state->size());
+  // There is room for twice as many keys as should come.
+  const auto wanted = std::min<uint64_t>(1 << 18, room / (2 * sizeof(uint64_t)));
+  if (wanted < 1024) return sum;
+  std::pmr::vector<uint64_t> sample(resource);
+  try {
+    sample.reserve(std::min(sum, 2 * wanted));
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return sum;
+  }
+  const int shift = std::bit_width(sum / wanted);  // One key in so many powers of two.
+  for (const auto* state : states) {
+    for (size_t id = 0; id < state->size(); ++id) {
+      if (id % 65536 == 0 && stop()) return sum;
+      const auto hash = state->RadixKeyHash(id);  // The same in each state, also for texts and wide decimals.
+      if (shift && hash >> (64 - shift)) continue;
+      if (sample.size() == sample.capacity()) return sum;
+      sample.push_back(hash);
+    }
+  }
+  std::ranges::sort(sample);
+  const auto found = static_cast<double>(std::ranges::unique(sample).begin() - sample.begin());
+  // The error is that of a random count, and four times as much is as good as never exceeded.
+  const auto high = shift ? (found + 4 * std::sqrt(found) + 16) * std::exp2(shift) : found;
+  return std::clamp(static_cast<uint64_t>(high), most, sum);
 }
 
 void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack& temp,

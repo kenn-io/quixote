@@ -560,6 +560,8 @@ struct BoundPlan {
   enum class Distinct { None, Rows };
   Distinct distinct = Distinct::None;
   std::vector<std::shared_ptr<const BoundExpr>> keys;
+  // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
+  bool many_groups = false;
   TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
@@ -625,6 +627,8 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 // 2 GiB, see CanMakeLongText. Who computes an expression for fewer rows than the query says need not know: then an error
 // can only stay away.
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
+// The largest value, without its sign, that an integer expression can have by its types and literals.
+Int128 LargestInteger(const BoundExpr&);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }

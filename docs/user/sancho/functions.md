@@ -7,7 +7,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T13:30:00Z" }
 
 # Functions of Sancho
 
-**Experimental.** These are all functions that run today. The [reference](reference.md) has the rest of the language.
+**Experimental.** These are all functions that run today. The [reference](reference.md) has the rest of the language, and says how to
+[write your own](reference.md#functions-of-your-own).
 
 **Missing values.** If an argument is missing, so is the result. The exceptions are the functions over many rows, which skip what is missing, and
 `least` and `greatest`. A `?` in the tables below says that a result can be missing although all arguments are there.
@@ -30,7 +31,8 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
 
 - **`where` inside** chooses among the rows: `sum(size where side == "buy")`, `count(where side == "buy")`.
 - `x` can be calculated: `max(price * size)`. In a table of groups it cannot use a line above in the same table.
-- Results can be combined: `range = max(price) - min(price)`, and `vwap = sum(price * size) / sum(size)` is a weighted mean.
+- Results can be combined: `range = max(price) - min(price)`, and `vwap = sum(price * size) / sum(size)` is a weighted mean. To use it in several places, make it
+  [a function](reference.md#functions-of-your-own).
 - `min`, `max`, `first` and `last` work for every type. `false` is less than `true`, texts are compared by their characters, and
   `NaN` is the largest number.
 - For a group, `min(x)`, `max(x)`, `mean(x)`, `first(x)` and `last(x)` have a `?` only if `x` has one, or if there is a `where`. In

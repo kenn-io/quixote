@@ -1,0 +1,24 @@
+function vwap(p, s) = sum(p * s) / sum(s)
+function change(x, n) = x - prior(x, n)
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table fills: each row of trades
+  let earlier = trades of sym from ts - 5 min before ts
+  keep price, size
+  fair = vwap(earlier.price, earlier.size)
+  step = change(price, 1)
+
+table result: each group of fills by sym
+  fair = vwap(price, size)
+  largest_step = max(step)

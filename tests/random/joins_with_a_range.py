@@ -4,8 +4,9 @@
 
     uv run --no-sync --with numpy python tests/random/joins_with_a_range.py --seed 7 --seconds 60
 
-The range is one of whole numbers, timestamps, dates, DOUBLE with NaN and -0.0, or DECIMAL. Both of its bounds are columns of one table and what lies between
-them is one of the other, on either side, or it is open at one end. There can be NULLs in all of them, in the key, too. A further condition can stand
+The range is one of whole numbers, with and without a sign, timestamps, dates, DOUBLE with NaN and -0.0, or DECIMAL. Both of its bounds are columns of one table and what lies between
+them is one of the other, on either side, or it is open at one end. There can be NULLs in all of them, in the key, too, and the smallest and the largest
+number of the type, in single rows and in runs: an engine that lets a number stand for "no value" finds one that is a value. A further condition can stand
 beside it, and one that multiplies whole numbers fails for a few pairs: it has to, if such a pair is in the range, and it may not, if the range drops it.
 The tables are ordered by time, by key and time, in pieces or not at all, and one key can have half of the rows. All kinds of joins.
 
@@ -23,7 +24,9 @@ from trial import Trial, Turn, write_parquet
 
 START = 1_767_600_000 * 10**6  # Microseconds: January 5, 2026.
 MOST_PAIRS = 8_000_000
-KINDS = ["whole number", "whole number", "timestamp", "timestamp", "date", "double", "decimal"]
+KINDS = ["whole number", "whole number", "unsigned", "timestamp", "timestamp", "date", "double", "decimal"]
+# The smallest and the largest number. For DOUBLE, a NaN takes the place of the largest one in `values`. A decimal of this size needs more than 64 bits.
+ENDS = {"whole number": [-2**63, 2**63 - 1], "unsigned": [0, 2**64 - 1], "date": [-2**31, 2**31 - 1], "double": [-np.inf], "decimal": [-2**63, 2**63 - 1]}
 COMPARE = {"<": np.less, "<=": np.less_equal, ">": np.greater, ">=": np.greater_equal, "=": np.equal}
 TURNED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "="}
 Comparison = tuple[str, str, str]
@@ -45,6 +48,8 @@ def typed(values: np.ndarray, kind: str, null: np.ndarray | None) -> pa.Array:
         return pa.array(values + START, pa.timestamp("us"), mask=null)
     if kind == "date":
         return pa.array(values.astype(np.int32), pa.date32(), mask=null)
+    if kind == "unsigned":
+        return pa.array(values, pa.uint64(), mask=null)
     if kind == "double":
         return pa.array(values, pa.float64(), mask=null, from_pandas=False)
     column = pa.array(values, pa.int64(), mask=null)
@@ -71,12 +76,34 @@ def make_side(turn: Turn, n: int, keys: int, span: int, kind: str) -> Side:
         for values in times.values():
             values[numbers.random(n) < 0.02] = np.nan
             values[values == 0] = pick([0.0, -0.0])
+    if kind == "unsigned":
+        times = {name: np.maximum(values, 0).astype(np.uint64) for name, values in times.items()}
+
+    def run() -> np.ndarray:
+        """Some rows that stand together."""
+        begin, end = np.sort(numbers.integers(0, n + 1, 2))
+        return (np.arange(n) >= begin) & (np.arange(n) < end)
+
+    without_end = None
+    if kind in ENDS and turn.chance(0.3):  # Periods that begin with the smallest number and have no end, beside others whose ends rise.
+        without_end = run()
+        times["high"] = times["at"].copy()
+        if kind != "unsigned":
+            times["low"] = times["at"] - 5
+        times["low"][without_end] = ENDS[kind][0]
+        times["at"][numbers.random(n) < pick([0.1, 0.5])] = ENDS[kind][0]
+    elif kind in ENDS and turn.chance(0.3):
+        for values in times.values():
+            for rows in (numbers.random(n) < pick([0, 0.02, 0.3]), run() & turn.chance(0.5)):
+                values[rows] = pick(ENDS[kind])
     v = numbers.integers(-50, 50, n)
     large = np.where(numbers.random(n) < 0.01, 2**62, v) if turn.chance(0.1) else v
     columns = {"id": pa.array(np.arange(n)), "v": pa.array(v), "large": pa.array(large), "name": pa.array([f"key {k % 3}" for k in key], pa.string())}
     values, there = {"v": v, "large": large, "name": key % 3}, {}
     for name, column in {"k": key, **times}.items():
-        null = numbers.random(n) < 0.05 if turn.chance(0.3) else None
+        null = None if not turn.chance(0.3) else numbers.random(n) < 0.05 if turn.chance(0.5) else run()
+        if name == "high" and without_end is not None:
+            null = without_end
         columns[name] = pa.array(column, mask=null) if name == "k" else typed(column, kind, null)
         there[name] = np.ones(n, bool) if null is None else ~null
         values[name] = np.where(np.isnan(column), np.inf, column) if column.dtype == np.float64 else column
@@ -216,6 +243,11 @@ def try_all_forms(trial: Trial, turn: Turn) -> None:
     m, n = (turn.pick([0, 1, 7, 60, 400, 3000]) for _ in "tu")
     m = min(m, MOST_PAIRS // max(n, 1))
     keys, span, kind = turn.pick([1, 2, 10, 300, 3000]), turn.pick([5, 200, 10_000, 10**6]), turn.pick(KINDS)
+    if turn.chance(0.25):  # A small table stays in memory, and many threads ask each of its short keys again and again.
+        m, n = turn.pick([3000, 16_000]), turn.pick([100, 500])
+        keys = n // turn.pick([3, 10, 20])
+        if turn.chance(0.3):
+            m, n = n, m
     t, u = make_side(turn, m, keys, span, kind), make_side(turn, n, keys, span, kind)
     for _ in range(6):
         comparisons, on = make_comparisons(turn), turn.pick([["k"], ["k"], ["k"], ["k", "name"], []])

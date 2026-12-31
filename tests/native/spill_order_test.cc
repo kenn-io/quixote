@@ -121,10 +121,35 @@ void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& lim
     }
   CHECK(std::filesystem::remove(path));
 }
+
+// A semi or anti join asks only whether a key is on the other side. So it goes through the rows of a key once, and not again for each
+// row that asks, also if both sides come from disk. A step passes thousands of pairs, so the number of steps shows it. With another
+// condition a join has to look at all pairs, but it computes nothing for those rows that have a partner already.
+void AKeyIsMarkedOnce() {
+  const auto path = MakeTestDirectory("quixote-marks");
+  constexpr uint64_t rows = 12000;
+  for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti})
+    for (const uint64_t keys : {2, 5})
+      for (const bool filter : {false, true}) {
+        auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+        Session session(runtime, 1 << 20);
+        // One key of each side has no partner. The condition is true for all pairs.
+        const auto side = [&](int first, const std::string& columns) {
+          return session.Sql("SELECT " + std::to_string(first) + " + i % " + std::to_string(keys) + " AS k, " + columns + " FROM range(" + std::to_string(rows) + ") AS r(i)");
+        };
+        auto stream = side(0, "0 AS x, i AS a").Join(side(1, "1 AS y, i AS b"), {"k"}, {"k"}, type, filter ? std::optional(Col("x").Less(Col("y"))) : std::nullopt).Stream();
+        const uint64_t got = order->TakeAll(stream), steps = order->steps();
+        const bool semi = type == JoinType::LeftSemi || type == JoinType::RightSemi;
+        if (got != rows / keys * (semi ? keys - 1 : 1) || steps > (filter ? 20000 : 3000) || !runtime->stats().total_spilled_bytes)
+          throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", " + std::to_string(keys) + " keys" + (filter ? " and a condition: " : ": ") + std::to_string(got) + " rows, " + std::to_string(steps) + " steps");
+      }
+  CHECK(std::filesystem::remove(path));
+}
 }  // namespace
 
 int main() {
   try {
+    AKeyIsMarkedOnce();
     CountsNeedRoomToo();
     ArraysLeaveRoomForTheirGroups();
     ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});

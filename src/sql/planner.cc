@@ -2537,6 +2537,26 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
   }
 }
 
+// The most values that a column can have, and the rows of the input. No number if nobody knows.
+std::pair<std::optional<double>, double> MostValues(const Relation& rel, const std::string& name) {
+  const auto& fields = rel.query.schema().fields;
+  const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
+  const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
+  return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows};
+}
+
+// Whether the only key, a column of whole numbers, has very many values. Nothing if nobody knows. With fewer, one set of the
+// different (key, value) pairs is faster than to group by both first, and takes a fraction of the memory.
+std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group) {
+  if (group.keys.size() != 1) return {};
+  const auto& key = group.keys.front();
+  const auto* column = GroupKeyColumn(rel, *key.ast);
+  if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return {};
+  constexpr double kFewKeys = 1.0 / 256;  // For each row. To group by both was faster with 1 / 100, also for sorted rows.
+  const auto [keys, rows] = MostValues(rel, column->physical);
+  return keys ? std::optional(*keys > rows * kFewKeys) : std::nullopt;
+}
+
 // DistinctState can skip adjacent equal (key, value) pairs for these
 // integer columns. Text tuples are cheaper to deduplicate separately.
 // So are pairs with very many keys: each thread has a part of nearly every group then, and to put these together takes
@@ -2549,24 +2569,11 @@ bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) 
   const auto& fields = rel.query.schema().fields;
   const auto value = std::ranges::find(fields, count->left->name, &Field::name);
   if (value == fields.end() || value->type != Type::Int64) return false;
-  // The most values that a column can have, and the rows of the input. No number if nobody knows.
-  const auto count_values = [&](const std::string& name) {
-    const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
-    const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
-    return std::pair(column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows);
-  };
-  if (!group.keys.empty()) {
-    const auto& key = group.keys.front();
-    const auto* column = GroupKeyColumn(rel, *key.ast);
-    if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return false;
-    constexpr double kFewKeys = 1.0 / 256;  // For each row. The step of its own was faster with 1 / 100, also for sorted rows.
-    const auto [keys, rows] = count_values(column->physical);
-    return keys && *keys <= rows * kFewKeys;
-  }
+  if (!group.keys.empty()) return HasManyGroups(rel, group) == false;
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto [values, rows] = count_values(value->name);
+  const auto [values, rows] = MostValues(rel, value->name);
   return !values || *values >= rows;
 }
 
@@ -3768,7 +3775,11 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
         gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
       }
-      rel.query = GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
+      // Statistics can be wrong, and then two steps take more memory than one. So the query has to be able to write to disk.
+      const bool many = has_distinct_agg && gb_aggs.size() > 1 && detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(st.session))->spill &&
+          HasManyGroups(rel, genv).value_or(false);
+      rel.query = many ? detail::QueryAccess::GroupByMany(rel.query, std::move(gb_keys), std::move(gb_aggs))
+                       : GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,
     // while `rel.columns` now reflects the post-aggregate relation!

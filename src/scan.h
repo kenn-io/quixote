@@ -258,7 +258,8 @@ class ScanPlan {
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
   virtual size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/, size_t /*most*/) const { return 0; }
-  // Total row count from metadata when known without reading data.
+  // Total row count from metadata when known without reading data. It is exact, or an error follows if there are more rows:
+  // that a sum fits is proven with it, see distinct_steps.cc. What an application says of its table is no such number.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
   // The most that one context holds of its input while it reads these columns,
   // other than the text it decodes. Nothing if the scan cannot tell.
