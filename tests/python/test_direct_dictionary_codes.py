@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Direct canonical dictionary-code grouping on in-memory Arrow tables and pandas frames."""
+"""Direct canonical dictionary-code grouping on in-memory Arrow tables."""
 import pyarrow as pa
 import pytest
 import quixote as qe
@@ -113,20 +113,36 @@ def test_multi_dictionary_and_oversized_dictionary_tables():
     assert runtime.stats()["working_live_bytes"] == 0
 
 
-def test_pandas_categorical_dataframe():
-    pd = pytest.importorskip("pandas")
-    n_cats = 70_000
-    cats = [f"cat_{i}" for i in range(n_cats)]
-    codes = [(i * 37) % n_cats for i in range(140_000)]
-    df = pd.DataFrame({
-        "k": pd.Categorical.from_codes(codes, categories=cats),
-        "v": [1] * len(codes),
-    })
+@pytest.mark.parametrize(
+    ("index_type", "n_cats", "n_rows", "expect_canon"),
+    [
+        (pa.int8(), 100, 1_000, False),
+        (pa.int16(), 1_000, 4_000, False),
+        (pa.int32(), 70_000, 140_000, True),
+    ],
+)
+def test_shared_dictionary_index_widths(index_type, n_cats, n_rows, expect_canon):
+    dict_vals = pa.array([f"cat_{i}" for i in range(n_cats)], type=pa.string())
+    chunks_k = []
+    chunks_v = []
+    expected = {}
+    half = n_rows // 2
+    for chunk_idx in range(2):
+        base = chunk_idx * half
+        codes = [None if (base + r) % 29 == 0 else ((base + r) * 37) % n_cats for r in range(half)]
+        vals = [1 + ((base + r) % 3) for r in range(half)]
+        chunks_k.append(pa.DictionaryArray.from_arrays(pa.array(codes, type=index_type), dict_vals))
+        chunks_v.append(pa.array(vals, type=pa.int64()))
+        for code, v in zip(codes, vals):
+            key = None if code is None else f"cat_{code}"
+            prev = expected.get(key)
+            expected[key] = (1, v) if prev is None else (prev[0] + 1, prev[1] + v)
+
+    table = pa.table({"k": pa.chunked_array(chunks_k), "v": pa.chunked_array(chunks_v)})
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
-        res = session.sql("SELECT k, COUNT(*) AS n, SUM(v) AS s FROM df GROUP BY k", tables={"df": df}).collect(profile=True)
-        assert _has_phase(res, "GroupBy.DictCanon")
-        out = res.to_arrow()
-        assert out.num_rows == n_cats
-        assert sum(out.column("n").to_pylist()) == len(codes)
-        assert sum(out.column("s").to_pylist()) == len(codes)
+        res = session.sql(
+            "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY k", tables={"t": table}
+        ).collect(profile=True)
+        assert _has_phase(res, "GroupBy.DictCanon") is expect_canon
+        assert _rows_dict(res.to_arrow()) == expected
     assert runtime.stats()["working_live_bytes"] == 0
