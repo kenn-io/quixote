@@ -474,7 +474,8 @@ class Query:
                     end: int | _timedelta | tuple[int, str] | None, on: str | None = None,
                     by: str | Sequence[str] | None = None, closed: Literal["both", "left", "right", "none"] = "both",
                     left_on: str | None = None, right_on: str | None = None,
-                    left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None) -> Query: ...
+                    left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None,
+                    valid_at_start: bool | int | _timedelta | tuple[int, str] = False) -> Query: ...
     def fill_gaps(self, on: str, by: str | Sequence[str] | None = None, *, every: int | _timedelta | tuple[int, str],
                   carry: str | Sequence[str] | None = None, zero: str | Sequence[str] | None = None,
                   within: int | _timedelta | tuple[int, str] | None = None) -> Query: ...

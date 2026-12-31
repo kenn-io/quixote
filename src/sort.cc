@@ -2996,6 +2996,8 @@ class ParallelTopKState {
         active_workers_(workers),
         memory_{*budget_, input_->channel.get()},
         locals_(resource_.get()),
+        idle_(resource_.get()),
+        held_(workers, nullptr, resource_.get()),
         merge_src_bids_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
@@ -3003,6 +3005,8 @@ class ParallelTopKState {
     locals_.reserve(workers);
     for (size_t i = 0; i < workers; ++i)
       locals_.emplace_back(std::make_shared<BudgetResource>(budget_), memory_);
+    idle_.reserve(workers);
+    for (size_t i = workers; i-- > 0;) idle_.push_back(&locals_[i]);
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
@@ -3014,8 +3018,8 @@ class ParallelTopKState {
 
     auto phase = phase_.load(std::memory_order_acquire);
     if (phase == Phase::Accumulate) {
-      auto& local = locals_[index];
-      if (!local.pending) {
+      auto*& local = held_[index];
+      if (!local) {
         if (index >= active_workers_.load(std::memory_order_acquire)) {
           return InvokeResult::Waiting;
         }
@@ -3060,6 +3064,8 @@ class ParallelTopKState {
               }
               if (batch && batch->num_rows()) {
                 ++in_flight_;
+                local = idle_.back();
+                idle_.pop_back();
               } else if (eof) {
                 input_eof_ = true;
                 if (in_flight_ == 0) {
@@ -3077,10 +3083,10 @@ class ParallelTopKState {
           if (index != 0) return InvokeResult::Waiting;
         } else if (batch) {
           if (batch->num_rows() == 0) return InvokeResult::Ready;
-          local.pending.emplace(std::move(*batch));
-          local.pending_ordinal = batch_ordinal;
-          local.next_row = 0;
-          local.pending_batch_id = UINT32_MAX;
+          local->pending.emplace(std::move(*batch));
+          local->pending_ordinal = batch_ordinal;
+          local->next_row = 0;
+          local->pending_batch_id = UINT32_MAX;
         } else {
           return InvokeResult::Waiting;
         }
@@ -3098,7 +3104,7 @@ class ParallelTopKState {
         } guard{*this};
         {
           ProfileScope scope(output_->op);
-          completed = local.Step(*plan_, budget_, limit_, input_->channel->cutoff.get());
+          completed = local->Step(*plan_, budget_, limit_, input_->channel->cutoff.get());
         }
         if (!completed) {
           guard.active = false;
@@ -3110,6 +3116,7 @@ class ParallelTopKState {
           std::lock_guard state_lock(state_mutex_);
           guard.active = false;
           --in_flight_;
+          idle_.push_back(std::exchange(local, nullptr));
           if (pressure && !folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1)) {
             folding_ = true;
           }
@@ -3163,6 +3170,7 @@ class ParallelTopKState {
         {
           std::lock_guard state_lock(state_mutex_);
           active_workers_.store(1, std::memory_order_release);
+          idle_.assign(1, &locals_[0]);  // The only one that is not empty.
           folding_ = false;
           phase_.store(input_eof_ ? Phase::Merge : Phase::Accumulate, std::memory_order_release);
         }
@@ -3499,6 +3507,9 @@ class ParallelTopKState {
   uint64_t next_row_ordinal_ = 0;
   SortMemory memory_;
   std::pmr::vector<LocalTopKHeap> locals_;
+  // A context takes the heap that was used last, for one batch. If few rows come, because a filter leaves few, one or two
+  // heaps get them all. A heap of its own for each context would fill late or never, and only a full one bounds the scan.
+  std::pmr::vector<LocalTopKHeap*> idle_, held_;
   bool merge_started_ = false;
   size_t merge_target_ = 0, merge_idx_ = 0, merge_pos_ = 0;
   std::pmr::vector<uint32_t> merge_src_bids_;

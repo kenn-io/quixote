@@ -53,6 +53,7 @@ class Rows:
     condition: Expr | None = None
     last: int | None = None
     full: bool = False
+    valid: bool | int = False  # Whether the row that is valid where the cut begins belongs to them, too, or how many nanoseconds before that it can be.
 
 
 @dataclass(eq=False)
