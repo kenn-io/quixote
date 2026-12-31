@@ -3,6 +3,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "parquet/file.h"
+#include "pipeline.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
@@ -249,6 +250,33 @@ void NoReadersWithoutAPart(const std::string& path) {
     return InvokeResult::Finished;
   }, kLimit, {}, 1)->Wait();
 }
+// Threads read several files of a union at the same time. One page of each fits into the memory of the query, and those of
+// all threads do not. So they have to count their readers together.
+void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
+  constexpr int kFiles = 12;
+  constexpr uint64_t kPageRows = 160'000, kThreads = 4, kMemory = 6 << 20;  // A page has 1.2 MiB, twice.
+  const auto query_bytes = ReadAheadSettings().query_bytes.exchange(kMemory / kThreads);
+  // Numbers that need all of their 64 bits.
+  const auto rows = "SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kPageRows) + ") t(i)";
+  std::vector<std::string> files;
+  std::vector<Cell> positive;
+  {
+    Session writer(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20);
+    for (int i = 0; i < kFiles; ++i) {
+      files.push_back((dir / ("union" + std::to_string(i) + ".parquet")).string());
+      WriteParquet(writer.Sql(rows), files.back(), {.compression = ParquetCompression::Zstd, .row_group_rows = kPageRows, .page_rows = kPageRows});
+    }
+    positive = Values(writer.Sql("SELECT " + std::to_string(kFiles) + " * count(*) FROM (" + rows + ") t WHERE x > 0").Collect());
+  }
+  auto runtime = MakeTestRuntime({kThreads, 2, 2 * kMemory});
+  for (int i = 0; i < 20; ++i) {
+    Session session(runtime, kMemory);
+    std::optional<Query> all;
+    for (const auto& file : files) all = all ? all->UnionAll(ScanParquet(session, file)) : ScanParquet(session, file);
+    CHECK(Values(all->Filter(Col("x").Greater(Lit(int64_t{0}))).Select({CountRows().Alias("n")}).Collect()) == positive);
+  }
+  ReadAheadSettings().query_bytes = query_bytes;
+}
 }  // namespace
 
 int main() {
@@ -275,4 +303,5 @@ int main() {
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
   WindowsShareAQuarter(large, kLargeRows);
   NoReadersWithoutAPart(path);
+  FilesOfAUnionFitTogether(dir);
 }

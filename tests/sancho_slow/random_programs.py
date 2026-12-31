@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_tables, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_rows, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
 from sancho_slow.random_valid import valid_programs  # noqa: E402
@@ -1129,6 +1129,20 @@ def names_that_meet(sqltest, path, random, count):
     return {program: difference for program, difference in found.items() if difference}
 
 
+def names_of_rows(sqltest, path, random, count):
+    """The programs of random_rows.py about which the checker says something else than the rule there, with what it says."""
+    pairs = [made for _ in range(count) if (made := random_rows.a_pair(random))]
+    path.write_text(as_tests([], [text for right, lost, _ in pairs for text in (right, lost)]), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
+    asked = [(text, wrong) for right, lost, wrong in pairs for text, wrong in ((right, False), (lost, wrong))]
+    found = {text: random_rows.difference(test, wrong) for (text, wrong), test in zip(asked, tests, strict=True)}
+    accepted = sum("core" in test for test in tests[::2])
+    if accepted < len(pairs) / 2 or sum(wrong for *_, wrong in pairs) < len(pairs) / 5:
+        found["any program"] = f"{accepted} of {len(pairs)} right programs are accepted, and few others are wrong, so this tests little"
+    return {program: difference for program, difference in found.items() if difference}
+
+
 def an_answer(file, core):
     """That of the interpreter for the tables as they are now, or nothing where the engine may say something else."""
     if core is None:
@@ -1192,6 +1206,8 @@ def write_file(sqltest, path, seed, count, counts):
             if made:
                 report(names_that_meet(sqltest, path, random, 50 * count))
                 counts["programs of names that meet"] += 50 * count
+                report(names_of_rows(sqltest, path, random, 50 * count))
+                counts["programs that lose the name of the rows"] += 50 * count
                 report(not_refused(sqltest, path, [random_tables.has_to_be_refused(random, inputs, lines) for _ in range(5 * count)], file.parts))
             report(the_same(sqltest, path, pairs, file.parts))
             counts["pairs with names that meet"] += len(pairs)

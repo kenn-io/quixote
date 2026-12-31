@@ -241,7 +241,11 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   need_right.assign(nright, 0);
   for (auto k : join.left_keys) need_left[k] = 1;
   for (auto k : join.right_keys) need_right[k] = 1;
-  if (join.asof) need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+  if (join.asof) {
+    need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+    for (const auto& end : {join.asof->left_start, join.asof->left_end})
+      if (end) need_left[*end] = 1;
+  }
   if (join.filter) {
     for (const auto& pred : join.filter->predicates) {
       VisitColumnRefs(*pred, [&](size_t c) {
@@ -329,6 +333,7 @@ struct Analysis {
   Demand demand;
   std::unordered_map<Needed, Found, NeededHash> found;
   std::vector<const Input*> tables;  // read by the parts that are being analyzed
+  std::unordered_map<const BoundPlan*, ColMask> above_scans;  // See NeededAboveScans.
   size_t unions = 0;  // Below none, nothing is asked again, and nothing is kept.
 };
 
@@ -413,6 +418,7 @@ ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analy
       table.filters.insert(stages.front());
       analysis.tables.push_back(child.input.get());
     }
+    if (child.input->scan) UnionMask(analysis.above_scans[child.plan.get()], stage_kept.front());
     input_kept = ColMask(child.input->schema.fields.size(), 1);
   }
 
@@ -688,6 +694,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      for (auto* end : {&new_join->asof->left_start, &new_join->asof->left_end})
+        if (*end) *end = lmap.slots[**end];
       if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
@@ -799,6 +807,13 @@ bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
   const auto& value = *plan.values[column];
   const auto& match = *plan.values[key];
   return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
+}
+
+std::unordered_map<const BoundPlan*, ColMask> NeededAboveScans(const JoinChild& root, const std::vector<SharedProducer>& producers) {
+  Analysis analysis;
+  (void)AnalyzeChild(root, ColMask(root.plan->schema.fields.size(), 1), analysis);
+  AnalyzeProducers(producers, analysis);
+  return std::move(analysis.above_scans);
 }
 
 NarrowedStage Narrow(const BoundPlan& stage, size_t input_columns) {

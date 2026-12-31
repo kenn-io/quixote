@@ -398,7 +398,7 @@ input quotes
   time ts : instant
   bid : float
   ask : float
-  define lower = count(quotes as ask through ts where ask.bid < bid and ask.ask < ask + 100)
+  define lower = count(quotes as ask through ts where ask.bid < bid and ask.ask < ask)
 
 table result: each row of quotes
   ask = -1

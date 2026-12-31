@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Arrow data can have columns of a type that Quixote cannot read. Only a query that needs one fails, and says which.
 How SQL treats such a column everywhere is tested with Parquet files, in tests/native/parquet_unread_columns_test.cc."""
-import datetime
 
 import pytest
 
@@ -9,19 +8,20 @@ import quixote as qe
 
 pa = pytest.importorskip("pyarrow")
 
-GAP = pa.duration("s")
+# Calendar intervals, whose months have no fixed length.
+GAP = pa.month_day_nano_interval()
+DAY = pa.MonthDayNano([0, 1, 0])
 UNREAD = {
-    "duration": (pa.array([1, 2, None], GAP), "duration('s')"),
+    "interval": (pa.array([DAY, DAY, None], GAP), "interval_month_day_nano"),
     "null": (pa.nulls(3), "null"),
-    "interval": (pa.array([None, None, None], pa.month_day_nano_interval()), "interval_month_day_nano"),
     "decimal256": (pa.array([1, 2, 3], pa.decimal256(50, 0)), "decimal256(50, 0)"),
     "json": (pa.array(["1", "2", "3"], pa.json_()), "arrow.json"),
     "uuid": (pa.array([b"0" * 16] * 3, pa.uuid()), "arrow.uuid"),
-    "struct": (pa.array([{"a": 1, "b": 2}] * 3, pa.struct([("a", pa.int64()), ("b", GAP)])), "duration('s')"),
-    "list": (pa.array([[1], [], None], pa.list_(GAP)), "duration('s')"),
-    "deep": (pa.array([[{"a": [1]}], [], None], pa.list_(pa.struct([("a", pa.list_(GAP))]))), "duration('s')"),
-    "list of a fixed size": (pa.array([[1], [2], None], pa.list_(GAP, 1)), "duration('s')"),
-    "dictionary": (pa.array([datetime.timedelta(1)] * 3, GAP).dictionary_encode(), "duration('s')"),
+    "struct": (pa.array([{"a": 1, "b": DAY}] * 3, pa.struct([("a", pa.int64()), ("b", GAP)])), "interval_month_day_nano"),
+    "list": (pa.array([[DAY], [], None], pa.list_(GAP)), "interval_month_day_nano"),
+    "deep": (pa.array([[{"a": [DAY]}], [], None], pa.list_(pa.struct([("a", pa.list_(GAP))]))), "interval_month_day_nano"),
+    "list of a fixed size": (pa.array([[DAY], [DAY], None], pa.list_(GAP, 1)), "interval_month_day_nano"),
+    "dictionary": (pa.DictionaryArray.from_arrays([0, 0, 0], pa.array([DAY], GAP)), "interval_month_day_nano"),
 }
 
 
@@ -65,14 +65,14 @@ def test_only_a_query_that_needs_the_column_fails(session, name):
 
 def test_nested_types_are_named_as_a_whole(session):
     session.register("t", table(UNREAD["struct"][0]))
-    with pytest.raises(NotImplementedError, match=r"column 'x' of type struct<a: int64, b: duration\('s'\)>: the type duration\('s'\) is not supported"):
+    with pytest.raises(NotImplementedError, match=r"column 'x' of type struct<a: int64, b: interval_month_day_nano>: the type interval_month_day_nano is not supported"):
         session.sql("SELECT x.a FROM t")
 
 
 @pytest.mark.parametrize("make", [lambda t: t, lambda t: t.to_batches()[0], lambda t: t.to_reader(), lambda t: t.slice(1)],
                          ids=["table", "batch", "stream", "slice"])
 def test_every_producer_of_arrow_data(session, make):
-    session.register("t", make(table(UNREAD["duration"][0])))
+    session.register("t", make(table(UNREAD["interval"][0])))
     for _ in range(2):
         assert rows(session, "SELECT t, i FROM t WHERE i = 2") == [{"t": "b", "i": 2}]
     with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
@@ -81,7 +81,7 @@ def test_every_producer_of_arrow_data(session, make):
 
 def test_a_polars_frame(session):
     pl = pytest.importorskip("polars")
-    frame = pl.DataFrame({"i": [1, 2], "x": [datetime.timedelta(1)] * 2, "s": ["a", "b"]})
+    frame = pl.DataFrame({"i": [1, 2], "x": [None, None], "s": ["a", "b"]})
     session.register("t", frame)
     for source in ("t", "local"):
         assert rows(session, f"SELECT s FROM {source} WHERE i = 2", frame, python_tables=True) == [{"s": "b"}]
@@ -90,9 +90,9 @@ def test_a_polars_frame(session):
 
 
 def test_the_table_keeps_the_column(session):
-    session.register("t", table(UNREAD["duration"][0]), primary_key=["i"])
+    session.register("t", table(UNREAD["interval"][0]), primary_key=["i"])
     described = {row["column_name"]: row["column_type"] for row in rows(session, "DESCRIBE t")}
-    assert list(described) == ["i", "s", "x", "t", "n"] and described["x"] == "duration('s') (cannot be read)"
+    assert list(described) == ["i", "s", "x", "t", "n"] and described["x"] == "interval_month_day_nano (cannot be read)"
     session.execute("CREATE VIEW v AS SELECT i, n FROM t")
     assert rows(session, "SELECT * FROM v WHERE i = 3") == [{"i": 3, "n": 2.5}]
     # With new rows, the table would lose the column.
@@ -103,7 +103,7 @@ def test_the_table_keeps_the_column(session):
 
 
 def test_a_query_over_the_table_has_its_own_columns(session):
-    given = {"tables": {"t": table(UNREAD["duration"][0])}}
+    given = {"tables": {"t": table(UNREAD["interval"][0])}}
     session.register("part", session.sql("SELECT i, s FROM t WHERE i < 3", **given))
     assert rows(session, "SELECT * FROM part ORDER BY i") == [{"i": 1, "s": "a"}, {"i": 2, "s": "b"}]
     with pytest.raises(ValueError, match="unknown column: x"):
@@ -112,7 +112,7 @@ def test_a_query_over_the_table_has_its_own_columns(session):
 
 def test_a_sancho_program_names_the_columns_that_it_reads(session):
     program = "input t\n  i : int\n  n : float?\n\ntable result: each row of t\n  keep all\n"
-    session.register("t", table(UNREAD["duration"][0]))
+    session.register("t", table(UNREAD["interval"][0]))
     assert pa.table(session.sancho(program).collect()).to_pydict() == {"i": [1, 2, 3], "n": [1.5, None, 2.5]}
     with pytest.raises(NotImplementedError, match=r"line 4, column 3: cannot read the Arrow column 'x'"):
         session.sancho(program.replace("float?\n", "float?\n  x : int\n"))
@@ -122,14 +122,14 @@ def test_adbc_names_the_column():
     pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
     with quixote.adbc.connect() as connection, connection.cursor() as cursor:
-        with pytest.raises(Exception, match=r"cannot read the Arrow column 'x': the type duration\('s'\) is not supported"):
-            cursor.adbc_ingest("t", table(UNREAD["duration"][0]))
+        with pytest.raises(Exception, match=r"cannot read the Arrow column 'x': the type interval_month_day_nano is not supported"):
+            cursor.adbc_ingest("t", table(UNREAD["interval"][0]))
 
 
 # Here is no name to wait for, and the column must not be left out without a word.
 def test_a_query_of_the_whole_table_fails_at_once(session):
-    with pytest.raises(NotImplementedError, match=r"cannot read the Arrow column 'x': the type duration\('s'\) is not supported. Leave it out"):
-        session.from_arrow(table(UNREAD["duration"][0]))
+    with pytest.raises(NotImplementedError, match=r"cannot read the Arrow column 'x': the type interval_month_day_nano is not supported. Leave it out"):
+        session.from_arrow(table(UNREAD["interval"][0]))
     with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
-        session.register("t", pa.table({"x": UNREAD["duration"][0]}))
+        session.register("t", pa.table({"x": UNREAD["interval"][0]}))
     assert session.tables() == []

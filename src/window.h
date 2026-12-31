@@ -68,6 +68,8 @@ class WindowTotals {
 inline thread_local unsigned window_frame_block_bits = 12;
 // Tests count here how many rows a function has looked at before it computed a frame.
 inline std::atomic<uint64_t>* window_rows_prepared = nullptr;
+// Counts the rows that functions add to a frame, take away from it, or go through again.
+inline std::atomic<uint64_t>* window_rows_moved = nullptr;
 // Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
 // of the columns that pass through it is nested.
 // With `totals` it takes for granted that a sort before the window adds up all rows, if there are keys to sort by.

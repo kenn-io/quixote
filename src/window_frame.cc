@@ -35,7 +35,7 @@ Int128 DivideRounding(Int128 value, Int128 divisor, bool up) {
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 
-// The nanoseconds between two neighbouring values of a date, timestamp or time.
+// The nanoseconds between two neighbouring values of a date or of a type with a unit.
 Int128 TickNanos(const Type& key) {
   return key.is_date() ? Int128(86'400'000'000'000) / TicksPerDay(key) : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
 }
@@ -50,10 +50,11 @@ Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
                          {"second", 0, 1'000'000'000}, {"millisecond", 0, 1'000'000}, {"microsecond", 0, 1000}, {"nanosecond", 0, 1}};
   const auto it = std::ranges::find(units, unit, &Unit::name);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid interval unit: " + unit);
-  if (!key.is_date() && !key.is_time() && key.id() != TypeId::Timestamp)
-    throw EngineError(ErrorCode::Type, "an interval frame offset requires a date, timestamp or time order key");
+  if (!key.is_date() && !key.has_unit())
+    throw EngineError(ErrorCode::Type, "an interval frame offset requires an order key of dates, timestamps, times or lengths of time");
   if (it->months) {
-    if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
+    if (key.is_time() || key.is_duration())
+      throw EngineError(ErrorCode::Type, "a frame over " + std::string(key.is_time() ? "times of day" : "lengths of time") + " has no offset in units of a " + unit);
     return {SaturatingMultiply(count, it->months), 0};
   }
   return {0, Int128(count) * it->nanos};
@@ -489,15 +490,23 @@ void ForEachIn(RowRange rows, const Interrupt& interrupt, Visit visit) {
   }
 }
 
-// Reports the rows by which each frame differs from the one before it. Either end can step back.
+void CountMoved(size_t rows) {
+  if (window_rows_moved) [[unlikely]] window_rows_moved->fetch_add(rows, std::memory_order_relaxed);
+}
+
+// Reports the rows by which each frame differs from the one before it. Either end can step back. A row that leaves has entered before, so all steps
+// together are at most twice the rows of all frames.
 class MovingFrame {
  public:
   void Restart(size_t row) { rows_ = {row, row}; }
   template <class Enter, class Leave>
   void Move(RowRange next, const Interrupt& interrupt, Enter enter, Leave leave) {
     if (next.begin >= rows_.end || next.end <= rows_.begin) {
+      CountMoved(rows_.end - rows_.begin);
       ForEachIn(std::exchange(rows_, {next.begin, next.begin}), interrupt, leave);
     }
+    const auto apart = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
+    CountMoved(apart(rows_.begin, next.begin) + apart(rows_.end, next.end));
     ForEachIn({next.begin, rows_.begin}, interrupt, enter);
     ForEachIn({rows_.end, next.end}, interrupt, enter);
     ForEachIn({rows_.begin, next.begin}, interrupt, leave);
@@ -556,12 +565,19 @@ class FoldWindow {
   Value Move(RowRange next, const Interrupt& interrupt, Load load) {
     if (next.begin == next.end || next.begin >= rows_.end || next.begin < seeded_ || next.end < split_)
       Restart(next.begin);
+    if (next.begin > split_) {
+      // None of the rows that entered since stay in the part from the left, so it is not needed for this frame, wherever that ends.
+      rows_ = next;
+      StartTail();
+      Seed(interrupt, load);
+    }
     if (next.end < rows_.end) {
       const auto block = (next.end - split_) >> block_bits_;
       rows_.end = split_ + (block << block_bits_);
       tail_ = tails_[block];
       tails_.resize(block, Op::Identity());
     }
+    if (rows_.end < next.end) CountMoved(next.end - rows_.end);
     ForEachIn({rows_.end, next.end}, interrupt, [&](size_t row) {
       if (!((row - split_) & (BlockRows() - 1))) tails_.push_back(tail_);
       tail_ = Op::Fold(tail_, load(row));
@@ -570,10 +586,6 @@ class FoldWindow {
     // The block at hand may have been filled only as far as the start of a later frame.
     if (next.begin < rows_.begin) block_ = kNoRow;
     rows_.begin = next.begin;
-    if (rows_.begin > split_) {
-      StartTail();
-      Seed(interrupt, load);
-    }
     if (rows_.begin == split_) return tail_;
     const auto distance = split_ - 1 - rows_.begin;
     if (distance >> block_bits_ != block_) FillBlock(distance >> block_bits_, load);
@@ -596,6 +608,7 @@ class FoldWindow {
     seeds_.clear();
     seeds_.push_back(Op::Identity());
     const auto last = (split_ - 1 - rows_.begin) >> block_bits_;
+    CountMoved(last << block_bits_);
     auto row = split_;
     for (size_t block = 0; block < last; ++block) {
       auto value = seeds_.back();
@@ -610,6 +623,7 @@ class FoldWindow {
     block_ = block;
     const auto end = split_ - (block << block_bits_);
     const auto count = std::min(end - rows_.begin, BlockRows());
+    CountMoved(count);
     if (suffix_.size() < count) suffix_.resize(count, Op::Identity());
     auto value = seeds_[block];
     for (size_t i = 0; i < count; ++i) suffix_[i] = value = Op::Fold(load(end - 1 - i), value);
@@ -788,7 +802,7 @@ class CountInFrame : public FrameFunction {
 void SetExact(FixedOutput& output, size_t row, const WindowFunction& function, Type type, const DecimalSum& sum,
               uint64_t count) {
   if (!count) return output.SetNull(row);
-  if (type == Type::Float64)
+  if (BaseAggregateOp(function.op) == Op::Avg || type == Type::Float64)
     return output.Set(row, static_cast<int64_t>(FinishExtended(*function.aggregate, {0, count}, &sum, {})));
   Int128 value;
   if (!sum.Get(type, value)) ThrowWindowSum(function, type);

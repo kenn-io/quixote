@@ -10,8 +10,8 @@ namespace {
 constexpr int kMostNodes = 64;
 
 bool HasValue(const Type& type) {
-  return type == Type::Boolean || type.integer_bits() || type.is_floating() || type.is_date() || type.is_time() ||
-         type.id() == TypeId::Timestamp || type.id() == TypeId::Decimal128;
+  return type == Type::Boolean || type.integer_bits() || type.is_floating() || type.is_date() || type.has_unit() ||
+         type.id() == TypeId::Decimal128;
 }
 
 // Whether the same number stands for the same value in both. An UBIGINT can have one that no other whole number has.

@@ -29,7 +29,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:45:00Z" }
 
 Pass values by name from Python: `session.sancho(program, params={"least": 200})`. A parameter without a default in the program must be supplied. A value fits by the same rule as column types: `3` fits `float`, and `0.1` does not fit `int`. In Python, an `instant` is a `datetime` with a time zone, and `date` and `time_of_day` are those of `datetime`. A parameter value is never parsed as program text, so it cannot inject code.
 
-- **For a length of time, take a number,** as in `parameter minutes : int` ([example](time.md#let-the-caller-set-how-far-to-look-back)). Python has no value for a `duration`.
+- **For a length of time,** `parameter back : duration` takes a `timedelta`. A number works as well, as in `parameter minutes : int` ([example](time.md#let-the-caller-set-how-far-to-look-back)).
 - **The program is checked with the given values.** A cut such as `through ts + minutes * 1 min` is accepted for `-5` and refused for `5`.
 - ADBC cannot pass parameter values yet.
 

@@ -140,10 +140,22 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     with pytest.raises(error, match="line 2, column 11: ") as raised:
         session.sancho(GIVEN.format(kind), params={"value": value})
     assert message in str(raised.value)
-    with pytest.raises(TypeError, match="declare a number, such as `parameter minutes : int`, and write `minutes \\* 1 min`"):
-        session.sancho(GIVEN.format("duration"), params={"value": datetime.timedelta(minutes=5)})
+    with pytest.raises(TypeError, match="which is no duration"):
+        session.sancho(GIVEN.format("duration"), params={"value": 5})
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
+
+
+def test_lengths_of_time_come_and_go_as_timedelta(session):
+    second = datetime.timedelta(seconds=1)
+    tables = {"t": pa.table({"gap": pa.array([second, None, 4 * second], pa.duration("ms"))})}
+    program = "parameter least : duration\n\ninput t\n  gap : duration?\n\ntable r: each row of t where gap >= least\n  twice = gap * 2\n"
+    table = pa.table(session.sancho(program, params={"least": 2 * second}, tables=tables).collect())
+    assert table.schema.field("twice").type == pa.duration("ns") and table["twice"].to_pylist() == [8 * second]
+    # Milliseconds of 300 years have no place in nanoseconds.
+    tables = {"t": pa.table({"gap": pa.array([300 * 366 * 86400 * 1000], pa.duration("ms"))})}
+    with pytest.raises(ValueError, match="Sancho error at line 4, column 3"):
+        session.sancho(program, params={"least": second}, tables=tables).collect()
 
 
 def test_a_caller_sets_the_width_of_a_bar_and_the_length_of_a_window(session):
