@@ -811,6 +811,21 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
+**Each of the two can also be a time that the left row has itself**, such as when an order was opened, or 9:30 of its day:
+
+```python
+orders.window_join(
+    trades, qe.col("size").sum().alias("volume"),
+    by="sym", right_on="ts", start=qe.col("opened"), end=qe.col("closed"))
+```
+
+- It is a column or an expression with one, such as `qe.col("ts").date_trunc("day")`, and has the type of the time on the right.
+- A column is always the moment itself, and never a distance, also if both are numbers. For a distance that is
+  another one in each row write `start=qe.col("ts") - qe.col("lookback")`.
+- The other end can be a distance, as in `start=qe.col("opened"), end=0`. Only a distance needs the time of the left row,
+  so here `left_on` can stay out.
+- If such a time is null, or the range ends before it starts, no row is in it.
+
 It takes the aggregates of [window functions](#window-functions), and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
@@ -947,7 +962,11 @@ memory of the host, or of the container's cgroup if that is less (`R`). In a
 container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
 does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
-headroom for a nested `collect()` while a `stream()` is open. In C++,
+headroom for a nested `collect()` while a `stream()` is open. A query with this
+default can get more, up to `R // 2`, when it would otherwise go to disk or fail:
+if it ends by itself (not a stream), runs no code of the application, no query
+waits, `R // 4` stays unreserved, and the system says that the memory is there.
+A limit that is set, for a session or for one execution, never changes. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
 MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
 `DefaultQueryMemoryLimit()` compute the same host-sized defaults on request. A

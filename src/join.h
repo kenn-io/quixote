@@ -37,6 +37,7 @@ struct AsofMatch {
   std::optional<uint64_t> within;
   // If set, a left row gets these instead, over all right rows in a range of time around its own.
   std::shared_ptr<const RangeAggregates> aggregates{};
+  std::optional<std::size_t> left_start{}, left_end{};  // The columns that such a range counts its start and its end from, if not from the time.
 };
 struct JoinPlan {
   JoinChild left, right;

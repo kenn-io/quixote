@@ -64,9 +64,12 @@ class ChosenOrder : public quixote::detail::Executor {
   }
 
   // Called by a step, which stands still meanwhile: runs the steps of the others until none of them can go on. Returns how many.
-  std::size_t RunOthers() {
+  std::size_t RunOthers() { return RunSteps(SIZE_MAX); }
+
+  // Runs so many steps on this thread, or fewer if none is left. Returns how many.
+  std::size_t RunSteps(std::size_t most) {
     std::size_t steps = 0;
-    for (std::unique_lock lock(mutex_); !tasks_.empty(); ++steps) {
+    for (std::unique_lock lock(mutex_); steps < most && !tasks_.empty(); ++steps) {
       std::swap(tasks_[random_() % tasks_.size()], tasks_.back());
       auto task = std::move(tasks_.back());
       tasks_.pop_back();

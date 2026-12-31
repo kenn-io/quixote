@@ -1528,14 +1528,17 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
     std::shared_ptr<Runtime> runtime;
     std::shared_ptr<detail::DatabaseCatalog> catalog;
     uint64_t limit;
+    bool usual_limit;
     {
       std::lock_guard lock(db->mutex);
       if (!db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database is not initialized");
       runtime = db->runtime;
       catalog = db->catalog;
       limit = db->resolved_query_memory_limit;
+      usual_limit = !db->query_memory_limit;
     }
     conn->session = detail::CatalogAccess::NewSession(runtime, limit, catalog);
+    if (usual_limit) detail::RuntimeAccess::LetQueriesGrow(*conn->session);
     conn->query_memory_limit = limit;
 #ifdef QUIXOTE_ADBC_PARQUET
     EnableParquetSql(*conn->session);

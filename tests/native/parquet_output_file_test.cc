@@ -20,12 +20,14 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include "nested_copy.h"
@@ -593,6 +595,24 @@ void FromAThreadOfTheRuntime() {
   try { (void)rows.Collect({.memory_limit = 4 << 20}); } catch (const HostError&) { failed = true; }
   CHECK(failed && file->abandons == 1 && !file->writes);
 }
+
+// Code of the application can wait for another query. So a query that writes to a file of the application gets no more memory than
+// its quarter, and one that writes to a path does.
+void AnOwnFileGivesNoMoreMemory(const std::filesystem::path& dir) {
+  struct Machine {  // It has enough memory.
+    Machine() { detail::AvailableMemoryForTests() = []() noexcept { return std::optional(uint64_t{1} << 40); }; }
+    ~Machine() { detail::AvailableMemoryForTests() = nullptr; }
+  } const machine;
+  for (const bool own : {false, true}) {
+    const auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::absolute(dir) / "disk"});
+    Session session(runtime, 16 << 20);
+    detail::RuntimeAccess::LetQueriesGrow(session);
+    const auto query = session.Sql("SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(400000) GROUP BY 1");
+    if (own) CHECK(WriteParquet(query, std::make_shared<MemoryOutput>()).rows == 400000);
+    else WriteParquet(query, (dir / "grown.parquet").string());
+    CHECK((runtime->stats().peak_reserved_bytes == 16 << 20) == own);
+  }
+}
 }  // namespace
 
 // A length of time is a number in the file, in whole seconds as well. Parquet has no seconds only for times.
@@ -650,6 +670,7 @@ int main() {
   RUN(FinishComesAfterEverythingElse());
   RUN(Cancels(runtime));
   RUN(FromAThreadOfTheRuntime());
+  RUN(AnOwnFileGivesNoMoreMemory(dir));
   for (const size_t threads : {1, 4}) RUN(SlowFile(threads));
   const auto stats = runtime->stats();
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);

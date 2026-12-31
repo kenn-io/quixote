@@ -1876,6 +1876,17 @@ void HostDefaultsAndCgroupParsing() {
   CHECK(!ParseCgroupMemoryMax("0\n", host_16g).has_value());
   CHECK(!ParseCgroupMemoryMax("9223372036854771712\n", host_16g).has_value());
   CHECK(ParseCgroupMemoryMax("1073741824\n", host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+  // What is left. An answer that makes no sense is none, and then no query takes more on account of it.
+  CHECK(ParseMemAvailable("MemTotal:  16000 kB\nMemFree:    100 kB\nMemAvailable:    2048 kB\nBuffers: 1 kB\n") == std::optional<uint64_t>{2 * MiB});
+  for (const auto* wrong : {"", "MemTotal: 16000 kB\n", "MemAvailable:\n", "MemAvailable: many kB\n", "MemAvailable: 2048\n", "NotMemAvailable: 2048 kB\n", "MemAvailable: 99999999999999999999 kB\n"})
+    CHECK(!ParseMemAvailable(wrong));
+  const std::string stat = "anon 7\nfile 3145728\ninactive_file 1048576\nactive_file 2097152\n";
+  CHECK(LeftInContainer(8 * MiB, "5242880\n", stat, "inactive_file") == std::optional<uint64_t>{4 * MiB});
+  CHECK(LeftInContainer(8 * MiB, "5242880\n", "", "inactive_file") == std::optional<uint64_t>{3 * MiB});  // Nothing can go.
+  CHECK(LeftInContainer(4 * MiB, "9242880\n", stat, "inactive_file") == std::optional<uint64_t>{0});
+  CHECK(!LeftInContainer(8 * MiB, "", stat, "inactive_file") && !LeftInContainer(8 * MiB, "much", stat, "inactive_file"));
+  const auto now = AvailableMemory();
+  CHECK(now && *now > 0 && *now < uint64_t{1} << 50);  // Each system that the tests run on answers.
   // 80% from 480 MiB on. Below, 96 MiB stay free, but at least half is for queries.
   for (const auto& [container, limit] : {std::pair{4000, 3200}, {1000, 800}, {500, 400}, {480, 384}, {384, 288}, {256, 160}, {192, 96}, {128, 64}, {10, 5}})
     CHECK(DefaultLimitInContainer(container * MiB) == limit * MiB);

@@ -1618,13 +1618,14 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   constexpr const char* codecs[] = {"uncompressed", "zstd", "snappy", "lz4_raw", "gzip"};
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
+  const bool calls_application = file->CallsApplication();
   return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, encoding](const SinkProducerBound& input, size_t workers, uint64_t limit) {
         return WriterWorkingBytes(schema, encoding, input, workers, limit);
-      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)]});
+      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application});
 }
 }  // namespace quixote::detail::parquet_write
 

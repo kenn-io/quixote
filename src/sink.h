@@ -21,6 +21,7 @@ struct SinkOverlap {
   std::function<uint64_t(const SinkProducerBound&, size_t, uint64_t)> working_bytes;
   const char* profile_name = "Write";
   const char* profile_detail = "";
+  bool calls_application = false;  // Then it can wait for another query, see CallsApplication().
 };
 using SinkFactory = std::function<std::shared_ptr<QuerySink>(const Schema&, std::shared_ptr<QueryBudget>, std::size_t preparations)>;
 

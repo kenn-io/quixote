@@ -99,11 +99,11 @@ Adds all present values of `x`.
 
 ### `mean`
 
-`mean(x : int | decimal(p, s) | float) -> float` (or `float?`)
+`mean(x : int | decimal(p, s) | float | duration) -> float | duration` (or `float?`, `duration?`)
 
 Returns the arithmetic average of all present values of `x`.
 
-- **Durations:** `mean` on a `duration` is not supported yet; divide by a unit first (`mean(gap / 1 s)`).
+- **Durations:** the mean of a `duration` is a `duration`, exact and rounded once to a whole nanosecond. `mean(gap / 1 s)` is a number of seconds.
 - **Weighted average:** write `sum(price * size) / sum(size)`, or make it a [measure](reuse.md#definitions-and-measures).
 
 ```sancho

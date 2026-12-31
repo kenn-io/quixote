@@ -14,8 +14,8 @@ from .values import NeverMissing, ProgramFails, Type, Unsettled, fits, to_float
 __all__ = ["NeverMissing", "ProgramFails", "Unsettled", "answer"]
 
 ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC"),
-         "date": pa.date32(), "time_of_day": pa.time64("ns")}
-STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64()}  # As which whole numbers their values are computed.
+         "date": pa.date32(), "time_of_day": pa.time64("ns"), "duration": pa.duration("ns")}
+STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64(), "duration": pa.int64()}  # As which whole numbers their values are computed.
 
 
 def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
@@ -71,13 +71,15 @@ def holds(kind: Type, have: pa.DataType) -> bool:
             return whole >= {8: 3, 16: 5, 32: 10, 64: 20 if pa.types.is_unsigned_integer(have) else 19}[have.bit_width]
         return pa.types.is_decimal(have) and have.scale <= kind.scale and have.precision - have.scale <= whole
     return {"bool": pa.types.is_boolean, "int": pa.types.is_integer, "text": pa.types.is_string,
-            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None, "date": pa.types.is_date, "time_of_day": pa.types.is_time}[kind.name](have)
+            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None, "date": pa.types.is_date, "time_of_day": pa.types.is_time, "duration": lambda t: pa.types.is_duration(t) or t == pa.month_day_nano_interval()}[kind.name](have)
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
     if kind.name == "date":
         found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
-    elif kind.name in ("instant", "time_of_day"):
+    elif column.type == pa.month_day_nano_interval():  # What DuckDB has. The difference of two times has no months.
+        found = [None if value is None else value.days * 86_400 * 10**9 + value.nanoseconds for value in column.to_pylist()]
+    elif kind.name in ("instant", "time_of_day", "duration"):
         ticks = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[column.type.unit]
         found = [None if value is None else value * ticks for value in column.cast(pa.int32() if column.type.bit_width == 32 else pa.int64()).cast(pa.int64()).to_pylist()]
     else:

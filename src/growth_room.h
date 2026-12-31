@@ -72,20 +72,20 @@ class GrowthRoom {
   explicit GrowthRoom(uint64_t kept) noexcept : kept_(kept) {}
   uint64_t kept() const noexcept { return kept_; }
   // Nothing if the bytes do not fit. That is remembered.
-  std::optional<Taken> Take(const BudgetState& state, uint64_t bytes) noexcept {
+  std::optional<Taken> Take(BudgetState& state, uint64_t bytes) noexcept {
     // Who has given back what it took allocated its memory before that, and this sees both or neither.
     const auto all = taken_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
     std::optional<Taken> taken(std::in_place, *this, bytes);
-    if (const auto used = state.Used(); all + kept_ <= state.limit - std::min(state.limit, used)) return taken;
+    if (!state.StaysShort([&] { return all + kept_ > state.Room(); })) return taken;
     refused_.store(true, std::memory_order_release);
     return std::nullopt;
   }
   // Changes what `taken` has, in one step, so that nobody else gets what it had before. It is for those who cannot wait, so it
   // has the bytes also if they do not fit. Then this returns false, and that is remembered.
-  bool Change(const BudgetState& state, Taken& taken, uint64_t bytes) noexcept {
+  bool Change(BudgetState& state, Taken& taken, uint64_t bytes) noexcept {
     const auto more = bytes - std::exchange(taken.bytes_, bytes);  // Can wrap, and the sum wraps back.
     const auto all = taken_.fetch_add(more, std::memory_order_acq_rel) + more;
-    if (const auto used = state.Used(); all + kept_ <= state.limit - std::min(state.limit, used)) return true;
+    if (!state.StaysShort([&] { return all + kept_ > state.Room(); })) return true;
     refused_.store(true, std::memory_order_release);
     return false;
   }

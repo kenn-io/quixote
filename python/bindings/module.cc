@@ -247,19 +247,25 @@ FrameBound FrameEdge(nb::handle offset) {
   if (PyTuple_Check(offset.ptr())) throw nb::type_error(kInterval);
   return Literal(offset);
 }
+// An end of a window join: such a distance, or an expression that is a time of the row itself.
+FrameBound RangeEnd(nb::handle end) {
+  if (nb::isinstance<Expr>(end)) return nb::cast<Expr>(end);
+  return FrameEdge(end);
+}
 // The time columns and the keys of a join that matches rows by time.
 struct SeriesColumnNames {
   std::string left_time, right_time;
   std::vector<std::string> left_keys, right_keys;
 };
 SeriesColumnNames SeriesNames(nb::handle on, nb::handle by, nb::handle left_on, nb::handle right_on, nb::handle left_by,
-                              nb::handle right_by) {
+                              nb::handle right_by, bool needs_left = true) {
   const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* message) {
     if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
     if (!left.is_none() || !right.is_none()) throw nb::value_error(message);
     return std::pair{ColumnNames(both), ColumnNames(both)};
   };
   auto times = pair(on, left_on, right_on, "use on or left_on and right_on");
+  if (!needs_left && times.first.empty()) times.first.emplace_back();
   if (times.first.size() != 1 || times.second.size() != 1)
     throw nb::value_error("the join needs one time column on each side: use on or left_on and right_on");
   auto keys = pair(by, left_by, right_by, "use by or left_by and right_by");
@@ -462,8 +468,6 @@ std::map<std::string, Value> NamedParams(nb::handle values) {
     // A moment in any time zone.
     const auto datetime = nb::module_::import_("datetime");
     if (nb::isinstance(value, datetime.attr("datetime")) && !value.attr("tzinfo").is_none()) value = value.attr("astimezone")(datetime.attr("timezone").attr("utc"));
-    if (nb::isinstance(value, datetime.attr("timedelta")))
-      throw nb::type_error("the value of a parameter is no timedelta yet: declare a number, such as `parameter minutes : int`, and write `minutes * 1 min` in the program");
     params.insert_or_assign(nb::cast<std::string>(key), Param(value).value_or(Value::Null(Type::Boolean)));
   }
   return params;
@@ -829,7 +833,7 @@ void Bind(nb::module_& module) {
     })
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
+  nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit, and a query that is alone can get up to half. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
     .def("__init__", [](PySession* self, nb::handle runtime, nb::handle memory) {
       nb::object default_rt;
       nb::object env_query_limit = nb::none();
@@ -855,6 +859,7 @@ void Bind(nb::module_& module) {
       auto session = std::shared_ptr<Session>(new Session(runtime_ref, limit), [](Session* session) {
         WithoutGil unlock; delete session;
       });
+      if (memory.is_none() && env_query_limit.is_none()) detail::RuntimeAccess::LetQueriesGrow(*session);
 #ifdef QUIXOTE_WITH_PARQUET
       EnableParquetSql(*session);
 #endif
@@ -1538,11 +1543,12 @@ void Bind(nb::module_& module) {
     .def("window_join", [](const PyQuery& self, const PyQuery& other, nb::args aggregates, nb::object start, nb::object end,
                            nb::object on, nb::object by, std::string closed, nb::object left_on, nb::object right_on,
                            nb::object left_by, nb::object right_by, nb::object valid_at_start) {
-      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
         throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
+      const bool needs_left = !nb::isinstance<Expr>(start) && !nb::isinstance<Expr>(end);
+      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by, needs_left);
       auto functions = Functions(aggregates, "window_join() takes each aggregate as an argument of its own, not as a list or a name");
-      TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
+      TimeRange range{RangeEnd(start), RangeEnd(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
       if (nb::isinstance<nb::bool_>(valid_at_start)) range.valid_at_start = nb::cast<bool>(valid_at_start);
       else range.valid_at_start = true, range.valid_for = FrameEdge(valid_at_start);
       return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
@@ -1552,6 +1558,7 @@ void Bind(nb::module_& module) {
        "right_by"_a = nb::none(), "valid_at_start"_a = false,
        "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
        "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
+       "Each of the two can also be a time of the row itself, such as col('opened'). If both are, left_on is not needed.\n"
        "valid_at_start=True also takes the last row before the start, which was still valid then, unless one lies\n"
        "exactly at the start. Instead of True it can be a length of time: how old that row may be at the start.\n"
        "Neither input needs an order. All rows stay, in their order.")
@@ -1713,6 +1720,7 @@ void Bind(nb::module_& module) {
     .def_ro("peak_working_bytes", &QueryProfile::peak_working_bytes)
     .def_ro("peak_spilled_bytes", &QueryProfile::peak_spilled_bytes)
     .def_ro("total_spilled_bytes", &QueryProfile::total_spilled_bytes)
+    .def_ro("memory_limit", &QueryProfile::memory_limit, "How much memory the query could use in the end. If nobody has set its limit,\nthat can be more than session.query_memory_limit.")
     .def_ro("cpu_threads", &QueryProfile::cpu_threads)
     .def_ro("io_threads", &QueryProfile::io_threads)
     .def_ro("spans_dropped", &QueryProfile::spans_dropped);

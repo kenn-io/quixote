@@ -210,6 +210,11 @@ enum class Op {
   ListPosition,  // of a value in a list, from 1, or of a NULL
   ListAny,       // whether a value and any element of a list are in one of the orders in `value`, see ExprAccess::ListAny
   ListReduce,    // one value of a list, by the aggregate in `value`, see ExprAccess::ListReduce
+  ListOrder,     // the same elements in another order, or each value once, as the ListOrders in `value` say
+  ListFlatten,   // the elements of the lists in a list
+  ListMeet,      // of two lists: whether they share a value and the like, see ListsMeet
+  ListZip,       // the first elements of all lists in one struct, then the second ones; to the end of the shortest list if `value` is 1
+  MapEntries,    // a map as a list of structs
   // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
   // whole value of a column in a projection, never a part of another expression.
   EncodeKey,
@@ -227,6 +232,14 @@ constexpr int64_t kCastTries = 2;      // gives null in place of an error
 constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
 constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
+// The value of an Op::ListOrder: kListReverses or kListOnce alone, or the others together.
+enum ListOrders : int64_t { kListSorts = 1, kListDescends = 2, kListNullsFirst = 4, kListOnce = 8, kListReverses = 16 };
+// The value of an Op::ListMeet. A NULL in a list counts for nothing.
+enum ListsMeet : int64_t {
+  kFirstHasAny,  // whether the first list has any value of the second one
+  kFirstHasAll,  // or all of them
+  kListsShare,   // the values that both have, once each, in the order of the first one
+};
 inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 // Whether the value is a number of digits after the point, to which it rounds. A negative one counts those before it.
 inline bool TakesDigits(Op op) { return op == Op::Round || op == Op::RoundEven || op == Op::Trunc; }
@@ -267,6 +280,8 @@ inline bool IsVariance(Op op) {
 inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
 // Of a count, sum, average or variance of values of this type, or of one of them.
 Type AggregateType(Op op, const Type& value);
+// A map as a list of structs with the fields `key` and `value`, whatever a file or Arrow calls them.
+Type MapEntriesType(const Type& map);
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:
@@ -470,6 +485,12 @@ struct ExprAccess {
   // Count, Sum, Avg, Min, Max, AnyValue or StringAgg of the elements, with the type and the value that this aggregate has for a
   // group of rows. `separator` stands between two texts. With `empty_text`, the text of a list without elements is empty and not NULL.
   static Expr ListReduce(Expr list, Op aggregate, std::string separator = {}, bool empty_text = false);
+  static Expr ListOrder(Expr list, int64_t orders) { return Make({Op::ListOrder, {}, orders, {}, list.node_}); }
+  static Expr ListFlatten(Expr lists) { return Make({Op::ListFlatten, {}, 0, {}, lists.node_}); }
+  static Expr ListMeet(Expr first, Expr second, ListsMeet how) { return Make({Op::ListMeet, {}, how, {}, first.node_, second.node_}); }
+  // Each list has the name that its elements get as a field.
+  static Expr ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest);
+  static Expr MapEntries(Expr map) { return Make({Op::MapEntries, {}, 0, {}, map.node_}); }
   // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
   static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);

@@ -17,6 +17,8 @@ struct ComposedReductions {
 ComposedReductions SplitReductions(const std::vector<Expr>& expressions, size_t first, bool (*is_reduction)(Op),
                                    const std::function<bool(const std::string&)>& taken, const std::function<void(const ExprNode&)>& other);
 
+// Whether such an operator stands anywhere in an expression.
+bool Contains(const ExprNode& node, bool (*is_reduction)(Op));
 // Whether a reduction stands inside of one of these expressions that is none itself.
 bool ComposesReductions(const std::vector<Expr>& expressions, bool (*is_reduction)(Op));
 

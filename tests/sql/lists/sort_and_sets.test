@@ -1,0 +1,240 @@
+# New lists of the same elements, and questions about two lists.
+statement ok
+CREATE TABLE posts AS
+SELECT * FROM (VALUES
+  (1, [3, NULL, 1, 3], ['b', NULL, 'a', 'b'], [[1, 2], NULL, [], [3]], MAP {'x': 1.75, 'y': 2.25}),
+  (2, [], [], [], MAP {}),
+  (3, NULL, NULL, NULL, NULL),
+  (4, [NULL, NULL], [NULL], [NULL, [NULL]], MAP {'z': NULL}),
+  (5, [5, 4, 3], ['é', 'B', '', 'b'], [[4]], MAP {'b': 1.25, 'a': 0.5})) AS v(id, l, t, ll, m)
+
+query
+SELECT id, list_sort(l) AS a, list_sort(l, 'DESC') AS b, list_sort(l, 'asc', 'nulls first') AS c, list_reverse_sort(l) AS d, list_reverse_sort(l, 'NULLS FIRST') AS e, list_sort(t) AS t FROM posts ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e list<item: int64>  t list<item: utf8>
+1         [1, 3, 3, NULL]      [3, 3, 1, NULL]      [NULL, 1, 3, 3]      [3, 3, 1, NULL]      [NULL, 3, 3, 1]      ["a", "b", "b", NULL]
+2         []                   []                   []                   []                   []                   []
+3         NULL                 NULL                 NULL                 NULL                 NULL                 NULL
+4         [NULL, NULL]         [NULL, NULL]         [NULL, NULL]         [NULL, NULL]         [NULL, NULL]         [NULL]
+5         [3, 4, 5]            [5, 4, 3]            [3, 4, 5]            [5, 4, 3]            [5, 4, 3]            ["", "B", "b", "é"]
+
+query
+SELECT id, list_reverse(l) AS a, list_sort(list_distinct(l)) AS b, list_unique(l)::BIGINT AS c, list_unique(t)::BIGINT AS d, array_reverse(t) AS e FROM posts ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: int64>  c int64  d int64  e list<item: utf8>
+1         [3, 1, NULL, 3]      [1, 3]               2        2        ["b", "a", NULL, "b"]
+2         []                   []                   0        0        []
+3         NULL                 NULL                 NULL     NULL     NULL
+4         [NULL, NULL]         []                   0        0        [NULL]
+5         [3, 4, 5]            [3, 4, 5]            3        4        ["b", "", "B", "é"]
+
+# Each value stands where it comes first. In DuckDB the order is not defined.
+skipif duckdb
+query
+SELECT list_distinct([3, 1, 3, 2, 1]) AS a, list_intersect([3, 1, 3, 2], [1, 2, 3, 3]) AS b
+----
+a list<item: int64>  b list<item: int64>
+[3, 1, 2]            [3, 1, 2]
+
+query
+SELECT id, flatten(ll) AS a, flatten([l, [7], l]) AS b, flatten(list_transform(l, lambda x: [x, x])) AS c FROM posts ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: int64>                c list<item: int64>
+1         [1, 2, 3]            [3, NULL, 1, 3, 7, 3, NULL, 1, 3]  [3, 3, NULL, NULL, 1, 1, 3, 3]
+2         []                   [7]                                []
+3         NULL                 [7]                                NULL
+4         [NULL]               [NULL, NULL, 7, NULL, NULL]        [NULL, NULL, NULL, NULL]
+5         [4]                  [5, 4, 3, 7, 5, 4, 3]              [5, 5, 4, 4, 3, 3]
+
+# A NULL in a list counts for nothing here.
+query
+SELECT id, list_has_any(l, [3, 9]) AS a, list_has_all(l, [3, 1]) AS b, list_has_all(l, []) AS c, list_sort(list_intersect(l, [3, 4, 9, NULL])) AS d, l && [1] AS e, l @> [3] AS f, [4] <@ l AS g, list_has_any(l, NULL) AS h FROM posts ORDER BY id
+----
+id int64  a boolean  b boolean  c boolean  d list<item: int64>  e boolean  f boolean  g boolean  h boolean
+1         true       true       true       [3]                  true       true       false      NULL
+2         false      false      true       []                   false      false      false      NULL
+3         NULL       NULL       NULL       NULL                 NULL       NULL       NULL       NULL
+4         false      false      true       []                   false      false      false      NULL
+5         true       false      true       [3, 4]               false      true       true       NULL
+
+# If one of the lists is NULL, so is what both have. DuckDB gives an empty list if it is the second one.
+skipif duckdb
+query
+SELECT list_intersect([1], NULL) AS a, list_intersect(NULL, [1]) AS b
+----
+a list<item: int64>  b list<item: int64>
+NULL                 NULL
+
+query
+SELECT id, list_zip(l, t) AS a, list_zip(l, t, [1], true) AS b FROM posts WHERE id <> 3 ORDER BY id
+----
+id int64  a list<item: struct<element1: int64, element2: utf8>>  b list<item: struct<element1: int64, element2: utf8, element3: int64>>
+1         [{element1: 3, element2: "b"}, {element1: NULL, element2: NULL}, {element1: 1, element2: "a"}, {element1: 3, element2: "b"}]  [{element1: 3, element2: "b", element3: 1}]
+2         []                                                     []
+4         [{element1: NULL, element2: NULL}, {element1: NULL, element2: NULL}]  [{element1: NULL, element2: NULL, element3: 1}]
+5         [{element1: 5, element2: "é"}, {element1: 4, element2: "B"}, {element1: 3, element2: ""}, {element1: NULL, element2: "b"}]  [{element1: 5, element2: "é", element3: 1}]
+
+# A list that is too short gives NULLs, and so does no list at all.
+query
+SELECT list_zip([1], NULL::BIGINT[]) AS a, list_zip(NULL::DATE[], ['x']) AS b, list_zip([1, 2], []::TEXT[], ['a']) AS c, list_zip([1, 2], ['a'], true) AS d, list_zip(NULL::BIGINT[], NULL::BIGINT[]) AS e, list_zip([1], [2], false) AS f
+----
+a list<item: struct<element1: int64, element2: int64>>  b list<item: struct<element1: date32, element2: utf8>>  c list<item: struct<element1: int64, element2: utf8, element3: utf8>>  d list<item: struct<element1: int64, element2: utf8>>  e list<item: struct<element1: int64, element2: int64>>  f list<item: struct<element1: int64, element2: int64>>
+[{element1: 1, element2: NULL}]                         [{element1: NULL, element2: "x"}]                       [{element1: 1, element2: NULL, element3: "a"}, {element1: 2, element2: NULL, element3: NULL}]  [{element1: 1, element2: "a"}]                         []                                                      [{element1: 1, element2: 2}]
+
+query
+SELECT id, list_zip(l, ll) AS a, len(list_zip(t, l, ll)) AS n FROM posts WHERE id <> 1 ORDER BY id DESC
+----
+id int64  a list<item: struct<element1: int64, element2: list<item: int64>>>  n int64
+5         [{element1: 5, element2: [4]}, {element1: 4, element2: NULL}, {element1: 3, element2: NULL}]  4
+4         [{element1: NULL, element2: NULL}, {element1: NULL, element2: [NULL]}]  2
+3         []  0
+2         []  0
+
+# DuckDB gives no names to these parts before it hands them on.
+skipif duckdb
+query
+SELECT list_zip([1, 2], ['a', 'b'])[2].element2 AS a, [pair.element1 FOR pair IN list_zip([1, 2], ['a'])] AS b
+----
+a utf8  b list<item: int64>
+b       [1, 2]
+
+query
+SELECT id, map_entries(m) AS a, [e.key FOR e IN map_entries(m) IF e.value > 1] AS b, map_from_entries(map_entries(m)) = m AS c, len(map_entries(m)) AS n FROM posts ORDER BY id
+----
+id int64  a list<item: struct<key: utf8, value: decimal128(3, 2)>>  b list<item: utf8>  c boolean  n int64
+1         [{key: "x", value: 1.75}, {key: "y", value: 2.25}]        ["x", "y"]          true       2
+2         []                                                        []                  true       0
+3         NULL                                                      NULL                NULL       NULL
+4         [{key: "z", value: NULL}]                                 []                  true       1
+5         [{key: "b", value: 1.25}, {key: "a", value: 0.50}]        ["b"]               true       2
+
+query
+SELECT map_from_entries(list_zip(['a', 'b'], [1::BIGINT, 2])) AS a, map_from_entries([{'k': 'x', 'v': NULL::DATE}]) AS b
+----
+a map<utf8, int64>  b map<utf8, date32>
+{"a" = 1, "b" = 2}  {"x" = NULL}
+
+# A NULL or [] in these takes its type from what the result meets.
+query
+SELECT flatten([[NULL]])::DATE[] AS a, flatten([])::DATE[] AS b, flatten(NULL)::DATE[] AS c, coalesce(flatten([[NULL]]), ['x']) AS d, flatten([[1], [NULL]])::DOUBLE[] AS e, coalesce(flatten([[[NULL]]]), [[DATE '2026-01-01']]) AS f
+----
+a list<item: date32>  b list<item: date32>  c list<item: date32>  d list<item: utf8>  e list<item: float64>  f list<item: list<item: date32>>
+[NULL]                []                    NULL                  [NULL]              [1.0, NULL]            [[NULL]]
+
+query
+SELECT list_intersect([], [])::DATE[] AS a, list_intersect([NULL], [NULL])::DATE[] AS b, coalesce(list_intersect([], []), [DATE '2026-01-01']) AS c, list_sort(NULL)::DATE[] AS d, coalesce(list_reverse([NULL]), ['x']) AS e, list_sort([{'a': NULL, 'b': 2}, {'a': NULL, 'b': 1}])::STRUCT(a DATE, b INTEGER)[] AS f
+----
+a list<item: date32>  b list<item: date32>  c list<item: date32>  d list<item: date32>  e list<item: utf8>  f list<item: struct<a: date32, b: int32>>
+[]                    []                    []                    NULL                  [NULL]              [{a: NULL, b: 1}, {a: NULL, b: 2}]
+
+query
+SELECT list_zip([NULL], [1])::STRUCT(element1 DATE, element2 INTEGER)[] AS a, coalesce(list_zip([NULL], ['x']), [{'element1': DATE '2026-01-01', 'element2': 'y'}]) AS b, list_zip(NULL, ['x'])::STRUCT(element1 DATE, element2 TEXT)[] AS c
+----
+a list<item: struct<element1: date32, element2: int32>>  b list<item: struct<element1: date32, element2: utf8>>  c list<item: struct<element1: date32, element2: utf8>>
+[{element1: NULL, element2: 1}]                          [{element1: NULL, element2: "x"}]                       [{element1: NULL, element2: "x"}]
+
+query
+SELECT map_entries(MAP {'a': NULL})::STRUCT(key TEXT, value DATE)[] AS a, coalesce(map_entries(MAP {'a': NULL}), [{'key': 'b', 'value': DATE '2026-01-01'}]) AS b, map_from_entries([{'k': 'a', 'v': NULL}])::MAP(TEXT, DATE) AS c, map_from_entries(list_zip(['a'], [NULL]))::MAP(TEXT, DATE) AS d
+----
+a list<item: struct<key: utf8, value: date32>>  b list<item: struct<key: utf8, value: date32>>  c map<utf8, date32>  d map<utf8, date32>
+[{key: "a", value: NULL}]                       [{key: "a", value: NULL}]                       {"a" = NULL}         {"a" = NULL}
+
+# All types, and values that are equal though they look different.
+query
+SELECT list_sort([1.5::DOUBLE, 'nan'::DOUBLE, -1, NULL, 'inf'::DOUBLE]) AS a, list_unique(['nan'::DOUBLE, 'nan'::DOUBLE, 0.0, -0.0])::BIGINT AS b, list_sort([DATE '2026-02-01', DATE '2026-01-01']) AS c, list_sort([true, false]) AS d,
+       list_sort([18446744073709551615::UBIGINT, 1::UBIGINT]) AS e, list_sort([2.50, 1.25]) AS f, list_sort([[2], [1, NULL], [1], NULL, []]) AS g, list_sort([{'a': 2, 'b': 'x'}, {'a': 1, 'b': 'z'}]) AS h
+----
+a list<item: float64>        b int64  c list<item: date32>      d list<item: boolean>  e list<item: uint64>       f list<item: decimal128(3, 2)>  g list<item: list<item: int64>>  h list<item: struct<a: int64, b: utf8>>
+[-1.0, 1.5, inf, nan, NULL]  2        [2026-01-01, 2026-02-01]  [false, true]          [1, 18446744073709551615]  [1.25, 2.50]                    [[], [1], [1, NULL], [2], NULL]  [{a: 1, b: "z"}, {a: 2, b: "x"}]
+
+query
+SELECT list_has_any([[1, 2]], [[1, 2], [3]]) AS a, list_has_all([{'a': 1}], [{'a': 1}]) AS b, list_has_any([1, 2], [2.0, 3.5]) AS c, list_unique([[1], [1], [2]])::BIGINT AS d, list_has_any(['a'], ['A']) AS e
+----
+a boolean  b boolean  c boolean  d int64  e boolean
+true       true       true       2        false
+
+# Longer lists take another way.
+query
+SELECT list_sort([x * 7 % 40 FOR x IN range(40)]) = range(40) AS a, list_unique([x % 25 FOR x IN range(400)])::BIGINT AS b, list_sort(list_distinct([x // 10 FOR x IN range(1000)])) = range(100) AS c, list_has_all(range(500), range(100, 200)) AS d, list_has_all(range(500), range(499, 501)) AS e,
+       list_has_any(range(100), range(99, 300)) AS f, len(list_intersect(range(300), range(200, 1000))) AS g, list_reverse(range(1000))[1] AS h
+----
+a boolean  b int64  c boolean  d boolean  e boolean  f boolean  g int64  h int64
+true       25       true       true       false      true       100      999
+
+# With other steps around them.
+query
+SELECT list_sort(list(id ORDER BY id DESC)) AS a, list_sort(list_distinct(flatten(list(l ORDER BY id)))) AS b, sum(list_unique(l))::BIGINT AS c FROM posts WHERE id < 5
+----
+a list<item: int64>  b list<item: int64>  c int64
+[1, 2, 3, 4]         [1, 3]               2
+
+query
+SELECT list_sort(l)[1] AS least, count(*) AS n FROM posts GROUP BY list_sort(l)[1] ORDER BY n DESC, least NULLS LAST
+----
+least int64  n int64
+NULL         3
+1            1
+3            1
+
+query
+SELECT id FROM posts WHERE t && ['a', 'é'] ORDER BY list_sort(t, 'DESC')
+----
+id int64
+1
+5
+
+query
+SELECT [list_sort(x) FOR x IN ll] AS a, [y FOR y IN list_sort([x FOR x IN l IF x > 1])] AS b FROM posts WHERE id IN (1, 5) ORDER BY id
+----
+a list<item: list<item: int64>>  b list<item: int64>
+[[1, 2], NULL, [], [3]]          [3, 3]
+[[4]]                            [3, 4, 5]
+
+query
+SELECT coalesce(list_sort([NULL]), [DATE '2026-01-01']) AS a, list_reverse([]) || ['a'] AS b, flatten([]) IS NULL AS c, list_sort(NULL) IS NULL AS d, list_unique([])::BIGINT AS e, list_has_any([], [1]) AS f, flatten([[NULL]]) IS NULL AS g
+----
+a list<item: date32>  b list<item: utf8>  c boolean  d boolean  e int64  f boolean  g boolean
+[NULL]                ["a"]               false      true       0        false      false
+
+statement error Invalid
+SELECT list_sort(l, 'up') FROM posts
+----
+list_sort takes 'asc' or 'desc' here, got 'up'
+
+statement error Type
+SELECT list_sort(id) FROM posts
+----
+list_sort requires a list, got
+
+statement error Type
+SELECT flatten(l) FROM posts
+----
+flatten requires a list of lists, got
+
+statement error Type
+SELECT list_has_any(l, ['a']) FROM posts
+----
+incompatible SQL types: int64 and utf8
+
+# Structs that are compared need the same fields, in any order. DuckDB gives NULL to the others.
+skipif duckdb
+statement error Type
+SELECT list_has_any([{'a': NULL::INTEGER}], [{'b': NULL::INTEGER}])
+----
+only one of the compared structs has a field
+
+query
+SELECT list_has_any([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}]) AS a, list_has_all([[]], [[NULL]]) AS b, list_has_any([{'a': 1}], []) AS c
+----
+a boolean  b boolean  c boolean
+true       false      false
+
+statement error Invalid
+SELECT map_from_entries([{'k': 1, 'v': 1}, {'k': 1, 'v': 2}])
+----
+the keys of a map must be different
+
+statement error Type
+SELECT list_zip(l, id) FROM posts
+----
+list_zip requires lists, got int64

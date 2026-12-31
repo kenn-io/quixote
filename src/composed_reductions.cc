@@ -29,6 +29,8 @@ bool SameExpression(const ExprNode& a, const ExprNode& b) {
          std::ranges::equal(a.fields, b.fields, [&](const auto& x, const auto& y) { return x.first == y.first && same(x.second, y.second); });
 }
 
+}  // namespace
+
 bool Contains(const ExprNode& node, bool (*is_reduction)(Op)) {
   CheckStack();
   ChargePlanWork();
@@ -37,7 +39,6 @@ bool Contains(const ExprNode& node, bool (*is_reduction)(Op)) {
     if (child && Contains(*child, is_reduction)) return true;
   return std::ranges::any_of(node.fields, [&](const auto& field) { return Contains(*field.second, is_reduction); });
 }
-}  // namespace
 
 bool ComposesReductions(const std::vector<Expr>& expressions, bool (*is_reduction)(Op)) {
   return std::ranges::any_of(expressions, [&](const Expr& e) {
