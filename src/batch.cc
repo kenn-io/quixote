@@ -350,6 +350,13 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Binary:
     case TypeId::Utf8: {
       bytes = 0;
+      if (Dictionary(column)) {
+        if (!sink) throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
+        if (column.children->type != field.type || column.children->columns.size() != 1)
+          throw EngineError(ErrorCode::Invalid, "dictionary column differs from schema");
+        bytes = CheckedSize(static_cast<std::size_t>(end), sizeof(uint32_t));
+        break;
+      }
       if (column.offset_width != field.type.offset_width())
         throw EngineError(ErrorCode::Invalid, "column offset width differs from schema");
       if (!rows && !end && !column.offsets.size()) break;

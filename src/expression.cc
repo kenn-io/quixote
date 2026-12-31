@@ -4334,13 +4334,14 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   return projection;
 }
 
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types) {
   // Direct projections and aggregate operands can use the same length slot.
   // Leave a slot alone if any key or other output needs the actual strings.
   auto length = [&](const auto& expr) -> const BoundExpr* {
     const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    return arg && arg->op == Op::ByteLength && arg->left->op == Op::Column && arg->left->type == Type::Utf8
-        ? arg : nullptr;
+    if (!arg || arg->op != Op::ByteLength || arg->left->op != Op::Column) return nullptr;
+    const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
+    return ok ? arg : nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;
   std::vector<bool> needs_bytes(projection.outputs.size());
@@ -4378,7 +4379,25 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
-  if (!plan.aggregate) return;
+  if (!plan.aggregate) {
+    if (!projection.accepts_coded_text || !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None ||
+        plan.ExtendsRows() || plan.window || plan.call)
+      return;
+    std::vector<bool> needs_text(projection.outputs.size());
+    const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
+    for (size_t out = 0; out < plan.values.size(); ++out) {
+      const bool accepted = out < 64 && (projection.accepts_coded_text & (uint64_t{1} << out)) != 0;
+      if (!accepted || plan.values[out]->op != Op::Column) reads(*plan.values[out]);
+    }
+    for (size_t out = 0; out < plan.values.size() && out < 64; ++out) {
+      if (!(projection.accepts_coded_text & (uint64_t{1} << out))) continue;
+      const auto& col = *plan.values[out];
+      if (col.op != Op::Column || !col.type.has_byte_offsets() || needs_text[col.column]) continue;
+      projection.coded_text.push_back(projection.outputs[col.column]);
+      needs_text[col.column] = true;
+    }
+    return;
+  }
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
   for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
