@@ -100,11 +100,11 @@ class ScanOwner {
 // views remain valid until the next Next call on that context. Output buffers
 // are immutable and can escape through Project's owning batch.
 // With little memory not all contexts read a file at once, see State::MayRead() in parquet/scan.cc. The number of contexts that
-// read. What those of them still take that have not returned rows yet, and what the rows of the others take in the next stage.
-// How many rest, and how often there was room for one of these.
+// read, and what they need together. What those of them still take that have not returned rows yet, and what the rows of the
+// others take in the next stage. How many rest, and how often there was room for one of these.
 struct ReaderCounts {
   std::atomic<uint32_t> readers{0}, resting{0}, room{0};
-  std::atomic<uint64_t> starting{0}, passing{0};
+  std::atomic<uint64_t> needed{0}, starting{0}, passing{0};
   // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them. A
   // step can take them out of a queue just before this looks there, and put them into another one just after. So it starts over
   // if any step has begun or ended meanwhile. To say "in use" would be wrong then: maybe nobody is left to wake the caller.

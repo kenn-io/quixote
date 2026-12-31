@@ -95,7 +95,7 @@ InvokeResult Finish(Reader& reader) {
 // query needs only the rows before `end_row`.
 void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
   Reader reader(parquet_scan::OpenFile(path), end_row, [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled) self.Fill(query, 600 << 10);
+    if (!self.filled) self.Fill(query, 400 << 10);
     if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto result = self.Next(query, index);
     if (result.status == ScanStatus::Finished) return Finish(self);
@@ -153,7 +153,7 @@ void RowsFitWhenAllGoOn(const std::filesystem::path& dir) {
 void RoomCountsAtTheNextBatch(const std::string& path) {
   bool freed = false, went_on = false;
   Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled && !freed) self.Fill(query, 600 << 10);
+    if (!self.filled && !freed) self.Fill(query, 400 << 10);
     if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto rests = [&](size_t other) { return self.scan->HasToRest(query, other); };
     const bool frees = index == self.first && !freed;
@@ -203,7 +203,7 @@ void OneThatIsTooManyGivesWay(const std::string& path) {
   bool gave_way = false;
   Reader reader(std::make_shared<parquet_scan::HostFile>(std::make_shared<InMemory>(path), CancelToken{}), UINT64_MAX,
                 [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled) self.Fill(query, 600 << 10);
+    if (!self.filled) self.Fill(query, 400 << 10);
     if (self.scan->IsReading(index) || self.scan->HasToRest(query, index)) return InvokeResult::Waiting;
     if (!self.first && index != kExtra) return InvokeResult::Waiting;
     if (self.OthersHaveToCome(index)) return InvokeResult::Waiting;
