@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
-#include "number_counts.h"
 #include "growth_room.h"
+#include "number_counts.h"
 #include "swiss_table.h"
 #include <algorithm>
 #include <atomic>
