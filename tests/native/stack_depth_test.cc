@@ -528,6 +528,16 @@ void SanchoTest(std::span<const size_t> sizes = kSizes) {
       {"keys in keys", [&](size_t n) { return "input c\n  key s : text\n  x : text\n\ntable r: each row of c\n  y = " + Repeat("c[", n) + "s" + Repeat("].x", n) + "\n"; }, 40, 200},
       {"times that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "ts") + " - 1 s"; }) + "\n  z = last(t of s through a" + std::to_string(n - 1) + ").x"); }, 300, 700},
   }, run, sizes);
+  // Here a program is a number of files that use one another.
+  RunForms("sancho", {{"files that use one another", [](size_t n) { return std::to_string(n); }, 100}}, [&](const std::string& number) -> std::string {
+    const auto n = std::stoul(number);
+    std::map<std::string, std::string> files;
+    for (size_t i = 1; i <= n; ++i)
+      files["f" + std::to_string(i)] = i < n ? "use a" + std::to_string(i + 1) + " from \"f" + std::to_string(i + 1) + "\"\nlet a" + std::to_string(i) + " = a" + std::to_string(i + 1) : "let a" + number + " = 1";
+    try { (void)session.Sancho("use a1 from \"f1\"\n\n" + row("x * a1"), {}, {}, files).Collect(); }
+    catch (const EngineError& e) { return e.what(); }
+    return {};
+  }, sizes);
   // These are refused at every size, and only a stack that is too small for them would end the program.
   const auto refused = [&](const char* name, const std::function<std::string(size_t)>& program) {
     std::fprintf(stderr, "sancho, refused %s\n", name);
@@ -687,11 +697,11 @@ void DestroyStatementTest() {
 void DestroyProgramTest() {
   const auto plus = Repeat(" + 1", 900);
   sancho::Uses uses;
-  auto parsed = std::make_unique<sancho::Program>(sancho::Parse(
+  auto parsed = std::make_unique<sancho::Program>(sancho::Parse(sancho::Gather(
       "let many = 1" + plus + "\n\ninput t\n  ts : instant\n  x : float\n  define a = x" + plus + "\n\n" +
       "table f(T, v = x" + plus + "): each row of T where x > 1" + Repeat(" and x > 1", 900) + "\n  y = " + Repeat("not ", 450) + "v > 1\n\n" +
       "table r = f(t, " + Repeat("(", 400) + "x" + Repeat(" ^ 2)", 400) + ")\n\n" +
-      "table s: each row of t\n  y = max(history of x where x > 1" + Repeat(" or x > 2", 900) + ")\n  z = " + Repeat("1 if x > 2 else ", 450) + "2\n", uses));
+      "table s: each row of t\n  y = max(history of x where x > 1" + Repeat(" or x > 2", 900) + ")\n  z = " + Repeat("1 if x > 2 else ", 450) + "2\n", {}), uses));
   OnSmallStack([&] { parsed.reset(); }, detail::kFrameScale * 32 * 1024);
 }
 
