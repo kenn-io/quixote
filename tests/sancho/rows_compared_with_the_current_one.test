@@ -171,6 +171,66 @@ table result: one group of each_trade
 n int64  higher int64
 2616     3855
 
+# The first of several rows goes by the time, and then by its place in the table. Here the numbers that the join looks up run against the places.
+statement ok
+CREATE TABLE downward AS SELECT i::BIGINT AS place, 'a' AS sym, TIMESTAMPTZ '2026-01-05 14:00:00+00' + (i // 10) * INTERVAL '1' SECOND AS ts, (200 - i)::BIGINT AS bid, i % 7 AS size FROM range(200) AS r(i)
+
+program
+input trades
+  key id : int
+  price : int
+
+input downward
+  place : int
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = downward as o where o.bid > price
+  f = first(near.place) otherwise -1
+  l = last(near.place) otherwise -1
+  most = arg_max(near.place, near.size) otherwise -1
+  least = arg_min(near.place, near.size) otherwise -1
+
+table result: one group of each_trade
+  n = count()
+  f = max(f)
+  l = sum(l)
+  most = max(most)
+  least = max(least)
+----
+n int64  f int64?  l int64  most int64?  least int64?
+150      0         22475    6            0
+
+program
+input trades
+  key id : int
+  time ts : instant
+  price : int
+
+input downward
+  time ts : instant
+  place : int
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = downward as o through ts where o.bid > price and o.bid < price + 150
+  f = first(near.place) otherwise -1
+  l = last(near.place) otherwise -1
+  most = arg_max(near.place, near.size) otherwise -1
+  let all_ = downward as o from ts - 1 h through ts
+  m = time_mean(all_.place * 1000 - price) otherwise 0.0
+
+table result: one group of each_trade
+  f = sum(f)
+  l = sum(l)
+  most = sum(most)
+  m = sum(decimal(round(m, 3), 18, 3))
+----
+f int64  l int64  most int64  m decimal128(38, 3)
+1975     21813    2643        25729856.616
+
 # What fails for the large number does no harm as long as that row does not count: because of its time, or because another condition leaves it out.
 program
 input trades

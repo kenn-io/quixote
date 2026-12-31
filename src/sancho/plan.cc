@@ -1116,8 +1116,12 @@ class Planner {
         join(rows.GroupBy(std::move(keys), aggregates(false, true)), other.left, names);
       }
     } else {
-      const auto number_of_row = lookup.valid ? Fresh() : std::string();
-      if (lookup.valid) rows = rows.Sort(order).Window({}, {}, {RowNumber().Alias(number_of_row)});
+      // The join gives the matches of a row in the order of the values that it looks up, so whoever asks for the first one needs the places from before.
+      const bool by_place = std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; });
+      const auto number_of_row = lookup.valid || by_place ? Fresh() : std::string();
+      if (lookup.valid) rows = rows.Sort(order);
+      if (!number_of_row.empty()) rows = rows.Window({}, {}, {RowNumber().Alias(number_of_row)});
+      if (by_place) order.push_back({number_of_row});
       if (other.left.empty()) {
         // Each row with all rows of the other table.
         other.left.push_back(OnlyKey(work.query));
