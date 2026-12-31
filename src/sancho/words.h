@@ -36,7 +36,7 @@ inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
     "pair", "every", "split", "when", "distinct"});
 
 inline constexpr auto kFunctions = std::to_array<std::string_view>({
-    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "arg_min", "arg_max", "prior", "next", "exists",
+    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max", "prior", "next", "exists",
     "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least", "greatest", "float", "int", "decimal", "text",
     "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains",
     "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});

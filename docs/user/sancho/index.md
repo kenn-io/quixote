@@ -7,14 +7,19 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
 
 # Sancho
 
-**Experimental.** The language and its calls can still change in every release.
+**Experimental.** The language and its calls can still change in every release. If you are reading this file in the repository on GitHub, `--8<--` lines stand in place of included examples; for the complete pages with every example and result expanded, read [quixote.sh/sancho/](https://quixote.sh/sancho/) or the Markdown copies listed in [quixote.sh/llms.txt](https://quixote.sh/llms.txt).
 
 Sancho is a query language for agents and people, built for relational queries
 and time series on the same tables and engine as [SQL](../sql.md). A program is
 a list of tables: each table states what one row is and defines its columns
 from top to bottom. Before reading a row, Quixote checks column names, types,
-missing values, and time rules, and says where a mistake is and how to repair it. If you already know SQL, start with
-[Sancho for SQL users](from-sql.md).
+missing values, and time rules, and says where a mistake is and how to repair it.
+
+- **Coming from SQL?** Read [Coming from SQL](from-sql.md) for side-by-side queries.
+- **Time series and rolling windows?** Read [Time series and windows](time.md).
+- **Looking up a function?** Read [Built-in functions](functions.md).
+- **Sharing formulas or tables?** Read [User-defined functions, measures, and templates](reuse.md).
+- **Full grammar or fixing an error?** Read [Sancho reference](reference.md) and [Errors and diagnostics](errors.md).
 
 ## Start with orders and customers
 
@@ -156,7 +161,7 @@ windows (`prior`, `last 20 rows of`, `last 5 min of`), and calendar days across
 time zones. It also tracks when each derived row becomes known and refuses any
 query that reads future data unless you mark the column `hindsight`.
 
-See [Time and look-ahead](time.md) for trades, quotes, bars, late data, and
+See [Time series and windows](time.md) for trades, quotes, bars, moving averages, late data, and
 time zones.
 
 ## Run a program
@@ -174,7 +179,8 @@ only reads: it never modifies a table or opens a file.
 ### Find mistakes before there are data
 
 `session.check_sancho(program)` returns a mistake as data, with its line, columns,
-message, and repair hint, or an empty list. It gives only the first mistake.
+message, and repair hint, or an empty list (all fields and error repairs are in
+[Errors and diagnostics](errors.md#check-a-program-as-data)). It gives only the first mistake.
 Empty tables are enough, so an editor or an agent can check a query before touching data:
 
 ```python
@@ -188,8 +194,10 @@ Empty tables are enough, so an editor or an agent can check a query before touch
 ## What is missing
 
 Sancho does not replace SQL. Today it has no unions, no joins that return several
-matches for one row, no sessions, and no `rank`. Both languages read the same tables in the same
+matches for one row, and no sessions (full list in
+[Not supported yet](reference.md#not-supported-yet)). Both languages read the same tables in the same
 session, so you can use SQL wherever you need those.
 
-Next: [Sancho for SQL users](from-sql.md), [Time and look-ahead](time.md),
-[Reference](reference.md), and [Functions](functions.md).
+Next: [Coming from SQL](from-sql.md), [Time series and windows](time.md),
+[Built-in functions](functions.md), [User-defined functions, measures, and templates](reuse.md),
+[Sancho reference](reference.md), and [Errors and diagnostics](errors.md).

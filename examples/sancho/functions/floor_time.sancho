@@ -1,0 +1,10 @@
+let NY = "America/New_York"
+
+input trades
+  series sym : text
+  time   ts : instant
+
+table result: each row of trades where sym == "MSFT"
+  bar  = floor(ts, 5 min)
+  day  = floor(ts, 1 day, NY)
+  week = floor(date(ts, NY), 1 week)

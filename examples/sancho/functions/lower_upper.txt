@@ -1,0 +1,5 @@
+sym   lo         hi
+text  text       text
+AAPL  apple      TECHNOLOGY
+KO    coca-cola  DRINKS
+MSFT  microsoft  TECHNOLOGY

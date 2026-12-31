@@ -1,0 +1,9 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym
+  open        = first(price)
+  first_large = first(price where size >= 200)

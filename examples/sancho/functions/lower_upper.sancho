@@ -1,0 +1,8 @@
+input stocks
+  key sym : text
+  name : text
+  sector : text
+
+table result: each row of stocks
+  lo = lower(name)
+  hi = upper(sector)

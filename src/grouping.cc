@@ -1300,6 +1300,13 @@ uint64_t GroupState::KeyTextHash(size_t c, int64_t lane) const {
   return strings.HashOf(lane);
 }
 
+void GroupState::AppendDirectDictGroup(uint32_t code, bool valid, uint64_t count) {
+  partition_indexed_ = true;
+  keys_.push_back(valid ? static_cast<int64_t>(code) : 0);
+  valid_.push_back(valid ? 1 : 0);
+  if (aggregate_count_) accumulators_.push_back({.count = count});
+}
+
 uint64_t GroupState::KeyHash(size_t id) const {
   const auto key = Key(id);
   const auto valid = Valid(id);

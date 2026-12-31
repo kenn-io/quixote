@@ -1,0 +1,7 @@
+input stocks
+  key sym : text
+  name : text
+
+table result: each row of stocks
+  n     = length(name)
+  clean = trim(concat("  ", sym, "  "))

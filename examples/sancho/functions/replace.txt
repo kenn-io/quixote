@@ -1,0 +1,5 @@
+sym   plain
+text  text
+AAPL  Apple
+KO    Coca Cola
+MSFT  Microsoft

@@ -345,6 +345,13 @@ that of the last symbol. In a table without a time it is the last one after a `s
 
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
   the first one.
+- `time_mean(q.bid)` goes over rows of another table that are cut at an end `B`, and over the row
+  that is valid at the start `A` in any case. The value of a row with the time `t` counts from
+  `max(t, A)` until the time of the next of these rows, or until `B`, and no longer than until
+  `t + D` with `for up to D`. The result is the sum of value times length by the sum of the lengths,
+  both over the values that are there. If that is 0, it is the value of the last row, if it is
+  there and not older than `D` at `B`. This is what a cut that ends a moment later tends to. Rows that
+  are not known yet are no next rows, so before one of them the value holds until `B`.
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
 - **A sum of floats depends on the order in which it is added up,** and threads add up in another
   order each time. Mostly only the last digits differ from run to run. Where large numbers cancel

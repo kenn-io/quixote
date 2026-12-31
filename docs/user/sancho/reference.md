@@ -1,16 +1,13 @@
 ---
 type: Reference
 title: "Sancho reference"
-description: "Every rule of the query language Sancho as it runs today: grammar, types, tables, lookups, windows, calls and errors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
+description: "Complete language rules for Sancho: grammar, types, roles, tables, lookups, windows, operators, missing values, and calling from Python, C++, and ADBC."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
 ---
 
 # Sancho reference
 
-**Experimental.** This page and the one with the [functions](functions.md) have the whole of what runs today.
-What they do not mention is refused, most often with a message that ends with `is not supported yet`
-([list](#not-supported-yet)). For an introduction, read [Sancho](index.md). For the rule against later data and
-for days, read [Time and look-ahead](time.md).
+**Experimental.** This page covers the grammar and core rules of Sancho. See [Built-in functions](functions.md) for every function, [User-defined functions, measures, and templates](reuse.md) for reuse and parameters, [Time series and windows](time.md) for look-ahead rules and time zones, and [Errors and diagnostics](errors.md) for error messages and `check_sancho`. Anything not covered here is refused, most often with `is not supported yet` ([list](#not-supported-yet)).
 
 A complete program, and its result on the tables of
 [trades and quotes](time.md#trades-quotes-and-bars):
@@ -25,10 +22,10 @@ A complete program, and its result on the tables of
 
 ## Lines and names
 
-- A program is a list of declarations: `input` and `table`, and
-  [`let` and `parameter`](#values-for-the-whole-program) for values that all tables can use, and
-  [`function`](#functions-of-your-own) for calculations. Each can use only what stands above it. The last `table` is the result. A program needs
-  at least one. [`define` and `measure`](#definitions-and-measures) name values of one input or table. `hindsight table` marks a table that [uses later data](time.md#look-at-what-came-later).
+- A program is a list of declarations: `input` and `table`, plus
+  [`let` and `parameter`](reuse.md#program-values-and-parameters) for whole-program values and
+  [`function`](reuse.md#user-defined-functions) for calculations. Each can use only what stands above it. The last `table` is the result. A program needs
+  at least one. [`define` and `measure`](reuse.md#definitions-and-measures) name values of one input or table. `hindsight table` marks a table that [uses later data](time.md#look-at-what-came-later).
 - A declaration begins in the first column. Its lines are indented by two or three
   spaces. A line that is indented by four or more continues the line above. Tabs are
   refused.
@@ -38,7 +35,7 @@ A complete program, and its result on the tables of
   are no quoted names, so a column with a space in its name needs a view.
 - These words cannot be names: `and or not if else otherwise is in like from after before
   through where within all of as true false missing present this`. Any other word can be
-  the name of a column, also `known`, `rows` or the name of a function or a table: `last = max(ts)` is fine.
+  the name of a column—including `at`, `known`, `rows`, a table name such as `orders`, or a function name such as `weekday` or `last` (`last = max(ts)` is fine).
 
 ## Inputs
 
@@ -62,7 +59,7 @@ is rounded or converted from text.
 | `date` | DATE | `date32` |
 | `date in "America/New_York"` | DATE. These are days of that place. | `date32` |
 | `time_of_day` | TIME | `time64[ns]` |
-| `duration` | none: declare the number, and write `size * 1 s` | none: divide by a unit, as in `gap / 1 s` |
+| `duration` | none: declare the number, and write `size * 1 s` | none in the final result (allowed in `let` and intermediate tables; divide by a unit, as in `gap / 1 s`, for the final output) |
 
 - **A BIGINT is an `int`,** and no `float`, because not every one has the same value there.
   Beside a `float` it can be used as it is, as in `price * size`.
@@ -80,7 +77,7 @@ is rounded or converted from text.
 | Role | Meaning | Rules |
 | --- | --- | --- |
 | `series` | The rows with the same value belong together, such as the trades of one symbol. | One or more columns. Values can be missing. |
-| `time` | Orders the rows of a series, and says when each one was known. | One column without `?`, of the type `instant`, or `date in "America/New_York"` for data by day. A date without a place has no end, so it cannot be the time. |
+| `time` | Orders the rows of a series, and says when each one was known. | One column without `?`, of the type `instant`, or `date in "America/New_York"` for data by day. A date without a place has no end, so it cannot be the time. An input with a `time` can leave out `series`; without one, all rows form one sequence in time order. |
 | `key` | No two rows have the same values here, so `t[k]` finds one row. | One or more columns, without `?`. Two rows with one key are an error only if a lookup asks for it. |
 
 A role stands in front of a column, or on a line of its own below it. Such a line can name
@@ -100,10 +97,10 @@ several columns, and a column can have several roles:
 | `table t: each row of s` | each row of `s` |
 | `table t: each group of s by a, b` | each combination of `a` and `b` in `s`. Rows in which a key is missing are one group. A group of which a `where` drops all rows does not appear. |
 | `table t: one group of s` | the whole of `s`, also if it has no rows |
-| `table t = bars(s, 5 min)` | what [the table `bars` with parameters](#tables-with-parameters) says |
+| `table t = bars(s, 5 min)` | what [the table `bars` with parameters](reuse.md#tables-with-parameters) says |
 
 `s` is an input or a table above. A key behind `by` is a column of `s`, or a calculation with a name:
-`by sym, start = floor(ts, 5 min), large = size >= 200`. The name of a [definition](#definitions-and-measures) of `s` is enough.
+`by sym, start = floor(ts, 5 min), large = size >= 200`. The name of a [definition](reuse.md#definitions-and-measures) of `s` is enough.
 
 **Columns that are there by themselves.** A table with `each row of s` has the key, the
 series and the time of `s`, and they keep their roles. A table with `each group of s by a, b`
@@ -118,7 +115,7 @@ order of the source. Missing values come last.
 
 **A table made row by row from a sorted one keeps that order,** also through several tables. So `sort by` in one table and
 `first 10 rows` in the next give the first ten of the sorted rows. If the table has a time, `prior`, windows, lookups and the
-functions [`first` and `last`](functions.md#first-and-last) go by the time all the same.
+functions [`first`](functions.md#first) and [`last`](functions.md#last) go by the time all the same.
 
 ### Lines of a table
 
@@ -127,8 +124,8 @@ functions [`first` and `last`](functions.md#first-and-last) go by the time all t
 | `name = value` | A column of the result. | every table |
 | `let name = value` | A helper. It is no column. | every table |
 | `let name = last(…)` | A name for a row of another table, or for many. `name.column` is a value. | every table |
-| `keep a, b` | Takes columns over from the source. The value of a [definition](#definitions-and-measures) becomes a column. | `each row of` |
-| `keep vwap` | The same for a [measure](#definitions-and-measures) of the source. | groups |
+| `keep a, b` | Takes columns over from the source. The value of a [definition](reuse.md#definitions-and-measures) becomes a column. | `each row of` |
+| `keep vwap` | The same for a [measure](reuse.md#definitions-and-measures) of the source. | groups |
 | `keep all` | All columns of the source that this table does not define itself. | `each row of` |
 | `keep all except a, b` | The same without some. | `each row of` |
 | `where condition` | Only the rows for which the condition is true. In a table of groups, it chooses the rows that go into the groups, so it stands above the calculations. | every table |
@@ -143,7 +140,7 @@ These come after the columns, in this order:
 | `first 10 rows` | Only these rows. |
 | `first 2 rows for each sector` | The first two for each value of one or more columns. |
 | `keep only a, b` | Only these columns, in this order. |
-| `define name = value`, `measure name = value` | [Names for the tables below](#definitions-and-measures), and no columns. Also at the end of an input. |
+| `define name = value`, `measure name = value` | [Names for the tables below](reuse.md#definitions-and-measures), and no columns. Also at the end of an input. |
 
 ```sancho
 --8<-- "examples/sancho/largest.sancho"
@@ -197,10 +194,17 @@ A lookup never changes the number of rows. The other table is an input or a tabl
 - **`k`** is a value with the type of the series, often the column of the same name. If `T` has
   several series, write all of them in their order: `last(quotes of (sym, venue) through ts)`. A
   fixed value is fine too: `last(quotes of (sym, "NYSE") through ts)`.
-- **The cut** says until when, and also from when. [All cuts](time.md#look-back) are `from`, `after`, `before`,
-  `through`, `at` and `known by`. In a table with a time, a lookup into another one with a time needs an end.
+- **The cut** says which times count (in a table with a time, a lookup into another timed table needs an upper bound; see [Look back](time.md#look-back)):
+
+  | Cut | Included |
+  | --- | --- |
+  | `through ts` | up to and including `ts` |
+  | `before ts` | strictly before `ts` (without `ts`) |
+  | `known by ts` | known at or before `ts` (includes rows known at exactly `ts`) |
+  | `at ts` | equal to `ts` |
+  | `from a` / `after a` | lower bound, with (`from`) or without (`after`) `a` |
 - If several rows have the last time, the one that comes last in the data is taken.
-- **A column of the row** always has a type with `?`, because there may be no such row. Ask with `row is present`.
+- **A column of the row** has a type with `?` until a condition has said that the row is there (`where q is present` removes `?`).
 - **In a table of groups, a row from `let` belongs to the whole group.** With `let q = last(…)`, `sum(size) * q.bid` works and
   `sum(size * q.bid)` is refused. For a row of its own for each member, write the lookup inside:
   `sum(size * last(quotes of sym through ts).bid)`.
@@ -243,53 +247,64 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
   is compared in the condition does not count as a cut.
 - **`prior` and windows go along the rows of their own table only,** and not along `t`. For the price before a row of `trades`, make a
   table with `former = prior(price)` first, and read `t.former` here.
-- **A condition without `==`** compares each row with all rows of the other table. For two large tables that takes long.
-- **Slow in this release:** over a range of time, a function that also uses the current row inside goes through the whole series for each
-  row, as in `sum(near.price - price)` or `count(near where near.price > price)`.
-  With 20,000 rows in one series that takes seconds. The same as a [join with a range in SQL](../sql.md#joins-and-common-table-expressions)
-  takes milliseconds. Functions of the other table alone take milliseconds, also `median(near.price)` and `corr(near.price, near.size)`.
-- `count(own)` counts the rows, `exists(own)` asks whether there is one, and `count(own where own.size > 100)` counts some of
-  them. All others take a column: `sum(own.size)`, `max(own.price * own.size)`.
+- `count(own)` counts the rows, `exists(own)` asks whether there is one, and `count(own where own.size > 100)` or `exists(own where own.size > 100)` filters them. All others take a column: `sum(own.size)`, `max(own.price * own.size)`.
 - For a table without a series there is no `last(T through ts)`. Write `last((market as m through ts).price)`.
+- For lookups over large tables that run slowly in this release, see [What is slow](#what-is-slow).
 
-## Look along the rows
+## Where in four places
 
-These functions go over rows of the same series, in the order of their time:
+`where` chooses rows at a different stage depending on where it stands:
 
-| | Rows |
-| --- | --- |
-| `prior(price)`, `prior(price, 2)` | the row before, or two before. Missing if there is none. |
-| `mean(last 20 rows of price)` | this row and the 19 before it. Missing until there are 20. |
-| `mean(last up to 20 rows of price)` | the same, but it takes what is there |
-| `sum(last 5 min of size)` | those less than 5 minutes old, with this one. A row that is exactly 5 minutes old is out. |
-| `max(history of price)` | all up to this one |
-| `count(this within ts)` | all rows of the table with the same `ts`, also of other series |
-| `sum(size within sym)`, `count(this within all)` | all rows with the same `sym`, or of the whole table. Also without a time. |
-| `next(price)`, `max(next 5 rows of price)`, `max(next 5 min of price)` | those after this one. The windows take what is there. |
+| Place | Example | When it runs |
+| --- | --- | --- |
+| Table header | `each row of trades where size >= 100` | Filters source rows first, before groups, windows, or columns. If the source has no time, `by time x where x is present` in the header lets `x` put the groups in order; in a line below, `where` comes too late for that. |
+| Table line | `where sym == "AAPL"` | Filters source rows before windows or aggregates; dropped rows compute nothing. In `each group of`, it chooses rows entering the groups and must stand above column lines. (Use `having` to filter finished rows.) |
+| Behind rows of another table | `quotes as q through ts where q.sym == sym and q.bid >= 180.25` | Filters the other table's rows *before* `last((…).bid)`, `count(…)`, or another function sees them. A lookup of a single row, `last(…).bid`, takes no `where` yet. |
+| Inside a function | `mean(history of price where size >= 200)` | Filters only the rows entering that one aggregate, *after* the group, window, or lookup set is formed; the row itself stays. |
 
 ```sancho
---8<-- "examples/sancho/windows.sancho"
+--8<-- "examples/sancho/where_places.sancho"
 ```
 
 ```text
---8<-- "examples/sancho/windows.txt"
+--8<-- "examples/sancho/where_places.txt"
 ```
 
-- **`next` and most of `within` look ahead.** In a table with a time they need the mark `hindsight`. `within ts` does not,
-  because all these rows have the same time.
-- **Rows of one time have an order,** that of the data. A row never sees those behind it with `last … of` and `history of`.
-- `this` stands for the row itself: `count(history of this)` numbers the rows of each series.
-- **20 rows are 20 rows,** also if the price is missing in some of them. The mean then leaves those out.
-- `last 20 rows of` is missing if there are fewer. `next 5 rows of` is not: whoever needs all five asks for
-  `count(next 5 rows of this) == 5`.
-- **What is looked along can be calculated,** and then each row computes it for itself: `mean(last 20 rows of price - prior(price))`
-  is the mean of 20 changes.
-- **`where` inside of a function** chooses among the rows: `last(history of price where side == "sell")` is the price of the last sale.
-- The size can be a value of the program: with `let n = 20`, write `last n rows of price`, and with `let back = 5 min`,
-  `last back of price`.
-- In a table of groups they go along the groups: `change = close - prior(close)` works below `close = last(price)`.
+## What is slow
+
+Two patterns over another table scan many rows per row in this release:
+
+- **A lookup condition without `==`** (`orders as o where o.amount > amount`) compares every row with every row of the other table. On two large tables, keep SQL or join on an equality key.
+- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds.
+
+<a id="look-along-the-rows"></a>
+## Windows and rolling rows
+
+These forms run over rows of the same series in the order of their `time`—for moving averages, rolling totals, running totals (`cumsum`), lag and lead (`prior` and `next`), row numbers (`row_number`), and partition totals (`within`). See [Moving averages and rolling windows](time.md#moving-averages-and-rolling-windows) for a worked example.
+
+| Form | Rows |
+| --- | --- |
+| `prior(price)`, `prior(price, 2)` | The row before, or two before (SQL `lag`). Missing if there is none. |
+| `mean(last 20 rows of price)` | Rolling window of this row and the 19 before it (moving average). Missing until 20 rows exist. |
+| `mean(last up to 20 rows of price)` | Same, taking what is there on the first rows. |
+| `sum(last 5 min of size)` | Rows less than 5 minutes old, including this one. A row exactly 5 minutes old is out. |
+| `max(history of price)` | Running aggregate over all rows up to this one (`count(history of this)` is `row_number`, `sum(history of x)` is a running total). |
+| `count(this within ts)` | All rows of the table with the same `ts`, across series. |
+| `sum(size within sym)`, `sum(size within (sym, day))`, `count(this within all)` | All rows with the same partition key(s), or the whole table. Also works without a time. |
+| `next(price)`, `max(next 5 rows of price)`, `max(next 5 min of price)` | Rows after this one (SQL `lead` and forward windows). Forward windows take what is there. |
+
+- **`next` and most of `within` look ahead.** In a table with a time they need `hindsight`. `within ts` does not, because all those rows have the same time.
+- **Rows of one time have an order,** that of the data. A row never sees later rows of the same time with `last … of` and `history of`.
+- **`this` stands for the row itself:** write `count(history of this)` or `count(history of this where side == "buy")`.
+- **20 rows are 20 rows,** even if `price` is missing in some of them. The aggregate skips the missing values.
+- **`last 20 rows of` is missing until 20 rows exist,** even for `count` and `sum`. `next 5 rows of` is not: ask `count(next 5 rows of this) == 5` if you need all five.
+- **Two-argument aggregates** put the window before both arguments or `within` after both: `arg_max(last 5 rows of price, size)`, `arg_max(price, size within ts)`.
+- **What is looked along can be calculated,** and each row computes it for itself: `mean(last 20 rows of price - prior(price))` is the moving average of 20 changes.
+- **`where` inside an aggregate** filters the rows in the window: `last(history of price where side == "sell")` is the price of the last sale.
+- **The window size can be a whole-program value:** with `let n = 20`, write `last n rows of price`; with `let back = 5 min`, write `last back of price`.
+- **In a table of groups,** windows go along the groups: `change = close - prior(close)` works below `close = last(price)`.
 - **Along days, count rows,** as in `last 5 rows of close`. `last 48 h of` is refused there, because days differ in length.
-- The rows of `one group of` are a single one, so nothing can look along them.
+- `one group of` has a single row, so windows are refused there.
 
 Without a time, `within` still works:
 
@@ -336,8 +351,8 @@ another order.
   `price * (1 - 0.25)` is refused, because the brackets give a decimal. Write
   `price * float(1 - 0.25)`.
 - If a side is missing, the result is missing.
-- `x ^ y` is a `float`, and missing where there is none, as for `0 ^ -1`.
-- Texts have no operators but comparisons and `like`. [`concat`](functions.md#texts) joins them.
+- `x ^ y` is a `float`, and missing where there is none, such as `0 ^ -1` or `(-1) ^ 0.5`.
+- Texts have no operators except comparisons and `like`. [`concat`](functions.md#concat) joins them.
 
 **With times:**
 
@@ -361,6 +376,8 @@ another order.
 | `x is missing`, `x is present` | Also for a row: `quote is present`. |
 | `not`, `and`, `or` | |
 
+- **A `bool` column is a condition by itself:** write `where ok` or `count(where ok)`.
+- **`==`, `like`, `starts_with`, `ends_with`, and `contains` are case-sensitive.** Compare `lower(x)` for case-insensitive matching.
 - **A comparison with a missing value is missing,** and so are `in` and `like`. `where` keeps only what is
   true, so such a row is dropped. `same as`, `is missing` and `is present` are never missing.
 - `and` and `or` need only one side if that settles it: `false and x` is false, `true or x` is true.
@@ -372,9 +389,9 @@ another order.
 ## Missing values
 
 A type with `?` can have missing values, and one without never has. Sancho works that out for every
-column before it reads any data.
+column before it reads any data. An empty text `""` is a value, not `missing`: `count(note)` counts it and `note is present` is `true`.
 
-- **`x otherwise y`** is `y` where `x` is missing. If `y` cannot be missing, neither can the result.
+- **`x otherwise y`** (SQL `COALESCE` / `IFNULL`) is `y` where `x` is missing. If `y` cannot be missing, neither can the result.
 - **Beside a sum, a product, a minus sign or a `not`, `otherwise` needs brackets,** because it could be
   read in two ways: `(price - fee) otherwise 0`, or `price - (fee otherwise 0)`. Beside a comparison it
   needs none: `price > 10 otherwise false`.
@@ -394,134 +411,9 @@ column before it reads any data.
 --8<-- "examples/sancho/missing.txt"
 ```
 
-## Functions
-
-The [functions](functions.md) have a page of their own. You can [add your own](#functions-of-your-own).
-
 ## Values for the whole program
 
-`let name = value` in the first column names a value for all tables below it. `parameter name : type = value`
-is one that the caller can replace. Both can use only values above them, and no columns.
-
-```sancho
---8<-- "examples/sancho/conditions.sancho"
-```
-
-```text
---8<-- "examples/sancho/conditions.txt"
-```
-
-Give the values by name: `session.sancho(program, params={"least": 200})`. A parameter without a value in
-the program has to be given. A value fits by the rule for the types of columns: `3` is a `float` too, and
-`0.1` is no `int`. In Python, an `instant` is a `datetime` with a time zone, and a `date` and a `time_of_day` are those of
-the module `datetime`. A value is never read as text of the program, so nobody can smuggle anything in.
-
-- **For a length of time, take a number,** as in `parameter minutes : int` ([example](time.md#let-the-caller-set-how-far-to-look-back)).
-  Python has no value for a `duration`.
-- **The program is checked with the values.** So a cut such as `through ts + minutes * 1 min` can be accepted for -5 and refused
-  for 5.
-- ADBC cannot give values yet.
-
-## Functions of your own
-
-`function name(a, b) = value` in the first column gives a calculation a name. A use stands for the value with its arguments in the
-places of `a` and `b`, as if in brackets:
-
-```sancho
---8<-- "examples/sancho/own_functions.sancho"
-```
-
-```text
---8<-- "examples/sancho/own_functions.txt"
-```
-
-- **It works wherever its value would.** `vwap` above goes over rows of another table in `fills`, and over the rows of a group in `result`.
-- **The body names only its parameters,** values for the whole program above it, and functions above it. A column or a table has to
-  come from where the function is used. So `price` in a body is never the column of a table by accident.
-- **An argument is one value, or rows that have a name.** With `function vwap(r) = sum(r.price * r.size) / sum(r.size)` and
-  `let near = quotes of sym through ts`, write `vwap(near)`. A window belongs into the body, or around one value: `vwap(last 20 rows of price, size)`
-  is refused.
-- **A parameter can be a size,** as in `function smooth(x, n) = mean(last n rows of x)`. Its argument is then the same for all rows.
-- **Types are checked where it is used.** `function change(x) = x - prior(x)` works for prices and for times. A function that looks ahead
-  needs `hindsight` in each table that uses it.
-- A function cannot use itself.
-
-A mistake in a body has two places, and the message names both: first the body, and then the use.
-
-```sancho
---8<-- "examples/sancho/two_places.sancho"
-```
-
-```text
---8<-- "examples/sancho/two_places.txt"
-```
-
-## Definitions and measures
-
-A name for a calculation can also belong to a table. `define` names a value of each row, and `measure` a value of many rows. They
-stand at the end of an input or a table, and every table below can use them:
-
-```sancho
---8<-- "examples/sancho/definitions.sancho"
-```
-
-```text
---8<-- "examples/sancho/definitions.txt"
-```
-
-| Where | A definition | A measure |
-| --- | --- | --- |
-| in `each row of trades` | `paid`, like a column | |
-| in a table of groups of `trades` | `max(paid)`, or a definition behind `by` | `vwap` |
-| for many rows of `trades`, `let near = trades of …` | `max(near.paid)` | `near.vwap` |
-| for one row of `trades`, `let t = last(trades of …)` | `t.paid`, missing if there is no such row | |
-
-- **They are no columns.** Nothing is calculated for one that nobody uses. `keep over` makes a column of it.
-- **A definition can be a row,** as `quote` above. Then `quote.bid` is a value.
-- **The body names only columns of its own table,** definitions above it there, and values, functions and tables above. A name
-  means the same at every use, whatever has that name there.
-- **It has to be right for every row of its table.** It is checked where it stands, so a `where fee is present` in a table that uses it does not
-  help. Write `fee otherwise 0` in the body.
-- **A measure stays right for every group,** because it goes over the rows of that group. Do not take the mean of a column `vwap`: that gives
-  a small group the weight of a large one.
-- **For some of the rows,** write a condition: `vwap(where size >= 200)`, or `near.vwap(where near.size >= 200)`. It holds for each function in the measure.
-- **`keep all` hands them on** to the new table, each one if all columns that it needs are still there and mean the same. `keep only` drops those
-  that lose a column. Other tables have only their own.
-- **A definition that looks ahead** needs `hindsight` in each table that uses it.
-- In a definition, nothing goes along the rows: `prior(price)` or `mean(last 20 rows of price)` is a column of a table.
-- `max(near.over)` is not supported yet, because `over` looks into a third table for each of these rows. Keep it as a column first.
-
-**Which one to take:** a definition or measure if the value belongs to one table, such as what `vwap` means for `trades`. A
-[function](#functions-of-your-own) if other tables with other columns need it too. A measure can call a function.
-
-## Tables with parameters
-
-`table bars(T, width, value = price): …` describes how a table is made. `table hours = bars(trades, 1 h)` makes one:
-
-```sancho
---8<-- "examples/sancho/tables_with_parameters.sancho"
-```
-
-```text
---8<-- "examples/sancho/tables_with_parameters.txt"
-```
-
-- **A parameter stands for a table or for a value.** What it is, its use in the text decides: `T` above is a table and `value` a value. A number of
-  rows works too, as in `mean(last n rows of price)`. For a column of `T`, write its name, or `T.price`.
-- **What is given for a value means the columns of the table that is given,** here `ask` and `bid` of `quotes`. A line of `bars` that has the same name
-  changes nothing. It can also look along the rows, as in `price - prior(price)`, or be an aggregate for a table of groups.
-- **Give values in their order, or by name:** `bars(quotes, 1 h, value: ask - bid)`. Those with a default stand last and can be left out. A default can be a
-  column of the table that is given.
-- **The text knows only what stands above it.** If a name in it is a value or a table above and also a column of the given table, the program is refused.
-  Nobody who reads the text could see which one is meant. Write `T.limit` for the column: that is always the one of `T`.
-- **It is checked for each table that is made with it.** So `price` in it needs a table with such a column. A message names the line in the text and the line that
-  makes the table. Without any table, only its grammar and its parameters are checked.
-- **An `otherwise` or a `hindsight` can be there for one table only.** It is a mistake only if no table needs it.
-- **Every table that is made needs a name of its own.** `each row of bars(trades, 1 h)` is not supported yet. The table has its lines in `bars`. For more of
-  them, write `table more: each row of hours` and `keep all`.
-- Its [definitions and measures](#definitions-and-measures) belong to each table that is made. They cannot use a parameter that is given columns.
-
-**Which one to take:** a function for a value, and a table with parameters if several tables have the same rows and lines.
+`let`, `parameter`, user-defined functions, definitions, measures, and tables with parameters now have their own page: see [User-defined functions, measures, and templates](reuse.md#program-values-and-parameters).
 
 ## Run a program
 
@@ -531,105 +423,26 @@ stand at the end of an input or a table, and every table below can use them:
 | C++ | `session.Sancho(program, params, tables)` | a `quixote::Query` |
 | ADBC | statement option `quixote.statement.language` = `sancho`, then the program as the query | the Arrow stream of the result |
 
-**To look for mistakes only,** call `session.check_sancho(program, params=None, tables=None)`, in C++ `CheckSancho`. It gives a list
-that is empty if `sancho` would accept the program. Each mistake has these fields:
-
-| Field | |
-| --- | --- |
-| `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
-| `line`, `column`, `end_line`, `end_column` | the place, counted from 1 in characters. The end is behind the last character. |
-| `message`, `hint` | what is wrong, and what to write. The hint can be empty. |
-| `uses` | If the place is in a [function](#functions-of-your-own) or a [definition](#definitions-and-measures) of the program, or in a [table with parameters](#tables-with-parameters), a list of where that is used: first itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
-
-It gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
-([example](index.md#find-mistakes-before-there-are-data)).
-
 `tables` maps names to sources for this call only, and its names come before those of the
-session. `params` maps the names of [parameters](#values-for-the-whole-program) to their values. A column of the result whose type has no `?` is
+session. `params` maps the names of [parameters](reuse.md#program-values-and-parameters) to their values. A column of the result whose type has no `?` is
 marked as not nullable in the Arrow schema.
 
-In Python a mistake in the program is a `ValueError`, data of another type a `TypeError`, and a
-part of the language that does not run yet a `NotImplementedError`. Names and types are checked
-before any data is read. Only a value that the type does not allow is found while the query
-runs.
+To check a program without reading data, see [`session.check_sancho` and diagnostics](errors.md#check-a-program-as-data).
 
 ## Errors and what to do
 
-A message names the line and the column, both counted from 1, and often has a second line with
-the repair. A value that does not fit is found while the query runs, and the message then also shows the
-line of the program.
-
-| Message | Repair |
-| --- | --- |
-| `'x' is not known yet when its row is (at ts): …` | The column would use later data. The rest of the message says which. Add a cut such as `through ts` or `known by ts`, or mark the column with `hindsight` if you mean it. [More](time.md) |
-| `` `where` looks ahead`` | The same for the choice of rows. Then the whole table needs the mark: `hindsight table`. |
-| `which rows are the first is settled only at the end of the data` | Write `first 10 rows for each ts`, or `hindsight table`. |
-| `'result' has a time, but 'best' is complete only at the end of the data` | A table made from a marked one needs the mark too, or no time. |
-| `'x' is known with its row and needs no `hindsight`` | Leave out the mark. |
-| `'quotes' is a table with many rows` | Pick one: `last(quotes of sym through ts).mid`. |
-| `this is a row, and one value is needed` | Write a column behind it: `last(…).mid`. |
-| `'quote' is a row` | Write a column of it: `quote.mid`. |
-| `'price' has many values in a group` | Use `max(price)` or `min(price)`, or put `price` behind `by`. |
-| `there is no 'price' in the function `f`` | Make it a parameter: `function f(x, price) = …`. |
-| `'vwap' is a measure, and needs many rows` | Use it in a table of groups, or name some rows: `let near = trades of …`, and then `near.vwap`. |
-| `'limit' is a value above and also a column of 'quotes'` | In a table with parameters nobody can see which one is meant. Write `T.limit`, or give the value another name. |
-| `there is no 'price' in 'quotes' above` | The default of a parameter is no column of this table. Give another value, as in `value: bid`. |
-| `only a measure takes a condition` | Put the condition into a function: `max(near.price where near.size > 1)`. |
-| `'trades' defines it, and 'fills' hands on only what it has all columns for` | Write `keep all` in `fills`, or define it there again. |
-| `` `keep` is for a table of rows, or for measures `` | In a group, write a function: `price = max(price)`. |
-| `this condition can be missing, and then neither side is right` | Ask `x is present` first, or write `(condition) otherwise false`. |
-| `` `otherwise` can be read in two ways here `` | Put brackets around the one that you mean. The second line shows both. |
-| `this is never missing, so `otherwise` has nothing to do` | Leave `otherwise` out. |
-| `comparisons cannot be chained` | Write `x from a before b`. |
-| `'=' defines a name` | Compare with `==`. |
-| `nothing equals missing` | Ask `x is missing`. |
-| `after `is` stands `missing` or `present`` | There is no `is null` and no `is not`. |
-| `int and text cannot be compared` | Compare values of one kind. |
-| `an int is compared with a float, and not every int is one` | Write `float(size)`. |
-| `a decimal and a float have no exact result together` | Write `float(x)` for the decimal. |
-| `` `where` chooses the rows of the groups, so it stands above the lines that calculate `` | Move it up. To choose among the groups, make a second table with `where`. |
-| `the program needs values for its parameters: 'least', 'most'` | Give them in `params`, or write one into the program. |
-| `` `where` chooses the rows, so it cannot look at other rows yet`` | Calculate it in a column, and choose with `having` or in a table below. |
-| `` `mean` needs many rows`` | Say which: `mean(last 20 rows of price)`, `mean(history of price)`, or make a table of groups. |
-| `the rows of 'result' have no order` | `prior` and windows need a `time` in the input. |
-| `these are many rows, and one value is needed` | Write a function: `max(past.size)`. |
-| `'q' was found for a whole group, and this is about each of its rows` | Write the lookup inside of the function, or take the total first: `sum(size) * q.bid`. |
-| `'t' is a row of another table, and `prior`, `next` and windows go along the rows of this one` | Calculate it as a column of that table first. |
-| `this line comes too late` | First the columns, then `having`, `sort by`, `first`, `keep only`. |
-| `'customers' has no key` | Write `key` in front of the column in the input. |
-| `'customers' has several rows with this key` | The data have the key twice. Remove one, or choose with `last(…)`. |
-| `the keys 'a' and 'b' are both times` | Write `time` in front of the one that orders the groups. |
-| `'span' is a length of time, and a result has none` | Divide it: `span / 1 s`. |
-| `where a day begins depends on the time zone` | Add the zone: `floor(ts, 1 day, "America/New_York")`. |
-| `instant + period has no meaning` | Write `ts + 24 h`, or count from `date(ts, zone)`. |
-| `integer overflow: a result of * does not fit into an int` | Calculate with `float(x)`, or with `decimal(x, 38, 0)`. |
-| `an aggregate inside of another one` | Make a table for the inner one, and a second table on top of it. |
-| `'price' can be the column of trades or the 'price' above` | Write `trades.price`, or give the line above another name. |
-| `there is no 'prise' here` | The second line lists the names that are there. An `input` has only the columns that it lists, and a table those that it keeps or defines. |
-| `there is no table 'trade' above` | A table can use only what stands above it. |
-| `there is no table 'typo'` | The session has no such table. Register it, or pass it in `tables`. |
-| `the table 'data' has no column 'Small'` | The second line lists the names in the data. Upper and lower case count. |
-| `'x' is already defined in this table` | Choose another name. |
-| `'sym' is already a column of this table` | The key, the series and the time are there by themselves. Leave the line out. |
-| `'sym' has a role in 'trades', so it is always kept` | Leave it out behind `except`. |
-| `'quotes.sym' is text, and this is float` | Behind `of` stands the value of the series, such as `sym`. |
-| `the series of 'quotes' are sym, and here are 2 values` | Give one value for each series, in their order. |
-| `data.word is a utf8 in the data, which is no int` | Declare the type that the data has, or convert it in a view. |
-| `wide.e is a uint64 in the data, which is no float` | Declare it as `int`, and write `float(e)` where you calculate. |
-| `data.local is a timestamp(us), which names no moment without its time zone` | Use a view with `local AT TIME ZONE 'UTC'` if the time is UTC, or `local AT TIME ZONE 'America/New_York'` if it is local there. |
-| `a value of numbers.y is missing, and its type allows none` | Write a `?` behind the type in the `input`. |
-| `a tab` | Indent with spaces. |
+All error messages, Python exception types, and `check_sancho` fields now have their own page: see [Errors and diagnostics](errors.md).
 
 ## Not supported yet
 
 These belong to the language, and the message for them ends with `is not supported yet`:
 
-- **Declarations:** `use`, and a [table with parameters](#tables-with-parameters) that is made without a name of its own
+- **Declarations:** `use`, and a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
+- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
-  [a table of groups](functions.md#over-many-rows).
+  [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
   ([write this](#many-rows)), and a `where` for a single row
 
