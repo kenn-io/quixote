@@ -18,6 +18,7 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "expression.h"
+#include "merge_parts.h"
 #include "pipeline.h"
 #include "run_test.h"
 #include "runtime.h"
@@ -36,7 +37,7 @@ struct Directory {
 
 // The memory of a query that says no to some requests: to `times` of them from number `first` on. Only those of at least so many
 // bytes have a number.
-struct Refused { size_t first = SIZE_MAX, times = 0; uint64_t bytes = 0; };
+struct Refused { size_t first = SIZE_MAX, times = 0; uint64_t bytes = 0; size_t cancel = SIZE_MAX; };  // Or the query is cancelled in that step.
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
@@ -81,7 +82,7 @@ struct Sort {
   bool ordered;     // Batches in another order say where their rows belong.
   const std::vector<int64_t> expected = Expected();
 
-  struct Outcome { bool failed; uint64_t written; size_t asked; };
+  struct Outcome { bool failed; uint64_t written; size_t asked, steps = 0; bool cancelled = false; };
 
   int64_t Size(size_t batch) const { return by == By::Codes ? shape.batches[batch] : (shape.batches[batch] + 3) / 4; }
   int64_t RowsBefore(size_t batch) const {
@@ -136,7 +137,8 @@ struct Sort {
     const auto [runtime, steps] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
     steps->Seed(refused.first);
     std::shared_ptr<Refusing> state;
-    bool failed = false;
+    bool failed = false, cancelled = false;
+    size_t count = 0;
     {
       Session session(runtime, memory);
       const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
@@ -146,7 +148,7 @@ struct Sort {
       std::mt19937 random(7);
       if (!ordered) std::ranges::shuffle(order, random);
       auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), std::make_shared<BoundPlan>(std::move(bound)), output, collect, contexts);
-      size_t given = 0, got = 0, count = 0;
+      size_t given = 0, got = 0;
       bool finished = false;
       const auto check = [&](const Batch& batch) {
         const auto& columns = Columns(batch);
@@ -167,6 +169,7 @@ struct Sort {
         }
         if (finished) return InvokeResult::Finished;
         CHECK(++count < 200'000);  // It comes to an end.
+        if (count == refused.cancel) query.Cancel();
         if (!channel->batch && !channel->finished) {
           if (given == order.size()) channel->finished = true;
           else {
@@ -192,15 +195,16 @@ struct Sort {
         steps->RunToEnd(*query);
         CHECK(got == expected.size());
       } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;
-        failed = true;
+        cancelled = error.code() == ErrorCode::Cancelled && count >= refused.cancel;
+        if (error.code() != ErrorCode::ResourceLimit && !cancelled) throw;
+        failed = !cancelled;
       }
       invoke = nullptr;
     }
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
     CHECK(!state->Used() && !state->in_sorts && !state->will_need && !state->sorts_on_disk);
-    return {failed, stats.total_spilled_bytes, state->asked};
+    return {failed, stats.total_spilled_bytes, state->asked, count, cancelled};
   }
 
   // The least memory with which it works, or with which it writes nothing, to about 2 %.
@@ -220,10 +224,10 @@ struct Tally {
   size_t runs = 0, failed = 0, wrote = 0;  // `wrote` counts the runs that gave all rows and went to disk only because of a refusal.
 };
 
-// Refuses one request of the sort after another, or only a sample of them, and as many after it.
-void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, bool sample, Tally& tally) {
+// Refuses one request of the sort after another, or only a sample of about so many, and as many after it.
+void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, size_t sample, Tally& tally) {
   const auto usual = sort.Run(memory, disk);
-  const auto step = sample ? 1 + usual.asked / 10 : 1;
+  const auto step = sample ? 1 + usual.asked / sample : 1;
   size_t start = 1;
   for (const size_t times : {size_t{1}, size_t{3}, size_t{12}, SIZE_MAX}) {
     for (size_t first = start++;; first += step) try {
@@ -234,6 +238,17 @@ void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& 
       std::cerr << sort.Show(memory, {first, times}) << std::endl;
       throw;
     }
+  }
+}
+
+// Cancels the query in one step after another, or in a sample of them. Run() looks whether anything is left behind.
+void CancelEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, bool sample) {
+  const auto steps = sort.Run(memory, disk).steps;
+  for (size_t step = 1; step <= steps; step += sample ? 1 + steps / 10 : 1) try {
+    (void)sort.Run(memory, disk, {.cancel = step});
+  } catch (...) {
+    std::cerr << sort.Show(memory) << ", cancelled in step " << step << std::endl;
+    throw;
   }
 }
 
@@ -256,7 +271,7 @@ void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk) {
 
 int main(int argc, char** argv) {
   const Directory disk;
-  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10};
+  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10};
   const bool all = argc > 3;
   const size_t part = all ? std::stoul(argv[2]) : 0, parts = all ? std::stoul(argv[3]) : 1;
   size_t number = 0;
@@ -272,12 +287,21 @@ int main(int argc, char** argv) {
           const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
           const auto before = tally;
           RefuseLargePieces(sort, disk.path);
-          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, !all, tally);
+          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, all ? 0 : 10, tally), CancelEach(sort, memory, disk.path, !all);
           if (all) std::cout << sort.Show(fits) << ": " << tally.runs - before.runs << " runs, " << tally.failed - before.failed << " failed, " << tally.wrote - before.wrote << " wrote" << std::endl;
         }
       }
     }
   }
+  // A merge of many small parts by several contexts. The first part has to go on where it was, and the others begin again.
+  const Shape many{"many batches", std::vector<int64_t>(60, 400)};
+  for (const bool ordered : {true, false}) {
+    const Sort sort{many, By::Numbers, {}, false, 4, ordered};
+    const auto divided = MergeParts::Divided().load();
+    for (const uint64_t memory : {320 << 10, 380 << 10}) RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
+    CHECK(MergeParts::Divided() - divided > 100);
+  }
+  std::cout << MergeParts::Divided() << " merges divided" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
   CHECK(tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs);
 }
