@@ -33,9 +33,17 @@ assert quixote.__version__ == sys.argv[1], quixote.__version__
 print("ok   Python", sys.version.split()[0], "on", sys.platform)
 EOP
 
+# Right after an upload, some of PyPI's servers do not list the version yet, and an installer says that there is none.
+install() {
+  for _ in {1..7}; do
+    uv pip install -q --refresh-package quixote-engine --python "$1" "quixote-engine==$version" pyarrow 2> log && return
+    sleep 20
+  done
+  return 1
+}
 for python in 3.11 3.14 3.15; do
   uv venv -q --managed-python --python "$python" "python-$python" &&
-    uv pip install -q --refresh-package quixote-engine --python "python-$python/bin/python" "quixote-engine==$version" pyarrow &&
+    install "python-$python/bin/python" &&
     "python-$python/bin/python" getting_started.py > log 2>&1 &&
     "python-$python/bin/python" which.py "$version" || { echo "FAIL Python $python"; tail -n 5 log; bad=1; }
 done

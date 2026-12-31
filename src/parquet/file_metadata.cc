@@ -8,6 +8,7 @@
 #include "integer.h"
 #include "kernels_ext.h"
 #include "file.h"
+#include "file_names.h"
 #include "scan_predicate.h"
 #include "table_columns.h"
 #include "temporal.h"
@@ -2233,9 +2234,17 @@ void RefuseFile(ErrorCode code, std::string_view why, std::string_view file) {
   throw EngineError(code, std::move(message));
 }
 
+// For a file that does not begin or end like Parquet. If its name says what it is instead, that explains more.
+[[noreturn]] void RefuseOther(std::string_view why, std::string_view path) {
+  const auto kind = OtherKindOfFile(path);
+  if (kind.empty()) RefuseFile(ErrorCode::Invalid, why, path);
+  throw EngineError(ErrorCode::Invalid, "'" + std::string(path) + "' is not a Parquet file, but " + std::string(kind) + " by its name. " +
+                    (kind == "a Vortex file" ? "Read it with read_vortex() in SQL or scan_vortex()" : "Read it with a library such as PyArrow or Polars and register the table"));
+}
+
 Footer FooterReader::Read(const File& file) {
   const auto size = file.size();
-  if (size < 12) RefuseFile(ErrorCode::Invalid, "Parquet file is too short", file.path());
+  if (size < 12) RefuseOther("Parquet file is too short", file.path());
   std::array<std::byte, 4> header;
   std::array<std::byte, 8> trailer;
   std::vector<std::byte> end;
@@ -2254,7 +2263,7 @@ Footer FooterReader::Read(const File& file) {
   if (!std::memcmp(trailer.data() + 4, "PARE", 4))
     RefuseFile(ErrorCode::NotImplemented, "encrypted Parquet is unsupported", file.path());
   if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    RefuseFile(ErrorCode::Invalid, "invalid Parquet magic", file.path());
+    RefuseOther("invalid Parquet magic", file.path());
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
   if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/ast.h"
 #include "cast_text.h"
+#include "file_names.h"
 #include "made_once.h"
 #include "parquet/compression.h"
 #include "stack_guard.h"
@@ -755,17 +756,27 @@ class Parser {
     }
     ExpectKw("to");
     if (Peek().kind != TokKind::String) Fail(Peek().pos, "expected destination path string in COPY TO");
+    const Position path_at = Peek().pos;
     c.path = Advance().text;
+    bool names_format = false;
     if (MatchSym("(")) {
-      if (!AtSym(")")) ParseCopyOptions(c);
+      if (!AtSym(")")) names_format = ParseCopyOptions(c);
       ExpectSym(")");
     }
+    if (names_format) return c;
+    // Nobody looks for a Parquet file behind such a name. Whoever wants one says so.
+    if (const auto kind = detail::OtherKindOfFile(c.path); kind == "a Vortex file")
+      Fail(path_at, "'" + c.path + "' is the name of a Vortex file, and COPY writes Parquet. Write (FORMAT VORTEX) behind it", ErrorCode::Invalid);
+    else if (!kind.empty())
+      Fail(path_at, "'" + c.path + "' is the name of " + std::string(kind) + ", and COPY writes only Parquet and Vortex. Write (FORMAT PARQUET) behind it for a Parquet file with this name",
+           ErrorCode::NotImplemented);
     return c;
   }
 
   // What stands in the parentheses after the path. Anything that is wrong is an error here, before a script runs its first
-  // statement and before a file is opened: an option taken for another one could replace a file that should stay.
-  void ParseCopyOptions(CopyAst& c) {
+  // statement and before a file is opened: an option taken for another one could replace a file that should stay. Returns
+  // whether FORMAT is among them.
+  bool ParseCopyOptions(CopyAst& c) {
     std::vector<std::string> given;
     Position format_at, compression_at, level_at;
     do {
@@ -804,12 +815,13 @@ class Parser {
     if (c.format != "parquet") {
       if (!c.compression.empty() || c.compression_level)
         Fail(c.compression.empty() ? level_at : compression_at, detail::FileFormatLabel(c.format) + " files do not take a COPY compression option");
-      return;
+      return true;
     }
     const auto codec = c.compression.empty() ? ParquetCompression::Zstd : detail::ParquetCodec(c.compression);
     if (!codec) Fail(compression_at, "unknown Parquet compression: " + c.compression);
     if (c.compression_level)
       if (const auto wrong = detail::WrongParquetLevel(*codec, *c.compression_level); !wrong.empty()) Fail(level_at, wrong);
+    return std::ranges::find(given, "format") != given.end();
   }
 
   ShowTablesAst ParseShow() {
