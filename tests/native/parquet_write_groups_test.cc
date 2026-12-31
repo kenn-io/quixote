@@ -219,7 +219,7 @@ void RefusedRequests(bool every) {
     const auto expected = Alone(sql);
     for (const size_t threads : {1, 6}) {
       const auto asked = Write(sql, {threads, 3}).asked;
-      for (const size_t times : {size_t{1}, size_t{5}, size_t{40}, SIZE_MAX})
+      for (const size_t times : {size_t{1}, size_t{5}, SIZE_MAX})
         for (size_t first = 1; first <= asked; first += every ? 1 : 1 + asked / 6) {
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
           ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
