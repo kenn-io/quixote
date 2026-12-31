@@ -117,7 +117,9 @@ std::string QueryProfile::ToChromeTraceJson() const {
 std::string QueryProfile::Summary() const {
   auto s = StreamOut();
   s << std::fixed << std::setprecision(2) << "Query " << total_wall_ns / 1e6 << " ms wall, " << total_cpu_ns / 1e6
-    << " ms CPU\n";
+    << " ms CPU";
+  if (memory_limit) s << ", " << peak_working_bytes / 1048576. << " of " << memory_limit / 1048576. << " MiB";
+  s << "\n";
   std::vector<std::vector<size_t>> children(operators.size());
   std::vector<std::pair<size_t, size_t>> pending;
   for (size_t i = operators.size(); i--;) {

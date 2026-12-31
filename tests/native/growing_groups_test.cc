@@ -46,7 +46,7 @@ struct Directory {
 void TablesThatAskTogetherDoNotGetTheSameBytes() {
   constexpr uint64_t limit = 16 << 20, part = limit / 16;
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
-  const auto& state = *budget->state();
+  auto& state = *budget->state();
   {
     // Both see 16 free parts, of which two have to stay free. The first one has not allocated its eight parts yet.
     GrowthRoom room(2 * part);
@@ -83,7 +83,7 @@ void TablesThatAskTogetherDoNotGetTheSameBytes() {
 void ChangedRoomIsNeverFree() {
   constexpr uint64_t part = 1 << 20;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 * part);
-  const auto& state = *budget->state();
+  auto& state = *budget->state();
   GrowthRoom room(2 * part);
   GrowthRoom::Taken held(room, 0);
   CHECK(room.Change(state, held, 10 * part));

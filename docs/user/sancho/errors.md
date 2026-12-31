@@ -55,7 +55,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `an int is compared with a float, and not every int is one` | Wrap the `int` column in `float(size)`. |
 | `a decimal and a float have no exact result together` | Wrap the `decimal` column in `float(x)`. |
 | `integer overflow: a result of * does not fit into an int` | Compute with `float(x)` or `decimal(x, 38, 0)`. |
-| `'span' is a length of time, and a result has none` | Divide by a unit before outputting, as in `span / 1 s`. |
+| `trips.took is a duration(us) in the data, which is no int` | Declare it as `took : duration`. `took / 1 s` is the number of seconds. |
 | `where a day begins depends on the time zone` | Add the zone: `floor(ts, 1 day, "America/New_York")`. |
 | `instant + period has no meaning` | Add a duration (`ts + 24 h`), or add days to `date(ts, zone)`. |
 | `data.word is a utf8 in the data, which is no int` | Declare the actual column type, or convert it in a SQL view. |

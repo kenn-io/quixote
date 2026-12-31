@@ -1359,7 +1359,7 @@ class BuildStore {
   // The bytes for one of a join's `filters` scan filters. Let large builds use
   // an exact bitmap when its cost is proportional to the number of keys.
   static uint64_t FilterCapacity(size_t rows, KeyRange range, bool prefer_exact, size_t filters, QueryState& query) {
-    const auto limit = query.budget()->state()->limit;
+    const uint64_t limit = query.budget()->state()->limit;
     const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
     const auto exact = std::min(ExactFilterShare(limit), useful) / filters;
     if ((prefer_exact || RuntimeFilter::WorthExact(ExactWords(range), rows)) && ExactFits(range, exact)) return exact;
@@ -2762,11 +2762,11 @@ class GraceJoin {
           owned_ &= col.ChargedTo(*budget_);
           staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
         }
-        if (may_settle_ || steps_.always || !MayFit(store, right)) SettleOrSpill(store, filters);
+        if (may_settle_ || steps_.always || budget_->state()->StaysShort([&] { return !MayFit(store, right); })) SettleOrSpill(store, filters);
       }
     } else if (!batch) {
       build_eof_ = true;
-      if (build_rows_ && !spilled_ && !may_settle_ && !Fits(store)) SettleOrSpill(store, filters);
+      if (build_rows_ && !spilled_ && !may_settle_ && budget_->state()->StaysShort([&] { return !Fits(store); })) SettleOrSpill(store, filters);
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
@@ -2844,7 +2844,7 @@ class GraceJoin {
     auto& part = parts_.back();
     if (part.null_keys) return EmitNullKeys(q, index, part, p);
     if (!chunk_ && part.depth < 3 && part.different_hashes &&
-        Full(part.build_rows * BuildStore::kIndexRow + part.build->size())) {
+        budget_->state()->StaysShort([&] { return Full(part.build_rows * BuildStore::kIndexRow + part.build->size()); })) {
       split_.emplace(std::move(part));
       parts_.pop_back();
       AddPartitions(split_->depth + 1);
@@ -2918,7 +2918,7 @@ class GraceJoin {
   // far apart for any bitmap decide at once. With little memory for each
   // context, the scan that such a join leaves running takes what a sort needs.
   bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
-    const auto limit = budget_->state()->limit;
+    const uint64_t limit = budget_->state()->limit;
     if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (;; LookAtKeys(store)) {
       if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
@@ -2950,10 +2950,10 @@ class GraceJoin {
   // take half of the limit, that is nothing.
   uint64_t FreeForIndex(uint64_t held = 0) const {
     const auto& state = *budget_->state();
-    const auto used = std::min(state.Used(), state.limit), below = std::min(held, used);
+    const uint64_t all = state.limit, used = std::min(state.Used(), all), below = std::min(held, used);
     // Until then the rows must still be able to go to disk.
-    if (used - below >= state.limit / 2 || (below && state.limit - used < state.limit / 8)) return 0;
-    return state.limit - (used - below);
+    if (used - below >= all / 2 || (below && all - used < all / 8)) return 0;
+    return all - (used - below);
   }
 
   // While rows come in, they can go to disk at any time. So wait unless Fits() will say no in any case: the sooner the join
@@ -3062,9 +3062,8 @@ class GraceJoin {
   // reads all of its probe rows again. So take a share of what others leave.
   bool Full(uint64_t estimate, uint64_t held = 0) const {
     const auto& state = *budget_->state();
-    const auto used = state.Used();
-    const auto free = state.limit > used ? state.limit - used : 0;
-    if (used < state.limit / 2) return estimate >= free / 2;
+    const auto free = state.Room();
+    if (state.Used() < state.limit / 2) return estimate >= free / 2;
     return held + estimate >= free / 4;
   }
 
@@ -3133,7 +3132,7 @@ class GraceJoin {
     // The frames of a partition that is split hold no more than their rows.
     const auto target = std::min<uint64_t>(8 << 20, budget_->state()->limit / 64);
     if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 ||
-        (split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_))) flush_due_ = true;
+        budget_->state()->StaysShort([&] { return split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_); })) flush_due_ = true;
     const auto depth = parts_.back().depth;
     auto* filter = build && !split_ ? filter_.get() : nullptr;
     ++assigning_;
@@ -3366,7 +3365,7 @@ class GraceJoin {
   // So the last part of the memory has room for these. That is an eighth of the limit for their rows, and what a batch
   // takes without any row, which can be more if it has many columns.
   uint64_t PairShare() const {
-    const auto limit = budget_->state()->limit, free = budget_->state()->Available();
+    const uint64_t limit = budget_->state()->limit, free = budget_->state()->Available();
     const auto last = limit / 8 + 2 * all_contexts_ * plan_.schema.fields.size() * sizeof(Column);
     const auto large = free > last ? (free - last) / 4 : 0;
     return std::min(limit / 16 / holders_, std::max(large, free / 4 / all_contexts_));
@@ -4363,11 +4362,7 @@ class JoinState {
     return *store_->Gather(budget_, *resource_, schema, *p.left, pairs, query, use_projected);
   }
 
-  uint64_t Free() const {
-    const auto& state = *budget_->state();
-    const auto used = state.Used();
-    return state.limit > used ? state.limit - used : 0;
-  }
+  uint64_t Free() const { return budget_->state()->Room(); }
 
   // What a finished batch takes while it waits for its turn, without the columns that belong to the caller,
   // or nothing if there is no room for it. Waiting batches take at most a quarter of what the join could

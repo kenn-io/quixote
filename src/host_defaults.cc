@@ -19,6 +19,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #else
 #include <unistd.h>
@@ -514,6 +515,96 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
   if (*value >= kUnlimitedSentinel) return std::nullopt;
   if (host_bytes > 0 && *value >= host_bytes) return std::nullopt;
   return *value;
+}
+
+std::optional<uint64_t> ParseMemAvailable(std::string_view meminfo) {
+  constexpr std::string_view name = "MemAvailable:";
+  const auto at = meminfo.find(name);
+  if (at == std::string_view::npos || (at && meminfo[at - 1] != '\n')) return std::nullopt;
+  auto line = meminfo.substr(at + name.size());
+  line = Trim(line.substr(0, line.find('\n')));
+  if (!line.ends_with(" kB")) return std::nullopt;
+  const auto kib = ParseUnsigned(Trim(line.substr(0, line.size() - 3)));
+  if (!kib || *kib > UINT64_MAX >> 10) return std::nullopt;
+  return *kib << 10;
+}
+
+std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::string_view reclaimable) {
+  const auto used = ParseUnsigned(Trim(usage));
+  if (!used) return std::nullopt;
+  uint64_t files = 0;
+  for (auto rest = stat; !rest.empty();) {
+    const auto end = rest.find('\n');
+    const auto line = rest.substr(0, end);
+    if (line.starts_with(reclaimable) && line.substr(reclaimable.size()).starts_with(' ')) files = ParseUnsigned(Trim(line.substr(reclaimable.size()))).value_or(0);
+    rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+  }
+  const auto kept = *used - std::min(*used, files);
+  return limit - std::min(limit, kept);
+}
+
+std::atomic<std::optional<uint64_t> (*)() noexcept>& AvailableMemoryForTests() {
+  static std::atomic<std::optional<uint64_t> (*)() noexcept> source{nullptr};
+  return source;
+}
+
+#ifdef __linux__
+namespace {
+// The groups of this process that can have a limit, with those around them.
+struct MemoryGroup { std::filesystem::path dir; bool v2; };
+std::vector<MemoryGroup> MemoryGroups() {
+  std::vector<MemoryGroup> groups;
+  const auto text = ReadSmallFile("/proc/self/cgroup");
+  if (!text) return groups;
+  const auto paths = ParseProcSelfCgroup(*text);
+  CgroupMounts mounts;
+  const auto mountinfo = ReadSmallFile("/proc/self/mountinfo");
+  if (mountinfo) mounts = ParseProcSelfMountinfo(*mountinfo);
+  const auto add = [&](const std::vector<CgroupMount>& found, const char* usual, const std::string& path, bool v2) {
+    for (const auto& target : ResolveWithFallback(found, mountinfo.has_value(), usual, path))
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) { groups.push_back({dir, v2}); });
+  };
+  if (paths.v2) add(mounts.v2, "/sys/fs/cgroup", *paths.v2, true);
+  if (paths.v1_memory) add(mounts.v1_memory, "/sys/fs/cgroup/memory", *paths.v1_memory, false);
+  return groups;
+}
+}  // namespace
+#endif
+
+std::optional<uint64_t> AvailableMemory() noexcept try {
+  if (const auto ask = AvailableMemoryForTests().load(std::memory_order_relaxed)) return ask();
+#ifdef __linux__
+  const auto meminfo = ReadSmallFile("/proc/meminfo");
+  auto available = meminfo ? ParseMemAvailable(*meminfo) : std::nullopt;
+  if (!available) return std::nullopt;
+  for (const auto& [dir, v2] : MadeOnce([] { return MemoryGroups(); })) {
+    const auto limit = ReadSmallFile(dir / (v2 ? "memory.max" : "memory.limit_in_bytes"));
+    const auto bytes = limit ? ParseCgroupMemoryMax(*limit, 0) : std::nullopt;
+    if (!bytes) continue;
+    const auto usage = ReadSmallFile(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")), stat = ReadSmallFile(dir / "memory.stat");
+    const auto left = usage ? LeftInContainer(*bytes, *usage, stat ? *stat : std::string(), v2 ? "inactive_file" : "total_inactive_file") : std::nullopt;
+    if (!left) return std::nullopt;
+    available = std::min(*available, *left);
+  }
+  return available;
+#elif defined(_WIN32)
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  if (!GlobalMemoryStatusEx(&status) || !status.ullTotalPhys) return std::nullopt;
+  return static_cast<uint64_t>(status.ullAvailPhys);
+#elif defined(__APPLE__)
+  vm_statistics64_data_t pages{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const auto host = mach_host_self();
+  const auto result = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&pages), &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (result != KERN_SUCCESS) return std::nullopt;
+  return (uint64_t{pages.free_count} + pages.inactive_count) * vm_kernel_page_size;
+#else
+  return std::nullopt;
+#endif
+} catch (...) {
+  return std::nullopt;
 }
 
 uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept {

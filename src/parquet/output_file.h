@@ -12,6 +12,7 @@ class HostWriteFile final : public WriteFile {
   explicit HostWriteFile(OutputFile& file) : file_(file) {}
   void Write(std::span<const std::byte>) override;
   void Finish() override;
+  bool CallsApplication() const noexcept override { return true; }
   void RequestCancel() noexcept override;
   // For whoever waits for the write, once it is over: whether Finish() was called, and what it threw.
   bool finish_called() const { return finish_called_; }
