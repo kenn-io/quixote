@@ -51,35 +51,24 @@ jobs:
           path: prefix/ccache-store
           key: ccache-linux-ci-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-linux-ci-v2-
+      # ccache starts every compile, so its own folder is on PATH and not a shim.
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.16
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          mkdir -p prefix/ccache prefix/mold
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
-          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          rm prefix/ccache/archive
-          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
-          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          rm prefix/mold/archive
-          # Only for the native tests below. This is the oldest version that the TBB executor accepts.
-          mkdir prefix/tbb
-          curl -fL https://github.com/uxlfoundation/oneTBB/releases/download/v2023.1.0/oneapi-tbb-2023.1.0-lin.tgz -o prefix/tbb/archive
-          printf '%s  %s\n' 349d0e8b08cae4a5ab2668d54ff4e90b0fa012a332de6fb156961ddc119cd617 prefix/tbb/archive | sha256sum --check
-          tar -xf prefix/tbb/archive -C prefix/tbb --strip-components=1
-          rm prefix/tbb/archive
-          uv python install --no-bin 3.14.4
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv python install --no-bin
           uv sync --locked --no-install-project --group dev --group interop --group release --group docs
-          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
           # The restored cache carries earlier runs' counts; report this run's.
-          prefix/ccache/ccache --zero-stats
+          ccache --zero-stats
       - name: Build and run native tests
         run: |
           uv run --no-sync python scripts/workspace.py check
+          tbb=$(mise where github:uxlfoundation/oneTBB)
           cmake --preset parquet \
-            -DQUIXOTE_BUILD_TBB=ON -DTBB_DIR="$PWD/prefix/tbb/lib/cmake/tbb" \
+            -DQUIXOTE_BUILD_TBB=ON -DTBB_DIR="$tbb/lib/cmake/tbb" \
             -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG" \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
           cmake --build --preset parquet
@@ -139,15 +128,15 @@ jobs:
         run: |
           driver="$PWD/build/parquet/libquixote_adbc.so"
           test -f "$driver"
-          uv sync --project validation --locked --python 3.14.4
+          uv sync --project validation --locked
           cd validation
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
       - name: Compiler cache statistics
         id: ccache-stats
         if: always()
         run: |
-          prefix/ccache/ccache --show-stats --verbose || true
-          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          ccache --show-stats --verbose || true
+          writes=$( (ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
           if [ "${writes:-0}" -gt 0 ]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           else

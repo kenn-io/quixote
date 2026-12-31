@@ -34,20 +34,16 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.14.0"
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.16
+          install_args: cmake ninja mold github:ccache/ccache
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          mkdir -p prefix/ccache prefix/mold
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
-          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
-          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --locked --no-install-project --only-group interop
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
-          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
       - name: Build the SQL test program
         id: build
         run: |
@@ -144,7 +140,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends g++-11
-          uv venv prefix/oldest --managed-python --python 3.14.4
+          uv venv prefix/oldest --managed-python
           uv pip install --python prefix/oldest . pyarrow
           uv run --no-project --python prefix/oldest python -I examples/getting_started.py
       - name: Run several clients with 512 MiB for all
@@ -154,7 +150,7 @@ jobs:
             prefix/oldest/bin/python -I tests/qualification/small_container.py 120
       - name: Compare random statements with a second way to the same answer
         run: |
-          uv pip install --python prefix/oldest polars==2.0.0 numpy==2.5.5
+          uv pip install --python prefix/oldest -r tests/random/requirements.txt
           # Always the same seed, which each of them prints with its last line. One that hangs is stopped, and the others still run.
           failed=0
           for test in tables_brought_along groupings joins_with_a_range; do

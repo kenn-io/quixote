@@ -54,11 +54,10 @@ same. Do not advance `generated.at` on edits (set it only when adding a new
 page, since `kennlint` still requires the field). Leave the release bundle
 README source and the hashed numeric Parquet fixture unchanged.
 
-Stage new and edited pages, then run `scripts/check-frontmatter.sh` from the
-repository root with Bash and Go 1.27.5. It checks the frontmatter format of
-staged Markdown without building the engine. To run it as a local pre-commit
-hook, call `scripts/check-frontmatter.sh || exit 1` from your existing shell
-hook.
+Stage new and edited pages, then run `mise run check-frontmatter`. It checks the
+frontmatter format of staged Markdown without building the engine. To run it as
+a local pre-commit hook, call `mise run check-frontmatter || exit 1` from your
+existing shell hook.
 
 ## Working rules
 

@@ -10,10 +10,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-30T16:00:00Z" }
 Each script here makes tables and statements at random and compares the answer of the engine with one that comes another way. They look for
 what no written test has thought of: rows that get lost where threads divide the work, or at the end of a block, or when memory gets short.
 
-They need an installed Quixote with Parquet, and `pyarrow`, `polars` and `numpy`. NumPy is not among the packages of the other tests:
+They need an installed Quixote with Parquet, and `pyarrow`, `polars` and `numpy`. NumPy is not among the packages of the other tests, so
+`requirements.txt` names it:
 
 ```console
-$ uv run --no-sync --with numpy python tests/random/groupings.py --seed 7 --seconds 60
+$ uv run --no-sync --with-requirements tests/random/requirements.txt python tests/random/groupings.py --seed 7 --seconds 60
 ```
 
 The last line counts the answers that were right. If one is not, the script prints the statement, the tables in words, what it expected and what it
