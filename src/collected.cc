@@ -238,13 +238,22 @@ std::string_view BuildList(const BoundExpr& expr, std::span<const Entry> entries
 }
 }  // namespace
 
-std::optional<double> Statistic(Op op, const PairMoments& m) {
+std::optional<double> Statistic(const BoundExpr& statistic, const PairMoments& m) {
+  const auto op = statistic.op;
+  const bool if_varied = op == Op::Corr && statistic.value == kIfVaried;
+  if (if_varied) {
+    // A NaN or an infinity on the other side has left a NaN there.
+    const bool varied = (m.yy != 0 && m.xx != 0) || std::isnan(m.yy) || std::isnan(m.xx);
+    if (m.count < 2 || !varied) return {};
+  }
   const auto n = static_cast<double>(m.count);
   if (op == Op::CovarPop) return m.yx / n;
   if (op == Op::CovarSamp) return m.count > 1 ? std::optional(m.yx / (n - 1)) : std::nullopt;
   if (op == Op::RegrSlope) return m.xx == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / m.xx;
   const double spread = std::sqrt(m.yy) * std::sqrt(m.xx);
-  return spread == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / spread;
+  if (spread == 0) return std::numeric_limits<double>::quiet_NaN();
+  // The last digit of the quotient can be too large.
+  return if_varied ? std::clamp(m.yx / spread, -1.0, 1.0) : m.yx / spread;
 }
 
 namespace {
@@ -495,7 +504,7 @@ void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t 
     if (!bytes) continue;
     check();
     if (IsPairStatistic(expr.op)) {
-      const auto value = Statistic(expr.op, LoadMoments(*bytes));
+      const auto value = Statistic(expr, LoadMoments(*bytes));
       if (!value) continue;
       out.values[row] = std::bit_cast<int64_t>(*value);
       bits::SetBitTo(out.validity.data(), row, true);

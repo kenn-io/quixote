@@ -25,6 +25,9 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
 | `sum(x)` | `int`, `decimal(38, s)` or `float`, as `x`. Of a `duration` it is one. | 0 |
 | `mean(x)` | `float` | missing |
 | `min(x)`, `max(x)` | the type of `x` | missing |
+| `median(x)`, `quantile(x, q)` | `float`. It lies between the two nearest values in proportion: `quantile(x, 0.9)` of 1 and 4 is 3.7. The `q` is a number from 0 to 1, and is the same for all rows. | missing |
+| `std(x)` | `float`, the standard deviation of a sample, which divides by `n - 1` | missing, also of one value |
+| `corr(x, y)` | `float`, the correlation (Pearson) of the rows that have both values | missing, also of one row, and where `x` or `y` never changes |
 | `first(x)`, `last(x)` | the type of `x`. The first and the last value [by the time of the rows](#first-and-last). | missing |
 | `arg_min(x, y)`, `arg_max(x, y)` | the type of `x`. It is the `x` of the row with the least or the largest `y`, and the [first one](#first-and-last) if several have it. | missing |
 | `exists(rows)` | `bool`. Only for rows of another table. | `false` |
@@ -35,10 +38,21 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
   [a measure or a function](reference.md#definitions-and-measures).
 - `min`, `max`, `first` and `last` work for every type. `false` is less than `true`, texts are compared by their characters, and
   `NaN` is the largest number.
-- For a group, `min(x)`, `max(x)`, `mean(x)`, `first(x)` and `last(x)` have a `?` only if `x` has one, or if there is a `where`. In
-  `one group of` they always have one, because the table can be empty.
+- For a group, `min(x)`, `max(x)`, `mean(x)`, `median(x)`, `first(x)` and `last(x)` have a `?` only if `x` has one, or if there is a `where`. In
+  `one group of` they always have one, because the table can be empty. `std` and `corr` have one everywhere.
 - **In a table of groups, a column of the source needs one of these functions,** unless it stands behind `by`.
-- The last digits of a sum of floats can differ from run to run, as in SQL.
+- `median`, `quantile`, `std` and `corr` take numbers, and count with floats. For a length of time write `median(gap / 1 s)`.
+
+  ```sancho
+  --8<-- "examples/sancho/spread.sancho"
+  ```
+
+  ```text
+  --8<-- "examples/sancho/spread.txt"
+  ```
+
+- **Where a value never changes, `corr` is missing,** like every division by zero in Sancho. In SQL and Python it is `NaN` there.
+- The last digits of a sum of floats can differ from run to run, as in SQL. So can those of `mean`, `std` and `corr`.
 - **To count different values,** make a table with a row for each, and count its rows. A table of groups needs no lines, because
   it has its keys:
 

@@ -384,6 +384,8 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 - Filters, projections, grouping, `having`, sorting, `first n rows`, and distinct as a group
 - Lookups by key (a left join, or an inner join with `where c is present`), plus semi and anti joins with `exists`
 - Last row up to a time, bars, windows, and days across time zones
+- Medians, quantiles, deviations and correlations, also of the rows around a time
+- [Functions, definitions, measures, and tables with parameters](sancho/reference.md#functions-of-your-own)
 
 </div>
 
@@ -393,8 +395,8 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 
 - Unions, and sessions
 - Joins that return several matches for one row
-- `median`, quantiles, and distinct counts inside a function
-- User-defined functions
+- `rank`, and distinct counts inside a function
+- Files that share functions
 
 </div>
 

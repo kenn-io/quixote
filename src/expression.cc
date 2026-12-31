@@ -207,6 +207,7 @@ Expr detail::ExprAccess::PairAggregate(Op op, Expr y, Expr x, std::optional<Expr
   if (condition) node.otherwise = condition->node_;
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::CorrIfVaried(Expr y, Expr x) { return Make({Op::Corr, {}, kIfVaried, Type::Float64, y.node_, x.node_}); }
 Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator,
                                           int64_t option, std::optional<Expr> condition, bool latest) {
   if (order.size() > 32) throw EngineError(ErrorCode::Invalid, "an aggregate takes at most 32 ordering keys");
@@ -1313,6 +1314,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (node.otherwise && Bind(*node.otherwise, input, false).field.type != Type::Boolean)
           throw EngineError(ErrorCode::Type, "an aggregate's condition must be boolean");
         result->type = binding.field.type = Type::Float64;
+        result->value = node.value;
       }
       if (StoresBytes(node.op)) {
         result->type = binding.field.type = Type::LargeBinary();

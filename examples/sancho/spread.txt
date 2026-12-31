@@ -1,0 +1,4 @@
+sym   middle  large  spread  moves
+text  float   float  float?  float?
+AAPL  180.5   270.0  0.479   -0.051
+MSFT  420.5   230.0  0.354   1.0
