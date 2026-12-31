@@ -1847,6 +1847,9 @@ class TableChecker {
     const auto held = out_.steps.size();
     lookup.where = AtStep(lookup.where, step, held);
     out_.steps.emplace_back(std::move(lookup));
+    // The condition lets the same rows through, so what it has asked holds for these as well.
+    if (const auto asked = there_.find(step); asked != there_.end())
+      for (auto [op, of, column] : Facts(asked->second)) there_[held].insert({op, op == Op::Found && of == step ? held : of, column});
     return held;
   }
   // The same value where the rows of step `from` are those of step `to`.
