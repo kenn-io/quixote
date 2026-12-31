@@ -175,23 +175,6 @@ input trades
   size : int
   venue : text
 
-table p(T): each row of T
-  y = 1 if T.size > size else 2
-
-table r = p(trades)
-----
-line 9, column 19: both sides are the same value
-    in `p`, used in line 11, column 11
-    so this is never true
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-
 table r: each row of trades
   let twice = size * 2
   y = 1 if size from 3 through size else 2
@@ -277,20 +260,43 @@ id int64  sym utf8  ts timestamp(ns, UTC)   v int64  x int64  u int64  y int64  
 2         a         2026-01-05 14:30:01+00  1        9        1        1        9
 3         a         2026-01-05 14:30:02+00  1        7        1        1        7
 
-# But what it compares with itself in its own words is refused.
-program error Invalid
+# Calculated values are not looked into, and neither are values of the program, which can well be the same.
+program
+let low = 5
+let high = 5
+
 input trades
   key id : int
   size : int
 
-table p(T, a): each row of T
-  let one = a
-  let two = one
-  y = 1 if one <= two else 2
-
-table r = p(trades, size)
+table r: each row of trades where low == high
+  let one = size * 2
+  let two = size * 2
+  y = 1 if one == two and size + 1 > size + 1 else 2
 ----
-line 8, column 16: both sides are the same value
+id int64  y int64
+1         2
+2         2
+3         2
+
+# Nothing in a table with parameters is refused for one of the tables that it is given. Here two definitions of the table are the same column.
+program
+input trades
+  key id : int
+  size : int
+  define asked = size
+  define done = size
+
+table p(T): each row of T
+  y = 1 if asked > done else 2
+  z = 1 if T.asked == done else 2
+
+table r = p(trades)
+----
+id int64  y int64  z int64
+1         2        1
+2         2        1
+3         2        1
 
 # A table with one row, by itself, is that row. A `let` gives it another name.
 program

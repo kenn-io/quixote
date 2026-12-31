@@ -399,7 +399,7 @@ class TableChecker {
       const auto value = Finished(Bind(*line.value), line.value->place);
       Define(line);
       equations_[line.name] = out_.steps.size();
-      if (IsName(*line.value, table_.use)) renames_.insert(out_.steps.size());
+      if (IsWritten(*line.value)) renames_.insert(out_.steps.size());
       if (line.kind == Line::Kind::Equation) out_.Add({line.name, value->type, line.place, Own(out_.steps.size(), value->type), line.hindsight});
       out_.steps.emplace_back(value);
     }
@@ -1344,12 +1344,9 @@ class TableChecker {
     out += ')';
   }
 
-  // Whether this is a name in the text with the number `use`, such as `size` or `near.size`. What a function or a table with parameters gets is none there.
-  static bool IsName(const Node& node, std::uint32_t use) {
-    if (node.place.use != use) return false;
-    if (node.kind != Node::Kind::Column) return node.kind == Node::Kind::Name || node.kind == Node::Kind::Field;
-    const auto& of = *node.parts[0];
-    return !node.condition && of.place.use == use && (of.kind == Node::Kind::Name || of.kind == Node::Kind::Source || of.kind == Node::Kind::Table);
+  // Whether this is a name such as `size` or `near.size`, and not calculated.
+  static bool IsWritten(const Node& node) {
+    return node.kind == Node::Kind::Column ? !node.condition && node.parts[0]->kind == Node::Kind::Name : node.kind == Node::Kind::Name || node.kind == Node::Kind::Field;
   }
   // For a message: rows of this table that have a name, and are those of the window if there is a way to write them.
   std::string NamedRows(const Window& window) const {
@@ -1369,7 +1366,8 @@ class TableChecker {
   // Refuses a comparison by `sign` of two names for the same value of a row. It says at most whether the value is there, and whoever wrote it meant two rows.
   void NeedTwoValues(const Node& node, const Node& a, const Node& b, const Value& left, const Value& right, std::string_view sign) const {
     constexpr std::size_t kMostNodes = 100;  // As in LookUp().
-    if (!IsName(a, node.place.use) || !IsName(b, node.place.use) || left.nodes > kMostNodes || right.nodes > kMostNodes) return;
+    // Whoever writes a function or a table with parameters does not know what its names stand for, so there nothing is refused.
+    if (node.place.use || !IsWritten(a) || !IsWritten(b) || left.nodes > kMostNodes || right.nodes > kMostNodes) return;
     // A line above can give a column another name. What the program has asked about it does not make it another value.
     const auto described = [&](const Value* value) {
       while (value->op == Op::Own && renames_.contains(value->step)) value = std::get<ValuePtr>(out_.steps[value->step]).get();
