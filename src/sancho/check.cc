@@ -326,7 +326,13 @@ class TableChecker {
     if (!measure) InheritRoles();
     const bool row = !measure && Row(body);
     const auto value = row ? nullptr : Finished(Bind(body), body.place);
-    if (measure && !OfMembers(*value)) Refuse(body.place, "the measure '" + name + "' is no value of many rows", "a value of one row has a name by `define " + name + " = …`");
+    // Also through a lookup, as in `last(quotes of last(sym) through max(ts)).bid`.
+    const auto finds = [](const Step& step) {
+      const auto* lookup = std::get_if<Lookup>(&step);
+      const auto of_members = [](const ValuePtr& part) { return part && OfMembers(*part); };
+      return lookup && (std::ranges::any_of(lookup->keys, of_members) || of_members(lookup->lower) || of_members(lookup->upper) || of_members(lookup->known) || of_members(lookup->where));
+    };
+    if (measure && !OfMembers(*value) && std::ranges::none_of(out_.steps, finds)) Refuse(body.place, "the measure '" + name + "' is no value of many rows", "a value of one row has a name by `define " + name + " = …`");
     for (std::size_t s = 0; s < out_.steps.size(); ++s)
       if (const auto* lookup = std::get_if<Lookup>(&out_.steps[s])) NeedNoRows(*lookup, s);
     return row ? Defined::Kind::Row : measure ? Defined::Kind::Measure : Defined::Kind::Value;

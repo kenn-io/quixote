@@ -330,6 +330,29 @@ A  2026-01-05 14:31:00+00  0  0  0  0  0
 A  2026-01-05 14:36:00+00  2  1  18  1  9
 A  2026-01-05 14:49:00+00  2  1  18  1  9
 
+# A measure can look into another table once for all of its rows.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure closing = last(quotes of last(sym) through max(ts)).bid
+
+table result: each group of trades by sym
+  keep closing
+  small = closing(where price < 13)
+----
+sym utf8  closing float64?  small float64?
+A  20.0  14.0
+B  NULL  NULL
+
 # The condition is for the rows of the table, also if each of them looks into another one.
 statement ok
 CREATE TABLE limits AS SELECT * FROM (VALUES ('A', 10.0::DOUBLE), ('B', 4.0)) AS t(sym, most)

@@ -478,6 +478,8 @@ stand at the end of an input or a table, and every table below can use them:
 - **A definition can be a row,** as `quote` above. Then `quote.bid` is a value.
 - **The body names only columns of its own table,** definitions above it there, and values, functions and tables above. A name
   means the same at every use, whatever has that name there.
+- **It has to be right for every row of its table.** It is checked where it stands, so a `where fee is present` in a table that uses it does not
+  help. Write `fee otherwise 0` in the body.
 - **A measure stays right for every group,** because it goes over the rows of that group. Do not take the mean of a column `vwap`: that gives
   a small group the weight of a large one.
 - **For some of the rows,** write a condition: `vwap(where size >= 200)`, or `near.vwap(where near.size >= 200)`. It holds for each function in the measure.
