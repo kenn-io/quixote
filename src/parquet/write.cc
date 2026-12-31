@@ -1353,7 +1353,7 @@ class Writer final : public QuerySink {
   // - The context is one too many for a single group: whoever fills the next one wakes.
   // - After a refusal, enough encoders are at work: each one wakes when it finishes or gives its column back, because it can be
   //   one too many for what is left.
-  // - The only encoder left has the next column of the file ready: Write() wakes when it has taken it.
+  // - The only encoder left has the next column of the file ready: Write() takes it, and wakes if there is another column to make.
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
     if (cancelled_) return InvokeResult::Cancelled;
     std::unique_lock lock(mutex_);
@@ -1460,7 +1460,6 @@ class Writer final : public QuerySink {
         const auto found = std::move(groups_[front_].done[next_write_]);
         if (!found) break;
         auto& chunk = chunks[taken++];
-        work |= allowed_ == 1;
         ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk_size),
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
                                     found->byte_array_data_bytes,

@@ -240,12 +240,21 @@ void LastColumns() {
   }
 }
 
-// Rows cannot be given back. So a further group must not begin if the stages before the writer could need its memory. These texts
-// take 600 KB for each group, and with a second one beside it the query fails.
+// Rows cannot be given back. So a further group must not begin if the stages before the writer, or the encoders of the groups that
+// are there, could need its memory. Each of these queries fails if the writer counts too little.
 void RoomForTheRows() {
-  const std::string sql = "SELECT a, repeat('text ' || a, 100) AS g FROM t WHERE b > 1", expected = Alone(sql);
-  for (const uint64_t limit : {3'200'000, 3'600'000, 4'000'000})
-    for (uint64_t seed = 0; seed < 3; ++seed) CHECK(Same(sql, {16, seed, limit}, expected, {ErrorCode::ResourceLimit}));
+  const struct { std::string sql; size_t threads; std::vector<uint64_t> limits; } cases[]{
+      // A group takes 600 KB, and there is not enough for a second one.
+      {"SELECT a, repeat('text ' || a, 100) AS g FROM t WHERE b > 1", 16, {3'200'000, 3'600'000, 4'000'000}},
+      // The sort keeps its rows, and takes more memory while it gives them out.
+      {"SELECT a, repeat('text ' || a, 100) AS g FROM t ORDER BY g", 16, {25'200'000, 25'700'000, 26'200'000}},
+      // A group takes 3 MB, and its encoded columns take several times as much on the way.
+      {"SELECT a, repeat('text ' || a, 800) AS g FROM t WHERE a < 4000", 4, {14'500'000, 15'500'000, 16'500'000}}};
+  for (const auto& [sql, threads, limits] : cases) {
+    const auto expected = Alone(sql);
+    for (const auto limit : limits)
+      for (uint64_t seed = 0; seed < 4; ++seed) CHECK(Same(sql, {threads, seed, limit}, expected, {ErrorCode::ResourceLimit}));
+  }
 }
 
 void BrokenFiles() {
