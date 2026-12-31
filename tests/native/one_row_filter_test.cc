@@ -210,6 +210,14 @@ void ASecondPartnerIsSeen(Session& session, const std::string& path) {
     catch (const EngineError& error) { got = error.what(); }
     CHECK(got.find("two partners") != std::string::npos);
   }
+  // A subquery for each row is such a join.
+  session.RegisterQuery("twice", twice);
+  const auto priced = [&](const std::string& rows) { return session.Sql("SELECT count(*) FROM " + rows + " WHERE (SELECT price FROM twice WHERE id = n) >= (SELECT v FROM one)"); };
+  std::string got = "no error";
+  try { (void)priced("big").Collect(); }
+  catch (const EngineError& error) { got = error.what(); }
+  CHECK(got.find("more than one row") != std::string::npos);
+  CHECK(Run(priced("(SELECT n FROM big WHERE n <> 7)")).answer == 150);
 }
 
 // A table of the application that has one row.
