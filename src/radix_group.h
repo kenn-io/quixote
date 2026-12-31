@@ -226,13 +226,19 @@ class RadixGroupState {
                   size_t chunk_rows,
                   size_t max_queued_bytes,
                   size_t group_bytes = 128,
-                  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries = {});
+                  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries = {},
+                  bool allow_direct_dict = true);
   ~RadixGroupState() = default;
 
   RadixGroupState(const RadixGroupState&) = delete;
   RadixGroupState& operator=(const RadixGroupState&) = delete;
 
   static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter);
+  static bool SupportsDirectDict(const BoundPlan& plan,
+                                 std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries);
+  static uint64_t DirectDictBytes(const BoundPlan& plan,
+                                  std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
+                                  size_t contexts, size_t partitions);
   // How many groups a context may hold in a table of its own before the partitions
   // start, if nobody knows how often groups repeat. The more contexts, the fewer,
   // because a group would be in the table of each.
@@ -359,7 +365,9 @@ class RadixGroupState {
   // Groups what is queued for partition p once no context queues more: about
   // `max_rows` rows a call. Returns false while rows remain. The call that
   // finds none releases the partition's SwissTable lookup storage.
-  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
+  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX, const GroupTopK* top_k = nullptr);
+  bool DirectDictMode() const noexcept { return direct_dict_mode_; }
+  uint64_t DirectFinalizeBytes(const GroupTopK* top_k) const;
 
   // Counts the distinct tuples of a drained partition for each prefix, up to
   // `max_rows` a call, and puts the counts in place of the tuples. Returns
@@ -426,8 +434,21 @@ class RadixGroupState {
     }
   };
 
+  static constexpr size_t kDirectChunkCodes = 1024;
+  static constexpr uint32_t kDirectLowCodes = 256;
+
+  struct DirectChunk {
+    std::pmr::vector<uint32_t> codes;
+    uint32_t count = 0;
+    size_t queued_bytes = 0;
+    explicit DirectChunk(std::pmr::memory_resource* r) : codes(r) {}
+  };
+
   struct alignas(64) WorkerState {
     std::pmr::vector<StagedChunk> staging;
+    std::pmr::vector<DirectChunk> direct_staging;
+    std::array<uint64_t, kDirectLowCodes> direct_low_counts{};
+    uint64_t direct_null_count = 0;
     // The block of each partition that this context fills while rows are deferred.
     std::pmr::vector<StagedChunk> blocks;
     // For some bits of a key's hash, 16 other bits of it and the place of its
@@ -463,7 +484,7 @@ class RadixGroupState {
     bool eof_flushed = false;
 
     explicit WorkerState(std::pmr::memory_resource* r)
-        : staging(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
+        : staging(r), direct_staging(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
           tile_part(r), tile_strs(r), tile_text_copy(r), tile_changed(r), run_starts(r), run_rows(r), own_part(r), own_rows(r),
           flush_buckets(r) {}
   };
@@ -473,6 +494,14 @@ class RadixGroupState {
     std::pmr::vector<StagedChunk> queue;
     std::pmr::vector<Batch> partial_batches;
     std::pmr::vector<StagedChunk> free_chunks;
+    std::pmr::vector<DirectChunk> direct_queue;
+    std::pmr::vector<DirectChunk> direct_free;
+    std::pmr::vector<DirectChunk> direct_drain;
+    std::pmr::vector<uint32_t> direct_counts;
+    std::pmr::vector<uint64_t> direct_counts64;
+    uint32_t direct_spill_pos = 0;
+    bool direct_spill_null_done = false;
+    bool direct_materialized = false;
     std::atomic<size_t> queued_rows{0};
     size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
     // The rows queued since the last pass over this partition began, without
@@ -499,9 +528,23 @@ class RadixGroupState {
 
     explicit Partition(std::pmr::memory_resource* r)
         : queue(r), partial_batches(r), free_chunks(r),
+          direct_queue(r), direct_free(r), direct_drain(r),
+          direct_counts(r), direct_counts64(r),
           drain_kbuf(r), drain_vbuf(r), drain_hbuf(r), drain_gids(r),
           drain_partials(r), drain_chunks(r) {}
   };
+
+  static size_t InitialPartitionCount(const BoundPlan& plan,
+                                      std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
+                                      size_t partitions, bool allow_direct_dict);
+  void ScatterDirectDict(WorkerState& w, std::span<const Column> input, uint64_t begin,
+                         uint64_t count, Selection selection);
+  void FlushDirectChunk(WorkerState& w, size_t p);
+  bool DrainDirectTry(WorkerState& w, size_t p);
+  size_t DrainDirectPass(size_t p, size_t max_rows);
+  void EnsureDirectAllocated(size_t p);
+  void IngestDirectCodes(size_t p, const uint32_t* codes, size_t n);
+  void MaterializeDirectPartition(size_t p, const GroupTopK* top_k);
 
   bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
   uint64_t FreeBytes() const;
@@ -551,6 +594,14 @@ class RadixGroupState {
   std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries_;
   std::vector<const uint32_t*> key_canonical_;
   bool has_dict_codes_ = false;
+  bool direct_dict_mode_ = false;
+  bool direct_distinct_mode_ = false;
+  unsigned code_shift_ = 0;
+  uint32_t direct_bucket_span_ = 0;
+  uint32_t direct_dict_len_ = 0;
+  std::atomic<uint64_t> direct_null_count_{0};
+  std::array<std::atomic<uint64_t>, kDirectLowCodes> direct_low_counts_{};
+  std::pmr::vector<std::atomic<uint64_t>> direct_global_bits_;
   RadixGroupLayout layout_;
   size_t num_partitions_;
   unsigned part_shift_;

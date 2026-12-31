@@ -581,6 +581,227 @@ void TestSpillAndTightBudget() {
   CHECK(ReadKeyCountSum(res) == expected);
   runtime->Close();
 }
+void TestDirectCountTopKAndDistinct() {
+  MinEntriesGuard guard(128);
+  auto dict = std::make_shared<DictStrings>();
+  // Mix low codes (<256, L1 per-worker fast path) and high codes (>=256, range-partitioned counters),
+  // plus duplicate strings and a null dictionary entry.
+  dict->Add(std::string_view(""));
+  dict->Add(std::nullopt);
+  for (int i = 2; i < 600; ++i) dict->Add("k_" + std::to_string(i % 400));
+
+  std::vector<ChunkSpec> chunks(4);
+  std::map<std::optional<std::string>, int64_t> expected;
+  for (size_t b = 0; b < chunks.size(); ++b) {
+    chunks[b].dict = dict;
+    chunks[b].code_valid.assign((1500 + 7) / 8, 0xff);
+    for (int r = 0; r < 1500; ++r) {
+      const int idx = static_cast<int>(b) * 1500 + r;
+      const bool row_null = (idx % 23 == 0);
+      // Create ties and skewed frequencies across both low and high codes.
+      const int code = row_null ? 0 : ((idx % 5 == 0) ? (idx % 10) : (idx % 600));
+      chunks[b].codes.push_back(code);
+      chunks[b].values.push_back(1);
+      if (row_null) {
+        chunks[b].code_valid[static_cast<size_t>(r / 8)] &= static_cast<uint8_t>(~(1u << (r % 8)));
+        expected[std::nullopt] += 1;
+      } else if (code == 1) {
+        expected[std::nullopt] += 1;
+      } else if (code == 0) {
+        expected[std::string("")] += 1;
+      } else {
+        expected["k_" + std::to_string(code % 400)] += 1;
+      }
+    }
+  }
+
+  const auto runtime = MakeTestRuntime(RuntimeOptions{.cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20});
+  Session session(runtime, 128ULL << 20);
+  session.RegisterQuery("t", MakeTableQuery(session, chunks));
+
+  // 1. Single-key COUNT(*) full output.
+  {
+    const auto res = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
+    std::map<std::optional<std::string>, int64_t> got;
+    for (const auto& batch : res.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        const auto [it, inserted] = got.emplace(std::move(key), cnt);
+        CHECK(inserted);
+      }
+    }
+    CHECK(got == expected);
+  }
+
+  // 2. In-place top-K without secondary tie-breaker (!keep_ties) and with tie-breaker (keep_ties), DESC & ASC.
+  {
+    std::vector<std::pair<int64_t, std::optional<std::string>>> rows;
+    for (const auto& [k, c] : expected) rows.emplace_back(c, k);
+    auto sort_desc = rows;
+    std::sort(sort_desc.begin(), sort_desc.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      if (a.second.has_value() != b.second.has_value()) return a.second.has_value();
+      return a.second < b.second;
+    });
+    const auto top_ties = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC, k ASC NULLS LAST LIMIT 12").Collect();
+    CHECK(top_ties.num_rows() == 12);
+    size_t idx = 0;
+    for (const auto& batch : top_ties.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++idx) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(cnt == sort_desc[idx].first);
+        CHECK(key == sort_desc[idx].second);
+      }
+    }
+
+    const auto top_noties = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 7").Collect();
+    CHECK(top_noties.num_rows() == 7);
+    idx = 0;
+    for (const auto& batch : top_noties.batches()) {
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++idx) {
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(cnt == sort_desc[idx].first);
+      }
+    }
+
+    auto sort_asc = rows;
+    std::sort(sort_asc.begin(), sort_asc.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first < b.first;
+      if (a.second.has_value() != b.second.has_value()) return a.second.has_value();
+      return a.second < b.second;
+    });
+    const auto bot_ties = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n ASC, k ASC NULLS LAST LIMIT 10").Collect();
+    CHECK(bot_ties.num_rows() == 10);
+    idx = 0;
+    for (const auto& batch : bot_ties.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++idx) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(cnt == sort_asc[idx].first);
+        CHECK(key == sort_asc[idx].second);
+      }
+    }
+  }
+
+  // 3. SELECT DISTINCT k (atomic bitset mode) + COUNT(DISTINCT k).
+  {
+    const auto dist = session.Sql("SELECT DISTINCT k FROM t").Collect();
+    std::map<std::optional<std::string>, int64_t> seen;
+    for (const auto& batch : dist.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        const auto [it, inserted] = seen.emplace(std::move(key), 1);
+        CHECK(inserted);
+      }
+    }
+    CHECK(seen.size() == expected.size());
+    for (const auto& [k, _] : expected) CHECK(seen.count(k) == 1);
+
+    const auto cd = session.Sql("SELECT COUNT(DISTINCT k) FROM t").Collect();
+    int64_t cnt = 0;
+    const auto& col = detail::Columns(cd.batches().front())[0];
+    std::memcpy(&cnt, col.values.data() + col.offset * sizeof(int64_t), sizeof(int64_t));
+    CHECK(cnt == static_cast<int64_t>(expected.size() - 1));  // Excludes NULL.
+  }
+
+  // 4. HAVING + ORDER BY + LIMIT must bypass in-place top-K pruning and return exact filtered top rows.
+  {
+    std::vector<std::pair<int64_t, std::optional<std::string>>> rows;
+    for (const auto& [k, c] : expected) {
+      if (c > 15) rows.emplace_back(c, k);
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      if (a.second.has_value() != b.second.has_value()) return a.second.has_value();
+      return a.second < b.second;
+    });
+    const auto res = session.Sql(
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING COUNT(*) > 15 ORDER BY n DESC, k ASC NULLS LAST LIMIT 5").Collect();
+    CHECK(res.num_rows() == std::min<size_t>(5, rows.size()));
+    size_t idx = 0;
+    for (const auto& batch : res.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++idx) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        CHECK(cnt == rows[idx].first);
+        CHECK(key == rows[idx].second);
+      }
+    }
+  }
+
+  // 5. Forced finalize spill in both COUNT(*) and DISTINCT direct modes.
+  {
+    const auto spill_dir = MakeTestDirectory("quixote-direct-dict-spill-");
+    struct DirCleanup {
+      std::filesystem::path path;
+      ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } cleanup{spill_dir};
+    struct CapGuard {
+      CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(1, std::memory_order_relaxed); }
+      ~CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(0, std::memory_order_relaxed); }
+    } cap_guard;
+
+    const auto s_runtime = MakeTestRuntime(RuntimeOptions{
+        .cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20, .spill_directory = spill_dir});
+    Session s_session(s_runtime, 128ULL << 20);
+    s_session.RegisterQuery("t", MakeTableQuery(s_session, chunks));
+
+    const auto spilled_cnt = s_session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
+    std::map<std::optional<std::string>, int64_t> got_cnt;
+    for (const auto& batch : spilled_cnt.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        const auto [it, inserted] = got_cnt.emplace(std::move(key), cnt);
+        CHECK(inserted);
+      }
+    }
+    CHECK(got_cnt == expected);
+
+    const auto spilled_dist = s_session.Sql("SELECT DISTINCT k FROM t").Collect();
+    std::map<std::optional<std::string>, int64_t> got_dist;
+    for (const auto& batch : spilled_dist.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        const auto [it, inserted] = got_dist.emplace(std::move(key), 1);
+        CHECK(inserted);
+      }
+    }
+    CHECK(got_dist.size() == expected.size());
+    for (const auto& [k, _] : expected) CHECK(got_dist.count(k) == 1);
+    s_runtime->Close();
+  }
+
+  runtime->Close();
+}
 }  // namespace
 
 int main() {
@@ -589,6 +810,7 @@ int main() {
   TestMultiKeyAndTopK();
   TestSkippedWhenMultiDictOrTooFewRowsOrMalformed();
   TestSpillAndTightBudget();
+  TestDirectCountTopKAndDistinct();
   std::cout << "direct_dict_codes_test: all passed\n";
   return 0;
 }

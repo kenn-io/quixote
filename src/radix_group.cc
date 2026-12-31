@@ -294,6 +294,61 @@ bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_
   return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
 }
 
+bool RadixGroupState::SupportsDirectDict(const BoundPlan& plan,
+                                         std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries) {
+  if (plan.keys.size() != 1 || key_dictionaries.size() != 1 || !key_dictionaries[0]) return false;
+  if (plan.keys[0]->op != Op::Column) return false;
+  const uint64_t len = key_dictionaries[0]->length;
+  if (!len || len >= UINT32_MAX) return false;
+  if (plan.values.empty()) return true;
+  return plan.values.size() == 1 && plan.values[0]->op == Op::CountRows;
+}
+
+uint64_t RadixGroupState::DirectDictBytes(const BoundPlan& plan,
+                                          std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
+                                          size_t contexts, size_t partitions) {
+  if (!SupportsDirectDict(plan, key_dictionaries)) return 0;
+  const uint64_t len = key_dictionaries[0]->length;
+  if (plan.values.empty()) return ((len + 63) / 64) * sizeof(uint64_t);
+  const size_t parts = InitialPartitionCount(plan, key_dictionaries, partitions, true);
+  return len * sizeof(uint32_t) + static_cast<uint64_t>(contexts) * parts * kDirectChunkCodes * sizeof(uint32_t);
+}
+
+uint64_t RadixGroupState::DirectFinalizeBytes(const GroupTopK* top_k) const {
+  if (!direct_dict_mode_) return 0;
+  if (direct_distinct_mode_) {
+    uint64_t groups = direct_null_count_.load(std::memory_order_relaxed) ? 1 : 0;
+    for (const auto& w : direct_global_bits_)
+      groups += static_cast<uint64_t>(std::popcount(w.load(std::memory_order_relaxed)));
+    return groups * (sizeof(int64_t) + sizeof(uint8_t) + 16);
+  }
+  uint64_t unalloc = 0;
+  for (size_t p = 0; p < num_partitions_; ++p) {
+    if (partitions_[p].direct_counts.empty() && partitions_[p].direct_counts64.empty()) {
+      const uint32_t base = static_cast<uint32_t>(p) * direct_bucket_span_;
+      const uint32_t local_len = static_cast<uint32_t>(std::min<uint64_t>(direct_bucket_span_, direct_dict_len_ - base));
+      unalloc += uint64_t{local_len} * sizeof(uint32_t);
+    }
+  }
+  const bool bounded_topk = top_k != nullptr && !top_k->having && !top_k->keep_ties &&
+      top_k->column == 1 && top_k->rows > 0 && top_k->rows <= GroupTopK::max_rows;
+  const uint64_t max_groups = bounded_topk
+      ? static_cast<uint64_t>(num_partitions_) * top_k->rows
+      : uint64_t{direct_dict_len_};
+  const uint64_t row_bytes = sizeof(int64_t) + sizeof(uint8_t) + sizeof(Accumulator) + 16;
+  return PendingBytes() + unalloc + max_groups * row_bytes;
+}
+
+size_t RadixGroupState::InitialPartitionCount(const BoundPlan& plan,
+                                              std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
+                                              size_t partitions, bool allow_direct_dict) {
+  if (!allow_direct_dict || !SupportsDirectDict(plan, key_dictionaries)) return partitions;
+  const uint64_t len = key_dictionaries[0]->length;
+  const size_t target_p = len >= 65536 ? 256 : std::min<size_t>(256, std::max<size_t>(partitions, 16));
+  const uint64_t span = std::max<uint64_t>(kDirectLowCodes, std::bit_ceil((len + target_p - 1) / target_p));
+  return static_cast<size_t>((len + span - 1) / span);
+}
+
 size_t RadixGroupState::TableLimit(const BoundPlan& plan, size_t contexts, size_t cache_bytes, uint64_t memory_limit) {
   // A hash, about three slots, and for each key a value and whether it is there. A text is somewhere else.
   size_t bytes = sizeof(GroupHash) + 3 * sizeof(uint32_t);
@@ -344,33 +399,37 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
                                  size_t chunk_rows,
                                  size_t max_queued_bytes,
                                  size_t group_bytes,
-                                 std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries)
+                                 std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries,
+                                 bool allow_direct_dict)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       key_dictionaries_(std::move(key_dictionaries)),
+      has_dict_codes_(std::ranges::any_of(key_dictionaries_, [](const auto& d) { return d != nullptr; })),
+      direct_dict_mode_(allow_direct_dict && SupportsDirectDict(plan, key_dictionaries_)),
+      direct_distinct_mode_(direct_dict_mode_ && plan.values.empty()),
+      direct_global_bits_(direct_distinct_mode_ ? static_cast<size_t>((key_dictionaries_[0]->length + 63) / 64) : 0, table_resource),
       layout_(RadixGroupLayout::Build(plan, key_dictionaries_)),
-      num_partitions_(partitions),
-      part_shift_(64 - static_cast<unsigned>(std::countr_zero(partitions))),
+      num_partitions_(InitialPartitionCount(plan, key_dictionaries_, partitions, allow_direct_dict)),
+      part_shift_(direct_dict_mode_ ? 0 : 64 - static_cast<unsigned>(std::countr_zero(partitions))),
       chunk_rows_(chunk_rows),
       max_queued_bytes_(max_queued_bytes),
       max_queued_rows_(std::clamp<size_t>(
-          4 * max_queued_bytes / std::max<size_t>(1, partitions * layout_.row_stride),
+          4 * max_queued_bytes / std::max<size_t>(1, num_partitions_ * layout_.row_stride),
           4 * chunk_rows, kMaxQueuedRows)),
       group_bytes_(group_bytes),
-      pass_bytes_(std::min(kPassBytes, max_queued_bytes / partitions)),
+      pass_bytes_(std::min<size_t>(kPassBytes, max_queued_bytes / std::max<size_t>(1, num_partitions_))),
       max_recycled_chunks_(std::clamp<size_t>(
-          max_queued_bytes / std::max<size_t>(1, partitions * chunk_rows * layout_.row_stride * 2),
+          max_queued_bytes / std::max<size_t>(1, num_partitions_ * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
-      targets_(partitions, targets_resource),
+      targets_(num_partitions_, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
   assert(chunk_rows <= UINT16_MAX);  // The place of a row takes 16 bits in WorkerState::recent.
-  if (!key_dictionaries_.empty()) {
+  if (has_dict_codes_) {
     key_canonical_.resize(key_dictionaries_.size(), nullptr);
     for (size_t c = 0; c < key_dictionaries_.size(); ++c) {
       if (const auto& d = key_dictionaries_[c]) {
-        has_dict_codes_ = true;
         if (d->dictionary_identity && !d->dictionary_identity->unique &&
             !d->dictionary_identity->canonical.empty()) {
           key_canonical_[c] = d->dictionary_identity->canonical.data();
@@ -378,18 +437,45 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       }
     }
   }
-  for (size_t p = 0; p < partitions; ++p) {
+  if (direct_dict_mode_) {
+    direct_dict_len_ = static_cast<uint32_t>(key_dictionaries_[0]->length);
+    const size_t target_p = direct_dict_len_ >= 65536 ? 256 : std::min<size_t>(256, std::max<size_t>(partitions, 16));
+    direct_bucket_span_ = std::max<uint32_t>(
+        kDirectLowCodes, static_cast<uint32_t>(std::bit_ceil((uint64_t{direct_dict_len_} + target_p - 1) / target_p)));
+    code_shift_ = static_cast<unsigned>(std::countr_zero(direct_bucket_span_));
+    if (direct_distinct_mode_) {
+      for (auto& w : direct_global_bits_) w.store(0, std::memory_order_relaxed);
+    } else {
+      for (auto& c : direct_low_counts_) c.store(0, std::memory_order_relaxed);
+    }
+  }
+  for (size_t p = 0; p < num_partitions_; ++p) {
     auto& part = partitions_.emplace_back(table_resource);
-    part.queue.reserve(max_recycled_chunks_);
-    part.drain_chunks.reserve(max_recycled_chunks_);
-    part.free_chunks.reserve(max_recycled_chunks_);
+    if (direct_dict_mode_) {
+      if (!direct_distinct_mode_) {
+        part.direct_queue.reserve(32);
+        part.direct_drain.reserve(32);
+        part.direct_free.reserve(32);
+      }
+    } else {
+      part.queue.reserve(max_recycled_chunks_);
+      part.drain_chunks.reserve(max_recycled_chunks_);
+      part.free_chunks.reserve(max_recycled_chunks_);
+    }
   }
   for (size_t i = 0; i < contexts; ++i) {
     auto& w = workers_.emplace_back(table_resource);
-    w.staging.reserve(partitions);
-    for (size_t p = 0; p < partitions; ++p) w.staging.emplace_back(table_resource);
-    w.own_part.assign(partitions, 0);
     if (has_dict_codes_) w.local_flushed = true;
+    if (direct_dict_mode_) {
+      if (!direct_distinct_mode_) {
+        w.direct_staging.reserve(num_partitions_);
+        for (size_t p = 0; p < num_partitions_; ++p) w.direct_staging.emplace_back(table_resource);
+      }
+    } else {
+      w.staging.reserve(num_partitions_);
+      for (size_t p = 0; p < num_partitions_; ++p) w.staging.emplace_back(table_resource);
+      w.own_part.assign(num_partitions_, 0);
+    }
   }
 }
 
@@ -911,6 +997,10 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
   auto& w = workers_[worker];
   w.drain_rows = drain_rows;
   w.own_rows.clear();
+  if (direct_dict_mode_) {
+    ScatterDirectDict(w, input, begin, count, selection);
+    return {};
+  }
   const size_t K = layout_.keys.size();
   const size_t A = layout_.aggs.size();
   const size_t stride = layout_.row_stride;
@@ -1322,6 +1412,37 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   auto& w = workers_[worker];
   if (w.eof_flushed) return;
   w.eof_flushed = true;
+  if (direct_dict_mode_) {
+    if (w.direct_null_count) {
+      direct_null_count_.fetch_add(w.direct_null_count, std::memory_order_relaxed);
+      w.direct_null_count = 0;
+    }
+    if (direct_distinct_mode_) return;
+    for (uint32_t i = 0; i < kDirectLowCodes; ++i) {
+      if (const uint64_t c = w.direct_low_counts[i]) {
+        direct_low_counts_[i].fetch_add(c, std::memory_order_relaxed);
+        w.direct_low_counts[i] = 0;
+      }
+    }
+    for (size_t p = 0; p < num_partitions_; ++p) {
+      auto& st = w.direct_staging[p];
+      if (st.count) {
+        DirectChunk rem(table_resource_);
+        rem.codes.swap(st.codes);
+        rem.count = st.count;
+        st.count = 0;
+        rem.queued_bytes = rem.codes.capacity() * sizeof(uint32_t);
+        queued_bytes_.fetch_add(rem.queued_bytes, std::memory_order_relaxed);
+        auto& part = partitions_[p];
+        std::lock_guard lock(part.mu);
+        part.queued_rows.fetch_add(rem.count, std::memory_order_relaxed);
+        part.direct_queue.push_back(std::move(rem));
+      } else if (!st.codes.empty()) {
+        std::pmr::vector<uint32_t>(table_resource_).swap(st.codes);
+      }
+    }
+    return;
+  }
   for (size_t p = 0; p < w.blocks.size(); ++p) QueueBlock(w.blocks[p], p);
   std::pmr::vector<StagedChunk>(table_resource_).swap(w.blocks);
   for (size_t p = 0; p < num_partitions_; ++p) {
@@ -1361,6 +1482,7 @@ size_t RadixGroupState::PendingRows() const {
   for (const auto& part : partitions_) rows += part.queued_rows.load(std::memory_order_relaxed);
   for (const auto& w : workers_) {
     for (const auto& st : w.staging) rows += st.count;
+    for (const auto& st : w.direct_staging) rows += st.count;
   }
   return rows;
 }
@@ -1369,6 +1491,7 @@ size_t RadixGroupState::PendingBytes() const {
   size_t bytes = queued_bytes_.load(std::memory_order_relaxed);
   for (const auto& w : workers_) {
     for (const auto& st : w.staging) bytes += static_cast<size_t>(st.count) * layout_.row_stride + st.text.size();
+    for (const auto& st : w.direct_staging) bytes += static_cast<size_t>(st.count) * sizeof(uint32_t);
   }
   return bytes;
 }
@@ -1722,6 +1845,15 @@ RadixGroupState::Room RadixGroupState::MakeRoom(size_t p, size_t rows, size_t te
 uint64_t RadixGroupState::BytesToFinish() const {
   const auto free = FreeBytes();
   uint64_t bytes = PendingBytes() + PartialBytes();
+  if (direct_dict_mode_) {
+    if (direct_distinct_mode_) return bytes;
+    const uint64_t per_part = uint64_t{direct_bucket_span_} * sizeof(uint32_t);
+    for (size_t p = 0; p < num_partitions_; ++p) {
+      if (partitions_[p].direct_counts.empty() && partitions_[p].direct_counts64.empty())
+        bytes += per_part;
+    }
+    return bytes;
+  }
   std::vector<uint64_t> moved;
   for (size_t p = 0; p < num_partitions_; ++p) {
     size_t rows = partitions_[p].queued_rows.load(std::memory_order_relaxed);
@@ -1881,6 +2013,8 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   part.temp.reset();
   part.null_group = UINT32_MAX;
   std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
+  std::pmr::vector<DirectChunk>(table_resource_).swap(part.direct_free);
+  std::pmr::vector<DirectChunk>(table_resource_).swap(part.direct_drain);
   std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
   std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
   std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
@@ -1890,8 +2024,38 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   if (targets_[p].state) targets_[p].state->DropLookup();
 }
 
-bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
+bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const GroupTopK* top_k) {
   auto& part = partitions_[p];
+  if (direct_dict_mode_) {
+    size_t queued = part.queued_rows.load(std::memory_order_relaxed);
+    for (size_t rows = 0; rows < max_rows;) {
+      std::optional<DirectChunk> chunk;
+      {
+        std::lock_guard lock(part.mu);
+        if (!part.direct_queue.empty()) {
+          chunk.emplace(std::move(part.direct_queue.back()));
+          part.direct_queue.pop_back();
+        } else {
+          part.queued_rows.store(0, std::memory_order_relaxed);
+          break;
+        }
+      }
+      queued -= std::min<size_t>(queued, chunk->count);
+      part.queued_rows.store(queued, std::memory_order_relaxed);
+      queued_bytes_.fetch_sub(chunk->queued_bytes, std::memory_order_relaxed);
+      EnsureDirectAllocated(p);
+      IngestDirectCodes(p, chunk->codes.data(), chunk->count);
+      rows += chunk->count;
+    }
+    {
+      std::lock_guard lock(part.mu);
+      if (!part.direct_queue.empty()) return false;
+      part.queued_rows.store(0, std::memory_order_relaxed);
+    }
+    MaterializeDirectPartition(p, top_k);
+    DropPartitionLookup(p);
+    return true;
+  }
   size_t queued = part.queued_rows.load(std::memory_order_relaxed);
   for (size_t rows = 0; rows < max_rows;) {
     std::optional<Batch> partial;
@@ -1984,6 +2148,70 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
 
 bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
+  if (direct_dict_mode_) {
+    const uint32_t base = static_cast<uint32_t>(p) * direct_bucket_span_;
+    const uint32_t local_len = static_cast<uint32_t>(std::min<uint64_t>(direct_bucket_span_, direct_dict_len_ - base));
+    const uint64_t null_cnt = (p == 0) ? direct_null_count_.load(std::memory_order_relaxed) : 0;
+    if (!direct_distinct_mode_ && part.direct_spill_pos == 0 && !part.direct_spill_null_done) {
+      while (!part.direct_queue.empty()) {
+        DirectChunk ch = std::move(part.direct_queue.back());
+        part.direct_queue.pop_back();
+        if (ch.queued_bytes) queued_bytes_.fetch_sub(ch.queued_bytes, std::memory_order_relaxed);
+        EnsureDirectAllocated(p);
+        IngestDirectCodes(p, ch.codes.data(), ch.count);
+      }
+      part.queued_rows.store(0, std::memory_order_relaxed);
+    }
+    if (part.direct_spill_pos >= local_len && part.direct_spill_null_done) return false;
+    const size_t limit = std::max<size_t>(1, max_rows);
+    size_t emitted = 0;
+    auto emit_group = [&](uint32_t code, bool valid, uint64_t cnt) {
+      if (!emitted) EnsurePartitionInitialized(p);
+      targets_[p].state->AppendDirectDictGroup(code, valid, cnt);
+      ++emitted;
+    };
+    if (!part.direct_spill_null_done) {
+      part.direct_spill_null_done = true;
+      if (null_cnt) emit_group(0, false, null_cnt);
+    }
+    if (direct_distinct_mode_) {
+      while (part.direct_spill_pos < local_len && emitted < limit) {
+        const uint32_t pos = part.direct_spill_pos;
+        const size_t wi = (uint64_t{base} + pos) >> 6;
+        const unsigned bit_off = static_cast<unsigned>((uint64_t{base} + pos) & 63);
+        uint64_t w = direct_global_bits_[wi].load(std::memory_order_relaxed) >> bit_off;
+        const uint32_t word_rem = std::min<uint32_t>(64 - bit_off, local_len - pos);
+        if (!w) {
+          part.direct_spill_pos += word_rem;
+          continue;
+        }
+        const unsigned next_bit = static_cast<unsigned>(std::countr_zero(w));
+        if (next_bit >= word_rem) {
+          part.direct_spill_pos += word_rem;
+          continue;
+        }
+        const uint32_t hit = pos + next_bit;
+        emit_group(base + hit, true, 0);
+        part.direct_spill_pos = hit + 1;
+      }
+    } else {
+      const bool has_counts = !part.direct_counts.empty() || !part.direct_counts64.empty();
+      const bool use64 = !part.direct_counts64.empty();
+      const uint32_t low_end = (p == 0) ? std::min<uint32_t>(kDirectLowCodes, local_len) : 0;
+      while (part.direct_spill_pos < local_len && emitted < limit) {
+        const uint32_t i = part.direct_spill_pos++;
+        uint64_t c = !has_counts ? 0 : (use64 ? part.direct_counts64[i] : static_cast<uint64_t>(part.direct_counts[i]));
+        if (i < low_end) c += direct_low_counts_[i].load(std::memory_order_relaxed);
+        if (c) emit_group(base + i, true, c);
+      }
+    }
+    if (part.direct_spill_pos >= local_len) {
+      std::pmr::vector<uint32_t>(table_resource_).swap(part.direct_counts);
+      std::pmr::vector<uint64_t>(table_resource_).swap(part.direct_counts64);
+      DropPartitionLookup(p);
+    }
+    return emitted > 0;
+  }
   if (part.queue.empty()) return false;
   EnsurePartitionInitialized(p);
   std::pmr::vector<int64_t> kbuf(table_resource_);
@@ -2000,6 +2228,407 @@ bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
   }
   DropPartitionLookup(p);
   return true;
+}
+
+void RadixGroupState::ScatterDirectDict(WorkerState& w, std::span<const Column> input, uint64_t begin,
+                                        uint64_t count, Selection selection) {
+  const auto& col = input[plan_.keys[0]->column];
+  const auto* numbers = col.values.data() + (col.offset + begin) * sizeof(uint32_t);
+  const auto* validity = col.validity.size()
+      ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  const uint32_t* canon = key_canonical_[0];
+  const auto col_base = col.offset + begin;
+  const auto read_code = [&](uint64_t ri) {
+    uint32_t code;
+    std::memcpy(&code, numbers + ri * sizeof(uint32_t), sizeof(uint32_t));
+    return code;
+  };
+
+  if (direct_distinct_mode_) {
+    auto* bits = direct_global_bits_.data();
+    const auto mark = [&](uint32_t code) {
+      const uint64_t mask = uint64_t{1} << (code & 63);
+      auto& word = bits[code >> 6];
+      if (!(word.load(std::memory_order_relaxed) & mask))
+        word.fetch_or(mask, std::memory_order_relaxed);
+    };
+    if (!selection) {
+      if (!validity && !canon) {
+        for (uint64_t r = 0; r < count; ++r) mark(read_code(r));
+      } else if (!validity) {
+        for (uint64_t r = 0; r < count; ++r) mark(canon[read_code(r)]);
+      } else if (!canon) {
+        for (uint64_t r = 0; r < count; ++r) {
+          if (bits::GetBit(validity, col_base + r)) mark(read_code(r));
+          else ++w.direct_null_count;
+        }
+      } else {
+        for (uint64_t r = 0; r < count; ++r) {
+          if (bits::GetBit(validity, col_base + r)) mark(canon[read_code(r)]);
+          else ++w.direct_null_count;
+        }
+      }
+    } else {
+      const auto* sel = selection->data();
+      const size_t n = selection->size();
+      if (!validity && !canon) {
+        for (size_t i = 0; i < n; ++i) mark(read_code(sel[i]));
+      } else if (!validity) {
+        for (size_t i = 0; i < n; ++i) mark(canon[read_code(sel[i])]);
+      } else if (!canon) {
+        for (size_t i = 0; i < n; ++i) {
+          const uint32_t r = sel[i];
+          if (bits::GetBit(validity, col_base + r)) mark(read_code(r));
+          else ++w.direct_null_count;
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          const uint32_t r = sel[i];
+          if (bits::GetBit(validity, col_base + r)) mark(canon[read_code(r)]);
+          else ++w.direct_null_count;
+        }
+      }
+    }
+    return;
+  }
+
+  const unsigned shift = code_shift_;
+  auto* low = w.direct_low_counts.data();
+  const auto emit = [&](uint32_t code) {
+    if (code < kDirectLowCodes) {
+      ++low[code];
+      return;
+    }
+    const size_t p = code >> shift;
+    auto& st = w.direct_staging[p];
+    if (st.codes.empty()) st.codes.resize(kDirectChunkCodes);
+    st.codes[st.count++] = code;
+    if (st.count == kDirectChunkCodes) [[unlikely]] FlushDirectChunk(w, p);
+  };
+  if (!selection) {
+    if (!validity && !canon) {
+      for (uint64_t r = 0; r < count; ++r) emit(read_code(r));
+    } else if (!validity) {
+      for (uint64_t r = 0; r < count; ++r) emit(canon[read_code(r)]);
+    } else if (!canon) {
+      for (uint64_t r = 0; r < count; ++r) {
+        if (bits::GetBit(validity, col_base + r)) emit(read_code(r));
+        else ++w.direct_null_count;
+      }
+    } else {
+      for (uint64_t r = 0; r < count; ++r) {
+        if (bits::GetBit(validity, col_base + r)) emit(canon[read_code(r)]);
+        else ++w.direct_null_count;
+      }
+    }
+  } else {
+    const auto* sel = selection->data();
+    const size_t n = selection->size();
+    if (!validity && !canon) {
+      for (size_t i = 0; i < n; ++i) emit(read_code(sel[i]));
+    } else if (!validity) {
+      for (size_t i = 0; i < n; ++i) emit(canon[read_code(sel[i])]);
+    } else if (!canon) {
+      for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = sel[i];
+        if (bits::GetBit(validity, col_base + r)) emit(read_code(r));
+        else ++w.direct_null_count;
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = sel[i];
+        if (bits::GetBit(validity, col_base + r)) emit(canon[read_code(r)]);
+        else ++w.direct_null_count;
+      }
+    }
+  }
+}
+
+void RadixGroupState::FlushDirectChunk(WorkerState& w, size_t p) {
+  auto& st = w.direct_staging[p];
+  if (!st.count) return;
+  auto& part = partitions_[p];
+  DirectChunk full(table_resource_);
+  full.codes.swap(st.codes);
+  full.count = st.count;
+  st.count = 0;
+  full.queued_bytes = full.codes.capacity() * sizeof(uint32_t);
+  const size_t added_rows = full.count;
+  const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
+  size_t p_rows = 0;
+  {
+    std::lock_guard lock(part.mu);
+    part.direct_queue.push_back(std::move(full));
+    p_rows = part.queued_rows.fetch_add(added_rows, std::memory_order_relaxed) + added_rows;
+    if (!part.direct_free.empty()) {
+      st = std::move(part.direct_free.back());
+      part.direct_free.pop_back();
+    }
+  }
+  if (p_rows >= 8192 || total_q >= max_queued_bytes_) {
+    DrainDirectTry(w, p);
+    if (queued_bytes_.load(std::memory_order_relaxed) >= max_queued_bytes_) {
+      for (size_t off = 1; off < num_partitions_ && w.drain_rows; ++off) {
+        const size_t q = (p + off) % num_partitions_;
+        if (partitions_[q].queued_rows.load(std::memory_order_relaxed) >= 8192) {
+          DrainDirectTry(w, q);
+          if (queued_bytes_.load(std::memory_order_relaxed) * 2 < max_queued_bytes_) break;
+        }
+      }
+    }
+  }
+}
+
+bool RadixGroupState::DrainDirectTry(WorkerState& w, size_t p) {
+  if (!w.drain_rows) return false;
+  auto& part = partitions_[p];
+  if (part.draining.exchange(true, std::memory_order_acquire)) return false;
+  const size_t rows = DrainDirectPass(p, std::min<size_t>(w.drain_rows, kMaxQueuedRows));
+  part.draining.store(false, std::memory_order_release);
+  w.drain_rows -= std::min<size_t>(w.drain_rows, rows);
+  return true;
+}
+
+size_t RadixGroupState::DrainDirectPass(size_t p, size_t max_rows) {
+  if (Full()) return 0;
+  auto& part = partitions_[p];
+  auto& chunks = part.direct_drain;
+  chunks.clear();
+  size_t rows = 0;
+  {
+    std::lock_guard lock(part.mu);
+    if (part.direct_queue.empty()) return 0;
+    const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
+    if (queued <= max_rows) {
+      chunks.swap(part.direct_queue);
+      part.queued_rows.store(0, std::memory_order_relaxed);
+      rows = queued;
+    } else {
+      while (rows < max_rows && !part.direct_queue.empty()) {
+        rows += part.direct_queue.back().count;
+        chunks.push_back(std::move(part.direct_queue.back()));
+        part.direct_queue.pop_back();
+      }
+      part.queued_rows.store(queued - std::min<size_t>(queued, rows), std::memory_order_relaxed);
+    }
+  }
+  size_t popped_bytes = 0;
+  for (const auto& ch : chunks) popped_bytes += ch.queued_bytes;
+  if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
+
+  const bool needs_alloc = part.direct_counts.empty() && part.direct_counts64.empty();
+  if (needs_alloc && asks_) {
+    const uint32_t base = static_cast<uint32_t>(p) * direct_bucket_span_;
+    const uint32_t local_len = static_cast<uint32_t>(std::min<uint64_t>(direct_bucket_span_, direct_dict_len_ - base));
+    const uint64_t alloc_bytes = uint64_t{local_len} * sizeof(uint32_t);
+    auto room = Ask(alloc_bytes);
+    if (!room) {
+      std::lock_guard lock(part.mu);
+      size_t back_rows = 0, back_bytes = 0;
+      for (auto& ch : chunks) {
+        back_rows += ch.count;
+        back_bytes += ch.queued_bytes;
+        part.direct_queue.push_back(std::move(ch));
+      }
+      queued_bytes_.fetch_add(back_bytes, std::memory_order_relaxed);
+      part.queued_rows.fetch_add(back_rows, std::memory_order_relaxed);
+      chunks.clear();
+      return 0;
+    }
+    EnsureDirectAllocated(p);
+  } else {
+    EnsureDirectAllocated(p);
+  }
+  for (auto& ch : chunks) {
+    IngestDirectCodes(p, ch.codes.data(), ch.count);
+    ch.count = 0;
+    ch.queued_bytes = 0;
+  }
+  {
+    std::lock_guard lock(part.mu);
+    for (auto& ch : chunks) {
+      if (part.direct_free.size() < 32 && ch.codes.size() == kDirectChunkCodes)
+        part.direct_free.push_back(std::move(ch));
+    }
+  }
+  chunks.clear();
+  return rows;
+}
+
+void RadixGroupState::EnsureDirectAllocated(size_t p) {
+  auto& part = partitions_[p];
+  const uint32_t base = static_cast<uint32_t>(p) * direct_bucket_span_;
+  const uint32_t local_len = static_cast<uint32_t>(std::min<uint64_t>(direct_bucket_span_, direct_dict_len_ - base));
+  if (part.direct_counts.empty() && part.direct_counts64.empty())
+    part.direct_counts.assign(static_cast<size_t>(local_len), 0);
+}
+
+void RadixGroupState::IngestDirectCodes(size_t p, const uint32_t* codes, size_t n) {
+  auto& part = partitions_[p];
+  const uint32_t mask = direct_bucket_span_ - 1;
+  if (!part.direct_counts64.empty()) {
+    uint64_t* cnt64 = part.direct_counts64.data();
+    for (size_t i = 0; i < n; ++i) ++cnt64[codes[i] & mask];
+    return;
+  }
+  uint32_t* cnt = part.direct_counts.data();
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t local = codes[i] & mask;
+    if (++cnt[local] == 0) [[unlikely]] {
+      part.direct_counts64.resize(part.direct_counts.size());
+      for (size_t k = 0; k < part.direct_counts.size(); ++k) part.direct_counts64[k] = part.direct_counts[k];
+      part.direct_counts64[local] = uint64_t{UINT32_MAX} + 1;
+      std::pmr::vector<uint32_t>(table_resource_).swap(part.direct_counts);
+      uint64_t* cnt64 = part.direct_counts64.data();
+      for (++i; i < n; ++i) ++cnt64[codes[i] & mask];
+      return;
+    }
+  }
+}
+
+void RadixGroupState::MaterializeDirectPartition(size_t p, const GroupTopK* top_k) {
+  auto& part = partitions_[p];
+  if (part.direct_materialized) return;
+  part.direct_materialized = true;
+  const uint32_t base = static_cast<uint32_t>(p) * direct_bucket_span_;
+  const uint32_t local_len = static_cast<uint32_t>(std::min<uint64_t>(direct_bucket_span_, direct_dict_len_ - base));
+  const uint64_t null_cnt = (p == 0) ? direct_null_count_.load(std::memory_order_relaxed) : 0;
+
+  if (direct_distinct_mode_) {
+    const size_t word_begin = static_cast<size_t>(uint64_t{base} >> 6);
+    const size_t word_end = static_cast<size_t>((uint64_t{base} + local_len + 63) >> 6);
+    size_t set_count = null_cnt ? 1 : 0;
+    for (size_t wi = word_begin; wi < word_end; ++wi)
+      set_count += static_cast<size_t>(std::popcount(direct_global_bits_[wi].load(std::memory_order_relaxed)));
+    if (!set_count) return;
+    EnsurePartitionInitialized(p);
+    auto& state = *targets_[p].state;
+    state.Reserve(set_count);
+    if (null_cnt) state.AppendDirectDictGroup(0, false, 0);
+    for (size_t wi = word_begin; wi < word_end; ++wi) {
+      uint64_t w = direct_global_bits_[wi].load(std::memory_order_relaxed);
+      while (w) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(w));
+        state.AppendDirectDictGroup(static_cast<uint32_t>(wi * 64 + bit), true, 0);
+        w &= w - 1;
+      }
+    }
+    return;
+  }
+
+  const bool has_counts = !part.direct_counts.empty() || !part.direct_counts64.empty();
+  const uint32_t low_end = (p == 0) ? std::min<uint32_t>(kDirectLowCodes, local_len) : 0;
+  bool has_low = false;
+  for (uint32_t i = 0; i < low_end; ++i)
+    if (direct_low_counts_[i].load(std::memory_order_relaxed)) { has_low = true; break; }
+  if (!has_counts && !has_low && !null_cnt) return;
+  const bool use64 = !part.direct_counts64.empty();
+  const auto count_at = [&](uint32_t i) -> uint64_t {
+    uint64_t c = !has_counts ? 0 : (use64 ? part.direct_counts64[i] : static_cast<uint64_t>(part.direct_counts[i]));
+    if (i < low_end) c += direct_low_counts_[i].load(std::memory_order_relaxed);
+    return c;
+  };
+
+  const bool in_place_topk = top_k != nullptr && !top_k->having && top_k->column == 1 &&
+      top_k->rows > 0 && top_k->rows <= GroupTopK::max_rows;
+
+  if (in_place_topk && !top_k->keep_ties) {
+    struct Entry { uint64_t count; uint32_t code; bool valid; };
+    std::array<Entry, GroupTopK::max_rows> heap;
+    size_t k = 0;
+    const size_t limit = top_k->rows;
+    const bool desc = top_k->descending;
+    auto comp = [desc](const Entry& a, const Entry& b) {
+      return desc ? a.count > b.count : a.count < b.count;
+    };
+    auto consider = [&](uint64_t cnt, uint32_t code, bool valid) {
+      if (k < limit) {
+        heap[k++] = {cnt, code, valid};
+        if (k == limit) std::make_heap(heap.begin(), heap.begin() + k, comp);
+      } else if (desc ? (cnt > heap[0].count) : (cnt < heap[0].count)) {
+        std::pop_heap(heap.begin(), heap.begin() + k, comp);
+        heap[k - 1] = {cnt, code, valid};
+        std::push_heap(heap.begin(), heap.begin() + k, comp);
+      }
+    };
+    if (null_cnt) consider(null_cnt, 0, false);
+    if (has_low) {
+      for (uint32_t i = 0; i < low_end; ++i)
+        if (const uint64_t c = count_at(i)) consider(c, base + i, true);
+    }
+    if (has_counts) {
+      if (!use64) {
+        const uint32_t* cnts = part.direct_counts.data();
+        for (uint32_t i = low_end; i < local_len; ++i)
+          if (const uint32_t c = cnts[i]) consider(c, base + i, true);
+      } else {
+        const uint64_t* cnts = part.direct_counts64.data();
+        for (uint32_t i = low_end; i < local_len; ++i)
+          if (const uint64_t c = cnts[i]) consider(c, base + i, true);
+      }
+    }
+    if (k) {
+      EnsurePartitionInitialized(p);
+      auto& state = *targets_[p].state;
+      state.Reserve(k);
+      for (size_t i = 0; i < k; ++i) state.AppendDirectDictGroup(heap[i].code, heap[i].valid, heap[i].count);
+    }
+  } else if (in_place_topk && top_k->keep_ties) {
+    std::array<uint64_t, GroupTopK::max_rows> heap;
+    size_t k = 0;
+    const size_t limit = top_k->rows;
+    const bool desc = top_k->descending;
+    auto comp = [desc](uint64_t a, uint64_t b) { return desc ? a > b : a < b; };
+    auto consider_cnt = [&](uint64_t cnt) {
+      if (k < limit) {
+        heap[k++] = cnt;
+        if (k == limit) std::make_heap(heap.begin(), heap.begin() + k, comp);
+      } else if (desc ? (cnt > heap[0]) : (cnt < heap[0])) {
+        std::pop_heap(heap.begin(), heap.begin() + k, comp);
+        heap[k - 1] = cnt;
+        std::push_heap(heap.begin(), heap.begin() + k, comp);
+      }
+    };
+    if (null_cnt) consider_cnt(null_cnt);
+    if (has_counts || has_low) {
+      for (uint32_t i = 0; i < local_len; ++i)
+        if (const uint64_t c = count_at(i)) consider_cnt(c);
+    }
+    if (k) {
+      const bool has_cutoff = k == limit;
+      const uint64_t cutoff = has_cutoff ? heap[0] : 0;
+      auto passes = [&](uint64_t c) { return !has_cutoff || (desc ? c >= cutoff : c <= cutoff); };
+      EnsurePartitionInitialized(p);
+      auto& state = *targets_[p].state;
+      if (null_cnt && passes(null_cnt)) state.AppendDirectDictGroup(0, false, null_cnt);
+      if (has_counts || has_low) {
+        for (uint32_t i = 0; i < local_len; ++i) {
+          const uint64_t c = count_at(i);
+          if (c && passes(c)) state.AppendDirectDictGroup(base + i, true, c);
+        }
+      }
+    }
+  } else {
+    size_t nonzero = null_cnt ? 1 : 0;
+    if (has_counts || has_low) {
+      for (uint32_t i = 0; i < local_len; ++i) nonzero += count_at(i) != 0;
+    }
+    if (nonzero) {
+      EnsurePartitionInitialized(p);
+      auto& state = *targets_[p].state;
+      state.Reserve(nonzero);
+      if (null_cnt) state.AppendDirectDictGroup(0, false, null_cnt);
+      if (has_counts || has_low) {
+        for (uint32_t i = 0; i < local_len; ++i) {
+          const uint64_t c = count_at(i);
+          if (c) state.AppendDirectDictGroup(base + i, true, c);
+        }
+      }
+    }
+  }
+
+  std::pmr::vector<uint32_t>(table_resource_).swap(part.direct_counts);
+  std::pmr::vector<uint64_t>(table_resource_).swap(part.direct_counts64);
 }
 
 }  // namespace quixote::detail
