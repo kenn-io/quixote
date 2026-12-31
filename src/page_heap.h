@@ -34,6 +34,8 @@ namespace quixote::detail {
 // because of it. The memory ledger instead makes room whenever used and held
 // memory grow, and after each block that is freed. So what is kept never takes
 // the sum of the three above the runtime's memory limit.
+//
+// Other processes need memory too. So no more is kept than the system still has free.
 class PageHeap {
  public:
   // Smaller requests are left to the C++ allocator, which reuses them well.
@@ -45,6 +47,10 @@ class PageHeap {
   // While there are requests, it gives back what was left over all the time during this many ticks. That is longer, because a large
   // query that comes every few seconds would otherwise get all of its pages from the system again, and need a fifth more CPU time.
   static constexpr unsigned kSpareTicks = 20;
+  // It asks how much the system has free at each tick. Between two ticks queries can free some GB, so it also asks once they
+  // have freed half of what was free beyond the kept memory at the last answer, and at least so many bytes. A question can
+  // take milliseconds: for a group with a limit the kernel first adds up the counts of all processors.
+  static constexpr int64_t kAskAfter = 64 << 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -156,8 +162,10 @@ class PageHeap {
   std::size_t Home() const noexcept;
   Shard& ShardOf(uintptr_t at) noexcept { return shards_[(at - begin_) / shard_bytes_]; }
   uint64_t Uses() const noexcept;
-  // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns whether there was one.
-  bool ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
+  // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns how many bytes it had.
+  uint64_t ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
+  // If more is kept than the system has free, gives back half of the difference. Several processes that do so share what is left.
+  void YieldToOthers() noexcept;
   // Stops early if the heap is used again after `uses`.
   void Shrink(uint64_t most, uint64_t uses = kAnyUse) noexcept;
   void Watch() noexcept;
@@ -170,6 +178,7 @@ class PageHeap {
   const uint64_t fork_epoch_;
   std::unique_ptr<Shard[]> shards_;
   alignas(64) std::atomic<uint64_t> stored_{0};  // In the parts now.
+  std::atomic<int64_t> until_question_{kAskAfter};  // The bytes that may still come before the next one.
   // All bytes that ever left the parts for the system, counted before they leave stored_, and
   // all that the system has. The two only grow. Their difference is on its way.
   alignas(64) std::atomic<uint64_t> leaving_{0};

@@ -755,6 +755,9 @@ struct ScanProjection {
   bool keeps_rows = false;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
+  // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
+  // scan may skip those behind them.
+  uint64_t wanted_rows = UINT64_MAX;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

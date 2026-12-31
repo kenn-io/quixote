@@ -336,6 +336,59 @@ void EachPartKeepsWhatItsThreadNeeds() {
   CHECK(heap->kept() == 2 * kStride);
 }
 
+// A system with so much memory for the kept blocks of a heap and for others.
+struct Machine {
+  Machine(PageHeap& of, uint64_t bytes) {
+    heap = &of, memory = bytes, asked = 0;
+    AvailableMemoryForTests() = []() noexcept { return ++asked, std::optional(memory - std::min<uint64_t>(memory, heap->kept())); };
+  }
+  ~Machine() { AvailableMemoryForTests() = nullptr; }
+  static inline PageHeap* heap;
+  static inline std::atomic<uint64_t> memory, asked;
+};
+
+// No more is kept than the system has free, whether it runs short between two ticks or while a query frees much.
+void KeptMemoryYieldsToTheSystem() {
+  constexpr std::size_t large = 32 * MiB, guards = 6 * kGuard;
+  auto heap = PageHeap::Make(Manual(256 * MiB));
+  Machine machine(*heap, 512 * MiB);
+  std::vector<std::byte*> blocks;
+  for (int i = 0; i < 6; ++i) {
+    const auto block = heap->Allocate(large);  // Nobody writes to it, so the system gives no memory for it.
+    CHECK(block.data && block.fresh);
+    blocks.push_back(static_cast<std::byte*>(block.data));
+  }
+  for (int i = 0; i < 4; ++i) heap->Free(blocks[i], large);
+  CHECK(heap->kept() >= 4 * large && !heap->Tick() && heap->kept() >= 4 * large);  // As much is free as is kept, and more.
+  machine.memory = 100 * MiB;
+  CHECK(!heap->Tick() && heap->kept() <= 2 * large + guards && heap->kept() >= 48 * MiB);
+  for (int i = 0; i < 4 && heap->kept() > 50 * MiB + PageHeap::kPage; ++i) heap->Tick();
+  CHECK(heap->kept() >= 50 * MiB && heap->kept() <= 50 * MiB + PageHeap::kPage);  // Half of what the two have together.
+  // Without a tick: it asks after 64 MiB at the latest, and not for each block.
+  machine.memory = 60 * MiB, machine.asked = 0;
+  for (int i = 4; i < 6; ++i) heap->Free(blocks[i], large);
+  CHECK(machine.asked == 1 && heap->kept() <= 80 * MiB + guards);
+  for (int i = 0; i < 30; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(kBlock).data), kBlock);
+  CHECK(machine.asked == 1);
+  // With much room it asks again only after half of that has been freed: here about 1 GB.
+  machine.memory = 2048 * MiB;
+  CHECK(!heap->Tick() && machine.asked == 2);
+  const auto free = [&](int times) { for (int i = 0; i < times; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(large).data), large); };
+  free(25);
+  CHECK(machine.asked == 2);
+  free(10);
+  CHECK(machine.asked == 3);
+  // And as often as before once there is little.
+  machine.memory = 100 * MiB;
+  heap->Tick(), machine.asked = 0;
+  free(4);
+  CHECK(machine.asked == 2);
+  // If the system does not say how much it has, nothing changes.
+  const auto before = heap->kept();
+  AvailableMemoryForTests() = []() noexcept { return std::optional<uint64_t>(); };
+  CHECK(!heap->Tick() && heap->kept() == before);
+}
+
 // The heap's own thread does the same without a call.
 void IdleThreadGivesMemoryBack() {
   auto options = Manual(64 * MiB);
@@ -809,6 +862,7 @@ int main() {
     RUN(IdleMemoryGoesBack());
     RUN(WhatNobodyNeedsGoesBack());
     RUN(EachPartKeepsWhatItsThreadNeeds());
+    RUN(KeptMemoryYieldsToTheSystem());
     RUN(IdleThreadGivesMemoryBack());
     RUN(SanitizerSeesFreedAndForeignBytes());
     RUN(ConcurrentBlocksDoNotOverlap());

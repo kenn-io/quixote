@@ -25,6 +25,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "nobody_asks.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -232,6 +233,7 @@ void ADirectoryThatCannotBe() {
 }  // namespace
 
 int main() {
+  const NobodyAsksTheSystem quiet;
   RUN(EachCallThatFails(1));
   RUN(EachCallThatFails(4));
   // With such short blocks, several threads write a run of a sort to the same file at once.

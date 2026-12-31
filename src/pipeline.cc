@@ -8,6 +8,7 @@
 #include "stored_rows.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/window_join.h"
+#include "column_range.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -775,7 +776,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
-        output_(std::move(output)), collect_(collect), pruning_(group_output.pruning),
+        output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
         prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
@@ -975,8 +976,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool host = input_->scan->ReadsHostFiles();
       // The application would have to read the dictionaries again for each part.
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
-      parts.keeps_rows = collect_;
+      parts.keeps_rows = rows_stay_;
       parts.end_row = RowsEnd();
+      if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (host) scan_->SetOwner(*this);
@@ -3239,22 +3241,25 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t seen_rows = 0, seen_bytes = 0;
   };
 
-  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
-  // ones of the file.
-  uint64_t RowsEnd() const {
-    const bool plain = input_->scan && !filtered_ && !plan_->aggregate && !plan_->row_limit &&
-        plan_->distinct == BoundPlan::Distinct::None;
+  // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
+  // first ones.
+  uint64_t FirstRows() const {
+    const bool plain = input_->scan && !plan_->aggregate && !plan_->row_limit && !plan_->ExtendsRows() && !plan_->single_row &&
+        plan_->order.empty() && plan_->distinct == BoundPlan::Distinct::None;
     return plain && output_->ordered_output ? output_->wanted_rows : UINT64_MAX;
   }
+  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
+  // ones of the file.
+  uint64_t RowsEnd() const { return filtered_ ? UINT64_MAX : FirstRows(); }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
     const auto& state = budget_->state();
-    return state->Available() >= state->limit / (collect_ ? 8 : 2);
+    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
   }
 
-  // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. A collected
-  // result keeps all rows anyway, so contexts need not wait for each other.
+  // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
+  // keeps all rows anyway, contexts need not wait for each other.
   size_t SlotAhead(size_t index, std::optional<uint64_t> next) {
     if (next == ScanState::no_more_rows) {
       // It only has to find out that it has finished, which takes no slot unless it holds rows back.
@@ -3262,11 +3267,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ordered_waiting_ = true;
       return SIZE_MAX;
     }
-    if (next && !collect_ && *next >= ordered_.next() + ahead_->rows) {
+    if (next && !rows_stay_ && *next >= ordered_.next() + ahead_->rows) {
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const bool fits = HasRoom() && (collect_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    const bool fits = HasRoom() && (rows_stay_ || ordered_.waiting_bytes() < ahead_->max_bytes);
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;
@@ -3283,7 +3288,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // none left, while contexts wait because they are too far ahead. A consumer that is slower than the
   // scan, or stops early, never gets there.
   uint64_t FollowConsumer(uint64_t ordinal, const Batch& batch) {
-    if (collect_) return 0;
+    if (rows_stay_) return 0;
     auto& ahead = *ahead_;
     const auto columns = Columns(batch);
     uint64_t bytes = columns.size() * sizeof(Column);
@@ -5665,7 +5670,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
-  bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
+  bool has_decimal_sums_ = false, has_distinct_ = false, collect_, rows_stay_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   // The guess for arrays over the range of the keys. If it is too low, a grouping of a large stream loses much more time
   // without them than arrays of the size that so many rows allow can cost.
@@ -5947,6 +5952,28 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   return projection;
 }
 
+// Conditions on conversions that could fail for other values than those of the file. Whether any has become one on the column itself.
+static bool ConvertWithinBounds(const ScanPlan& scan, BoundPlan& plan) {
+  std::vector<bool> wanted(scan.schema().fields.size());
+  bool any = false;
+  for (const auto& condition : plan.predicates)
+    if (!IsNonThrowingScanExpr(*condition)) VisitColumnRefs(*condition, [&](size_t c) { any = wanted[c] = true; });
+  const auto known = any ? scan.EstimateScan({}, wanted) : std::nullopt;
+  if (!known) return false;
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    const auto& column = known->columns.at(c);
+    return column.has_total_bounds ? std::optional(std::pair(column.total_min_int, column.total_max_int)) : std::nullopt;
+  };
+  any = false;
+  for (auto& condition : plan.predicates) {
+    if (IsNonThrowingScanExpr(*condition)) continue;
+    auto on_column = OnColumn(condition, bounds);
+    any = any || on_column != condition;
+    condition = std::move(on_column);
+  }
+  return any;
+}
+
 // A condition that holds for every row needs no look at the rows, and the simple ones come first.
 static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std::shared_ptr<const BoundPlan> plan) {
   if (plan->predicates.empty()) return plan;
@@ -5958,10 +5985,11 @@ static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std
     return ordered;
   }
   auto rest = std::make_shared<BoundPlan>(*plan);
+  const bool fitting = ConvertWithinBounds(*input.scan, *rest);
   SplitScanConjunctions(*rest);
   const auto count = rest->predicates.size();
   input.scan->DropSettled(rest->predicates);
-  if (rest->predicates.size() < count) return rest;
+  if (fitting || rest->predicates.size() < count) return rest;
   return plan;
 }
 
@@ -7560,6 +7588,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // for each context needs all of it to get by.
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
         !projection && !quota && limit / contexts >= ReadAheadSettings().query_bytes;
+    // Nothing between the union and the result leaves out rows or makes others of them.
+    const bool rows_stay = collect && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
     std::vector<OpenBranches::Part> parts;
@@ -7570,6 +7600,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
       child->may_stop = stops | (quota ? OutputState::kLimit : 0);
+      child->rows_stay = rows_stay;
       if (at_once) {
         child->ordered_output = false;
         child->accepts_gathered = plans.back()->aggregate || plans.back()->host_groups;
