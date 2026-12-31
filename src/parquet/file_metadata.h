@@ -125,6 +125,7 @@ class FooterColumns {
   struct Extent {
     double compressed = 0, plain = 0, pages = 1;
     double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
+    double text = 0;                       // Of the texts alone. If that is not known, the same as `plain`.
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
