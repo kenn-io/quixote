@@ -68,6 +68,7 @@ struct Driver {
   int64_t given_then = 0;       // batches when the first bytes were on disk
 
   int64_t batches() const { return (rows + kBatchRows - 1) / kBatchRows; }
+  int64_t probe_rows() const { return rows ? std::min<int64_t>(500, rows / 10) : 500; }
 
   uint64_t Run() {
     const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
@@ -125,7 +126,7 @@ struct Driver {
           if (*one.built && !one.probed) {
             one.probed = true;
             // Each tenth row finds its partners.
-            one.left->PushBatch(batch(budget, 0, std::min<int64_t>(500, rows / 10), [](int64_t i) { return i * 10; }), 0);
+            one.left->PushBatch(batch(budget, 0, probe_rows(), [](int64_t i) { return i * 10; }), 0);
             one.left->has_batch = true;
             one.left->finished = true;
           }
@@ -140,7 +141,7 @@ struct Driver {
       // Of the probe rows, which are each tenth one, none has a 7 at its end.
       const bool twice = type == JoinType::Inner && (keys == Keys::CloseTwice || keys == Keys::FarTwice);
       // A full join gives out each build row once.
-      const auto expected = type == JoinType::Full ? rows : std::min<int64_t>(500, rows / 10) * (twice ? 2 : 1);
+      const auto expected = type == JoinType::Full || !rows ? rows : probe_rows() * (twice ? 2 : 1);
       for (const auto& one : all) CHECK(one.got == expected);
       before_step = {};  // With all that it holds.
       for (auto& one : all) one = {};
@@ -178,8 +179,7 @@ struct Holder {
   std::shared_ptr<BudgetResource> resource{};
   void* taken = nullptr;
   void operator()(const Driver& driver, const std::shared_ptr<QueryBudget>& budget, OutputState& right) {
-    if (!driver.given) {
-      if (taken) return;
+    if (!driver.given && !taken && !driver.built) {
       resource = std::make_shared<BudgetResource>(budget);
       taken = resource->allocate(bytes, 64);
       if (says_so) right.Hold(resource);
@@ -203,6 +203,8 @@ void WhatIsReleasedDoesNotCount(const std::filesystem::path& disk) {
   CHECK(!WrittenBeside(disk, {.bytes = 7 << 18, .says_so = false, .lets_go = false}, 10'000, Keys::Close));
   // So little is left that the rows go to disk while they still can.
   CHECK(WrittenBeside(disk, {.bytes = 15 << 18}));
+  // No rows need no room.
+  CHECK(!WrittenBeside(disk, {.says_so = false, .lets_go = false}, 0));
 }
 
 // Another stage has said that it will need memory, as a sort does for the order of its rows. That is not free for the index, and

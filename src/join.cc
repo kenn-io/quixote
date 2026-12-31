@@ -2761,7 +2761,7 @@ class GraceJoin {
       }
     } else if (!batch) {
       build_eof_ = true;
-      if (!spilled_ && !may_settle_ && !Fits(store)) SettleOrSpill(store, filters);
+      if (build_rows_ && !spilled_ && !may_settle_ && !Fits(store)) SettleOrSpill(store, filters);
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
