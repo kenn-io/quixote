@@ -90,6 +90,30 @@ void SameRows() {
   std::cout << "  " << complete << " complete, " << refused << " with the memory error" << std::endl;
   CHECK(complete > 40 && refused > 10);
 }
+
+// The result of a sort of long texts takes more and more memory, until there is none left for the list of the batches. Then the
+// sort has to go on without it. So it works at every limit at which it works if it never makes that list.
+void NoMoreMemory() {
+  const auto small = InSmallBatches();
+  const auto works = [&](uint64_t limit, double addresses) {
+    sort_step_rows = {.output = 40, .addresses = addresses};
+    Session session(MakeTestRuntime({1, 1, 64 << 20}), limit);
+    session.RegisterTable("t", small);
+    try {
+      return session.Sql("SELECT k, repeat(u, 300) AS w FROM t ORDER BY k").Collect().num_rows() == 2000;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      return false;
+    }
+  };
+  uint64_t least = 4 << 20;
+  while (!works(least, 0)) least += 256 << 10;
+  while (works(least - (8 << 10), 0)) least -= 8 << 10;
+  for (int i = 0; i < 12; ++i) CHECK(works(least + i * (8 << 10), 1.0 / 16));
+}
 }  // namespace
 
-int main() { RUN(SameRows()); }
+int main() {
+  RUN(SameRows());
+  RUN(NoMoreMemory());
+}

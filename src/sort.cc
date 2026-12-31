@@ -789,7 +789,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), addresses_(steps.addresses),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_numbers_(resource_.get()),
@@ -985,6 +985,10 @@ class SortState {
       try {
         batch.emplace(MaterializeRange(resource_.get(), position_, count));
       } catch (const EngineError& error) {
+        if (error.code() == ErrorCode::ResourceLimit && !sources_.empty()) {
+          ForgetSources();
+          return InvokeResult::Ready;
+        }
         // A wide imported column can fit in the row index but exceed the
         // working budget when copied into one output batch.
         if (!external_ || error.code() != ErrorCode::ResourceLimit) throw;
@@ -1176,12 +1180,13 @@ class SortState {
   }
 
   // Finds the values of all batches once for all output batches. Without this, each of those looks at all input batches again, and
-  // with more of these than output rows, it has to look up each row by itself. That took five times as long.
+  // with more of these than output rows, it has to look up each row by itself. That took five times as long. If the memory runs
+  // out later, this goes first.
   void FindSources() {
     ForgetSources();
     const auto& fields = plan_->schema.fields;
     const auto columns = std::ranges::count_if(fields, [](const Field& field) { return HasSources(field.type); });
-    if (batches_.size() * columns * sizeof(StringGatherSource) > budget_->state()->Room() / 16) return;
+    if (double(batches_.size() * columns * sizeof(StringGatherSource)) > double(budget_->state()->Room()) * addresses_) return;
     try {
       sources_.reserve(fields.size());
       for (std::size_t c = 0; c < fields.size(); ++c)
@@ -1577,6 +1582,7 @@ class SortState {
     std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
     std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
     std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
+    ForgetSources();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     emit_mode_.store(EmitMode::Serial, std::memory_order_release);
     query.Wake();
@@ -2952,6 +2958,7 @@ class SortState {
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
   const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_;
+  const double addresses_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
   SortClaims claims_;
