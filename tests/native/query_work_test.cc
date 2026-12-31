@@ -82,13 +82,15 @@ void OnlyKnownWorkIsEstimated() {
   // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
   CHECK(*part < *groups / 5 && *first < *all / 5);
   // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
-  // of a table show it, or nobody can tell. A subquery passes the keys on, and one row for each of them gives no more pairs.
-  session.Execute("CREATE TABLE few AS SELECT range AS id, range % 10 AS k, CAST(range % 10 AS VARCHAR) AS s FROM range(100000)");
+  // of a table show it, or nobody can tell, because the keys are texts, lie far apart, or are computed. A subquery passes the
+  // keys on, and one row for each of them gives no more pairs.
+  session.Execute("CREATE TABLE few AS SELECT range AS id, range % 10 AS k, CAST(range % 10 AS VARCHAR) AS s, range % 10 * 1000000007 AS far FROM range(100000)");
   WriteParquet(session.Sql("SELECT * FROM few"), (files.path / "few.parquet").string());
   session.RegisterQuery("few_file", ScanParquet(session, (files.path / "few.parquet").string()));
   for (const std::string few : {"few", "few_file"}) {
     const auto by_id = seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + few + " AS b ON a.id = b.id");
-    for (const std::string right : {few + " AS b ON a.k = b.k", few + " AS b ON a.s = b.s", "(SELECT k + 1 AS k FROM " + few + " WHERE id >= 0) AS b ON a.k = b.k"})
+    for (const std::string right : {few + " AS b ON a.k = b.k", few + " AS b ON a.s = b.s", few + " AS b ON a.far = b.far", few + " AS b ON a.id % 10 = b.id % 10", "(SELECT k AS j FROM " + few + ") AS b ON a.k = b.j",
+                                    "(SELECT k + 1 AS k FROM " + few + " WHERE id >= 0) AS b ON a.k = b.k"})
       CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + right) > 100 * *by_id);
     for (const std::string right : {"(SELECT k, count(*) AS n FROM " + few + " GROUP BY k) AS b ON a.k = b.k", few + " AS b ON a.k = b.k AND a.id = b.id"})
       CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + right) < 10 * *by_id);

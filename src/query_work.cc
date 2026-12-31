@@ -60,10 +60,11 @@ class Work {
       if (!left) return {};
       const auto right = Of(*join.right.input, *join.right.plan);
       if (!right) return {};
-      // Each row meets all others with the same key. If nobody knows how many keys there are, those are all.
+      // Each row meets all others with the same key. If nobody knows how many keys there are, those are all. So a join is only
+      // little work if a key is known to have many values.
       double keys = 1, each = kPair;
       for (size_t i = 0; i < join.left_keys.size(); ++i) {
-        const auto a = Values(*join.left.input, join.left.plan.get(), join.left_keys[i]), b = Values(*join.right.input, join.right.plan.get(), join.right_keys[i]);
+        const auto a = Values(*join.left.input, join.left.plan.get(), join.left_keys[i], true), b = Values(*join.right.input, join.right.plan.get(), join.right_keys[i], true);
         if (a || b) keys *= std::min(a.value_or(*b), b.value_or(*a));
       }
       if (join.filter) for (const auto& e : join.filter->predicates) each += Cost(*e, {});
@@ -169,42 +170,53 @@ class Work {
   }
 
   // At most how many values a column can have that a step gives, or the input itself if there is none. For whole numbers
-  // and dates the least and the greatest one tell. Nothing if nobody knows.
-  std::optional<double> Values(const Input& input, const BoundPlan* step, size_t column) {
+  // and dates the least and the greatest one tell. Nothing if nobody knows. With `all`, it has to be likely that the column has
+  // most of them: few numbers that lie far apart, or are computed from others, can have come from a column with very many.
+  std::optional<double> Values(const Input& input, const BoundPlan* step, size_t column, bool all) {
     CheckStack();
     if (!parts_left_) return {};
     --parts_left_;
     if (step) {
       const auto* below = step->upstream.get();
       if (step->host_groups || step->unnest) return {};
-      if (step->AddsColumns()) return column < (below ? below->schema : input.schema).fields.size() ? Values(input, below, column) : std::nullopt;
+      if (step->AddsColumns()) return column < (below ? below->schema : input.schema).fields.size() ? Values(input, below, column, all) : std::nullopt;
       const auto& from = step->aggregate ? step->keys : step->values;
-      return column < from.size() ? Values(input, below, *from[column]) : std::nullopt;
+      return column < from.size() ? Values(input, below, *from[column], all) : std::nullopt;
     }
     if (input.join) {
       const auto& join = *input.join;
       const auto left = join.left.plan->schema.fields.size();
       const bool only_right = join.type == JoinType::RightSemi || join.type == JoinType::RightAnti;
       const auto c = !join.output_columns.empty() ? join.output_columns[column] : only_right ? left + column : column;
-      return c < left ? Values(*join.left.input, join.left.plan.get(), c) : Values(*join.right.input, join.right.plan.get(), c - left);
+      return c < left ? Values(*join.left.input, join.left.plan.get(), c, all) : Values(*join.right.input, join.right.plan.get(), c - left, all);
     }
     if (input.set_op) {
-      const auto a = Values(*input.set_op->left.input, input.set_op->left.plan.get(), column), b = Values(*input.set_op->right.input, input.set_op->right.plan.get(), column);
+      const auto a = Values(*input.set_op->left.input, input.set_op->left.plan.get(), column, all), b = Values(*input.set_op->right.input, input.set_op->right.plan.get(), column, all);
       return a && b ? std::optional(*a + *b) : std::nullopt;
     }
     if (!input.scan && !input.table) return {};
     std::vector<bool> wanted(input.schema.fields.size(), false);
     wanted[column] = true;
     ScanColumnStats found;
+    double rows = 0;
     if (IsInMemory(input)) {
+      rows = static_cast<double>(RowsInMemory(input));
       SeeSome(input, wanted, [&](std::span<const Column> columns, uint64_t row, uint64_t count) { AddIntBounds(columns[column], input.schema.fields[column].type, row, count, found); });
     } else if (const auto known = input.scan->EstimateScan({}, wanted); known && column < known->columns.size()) {
       found = known->columns[column];
+      rows = static_cast<double>(known->total_rows);
     }
-    return found.has_int_bounds ? std::optional(static_cast<double>(found.max_int) - static_cast<double>(found.min_int) + 1) : std::nullopt;
+    constexpr double kGaps = 10;  // The numbers of the orders in TPC-H are a quarter of all.
+    const auto values = static_cast<double>(found.max_int) - static_cast<double>(found.min_int) + 1;
+    return found.has_int_bounds && (!all || values <= kGaps * rows) ? std::optional(values) : std::nullopt;
   }
   // The same for what an expression gives for the rows of a step.
-  std::optional<double> Values(const Input& input, const BoundPlan* step, const BoundExpr& e) {
+  std::optional<double> Values(const Input& input, const BoundPlan* step, const BoundExpr& e, bool all) {
+    if (all) {
+      const auto* column = &e;
+      while (column->op == Op::Cast && column->left->type.integer_bits() && column->type.integer_bits() >= column->left->type.integer_bits()) column = column->left.get();
+      return column->op == Op::Column ? Values(input, step, column->column, true) : std::nullopt;
+    }
     std::vector<size_t> columns;
     bool known = true;
     Each(e, [&](const BoundExpr& op) {
@@ -213,7 +225,7 @@ class Work {
     });
     std::optional<double> out;
     if (known) out = 1;
-    for (const auto c : columns) if (const auto of = out ? Values(input, step, c) : std::nullopt) *out *= *of; else return {};
+    for (const auto c : columns) if (const auto of = out ? Values(input, step, c, false) : std::nullopt) *out *= *of; else return {};
     return out;
   }
 
@@ -276,7 +288,7 @@ class Work {
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
     if (stage.aggregate && !stage.keys.empty()) {
       std::optional<double> groups = 1;
-      for (const auto& e : stage.keys) if (const auto of = Values(input, stage.upstream.get(), *e)) *groups *= *of; else { groups.reset(); break; }
+      for (const auto& e : stage.keys) if (const auto of = Values(input, stage.upstream.get(), *e, false)) *groups *= *of; else { groups.reset(); break; }
       if (groups) part.rows = std::min(part.rows, *groups);
     }
     if (stage.row_limit) part.rows = std::min(part.rows, static_cast<double>(*stage.row_limit));
