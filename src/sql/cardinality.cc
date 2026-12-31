@@ -908,9 +908,9 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
         stats.base_rows = inner.base_rows;
         break;
       case JoinType::Left:
-        // An as-of join has exactly one row for each row on its left.
-        stats.rows = j.asof ? left.rows : std::max(left.rows, inner_rows);
-        stats.base_rows = j.asof ? left.base_rows : std::max(left.base_rows, inner.base_rows);
+        // These have exactly one row for each row on their left.
+        stats.rows = j.asof || j.one_partner ? left.rows : std::max(left.rows, inner_rows);
+        stats.base_rows = j.asof || j.one_partner ? left.base_rows : std::max(left.base_rows, inner.base_rows);
         break;
       case JoinType::Right:
         stats.rows = std::max(right.rows, inner_rows);

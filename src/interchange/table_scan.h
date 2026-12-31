@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
@@ -9,6 +11,16 @@
 #include "quixote/query.h"
 
 namespace quixote::detail::interop {
+struct DictFilterTestHooks {
+  std::atomic<uint64_t> cache_budget_cap{0};
+  std::atomic<size_t> lazy_block_rows{0};
+  std::atomic<uint64_t> lazy_block_bytes{0};
+  std::atomic<uint64_t> cache_refusals{0};
+  std::atomic<uint64_t> lazy_blocks{0};
+  std::atomic<uint64_t> error_recovery_blocks{0};
+  std::atomic<uint64_t> decode_slices{0};
+};
+DictFilterTestHooks& DictFilterHooks();
 // Record batches as a producer gave them. Nothing in them is checked or converted.
 struct ForeignBatches {
   ForeignBatches() = default;

@@ -2307,6 +2307,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // The rows of all these batches in one, or nothing if the budget has no room for a copy.
   std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
+    for (const auto& batch : batches)
+      for (const auto& col : Columns(batch))
+        if (Dictionary(col)) return {};
     try {
       std::pmr::vector<SortRow> rows(resource_.get());
       rows.reserve(count);
@@ -5942,6 +5945,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   auto projection = PruneInput(plan, selects_rows ? std::optional(cutoff->column) : std::nullopt);
   projection.cutoff = cutoff;
   projection.filtering |= selects_rows;
+  projection.accepts_coded_text = output.accepts_coded_text;
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);
@@ -7706,6 +7710,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
     right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
+    if (!join->asof && join->left_keys.size() == 1) {
+      const auto key = join->left_keys.front();
+      bool filter_uses_key = false;
+      if (join->filter) {
+        for (const auto& pred : join->filter->predicates)
+          VisitColumnRefs(*pred, [&](size_t col) { if (col == key) filter_uses_key = true; });
+      }
+      if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
+        left->accepts_coded_text = uint64_t{1} << key;
+    }
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
