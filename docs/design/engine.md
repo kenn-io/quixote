@@ -437,6 +437,12 @@ parts go out in their order, and those that are ready too early wait in memory, 
 to a limit. All of this takes at most Q/4, because the stages above need room for
 the rows as well. If memory is refused, the later parts give theirs back and fewer
 contexts go on. One context merges at most 16 runs at once, several up to 64.
+With less than 8 MiB a block has to be shorter than 256 KiB, and every kilobyte
+counts. There one context merges and no blocks are noted.
+
+16 runs of a level share a file, because a process may have only a few hundred
+files open. A merge takes that many of them at once, so the disk gets the space
+back when it ends.
 
 A hash join with a spill directory decides once it has all rows of its build side.
 Until then these can go to disk at any time, so it only looks whether the answer
