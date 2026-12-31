@@ -1,0 +1,153 @@
+import numpy as np
+import pyarrow as pa
+import pytest
+import quixote as qe
+
+
+def _make_shared_dict_table(idx_type, val_type, rows=12_000, n_dict=6_000, chunks=3, slice_dict=False):
+    rng = np.random.default_rng(17)
+    if idx_type == pa.int8():
+        n_dict = min(n_dict, 100)
+    raw_entries = []
+    for i in range(n_dict):
+        if i % 40 == 0:
+            raw_entries.append(None)
+        elif i % 37 == 1:
+            raw_entries.append("")
+        elif i % 29 == 2:
+            raw_entries.append("https://google.com/search?q=alpha")
+        elif i % 23 == 3:
+            raw_entries.append(f"HTTPS://YANDEX.RU/path/{i % 15}")
+        else:
+            raw_entries.append(f"row_item_{i:05d}")
+    dict_arr = pa.array(raw_entries, type=val_type)
+    if slice_dict:
+        dict_arr = dict_arr.slice(3, len(dict_arr) - 3)
+    dlen = len(dict_arr)
+    dict_chunks = []
+    flat_chunks = []
+    id_chunks = []
+    chunk_rows = rows // chunks
+    for c in range(chunks):
+        codes = rng.integers(0, dlen, size=chunk_rows)
+        mask = rng.random(chunk_rows) < 0.07
+        idx = pa.array(codes, type=idx_type, mask=mask)
+        da = pa.DictionaryArray.from_arrays(idx, dict_arr)
+        dict_chunks.append(da)
+        flat_chunks.append(da.cast(val_type))
+        id_chunks.append(pa.array(np.arange(c * chunk_rows, (c + 1) * chunk_rows, dtype=np.int64)))
+    return (
+        pa.table({"id": pa.chunked_array(id_chunks), "k": pa.chunked_array(dict_chunks)}),
+        pa.table({"id": pa.chunked_array(id_chunks), "k": pa.chunked_array(flat_chunks)}),
+    )
+
+
+@pytest.mark.parametrize("idx_type", [pa.int8(), pa.int16(), pa.int32(), pa.uint32(), pa.int64()])
+@pytest.mark.parametrize("val_type", [pa.string(), pa.large_string()])
+def test_shared_dictionary_predicates_and_hydration(idx_type, val_type):
+    t_dict, t_flat = _make_shared_dict_table(idx_type, val_type, slice_dict=(idx_type == pa.int32()))
+    rt = qe.Runtime(cpu_threads=4, memory_limit=256 * 1024 * 1024)
+    try:
+        with qe.Session(rt) as sess:
+            queries = [
+                "SELECT COUNT(*) AS n FROM t WHERE k LIKE '%google%'",
+                "SELECT COUNT(*) AS n FROM t WHERE k ILIKE '%yandex%'",
+                "SELECT COUNT(*) AS n FROM t WHERE REGEXP_MATCHES(k, 'google|YANDEX')",
+                "SELECT COUNT(*) AS n FROM t WHERE k = 'https://google.com/search?q=alpha'",
+                "SELECT COUNT(*) AS n FROM t WHERE k <> ''",
+                "SELECT COUNT(*) AS n FROM t WHERE k IN ('https://google.com/search?q=alpha', '', 'row_item_00005')",
+                "SELECT COUNT(*) AS n FROM t WHERE k IS NULL",
+                "SELECT COUNT(*) AS n FROM t WHERE k IS NOT NULL",
+                "SELECT COUNT(*) AS n FROM t WHERE id < 50 AND k LIKE '%google%'",
+                "SELECT COUNT(*) AS n FROM t WHERE id >= 0 AND k LIKE '%google%'",
+                "SELECT SUM(OCTET_LENGTH(k)) AS s, COUNT(OCTET_LENGTH(k)) AS c FROM t",
+                "SELECT SUM(OCTET_LENGTH(k)) AS s FROM t WHERE k LIKE '%google%'",
+                "SELECT MIN(k) AS mn, MAX(k) AS mx, COUNT(*) AS n FROM t WHERE k LIKE '%google%'",
+                "SELECT id, k FROM t WHERE id IN (5, 500, 5000) ORDER BY id",
+                "SELECT k, COUNT(*) AS n FROM t WHERE k ILIKE '%yandex%' GROUP BY k ORDER BY n DESC, k ASC LIMIT 10",
+            ]
+            for sql in queries:
+                rd = sess.sql(sql, tables={"t": t_dict}).to_arrow().to_pylist()
+                rf = sess.sql(sql, tables={"t": t_flat}).to_arrow().to_pylist()
+                assert rd == rf, f"Mismatch for {idx_type}/{val_type}: {sql}"
+    finally:
+        rt.close()
+
+
+def test_multi_dict_and_oversized_dict_fallback():
+    rng = np.random.default_rng(99)
+    # Multi-dict (non-unified) chunks.
+    chunks, flats = [], []
+    for c in range(4):
+        d = pa.array([f"c{c}_google_{i}" if i % 5 == 0 else f"c{c}_other_{i}" for i in range(1000)], type=pa.string())
+        da = pa.DictionaryArray.from_arrays(pa.array(rng.integers(0, 1000, 2000), type=pa.int32()), d)
+        chunks.append(da)
+        flats.append(da.cast(pa.string()))
+    t_multi = pa.table({"k": pa.chunked_array(chunks)})
+    t_multi_flat = pa.table({"k": pa.chunked_array(flats)})
+
+    # Oversized dictionary (dict_rows < entries).
+    big_d = pa.array([f"rare_google_{i}" if i % 7 == 0 else f"rare_{i}" for i in range(10_000)], type=pa.string())
+    da_over = pa.DictionaryArray.from_arrays(pa.array(rng.integers(0, 10_000, 500), type=pa.int32()), big_d)
+    t_over = pa.table({"k": da_over})
+    t_over_flat = pa.table({"k": da_over.cast(pa.string())})
+
+    rt = qe.Runtime(cpu_threads=4, memory_limit=256 * 1024 * 1024)
+    try:
+        with qe.Session(rt) as sess:
+            for td, tf in [(t_multi, t_multi_flat), (t_over, t_over_flat)]:
+                for sql in [
+                    "SELECT COUNT(*) AS n FROM t WHERE k LIKE '%google%'",
+                    "SELECT SUM(OCTET_LENGTH(k)) AS s FROM t",
+                    "SELECT MIN(k) AS mn, COUNT(*) AS n FROM t WHERE k LIKE '%google%'",
+                ]:
+                    assert sess.sql(sql, tables={"t": td}).to_arrow().to_pylist() == \
+                           sess.sql(sql, tables={"t": tf}).to_arrow().to_pylist()
+    finally:
+        rt.close()
+
+
+def test_binary_dictionary_byte_lengths_and_nulls():
+    for val_type in (pa.binary(), pa.large_binary()):
+        d = pa.array([b"abc", b"123456", None, b""], type=val_type)
+        idx = pa.array([0, 1, 2, 3, None, 1, 0], type=pa.int32())
+        da = pa.DictionaryArray.from_arrays(idx, d)
+        t_dict = pa.table({"k": da})
+        t_flat = pa.table({"k": da.cast(val_type)})
+        rt = qe.Runtime(cpu_threads=2, memory_limit=128 * 1024 * 1024)
+        try:
+            with qe.Session(rt) as sess:
+                for sql in [
+                    "SELECT SUM(OCTET_LENGTH(k)) AS s, COUNT(OCTET_LENGTH(k)) AS c FROM t",
+                    "SELECT COUNT(*) AS n FROM t WHERE k IS NULL",
+                    "SELECT COUNT(*) AS n FROM t WHERE OCTET_LENGTH(k) > 3",
+                ]:
+                    assert sess.sql(sql, tables={"t": t_dict}).to_arrow().to_pylist() == \
+                           sess.sql(sql, tables={"t": t_flat}).to_arrow().to_pylist()
+        finally:
+            rt.close()
+
+
+def test_shared_dictionary_avoids_32bit_offset_overflow():
+    big_a = "a" * 32768
+    big_b = "b" * 16380 + "needle" + "b" * 16382
+    d = pa.array([big_a, big_b], type=pa.string())
+    n = 70_000
+    codes = np.zeros(n, dtype=np.int32)
+    codes[::7000] = 1  # 10 rows match
+    t = pa.table({
+        "id": pa.array(np.arange(n, dtype=np.int64)),
+        "k": pa.DictionaryArray.from_arrays(pa.array(codes), d),
+    })
+    rt = qe.Runtime(cpu_threads=4, memory_limit=256 * 1024 * 1024)
+    try:
+        with qe.Session(rt) as sess:
+            assert sess.sql("SELECT COUNT(*) AS n FROM t WHERE k LIKE '%needle%'", tables={"t": t}).to_arrow().to_pylist() == [{"n": 10}]
+            assert sess.sql("SELECT SUM(OCTET_LENGTH(k)) AS s FROM t", tables={"t": t}).to_arrow().to_pylist() == [{"s": n * 32768}]
+            rows = sess.sql("SELECT id, OCTET_LENGTH(k) AS l FROM t WHERE id = 5", tables={"t": t}).to_arrow().to_pylist()
+            assert rows == [{"id": 5, "l": 32768}]
+            selected = sess.sql("SELECT id, k FROM t WHERE k LIKE '%needle%' ORDER BY id", tables={"t": t}).to_arrow()
+            assert selected.num_rows == 10
+            assert selected.column("k")[0].as_py() == big_b
+    finally:
+        rt.close()

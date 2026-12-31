@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -246,6 +247,263 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   detail::RowsForGroupLook() = before;
 }
 
+struct DictTableFixture {
+  struct Chunk {
+    std::vector<int64_t> ids;
+    std::vector<int32_t> codes;
+    std::vector<uint8_t> validity;
+    const void* id_bufs[2] = {nullptr, nullptr};
+    const void* key_bufs[2] = {nullptr, nullptr};
+    const void* root_bufs[1] = {nullptr};
+    ArrowArray id_arr{}, key_arr{}, dict_arr{}, root_arr{};
+    ArrowArray* children[2] = {&id_arr, &key_arr};
+  };
+
+  std::vector<int32_t> dict_offsets;
+  std::string dict_bytes;
+  std::vector<uint8_t> dict_validity;
+  bool has_dict_nulls = false;
+  int64_t dict_len = 0;
+  const void* dict_bufs[3] = {nullptr, nullptr, nullptr};
+  std::vector<std::unique_ptr<Chunk>> chunks;
+  uint64_t total_rows = 0;
+
+  ArrowSchema dict_schema{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema id_schema{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema key_schema{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &dict_schema, DropSchema, nullptr};
+  ArrowSchema* field_ptrs[2] = {&id_schema, &key_schema};
+  ArrowSchema root_schema{"+s", "", nullptr, 0, 2, field_ptrs, nullptr, DropSchema, nullptr};
+
+  static void DropArray(ArrowArray* a) { a->release = nullptr; }
+  static void DropSchema(ArrowSchema* s) { s->release = nullptr; }
+
+  void SetDictionary(const std::vector<std::optional<std::string>>& entries) {
+    dict_offsets.clear();
+    dict_bytes.clear();
+    dict_validity.assign((entries.size() + 7) / 8, 0);
+    has_dict_nulls = false;
+    dict_offsets.push_back(0);
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i].has_value()) {
+        dict_bytes.append(*entries[i]);
+        dict_validity[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+      } else {
+        has_dict_nulls = true;
+      }
+      dict_offsets.push_back(static_cast<int32_t>(dict_bytes.size()));
+    }
+    dict_len = static_cast<int64_t>(entries.size());
+    dict_bufs[0] = has_dict_nulls ? dict_validity.data() : nullptr;
+    dict_bufs[1] = dict_offsets.data();
+    dict_bufs[2] = dict_bytes.empty() ? "" : dict_bytes.data();
+  }
+
+  void AddChunk(std::vector<int64_t> ids, std::vector<int32_t> codes, std::vector<uint8_t> validity = {}) {
+    auto c = std::make_unique<Chunk>();
+    const int64_t n = static_cast<int64_t>(ids.size());
+    c->ids = std::move(ids);
+    c->codes = std::move(codes);
+    c->validity = std::move(validity);
+    total_rows += static_cast<uint64_t>(n);
+    chunks.push_back(std::move(c));
+  }
+
+  std::shared_ptr<const interop::TableInMemory> Table() {
+    for (auto& c : chunks) {
+      const int64_t n = static_cast<int64_t>(c->ids.size());
+      c->id_bufs[1] = c->ids.data();
+      c->key_bufs[0] = c->validity.empty() ? nullptr : c->validity.data();
+      c->key_bufs[1] = c->codes.data();
+      c->dict_arr = ArrowArray{dict_len, has_dict_nulls ? -1 : 0, 0, 3, 0, dict_bufs, nullptr, nullptr, DropArray, nullptr};
+      c->id_arr = ArrowArray{n, 0, 0, 2, 0, c->id_bufs, nullptr, nullptr, DropArray, nullptr};
+      c->key_arr = ArrowArray{n, c->validity.empty() ? 0 : -1, 0, 2, 0, c->key_bufs, nullptr, &c->dict_arr, DropArray, nullptr};
+      c->root_arr = ArrowArray{n, 0, 0, 1, 2, c->root_bufs, c->children, nullptr, DropArray, nullptr};
+    }
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"k", Type::Utf8, true, {}}}, {}};
+    table->rows = total_rows;
+    table->open = [this](std::span<const size_t> columns) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      for (const auto& c : chunks) out->arrays.push_back(c->root_arr);
+      return out;
+    };
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      for (const auto& c : chunks) out->arrays.push_back(c->root_arr);
+      return out;
+    };
+    return table;
+  }
+};
+
+void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  // 1. Multi-block parallel dictionary bitset (>4096 entries) with row nulls, dict nulls, duplicates, and byte lengths.
+  {
+    DictTableFixture fix;
+    constexpr int kDict = 5000;
+    std::vector<std::optional<std::string>> entries;
+    entries.reserve(kDict);
+    for (int i = 0; i < kDict; ++i) {
+      if (i % 500 == 0) entries.push_back(std::nullopt);
+      else if (i % 250 == 1) entries.push_back("");
+      else if (i % 100 == 2) entries.push_back("match_alpha");  // Duplicate entries across dictionary.
+      else if (i % 100 == 3) entries.push_back("UPPER_BETA_" + std::to_string(i));
+      else entries.push_back("item_" + std::to_string(i));
+    }
+    fix.SetDictionary(entries);
+    int64_t expected_like = 0, expected_ilike = 0, expected_eq = 0, expected_ne_empty = 0;
+    int64_t expected_null = 0, expected_not_null = 0, expected_sel_like = 0, expected_len_sum = 0, expected_like_len_sum = 0;
+    for (int c = 0; c < 4; ++c) {
+      constexpr int kChunk = 5000;
+      std::vector<int64_t> ids(kChunk);
+      std::vector<int32_t> codes(kChunk);
+      std::vector<uint8_t> valid((kChunk + 7) / 8, 0);
+      for (int r = 0; r < kChunk; ++r) {
+        const int64_t id = static_cast<int64_t>(c) * kChunk + r;
+        ids[r] = id;
+        const int code = static_cast<int>((id * 37) % kDict);
+        codes[r] = code;
+        const bool row_present = (id % 19) != 0;
+        if (row_present) valid[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+        const bool present = row_present && entries[code].has_value();
+        if (!present) {
+          ++expected_null;
+          continue;
+        }
+        ++expected_not_null;
+        const std::string& s = *entries[code];
+        expected_len_sum += static_cast<int64_t>(s.size());
+        const bool is_like = s.find("alpha") != std::string::npos;
+        if (is_like) {
+          ++expected_like;
+          expected_like_len_sum += static_cast<int64_t>(s.size());
+          if (id < 100) ++expected_sel_like;
+        }
+        if (s.find("BETA") != std::string::npos) ++expected_ilike;
+        if (s == "match_alpha") ++expected_eq;
+        if (!s.empty()) ++expected_ne_empty;
+      }
+      fix.AddChunk(std::move(ids), std::move(codes), std::move(valid));
+    }
+    session.RegisterQuery("d", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k LIKE '%alpha%'").Collect()) == expected_like);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k ILIKE '%beta%'").Collect()) == expected_ilike);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE REGEXP_MATCHES(k, 'alpha|BETA')").Collect()) ==
+          expected_like + expected_ilike);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k = 'match_alpha'").Collect()) == expected_eq);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k <> ''").Collect()) == expected_ne_empty);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k IS NULL").Collect()) == expected_null);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k IS NOT NULL").Collect()) == expected_not_null);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE id < 100 AND k LIKE '%alpha%'").Collect()) == expected_sel_like);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE id >= 0 AND k LIKE '%alpha%'").Collect()) == expected_like);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM d").Collect()) == expected_len_sum);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM d WHERE k LIKE '%alpha%'").Collect()) ==
+          expected_like_len_sum);
+    // Selective hydration for both filtered and late outputs.
+    CHECK(session.Sql("SELECT id, k FROM d WHERE id = 7").Collect().num_rows() == 1);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM (SELECT k, count(*) AS c FROM d WHERE k LIKE '%alpha%' GROUP BY k) x").Collect()) == 1);
+  }
+
+  // 2. Shared dictionary whose expanded text exceeds 32-bit offsets (>2 GiB): filtering, byte length, and selective
+  // hydration must all succeed without flattening the full column.
+  {
+    DictTableFixture fix;
+    const std::string big_a(32768, 'a');
+    const std::string big_b = std::string(16380, 'b') + "needle" + std::string(16382, 'b');
+    fix.SetDictionary({big_a, big_b});
+    for (int c = 0; c < 2; ++c) {
+      constexpr int kChunk = 35000;
+      std::vector<int64_t> ids(kChunk);
+      std::vector<int32_t> codes(kChunk);
+      for (int r = 0; r < kChunk; ++r) {
+        const int64_t id = static_cast<int64_t>(c) * kChunk + r;
+        ids[r] = id;
+        codes[r] = (id % 7000 == 0) ? 1 : 0;  // 10 matching rows out of 70,000.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
+    }
+    session.RegisterQuery("huge", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM huge WHERE k LIKE '%needle%'").Collect()) == 10);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM huge").Collect()) == int64_t{70000} * 32768);
+    CHECK(Number(session.Sql("SELECT sum(id)::BIGINT AS s FROM (SELECT id, k FROM huge WHERE id = 5) x").Collect()) == 5);
+    CHECK(session.Sql("SELECT id, k FROM huge WHERE k LIKE '%needle%'").Collect().num_rows() == 10);
+  }
+
+  // 3. Throwing predicate (CAST): unreferenced invalid entry must not fail; deferred error must respect other filters.
+  {
+    DictTableFixture fix;
+    fix.SetDictionary({"10", "20", "30", "not_a_number"});
+    std::vector<int64_t> ids(100);
+    std::vector<int32_t> codes(100);
+    for (int i = 0; i < 100; ++i) {
+      ids[i] = i;
+      codes[i] = i % 3;  // Entry 3 ("not_a_number") is never referenced.
+    }
+    fix.AddChunk(ids, codes);
+    session.RegisterQuery("cast_unused", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_unused WHERE CAST(k AS BIGINT) > 15").Collect()) == 66);
+
+    // Reference entry 3 only on id = 0.
+    DictTableFixture fix_bad;
+    fix_bad.SetDictionary({"10", "20", "30", "not_a_number"});
+    codes[0] = 3;
+    fix_bad.AddChunk(ids, codes);
+    session.RegisterQuery("cast_defer", interop::ScanTable(session, fix_bad.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE CAST(k AS BIGINT) > 15 AND id > 0").Collect()) == 66);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE id > 0 AND CAST(k AS BIGINT) > 15").Collect()) == 66);
+    bool failed = false;
+    try {
+      (void)session.Sql("SELECT count(*) AS n FROM cast_defer WHERE CAST(k AS BIGINT) > 15 AND id >= 0").Collect();
+    } catch (const EngineError& e) {
+      failed = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(failed);
+  }
+
+  // 4. Falling offset in an unreferenced dictionary entry: DictFilterCache falls back to lazy evaluation safely.
+  {
+    DictTableFixture fix;
+    fix.SetDictionary({"good_one", "other", "good_two", "unused_bad", "tail"});
+    fix.dict_offsets[4] = fix.dict_offsets[3] - 1;  // Falling offset on unreferenced entry 3; end offset stays valid.
+    std::vector<int64_t> ids(200);
+    std::vector<int32_t> codes(200);
+    for (int i = 0; i < 200; ++i) {
+      ids[i] = i;
+      codes[i] = i % 3;  // Never references entry 3 or 4.
+    }
+    fix.AddChunk(std::move(ids), std::move(codes));
+    session.RegisterQuery("bad_unused", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM bad_unused WHERE k LIKE '%good%'").Collect()) == 133);
+  }
+
+  // 5. Tight memory budget forces DictFilterCache budget fallback cleanly.
+  {
+    DictTableFixture fix;
+    constexpr int kDict = 40000;
+    std::vector<std::optional<std::string>> entries;
+    entries.reserve(kDict);
+    for (int i = 0; i < kDict; ++i) entries.push_back(i % 100 == 0 ? "hit_" + std::to_string(i) : "miss_" + std::to_string(i));
+    fix.SetDictionary(entries);
+    for (int c = 0; c < 4; ++c) {
+      std::vector<int64_t> ids(20000);
+      std::vector<int32_t> codes(20000);
+      for (int r = 0; r < 20000; ++r) {
+        ids[r] = static_cast<int64_t>(c) * 20000 + r;
+        codes[r] = static_cast<int32_t>(ids[r] % kDict);
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
+    }
+    Session tight(runtime, 512 << 10);
+    tight.RegisterQuery("tight_d", interop::ScanTable(tight, fix.Table()));
+    CHECK(Number(tight.Sql("SELECT count(*) AS n FROM tight_d WHERE k LIKE 'hit_%'").Collect()) == 800);
+  }
+}
+
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
 struct Damaged {
   static constexpr int32_t kRows = 1000, kBad = 700;
@@ -440,6 +698,7 @@ int main() {
     RUN(ManyThreads(runtime));
     RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(AGroupingLooksAtItsKeys(runtime));
+    RUN(DictionaryPredicatesAndHydration(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
     RUN(DamageAtTheEndOfAPart(runtime));

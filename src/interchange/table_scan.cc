@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -20,11 +22,37 @@
 #include "scan.h"
 #include "scan_predicate.h"
 #include "some_rows.h"
+#include "string_ops_view.h"
+#include "utf8.h"
 
 namespace quixote::detail::interop {
 namespace {
 // Threads take at most so many rows at once, from one large batch or from several small ones.
 constexpr uint64_t kPartRows = 32768;
+// Entries evaluated per cooperative dictionary-filter claim (multiple of 64 for disjoint bitset words).
+constexpr uint64_t kDictFilterBlock = 4096;
+
+struct Dictionary;
+
+// Cached result of one single-column non-throwing predicate over one Dictionary.
+struct DictFilterCache {
+  std::atomic<uint8_t> state{0};  // 0 = pending/running, 1 = ready, 2 = fallback/failed
+  std::atomic<uint64_t> rows_reaching{0};
+  std::atomic<uint64_t> next_entry{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  bool initialized = false;
+  bool null_passes = false;
+  uint64_t entries = 0;
+  uint64_t total_blocks = 0;
+  std::atomic<uint64_t> done_blocks{0};
+  std::optional<MutableBuffer> bits;
+  std::exception_ptr error;
+
+  bool EnsureReady(const QueryState& query, const Dictionary& dict, const BoundPlan& entry_plan,
+                   const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch);
+  uint64_t* Words() noexcept { return reinterpret_cast<uint64_t*>(bits->data()); }
+};
 
 // Some of the columns of the batches.
 struct Selected {
@@ -48,6 +76,7 @@ struct Dictionary {
   std::shared_ptr<const NestedColumns> entries;
   enum Offsets : uint8_t { kUnknown, kAscend, kBroken };
   mutable std::atomic<Offsets> offsets{kUnknown};
+  mutable std::vector<std::unique_ptr<DictFilterCache>> filter_caches;
   // The threads that need it at the same time each look, instead of waiting for one of them.
   bool Ascends() const {
     auto known = offsets.load(std::memory_order_relaxed);
@@ -60,6 +89,238 @@ struct Dictionary {
     return known == kAscend;
   }
 };
+
+bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dict, const BoundPlan& entry_plan,
+                                  const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch) {
+  if (const auto s = state.load(std::memory_order_acquire); s != 0) {
+    if (s == 1) return true;
+    std::lock_guard lock(mu);
+    if (error) std::rethrow_exception(error);
+    return false;
+  }
+  // Check offsets and buffer bounds outside the lock so no per-entry scan blocks other workers.
+  if (!dict.entries->length || !dict.Ascends()) {
+    state.store(2, std::memory_order_release);
+    return false;
+  }
+  const Column& dict_texts = dict.entries->columns.front();
+  if (const uint64_t end = StringOffset(dict_texts.offsets.data(), dict.entries->length, dict_texts.offset_width);
+      end && dict_texts.values.size() < end) {
+    state.store(2, std::memory_order_release);
+    return false;
+  }
+  {
+    std::lock_guard lock(mu);
+    if (const auto s = state.load(std::memory_order_acquire); s != 0) {
+      if (error) std::rethrow_exception(error);
+      return s == 1;
+    }
+    if (!initialized) {
+      entries = dict.entries->length;
+      const size_t word_count = static_cast<size_t>((entries + 63) / 64);
+      const uint64_t bytes = static_cast<uint64_t>(word_count) * sizeof(uint64_t);
+      if (budget->state()->Available() < bytes * 4) {
+        state.store(2, std::memory_order_release);
+        cv.notify_all();
+        return false;
+      }
+      try {
+        bits = MutableBuffer::Allocate(budget, bytes);
+        const Column null_col = MakeStrings(budget, 1, dict_texts.offset_width,
+                                            [](size_t) -> StringValue { return {}; });
+        std::pmr::monotonic_buffer_resource local_mem;
+        std::pmr::vector<uint32_t> sel(&local_mem);
+        null_passes = !SelectRows(scratch, entry_plan, {&null_col, 1}, 0, 1, sel, nullptr).empty();
+      } catch (const EngineError& e) {
+        bits.reset();
+        if (e.code() != ErrorCode::ResourceLimit) error = std::current_exception();
+        state.store(2, std::memory_order_release);
+        cv.notify_all();
+        if (e.code() != ErrorCode::ResourceLimit) throw;
+        return false;
+      } catch (...) {
+        bits.reset();
+        error = std::current_exception();
+        state.store(2, std::memory_order_release);
+        cv.notify_all();
+        throw;
+      }
+      total_blocks = (entries + kDictFilterBlock - 1) / kDictFilterBlock;
+      initialized = true;
+    }
+  }
+
+  std::pmr::monotonic_buffer_resource local_mem;
+  std::pmr::vector<uint32_t> local_sel(&local_mem);
+  auto* words = reinterpret_cast<uint64_t*>(bits->data());
+  const Column& dict_col = dict.entries->columns.front();
+  while (true) {
+    if (query.IsTerminal()) {
+      std::lock_guard lock(mu);
+      if (state.load(std::memory_order_relaxed) == 0) state.store(2, std::memory_order_release);
+      cv.notify_all();
+      return false;
+    }
+    if (state.load(std::memory_order_acquire) != 0) break;
+    const uint64_t begin = next_entry.fetch_add(kDictFilterBlock, std::memory_order_relaxed);
+    if (begin >= entries) break;
+    const uint64_t len = std::min<uint64_t>(kDictFilterBlock, entries - begin);
+    std::memset(words + (begin >> 6), 0, static_cast<size_t>((len + 63) >> 6) * sizeof(uint64_t));
+    try {
+      const auto matched = SelectRows(scratch, entry_plan, {&dict_col, 1}, begin, len, local_sel, nullptr);
+      for (const uint32_t r : matched) {
+        const uint64_t idx = begin + r;
+        words[idx >> 6] |= (uint64_t{1} << (idx & 63));
+      }
+    } catch (const EngineError& e) {
+      std::lock_guard lock(mu);
+      if (e.code() != ErrorCode::ResourceLimit && !error) error = std::current_exception();
+      state.store(2, std::memory_order_release);
+      cv.notify_all();
+      if (e.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    } catch (...) {
+      std::lock_guard lock(mu);
+      if (!error) error = std::current_exception();
+      state.store(2, std::memory_order_release);
+      cv.notify_all();
+      throw;
+    }
+    if (done_blocks.fetch_add(1, std::memory_order_acq_rel) + 1 == total_blocks) {
+      std::lock_guard lock(mu);
+      if (state.load(std::memory_order_relaxed) == 0) state.store(1, std::memory_order_release);
+      cv.notify_all();
+    }
+  }
+
+  std::unique_lock lock(mu);
+  cv.wait(lock, [&] { return state.load(std::memory_order_acquire) != 0; });
+  if (error) std::rethrow_exception(error);
+  return state.load(std::memory_order_acquire) == 1;
+}
+
+Column GatherCodedColumn(const std::shared_ptr<QueryBudget>& budget, const Column& col,
+                         std::span<const uint32_t> selection) {
+  const size_t n = selection.size();
+  MutableBuffer vals = MutableBuffer::Allocate(budget, n * sizeof(uint32_t));
+  auto* dst = reinterpret_cast<uint32_t*>(vals.data());
+  const auto* src = col.values.data() + col.offset * sizeof(uint32_t);
+  const auto* validity = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  Buffer out_validity;
+  if (validity) {
+    MutableBuffer vb = MutableBuffer::Allocate(budget, (n + 7) / 8);
+    std::memset(vb.data(), 0, vb.size());
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t r = selection[i];
+      if (bits::GetBit(validity, col.offset + r)) {
+        vb.data()[i / 8] |= std::byte(1u << (i % 8));
+        std::memcpy(dst + i, src + r * sizeof(uint32_t), sizeof(uint32_t));
+      } else {
+        dst[i] = 0;
+      }
+    }
+    out_validity = std::move(vb).Freeze();
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      std::memcpy(dst + i, src + selection[i] * sizeof(uint32_t), sizeof(uint32_t));
+    }
+  }
+  Column out{std::move(vals).Freeze(), std::move(out_validity), 0, 0};
+  out.children = col.children;
+  return out;
+}
+
+Column DecodeStringsSelected(const std::shared_ptr<QueryBudget>& budget, const Column& col,
+                             std::span<const uint32_t> selection) {
+  const auto* dict = detail::Dictionary(col);
+  const uint8_t width = dict ? dict->offset_width : col.offset_width;
+  const StringColumnView view(col);
+  return MakeStrings(budget, selection.size(), width, [&](size_t i) { return view.Get(selection[i]); });
+}
+
+Column DecodeByteLengths(const std::shared_ptr<QueryBudget>& budget, const Column& col, uint64_t count,
+                         std::optional<std::span<const uint32_t>> selection = {}) {
+  const size_t n = selection ? selection->size() : static_cast<size_t>(count);
+  MutableBuffer values = MutableBuffer::Allocate(budget, n * sizeof(int64_t));
+  auto* out = reinterpret_cast<int64_t*>(values.data());
+  const auto* dict = detail::Dictionary(col);
+  const auto& texts = dict ? *dict : col;
+  const auto* offsets = texts.offsets.data();
+  const auto width = texts.offset_width;
+  const auto* validity = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+  auto len32 = [&](uint64_t idx) noexcept -> int64_t {
+    int32_t a, b;
+    std::memcpy(&a, offsets + idx * sizeof(int32_t), sizeof(int32_t));
+    std::memcpy(&b, offsets + (idx + 1) * sizeof(int32_t), sizeof(int32_t));
+    return static_cast<int64_t>(b) - static_cast<int64_t>(a);
+  };
+  auto len64 = [&](uint64_t idx) noexcept -> int64_t {
+    int64_t a, b;
+    std::memcpy(&a, offsets + idx * sizeof(int64_t), sizeof(int64_t));
+    std::memcpy(&b, offsets + (idx + 1) * sizeof(int64_t), sizeof(int64_t));
+    return b - a;
+  };
+  if (!validity && !selection) {
+    if (!dict) {
+      const uint64_t base = col.offset;
+      if (width == 4) {
+        for (size_t i = 0; i < n; ++i) out[i] = len32(base + i);
+      } else {
+        for (size_t i = 0; i < n; ++i) out[i] = len64(base + i);
+      }
+    } else {
+      const auto* numbers = col.values.data() + col.offset * sizeof(uint32_t);
+      if (width == 4) {
+        for (size_t i = 0; i < n; ++i) {
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          out[i] = len32(code);
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          out[i] = len64(code);
+        }
+      }
+    }
+    return {std::move(values).Freeze(), {}, 0, 0};
+  }
+  Buffer out_validity;
+  std::byte* out_valid_bytes = nullptr;
+  MutableBuffer vb;
+  if (validity) {
+    vb = MutableBuffer::Allocate(budget, (n + 7) / 8);
+    std::memset(vb.data(), 0, vb.size());
+    out_valid_bytes = vb.data();
+  }
+  if (dict) {
+    const auto* numbers = col.values.data() + col.offset * sizeof(uint32_t);
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t r = selection ? (*selection)[i] : i;
+      if (validity && !bits::GetBit(validity, col.offset + r)) {
+        out[i] = 0;
+        continue;
+      }
+      if (out_valid_bytes) out_valid_bytes[i / 8] |= std::byte(1u << (i % 8));
+      uint32_t code;
+      std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
+      out[i] = width == 4 ? len32(code) : len64(code);
+    }
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t r = selection ? (*selection)[i] : i;
+      if (validity && !bits::GetBit(validity, col.offset + r)) {
+        out[i] = 0;
+        continue;
+      }
+      if (out_valid_bytes) out_valid_bytes[i / 8] |= std::byte(1u << (i % 8));
+      out[i] = width == 4 ? len32(col.offset + r) : len64(col.offset + r);
+    }
+  }
+  if (validity) out_validity = std::move(vb).Freeze();
+  return {std::move(values).Freeze(), std::move(out_validity), 0, 0};
+}
 
 // A text column that a grouping reads as the numbers of dictionary entries. The scan makes these before any thread reads, and
 // nothing in them changes until it ends.
@@ -86,16 +347,21 @@ struct KeyColumn {
       if (place == last) {
         of_batch[i] = of_batch[i - 1] == kTexts ? known.at(place) : of_batch[i - 1];
         shared[of_batch[i]] = true;
+        dict_rows[of_batch[i]] += static_cast<uint64_t>(array.length);
         continue;
       }
       // A thread begins a new table whenever another dictionary follows.
       entries += static_cast<uint64_t>(values->length);
       last = place;
       const auto [at, fresh] = known.try_emplace(place, static_cast<uint32_t>(first.size()));
-      if (fresh) first.push_back(i);
+      if (fresh) {
+        first.push_back(i);
+        dict_rows.push_back(0);
+      }
       shared.resize(first.size());
       if (!fresh) shared[at->second] = true;
       of_batch[i] = at->second;
+      dict_rows[at->second] += static_cast<uint64_t>(array.length);
     }
     use = !first.empty() && WorthADictionary(static_cast<int64_t>(std::min<uint64_t>(entries, INT64_MAX)), rows);
     if (!use) return;
@@ -137,9 +403,16 @@ struct KeyColumn {
       if (batches.arrays[i].length > 0 && of_batch[i] != 0) return nullptr;
     return dictionaries[0]->Ascends() ? dictionaries[0]->entries : nullptr;
   }
+  const Dictionary* DictOfBatch(size_t batch, uint64_t& out_rows) const {
+    const uint32_t id = of_batch[batch];
+    if (id == kTexts) return nullptr;
+    out_rows = dict_rows[id];
+    return dictionaries[id].get();
+  }
   Field field;
   Selected texts;
   std::vector<std::unique_ptr<const Dictionary>> dictionaries;  // Null if the thread that reads the batch describes it.
+  std::vector<uint64_t> dict_rows;
   std::vector<uint32_t> of_batch;                               // Or kTexts, if the texts of the batch are read.
   bool use = false;
 };
@@ -226,11 +499,13 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), filtering_(projection.filtering), wanted_filters_(projection.filters),
-        wanted_outputs_(projection.outputs), coded_text_(projection.coded_text), coded_filters_(projection.coded_filters) {
+        wanted_outputs_(projection.outputs), coded_text_(projection.coded_text), coded_filters_(projection.coded_filters),
+        byte_lengths_(projection.byte_lengths), predicates_(projection.predicates.begin(), projection.predicates.end()) {
     if (!filtering_) wanted_filters_.clear();
     for (const auto* list : {&wanted_filters_, &wanted_outputs_})
       for (const auto column : *list)
         if (std::ranges::find(columns_, column) == columns_.end()) columns_.push_back(column);
+    BindEntryFilters();
     for (size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>());
   }
 
@@ -258,6 +533,12 @@ class State final : public ScanState {
     c.slice.clear();
     if (filtering_) {
       for (const auto at : filters_) c.slice.push_back(At(c.first, at, c.row));
+      if (!entry_filters_.empty() && work.filter_plan && work.scratch && work.selection) {
+        work.tested_rows += c.count;
+        const auto selected = SelectWithEntries(&query, c.current.batch, c.slice, c.count, *work.filter_plan,
+                                                *work.scratch, *work.selection, work.filter_profile);
+        return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row, selected};
+      }
     } else {
       Outputs(c);
       std::swap(c.slice, c.output);
@@ -279,14 +560,37 @@ class State final : public ScanState {
   }
 
   std::optional<std::span<const Column>> BorrowOutput(size_t index, uint32_t) override {
+    if (has_decode_selected_) return {};
     auto& c = *contexts_[index];
     Outputs(c);
     return c.output;
   }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
-    if (selection.empty() && ReadsLater() && c.later.empty()) {
+    if (selection.empty() && ((ReadsLater() && c.later.empty()) || has_decode_selected_ || has_byte_lengths_)) {
       c.output.assign(outputs_.size(), Column{});
+      return {c.output, true};
+    }
+    if (!selection.empty() && (has_decode_selected_ || (has_byte_lengths_ && selection.size() < rows))) {
+      if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
+      c.output.clear();
+      c.output.reserve(outputs_.size());
+      const bool all = selection.size() == rows;
+      for (size_t i = 0; i < outputs_.size(); ++i) {
+        const auto& out = outputs_[i];
+        const Column src = At(out.early ? c.first : c.later, out.at, c.row);
+        if (out.decode_selected && detail::Dictionary(src)) {
+          c.output.push_back(DecodeStringsSelected(budget_, src, selection));
+        } else if (out.is_length) {
+          c.output.push_back(DecodeByteLengths(budget_, src, c.count, all ? std::nullopt : std::optional(selection)));
+        } else if (all) {
+          c.output.push_back(src);
+        } else if (detail::Dictionary(src)) {
+          c.output.push_back(GatherCodedColumn(budget_, src, selection));
+        } else {
+          c.output.push_back(GatherColumn(budget_, table_->schema.fields[wanted_outputs_[i]], src, selection));
+        }
+      }
       return {c.output, true};
     }
     Outputs(c);
@@ -333,7 +637,11 @@ class State final : public ScanState {
         Read(*first_columns_, Part{batch, row, count, 0}, first_cols);
         slice.clear();
         for (const auto at : filters_) slice.push_back(first_cols[at]);
-        piece_passed += SelectRows(scratch, filter_plan, slice, 0, count, selection, nullptr).size();
+        if (!entry_filters_.empty()) {
+          piece_passed += SelectWithEntries(nullptr, batch, slice, count, filter_plan, scratch, selection, nullptr).size();
+        } else {
+          piece_passed += SelectRows(scratch, filter_plan, slice, 0, count, selection, nullptr).size();
+        }
         piece_rows += count;
       });
     } catch (const EngineError& error) {
@@ -351,13 +659,22 @@ class State final : public ScanState {
   }
 
  private:
+  struct EntryFilter {
+    size_t predicate;
+    size_t column;
+    bool can_fail;
+    bool works_on_dict;
+    BoundPlan plan;
+  };
   struct Part {
     size_t batch;
     uint64_t begin, rows, ordinal;
   };
   struct Output {
-    bool early;
-    size_t at;
+    bool early = false;
+    bool is_length = false;
+    bool decode_selected = false;
+    size_t at = 0;
   };
   struct alignas(64) Context {
     size_t part = 0, last = 0;  // The parts left of its claim.
@@ -373,6 +690,210 @@ class State final : public ScanState {
       begin = rows = 0;
     }
   };
+
+  void BindEntryFilters() {
+    if (!filtering_ || predicates_.empty()) return;
+    auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
+      std::optional<size_t> only;
+      bool one = true;
+      VisitColumnRefs(expr, [&](size_t c) { one &= !only || *only == c; only = c; });
+      if (!one || !only || *only >= wanted_filters_.size()) return {};
+      if (!table_->schema.fields[wanted_filters_[*only]].type.has_byte_offsets()) return {};
+      return only;
+    };
+    std::vector<bool> needs_text(wanted_filters_.size());
+    for (const auto& expr : predicates_) {
+      if (!only_column(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
+    }
+    for (size_t i = 0; i < predicates_.size(); ++i) {
+      const auto col = only_column(*predicates_[i]);
+      if (!col || needs_text[*col]) continue;
+      if (std::ranges::find(coded_filters_, wanted_filters_[*col]) == coded_filters_.end()) continue;
+      const auto& expr = *predicates_[i];
+      // SelectRows already evaluates IS NULL / IS NOT NULL and empty-string = / <> directly on coded
+      // columns without copying string bytes or building a dictionary bitset.
+      if ((expr.op == Op::IsNull || expr.op == Op::IsNotNull) && expr.left->op == Op::Column) continue;
+      if (const auto cmp = TextComparison::Bind(expr); cmp && cmp->literal.empty()) continue;
+      auto& f = entry_filters_.emplace_back(EntryFilter{
+          i, *col, CanFailOnAnyRow(expr) || CanMakeLongText(expr), WorksOnDictionary(expr), {}});
+      f.plan.predicates.push_back(RemapColumns(predicates_[i], [](size_t) { return size_t{0}; }));
+    }
+    errors_wait_ = !entry_filters_.empty() && predicates_.size() > 1 &&
+        std::ranges::any_of(std::span(predicates_).first(predicates_.size() - 1),
+                            [](const auto& e) { return CanFailOnAnyRow(*e); });
+  }
+
+  size_t SelectDictEntry(const QueryState* query, size_t batch, size_t filter_idx,
+                         const Column& col, uint64_t count, size_t active, bool all,
+                         KernelScratch& scratch, std::pmr::vector<uint32_t>& selection,
+                         ProfileSlot* filter_profile) {
+    ProfileScope prof(filter_profile);
+    const auto& entry = entry_filters_[filter_idx];
+    const auto* dict_col = detail::Dictionary(col);
+    if (!dict_col) {
+      // Non-dictionary chunk (KeyColumn::kTexts): evaluate directly on flat text column.
+      return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
+                        all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
+          .size();
+    }
+
+    // Cooperative shared dictionary bitset path for non-throwing predicates when dictionary repeats.
+    if (query && !entry.can_fail) {
+      uint64_t dict_rows = 0;
+      const Dictionary* dict = filter_keys_[entry.column]->DictOfBatch(batch, dict_rows);
+      if (dict && dict_rows >= dict->entries->length && filter_idx < dict->filter_caches.size() &&
+          dict->filter_caches[filter_idx]) {
+        auto& cache = *dict->filter_caches[filter_idx];
+        const uint64_t entries = dict->entries->length;
+        const bool already_ready = cache.state.load(std::memory_order_acquire) == 1;
+        bool use_cache = already_ready;
+        if (!use_cache && cache.state.load(std::memory_order_relaxed) == 0) {
+          if (entry.predicate == 0) {
+            use_cache = true;
+          } else {
+            const uint64_t reached = cache.rows_reaching.fetch_add(active, std::memory_order_relaxed) + active;
+            use_cache = reached >= entries / 2;
+          }
+        }
+        if (use_cache && cache.EnsureReady(*query, *dict, entry.plan, budget_, scratch)) {
+          const uint64_t* words = cache.Words();
+          const bool null_ok = cache.null_passes;
+          const auto* numbers = col.values.data() + col.offset * sizeof(uint32_t);
+          const auto* validity = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+          uint32_t* out = selection.data();
+          size_t kept = 0;
+          if (all) {
+            if (!validity) {
+              for (uint32_t r = 0; r < count; ++r) {
+                uint32_t code;
+                std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
+                if ((words[code >> 6] >> (code & 63)) & 1) out[kept++] = r;
+              }
+            } else {
+              for (uint32_t r = 0; r < count; ++r) {
+                if (bits::GetBit(validity, col.offset + r)) {
+                  uint32_t code;
+                  std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
+                  if ((words[code >> 6] >> (code & 63)) & 1) out[kept++] = r;
+                } else if (null_ok) {
+                  out[kept++] = r;
+                }
+              }
+            }
+          } else {
+            if (!validity) {
+              for (size_t i = 0; i < active; ++i) {
+                const uint32_t r = out[i];
+                uint32_t code;
+                std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
+                if ((words[code >> 6] >> (code & 63)) & 1) out[kept++] = r;
+              }
+            } else {
+              for (size_t i = 0; i < active; ++i) {
+                const uint32_t r = out[i];
+                if (bits::GetBit(validity, col.offset + r)) {
+                  uint32_t code;
+                  std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
+                  if ((words[code >> 6] >> (code & 63)) & 1) out[kept++] = r;
+                } else if (null_ok) {
+                  out[kept++] = r;
+                }
+              }
+            }
+          }
+          return kept;
+        }
+      }
+    }
+
+    // Lazy fallback: for WorksOnDictionary (= / <>), SelectRows evaluates directly on coded columns zero-copy.
+    if (entry.works_on_dict) {
+      return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
+                        all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
+          .size();
+    }
+    // Otherwise materialize only the active rows in L2-friendly blocks (never touches unused entries).
+    const StringColumnView view(col);
+    const uint8_t width = dict_col->offset_width;
+    constexpr size_t kLazyBlock = 4096;
+    std::pmr::monotonic_buffer_resource local_mem;
+    std::pmr::vector<uint32_t> sub(&local_mem);
+    if (all) {
+      if (count <= kLazyBlock) {
+        const Column decoded = MakeStrings(budget_, static_cast<size_t>(count), width,
+                                           [&](size_t r) { return view.Get(r); });
+        return SelectRows(scratch, entry.plan, {&decoded, 1}, 0, count, selection, nullptr).size();
+      }
+      uint32_t* out = selection.data();
+      size_t kept = 0;
+      for (uint64_t off = 0; off < count; off += kLazyBlock) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(kLazyBlock, count - off));
+        const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) { return view.Get(off + i); });
+        const auto matched = SelectRows(scratch, entry.plan, {&decoded, 1}, 0, n, sub, nullptr);
+        for (const uint32_t r : matched) out[kept++] = static_cast<uint32_t>(off + r);
+      }
+      return kept;
+    }
+    uint32_t* out = selection.data();
+    size_t kept = 0;
+    for (size_t off = 0; off < active; off += kLazyBlock) {
+      const size_t n = std::min<size_t>(kLazyBlock, active - off);
+      const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) { return view.Get(out[off + i]); });
+      const auto matched = SelectRows(scratch, entry.plan, {&decoded, 1}, 0, n, sub, nullptr);
+      for (const uint32_t r : matched) out[kept++] = out[off + r];
+    }
+    return kept;
+  }
+
+  std::span<const uint32_t> SelectWithEntries(const QueryState* query, size_t batch, std::span<const Column> slice,
+                                              uint64_t count, const BoundPlan& filter_plan, KernelScratch& scratch,
+                                              std::pmr::vector<uint32_t>& selection, ProfileSlot* filter_profile) {
+    if (filter_plan.predicates.empty() || !count) return {};
+    if (selection.size() < count) {
+      selection.clear();
+      selection.reserve(static_cast<size_t>(count));
+      selection.resize(static_cast<size_t>(count));
+    }
+    size_t active = static_cast<size_t>(count);
+    size_t pred = 0;
+    bool all = true;
+    try {
+      for (size_t fi = 0; fi < entry_filters_.size() && active; ++fi) {
+        const auto& entry = entry_filters_[fi];
+        if (pred < entry.predicate) {
+          const auto res = SelectRows(scratch, filter_plan, slice, 0, count, selection, filter_profile,
+                                      all ? std::nullopt : std::optional(SelectedPrefix{pred, active}), entry.predicate);
+          active = res.size();
+          all = false;
+          pred = entry.predicate;
+        }
+        if (active) {
+          active = SelectDictEntry(query, batch, fi, slice[entry.column], count, active, all,
+                                   scratch, selection, filter_profile);
+          all = false;
+        }
+        pred = entry.predicate + 1;
+      }
+      if (active && pred < filter_plan.predicates.size()) {
+        const auto res = SelectRows(scratch, filter_plan, slice, 0, count, selection, filter_profile,
+                                    all ? std::nullopt : std::optional(SelectedPrefix{pred, active}), SIZE_MAX);
+        active = res.size();
+      }
+      return std::span<const uint32_t>(selection.data(), active);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Invalid || !errors_wait_) throw;
+    }
+    // Deferred error semantics: materialize coded filter columns for this slice and let SelectRows resolve.
+    std::vector<Column> flat(slice.begin(), slice.end());
+    for (size_t slot = 0; slot < flat.size(); ++slot) {
+      if (const auto* dict = detail::Dictionary(flat[slot])) {
+        const StringColumnView view(flat[slot]);
+        flat[slot] = MakeStrings(budget_, static_cast<size_t>(count), dict->offset_width,
+                                 [&](size_t r) { return view.Get(r); });
+      }
+    }
+    return SelectRows(scratch, filter_plan, flat, 0, count, selection, filter_profile);
+  }
 
   // One context asks the application, and the others wait for it. If that fails, it fails for all of them. Not with
   // std::call_once, which can leave the others waiting for good after an exception.
@@ -423,16 +944,18 @@ class State final : public ScanState {
   // What is read first, what only if a row passes, and which keys come as numbers.
   void ChooseColumns() {
     const auto contains = [](const std::vector<size_t>& set, size_t column) { return std::ranges::find(set, column) != set.end(); };
-    const auto wanted = [&](size_t column, const std::vector<size_t>& coded) {
-      Wanted out{column};
-      if (!contains(coded, column)) return out;
+    const auto wanted_key = [&](size_t column) -> const KeyColumn* {
       auto key = std::ranges::find(keys_, column, [](const auto& known) { return known.first; });
       if (key == keys_.end()) {
         const auto place = static_cast<size_t>(std::ranges::find(columns_, column) - columns_.begin());
         keys_.emplace_back(column, std::make_unique<const KeyColumn>(batches_, table_->schema.fields[column], place, budget_));
         key = std::prev(keys_.end());
       }
-      if (key->second->use) out.key = key->second.get();
+      return key->second->use ? key->second.get() : nullptr;
+    };
+    const auto wanted = [&](size_t column, const std::vector<size_t>& coded) {
+      Wanted out{column};
+      if (contains(coded, column)) out.key = wanted_key(column);
       return out;
     };
     std::vector<Wanted> first, later;
@@ -444,12 +967,38 @@ class State final : public ScanState {
       if (at == std::ssize(set)) set.push_back(column);
       return static_cast<size_t>(at);
     };
-    for (const auto column : wanted_filters_) filters_.push_back(add(first, wanted(column, coded_filters_)));
+    for (const auto column : wanted_filters_) {
+      const auto w = wanted(column, coded_filters_);
+      filters_.push_back(add(first, w));
+      filter_keys_.push_back(w.key);
+    }
     for (const auto column : wanted_outputs_) {
-      const auto output = wanted(column, coded_text_);
+      const bool is_len = contains(byte_lengths_, column);
+      if (is_len) has_byte_lengths_ = true;
+      Wanted output = is_len ? wanted(column, byte_lengths_) : wanted(column, coded_text_);
+      // Under a filter, keep dictionary text outputs coded in first/later and decode only surviving rows in Hydrate.
+      bool decode_sel = false;
+      if (filtering_ && !is_len && !output.key && table_->schema.fields[column].type.has_byte_offsets()) {
+        if (const auto* key = wanted_key(column)) {
+          output.key = key;
+          decode_sel = true;
+          has_decode_selected_ = true;
+        }
+      }
       const bool early = !filtering_ || find(first, output) != first.cend();
-      outputs_.push_back({early, add(early ? first : later, output)});
-      output_keys_.push_back(output.key);
+      const size_t at = add(early ? first : later, output);
+      outputs_.push_back({early, is_len, decode_sel, at});
+      output_keys_.push_back((is_len || decode_sel) ? nullptr : output.key);
+    }
+    // Keep only entry filters whose filter column actually resolved to a KeyColumn.
+    std::erase_if(entry_filters_, [&](const EntryFilter& f) { return !filter_keys_[f.column]; });
+    for (size_t fi = 0; fi < entry_filters_.size(); ++fi) {
+      const auto* key = filter_keys_[entry_filters_[fi].column];
+      for (const auto& dict : key->dictionaries) {
+        if (!dict) continue;
+        if (dict->filter_caches.size() <= fi) dict->filter_caches.resize(entry_filters_.size());
+        dict->filter_caches[fi] = std::make_unique<DictFilterCache>();
+      }
     }
     first_columns_.emplace(*batches_, columns_, first);
     later_columns_.emplace(*batches_, columns_, later);
@@ -479,13 +1028,30 @@ class State final : public ScanState {
   void Outputs(Context& c) {
     if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
     c.output.clear();
-    for (const auto& output : outputs_) c.output.push_back(At(output.early ? c.first : c.later, output.at, c.row));
+    for (const auto& output : outputs_) {
+      const Column col = At(output.early ? c.first : c.later, output.at, c.row);
+      if (output.is_length) {
+        c.output.push_back(DecodeByteLengths(budget_, col, c.count));
+      } else if (output.decode_selected && detail::Dictionary(col)) {
+        const auto* dict = detail::Dictionary(col);
+        const StringColumnView view(col);
+        c.output.push_back(MakeStrings(budget_, static_cast<size_t>(c.count), dict->offset_width,
+                                       [&](size_t r) { return view.Get(r); }));
+      } else {
+        c.output.push_back(col);
+      }
+    }
   }
 
   const std::shared_ptr<const TableInMemory> table_;
   const std::shared_ptr<QueryBudget> budget_;
   const bool filtering_;
-  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_;  // See ScanProjection.
+  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_;  // See ScanProjection.
+  std::vector<std::shared_ptr<const BoundExpr>> predicates_;
+  std::vector<EntryFilter> entry_filters_;
+  bool errors_wait_ = false;
+  bool has_decode_selected_ = false;
+  bool has_byte_lengths_ = false;
   std::vector<size_t> columns_;                                                       // All columns of the table that are read.
   std::mutex open_mutex_;
   std::exception_ptr open_error_;
@@ -494,6 +1060,7 @@ class State final : public ScanState {
   std::vector<std::pair<size_t, std::unique_ptr<const KeyColumn>>> keys_;
   std::optional<ColumnSet> first_columns_, later_columns_;  // Those that are read at once, and those that wait for a row to pass.
   std::vector<size_t> filters_;                             // Where they are among the first.
+  std::vector<const KeyColumn*> filter_keys_;
   std::vector<Output> outputs_;
   std::vector<const KeyColumn*> output_keys_;
   std::vector<Part> parts_;
@@ -510,14 +1077,34 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
+    detail::ProjectByteLengths(plan, projection);
+  }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectCodedText(plan, projection, true);
+    auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
+      std::optional<size_t> only;
+      bool one = true;
+      VisitColumnRefs(expr, [&](size_t c) { one &= !only || *only == c; only = c; });
+      if (!one || !only || *only >= projection.filters.size()) return {};
+      if (!table_->schema.fields[projection.filters[*only]].type.has_byte_offsets()) return {};
+      return only;
+    };
     std::vector<bool> needs_text(projection.filters.size());
-    for (const auto& predicate : plan.predicates)
-      if (!WorksOnDictionary(*predicate)) VisitColumnRefs(*predicate, [&](size_t slot) { needs_text[slot] = true; });
-    for (size_t slot = 0; slot < needs_text.size(); ++slot)
-      if (const auto column = projection.filters[slot]; !needs_text[slot] && std::ranges::find(projection.coded_text, column) != projection.coded_text.end())
+    std::vector<bool> has_single_text(projection.filters.size());
+    for (const auto& predicate : plan.predicates) {
+      if (const auto col = only_column(*predicate)) {
+        has_single_text[*col] = true;
+      } else {
+        VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < needs_text.size()) needs_text[slot] = true; });
+      }
+    }
+    for (size_t slot = 0; slot < needs_text.size(); ++slot) {
+      if (needs_text[slot] || !has_single_text[slot]) continue;
+      const auto column = projection.filters[slot];
+      if (std::ranges::find(projection.coded_filters, column) == projection.coded_filters.end())
         projection.coded_filters.push_back(column);
+    }
   }
   // As for a registered table: the rows are memory of the application.
   std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
