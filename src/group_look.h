@@ -58,9 +58,13 @@ struct StageChoices {
     return spill && stage.many_groups;
   }
 };
+// What the texts beside the keys take at most in two steps, for all rows of the input that the statistics leave: the operands of
+// count(DISTINCT), min() and max(). Nothing if nobody can know.
+std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input);
 struct LookAt {
   std::shared_ptr<const GroupLook> look;
   TwoStepCosts costs;
+  std::optional<double> texts;  // See TextsBesideKeys.
   bool many;  // BoundPlan::many_groups
   uint64_t uses = 1;  // Several parts of a query can read the same grouping, and need other aggregates of it. All take the same way.
 };

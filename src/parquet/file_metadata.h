@@ -97,7 +97,7 @@ class FooterColumns {
   // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
   // file does not have has no leaves.
   struct Source {
-    struct Leaf { size_t slot; bool type_order; };
+    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; };  // The last one as in ValueEncoding.
     Type type;
     std::vector<Leaf> leaves;
     ValueEncoding encoding{0, false};  // Of a column that is not nested.
@@ -139,7 +139,8 @@ class FooterColumns {
   struct Extent {
     double compressed = 0, plain = 0, pages = 1;
     double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
-    double text = 0;                       // Of the texts alone. If that is not known, the same as `plain`.
+    double text = 0;                       // Of the texts alone. If that is not certain, the same as `plain`.
+    bool text_certain = true;
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
