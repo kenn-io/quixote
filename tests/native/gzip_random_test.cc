@@ -306,6 +306,11 @@ class Writer {
       sent_distances.resize(31 + Below(2));
       valid_ = false;
     }
+    // One code more than there is room for. No copy uses it.
+    if (const auto unused = std::ranges::find(sent_distances, 0); std::ranges::count(distances, 0) < 29 && unused != sent_distances.end() && Chance(50)) {
+      *unused = 1;
+      valid_ = false;
+    }
     const auto literal_count = sent.size(), distance_count = sent_distances.size();
     sent.insert(sent.end(), sent_distances.begin(), sent_distances.end());
     // Each width by itself, or some that are alike at once.
