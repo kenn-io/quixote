@@ -23,6 +23,10 @@
 
 namespace quixote::detail {
 namespace {
+constexpr uint64_t kSignBit = uint64_t{1} << 63;
+// The low byte of a string's word when the string goes on past the word's seven bytes.
+constexpr uint64_t kTextContinues = 8;
+
 bool Valid(const Column& column, uint64_t row) {
   return !column.validity.size() || bits::GetBit(
       reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + row);
@@ -255,8 +259,10 @@ struct ExternalSort {
     bool eof = false;
     std::optional<Batch> head;
   };
-  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource) {}
+  ExternalSort(std::pmr::memory_resource* resource, const BoundPlan& plan) : words(plan), sizes(plan.schema), runs(resource) {}
   Schema spill_schema;
+  const KeyWords words;
+  const RowSizes sizes;
   std::pmr::vector<Run> runs;
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
@@ -363,25 +369,146 @@ inline HeapStep NextHeapStep(uint64_t rows, uint64_t done, bool from_end) {
   return row;
 }
 
-uint64_t SortRowBytes(const Schema& schema, const Batch& batch, uint64_t row) {
-  uint64_t bytes = sizeof(SortRow);
-  const auto columns = Columns(batch);
-  for (size_t i = 0; i < schema.fields.size(); ++i) {
-    const auto type = schema.fields[i].type;
+}  // namespace
+
+RowSizes::RowSizes(const Schema& schema) : fixed_(sizeof(SortRow)), fields_(schema.fields.size()) {
+  for (size_t c = 0; c < fields_; ++c) {
+    const auto& type = schema.fields[c].type;
+    if (type.has_byte_offsets() || type.is_nested()) varying_.emplace_back(c, type);
+    else fixed_ += 1 + (ValueBitWidth(type) + 7) / 8;
+  }
+}
+
+RowSizes::Of RowSizes::operator()(const Batch& batch) const {
+  Of of;
+  of.sizes_ = this;
+  of.columns_ = Columns(batch);
+  of.fixed_ = fixed_ + (of.columns_.size() > fields_ ? sizeof(uint64_t) : 0);
+  return of;
+}
+
+uint64_t RowSizes::Varying(std::span<const Column> columns, uint64_t row) const {
+  uint64_t bytes = 0;
+  for (const auto& [c, type] : varying_) {
+    const auto& column = columns[c];
     if (type.has_byte_offsets()) {
-      const auto& column = columns[i];
       const auto index = column.offset + row;
       bytes += 1u + column.offset_width + (StringOffset(column, index + 1) - StringOffset(column, index));
-    } else if (type.is_nested()) {
-      bytes += ColumnRangeBytes(type, columns[i], row, 1);
     } else {
-      bytes += 1 + (ValueBitWidth(type) + 7) / 8;
+      bytes += ColumnRangeBytes(type, column, row, 1);
     }
   }
-  if (columns.size() > schema.fields.size()) bytes += sizeof(uint64_t);
   return bytes;
 }
 
+bool RowBefore(const BoundPlan& plan, std::span<const Column> a, uint64_t left, std::span<const Column> b, uint64_t right, bool earlier) {
+  return BeforeRows(plan, a, left, b, right, earlier);
+}
+
+KeyWords::KeyWords(const BoundPlan& plan) : plan_(plan), count_(std::min(plan.order.size(), most)) {
+  for (size_t k = 0; k < count_; ++k) {
+    const auto& key = plan.order[k];
+    keys_[k] = {key.column, key.nulls_first ? 0 : UINT64_MAX, key.descending ? UINT64_MAX : 0,
+                plan.schema.fields[key.column].type.has_byte_offsets()};
+  }
+}
+
+std::size_t KeyWords::keys() const { return plan_.order.size(); }
+
+void KeyWords::Open(Row& row, const Batch& batch, uint64_t number) const {
+  using Load = Source::Load;
+  row.columns = Columns(batch);
+  row.row = number;
+  for (size_t k = 0; k < count_; ++k) {
+    const auto& column = row.columns[keys_[k].column];
+    const auto load = [&] {
+      switch (plan_.schema.fields[keys_[k].column].type.id()) {
+        case TypeId::Boolean: return Load::Bool;
+        case TypeId::Int8: return Load::I8;
+        case TypeId::Int16: return Load::I16;
+        case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32: return Load::I32;
+        case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: return Load::I64;
+        case TypeId::UInt8: return Load::U8;
+        case TypeId::UInt16: return Load::U16;
+        case TypeId::UInt32: return Load::U32;
+        case TypeId::UInt64: return Load::U64;
+        case TypeId::Float32: return Load::F32;
+        case TypeId::Float64: return Load::F64;
+        // A run can have a wider block after a narrow one.
+        case TypeId::Decimal128: return column.value_width == 4 ? Load::I32 : column.value_width == 8 ? Load::I64 : Load::Decimal;
+        default:
+          if (!keys_[k].text) throw EngineError(ErrorCode::Internal, "unsupported sort type");
+          return column.offset_width == 8 ? Load::LongText : Load::Text;
+      }
+    }();
+    row.sources[k] = {load, column.values.data(), column.offsets.data(),
+                      column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr, column.offset};
+  }
+  Read(row);
+}
+
+uint64_t KeyWords::Word(const Key& key, const Source& source, uint64_t row) {
+  using Load = Source::Load;
+  const auto at = source.offset + row;
+  if (source.valid && !bits::GetBit(source.valid, at)) return key.null;
+  const auto value = [&]<class T>(T) {
+    T v;
+    std::memcpy(&v, source.values + at * sizeof(T), sizeof(T));
+    return v;
+  };
+  const auto integer = [](int64_t v) { return uint64_t(v) ^ kSignBit; };
+  const auto text = [&]<class Offset>(Offset) {
+    Offset ends[2];
+    std::memcpy(ends, source.offsets + at * sizeof(Offset), sizeof(ends));
+    const auto bytes = uint64_t(ends[1] - ends[0]);
+    const auto* from = source.values + ends[0];
+    uint64_t word = 0;
+    if (bytes >= sizeof(word)) {
+      std::memcpy(&word, from, sizeof(word));
+      if constexpr (std::endian::native == std::endian::little) word = __builtin_bswap64(word);
+      return (word & ~uint64_t{0xFF}) | kTextContinues;
+    }
+    for (uint64_t i = 0; i < bytes; ++i) word |= uint64_t(from[i]) << (56 - 8 * i);
+    return word | bytes;
+  };
+  const auto word = [&]() -> uint64_t {
+    switch (source.load) {
+      case Load::Bool: return integer(bits::GetBit(reinterpret_cast<const uint8_t*>(source.values), at));
+      case Load::I8: return integer(value(int8_t{}));
+      case Load::I16: return integer(value(int16_t{}));
+      case Load::I32: return integer(value(int32_t{}));
+      case Load::I64: return integer(value(int64_t{}));
+      case Load::U8: return integer(value(uint8_t{}));
+      case Load::U16: return integer(value(uint16_t{}));
+      case Load::U32: return integer(value(uint32_t{}));
+      case Load::U64: return value(uint64_t{});
+      case Load::F32: return FloatWord(value(float{}));
+      case Load::F64: return FloatWord(value(double{}));
+      // Those beyond 64 bits get the least or the greatest word.
+      case Load::Decimal: return integer(int64_t(std::clamp<Int128>(value(Int128{}), INT64_MIN, INT64_MAX)));
+      case Load::Text: return text(int32_t{});
+      case Load::LongText: return text(int64_t{});
+    }
+    return 0;
+  }();
+  return word ^ key.flip;
+}
+
+bool KeyWords::IsOpen(const Key& key, uint64_t word) {
+  return word + 1 <= 1 || (key.text && ((word ^ key.flip) & 0xFF) == kTextContinues);
+}
+
+bool KeyWords::BeforeByValue(std::size_t key, const Row& a, const Row& b, bool earlier) const {
+  switch (key) {
+    case 0: return BeforeRows<0>(plan_, a.columns, a.row, b.columns, b.row, earlier);
+    case 1: return BeforeRows<1>(plan_, a.columns, a.row, b.columns, b.row, earlier);
+    case 2: return BeforeRows<2>(plan_, a.columns, a.row, b.columns, b.row, earlier);
+    case 3: return BeforeRows<3>(plan_, a.columns, a.row, b.columns, b.row, earlier);
+    default: return BeforeRows<most>(plan_, a.columns, a.row, b.columns, b.row, earlier);
+  }
+}
+
+namespace {
 // Whether a sort has to make do with less memory. A grouping or the build side of a join below it can hold most of the
 // memory of the query, and there is nothing that the sort can do about that. So it looks only at the rest. Scans count in
 // full: the faster the sort takes their rows, the more of them are under way.
@@ -607,7 +734,7 @@ class SortState {
     heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
     if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill) {
-      external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
+      external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get(), *plan_);
       external_->output_chunk_rows = emit_chunk_rows_;
       external_->spill_schema = plan_->schema;
       if (spill_ordinals_) external_->spill_schema.fields.push_back({"__sort_ordinal", Type::UInt64, false});
@@ -2204,10 +2331,6 @@ class SortState {
     if (heap_ ? SortMemory{*budget_, input_->channel.get()}.Short(order_.rows.size()) : GoesToDisk()) BeginRun();
   }
 
-  uint64_t RowBytes(const Batch& batch, uint64_t row) const {
-    return SortRowBytes(plan_->schema, batch, row);
-  }
-
   uint64_t FrameBudget() const {
     return std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
   }
@@ -2245,13 +2368,14 @@ class SortState {
       const auto most = std::min<uint64_t>(end - ext.run_position, ExternalSort::max_frame_rows);
       auto batch = WithRows(ext.run_position, most, [&](const auto& rows) {
         size_t count = 0;
-        uint64_t bytes = 0;
-        while (count < most) {
-          const auto row = rows[count];
-          const auto size = RowBytes(batches_[row.batch], row.row);
-          if (count && bytes + size > FrameBudget()) break;
-          bytes += size;
-          ++count;
+        if (const auto same = external_->sizes.same()) {
+          count = std::clamp<uint64_t>(FrameBudget() / *same, 1, most);
+        } else {
+          for (uint64_t bytes = 0; count < most; ++count) {
+            const auto row = rows[count];
+            bytes += external_->sizes(batches_[row.batch])(row.row);
+            if (count && bytes > FrameBudget()) break;
+          }
         }
         // Others can have taken what was free. A run has to go to disk nevertheless, with fewer rows in a frame.
         for (; count > 1; count /= 2) {
@@ -2373,38 +2497,49 @@ class SortState {
       }
       // Gather only from current heads. Stop before crossing a frame boundary
       // so all selected rows remain valid through materialization.
-      std::array<size_t, ExternalSort::max_fan_in> slots{};
-      for (size_t i = 0; i < runs.size(); ++i) {
-        slots[i] = batches_.size();
-        if (runs[i].head) batches_.push_back(*runs[i].head);
-      }
-      // Only the winner's cursor changes. Keep the other heads ordered
-      // across rows, breaking ties by source ordinal (or run arrival order).
-      std::array<size_t, ExternalSort::max_fan_in> heap;
-      size_t active = 0;
-      for (size_t i = 0; i < runs.size(); ++i)
-        if (runs[i].head) heap[active++] = i;
-      auto later = [&](size_t a, size_t b) {
-        const bool earlier = spill_ordinals_
-            ? Load<uint64_t>(Columns(*runs[b].head).back(), runs[b].row) <
-              Load<uint64_t>(Columns(*runs[a].head).back(), runs[a].row)
-            : b < a;
-        return Before(Columns(*runs[b].head), runs[b].row, Columns(*runs[a].head), runs[a].row, earlier);
+      struct Head {
+        ExternalSort::Run* run;
+        KeyWords::Row row;
+        RowSizes::Of size;
+        const std::byte* places;
+        uint64_t place(uint64_t at) const {
+          uint64_t value;
+          std::memcpy(&value, places + at * sizeof(value), sizeof(value));
+          return value;
+        }
       };
-      auto end = heap.begin() + active;
-      std::make_heap(heap.begin(), end, later);
-      uint64_t bytes = 0;
-      while (active && order_.rows.size() < ExternalSort::max_frame_rows && order_.rows.size() < limit - ext.emitted) {
-        const auto best = heap.front();
-        auto& run = runs[best];
-        const auto size = RowBytes(*run.head, run.row);
-        if (!order_.rows.empty() && (bytes + size > FrameBudget() || !RoomForRow())) break;
-        bytes += size;
-        std::pop_heap(heap.begin(), end, later);
-        order_.rows.push_back({slots[best], run.row++});
-        if (run.row == run.head->num_rows()) break;
-        std::push_heap(heap.begin(), end, later);
+      std::array<Head, ExternalSort::max_fan_in> heads;
+      size_t active = 0;
+      for (auto& run : runs) {
+        if (!run.head) continue;
+        auto& head = heads[active++];
+        head.run = &run;
+        external_->words.Open(head.row, *run.head, run.row);
+        head.size = external_->sizes(*run.head);
+        const auto& last = Columns(*run.head).back();
+        head.places = spill_ordinals_ ? last.values.data() + last.offset * sizeof(uint64_t) : nullptr;
+        batches_.push_back(*run.head);
       }
+      // Rows with equal keys follow their places in the input, or the order in which the runs came.
+      const auto before = [&](size_t a, size_t b) {
+        const auto &left = heads[a], &right = heads[b];
+        const bool earlier = spill_ordinals_ ? left.place(left.row.row) < right.place(right.row.row) : a < b;
+        return external_->words.Before(left.row, right.row, earlier);
+      };
+      LeastRow<ExternalSort::max_fan_in> least;
+      least.Begin(active, before);
+      const auto most = std::min<uint64_t>(ExternalSort::max_frame_rows, limit - ext.emitted), budget = FrameBudget();
+      for (uint64_t bytes = 0; active && order_.rows.size() < most;) {
+        auto& head = heads[*least];
+        auto& row = head.row.row;
+        bytes += head.size(row);
+        if (!order_.rows.empty() && (bytes > budget || !RoomForRow())) break;
+        order_.rows.push_back({*least, row++});
+        if (row == head.run->head->num_rows()) break;
+        external_->words.Read(head.row);
+        least.Next(before);
+      }
+      for (auto& head : std::span(heads).first(active)) head.run->row = head.row.row;
       if (!order_.rows.empty()) {
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
@@ -2681,9 +2816,10 @@ struct LocalTopKHeap {
     if (sparse_count == 0 && dense_charged_count < 16) return;
 
     uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
+    const RowSizes sizes(plan.schema);
     for (const auto& entry : heap) {
       if (mode[entry.batch] == 0) continue;
-      const auto rb = SortRowBytes(plan.schema, batches[entry.batch], entry.row);
+      const auto rb = sizes(batches[entry.batch])(entry.row);
       live_bytes[entry.batch] += rb;
       if (mode[entry.batch] == 1) sparse_live_bytes += rb;
       else dense_live_bytes += rb;
@@ -3302,11 +3438,12 @@ class ParallelTopKState {
       }
       if (spill_row_pos_ < local.heap.size()) {
         const uint64_t frame_budget = std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
+        const RowSizes sizes(plan_->schema);
         size_t count = 0;
         uint64_t bytes = 0;
         while (spill_row_pos_ + count < local.heap.size() && count < ExternalSort::max_frame_rows) {
           const auto& e = local.heap[spill_row_pos_ + count];
-          const auto size = SortRowBytes(plan_->schema, local.batches[e.batch], e.row) + sizeof(uint64_t);
+          const auto size = sizes(local.batches[e.batch])(e.row) + sizeof(uint64_t);
           if (count && bytes + size > frame_budget) break;
           bytes += size;
           ++count;
@@ -3376,9 +3513,6 @@ class ParallelTopKState {
 namespace {
 // Runs this short are ordered by insertion on their words; a radix pass costs 256 counters.
 constexpr std::size_t kInsertionRows = 64;
-constexpr uint64_t kSignBit = uint64_t{1} << 63;
-// The low byte of a string's word when the string goes on past the word's seven bytes.
-constexpr uint64_t kTextContinues = 8;
 }  // namespace
 
 bool KeyOrder::Supports(std::span<const Key> keys) {
