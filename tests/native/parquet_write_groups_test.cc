@@ -110,6 +110,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
     options.page_rows = 128;
     try {
       auto write = parquet_write::StartWrite(session.Sql(sql), file, options, {.memory_limit = setting.limit, .profile = true}, nullptr, [&](QueryBudget& budget) {
+        if (state) return;
         state = std::make_shared<Refusing>(budget.state()->ledger, setting.limit, budget.state()->reservation);
         state->refused = setting.refused;
         const_cast<std::shared_ptr<BudgetState>&>(budget.state()) = state;
@@ -226,16 +227,17 @@ void RefusedRequests(bool every) {
   CHECK(alone < single / 3);
 }
 
-// At the end there is one group with one column. If the thread that encodes it is refused memory, it may be one too many for that,
-// and then another one has to take the column. So these are the last requests.
-void LastColumn() {
-  const auto& sql = kSources[6];
-  const auto expected = Alone(sql);
-  for (const size_t threads : {3, 6})
-    for (uint64_t seed = 0; seed < 6; ++seed) {
-      const auto asked = Write(sql, {threads, seed}).asked;
-      for (size_t first = asked - 70; first <= asked; ++first) Same(sql, {threads, seed, 64 << 20, {first, 1}}, expected, {ErrorCode::ResourceLimit});
+// At the end there is one group, and there are more threads than it has columns. If one of them is refused memory, it may be one
+// too many for the column that it gives back, or the last one at work may be one too many for the column that is left. Then
+// another thread has to take it. So these are the last requests.
+void LastColumns() {
+  for (const auto& [sql, threads] : {std::pair{"SELECT f FROM t", 3}, {"SELECT f FROM t", 6}, {"SELECT f, b FROM t", 4}}) {
+    const auto expected = Alone(sql);
+    for (uint64_t seed = 0; seed < 8; ++seed) {
+      const auto asked = Write(sql, {size_t(threads), seed}).asked;
+      for (size_t first = asked - 50; first <= asked; ++first) Same(sql, {size_t(threads), seed, 64 << 20, {first, 1}}, expected, {ErrorCode::ResourceLimit});
     }
+  }
 }
 
 // Rows cannot be given back. So a further group must not begin if the stages before the writer could need its memory. These texts
@@ -268,7 +270,7 @@ void Cancelled() {
 int main(int argc, char**) {
   RUN(SameBytes());
   RUN(RefusedRequests(argc > 1));
-  RUN(LastColumn());
+  RUN(LastColumns());
   RUN(RoomForTheRows());
   RUN(BrokenFiles());
   RUN(Cancelled());

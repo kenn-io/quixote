@@ -1342,6 +1342,18 @@ class Writer final : public QuerySink {
     allowed_ = encoders_.size();
   }
 
+  // Takes rows if it can, and otherwise encodes a page of a column. Who waits here, and what wakes it:
+  //
+  // - The footer is made, or a small grant waits for the file: the one who has done that wakes.
+  // - There are no rows: the stage before this one wakes when it has some, or when it has ended.
+  // - There is no room for a further group, or no place in the ring: Write() wakes when the oldest group is done. As long as there
+  //   is a full group, somebody works on it or can.
+  // - No column is free: whoever fills a group wakes, and so does whoever gives a column back. After a refusal only the oldest
+  //   group counts, so Write() wakes for the next one.
+  // - The context is one too many for a single group: whoever fills the next one wakes.
+  // - After a refusal, enough encoders are at work: each one wakes when it finishes or gives its column back, because it can be
+  //   one too many for what is left.
+  // - The only encoder left has the next column of the file ready: Write() wakes when it has taken it.
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
     if (cancelled_) return InvokeResult::Cancelled;
     std::unique_lock lock(mutex_);
@@ -1427,10 +1439,11 @@ class Writer final : public QuerySink {
     lock.lock();
     --working_;
     group.done[column] = std::move(result);
-    // Only the context that writes can go on with it, and only if it waits for this column.
-    const bool next = &group == &groups_[front_] && column == next_write_;
+    // The context that writes can wait for this column. After a refusal others can wait for the place of this encoder, which may
+    // be one too many for the column that is left.
+    const bool wake = tight_ || (&group == &groups_[front_] && column == next_write_);
     lock.unlock();
-    if (next) query.Wake();
+    if (wake) query.Wake();
     return InvokeResult::Ready;
   }
   InvokeResult Write(QueryState& query, std::size_t index) override {
@@ -1662,7 +1675,7 @@ std::atomic<uint64_t>& PageBytes() {
 
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info,
-                         std::function<void(QueryBudget&)> before) {
+                         std::function<void(QueryBudget&)> before_step) {
   const auto& schema = QueryAccess::OutputSchema(query);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
@@ -1679,14 +1692,13 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
   const bool calls_application = file->CallsApplication();
-  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), before = std::move(before)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
-    if (before) before(*budget);
+  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, encoding](const SinkProducerBound& input, size_t workers, uint64_t limit) {
         return WriterWorkingBytes(schema, encoding, input, workers, limit);
-      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding)});
+      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding), std::move(before_step)});
 }
 }  // namespace quixote::detail::parquet_write
 

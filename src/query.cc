@@ -1176,7 +1176,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   };
   execution->query = RuntimeAccess::Start(data.binding,
       [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
-       writer, factory = std::move(factory)](QueryState& state, std::size_t index) {
+       writer, factory = std::move(factory), before_step = std::move(overlap.before_step)](QueryState& state, std::size_t index) {
+        if (before_step) before_step(*state.budget());
         if (index < producers) {
           const auto result = pipeline(state, index);
           if (output->sink_wake.exchange(false)) state.Wake();
