@@ -113,10 +113,13 @@ Only `read_parquet` also takes:
 - `binary_as_string => true` after the path, for files that
   [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
   `binary_as_string = true` means the same.
+- `union_by_name => true` after the path, for
+  [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
+  where a file does not have it, and gets a common type.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
-glob. Glob matches are read in sorted path order, and all matched files must
-have the same schema.
+glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
+reads a column that the files do not all have with one type.
 
 ## Query Vortex files
 

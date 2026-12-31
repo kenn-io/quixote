@@ -231,6 +231,33 @@ void OnlyActualExtremesCount() {
   }
 }
 
+// Another file has the column as a DOUBLE. That must not make bounds count that say nothing about an unsigned number.
+void OldBoundsOfUnsignedNumbersInAWiderColumn() {
+  const auto session = MakeSession();
+  const auto kind = [](const std::string& name) { return std::ranges::find(Kinds(), name, &Kind::name)->type; };
+  for (const std::string name : {"UINTEGER", "UBIGINT"}) {
+    auto number = kind(name), wide = kind(name == "UINTEGER" ? "BIGINT" : "DOUBLE");
+    number.name = wide.name = "u";
+    const auto stored = [&](uint64_t value) { return Raw(value).substr(0, number.type == Physical::INT64 ? 8 : 4); };
+    const uint64_t large = name == "UINTEGER" ? 3'000'000'000 : uint64_t{3} << 62;
+    const auto old = WithStatistics(MakeFile({{number, {stored(large), stored(5)}, Coding::Plain, 0, true}}), [&](format::Statistics& statistics) {
+      statistics = {};
+      statistics.__set_min(stored(large));  // As if it had a sign.
+      statistics.__set_max(stored(5));
+    });
+    const auto now = MakeFile({{wide, {Raw(wide.type == Physical::DOUBLE ? std::bit_cast<uint64_t>(1.0) : 1)}, Coding::Plain, 0, true}});
+    const auto all = ScanParquet(session, {InMemory(old, "old"), InMemory(now, "now")}, {.union_by_name = true});
+    CHECK(all.schema().fields[0].type == (name == "UINTEGER" ? Type::Int64 : Type::Float64));
+    const auto number_of = [](const Query& query) { return Rows(query.Collect()); };
+    CHECK(number_of(all.Select({Col("u").Max().Cast(Type::Decimal128(20, 0)).Cast(Type::Utf8).Alias("a")})) == Lines{std::to_string(large)});
+    CHECK(number_of(all.Filter(Col("u").Greater(Lit(int64_t{100}).Cast(all.schema().fields[0].type))).Select({CountRows().Alias("n")})) == Lines{"1"});
+  }
+  bool refused = false;
+  try { (void)ScanParquet(session, {InMemory(MakeFile({Texts("s", {"a"}, Coding::Plain)}), "f")}, {.columns = {{.name = "s", .type = Type::Utf8}}, .union_by_name = true}); }
+  catch (const EngineError& error) { refused = error.code() == ErrorCode::Invalid; }
+  CHECK(refused);
+}
+
 void TextsNeedMarksAndCounts() {
   auto session = MakeSession();
   const auto file = MakeFile({{Texts("s", {"bbb", std::nullopt, "xyz", "abc"}, Coding::Plain, true).type, {"bbb", std::nullopt, "xyz", "abc"}, Coding::Plain, 0, true}});
@@ -423,6 +450,7 @@ int main() {
   RUN(OtherQueries());
   RUN(ConvertedColumns());
   RUN(OnlyActualExtremesCount());
+  RUN(OldBoundsOfUnsignedNumbersInAWiderColumn());
   RUN(TextsNeedMarksAndCounts());
   RUN(LongTextsThatOurWriterCuts());
   RUN(StatisticsLeaveTheMemoryToThePages());

@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: MIT
+"""Files of one table whose columns differ in type or name, or are missing in some. Only a query that reads such a column fails,
+and with `union_by_name` none does if the files have a common type."""
+import datetime as dt
+from decimal import Decimal
+import itertools
+
+import pytest
+
+import quixote as qe
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+EDGE = 2**53
+
+
+def times(unit):
+    return pa.timestamp(unit)
+
+
+# Of each type a few values that all wider types can hold.
+VALUES = {
+    pa.int8(): [-128, 0, None, 127], pa.int16(): [-(2**15), 7, None, 2**15 - 1], pa.int32(): [-(2**31), 7, None, 2**31 - 1], pa.int64(): [-EDGE, 7, None, EDGE, 2**62, -(2**63)],
+    pa.uint8(): [0, 7, None, 255], pa.uint16(): [0, 7, None, 65535], pa.uint32(): [0, 7, None, 2**32 - 1], pa.uint64(): [0, 7, None, 2**63, 2**64 - 2048],
+    pa.float32(): [-1.5, 7.0, None, float("inf"), 2.0**-149], pa.float64(): [-0.1, 7.0, None, float("-inf"), 1e300],
+    pa.date32(): [dt.date(1677, 12, 1), dt.date(1970, 1, 1), None, dt.date(2262, 1, 1)], times("ms"): [-1, 0, None, 10**12], times("us"): [-1, 0, None, 10**15], times("ns"): [-1, 0, None, 10**18],
+    pa.timestamp("ms", "UTC"): [-1, 0, None, 10**12], pa.timestamp("us", "UTC"): [-1, 0, None, 10**15],
+    pa.time32("ms"): [0, 1, None, 86_399_999], pa.time64("us"): [0, 1, None, 86_399_999_999], pa.time64("ns"): [0, 1, None, 86_399_999_999_999],
+    pa.decimal128(5, 2): [Decimal("-1.25"), 0, None, Decimal("999.99")], pa.decimal128(12, 2): [Decimal("-1.25"), 0, None, Decimal("9999999999.99")], pa.decimal128(12, 3): [Decimal("0.125"), None],
+    pa.string(): ["", "a", None], pa.large_string(): ["", "b", None], pa.binary(): [b"", b"\xff", None], pa.bool_(): [True, None, False],
+}
+FORMS = {
+    "dictionary": {}, "plain": {"use_dictionary": False}, "delta": {"use_dictionary": False, "column_encoding": "DELTA_BINARY_PACKED"},
+    "split": {"use_dictionary": False, "column_encoding": "BYTE_STREAM_SPLIT", "data_page_version": "2.0"},
+}
+
+
+@pytest.fixture(scope="module")
+def session():
+    with qe.Session(qe.Runtime(cpu_threads=2)) as session:
+        yield session
+
+
+def rows(query):
+    result = pa.table(query.collect())
+    result.validate(full=True)
+    return result
+
+
+def write(folder, **files):
+    """A file for each name, whose columns are given."""
+    paths = []
+    for name, columns in files.items():
+        paths.append(str(folder / f"{name}.parquet"))
+        pq.write_table(pa.table(columns), paths[-1])
+    return paths
+
+
+def read(paths, **options):
+    names = ", ".join(f"'{path}'" for path in paths)
+    return f"read_parquet([{names}]{''.join(f', {name} => {value}' for name, value in options.items())})"
+
+
+def ticks(column):
+    """The values, and times as numbers, so that Python does not cut nanoseconds."""
+    if pa.types.is_temporal(column.type):
+        return column.combine_chunks().cast(pa.int32() if column.type.bit_width == 32 else pa.int64()).to_pylist()
+    return column.to_pylist()
+
+
+PAIRS = list(itertools.permutations(VALUES, 2))
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_every_pair_of_types(session, tmp_path, form):
+    """The type is that of UNION ALL, and so are the values, or the files have no common type."""
+    writes = {}
+    for number, (kind, values) in enumerate(VALUES.items()):
+        array = pa.array(values, kind)
+        options = FORMS[form]
+        encoding = options.get("column_encoding")
+        physical = pa.types.is_integer(kind) or pa.types.is_temporal(kind)
+        if encoding and not (physical if encoding.startswith("DELTA") else physical or pa.types.is_floating(kind)):
+            options = {"use_dictionary": False}
+        writes[kind] = tmp_path / f"{number}.parquet"
+        pq.write_table(pa.table({"x": array, "n": [number] * len(array)}), writes[kind], row_group_size=2, **options)
+    joined = 0
+    for one, other in PAIRS:
+        paths = [writes[one], writes[other]]
+        assert rows(session.sql(f"SELECT sum(n) AS n FROM {read(paths)}")).num_rows == 1
+        try:
+            expected = rows(session.sql(f"SELECT x FROM '{paths[0]}' UNION ALL SELECT x FROM '{paths[1]}'")).column("x")
+        except TypeError:
+            expected = None
+        try:
+            got = rows(session.scan_parquet(paths, columns=["x"], union_by_name=True)).column("x")
+        except ValueError as error:
+            assert "cannot read the column 'x' of these Parquet files together" in str(error) and str(paths[0]) in str(error) and str(paths[1]) in str(error)
+            # Decimals become other ones only with the same scale here, and no integer does.
+            assert expected is None or pa.types.is_decimal(expected.type) or pa.types.is_decimal(one) or pa.types.is_decimal(other), (one, other, expected.type)
+            continue
+        joined += 1
+        same = got.type == expected.type or {got.type, expected.type} == {pa.string(), pa.large_string()}
+        assert same and ticks(got) == ticks(expected), (one, other)
+        # A condition on the numbers of the common type, which the statistics of both files answer.
+        for value in (None if pa.types.is_boolean(got.type) or pa.types.is_binary(got.type) else ticks(got)):
+            if value is None or pa.types.is_temporal(got.type) or value == float("inf"):
+                continue
+            for operator in ("<", "=", ">="):
+                literal = f"'{value}'" if isinstance(value, (str, float)) else str(value)
+                query = f"SELECT x FROM {{}} WHERE x {operator} CAST({literal} AS {'DOUBLE' if pa.types.is_floating(got.type) else 'VARCHAR' if isinstance(value, str) else 'DECIMAL(38, 3)'})"
+                found = rows(session.sql(query.format(read(paths, union_by_name="true")))).column("x")
+                wanted = [x for x in got.to_pylist() if x is not None and {"<": x < value, "=": x == value, ">=": x >= value}[operator]]
+                assert sorted(found.to_pylist()) == sorted(wanted), (one, other, operator, value)
+    # Numbers but for UINT64 beside a type with a sign, dates beside timestamps, timestamps, times, and decimals and texts.
+    assert joined == (10 * 9 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 2 + 2
+
+
+def test_only_a_query_that_reads_the_column_fails(session, tmp_path):
+    a, b = paths = write(tmp_path, a={"fare": [1.5, 2.5], "riders": [1, 2]}, b={"fare": [3.5], "riders": [1.0]})
+    session.register("trips", paths)
+    for source in (read(paths), f"'{tmp_path}/*.parquet'", "trips"):
+        assert rows(session.sql(f"SELECT count(*) AS n, sum(fare) AS s FROM {source}")).to_pylist() == [{"n": 3, "s": 7.5}]
+        assert rows(session.sql(f"SELECT * EXCLUDE (riders) FROM {source} WHERE fare > 2")).to_pylist() == [{"fare": 2.5}, {"fare": 3.5}]
+        for query in (f"SELECT sum(riders) FROM {source}", f"SELECT * FROM {source}", f"SELECT fare FROM {source} WHERE Riders = 1"):
+            with pytest.raises(ValueError) as error:
+                session.sql(query)
+            assert f"it is int64 in '{a}' and float64 in '{b}'. The option union_by_name reads it as float64" in str(error.value)
+    assert {row["column_name"]: row["column_type"] for row in rows(session.sql("DESCRIBE trips")).to_pylist()} == {"fare": "float64", "riders": "int64 or float64 (cannot be read)"}
+    assert rows(session.scan_parquet(paths, columns=["fare"])).column("fare").to_pylist() == [1.5, 2.5, 3.5]
+    for columns in (None, ["riders"], ["fare", "riders"]):
+        with pytest.raises(ValueError, match="cannot read the column 'riders'"):
+            session.scan_parquet(paths, columns=columns)
+    assert rows(session.sql(f"SELECT sum(riders) AS s FROM {read(paths, union_by_name='true')}")).to_pylist() == [{"s": 4.0}]
+
+
+def test_no_column_can_be_read(session, tmp_path):
+    paths = write(tmp_path, a={"x": ["a"]}, b={"x": [1, 2]})
+    assert rows(session.sql(f"SELECT count(*) AS n FROM {read(paths)}")).to_pylist() == [{"n": 3}]
+    with pytest.raises(ValueError, match="utf8 in .* and int64 in .*Read these files apart and cast"):
+        session.sql(f"SELECT x FROM {read(paths, union_by_name='true')}")
+
+
+def test_missing_columns(session, tmp_path):
+    paths = write(tmp_path, a={"k": [1], "old": ["x"]}, b={"k": [2]}, c={"new": [0.5], "k": [3], "tags": [["t"]]})
+    query = f"SELECT * EXCLUDE (tags) FROM {read(paths, union_by_name='true')} ORDER BY k"
+    assert rows(session.sql(query)).to_pylist() == [{"k": 1, "old": "x", "new": None}, {"k": 2, "old": None, "new": None}, {"k": 3, "old": None, "new": 0.5}]
+    assert rows(session.scan_parquet(paths, columns=["new", "k"], union_by_name=True)).to_pylist() == [{"new": None, "k": 1}, {"new": None, "k": 2}, {"new": 0.5, "k": 3}]
+    assert rows(session.sql(f"SELECT k FROM {read(paths, union_by_name='true')} WHERE new IS NULL AND old IS NULL")).to_pylist() == [{"k": 2}]
+    # A list has no NULL for a whole file yet.
+    with pytest.raises(NotImplementedError, match="c.parquet' has it and '.*a.parquet' does not, and a NULL for a list"):
+        session.sql(f"SELECT tags FROM {read(paths, union_by_name='true')}")
+    assert rows(session.sql(f"SELECT sum(k) AS s FROM {read(paths)}")).to_pylist() == [{"s": 6}]
+    for name, has, lacks in (("old", "a", "b"), ("new", "c", "a")):
+        with pytest.raises(ValueError, match=f"{has}.parquet' has it and '.*{lacks}.parquet' does not. The option union_by_name reads it as NULL there"):
+            session.sql(f"SELECT {name} FROM {read(paths)}")
+    with pytest.raises(ValueError, match="unknown Parquet column: none"):
+        session.scan_parquet(paths, columns=["none"], union_by_name=True)
+
+
+def test_a_column_without_values_has_the_type_of_the_other_files(session, tmp_path):
+    paths = write(tmp_path, a={"x": pa.nulls(2), "y": pa.nulls(2)}, b={"x": ["text"], "y": pa.nulls(1)}, c={"x": pa.array(["large"], pa.large_string()), "y": pa.nulls(1)})
+    for order in itertools.permutations(paths):
+        result = rows(session.scan_parquet(list(order), union_by_name=True))
+        assert sorted(result.column("x").to_pylist(), key=str) == [None, None, "large", "text"] and result.column("y").to_pylist() == [None] * 4
+        assert result.schema.types == [pa.large_string(), pa.int32()]
+    with pytest.raises(ValueError, match="int32 without any value in .* and utf8 in"):
+        session.sql(f"SELECT x FROM {read(paths)}")
+
+
+def test_names_that_differ_in_letter_case(session, tmp_path):
+    paths = write(tmp_path, a={"k": [1], "airport_fee": [1.0]}, b={"Airport_Fee": [2.0], "K": [2]})
+    for options in ({}, {"union_by_name": "true"}):
+        assert rows(session.sql(f"SELECT * FROM {read(paths, **options)}")).to_pylist() == [{"k": 1, "airport_fee": 1.0}, {"k": 2, "airport_fee": 2.0}]
+    assert rows(session.scan_parquet(paths, columns=["airport_fee"])).to_pylist() == [{"airport_fee": 1.0}, {"airport_fee": 2.0}]
+    # A file can have both names. Then each is the column of its very name.
+    both = write(tmp_path, c={"x": [1]}, d={"X": [20], "x": [2]}, e={"x": [3], "X": [30]})
+    result = rows(session.scan_parquet(both, union_by_name=True))
+    assert result.schema.names == ["x", "X"] and [column.to_pylist() for column in result.columns] == [[1, 2, 3], [None, 20, 30]]
+
+
+@pytest.mark.parametrize("form", ["dictionary", "plain", "delta"])
+def test_a_number_never_changes(session, tmp_path, form):
+    """2^53 + 1 is no DOUBLE. DuckDB and ClickHouse return 2^53."""
+    for number, value in enumerate((EDGE + 1, -EDGE - 1, 2**63 - 1)):
+        a, b = tmp_path / f"a{number}.parquet", tmp_path / f"b{number}.parquet"
+        pq.write_table(pa.table({"g": [1, 1, 2, 2], "x": [5, 6, value, None]}), a, row_group_size=2, **FORMS[form])
+        pq.write_table(pa.table({"g": [3], "x": [0.5]}), b)
+        source = read([a, b], union_by_name="true")
+        for query in ("SELECT x", "SELECT min(x)", "SELECT max(x)", "SELECT count(DISTINCT x)", f"SELECT x FROM {source} WHERE x = {value}"):
+            with pytest.raises(ValueError, match="has an integer in file .*a.*that float64, its type in other files, does not hold exactly"):
+                rows(session.sql(query if "FROM" in query else f"{query} FROM {source}"))
+        # The row groups that a query does not read do not matter.
+        assert rows(session.sql(f"SELECT x FROM {source} WHERE g <> 2")).column("x").to_pylist() == [5.0, 6.0, 0.5]
+        assert rows(session.sql(f"SELECT count(*) AS n, count(x) AS c FROM {source}")).to_pylist() == [{"n": 5, "c": 4}]
+
+
+def test_a_time_that_does_not_fit(session, tmp_path):
+    paths = write(tmp_path, a={"x": pa.array([dt.datetime(1, 1, 1)], pa.timestamp("us"))}, b={"x": pa.array([1], pa.timestamp("ns"))})
+    with pytest.raises(ValueError, match=r"a time outside of the range of its type timestamp\(ns\), in file .*a.parquet"):
+        rows(session.scan_parquet(paths, union_by_name=True))
+
+
+def test_conditions_skip_row_groups_and_files(session, tmp_path):
+    a, b, c = (tmp_path / f"{name}.parquet" for name in "abc")
+    pq.write_table(pa.table({"x": pa.array(range(100), pa.int32()), "y": range(100)}), a, row_group_size=25)
+    pq.write_table(pa.table({"x": [value + 0.5 for value in range(100, 200)], "y": range(100, 200)}), b, row_group_size=25)
+    pq.write_table(pa.table({"y": range(200, 300)}), c, row_group_size=25)
+    source = read([a, b, c], union_by_name="true")
+    # The file without the column has no row for a condition on it. NaN is greater than every number, and the second file does not
+    # say that it has none. Integers are never NaN.
+    for condition, groups, count in (("x BETWEEN 30 AND 40", 1, 11), ("x > 190", 4, 10), ("x < 30", 2, 30), ("x IS NULL", 4, 100), ("y = 260", 1, 1), ("x > 90 AND y < 110", 2, 19)):
+        result = session.sql(f"SELECT x, y FROM {source} WHERE {condition}").collect(profile=True)
+        scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+        assert (pa.table(result).num_rows, scan["row_groups_total"] - scan["row_groups_pruned"]) == (count, groups), condition
+
+
+def test_nested_columns(session, tmp_path):
+    one, other = pa.list_(pa.field("element", pa.string())), pa.large_list(pa.field("item", pa.large_string()))
+    paths = write(tmp_path, a={"k": [1], "l": pa.array([["a", None]], one), "s": [{"a": 1}]}, b={"k": [2.5], "l": pa.array([["b"]], other), "s": [{"a": 1.5}]})
+    result = rows(session.sql(f"SELECT * EXCLUDE (s) FROM {read(paths, union_by_name='true')}"))
+    assert result.to_pylist() == [{"k": 1.0, "l": ["a", None]}, {"k": 2.5, "l": ["b"]}]
+    with pytest.raises(ValueError, match="cannot read the column 's'.*struct<a: int64>.*struct<a: float64>.*Read these files apart"):
+        session.sql(f"SELECT s FROM {read(paths, union_by_name='true')}")
+
+
+def test_columns_that_no_query_could_read_before(session, tmp_path):
+    """A type that Quixote does not have is named, together with its file."""
+    paths = write(tmp_path, a={"k": [1], "x": [1]}, b={"k": [2.0], "x": pa.array([1], pa.decimal256(50, 0))})
+    assert rows(session.sql(f"SELECT sum(k) AS s FROM {read(paths, union_by_name='true')}")).to_pylist() == [{"s": 3.0}]
+    with pytest.raises(NotImplementedError, match="cannot read the Parquet column 'x'.*b.parquet"):
+        session.sql(f"SELECT x FROM {read(paths, union_by_name='true')}")
+
+
+def test_options(session, tmp_path):
+    paths = write(tmp_path, a={"x": [1]}, b={"x": [2]})
+    # Files without a difference are the same with the option, and it can stand beside the other one.
+    for option in ("union_by_name => true", "union_by_name = true, binary_as_string => false", "UNION_BY_NAME := false"):
+        assert rows(session.sql(f"SELECT x FROM read_parquet('{tmp_path}/*.parquet', {option})")).column("x").to_pylist() == [1, 2]
+    assert rows(session.scan_parquet(paths[0], union_by_name=True)).column("x").to_pylist() == [1]
+    for option, text in (("union_by_name => 1", "union_by_name is TRUE or FALSE"), ("union_by_name => true, union_by_name => true", "'union_by_name' twice"), ("by_name => true", "only: binary_as_string, union_by_name")):
+        with pytest.raises(ValueError, match=text):
+            session.sql(f"SELECT x FROM read_parquet('{paths[0]}', {option})")
+
+
+def test_a_view_keeps_the_option(session, tmp_path):
+    write(tmp_path, a={"x": [1]}, b={"x": [2.5], "y": ["new"]})
+    session.execute(f"CREATE OR REPLACE VIEW v AS SELECT * FROM read_parquet('{tmp_path}/*.parquet', union_by_name => true)")
+    assert rows(session.sql("SELECT * FROM v ORDER BY x")).to_pylist() == [{"x": 1.0, "y": None}, {"x": 2.5, "y": "new"}]
+    session.execute("CREATE OR REPLACE TABLE copy AS SELECT * FROM v")
+    assert rows(session.sql("SELECT sum(x) AS s, count(y) AS n FROM copy")).to_pylist() == [{"s": 3.5, "n": 1}]

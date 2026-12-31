@@ -125,7 +125,7 @@ def test_a_file_that_is_not_parquet_is_named(session, folder, damage, text):
 
 def test_a_file_with_another_type_is_named(session, folder):
     pq.write_table(pa.table({"a": ["text"]}), folder / "other.parquet")
-    with pytest.raises(ValueError, match="incompatible Parquet type for column a") as error:
+    with pytest.raises(ValueError, match="cannot read the column 'a' of these Parquet files together: it is int64 in .* and utf8 in ") as error:
         session.scan_parquet([folder / "ok.parquet", folder / "other.parquet"])
     assert str(folder / "other.parquet") in str(error.value)
 

@@ -190,6 +190,7 @@ struct UnreadColumn {
   size_t place;           // Among all columns of the file.
   std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
+  ErrorCode code = ErrorCode::NotImplemented;
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;

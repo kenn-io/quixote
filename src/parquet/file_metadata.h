@@ -27,6 +27,11 @@ struct ValueEncoding {
   uint32_t fixed = 0;
   bool uuid = false;  // The column has the texts of these UUIDs.
   bool unmarked = false;  // The file has bytes and does not say what they are.
+  bool only_nulls = false;  // The file says that the column has no values.
+  // More about `stored` numbers: whether they are integers and those of the column DOUBLE, whether they are UINT32 or UINT64,
+  // and how many ticks of the column one of them is, if they are days or the ticks of a coarser unit.
+  bool integers = false, no_sign = false;
+  int64_t factor = 1;
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
@@ -35,9 +40,10 @@ constexpr uint32_t kUuidBytes = 16;
 void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
-// Turns INT32 into INT64, FLOAT into DOUBLE, FLOAT16 into either of FLOAT and DOUBLE, or INT96 into a timestamp, for a
-// column of type `to_type`. `stored` is the width of the numbers in the file. False if a timestamp does not fit.
-bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to);
+// Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
+// not fit, or if a DOUBLE is not exactly the integer.
+bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
@@ -198,7 +204,8 @@ class FooterReader {
 };
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
-// With the columns of a `table`, every file must have those instead or a value for them.
+// With the columns of a `table`, every file must have those instead or a value for them. Names in other files than the first one can
+// differ in upper and lower case, and with `fold_names` also those in the first.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
@@ -208,7 +215,7 @@ struct TableFile {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false);
+                                        bool binary_as_string = false, bool fold_names = false);
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.

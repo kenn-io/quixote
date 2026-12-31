@@ -104,9 +104,9 @@ def test_another_column_is_an_error_that_names_the_file(session, tmp_path, one, 
     for path, column in zip(paths, (one, other)):
         pq.write_table(pa.table({"x": column}), path)
     for files in (paths, paths[::-1]):
-        with pytest.raises(ValueError, match="incompatible Parquet type for column x") as error:
+        with pytest.raises(ValueError, match="cannot read the column 'x' of these Parquet files together") as error:
             session.scan_parquet(files)
-        assert files[1].name in str(error.value)
+        assert all(str(file) in str(error.value) for file in files)
 
 
 # The table has the type of its first rows.
