@@ -374,7 +374,7 @@ class TableChecker {
         continue;
       }
       if (line.kind == Line::Kind::Let) {
-        if (const auto row = Row(*line.value)) {
+        if (const auto row = IsOnlyRow(*line.value) ? ByKey(*line.value, places_.at(line.value->text), {}) : Row(*line.value)) {
           Define(line);
           rows_[line.name] = *row;
           continue;
@@ -899,10 +899,13 @@ class TableChecker {
       Refuse(place, "'" + name + "' has many values in a group", "write for example `max(" + name + ")`, or put it behind `by`");
     if (source_.name.empty()) Refuse(place, "there is no '" + name + "' above", "a value for the whole program can only name others above it");
     const bool null = name == "null" || name == "NULL" || name == "None";
-    if (source_.kind == TableCore::Kind::Rows && !null)
-      if (const auto& before = above_[source_.source]; DefinedIn(before, name))
+    if (source_.kind == TableCore::Kind::Rows && !null) {
+      const auto& before = above_[source_.source];
+      if (DefinedIn(before, name))
         Refuse(place, "there is no '" + name + "' here", before.name == source_.name ? "'" + before.name + "' has it only if `keep only` keeps all columns that it needs"
                                                                                      : "'" + before.name + "' defines it, and '" + source_.name + "' hands on only what it has all columns for, with a line `keep all`");
+      if (before.Find(name)) Refuse(place, "there is no '" + name + "' here", "'" + before.name + "' has it: " + (before.name == source_.name ? "leave it in the `keep only`" : "a line `keep " + name + "` in '" + source_.name + "' hands it on"));
+    }
     Refuse(place, "there is no '" + name + "' here", null ? "write `missing`" : source_.name + " has " + ListOf(source_));
   }
 
@@ -922,7 +925,14 @@ class TableChecker {
         if (!Grouped() || scope_ != Scope::Line) return OfSource(*source_.Find(name));
         NotHere(name, place);
       case Sight::Is::Value: return OfProgram(name, place);
-      case Sight::Is::Table: NotHere(name, place);
+      case Sight::Is::Table: {
+        if (chosen_ && chosen_->Have(name)) NotHere(name, place);
+        const auto& table = above_[places_.at(name)];
+        const auto column = table.columns.back().name;
+        if (name == source_.name && sight_.KnowsItsTable()) Refuse(place, "'" + name + "' is the table itself, and one value is needed", "write one of its columns, such as `" + column + "`");
+        if (table.at_most_one) Refuse(place, "'" + name + "' is a row, and one value is needed", "write one of its columns, such as `" + name + "." + column + "`");
+        ManyRows(Node{.kind = Node::Kind::Table, .place = place, .text = name}, "last");
+      }
       case Sight::Is::Source: case Sight::Is::Nothing: break;
     }
     if (constants_.contains(name))
@@ -1027,6 +1037,10 @@ class TableChecker {
     return names.at(node.text);
   }
 
+  // Whether this is the name of a table with one row, by itself.
+  bool IsOnlyRow(const Node& node) const {
+    return node.kind == Node::Kind::Name && node.place.use == table_.use && !IsOwn(node.text) && sight_.Of(node.text, node.place, source_, false, constants_, places_) == Sight::Is::Table && above_[places_.at(node.text)].at_most_one;
+  }
   // The step of the lookup, if `node` is one row of another table or a name for one.
   std::optional<std::size_t> Row(const Node& node) {
     if (node.kind == Node::Kind::Name) {
@@ -1087,7 +1101,9 @@ class TableChecker {
     if (rows.parts.size() == other.series.size()) return;
     std::string all;
     for (const auto s : other.series) all += (all.empty() ? "" : ", ") + other.columns[s].name;
-    Refuse(rows.place, "the series of '" + other.name + "' are " + all + ", and here are " + std::to_string(rows.parts.size()) + " values");
+    const bool more = rows.parts.size() > other.series.size();
+    Refuse(rows.place, "the series of '" + other.name + "' are " + all + ", and here are " + std::to_string(rows.parts.size()) + " values",
+           more ? "for another column give the rows a name, as in `" + other.name + " of " + (other.series.size() > 1 ? "(" + all + ")" : all) + " as o … where o." + other.columns.back().name + " == " + other.columns.back().name + "`" : "write one for each of them");
   }
 
   // The step of many rows of another table, if `node` is that or a name for it.
@@ -1308,6 +1324,37 @@ class TableChecker {
     out += ')';
   }
 
+  // Whether this stands in the text of a function, a definition or a table that is written out with the number `use`, and is not given to it.
+  bool StandsIn(std::uint32_t use, const Node& node) const {
+    auto at = node.place.use;
+    while (at && at != use) at = uses_[at].place.use;
+    return at == use;
+  }
+  // Refuses a comparison of a value of a row with itself. It has one answer for all rows, and whoever wrote it meant two rows.
+  void NeedTwoValues(const Node& node, const Value& left, const Value& right) const {
+    constexpr std::size_t kMostNodes = 100;  // As in LookUp().
+    if (left.nodes != right.nodes || left.nodes > kMostNodes) return;
+    // Two arguments of a function can well be the same.
+    if (!std::ranges::all_of(node.parts, [&](const auto& part) { return StandsIn(node.place.use, *part); })) return;
+    bool found = false;
+    const auto reads = [&](const auto& self, const Value& value) -> bool {
+      detail::CheckStack();
+      found = found || value.op == Op::Found;
+      return value.op == Op::Source || value.op == Op::Key || value.op == Op::Own || value.op == Op::Found || std::ranges::any_of(value.parts, [&](const auto& part) { return self(self, *part); });
+    };
+    if (!reads(reads, left)) return;
+    std::string one, other;
+    Describe(left, one), Describe(right, other);
+    if (one != other) return;
+    const auto& side = *node.parts[0];
+    const auto name = side.kind == Node::Kind::Name || side.kind == Node::Kind::Column ? side.text : "size";
+    const auto example = "`near." + name + (node.kind == Node::Kind::Same ? " same as " : " " + node.text + " ") + name + "`";
+    std::string hint = "so this is the same for all rows";
+    if (found) hint = "a name by itself is that of the current row, as in " + example;
+    else if (in_window_) hint = "both are of the same row in the window" + (source_.series.empty() || !source_.time ? "" : ". To compare that row with the current one, write `let near = " + Example(source_, nullptr, true) + "` above, and " + example);
+    Refuse(node.place, "both sides are the same value", hint);
+  }
+
   // The values that have to be the same as the columns `to` of the other table.
   void LookupKeys(Lookup& out, const Node& rows, const std::vector<std::size_t>& to) {
     const auto& other = above_[out.table];
@@ -1415,10 +1462,14 @@ class TableChecker {
       case Node::Kind::Compare: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         static const std::map<std::string, Op, std::less<>> signs{
             {"==", Op::Equal}, {"!=", Op::NotEqual}, {"<", Op::Less}, {"<=", Op::LessEqual}, {">", Op::Greater}, {">=", Op::GreaterEqual}};
-        return Compare(signs.at(node.text), Bind(*node.parts[0]), Bind(*node.parts[1]), node.place);
+        auto left = Bind(*node.parts[0]), right = Bind(*node.parts[1]);
+        NeedTwoValues(node, *left, *right);
+        return Compare(signs.at(node.text), std::move(left), std::move(right), node.place);
       }();
       case Node::Kind::Same: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
-        auto sides = Comparable({Bind(*node.parts[0]), Bind(*node.parts[1])}, node.place);
+        auto left = Bind(*node.parts[0]), right = Bind(*node.parts[1]);
+        NeedTwoValues(node, *left, *right);
+        auto sides = Comparable({std::move(left), std::move(right)}, node.place);
         return Make({.op = Op::Same, .type = {Kind::Bool, false}, .parts = std::move(sides)});
       }();
       case Node::Kind::Like: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
@@ -1791,7 +1842,10 @@ class TableChecker {
     const bool some = !window.full && !node.condition && window.kind != Rows::NextRows && window.kind != Rows::NextTime && (node.along || out_.kind != TableCore::Kind::OneGroup);
     // Each row in turn is the current one. What the program has asked about this row says nothing about the others.
     const Inside others(*this, node.along ? Scope::Line : Scope::Member);
-    return Aggregated(node, op, window, 0, some, true);
+    const auto outer = std::exchange(in_window_, node.along != nullptr);
+    auto value = Aggregated(node, op, window, 0, some, true);
+    in_window_ = outer;
+    return value;
   }
 
   // Whether an aggregate takes two arguments. A median is a quantile that has its share by itself.
@@ -1918,6 +1972,7 @@ class TableChecker {
   std::map<const Node*, std::size_t> written_;           // The steps of those without a name.
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
+  bool in_window_ = false;                               // Whether one goes along rows of this table.
   std::optional<Alias> alias_;                          // The row that a condition is about.
   std::optional<std::pair<std::size_t, std::size_t>> held_;  // In a mean over time: the step of its rows, and that of the same rows with the valid one.
   const ChosenRows* chosen_ = nullptr;                  // The rows of the function or the condition around, and

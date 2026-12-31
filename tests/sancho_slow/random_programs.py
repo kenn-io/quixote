@@ -1072,6 +1072,38 @@ def cores(sqltest, path):
     return [test.get("core") for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
 
 
+ITSELF = re.compile(r"line (\d+), column (\d+): " + random_names.WITH_ITSELF)
+RIGHT_SIDE = re.compile(r"(?P<sign>same as|[<>=!]=?) (?P<side>-?[\w.]+|(?=\())")
+
+
+def with_two_values(sqltest, path, programs, head):
+    """The same programs, but none compares a value with itself, which is refused. `x == x` stands in many of them, since it is true unless `x` is missing. There
+    the right side becomes another way to write the same."""
+    programs = list(programs)
+    for _ in range(12):
+        path.write_text(as_tests(head, programs), encoding="utf-8")
+        listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+        wrong = False
+        for at, test in enumerate(test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test):
+            if found := ITSELF.search(test.get("refused", "")):
+                lines = programs[at].split("\n")
+                line, begin = lines[int(found[1]) - 1], int(found[2]) - 1
+                side = RIGHT_SIDE.match(line, begin)
+                end = side.end()
+                while line[end:end + 1] and line[end] in "([":  # The rest of a call, or all that stands in brackets.
+                    depth, end = 1, end + 1
+                    while depth:
+                        depth += (line[end] in "([") - (line[end] in ")]")
+                        end += 1
+                    end = re.compile(r"[\w.]*").match(line, end).end()
+                value = line[side.start("side"):end]
+                lines[int(found[1]) - 1] = f"{line[:side.start('side')]}({value} if true else {value}){line[end:]}"
+                programs[at], wrong = "\n".join(lines), True
+        if not wrong:
+            break
+    return programs
+
+
 def the_same(sqltest, path, pairs, head):
     """The programs that mean something else than the same without functions and definitions, with what the checker says of both."""
     path.write_text(as_tests(head, [program for pair in pairs for program in pair]), encoding="utf-8")
@@ -1080,6 +1112,8 @@ def the_same(sqltest, path, pairs, head):
     for (program, _), a, b in zip(pairs, tests[::2], tests[1::2], strict=True):
         # A definition is checked where it stands. So it does not know what the table around its use has asked, and it can have an `otherwise` that is of no use there.
         settled = "can be missing, and then neither side is right" in a.get("refused", "") or "this is never missing, so `otherwise`" in b.get("refused", "")
+        # A function can get the same value twice. Whoever writes its body out compares that value with itself.
+        settled = settled or any(random_names.WITH_ITSELF in one.get("refused", "") for one in (a, b))
         if a.get("core") != b.get("core") and not settled:
             found[program] = f"another program than without functions and definitions:\n  {a.get('refused', a.get('core'))}\n  {b.get('refused', b.get('core'))}"
     return found
@@ -1193,6 +1227,7 @@ def write_file(sqltest, path, seed, count, counts):
         else:
             make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
             programs = [make(random, inputs, lines) for _ in range(many)]
+        programs = with_two_values(sqltest, path, programs, file.parts)
     if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
         report(faults(sqltest, path, programs, file.parts))
         programs = [program for program in programs if program not in wrong]

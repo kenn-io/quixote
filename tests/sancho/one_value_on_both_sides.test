@@ -1,0 +1,363 @@
+# A comparison of a value with itself says the same for every row. Whoever wrote it meant two rows, so it is refused.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1::BIGINT, 'a', TIMESTAMPTZ '2026-01-05 14:30:00+00', 5::BIGINT, 'N'), (2, 'a', TIMESTAMPTZ '2026-01-05 14:30:01+00', 9, 'Q'), (3, 'a', TIMESTAMPTZ '2026-01-05 14:30:02+00', 7, 'N')) AS t(id, sym, ts, size, venue)
+
+# In a window there is no name for the current row.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  larger = count(last 30 s of size where size > size)
+----
+line 9, column 47: both sides are the same value
+    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym through ts` above, and `near.size > size`
+
+# As the message says.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let near = trades of sym from ts - 30 s through ts
+  larger = count(near where near.size > size)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   larger int64
+1         a         2026-01-05 14:30:00+00  0
+2         a         2026-01-05 14:30:01+00  0
+3         a         2026-01-05 14:30:02+00  1
+
+# Of the rows of another table, in a function and in a lookup.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let near = trades of sym through ts
+  larger = count(near where near.size > near.size)
+----
+line 10, column 39: both sides are the same value
+    a name by itself is that of the current row, as in `near.size > size`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  others = count(trades as o where o.venue != o.venue)
+----
+line 9, column 44: both sides are the same value
+    a name by itself is that of the current row, as in `near.venue != venue`
+
+# Written in two ways, or calculated.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades where trades.size == size
+  y = 1
+----
+line 8, column 47: both sides are the same value
+    so this is the same for all rows
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = 1 if size + 1 <= size + 1 else 2
+----
+line 9, column 21: both sides are the same value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = venue same as venue
+----
+line 9, column 13: both sides are the same value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+  define twice = 2 * size
+
+table r: each row of trades
+  y = 1 if twice > twice else 2
+----
+line 10, column 18: both sides are the same value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = 1 if mean(last 2 rows of size) > mean(last 2 rows of size) else 2
+----
+line 9, column 38: both sides are the same value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+  define twice  = 2 * size
+  define larger = twice > twice
+
+table r: each row of trades
+  y = larger
+----
+line 8, column 25: both sides are the same value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table p(T): each row of T
+  y = 1 if T.size > size else 2
+
+table r = p(trades)
+----
+line 9, column 19: both sides are the same value
+    in `p`, used in line 11, column 11
+    so this is the same for all rows
+
+# What a function or a table with parameters gets can be the same value twice. Whoever wrote the comparison did not know that.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+function larger(a, b) = a if a > b else b
+
+table p(T, a, b): each row of T
+  x = larger(a, a)
+  y = 1 if a >= b else 2
+  z = larger(size, 6)
+
+table r = p(trades, size, size)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   x int64  y int64  z int64
+1         a         2026-01-05 14:30:00+00  5        1        6
+2         a         2026-01-05 14:30:01+00  9        1        9
+3         a         2026-01-05 14:30:02+00  7        1        7
+
+# A table with one row, by itself, is that row. A `let` gives it another name.
+program
+input trades
+  key id : int
+  sym : text
+  ts : instant
+  size : int
+  venue : text
+
+table all_: one group of trades
+  size = sum(size)
+
+table large: one group of trades
+  size = max(size)
+  n    = count()
+  having size > 100
+
+table r: each row of trades
+  let whole = all_
+  let one = large
+  share = size / whole.size
+  most  = one.size otherwise 0
+  keep only id, share, most
+----
+id int64  share float64?       most int64
+1         0.23809523809523808  0
+2         0.42857142857142855  0
+3         0.3333333333333333   0
+
+# A column comes before a table that has its name.
+program
+input trades
+  key id : int
+  size : int
+
+table size: one group of trades
+  id = sum(id)
+
+table r: each row of trades
+  let own = size
+  y = own + size.id
+----
+id int64  y int64
+1         11
+2         15
+3         13
+
+# Any other table is no row, and no table is a value.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let whole = trades
+----
+line 9, column 15: 'trades' is the table itself, and one value is needed
+    write one of its columns, such as `venue`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+
+table r: each row of trades
+  let quote = quotes
+----
+line 14, column 15: 'quotes' is a table with many rows
+    write for example `last(quotes of sym through ts).bid`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table all_: one group of trades
+  size = sum(size)
+
+table r: each row of trades
+  share = size / all_
+----
+line 12, column 18: 'all_' is a row, and one value is needed
+    write one of its columns, such as `all_.size`
+
+# What to write in the place of what other languages have.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = size
+  sort by y descending
+----
+line 10, column 13: unexpected 'descending'
+    write `sort by size down`, or without `down` for upward
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let near = trades of sym, venue through ts
+  n = count(near)
+----
+line 9, column 27: unexpected ','
+    several series stand in brackets, as in `quotes of (sym, venue) through ts`. A column that is none stands behind `where`, as in `quotes of sym as q through ts where q.venue == venue`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let near = trades of (sym, venue) through ts
+  n = count(near)
+----
+line 9, column 14: the series of 'trades' are sym, and here are 2 values
+    for another column give the rows a name, as in `trades of sym as o … where o.venue == venue`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = 1.5 * float(size) * (1.5 if size > 5 else 2.5)
+----
+line 9, column 25: a decimal and a float have no exact result together
+    write `float(x)` for the decimal. A number in the program is a float with an `e`, as in `1.0e0`
+
+# A table without a time hands on its key, and other columns only if it says so.
+program error Invalid
+input orders
+  key id : int
+  sym : text
+  size : int
+
+table costs: each row of orders
+  cost = 2 * size
+
+table r: each group of costs by sym
+  n = count()
+----
+line 9, column 33: there is no 'sym' here
+    'orders' has it: a line `keep sym` in 'costs' hands it on

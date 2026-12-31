@@ -444,7 +444,7 @@ class Parser {
     else if (word == "over") hint = "write `sum(size within sym)` or `sum(history of size)`";
     else if (word == ">" && at_ && tokens_[at_ - 1].text == "<") hint = "unequal is `!=`";
     else if (word == "otherwise") hint = "write brackets around the values that it is for, as in `through (a otherwise b)`";
-    else if (word == "desc" || word == "asc") hint = "write `sort by size down`, or without `down` for upward";
+    else if (word == "desc" || word == "asc" || word == "descending" || word == "ascending" || word == "DESC" || word == "ASC") hint = "write `sort by size down`, or without `down` for upward";
     Refuse(place(), message, hint);
   }
   void End() const {
@@ -454,6 +454,7 @@ class Parser {
                                  : tokens_[at_ - 1].text == ")" ? "a condition for a function stands inside of its brackets, as in `max(price where size > 1)`"
                                                                 : "write `price if size > 1 else missing` for this value alone, or `where size > 1` as a line of its own for the whole row");
     }
+    if (Sees(",") && at_ == rows_end_) Fail("unexpected ','", "several series stand in brackets, as in `quotes of (sym, venue) through ts`. A column that is none stands behind `where`, as in `quotes of sym as q through ts where q.venue == venue`");
     if (token().kind != Token::Kind::End) Fail("unexpected " + Found());
   }
 

@@ -41,6 +41,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `this condition can be missing, and then neither side is right` | An `if` condition cannot be missing. Ask `x is present` first, or write `(condition) otherwise false`. |
 | `` `otherwise` can be read in two ways here `` | Add parentheses around the part you mean; the second line shows both readings. |
 | `this is never missing, so `otherwise` has nothing to do` | Remove `otherwise`. |
+| `both sides are the same value` | `size > size` says the same for every row. In a window both are of the row in the window, so look back with rows that have a name: `let near = trades of sym through ts`, and `count(near where near.size > size)`. |
 | `comparisons cannot be chained` | Write `x from a before b` instead of `a <= x < b`. |
 | `'=' defines a name` | Compare with `==`. |
 | `nothing equals missing` | Ask `x is missing` or use `same as`. |
@@ -89,7 +90,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `'customers' has no key` | Mark the column with `key` in the `input` declaration. |
 | `'customers' has several rows with this key` | Remove duplicate keys in the data, or use `last(…)` if there is a `time`. |
 | `'quotes.sym' is text, and this is float` | Behind `of`, pass a value matching the series column type. |
-| `the series of 'quotes' are sym, and here are 2 values` | Pass one value per series column, in order. |
+| `the series of 'quotes' are sym, and here are 2 values` | Pass one value per series column, in order. For a column that is no series write `quotes of sym as q through ts where q.venue == venue`. |
 
 ## Functions, definitions, and parameters
 
