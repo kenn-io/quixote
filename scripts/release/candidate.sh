@@ -108,10 +108,10 @@ for libraries in all none pyarrow pandas polars adbc; do
 done
 # As a distribution installs Python packages and builds C++ programs.
 check pip-almalinux-8 distribution almalinux:8 /inside/pip.sh python3.12
-check pip-ubuntu-24.04 distribution ubuntu:24.04 /inside/pip.sh python3
-check pip-debian distribution debian:trixie-slim /inside/pip.sh python3
-check sdk-ubuntu-24.04 distribution ubuntu:24.04 /inside/sdk.sh
-check sdk-debian distribution debian:trixie-slim /inside/sdk.sh
+check pip-ubuntu-24.04 distribution ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 /inside/pip.sh python3
+check pip-debian distribution debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 /inside/pip.sh python3
+check sdk-ubuntu-24.04 distribution ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 /inside/sdk.sh
+check sdk-debian distribution debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 /inside/sdk.sh
 check sdk-arch distribution archlinux:latest /inside/sdk.sh
 check driver-by-dbc container almalinux:8 /inside/dbc.sh
 # There may be no ARM machine here. The job of the packages has tested them on one. The emulator tries the oldest and the newest Python.
