@@ -272,13 +272,19 @@ void Turn(uint64_t seed, const std::shared_ptr<Runtime>& runtime) {
     }
     auto want = input.rows;
     try {
-      const auto way = random.Below(5);
+      const auto way = random.Below(6);
       if (end == End::Limit) {
         (void)query->GroupBy({Col("k")}, {CountRows().Alias("n")}).Limit(2).Collect();
       } else if (way == 0) {
         const auto result = query->Select({Col("k").CountDistinct().Alias("d"), CountRows().Alias("n")}).Collect();
         want.erase(Text());
         if (!input.damaged) CHECK(Number(result.batches()[0], 0) == std::ssize(want) && Number(result.batches()[0], 1) == input.all);
+      } else if (way == 5 && end != End::Cancel) {
+        // No column at all.
+        const bool passes = random.OneIn(2);
+        const auto result = query->Filter(Lit(passes)).Select({CountRows().Alias("n")}).Collect();
+        CHECK(Number(result.batches()[0], 0) == (passes ? input.all : 0));
+        input.damaged = false;  // Nobody has looked.
       } else {
         auto rows = *query;
         // Conditions that need only the numbers, and one that needs the texts.

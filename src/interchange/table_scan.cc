@@ -136,7 +136,7 @@ struct KeyColumn {
 struct Wanted {
   size_t column;
   const KeyColumn* key = nullptr;
-  bool operator==(const Wanted&) const = default;
+  bool Is(const Wanted& other) const { return column == other.column && key == other.key; }
 };
 
 // Columns that are read together.
@@ -273,7 +273,7 @@ class State final : public ScanState {
   }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
-    if (selection.empty() && later_columns_->size && c.later.empty()) {
+    if (selection.empty() && ReadsLater() && c.later.empty()) {
       c.output.assign(outputs_.size(), Column{});
       return {c.output, true};
     }
@@ -367,15 +367,18 @@ class State final : public ScanState {
       return out;
     };
     std::vector<Wanted> first, later;
-    const auto add = [](std::vector<Wanted>& set, const Wanted& column) {
-      const auto at = std::ranges::find(set, column) - set.begin();
+    const auto find = [](const std::vector<Wanted>& set, const Wanted& column) {
+      return std::ranges::find_if(set, [&](const Wanted& other) { return other.Is(column); });
+    };
+    const auto add = [&](std::vector<Wanted>& set, const Wanted& column) {
+      const auto at = find(set, column) - set.cbegin();
       if (at == std::ssize(set)) set.push_back(column);
       return static_cast<size_t>(at);
     };
     for (const auto column : wanted_filters_) filters_.push_back(add(first, wanted(column, coded_filters_)));
     for (const auto column : wanted_outputs_) {
       const auto output = wanted(column, coded_text_);
-      const bool early = !filtering_ || std::ranges::find(first, output) != first.end();
+      const bool early = !filtering_ || find(first, output) != first.cend();
       outputs_.push_back({early, add(early ? first : later, output)});
     }
     first_columns_.emplace(*batches_, columns_, first);
@@ -401,8 +404,10 @@ class State final : public ScanState {
     out.offset += row;
     return out;
   }
+  // Without any column the table is not opened.
+  bool ReadsLater() const { return later_columns_ && later_columns_->size; }
   void Outputs(Context& c) {
-    if (later_columns_->size && c.later.empty()) Read(*later_columns_, c.current, c.later);
+    if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
     c.output.clear();
     for (const auto& output : outputs_) c.output.push_back(At(output.early ? c.first : c.later, output.at, c.row));
   }

@@ -35,6 +35,25 @@ def test_joins_get_the_order_of_registered_tables(make):
             assert pa.table(each.collect()).to_pylist() == [{"n": 30_000}]
 
 
+@pytest.mark.parametrize("make", [lambda table: table, polars.from_arrow], ids=["pyarrow", "polars"])
+@pytest.mark.parametrize(
+    ("condition", "rows"),
+    [("true", 3), ("false", 0), ("NULL", 0), ("1 = 2", 0), ("(SELECT count(*) > 2 FROM t)", 3), ("(SELECT max(v) > 9 FROM t)", 0)],
+)
+def test_conditions_that_need_no_column(make, condition, rows):
+    table = make(pa.table({"k": pa.array(["a", "b", "a"]).dictionary_encode(), "v": [1, 2, 3]}))
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+
+        def answer(query):
+            return session.sql(query, tables={"t": table}).to_arrow().to_pylist()
+
+        assert answer(f"SELECT count(*) AS n FROM t WHERE {condition}") == [{"n": rows}]
+        assert answer(f"SELECT 7 AS x FROM t WHERE {condition}") == [{"x": 7}] * rows
+        assert answer(f"SELECT k, count(*) AS n FROM t WHERE {condition} GROUP BY k ORDER BY k") == ([{"k": "a", "n": 2}, {"k": "b", "n": 1}] if rows else [])
+        assert answer(f"SELECT k, 7 AS x FROM t WHERE {condition} LIMIT 0") == []
+        assert answer(f"SELECT count(*) AS n FROM t WHERE {condition} LIMIT 0") == []
+
+
 @pytest.mark.parametrize("condition", ["x.k < 90", "x.k < 60", "x.k < 10", "x.k <> 5"])
 def test_a_condition_on_groups_is_tested_where_it_is_for_registered_tables(condition):
     # A copy of it for each row pays only if it drops many of them.
