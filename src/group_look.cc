@@ -14,6 +14,7 @@
 #include "query.h"
 #include "round_gate.h"
 #include "scan.h"
+#include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
 #include "stack_guard.h"
@@ -232,18 +233,26 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
 }
 
 namespace {
-// How many bytes the texts take, in all rows that the statistics leave, that the keys read. That is `certain` if each key is a column of
-// which the metadata say it. An expression can make longer texts, also of numbers.
+// Whether a key is a stored text, a field of a struct or a part of one of these. Any other expression can make long texts, also of
+// numbers, and in places where the look has not been.
+bool IsStored(const BoundExpr& key) {
+  const auto* text = &key;
+  while (TakesPart(text->op) || text->op == Op::StructField) text = text->left.get();
+  return text->op == Op::Column;
+}
+
+// How many bytes the texts of the keys take at most in all rows that the statistics leave. That is `certain` if the metadata say it. Nothing
+// if nobody can know.
 struct KeyTexts { double bytes = 0; bool certain = true; };
-KeyTexts KeyTextBytes(const GroupLook& look) {
+std::optional<KeyTexts> KeyTextBytes(const GroupLook& look) {
   const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
   KeyTexts out;
   std::vector<Expr> texts;
   for (const auto& key : look.keys) {
     const auto alone = BindSelect(plan, {key});
     if (!alone.values.front()->type.has_byte_offsets()) continue;
+    if (alone.upstream || !IsStored(*alone.values.front())) return {};
     texts.push_back(key);
-    out.certain &= !alone.upstream && alone.values.front()->op == Op::Column;
   }
   if (texts.empty()) return out;
   const auto* bottom = &plan;
@@ -406,8 +415,9 @@ class Looks {
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
       const auto rows = static_cast<double>(at.look->all_rows), seen = rows * guess.key_bytes;
       const auto texts = KeyTextBytes(*at.look);
+      if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
-      const auto bytes = uses * (kTables + 1.25 * std::max(texts.certain ? seen : 2 * seen, texts.bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
+      const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }

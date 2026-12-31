@@ -87,7 +87,10 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
     };
     for (const std::string table : {"rows", "small", "memory"}) {
       if (disk.empty() && table == "small") continue;
-      for (const std::string many : {"each", "three", "word", "mostly", "price", "number", "third", "even, three", "many, block, a", "upper(three)", "r // 2"}) takes(2, table, many);
+      for (const std::string many : {"each", "three", "word", "mostly", "price", "number", "third", "even, three", "many, block, a", "substr(three, 1, 30)", "r // 2"}) takes(2, table, many);
+      // Without a directory nobody knows how long the texts are that an expression makes where the look has not been.
+      takes(disk.empty() ? 1 : 2, table, "upper(three)");
+      takes(disk.empty() ? 1 : 2, table, "CASE WHEN r < 23000 THEN three ELSE repeat(three, 200) END");
       for (const std::string few : {"many", "block", "even", "many, even", "substr(three, 1, 6)", "r % 40"}) takes(1, table, few);
       // Rows with one key lie together, so the guess can be too low. Statistics that promise many groups weigh something too.
       takes(table != "memory" && !disk.empty() ? 2 : 1, table, "run");
@@ -236,15 +239,15 @@ void NoQueryFailsBecauseOfTwoSteps(const Folder& folder, const Tables& tables) {
 // All groupings of a query together get half of the limit, if none can go to disk.
 void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
-  const std::string part = "SELECT rpad({}::VARCHAR, 400, '.') AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
+  const std::string part = "SELECT {} AS k, count(DISTINCT x) AS xs, count(*) AS n FROM long GROUP BY 1";
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
     tables.Register(session, folder);
+    session.RegisterTable("long", session.Sql("SELECT rpad(three, 400, '.') AS three, rpad(third::VARCHAR, 400, '.') AS third, x FROM rows").Collect());
     return Groupings(*session.Sql("SELECT sum(xs) AS xs, sum(n) AS n FROM (" + With(part, "three") + " UNION ALL " + With(part, "third") + ")").Collect({.profile = true}).profile());
   };
-  // Each needs 1,064 bytes for a row at most, so 26 MB, and 134 MB for the tables: an expression can make longer texts than those that
-  // it has seen, so these count twice. The sums over both are a grouping as well.
-  const auto all = groupings(640 << 20), some = groupings(590 << 20);
+  // Each needs 564 bytes for a row at most, so 13.5 MB, and 134 MB for the tables. The sums over both are a grouping as well.
+  const auto all = groupings(600 << 20), some = groupings(400 << 20);
   if (all != 5 || some != 4) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(some) + " groupings");
   // Two parts of a query read the same grouping, and only the second one needs the text. Without a directory nobody knows what that
   // would take in two steps, whichever part comes first. If none needs it, both have to fit.
@@ -263,9 +266,9 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
   const Looks looks(true);
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
-    session.RegisterTable("t", session.Sql("SELECT range AS r, range * range % 1009 AS x FROM range(100000)").Collect());
+    session.RegisterTable("t", session.Sql("SELECT range AS r, rpad(range::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect());
     // It looks at 4,096 rows from each multiple of 13,700 on, and finds 300 rows. In all there are 61,907.
-    return Groupings(*session.Sql("SELECT rpad(r::VARCHAR, 400, '.') AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t "
+    return Groupings(*session.Sql("SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM t "
                                   "WHERE r < 300 OR (r % 13700 BETWEEN 4200 AND 13000 AND r < 95900) GROUP BY 1").Collect({.profile = true}).profile());
   };
   // The tables need 134 MB, and 100,000 rows 56 MB more. Half of the limit has to be enough.

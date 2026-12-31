@@ -28,10 +28,11 @@ namespace interop = quixote::detail::interop;
 namespace {
 // Batches of these sizes with the number of the row, twice of it, and a text.
 struct Host {
-  Host(Session& session, std::vector<uint64_t> sizes) : sizes(std::move(sizes)) {
+  Host(Session& session, std::vector<uint64_t> sizes, uint64_t text_bytes = 0) : sizes(std::move(sizes)) {
+    const std::string text = text_bytes ? "rpad('text ' || range::VARCHAR, " + std::to_string(text_bytes) + ", '.')" : "'text ' || range::VARCHAR";
     uint64_t begin = 0;
     for (const auto size : this->sizes) {
-      auto part = session.Sql("SELECT range AS id, range * 2 AS twice, 'text ' || range::VARCHAR AS text FROM range(" + std::to_string(begin) + ", " +
+      auto part = session.Sql("SELECT range AS id, range * 2 AS twice, " + text + " AS text FROM range(" + std::to_string(begin) + ", " +
                               std::to_string(begin + size) + ")").Collect();
       schema = part.schema();
       parts.push_back(std::move(part));
@@ -217,11 +218,11 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
 // enough rows, also for those of its keys. It can do without.
 void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 400 << 20);  // Without a directory, two steps want to have enough in half of it.
-  Host host(session, {3000, 5000});
+  Host short_host(session, {3000, 5000}), long_host(session, {3000, 5000}, 2000), longer_host(session, {3000, 5000}, 5000);
   const auto before = detail::RowsForGroupLook().exchange(4000);
   using Looks = std::vector<std::vector<size_t>>;
-  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings, const std::string& key = "text") {
-    auto table = std::make_shared<interop::TableInMemory>(*host.Table());
+  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings, Host* host = nullptr, const std::string& key = "text") {
+    auto table = std::make_shared<interop::TableInMemory>(*(host ? host : &short_host)->Table());
     Looks looks;
     table->look = [&, look = table->look](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t rows) {
       looks.emplace_back(columns.begin(), columns.end());
@@ -239,7 +240,9 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
   // Only the rows tell how long the texts are, and those that it has not seen can be longer. So it counts them twice: 40 MB fit into half of the limit
   // beside 134 MB for the tables, and 100 MB do not.
-  CHECK((run("", true, 8000, 2, "rpad(text, 2000, '.')") == Looks{{2}, {2}}) && (run("", true, 8000, 1, "rpad(text, 5000, '.')") == Looks{{2}, {2}}));
+  CHECK((run("", true, 8000, 2, &long_host) == Looks{{2}, {2}}) && (run("", true, 8000, 1, &longer_host) == Looks{{2}, {2}}));
+  // A part of a text is no longer than all of it, but any other expression can be.
+  CHECK((run("", true, 8000, 2, nullptr, "substr(text, 1, 20)") == Looks{{2}, {2}}) && (run("", true, 8000, 1, nullptr, "text || ''") == Looks{{2}, {2}}));
   detail::RowsForGroupLook() = before;
 }
 
