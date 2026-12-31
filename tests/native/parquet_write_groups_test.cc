@@ -86,6 +86,7 @@ struct Outcome {
   std::string bytes;    // of the file, if it is complete
   std::optional<ErrorCode> error;
   size_t asked = 0, steps = 0, groups = 0;  // `groups` is the most at once.
+  uint64_t spilled = 0;
 };
 
 struct Setting {
@@ -94,11 +95,12 @@ struct Setting {
   Refused refused = {};
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
   uint32_t group_rows = 500;
+  std::filesystem::path disk = {};  // For a sort that does not fit.
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
   Outcome out;
-  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20});
+  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk});
   order->Seed(setting.seed);
   std::shared_ptr<Refusing> state;
   auto file = std::make_shared<File>();
@@ -125,6 +127,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
         order->RunAll();
       }
       const auto profile = write.Finish();
+      for (const auto& step : profile->operators) out.spilled += step.spill_bytes_written;
       std::map<uint64_t, int> at;
       for (const auto& span : profile->spans)
         if (std::string_view(span.name) == "ParquetWrite.RowGroup") ++at[span.start_ns], --at[span.end_ns];
@@ -274,6 +277,34 @@ void RoomForTheFooter() {
   CHECK(!expected.empty() && complete >= 6);
 }
 
+// With 100 columns one row group is enough for all threads.
+void WideTable() {
+  std::string sql = "SELECT a";
+  for (int i = 1; i < 100; ++i) sql += i % 10 ? ", a * " + std::to_string(i) + " AS c" + std::to_string(i) : ", c || " + std::to_string(i) + " AS c" + std::to_string(i);
+  sql += " FROM t WHERE b > 1";
+  const auto expected = Alone(sql);
+  for (const size_t threads : {4, 16})
+    for (const uint64_t limit : {64 << 20, 16 << 20}) {
+      Outcome got;
+      CHECK(Same(sql, {.threads = threads, .seed = threads, .limit = limit}, expected, {ErrorCode::ResourceLimit}, &got) && got.groups <= 5);
+    }
+}
+
+// A sort on disk reads its runs while the writer works, and needs memory for that. The limits are a little above those at which
+// such a write begins to work with one row group at a time.
+void SortOnDisk() {
+  static const struct Folder {
+    ~Folder() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    const std::filesystem::path path = MakeTestDirectory("quixote-write-sorted");
+  } folder;
+  const std::string sql = "SELECT a, repeat('text ' || a, 200) AS g FROM t ORDER BY d, a", expected = Alone(sql);
+  for (const uint64_t limit : {7'200'000, 7'600'000, 8'000'000})
+    for (uint64_t seed = 0; seed < 3; ++seed) {
+      Outcome got;
+      CHECK(Same(sql, {.threads = 6, .seed = seed, .limit = limit, .disk = folder.path}, expected, {ErrorCode::ResourceLimit}, &got) && got.spilled);
+    }
+}
+
 void BrokenFiles() {
   for (const auto& sql : {kSources[1], kSources[3]}) {
     const auto expected = Alone(sql);
@@ -299,6 +330,8 @@ int main(int argc, char**) {
   RUN(LastColumns());
   RUN(RoomForTheRows());
   RUN(RoomForTheFooter());
+  RUN(WideTable());
+  RUN(SortOnDisk());
   RUN(BrokenFiles());
   RUN(Cancelled());
 }
