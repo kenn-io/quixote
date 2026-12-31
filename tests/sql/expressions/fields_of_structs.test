@@ -275,3 +275,72 @@ id int64  n int64
 1         9
 2         3
 2         NULL
+
+# Window functions that read a field. Their argument is a column of the step below that the result does not have.
+query
+SELECT id, lag(shop.size) OVER (ORDER BY id) AS before, lead(shop.size, 2, -1) OVER (ORDER BY id) AS after, first_value(shop.note) OVER (ORDER BY id) AS first, nth_value(shop.size, 2) OVER (ORDER BY id) AS second, sum(shop.size) OVER (ORDER BY id)::BIGINT AS total FROM visits ORDER BY id
+----
+id int64  before int64  after int64  first utf8  second int64  total int64
+1         NULL          NULL         corner      NULL          40
+2         40            NULL         corner      42            82
+3         42            42           corner      42            82
+4         NULL          7            corner      42            82
+5         NULL          40           corner      42            124
+6         42            -1           corner      42            131
+7         7             -1           corner      42            171
+
+query
+SELECT id, lag(shop.size) OVER (PARTITION BY shop.note ORDER BY id DESC) AS a, max(shop.size) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b, count(shop.at.x) OVER (PARTITION BY shop.size) AS c, rank() OVER (ORDER BY shop.size NULLS LAST) AS d,
+       last_value(shop.at.tags) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS e, avg(shop.at.x) OVER (ORDER BY id ROWS 2 PRECEDING) AS f FROM visits ORDER BY id
+----
+id int64  a int64  b int64  c int64  d int64  e list<item: utf8>  f float64
+1         42       42       2        2        []                  1.5
+2         NULL     42       1        4        NULL                1.5
+3         NULL     42       0        6        NULL                1.5
+4         NULL     42       0        6        NULL                NULL
+5         40       42       1        4        [NULL, "c"]         -2.5
+6         NULL     42       1        1        ["a", "b"]          -1.0
+7         NULL     40       2        2        ["a", "b"]          -0.16666666666666666
+
+query
+SELECT id, before, shop.note FROM (SELECT *, lag(shop.size) OVER (ORDER BY id) AS before FROM visits) w WHERE before = 42 OR shop.size = 7 ORDER BY id
+----
+id int64  before int64  note utf8
+3         42            closed
+6         42            ""
+
+query
+SELECT a.id, lag(b.shop.size) OVER (PARTITION BY a.shop.note ORDER BY a.id, b.id) AS before, sum(a.shop.size) OVER (ORDER BY a.id, b.id ROWS 1 PRECEDING)::BIGINT AS s FROM visits a LEFT JOIN visits b ON a.shop.size = b.shop.size ORDER BY a.id, b.id
+----
+id int64  before int64  s int64
+1         NULL          40
+1         40            80
+2         NULL          82
+2         42            84
+3         NULL          42
+4         42            NULL
+5         40            42
+5         42            84
+6         NULL          49
+7         42            47
+7         40            80
+
+# Aggregates with a condition or an order of their own, quantiles, and the first row of each group.
+query
+SELECT shop.note AS note, max(shop.size) FILTER (WHERE shop.at.x > 0) AS m, string_agg(shop.size::VARCHAR, '-' ORDER BY shop.at.x DESC NULLS LAST, id) AS sizes, first(shop.at.x ORDER BY id DESC) AS last_x, arg_max(shop.size, id) AS newest, median(shop.size) AS middle, quantile_disc(shop.at.x, 0.5) AS x
+FROM (SELECT * FROM visits UNION ALL SELECT id + 7, shop FROM visits) v GROUP BY shop.note ORDER BY shop.note NULLS LAST
+----
+note utf8  m int64  sizes utf8         last_x decimal128(2, 1)  newest int64  middle float64  x decimal128(2, 1)
+""         7        7-7                0.5                      7             7.0             0.5
+closed     NULL     NULL               NULL                     NULL          NULL            NULL
+corner     40       40-40-40-40-42-42  1.5                      40            40.0            1.5
+NULL       NULL     42-42              NULL                     42            42.0            NULL
+
+query
+SELECT DISTINCT ON (shop.size) shop.size AS size, id, shop.note AS note FROM (SELECT * FROM visits ORDER BY id LIMIT 6) v ORDER BY shop.size, shop.at.x DESC NULLS LAST, id
+----
+size int64  id int64  note utf8
+7           6         ""
+40          1         corner
+42          5         corner
+NULL        3         closed

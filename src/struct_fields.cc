@@ -567,7 +567,8 @@ class FieldMover {
         if (kind == StageKind::SingleRow) for (auto& field : out) field.nullable = true;
         stage.values.clear();
         for (size_t c = 0; c < out.size(); ++c) stage.values.push_back(ColumnAt(stage.schema, c));
-        result.columns = layout.columns;
+        // A window drops the last columns of its input, which only its functions read. Here they pass, behind the others.
+        result.columns.assign(layout.columns.begin(), layout.columns.begin() + static_cast<ptrdiff_t>(passed));
         for (const auto& field : above) result.fields.push_back(from(field));
         for (auto& key : stage.order) key.column = layout.columns[key.column];
         if (!old.window) break;

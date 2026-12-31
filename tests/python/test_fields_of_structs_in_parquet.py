@@ -73,6 +73,7 @@ STEPS = {
     "the key of a join": "SELECT count(*) AS s FROM (SELECT * FROM '{0}' ORDER BY id LIMIT 9000) v JOIN (SELECT 42 AS k) r ON v.shop.size = r.k",
     "a semi join": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' v WHERE EXISTS (SELECT 1 FROM '{0}' r WHERE r.id = v.id + 1)) w",
     "a window": "SELECT sum(shop.size) AS s FROM (SELECT *, row_number() OVER (PARTITION BY id % 7 ORDER BY id) AS n FROM '{0}') w WHERE n < 900",
+    "a window that reads it": "SELECT sum(before) AS s FROM (SELECT lag(shop.size) OVER (PARTITION BY id % 7 ORDER BY id) AS before FROM '{0}') w",
     "a sort and a limit": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' ORDER BY id DESC LIMIT 5000) v",
     "a UNION ALL": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' UNION ALL SELECT * FROM '{0}' UNION ALL SELECT NULL, NULL) v",
     "an unnest": "SELECT sum(v.shop.size) AS s FROM '{0}' v, unnest([1, 2]) AS u(e)",
