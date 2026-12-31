@@ -13,6 +13,7 @@ POOL = ["price", "size", "last", "x_y", "fee", "cost", "flag", "note", "near", "
 class Short:
     """How the body of a definition writes things in the first text."""
     hidden = frozenset()  # Names that mean something else here, so a column with one of them needs the name of its table.
+    theirs = frozenset()  # Those of the rows that a condition around this is about.
 
     def __init__(self, table):
         self.table = table
@@ -41,6 +42,15 @@ class Short:
         other = copy.copy(self)
         other.hidden = self.hidden | names
         return other
+
+    def about(self, names):
+        """The same in a comparison about rows that have these names. In there an `if` can ask about this row alone."""
+        other = copy.copy(self)
+        other.theirs = self.theirs | names
+        return other
+
+    def asking(self):
+        return self.beside(self.theirs) if self.theirs else self
 
 
 class Written:
@@ -74,6 +84,11 @@ class Written:
     def beside(self, names):
         return self
 
+    about = beside
+
+    def asking(self):
+        return self
+
     def parameter(self, name):  # Only of tables with parameters, see random_tables.py. Here to find out what a value reads.
         return f"{self.row}.{name}"
 
@@ -103,6 +118,7 @@ class Maker:
         self.random, self.table, self.others, self.constants, self.functions = random, table, others, constants, functions
         self.made, self.flat, self.inside = [], False, False  # In a measure no count of other rows can stand, and in the condition of one no lookup.
         self.shared = set()  # Names that a value with no name in front cannot have, because the rows that are looked at have them, too.
+        self.theirs = set()  # The same for what an `if` asks.
         self.hidden = [name for name in POOL if name in table.columns and name not in (*table.keys, *table.series)] or POOL  # The table of the use can hide these.
         self.rows = POOL  # Names for rows.
         self.free = [name for name in random.sample(POOL, len(POOL)) if name not in table.columns and name not in [c for c, _ in constants] and name not in [f.name for f in functions]]
@@ -141,8 +157,11 @@ class Maker:
             a, b, sign = self.value(kind, depth + 1), self.value(kind, depth + 1), pick("+-*")
             return lambda to: f"({a(to)}) {sign} ({b(to)})"
         if way == "if" and kind in ("int", "float"):
-            a, b, condition = self.value(kind, depth + 1), self.value(kind, depth + 1), self.condition(depth + 1)
-            return lambda to: f"({a(to)}) if {condition(to)} else ({b(to)})"
+            a, b = self.value(kind, depth + 1), self.value(kind, depth + 1)
+            before, self.shared = self.shared, self.shared | self.theirs
+            condition = self.condition(depth + 1)
+            self.shared = before
+            return lambda to: f"({a(to)}) if {condition(to.asking())} else ({b(to)})"
         if way == "call" and (functions := [function for function in self.functions if function.kind == kind]):
             function = pick(functions)
             arguments = [self.value(kind, depth + 1), self.value(kind, depth + 1)]
@@ -163,16 +182,17 @@ class Maker:
         other, name, cut = random.choice(self.others), random.choice(self.hidden if random.random() < 0.6 else self.rows), random.choice(["through", "before"])
         kind = random.choice(["int", "float"])
         theirs, sign = self.columns(kind, other), random.choice(["<", ">=", "=="])
+        self.theirs = shared = {*other.columns, *POOL} if other is self.table else {*other.columns}
         ours = self.value(kind, depth + 1)
-        self.shared = shared = {*other.columns, *POOL} if other is self.table else {*other.columns}
+        self.shared = shared
         more = self.condition(depth + 1) if random.random() < 0.6 else None
-        self.shared = set()
+        self.shared = self.theirs = set()
         their = random.choice(theirs) if theirs else None
         time, own_time = other.time, self.table.time
 
         def text(to):
             row = to.of_row(name)
-            parts = [f"{row}.{their} {sign} ({ours(to)})" if their else f"{row}.{time} is present", *([more(to.beside(shared))] if more else [])]
+            parts = [f"{row}.{their} {sign} ({ours(to.about(shared))})" if their else f"{row}.{time} is present", *([more(to.beside(shared))] if more else [])]
             return f"count({other.name} as {row} {cut} {to.column(own_time, False)} where {' and '.join(f'({part})' for part in parts)})"
         return text
 

@@ -126,6 +126,9 @@ class Call:
         self.function, self.arguments, self.simple = function, arguments, all(argument.simple for argument in arguments)
 
     def write(self, to):
+        if isinstance(to, Unfolded) and to.rows:  # What the function compares stands in the text there, so it counts as in If.
+            with to.beside(to.rows[-1].table):
+                return to.call(self.function, [argument.write(to) for argument in self.arguments])
         return to.call(self.function, [argument.write(to) for argument in self.arguments])
 
 
@@ -139,16 +142,15 @@ class Joined:
 
 
 class If(Joined):
-    """If this is about the row of a condition around it and what it asks is not, a name in there can be meant for that row. So one that its table has, too, is refused."""
+    """If this stands in a condition about a row and does not ask about it, a name in there can be meant for that row. So one that its table has, too, is refused."""
     def __init__(self, value, condition, other):
         super().__init__("({} if {} else {})", value, condition, other)
 
     def write(self, to):
         row = to.rows[-1] if to.rows else None
-        about = [any(getattr(part, "front", None) is row for part in parts_of(value)) for value in self.parts]
-        if row is None or about[1] or not any(about):
-            return super().write(to)
         value, condition, other = self.parts
+        if row is None or any(getattr(part, "front", None) is row for part in parts_of(condition)):
+            return super().write(to)
         before = value.write(to)
         with to.beside(row.table):
             asked = condition.write(to)

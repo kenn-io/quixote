@@ -709,6 +709,30 @@ table result: each row of trades
 line 19, column 38: 'open' is that of the current row here, and 'marked' has 'open' as well
     write `near.open` for its rows, or `trades.open` for the current row
 
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2
+
+table result: each row of trades
+  let near = marked of sym through ts
+  n = sum(near.bid * (1 if open else 2))
+----
+line 19, column 28: 'open' is that of the current row here, and 'marked' has 'open' as well
+    write `near.open` for its rows, or `trades.open` for the current row
+
 # What chooses the rows, and what a window looks at, is none of their columns. So no message says that.
 program error Invalid
 input trades
@@ -753,6 +777,124 @@ table result: each row of trades
 ----
 line 15, column 50: there is no 'bid' here
     trades has
+
+# The same in a value that is no condition as a whole, and in a value of the current row that stands there.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = last(near.bid > 2 otherwise size > 100)
+----
+line 15, column 35: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(near.bid * (1 if size > 100 else 2))
+----
+line 15, column 28: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# A name can stand for what is missing about the rows, but not the other way round.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool?
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2 if size > 100 else missing
+
+table result: each row of trades
+  let near = marked of sym through ts
+  n = count(near where open otherwise near.open)
+----
+line 19, column 24: 'open' is that of the current row here, and 'marked' has 'open' as well
+    write `near.open` for its rows, or `trades.open` for the current row
+
+# A window along the rows of another table is none, whatever stands around it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(abs(history of near.bid) where bid > 0)
+----
+line 15, column 42: there is no 'bid' here
+    'quotes' has it: write `near.bid`
+
+# What a function compares inside is its own matter, and a name stays a name where it stands for a definition.
+program
+function larger(x, y) = x if x > y else y
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+  define large = size > 100
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+  define large = size > 100
+
+table more: each row of trades
+  keep all
+
+  define alike = count(quotes of sym as q through ts where q.large == large)
+
+table result: each row of more
+  same  = alike
+  above = count(quotes of sym as q through ts where q.size > larger(size, 150))
+----
+sym utf8  ts timestamp(ns, UTC)   same int64  above int64
+A         2026-01-05 14:30:02+00  1           1
+A         2026-01-05 14:30:04+00  2           1
 
 # An argument in a definition.
 program error Invalid
@@ -801,7 +943,7 @@ table result: each row of trades
 line 16, column 23: 'size' is that of the current row here, and 'quotes' has 'size' as well
     write `two.size` for its rows, or `trades.size` for the current row
 
-# Rows are the same under each of their names, and also without one. A value of the current row can be chosen by its own columns.
+# Rows are the same under each of their names, and also without one.
 program
 input trades
   series sym : text
@@ -825,7 +967,7 @@ table result: each row of more
   let two = quotes of sym through ts
   larger = count(two where two.size > size)
   total  = sum((quotes of sym through ts).bid * size)
-  above  = count(one where one.bid * 100 > float(size if size > 100 else 2 * size))
+  above  = count(one where one.bid * 100 > float(size if more.size > 100 else 2 * size))
   best   = largest
 ----
 sym utf8  ts timestamp(ns, UTC)   larger int64  total float64  above int64  best float64?
