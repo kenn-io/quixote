@@ -20,7 +20,7 @@
 namespace quixote::detail {
 
 struct RadixGroupLayout {
-  enum class KeyKind : uint8_t { Fixed64, Text, WideDecimal128 };
+  enum class KeyKind : uint8_t { Fixed64, Text, WideDecimal128, DictCode };
   enum class AggKind : uint8_t {
     CountRows,
     Count,
@@ -78,8 +78,13 @@ struct RadixGroupLayout {
   bool key_half = false;
 
   static bool Supports(const BoundPlan& plan);
-  static RadixGroupLayout Build(const BoundPlan& plan);
+  static RadixGroupLayout Build(const BoundPlan& plan,
+                                std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries = {});
 };
+
+// Minimum shared dictionary entry count before activating direct dictionary-code
+// grouping in RadixGroupState. Default 65,536; tests may lower it while no query runs.
+std::atomic<size_t>& DirectDictMinEntries();
 
 // The number of groups in a context at which a grouping becomes partitioned,
 // in place of kActivateGroups and kTightActivateGroups. Zero, the default,
@@ -220,7 +225,8 @@ class RadixGroupState {
                   size_t partitions,
                   size_t chunk_rows,
                   size_t max_queued_bytes,
-                  size_t group_bytes = 128);
+                  size_t group_bytes = 128,
+                  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries = {});
   ~RadixGroupState() = default;
 
   RadixGroupState(const RadixGroupState&) = delete;
@@ -241,7 +247,8 @@ class RadixGroupState {
   static constexpr uint64_t kMostTableBytes = 128 << 20;
   static size_t TableLimit(const BoundPlan& plan, size_t contexts, size_t cache_bytes, uint64_t memory_limit);
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
-      const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
+      const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes,
+      std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries = {});
   // Whether partitions of this form may not fit into the memory that is free, and need more for `groups` groups than the
   // contexts' own tables do. This can be only where many groups share a few long texts, as in `table`, which one context has.
   //
@@ -541,6 +548,9 @@ class RadixGroupState {
   std::pmr::memory_resource* table_resource_;
   std::shared_ptr<QueryBudget> budget_;
   const BoundPlan& plan_;
+  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries_;
+  std::vector<const uint32_t*> key_canonical_;
+  bool has_dict_codes_ = false;
   RadixGroupLayout layout_;
   size_t num_partitions_;
   unsigned part_shift_;

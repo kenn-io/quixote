@@ -189,6 +189,9 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     ahead = "input t\n  series sym : text\n  time ts : instant\n  x : float\n  define y = last(t of sym through ts + 1 h).x\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(ahead)
     assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
+    made = "input t\n  sym : text\n\ntable f(T, v): each row of T\n  y = v + 1\n\ntable r = f(t, sym)\n"
+    mistake, = session.check_sancho(made)
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "f", "line": 7, "column": 11, "end_line": 7, "end_column": 12}])
     mistake, = session.check_sancho(PROGRAM.replace("count()", "rank(above)"), tables=tables)
     assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `rank` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})

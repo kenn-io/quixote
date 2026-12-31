@@ -11,11 +11,13 @@ POOL = ["price", "size", "last", "x_y", "fee", "cost", "flag", "note", "near", "
 
 class Short:
     """How the body of a definition writes things in the first text."""
+    hidden = frozenset()  # Names that mean something else here, so a column with one of them needs the name of its table.
+
     def __init__(self, table):
         self.table = table
 
     def column(self, name, whole):
-        return f"{self.table}.{name}" if whole else name
+        return f"{self.table}.{name}" if whole or name in self.hidden else name
 
     def of_row(self, name):
         return name
@@ -24,7 +26,7 @@ class Short:
         return name
 
     def use(self, made, whole, condition):
-        name = f"{self.table}.{made.name}" if whole else made.name
+        name = f"{self.table}.{made.name}" if whole or made.name in self.hidden else made.name
         return f"{name}(where {condition(self)})" if condition else name
 
     def call(self, function, arguments):
@@ -51,12 +53,22 @@ class Written:
         return f"all_{name}"
 
     def use(self, made, whole, condition):
-        plain = Written(self.row, many=self.many)
-        return f"({made.body(Written(self.row, (*([lambda _: condition(plain)] if condition else []), *self.outer), self.many) if made.measure else plain)})"
+        plain = self.inside(())
+        return f"({made.body(self.inside((*([lambda _: condition(plain)] if condition else []), *self.outer)) if made.measure else plain)})"
+
+    def inside(self, outer):
+        """The same with these conditions around it."""
+        return Written(self.row, outer, self.many)
 
     def call(self, function, arguments):
         given = [f"({argument(self)})" for argument in arguments]
         return f"({function.body(given, self)})"
+
+    def parameter(self, name):  # Only of tables with parameters, see random_tables.py. Here to find out what a value reads.
+        return f"{self.row}.{name}"
+
+    def line(self, name, is_column):
+        return name
 
     def conditions(self, own):
         all_of_them = [*([own] if own else []), *self.outer]
@@ -81,6 +93,7 @@ class Maker:
         self.random, self.table, self.others, self.constants, self.functions = random, table, others, constants, functions
         self.made, self.flat, self.inside = [], False, False  # In a measure no count of other rows can stand, and in the condition of one no lookup.
         self.hidden = [name for name in POOL if name in table.columns and name not in (*table.keys, *table.series)] or POOL  # The table of the use can hide these.
+        self.rows = POOL  # Names for rows.
         self.free = [name for name in random.sample(POOL, len(POOL)) if name not in table.columns and name not in [c for c, _ in constants] and name not in [f.name for f in functions]]
 
     def columns(self, kind, table=None):
@@ -136,7 +149,7 @@ class Maker:
     def count(self, depth):
         """How many rows of a table there are with a condition. They have a name of the pool there."""
         random = self.random
-        other, name, cut = random.choice(self.others), random.choice(self.hidden if random.random() < 0.6 else POOL), random.choice(["through", "before"])
+        other, name, cut = random.choice(self.others), random.choice(self.hidden if random.random() < 0.6 else self.rows), random.choice(["through", "before"])
         kind = random.choice(["int", "float"])
         theirs, sign = self.columns(kind, other), random.choice(["<", ">=", "=="])
         ours, more = self.value(kind, depth + 1), self.condition(depth + 1) if random.random() < 0.6 else None

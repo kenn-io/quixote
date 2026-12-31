@@ -36,7 +36,14 @@ definitions and of the one without. Some programs lack a pair of brackets, most 
 
 A name in a body has one meaning, whatever has the same name where the body is used. `definitions_*.test` try that (`random_definitions.py`). Columns, rows,
 values, definitions, functions and parameters get their names from one small pool there. Each program is written a second time without definitions and with
-names that cannot meet, and the checker has to make the same core of both. **Whoever adds something that has a name adds it there.**
+names that cannot meet, and the checker has to make the same core of both.
+`tables_*.test` do the same for tables with parameters (`random_tables.py`): the second text has each table written out by hand. They also have programs that must be
+refused, because a name in the text means nothing there or could mean two things. A mistake that makes the checker accept too much shows only in these.
+
+**Every kind of name can meet every other one** in `random_names.py`, which has a list of the kinds. The second command makes a thousand such programs for each
+file `tables_*.test`. A program is made of things without names first. Then all get one from the same small pool, also tables, parameters, and tables with parameters. That
+file has the rules of the reference by itself: what a name means to whoever reads the text, and when nobody can know that. **Whoever adds something that has a name
+adds it there,** puts a mistake into the checker that mixes it up with something else, and sees that it is found.
 
 `std` and `corr` are rounded in the random programs, because the engine rounds on its way and the interpreter does not. What has to be exact is asked by itself:
 where a number does not change, `std` is 0 and `corr` is missing, whatever stood in the window before. `steady_*.test` have numbers that stay the

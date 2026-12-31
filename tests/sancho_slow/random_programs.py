@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_names, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
 
@@ -1067,6 +1067,27 @@ def the_same(sqltest, path, pairs, head):
     return found
 
 
+def not_refused(sqltest, path, programs, head):
+    """Those of the programs that are not refused with the words beside them, with what the checker says."""
+    path.write_text(as_tests(head, [program for program, _ in programs]), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
+    return {program: f"this has to be refused with '{words}':\n  {test.get('refused', 'accepted')}" for (program, words), test in zip(programs, tests, strict=True) if words not in test.get("refused", "")}
+
+
+def names_that_meet(sqltest, path, random, count):
+    """The programs of random_names.py in which a name means something else than whoever reads them thinks, with what the checker says."""
+    programs = [made for _ in range(count) if (made := random_names.a_program(random))]
+    path.write_text(as_tests([], [text for first, second, _ in programs for text in (first, second)]), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
+    found = {first: random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
+    refused = sum("refused" in test for test in tests[1::2])
+    if refused > count / 10:
+        found["any program"] = f"{refused} of {count} programs are refused although their names cannot meet, so this tests little"
+    return {program: difference for program, difference in found.items() if difference}
+
+
 def an_answer(file, core):
     """That of the interpreter for the tables as they are now, or nothing where the engine may say something else."""
     if core is None:
@@ -1110,7 +1131,7 @@ def write_file(sqltest, path, seed, count, counts):
             print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
         wrong.update(found)
 
-    late, days, anywhere, chains, places, definitions, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "steady"))
+    late, days, anywhere, chains, places, definitions, made, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "tables", "steady"))
     many = 21 * count if anywhere or places else count
     if days or places or steady:
         if days:
@@ -1122,11 +1143,15 @@ def write_file(sqltest, path, seed, count, counts):
             file.insert(table.name, zip(*table.values.values()))
     else:
         for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-            table, text = make_input(file, name, timed=late or anywhere or definitions)
+            table, text = make_input(file, name, timed=late or anywhere or definitions or made)
             inputs.append(table)
             lines += [*text, ""]
-        if definitions:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
-            pairs = [random_definitions.a_pair(random, inputs, lines) for _ in range(20 * count)]
+        if definitions or made:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
+            pairs = [(random_tables if made else random_definitions).a_pair(random, inputs, lines) for _ in range(20 * count)]
+            if made:
+                report(names_that_meet(sqltest, path, random, 50 * count))
+                counts["programs of names that meet"] += 50 * count
+                report(not_refused(sqltest, path, [random_tables.has_to_be_refused(random, inputs, lines) for _ in range(5 * count)], file.parts))
             report(the_same(sqltest, path, pairs, file.parts))
             counts["pairs with names that meet"] += len(pairs)
             programs = [program for program, _ in pairs if program not in wrong][:count]
@@ -1140,13 +1165,14 @@ def write_file(sqltest, path, seed, count, counts):
         path.write_text(as_tests(file.parts, programs), encoding="utf-8")
         programs = [*(program for program, core in zip(programs, cores(sqltest, path), strict=True) if core), *programs][:count]
         count = len(programs)
-    programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
-    programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
-    programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
-    programs = [without_brackets(random, program) if random.random() < 0.15 else program for program in programs]
+    changes = 0 if made else 1  # Those below do not know tables with parameters.
+    programs = [with_long_lengths(random, program) if random.random() < 0.08 * changes else program for program in programs]
+    programs = [with_parameters(random, program) if random.random() < 0.25 * changes else program for program in programs]
+    programs = [with_other_letters(random, program) if random.random() < 0.1 * changes else program for program in programs]
+    programs = [without_brackets(random, program) if random.random() < 0.15 * changes else program for program in programs]
     plain = programs
-    programs = [with_definitions(random, program) if random.random() < 0.3 else program for program in programs]
-    programs = [with_functions(random, program) if random.random() < 0.3 else program for program in programs]
+    programs = [with_definitions(random, program) if random.random() < 0.3 * changes else program for program in programs]
+    programs = [with_functions(random, program) if random.random() < 0.3 * changes else program for program in programs]
     changed = [pair for pair in zip(programs, plain, strict=True) if pair[0] != pair[1]]
     report(the_same(sqltest, path, changed, file.parts))
     counts["with and without definitions"] += len(changed)
@@ -1168,7 +1194,7 @@ def write_file(sqltest, path, seed, count, counts):
         for program, core in zip(programs, listed, strict=True):
             try:
                 # The other kinds only add floats of which every order gives the same.
-                found.append(an_answer(file, core) if asked(core) and not (definitions and adds_floats(core)) else None)
+                found.append(an_answer(file, core) if asked(core) and not ((definitions or made) and adds_floats(core)) else None)
             except NeverMissing as error:
                 report({program: str(error)})
                 found.append(None)
@@ -1204,7 +1230,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "steady"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "tables", "steady"]  # Of the files.
 
 
 def main():

@@ -305,13 +305,18 @@ class Known {
 };
 }  // namespace
 
-void Settle(TableCore& table, const Core& above) {
+void Settle(TableCore& table, const Core& above, std::vector<Place>* needless) {
   if (table.kind == TableCore::Kind::Input) {
     table.status = table.clock ? Status::Timed : Status::Constant;
     return;
   }
   const auto& source = above[table.source];
   const auto whole = "write `hindsight table " + table.name + "` if that is meant";
+  if (needless && !table.clock) {
+    for (auto& column : table.columns)
+      if (std::exchange(column.hindsight, false) && !column.from_all) needless->push_back(column.place);
+    table.hindsight = false;
+  }
   const auto marked = std::ranges::find(table.columns, true, &Column::hindsight);
   if (table.hindsight) {
     if (!table.clock) Refuse(table.place, "'" + table.name + "' has no time, so nothing in it can be too early", "leave out `hindsight`");
@@ -365,7 +370,8 @@ void Settle(TableCore& table, const Core& above) {
              after(reason) + "write `hindsight " + column.name + " = …` if that is meant");
     }
     if (!late && column.hindsight) {
-      if (!column.from_all) Refuse(column.place, "'" + column.name + "' is known with its row and needs no `hindsight`", "leave out the mark");
+      if (needless && !column.from_all) needless->push_back(column.place);
+      else if (!column.from_all) Refuse(column.place, "'" + column.name + "' is known with its row and needs no `hindsight`", "leave out the mark");
       column.hindsight = false;
     }
   }

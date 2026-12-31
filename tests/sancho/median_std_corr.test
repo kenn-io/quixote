@@ -161,6 +161,25 @@ A         3.0             2.0            1.5
 B         7.5             1.5            7.5
 C         4.0             0.0            4.0
 
+# Also as a parameter of a table, whose value can then be a `let` or a number.
+program
+let low = 0.25
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table shares(T, share, value = size): each group of T by sym
+  at_share = quantile(value, share)
+
+table lows = shares(trades, low)
+table result = shares(trades, share: 0.75, value: size * 2)
+----
+sym utf8  at_share float64
+A         8.0
+B         16.5
+C         8.0
+
 program error Invalid
 input odd
   x : float

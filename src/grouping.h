@@ -393,6 +393,15 @@ class GroupState {
   size_t KeyTextBytes() const;
   // Gives back the room of the groups that KeepTopK dropped.
   void ShrinkToFit();
+  // When set for text key `c`, Key(id)[c] stores a canonical uint32_t code in key_dictionaries_[c] instead of a StringPool ID.
+  void SetKeyDictionaries(std::vector<std::shared_ptr<const NestedColumns>> dicts) { key_dictionaries_ = std::move(dicts); }
+  const std::vector<std::shared_ptr<const NestedColumns>>& KeyDictionaries() const noexcept { return key_dictionaries_; }
+  bool HasKeyDictionaries() const noexcept { return !key_dictionaries_.empty(); }
+  const Column* KeyDictionary(size_t c) const noexcept {
+    return c < key_dictionaries_.size() && key_dictionaries_[c] ? &key_dictionaries_[c]->columns.front() : nullptr;
+  }
+  std::string_view KeyText(size_t c, int64_t lane) const;
+  uint64_t KeyTextHash(size_t c, int64_t lane) const;
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
@@ -524,6 +533,7 @@ class GroupState {
   // A secondary sort key can require every group at the primary cutoff.
   // First find the cutoff, then compact in source order in bounded steps.
   size_t top_cursor_ = 0, top_output_ = SIZE_MAX;
+  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries_;
 };
 
 // How many groups these states have together, or a little more. Many of them can have the same ones, so of a sample of the keys
