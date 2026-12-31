@@ -165,7 +165,7 @@ On a machine with many cores, a query often leaves some of them idle. That is no
 thread has to be woken and its groups have to be merged at the end, so a query of a tenth of a
 second is slower with 192 threads than with 32. Quixote estimates the work of a query over
 Parquet files or tables before it runs, and takes the number of threads that should be fastest:
-at least 16, more the more work there is, and the second thread of a core only for much work.
+at least 32, more the more work there is, and the second thread of a core only for much work.
 It takes all threads if it cannot know the work, for a stream for example, and to write a file.
 
 The [profile](profiling.md) has the number as `query_threads`, and as `estimated_cpu_ns` the estimate

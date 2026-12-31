@@ -26,12 +26,12 @@ using detail::WorthThreads;
 namespace {
 void ThreadsGrowWithTheRootOfTheWork() {
   // On 192 cores: a query of a tenth of a second, one of 2, one of 8, and one of a minute.
-  CHECK(WorthThreads(0.1, 192, 192) == 16 && WorthThreads(2, 192, 192) == 50 && WorthThreads(8, 192, 192) == 100 && WorthThreads(60, 192, 192) == 192);
-  // The second thread of a core pays only for much work: on 8 cores for a third of a second, on 128 for a minute.
-  CHECK(WorthThreads(0.02, 32, 16) == 16 && WorthThreads(0.3, 32, 16) == 16 && WorthThreads(3, 32, 16) == 32);
+  CHECK(WorthThreads(0.1, 192, 192) == 32 && WorthThreads(2, 192, 192) == 50 && WorthThreads(8, 192, 192) == 100 && WorthThreads(60, 192, 192) == 192);
+  // The second thread of a core pays only for much work: on 32 cores for four seconds, on 128 for a minute.
+  CHECK(WorthThreads(0.02, 64, 32) == 32 && WorthThreads(3, 64, 32) == 32 && WorthThreads(10, 64, 32) == 64);
   CHECK(WorthThreads(23, 256, 128) == 128 && WorthThreads(60, 256, 128) == 128 && WorthThreads(300, 256, 128) == 256);
   // Few threads stay as they are, and so do all if nobody knows the cores and there is much to do.
-  for (const size_t threads : {1, 4, 16}) CHECK(WorthThreads(0, threads, threads / 2) == threads);
+  for (const size_t threads : {1, 4, 32}) CHECK(WorthThreads(0, threads, threads / 2) == threads);
   CHECK(WorthThreads(100, 256, 0) == 256 && WorthThreads(2, 256, 0) == 50);
   // A runtime with fewer threads than cores.
   CHECK(WorthThreads(100, 64, 128) == 64);
@@ -47,7 +47,7 @@ struct Files {
 
 void AQueryOverAFileTakesWhatItIsWorth() {
   Files files;
-  auto runtime = MakeTestRuntime({40, 1, 1 << 30});
+  auto runtime = MakeTestRuntime({48, 1, 1 << 30});
   const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
   Session session(runtime);
   const auto path = (files.path / "t.parquet").string();
@@ -57,13 +57,13 @@ void AQueryOverAFileTakesWhatItIsWorth() {
     options.profile = true;
     const auto result = session.Sql(sql).Collect(options);
     const auto profile = *result.profile();
-    CHECK(profile.cpu_threads == 40);
+    CHECK(profile.cpu_threads == 48);
     return std::pair(profile.query_threads, profile.estimated_cpu_ns);
   };
   const auto [few, estimate] = threads("SELECT k, count(*) FROM t GROUP BY k");
   CHECK(few == detail::kFewestThreads && estimate > 1'000'000 && estimate < 200'000'000);
   // What the caller asks for counts, and nothing was estimated.
-  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 30}) == std::pair(uint32_t{30}, uint64_t{0}));
+  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 40}) == std::pair(uint32_t{40}, uint64_t{0}));
   detail::RowsPerContext() = in_tests;
 }
 
