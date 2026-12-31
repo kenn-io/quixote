@@ -725,6 +725,41 @@ const HostFunction* HostFunctionIn(const QueryData& step) {
   return found;
 }
 
+namespace {
+// The groupings of a query whose number of steps depends on a look at some rows. Those in the step of a recursion have few rows.
+class LookFinder {
+ public:
+  explicit LookFinder(uint64_t limit) : limit_(limit) {}
+  void Visit(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
+      if (!stage->look || !seen_.insert(stage->look.get()).second || !HasMemoryFor(*stage->look, limit_) || DistinctInTwoSteps(*stage, input).empty()) continue;
+      looks.push_back({stage->look, CostsOfTwoSteps(*stage)});
+    }
+    if (!seen_.insert(&input).second) return;
+    if (const auto& join = input.join) {
+      Visit(*join->left.input, *join->left.plan);
+      Visit(*join->right.input, *join->right.plan);
+    } else if (const auto& set = input.set_op) {
+      Visit(*set->left.input, *set->left.plan);
+      Visit(*set->right.input, *set->right.plan);
+    }
+  }
+  std::vector<LookAt> looks;
+
+ private:
+  const uint64_t limit_;
+  std::unordered_set<const void*> seen_;
+};
+
+std::vector<LookAt> LooksOf(const JoinChild& root, std::span<const SharedProducer> producers, uint64_t limit) {
+  LookFinder finder(limit);
+  for (const auto& producer : producers) finder.Visit(*producer.input, *producer.plan);
+  finder.Visit(*root.input, *root.plan);
+  return std::move(finder.looks);
+}
+}  // namespace
+
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
@@ -734,8 +769,12 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
   UseSemiJoins(root, producers);
-  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
-                      limit, producers, spill_enabled);
+  auto looks = LooksOf(root, producers, limit);
+  auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) {
+    return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, output, collect, contexts, limit, producers, choices);
+  };
+  if (looks.empty()) return prepare({spill_enabled});
+  return LookFirst(std::move(looks), output, contexts, limit, spill_enabled, std::move(prepare));
 }
 
 std::shared_ptr<const IteratePlan> StartRecursion(const IteratePlan& plan) {
@@ -762,7 +801,7 @@ PreparedPipeline PrepareRound(const QueryPlan& plan, const WorkingTable& working
   // A recursion inside the step can read them in each of its own rounds, so none of those is the last reader.
   if (copy.has_recursion) rows->readers.push_back(nullptr);
   return MakePipeline(ReuseGroupedProbePages(root), plan.root.plan, std::move(output), true, contexts, limit, producers,
-                      spill_enabled, true);
+                      {spill_enabled}, true);
 }
 
 namespace {

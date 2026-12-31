@@ -3775,10 +3775,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
         gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
       }
-      // Statistics can be wrong, and then two steps take more memory than one. So the query has to be able to write to disk.
-      const bool many = has_distinct_agg && gb_aggs.size() > 1 && detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(st.session))->spill &&
-          HasManyGroups(rel, genv).value_or(false);
-      rel.query = many ? detail::QueryAccess::GroupByMany(rel.query, std::move(gb_keys), std::move(gb_aggs))
+      const auto many = has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv) : std::nullopt;
+      rel.query = many ? detail::QueryAccess::GroupBy(rel.query, std::move(gb_keys), std::move(gb_aggs), many)
                        : GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,

@@ -13,6 +13,7 @@
 #include "runtime.h"
 #include "scan.h"
 #include "table_source.h"
+#include "group_look.h"
 #include "quixote/query.h"
 
 namespace quixote::detail {
@@ -66,6 +67,7 @@ struct OutputState {
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
+  ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
   ProfileSlot* scan_op = nullptr;
   ProfileSlot* filter_op = nullptr;
   void CountOutput(uint64_t rows) { if (op) op->Output(rows); }
@@ -508,7 +510,7 @@ bool PassesOn(const BoundPlan& plan);
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema);
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);
+    std::span<const SharedProducer> producers = {}, const StageChoices& choices = {}, bool round = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1);
 }  // namespace quixote::detail

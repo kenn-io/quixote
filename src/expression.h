@@ -557,6 +557,7 @@ struct WindowPlan;
 struct CallPlan;
 struct UnnestPlan;
 struct HostGroupPlan;
+struct GroupLook;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -566,6 +567,8 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
   bool many_groups = false;
+  // If there is one, the query looks at some rows and goes by that instead.
+  std::shared_ptr<const GroupLook> look;
   TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;

@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+#include "group_look.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <memory_resource>
+#include <string>
+#include <tuple>
+#include <utility>
+
+#include "batch.h"
+#include "column_pruning.h"
+#include "query.h"
+#include "scan.h"
+#include "shared_subplan.h"
+#include "some_rows.h"
+#include "stack_guard.h"
+
+namespace quixote::detail {
+namespace {
+// Rows that lie together are often alike, so one piece of them says little about the others.
+constexpr size_t kFewestPieces = 4;
+// So many rows for each piece if there are only those, but fewer of a small table: the look must not take long beside the query.
+uint64_t PieceRows(uint64_t all) { return std::clamp<uint64_t>(all / 512, 1 << 13, 1 << 15); }
+
+uint64_t RowsOf(const Input& input) {
+  if (IsInMemory(input)) return RowsInMemory(input);
+  return input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
+}
+
+struct Pieces {
+  std::vector<uint64_t> begins;
+  uint64_t rows = 0;  // of each
+};
+// An even number of them. None if the input cannot give rows from several places without much work.
+Pieces ChoosePieces(const Input& input) {
+  const auto all = RowsOf(input);
+  Pieces out;
+  if (IsInMemory(input)) {
+    out.rows = std::min(PieceRows(all), all / kFewestPieces);
+    for (size_t i = 0; i < kFewestPieces; ++i) out.begins.push_back((all - out.rows) * i / (kFewestPieces - 1));
+    return out;
+  }
+  const auto begins = input.scan->CheapPositions();
+  if (begins.size() < kFewestPieces) return out;
+  out.rows = std::min(PieceRows(all), std::max<uint64_t>(1, all / begins.size()));
+  const auto count = std::min<size_t>(begins.size(), kFewestPieces * PieceRows(all) / out.rows) & ~size_t{1};
+  for (size_t i = 0; i < count; ++i) out.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
+  return out;
+}
+
+// The rows of each second piece, from the first or the second one on.
+std::shared_ptr<Input> RowsOfHalf(const Input& input, const std::vector<bool>& wanted, const Pieces& pieces, size_t half) {
+  std::vector<uint64_t> begins;
+  for (size_t i = half; i < pieces.begins.size(); i += 2) begins.push_back(pieces.begins[i]);
+  if (!IsInMemory(input)) {
+    auto positions = std::make_shared<std::pmr::vector<uint64_t>>();
+    uint64_t next = 0;
+    for (const auto begin : begins) {
+      const auto end = std::min(RowsOf(input), begin + pieces.rows);
+      for (next = std::max(next, begin); next < end; ++next) positions->push_back(next);
+    }
+    return std::make_shared<Input>(input.scan->FetchPositions(std::move(positions)));
+  }
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+  const auto resource = std::make_shared<BudgetResource>(budget);
+  std::pmr::vector<Batch> batches(resource.get());
+  VisitSomeRows(input, wanted, begins, pieces.rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
+    std::vector<Column> part(columns.begin(), columns.end());
+    for (auto& column : part) column.offset += row;
+    batches.push_back(MakeUncheckedBatch(budget, input.schema, count, part));
+  });
+  return std::make_shared<Input>(MakeTable(input.schema, resource, std::move(batches)));
+}
+
+// Whether the only key is a column of which the metadata of a file say that.
+bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
+  if (keys.size() != 1 || !rows.input->scan || rows.plan->upstream) return false;
+  const auto plan = BindSelect(*rows.plan, {keys.begin(), keys.end()});
+  return !plan.upstream && plan.values.front()->op == Op::Column && rows.input->scan->HasFewValues(plan.values.front()->column);
+}
+
+// The columns of the input that the keys and the filters need.
+std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys) {
+  JoinChild part{std::make_shared<Input>(input), std::make_shared<const BoundPlan>(keys)};
+  std::vector<SharedProducer> none;
+  PruneColumns(part, none);
+  const auto* bottom = part.plan.get();
+  while (bottom->upstream) bottom = bottom->upstream.get();
+  std::vector<bool> wanted(input.schema.fields.size());
+  for (const auto* all : {&bottom->predicates, &bottom->values})
+    for (const auto& value : *all) VisitColumnRefs(*value, [&](size_t column) { wanted[column] = true; });
+  return wanted;
+}
+
+// The same plan with a stage below it that hands on the rows of the input. A scan of chosen rows takes no filters.
+std::shared_ptr<const BoundPlan> AfterReading(const BoundPlan& plan, const Schema& schema) {
+  CheckStack();
+  auto copy = std::make_shared<BoundPlan>(plan);
+  if (plan.upstream) copy->upstream = AfterReading(*plan.upstream, schema);
+  else copy->upstream = std::make_shared<const BoundPlan>(BindInput(schema));
+  return copy;
+}
+
+int64_t Int64At(const Column& column, uint64_t row) {
+  int64_t value;
+  std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(value), sizeof(value));
+  return value;
+}
+uint64_t TextLength(const Column& column, uint64_t row) {
+  const auto offset = [&](uint64_t at) {
+    uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
+    std::memcpy(&value, column.offsets.data() + (column.offset + at) * column.offset_width, column.offset_width);
+    return value;
+  };
+  return offset(row + 1) - offset(row);
+}
+}  // namespace
+
+std::atomic<uint64_t>& RowsForGroupLook() {
+  static std::atomic<uint64_t> rows{4'000'000};
+  return rows;
+}
+
+std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys) {
+  const auto& input = *rows->input;
+  if (keys.empty() || (!input.table && !input.scan) || RowsOf(input) < RowsForGroupLook().load(std::memory_order_relaxed)) return {};
+  // The host can take any time to answer.
+  if (input.scan && (input.scan->ReadsHostFiles() || (!input.scan->IsInMemory() && !input.scan->CanFetchPositions()))) return {};
+  for (const auto* stage = rows->plan.get(); stage; stage = stage->upstream.get())
+    if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
+        stage->host_groups || stage->distinct != BoundPlan::Distinct::None) return {};
+  if (ChoosePieces(input).begins.empty() || HasFewValues(*rows, keys)) return {};
+  return std::make_shared<const GroupLook>(std::move(rows), std::vector<Expr>(keys.begin(), keys.end()));
+}
+
+bool HasMemoryFor(const GroupLook& look, uint64_t limit) {
+  constexpr uint64_t kRowBytes = 512;  // 64 MiB for most looks.
+  const auto pieces = ChoosePieces(*look.rows->input);
+  return limit >= pieces.begins.size() * pieces.rows * kRowBytes;
+}
+
+std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
+  const auto pieces = ChoosePieces(*look.rows->input);
+  std::vector<Expr> columns, keys;
+  for (const auto& key : look.keys) {
+    const auto& node = ExprAccess::Get(key);
+    const auto name = "k" + std::to_string(keys.size());
+    columns.push_back((node.op == Op::Alias ? ExprAccess::Share(node.left) : key).Alias(name));
+    keys.push_back(Col(name));
+  }
+  const auto& [binding, input, plan] = std::tie(look.rows->binding, look.rows->input, look.rows->plan);
+  const auto wanted = ColumnsFor(*input, BindSelect(*plan, columns));
+  const auto after = AfterReading(*plan, input->schema);
+  const auto half = [&](size_t half) {
+    auto all = columns;
+    all.push_back(Lit(static_cast<int64_t>(half)).Alias("half"));
+    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfHalf(*input, wanted, pieces, half), after)).Select(std::move(all));
+  };
+  return QueryAccess::Share(half(0).UnionAll(half(1)).GroupBy(std::move(keys), {CountRows().Alias("rows"), Col("half").Min().Alias("first"), Col("half").Max().Alias("last")}));
+}
+
+GroupGuess Guess(const GroupLook& look, const Table& result) {
+  const size_t keys = look.keys.size();
+  uint64_t rows = 0, text = 0, groups = 0, first = 0, second = 0;
+  for (const auto& batch : result.batches()) {
+    const auto columns = Columns(batch);
+    groups += batch.num_rows();
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) {
+      const auto count = static_cast<uint64_t>(Int64At(columns[keys], row));
+      rows += count;
+      first += !Int64At(columns[keys + 1], row);
+      second += Int64At(columns[keys + 2], row);
+      for (size_t k = 0; k < keys; ++k)
+        if (batch.schema().fields[k].type.has_byte_offsets()) text += count * TextLength(columns[k], row);
+    }
+  }
+  if (!rows) return {};
+  const auto pieces = ChoosePieces(*look.rows->input);
+  const auto part = static_cast<double>(rows), different = static_cast<double>(groups);
+  GroupGuess guess;
+  guess.rows = part * std::max(1.0, static_cast<double>(RowsOf(*look.rows->input)) / static_cast<double>(pieces.begins.size() * pieces.rows));
+  // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
+  const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
+  guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
+  const auto fields = std::span(result.schema().fields).first(keys);
+  const bool nested = std::ranges::any_of(fields, [](const Field& field) { return field.type.is_nested(); });
+  guess.key_bytes = nested ? HUGE_VAL : static_cast<double>(text) / part;
+  return guess;
+}
+
+namespace {
+// Only the first context looks. The others come when the pipeline is there.
+class Looks {
+ public:
+  Looks(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
+        std::function<PreparedPipeline(const StageChoices&)> prepare)
+      : looks_(std::move(looks)), output_(std::move(output)), limit_(limit), spill_(spill), room_(limit / 2), prepare_(std::move(prepare)),
+        invocations_(contexts) {}
+
+  InvokeResult Invoke(QueryState& query, size_t context) {
+    if (prepared_.load(std::memory_order_acquire)) {
+      auto& invoke = invocations_[context];
+      if (!invoke) invoke = pipeline_.invoke;
+      return invoke(query, context);
+    }
+    if (context) return InvokeResult::Waiting;
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (!look_output_) {
+      look_output_ = std::make_shared<OutputState>();
+      look_output_->internal_sink = true;
+      SetPipeline(look_, PrepareQuery(*LookQuery(*looks_[next_].look), look_output_, true, 1, limit_));
+    }
+    const auto result = look_.invoke(query, context);
+    if (result == InvokeResult::Cancelled || query.IsTerminal() || query.HasOutstandingIO(context)) return result;
+    std::optional<Table> answer;
+    {
+      std::lock_guard lock(look_output_->mutex);
+      answer = std::move(look_output_->table);
+    }
+    if (!answer) return result;
+    const auto& at = looks_[next_];
+    two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, *answer)));
+    answer.reset();
+    SetPipeline(look_, {});
+    look_output_.reset();
+    if (++next_ < looks_.size()) return InvokeResult::Ready;
+    SetPipeline(pipeline_, prepare_({spill_, std::make_shared<const std::unordered_map<const GroupLook*, bool>>(std::move(two_steps_))}));
+    prepare_ = {};
+    if (output_->op && output_->op_above) output_->op->Parent(output_->op_above);
+    prepared_.store(true, std::memory_order_release);
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  void RequestCancel() {
+    std::shared_ptr<const std::function<void()>> cancel;
+    {
+      std::lock_guard lock(cancel_mutex_);
+      cancelled_ = true;
+      cancel = cancel_;
+    }
+    if (cancel) (*cancel)();
+  }
+
+ private:
+  void SetPipeline(PreparedPipeline& to, PreparedPipeline pipeline) {
+    to = std::move(pipeline);
+    const auto cancel = to.cancel_sources ? std::make_shared<const std::function<void()>>(to.cancel_sources) : nullptr;
+    bool cancelled;
+    {
+      std::lock_guard lock(cancel_mutex_);
+      cancel_ = cancel;
+      cancelled = cancelled_;
+    }
+    if (cancelled && cancel) (*cancel)();
+  }
+
+  // One step has a set of (group, x) for all groups. With many groups each thread has a part of nearly every one, and to put these
+  // together takes longer than the first of two steps, which groups by the keys and x. With few groups it is the other way
+  // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
+  // enough even if no two rows are alike, for all groupings of the query together. So no query fails because of two steps.
+  bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
+    // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
+    const bool alone = invocations_.size() == 1;
+    if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8 : 1)) return false;
+    if (!spill_) {
+      if (alone || !at.costs.row_bytes) return false;
+      const auto bytes = guess.rows * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));
+      if (bytes > static_cast<double>(room_)) return false;
+      room_ -= static_cast<uint64_t>(bytes);
+    }
+    return true;
+  }
+
+  const std::vector<LookAt> looks_;
+  const std::shared_ptr<OutputState> output_;
+  const uint64_t limit_;
+  const bool spill_;
+  uint64_t room_;
+  std::function<PreparedPipeline(const StageChoices&)> prepare_;
+  std::unordered_map<const GroupLook*, bool> two_steps_;
+  size_t next_ = 0;
+  std::shared_ptr<OutputState> look_output_;
+  PreparedPipeline look_, pipeline_;
+  std::vector<Invocation> invocations_;  // Each context runs its own copy.
+  std::atomic<bool> prepared_{false};
+  std::mutex cancel_mutex_;
+  std::shared_ptr<const std::function<void()>> cancel_;
+  bool cancelled_ = false;
+};
+}  // namespace
+
+PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
+                           std::function<PreparedPipeline(const StageChoices&)> prepare) {
+  const auto first = std::make_shared<Looks>(std::move(looks), std::move(output), contexts, limit, spill, std::move(prepare));
+  return {[first](QueryState& query, size_t context) { return first->Invoke(query, context); }, limit, true, [first] { first->RequestCancel(); }};
+}
+}  // namespace quixote::detail

@@ -1414,6 +1414,27 @@ class Plan final : public ScanPlan {
     }
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  std::vector<uint64_t> CheapPositions() const override {
+    std::vector<uint64_t> begins;
+    for (const auto& group : metadata.groups)
+      if (group.rows > 0) begins.push_back(group.ordinal);
+    return begins;
+  }
+  bool HasFewValues(size_t c) const override {
+    // A few row groups stand for all. A value takes eight bytes or more in a dictionary, a text four for its length. If a
+    // dictionary has gone too far, a writer goes on without, but one that small has not.
+    constexpr double kValueBytes = 8, kRowsPerValue = 256;
+    const auto& groups = metadata.groups;
+    if (metadata.schema.fields[c].type.is_nested()) return false;
+    for (size_t g = 0; g < groups.size(); g += std::max<size_t>(1, groups.size() / 4)) {
+      if (groups[g].MadeUp(c) || !groups[g].rows) continue;
+      const auto chunk = groups[g].Column(c);
+      if (chunk.dictionary_bytes <= 0 || chunk.length <= 0) return false;
+      const double unpacked = std::max(1.0, static_cast<double>(chunk.uncompressed_bytes) / static_cast<double>(chunk.length));
+      if (static_cast<double>(chunk.dictionary_bytes) * unpacked / kValueBytes > static_cast<double>(groups[g].rows) / kRowsPerValue) return false;
+    }
+    return true;
+  }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.
     constexpr size_t kSample = 4;

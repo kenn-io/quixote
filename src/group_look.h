@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "distinct_steps.h"
+#include "expression.h"
+#include "quixote/batch.h"
+
+namespace quixote::detail {
+struct QueryData;
+struct PreparedPipeline;
+struct OutputState;
+
+// Of a grouping with count(DISTINCT x) and other aggregates. Whether one step or two are faster (DistinctInTwoSteps) depends on how
+// many groups there are, and no metadata tell that for a text, for several keys or for an expression. So the query looks at a few
+// rows when it starts, before it prepares its pipeline. The planner does not: to read rows takes threads and memory, which can
+// belong to another query of the application that waits for this one to be planned.
+struct GroupLook {
+  std::shared_ptr<const QueryData> rows;  // What the grouping reads.
+  std::vector<Expr> keys;
+};
+// Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
+std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys);
+// Whether a query with this memory limit can look. With little memory it needs all of it for its own work.
+bool HasMemoryFor(const GroupLook& look, uint64_t limit);
+// Its plan. The result has a row for each different group among these few rows, see Guess().
+std::shared_ptr<const QueryData> LookQuery(const GroupLook& look);
+struct GroupGuess {
+  double rows = 0;       // that the grouping reads, after its filters,
+  double groups = 0;     // that it makes of them,
+  double key_bytes = 0;  // and what the texts of the keys of a row take. Without end for lists, structs and maps: nobody has counted.
+};
+GroupGuess Guess(const GroupLook& look, const Table& result);
+// Fewer rows are grouped before a better plan could save the time of the look. Tests set less.
+std::atomic<uint64_t>& RowsForGroupLook();
+
+// What a query decides before it prepares its pipeline.
+struct StageChoices {
+  bool spill = false;  // Whether its stages can write to disk.
+  std::shared_ptr<const std::unordered_map<const GroupLook*, bool>> two_steps = {};  // For each grouping that it has looked at.
+  bool InTwoSteps(const BoundPlan& stage) const {
+    if (two_steps) if (const auto it = two_steps->find(stage.look.get()); it != two_steps->end()) return it->second;
+    return spill && stage.many_groups;
+  }
+};
+struct LookAt {
+  std::shared_ptr<const GroupLook> look;
+  TwoStepCosts costs;
+};
+// The query looks before it prepares its pipeline with the answers.
+PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
+                           std::function<PreparedPipeline(const StageChoices&)> prepare);
+}  // namespace quixote::detail
