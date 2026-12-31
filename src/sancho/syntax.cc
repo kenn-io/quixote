@@ -1745,6 +1745,7 @@ void ParseFile(const Files::File& file, Declared& declared, const std::vector<st
         Refuse(place, "there is no '" + name + "' in " + line.path, names.empty() ? "it declares nothing that others can use" : "it has " + List(names));
       }
       if (name[0] == '_') Refuse(place, "'" + name + "' stays inside of " + line.path, "a name that begins with `_` is only for the file that declares it");
+      if (const auto twice = taken.find(name); twice != taken.end() && twice->second == line.path) Refuse(place, "'" + name + "' is taken from " + line.path + " twice", "leave one of them out");
       need_free(name, place);
       if (const auto found = other.tables.find(name); found != other.tables.end()) tables.insert(*found);
       if (const auto found = other.constants.find(name); found != other.constants.end()) constants.insert(*found);

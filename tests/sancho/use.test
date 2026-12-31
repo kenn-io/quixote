@@ -134,6 +134,71 @@ table result: each row of trades
 Sancho error at line 2, column 5: 'vwap' has a value above
     choose another name
 
+program error Invalid
+use vwap, in_cents, vwap from "library/prices.sancho"
+
+table result: each row of trades
+  y = 1
+----
+Sancho error at line 1, column 21: 'vwap' is taken from library/prices.sancho twice
+    leave one of them out
+
+# Two files and the program can each say what they need of a table. It is one table in the session.
+file sizes.sancho
+input trades
+  size : int
+
+table all_of_them: one group of trades
+  size = sum(size)
+----
+
+program
+use large from "library/inputs.sancho"
+use all_of_them from "sizes.sancho"
+
+input trades
+  sym : text
+  price : float
+
+table result: each group of trades by sym
+  high = max(price)
+  size = max(all_of_them.size)
+----
+sym utf8  high float64  size int64
+A         13.0          50
+B         7.0           50
+
+# A value that is made from another one, and a table that stands for a parameter if nobody gives one: both are those of the file.
+file defaults.sancho
+let step = 2
+let least = step * 5
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table large: each row of trades where size >= least
+  keep size
+
+table with_large(T, others = large): each row of T
+  size = size
+  n    = count(others of sym through ts)
+----
+
+program
+let step = 1000
+let large = 7
+use trades, with_large from "defaults.sancho"
+
+table result = with_large(trades)
+----
+sym utf8  ts timestamp(ns, UTC)   size int64  n int64
+A         2026-01-05 14:30:02+00  5           0
+A         2026-01-05 14:30:40+00  15          1
+A         2026-01-05 14:31:10+00  20          2
+B         2026-01-05 14:30:07+00  10          1
+
 # The files that are there.
 program error Invalid
 use vwap from "prices.sancho"
@@ -142,7 +207,7 @@ table result: each row of trades
   y = 1
 ----
 Sancho error at line 1, column 15: there is no file 'prices.sancho'
-    the caller has given 'library/bars.sancho', 'library/inputs.sancho', 'library/other.sancho', 'library/prices.sancho'
+    the caller has given 'defaults.sancho', 'library/bars.sancho', 'library/inputs.sancho', 'library/other.sancho', 'library/prices.sancho', 'sizes.sancho'
 
 program error Invalid
 use vwap from library
