@@ -18,6 +18,7 @@
 #include "vendor/parquet/parquet_types.h"
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
+#include <cmath>
 #include <cstring>
 #include <utility>
 #include "quixote/error.h"
@@ -294,11 +295,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     }
     if (decoding_) {
       if (!AdvanceDecoder(decode_bytes)) return false;
-      auto decoded = std::move(decoded_).Freeze();
-      if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
-      encoded_.data = std::move(decoded);
-      decoding_ = false;
-      FinishPage(std::move(encoded_));
+      FinishDecoded();
       continue;
     }
     page_ = {};
@@ -327,6 +324,34 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     } else LoadPage(std::move(page));
   }
   return true;
+}
+
+void ColumnReader::FinishDecoded() {
+  auto decoded = std::move(decoded_).Freeze();
+  if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
+  encoded_.data = std::move(decoded);
+  decoding_ = false;
+  FinishPage(std::move(encoded_));
+}
+
+FloatEntries ColumnReader::ReadFloatEntries(PageInput& dictionary) {
+  if (!dictionary.Prepare()) Invalid("truncated Parquet dictionary");
+  auto page = dictionary.Take();
+  if (page.type != format::PageType::DICTIONARY_PAGE || page.skipped) Invalid("invalid Parquet dictionary page order");
+  LoadPage(std::move(page));
+  while (decoding_)
+    if (size_t quantum = SIZE_MAX; AdvanceDecoder(quantum)) FinishDecoded();
+  FloatEntries found;
+  const auto look = [&]<class Float>(Float value) {
+    for (size_t at = 0; at + sizeof(value) <= dictionary_.size(); at += sizeof(value)) {
+      std::memcpy(&value, dictionary_.data() + at, sizeof(value));
+      found.nan |= std::isnan(value);
+      if (value == 0) (std::signbit(value) ? found.minus_zero : found.zero) = true;
+    }
+  };
+  if (type_ == Type::Float32) look(float{});
+  else look(double{});
+  return found;
 }
 
 void ColumnReader::CheckDictionary(const Page& page) const {
