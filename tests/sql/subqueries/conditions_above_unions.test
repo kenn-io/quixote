@@ -1,0 +1,206 @@
+# A condition above a UNION ALL. With files, it can move into the branches, which name their columns, compute some of them and
+# leave others out. Each table has rows that a condition here drops, and the statistics of its file say so. The queries have no
+# view, because the test of Parquet files would write its rows into one.
+
+statement ok
+CREATE TABLE y1 (day BIGINT, shop INTEGER, price DOUBLE, note VARCHAR)
+
+statement ok
+CREATE TABLE y2 (day BIGINT, shop INTEGER, price DOUBLE, note VARCHAR)
+
+statement ok
+CREATE TABLE y3 (day BIGINT, shop INTEGER, price DOUBLE, note VARCHAR)
+
+statement ok
+INSERT INTO y1 VALUES (1, 1, 10, 'a'), (2, 2, 20, 'b'), (3, NULL, 30, NULL), (4, 1, NULL, 'd'), (5, 2, 50, 'e'), (NULL, 3, 60, 'f')
+
+statement ok
+INSERT INTO y2 VALUES (11, 1, 110, 'a'), (12, 2, 120, NULL), (13, 3, 130, 'c'), (14, NULL, 140, 'd')
+
+statement ok
+INSERT INTO y3 VALUES (21, 3, 210, 'x'), (22, 2, 220, 'y'), (23, 1, 230, 'z')
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT * FROM sales WHERE d = 12
+----
+d int64  n utf8  s int32  p float64  year int64
+12       NULL    2        120.0      2
+
+# Nothing above reads the column of the condition, and the others keep their places.
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT p, s FROM sales WHERE d BETWEEN 13 AND 21 ORDER BY p
+----
+p float64  s int32
+130.0      3
+140.0      NULL
+210.0      3
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT count(*) AS n FROM sales WHERE d > 20
+----
+n int64
+3
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT sum(p) AS p, max(d) AS d, min(n) AS n FROM sales WHERE d < 3 OR d > 22
+----
+p float64  d int64  n utf8
+260.0      23       a
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT * FROM sales WHERE d IS NULL
+----
+d int64  n utf8  s int32  p float64  year int64
+NULL     f       3        60.0       1
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT count(*) AS n FROM sales WHERE d = 7
+----
+n int64
+0
+
+# A condition on the constant that each branch gives, and one that can fail beside others.
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT year, count(*) AS n, sum(p) AS p FROM sales WHERE year <> 2 AND d IN (1, 2, 12, 22) GROUP BY year ORDER BY year
+----
+year int64  n int64  p float64
+1           2        30.0
+3           1        220.0
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT d, 60 // (d - 12) AS q FROM sales WHERE d >= 13 AND 60 // (d - 12) > 5 ORDER BY d
+----
+d int64  q int64
+13       60
+14       30
+21       6
+22       6
+
+# Two readers that want other rows, and one of its groups.
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT a.s, a.n AS first, b.n AS last FROM (SELECT s, count(*) AS n FROM sales WHERE d < 6 GROUP BY s) a
+JOIN (SELECT s, count(*) AS n FROM sales WHERE d >= 21 GROUP BY s) b USING (s) ORDER BY a.s
+----
+s int32  first int64  last int64
+1        2            1
+2        2            1
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT * FROM (SELECT d, count(*) AS n, max(p) AS p FROM sales GROUP BY d) g WHERE d = 14
+----
+d int64  n int64  p float64
+14       1        140.0
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT l.d, l.p, r.shop, r.price FROM sales l LEFT JOIN y3 r ON l.d + 10 = r.day WHERE l.d BETWEEN 11 AND 12 ORDER BY 1
+----
+d int64  p float64  shop int32  price float64
+11       110.0      3           210.0
+12       120.0      2           220.0
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT d, lag(p) OVER (ORDER BY d) AS before FROM sales WHERE d >= 14 ORDER BY d
+----
+d int64  before float64
+14       NULL
+21       140.0
+22       210.0
+23       220.0
+
+# Branches of other kinds: one that computes the column, and those in which a LIMIT, a DISTINCT or a grouping comes first.
+query
+SELECT d, p FROM (SELECT day AS d, price AS p FROM y1 UNION ALL SELECT day - 10, price FROM y2 UNION ALL SELECT day - 20, price FROM y3) t WHERE d = 2 ORDER BY p
+----
+d int64  p float64
+2        20.0
+2        120.0
+2        220.0
+
+query
+SELECT d, p FROM (SELECT day AS d, price AS p FROM y1 UNION ALL (SELECT day, price FROM y2 ORDER BY day LIMIT 2) UNION ALL SELECT day, price FROM y3) t
+WHERE d >= 12 ORDER BY d
+----
+d int64  p float64
+12       120.0
+21       210.0
+22       220.0
+23       230.0
+
+query
+SELECT d, s FROM (SELECT DISTINCT day // 10 AS d, shop AS s FROM y1 UNION ALL SELECT DISTINCT day // 10, shop FROM y2 UNION ALL SELECT day, shop FROM y3) t
+WHERE d = 1 ORDER BY s
+----
+d int64  s int32
+1        1
+1        2
+1        3
+1        NULL
+
+query
+SELECT s, d FROM (SELECT shop AS s, max(day) AS d FROM y1 GROUP BY shop UNION ALL SELECT shop, max(day) FROM y2 GROUP BY shop UNION ALL SELECT shop, day FROM y3) t
+WHERE d > 13 ORDER BY d
+----
+s int32  d int64
+NULL     14
+3        21
+2        22
+1        23
+
+# The branches have other types, and the union has one for both.
+query
+SELECT x FROM (SELECT day AS x FROM y1 UNION ALL SELECT price FROM y2 UNION ALL SELECT shop FROM y3) t WHERE x > 120 ORDER BY x
+----
+x float64
+130.0
+140.0
+
+# Below a DISTINCT and in a branch of another union.
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT DISTINCT s FROM sales WHERE d > 11 AND d < 23 ORDER BY s
+----
+s int32
+2
+3
+NULL
+
+query
+WITH sales AS (SELECT day AS d, note AS n, shop AS s, price AS p, 1 AS year FROM y1
+  UNION ALL SELECT day, note, shop, price, 2 FROM y2 UNION ALL SELECT day, note, shop, price, 3 FROM y3)
+SELECT count(*) AS n, max(d) AS d FROM (SELECT d FROM sales WHERE d > 21 UNION ALL SELECT s FROM sales WHERE d < 2) t WHERE d <> 22
+----
+n int64  d int64
+2        23
+
+# Two rows for one value are an error, although nobody reads it and the condition wants no row of this branch. DuckDB does not
+# compute the value then.
+skipif duckdb
+statement error Invalid
+SELECT count(*) FROM (SELECT day AS d, (SELECT shop FROM y2 WHERE y2.day > 0) AS x FROM y1 UNION ALL SELECT day, shop FROM y3) t WHERE d > 21
+----
+scalar subquery returned more than one row

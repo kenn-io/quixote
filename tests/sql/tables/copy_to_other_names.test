@@ -1,0 +1,26 @@
+# COPY writes Parquet unless FORMAT says something else. So a name that promises another kind of file is an error, before a file is opened.
+# DuckDB goes by the ending. Here it fails because there is no such folder.
+statement ok
+CREATE TABLE t AS SELECT 1 AS a
+
+statement error NotImplemented
+COPY t TO 'no.such.folder/result.csv'
+----
+line 1, column 11: 'no.such.folder/result.csv' is the name of a CSV file, and COPY writes only Parquet and Vortex. Write (FORMAT PARQUET) behind it for a Parquet file with this name
+
+# The same for packed files, capital letters and beside other options.
+statement error NotImplemented
+COPY (SELECT a FROM t) TO 'no.such.folder/RESULT.JSON.gz' (OVERWRITE false, COMPRESSION zstd)
+----
+line 1, column 27: 'no.such.folder/RESULT.JSON.gz' is the name of a JSON file
+
+statement error Invalid
+COPY t TO 'no.such.folder/result.vortex'
+----
+line 1, column 11: 'no.such.folder/result.vortex' is the name of a Vortex file, and COPY writes Parquet. Write (FORMAT VORTEX) behind it
+
+# A wrong FORMAT comes first.
+statement error NotImplemented
+COPY t TO 'no.such.folder/result.csv' (FORMAT CSV)
+----
+COPY only supports FORMAT PARQUET or FORMAT VORTEX

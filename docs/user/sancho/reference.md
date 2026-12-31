@@ -245,7 +245,7 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 - **Slow in this release:** over a range of time, a function that also uses the current row inside goes through the whole series for each
   row, as in `sum(near.price - price)` or `count(near where near.price > price)`.
   With 20,000 rows in one series that takes seconds. The same as a [join with a range in SQL](../sql.md#joins-and-common-table-expressions)
-  takes milliseconds. Functions of the other table alone take milliseconds, also `arg_max(near.price, near.size)`.
+  takes milliseconds. Functions of the other table alone take milliseconds, also `median(near.price)` and `corr(near.price, near.size)`.
 - `count(own)` counts the rows, `exists(own)` asks whether there is one, and `count(own where own.size > 100)` counts some of
   them. All others take a column: `sum(own.size)`, `max(own.price * own.size)`.
 - For a table without a series there is no `last(T through ts)`. Write `last((market as m through ts).price)`.
@@ -625,7 +625,7 @@ These belong to the language, and the message for them ends with `is not support
 - **Declarations:** `use`, and a [table with parameters](#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `median`, `quantile`, `std`, `corr`, `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
+- **Functions:** `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
   [a table of groups](functions.md#over-many-rows).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
@@ -634,7 +634,7 @@ These belong to the language, and the message for them ends with `is not support
 ## Together with SQL
 
 Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone or a column with a space in its
-name, and calculate what it cannot do yet, such as a median:
+name, and calculate what it cannot do yet, such as a rank:
 
 ```sql
 --8<-- "examples/sancho/views.sql"
@@ -642,8 +642,8 @@ name, and calculate what it cannot do yet, such as a median:
 
 For the other direction, `session.register("result", session.sancho(program))` lets SQL read the result.
 
-**Sancho cannot look into a view.** There, "nothing from the future" [is up to you](time.md#what-sancho-cannot-know). `middle` above has
-the later trades in it too, so beside a single trade it tells the future.
+**Sancho cannot look into a view.** There, "nothing from the future" [is up to you](time.md#what-sancho-cannot-know). `place` above
+depends on the later trades too, so beside a single trade it tells the future.
 
 ## Grammar
 

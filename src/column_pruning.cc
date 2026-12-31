@@ -801,6 +801,15 @@ bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
   return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
 }
 
+NarrowedStage Narrow(const BoundPlan& stage, size_t input_columns) {
+  const ColMask all(stage.schema.fields.size(), 1);
+  const auto needed = RequireForStage(stage, input_columns, all, false);
+  auto map = BuildSlots(needed.in_needed);
+  ColMask kept;
+  auto narrowed = RewriteStage(stage, nullptr, needed.in_needed, map, all, kept, false);
+  return {std::move(map.cols), std::move(narrowed)};
+}
+
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
   const bool host_tables = ReadsHostTable(*root.input) ||
       std::ranges::any_of(producers, [](const auto& p) { return ReadsHostTable(*p.input); });
