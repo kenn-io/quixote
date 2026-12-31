@@ -4221,11 +4221,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
-      if (ast.filter) {
-        auto unfiltered = ast;
-        unfiltered.filter.reset();
-        RefuseUnsupportedCall(st, unfiltered, cols);
-        Fail(ast.pos, "FILTER is only valid on aggregate functions");
+      if (ast.filter || ast.flag) {
+        auto plain = ast;
+        plain.filter.reset();
+        plain.flag = false;
+        RefuseUnsupportedCall(st, plain, cols);
+        Fail(ast.pos, std::string(ast.filter ? "FILTER" : "DISTINCT") + " is only valid on aggregate functions");
       }
       if (auto bound = BindDateFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
       if (auto bound = BindMathFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
