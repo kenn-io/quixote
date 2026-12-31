@@ -248,6 +248,13 @@ void KeysThatSubqueriesNeed(const std::shared_ptr<Runtime>& runtime) {
   for (const std::string value : {"sum(x)", "sum(x * 2 + 1)", "max(abs(x % 7))", "avg(x // 10)", "count(*) FILTER (WHERE x > 4)", "CAST(sum(x) AS TINYINT)", "median(x)", "quantile_cont(x, 0.9)",
                                   "stddev(x)", "corr(x, k)", "arg_max(s, x)", "list(x)", "string_agg(s, ',')", "count(DISTINCT x)", "sum(DISTINCT x)", "count(DISTINCT x) + median(x)", "min(s)", "any_value(s)"})
     Check(session, {{"SELECT (SELECT " + value + " FROM few WHERE few.k = o.k) FROM many o", {{"semi join", 0}}}});
+  // A subquery that finds one row is a join. It looks for the keys first if there are few of them, or if a value could fail.
+  Run(session, {"CREATE TABLE one_each AS SELECT range AS k, range * 2 AS x, range::VARCHAR AS s FROM range(100)", "CREATE TABLE three AS SELECT * FROM (VALUES (5), (7), (500)) AS v(k)"});
+  Check(session, {
+      {.sql = "SELECT (SELECT x FROM one_each e WHERE e.k = o.k) AS x FROM many o", .shown = {{"left join with one partner (", 1}, {"semi join", 0}, {"group [", 0}}},
+      {.sql = "SELECT (SELECT s::INTEGER FROM one_each e WHERE e.k = o.k) AS x FROM many o", .shown = {{"left join with one partner (", 1}, {"semi join", 1}, {"group [", 0}}},
+      {.sql = "SELECT k, (SELECT x FROM one_each e WHERE e.k = o.k) AS x FROM three o ORDER BY k", .shown = {{"left join with one partner (", 1}, {"semi join", 1}, {"group [", 0}},
+       .rows = Strings{"5 | 10", "7 | 14", "500 | NULL"}}});
 }
 
 // Joins that give one row for each group, conditions that are one key, and nothing between two joins.

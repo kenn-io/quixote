@@ -75,3 +75,31 @@ id int64  price int64
 2         3
 6         10
 6         NULL
+
+# A view and a WITH that two places read. An item without a price has none, and its count is 0.
+statement ok
+CREATE VIEW priced AS SELECT id, item, (SELECT price FROM prices p WHERE p.item = s.item) AS price, (SELECT count(*) FROM prices p WHERE p.item = s.item) AS n FROM sold s WHERE item NOT IN (2, 4) OR item IS NULL
+
+query
+SELECT a.id, a.price, a.n, b.price AS same_item FROM priced a LEFT JOIN priced b ON b.item = a.item AND b.id <> a.id ORDER BY a.id
+----
+id int64  price int64  n int64  same_item int64
+1         10           1        10
+4         NULL         0        NULL
+5         NULL         0        NULL
+6         10           1        10
+7         NULL         1        NULL
+
+query
+WITH w AS (SELECT id, item, (SELECT price FROM prices p WHERE p.item = s.item) AS price, (SELECT count(*) FROM prices p WHERE p.item = s.item) AS n FROM sold s WHERE item <> 2 AND item <> 4) SELECT a.id, a.price, a.n, (SELECT max(price) FROM w) AS highest FROM w a ORDER BY a.id
+----
+id int64  price int64  n int64  highest int64
+1         10           1        10
+4         NULL         0        10
+6         10           1        10
+7         NULL         1        10
+
+statement error Invalid
+WITH w AS (SELECT id, (SELECT price FROM prices p WHERE p.item = s.item) AS price, (SELECT count(*) FROM prices p WHERE p.item = s.item) AS n FROM sold s) SELECT max(a.price), max(b.price) FROM w a JOIN w b USING (id)
+----
+scalar subquery returned more than one row
