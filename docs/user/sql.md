@@ -214,6 +214,10 @@ Write only one of the two.
 `COPY` replaces a file that is there already. With `(OVERWRITE FALSE)` that is an error, as
 it is by default for `sink_parquet()` in Python.
 
+`COPY` writes Parquet, or Vortex with `(FORMAT VORTEX)`. It does not go by the ending of the name as DuckDB
+does: a name such as `result.csv` or `result.json` is an error, unless you write `(FORMAT PARQUET)` behind it.
+For a CSV file, write the result with PyArrow or Polars.
+
 `INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Through

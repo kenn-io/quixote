@@ -123,6 +123,31 @@ def test_a_file_that_is_not_parquet_is_named(session, folder, damage, text):
         assert str(error.value).endswith(f"(Parquet file '{path}')")
 
 
+@pytest.mark.parametrize("name, kind", [("zones.csv", "a CSV file"), ("zones.TSV.gz", "a TSV file"), ("short.json", "a JSON file"), ("sales.vortex", "a Vortex file")])
+def test_a_file_of_another_kind_is_named(session, folder, name, kind):
+    path = folder / name
+    path.write_bytes(b"id\n" if name.startswith("short") else b"id,zone\n1,Newark Airport\n2,Jamaica Bay\n")
+    for read in (lambda: session.sql(f"SELECT * FROM '{path}'"), lambda: session.sql(f"SELECT * FROM read_parquet('{path}')")):
+        with pytest.raises(ValueError) as error:
+            read()
+        assert str(error.value).startswith(f"'{path}' is not a Parquet file, but {kind} by its name. Read it with ")
+
+
+def test_a_parquet_file_can_have_any_name(session, folder):
+    path = folder / "result.csv"
+    with pytest.raises(NotImplementedError, match="the name of a CSV file"):
+        session.execute(f"COPY (SELECT 1 AS a) TO '{path}'")
+    assert not path.exists()
+    session.execute(f"COPY (SELECT 1 AS a) TO '{path}' (FORMAT PARQUET)")
+    for other in ("result", "result.pq", "result.2026.12", "csv"):
+        session.execute(f"COPY (SELECT 1 AS a) TO '{folder / other}'")
+        assert pq.read_table(folder / other)["a"].to_pylist() == [1]
+    # The name says nothing about a file that is Parquet.
+    assert pa.table(session.sql(f"SELECT * FROM '{path}'").collect())["a"].to_pylist() == [1]
+    session.sql("SELECT 2 AS a").write_parquet(folder / "own.csv")
+    assert pq.read_table(folder / "own.csv")["a"].to_pylist() == [2]
+
+
 def test_a_file_with_another_type_is_named(session, folder):
     pq.write_table(pa.table({"a": ["text"]}), folder / "other.parquet")
     with pytest.raises(ValueError, match="cannot read the column 'a' of these Parquet files together: it is int64 in .* and utf8 in ") as error:
