@@ -425,3 +425,39 @@ def test_dict_probe_large_dict_cache_respects_tight_limit_with_downstream_group_
     got = sess_tight.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
     exp = sess_ref.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
     assert got == exp
+
+
+def test_dict_probe_right_semi_anti_word_boundary_large_dict():
+    # >= 65,536 dictionary entries activates the bits + heads path. Placing hits specifically on
+    # lane 63 (and 191, 319, ...) immediately before all-miss 64-row words ensures MarkPartners
+    # advances from lane 63 to lane 64 and would read stale group IDs from FillDictBlock if
+    # all-zero words of `partners` were left unwritten in `groups`.
+    n_dict = 70_000
+    dict_vals = pa.array([f"k_{i:06d}" for i in range(n_dict)], type=pa.string())
+    n_probe = 200_000
+    # Hit ONLY on lanes 63, 191, 319, ... (i % 128 == 63) so word 1, 3, 5, ... (lanes 64..127, ...)
+    # are completely empty right after a hit on the last lane of the preceding word.
+    codes = [42 if (i % 128 == 63) else (i % n_dict if (i % n_dict) != 42 else 0) for i in range(n_probe)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    # Chunk size 10,240 (a multiple of 1,024) preserves exact 64-row word alignment in every block.
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 10_240), "v": pa.array(range(n_probe), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n_probe), type=pa.int64())})
+    right = pa.table({
+        "k": pa.array(["none0", "none1", "k_000042", "none2", "none3", "none4"], type=pa.string()),
+        "w": pa.array([0, 1, 2, 3, 4, 5], type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess = qx.Session(rt, query_memory_limit=128 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    for sql in [
+        "SELECT r.w, r.k FROM r WHERE EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k) ORDER BY r.w",
+        "SELECT r.w, r.k FROM r WHERE NOT EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k) ORDER BY r.w",
+    ]:
+        exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+        for _ in range(5):
+            got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
+            assert got == exp

@@ -1631,9 +1631,6 @@ class BuildStore {
     if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
   }
   // Sets `partners` as well. If there are none, it returns false and leaves out both.
-  // For every 64-row word of `partners` that has at least one partner, writes `groups` for all
-  // rows of that word (`missing` for rows without a partner); words with no partner may stay
-  // unwritten, except `groups[0]` is written when any row matches.
   bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (SingleStringKey()) {
       const auto& col = Columns(batch)[plan_.left_keys.front()];
@@ -2968,21 +2965,18 @@ class BuildStore {
           }
         }
         scratch.partners[base / 64] = word;
-        if (want_partners) {
-          if (word) {
-            for (uint32_t j = 0; j < n; ++j)
-              scratch.groups[base + j] = ((word >> j) & 1u) ? 0u : missing;
-          }
-        } else {
-          if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
-          if (any || word) {
-            for (uint32_t j = 0; j < n; ++j)
-              scratch.groups[base + j] = ((word >> j) & 1u) ? 0u : missing;
+        if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
+        any |= word;
+        if (any) {
+          std::fill_n(scratch.groups.data() + base, n, missing);
+          uint64_t w = word;
+          while (w) {
+            const uint32_t j = static_cast<uint32_t>(std::countr_zero(w));
+            w &= w - 1;
+            scratch.groups[base + j] = 0u;
           }
         }
-        any |= word;
       }
-      if (any && want_partners && (scratch.partners[0] & 1u) == 0) scratch.groups[0] = missing;
       return any != 0;
     }
 
@@ -3004,26 +2998,18 @@ class BuildStore {
           }
         }
         scratch.partners[base / 64] = word;
-        if (want_partners) {
-          if (word) {
-            std::fill_n(scratch.groups.data() + base, n, missing);
-            uint64_t w = word;
-            while (w) {
-              const uint32_t j = static_cast<uint32_t>(std::countr_zero(w));
-              w &= w - 1;
-              scratch.groups[base + j] = heads[load_code(base + j)];
-            }
-          }
-        } else {
-          if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
-          if (any || word) {
-            for (uint32_t j = 0; j < n; ++j)
-              scratch.groups[base + j] = ((word >> j) & 1u) ? heads[load_code(base + j)] : missing;
+        if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
+        any |= word;
+        if (any) {
+          std::fill_n(scratch.groups.data() + base, n, missing);
+          uint64_t w = word;
+          while (w) {
+            const uint32_t j = static_cast<uint32_t>(std::countr_zero(w));
+            w &= w - 1;
+            scratch.groups[base + j] = heads[load_code(base + j)];
           }
         }
-        any |= word;
       }
-      if (any && want_partners && (scratch.partners[0] & 1u) == 0) scratch.groups[0] = missing;
       return any != 0;
     }
 
