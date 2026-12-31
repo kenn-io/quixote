@@ -1045,6 +1045,10 @@ class TableChecker {
 
   // The step of many rows of another table, if `node` is that or a name for it.
   std::optional<std::size_t> Many(const Node& node) {
+    const auto step = ManyRowsOf(node);
+    return step && held_ && step == held_->first ? held_->second : step;
+  }
+  std::optional<std::size_t> ManyRowsOf(const Node& node) {
     if (node.kind == Node::Kind::Name) return Before(node) == Front::Many ? std::optional(StepOf(many_, node, "calculate this in a table of rows first")) : std::nullopt;
     if (node.kind != Node::Kind::Rows) return {};
     if (const auto seen = written_.find(&node); seen != written_.end()) return seen->second;
@@ -1088,10 +1092,10 @@ class TableChecker {
   }
   // The valid row is the last one of those that a condition lets through. So this has to choose before anybody looks for it, and it can compare with
   // the current row only what a join looks for.
-  static void ChoosesFirst(const Value& condition, std::size_t step, Place place) {
+  static void ChoosesFirst(const Value& condition, std::size_t step, Place place, const std::string& beside = "`valid`") {
     detail::CheckStack();
     if (condition.op == Op::And) {
-      for (const auto& part : condition.parts) ChoosesFirst(*part, step, place);
+      for (const auto& part : condition.parts) ChoosesFirst(*part, step, place, beside);
       return;
     }
     if (const auto [other, current] = Reads(condition, step); !other || !current) return;
@@ -1099,7 +1103,7 @@ class TableChecker {
       const auto a = Reads(*condition.parts[0], step), b = Reads(*condition.parts[1], step);
       if (a.first != a.second && b.first != b.second && a.first != b.first) return;
     }
-    NotYet(place, "a condition that compares with the current row, beside `valid`,", "put it into the function, as in `min(near.bid where near.bid > price)`: it then chooses among the rows that are there");
+    NotYet(place, "a condition that compares with the current row, beside " + beside + ",", "put it into the function, as in `min(near.bid where near.bid > price)`: it then chooses among the rows that are there");
   }
 
   // The rows whose columns the arguments of an aggregate name. An aggregate inside of them has its own.
@@ -1526,7 +1530,7 @@ class TableChecker {
   static const std::map<std::string, Op, std::less<>>& kAggregates() {
     static const std::map<std::string, Op, std::less<>> all{{"count", Op::Count}, {"sum", Op::Sum}, {"mean", Op::Mean}, {"min", Op::Min}, {"max", Op::Max},
                                                             {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr},
-                                                            {"first", Op::First}, {"last", Op::Last}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
+                                                            {"first", Op::First}, {"last", Op::Last}, {"time_mean", Op::TimeMean}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
     return all;
   }
   static bool IsAggregate(const std::string& name) { return words::Has(words::kFunctionsOfRows, name); }
@@ -1609,6 +1613,9 @@ class TableChecker {
       if (rows && !itself) NeedArguments(node, op);
       if (rows) return Over(node, op, *rows, !itself);
     }
+    if (op == Op::TimeMean)
+      NotYet(node.place, node.along || !Grouped() ? "`time_mean` of rows of this table" : "`time_mean` of the rows of a group",
+             "it begins with the row that was valid before the first one, so it takes rows of another table: `time_mean((quotes of sym from start before start + 1 min).bid)`");
     if (!node.along && !Grouped()) {
       // `market through ts` is a comparison, unless the program says that it means rows.
       const auto* rows = node.parts.empty() ? nullptr : node.parts[0].get();
@@ -1662,13 +1669,44 @@ class TableChecker {
 
   // The same over rows of another table. The current row stays as it is.
   ValuePtr Over(const Node& node, Op op, std::size_t rows, bool values) {
+    const auto held = std::exchange(held_, {});
+    if (op == Op::TimeMean) held_ = {rows, WithValid(node, rows)}, rows = held_->second;
     const auto outer = std::exchange(walking_, rows);
     Facts there;
     if (const auto facts = there_.find(rows); facts != there_.end()) there = facts->second;
     const Knowing knowing(known_, std::move(there));
     auto out = Aggregated(node, op, {.kind = Window::Kind::Other}, rows, false, values);
     walking_ = outer;
+    held_ = held;
     return out;
+  }
+  // The step of the same rows with the one that is valid at the start, which a mean over time needs in any case.
+  std::size_t WithValid(const Node& node, std::size_t step) {
+    auto lookup = std::get<Lookup>(out_.steps[step]);
+    const auto& other = above_[lookup.table];
+    if (!other.time) Refuse(node.place, "`time_mean` counts how long each value holds, and the rows of '" + other.name + "' have no time", HowToOrder(other));
+    if (other.columns[*other.time].type.kind == Kind::Date) NotYet(node.place, "`time_mean` of rows of days");
+    if (!lookup.upper) Refuse(node.place, "`time_mean` needs an end of the rows, because the last value holds until then", "write for example `" + Example(other, nullptr, true) + "`");
+    if (lookup.keys.empty() && !other.series.empty())
+      Refuse(node.place, "`time_mean` is about the rows of one series, and these are of all", "write `" + other.name + " of " + (other.series.size() == 1 ? other.columns[other.series[0]].name : "(…)") + " …`");
+    if (lookup.where) ChoosesFirst(*lookup.where, step, node.place, "`time_mean`");
+    if (!lookup.lower || lookup.valid) return step;
+    lookup.valid = true;
+    if (!lookup.where) return LookUp(std::move(lookup));
+    const auto held = out_.steps.size();
+    lookup.where = AtStep(lookup.where, step, held);
+    out_.steps.emplace_back(std::move(lookup));
+    return held;
+  }
+  // The same value where the rows of step `from` are those of step `to`.
+  static ValuePtr AtStep(const ValuePtr& value, std::size_t from, std::size_t to) {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    auto moved = *value;
+    moved.nodes = Value{}.nodes;  // Make() adds those of the parts.
+    for (auto& part : moved.parts) part = AtStep(part, from, to);
+    if (moved.op == Op::Found && moved.step == from) moved.step = to;
+    return Make(std::move(moved));
   }
 
   // `some` says whether there is a row for sure. Without `values` the arguments are the rows themselves.
@@ -1682,7 +1720,7 @@ class TableChecker {
     auto condition = node.condition ? Condition(*node.condition, asked) : nullptr;
     const Knowing knowing(known_, asked.yes);
     std::vector<ValuePtr> parts;
-    const bool quantile = op == Op::Quantile, of_floats = quantile || op == Op::Std || op == Op::Corr;
+    const bool quantile = op == Op::Quantile, of_floats = quantile || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
     if (values)
       for (const auto& part : node.parts)
         if (!quantile || parts.empty()) parts.push_back(Finished(Bind(*part), part->place));
@@ -1701,7 +1739,7 @@ class TableChecker {
     }
     // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
-    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional || op == Op::Std || op == Op::Corr;
+    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
     std::ranges::move(peers, std::back_inserter(parts));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));
@@ -1726,6 +1764,7 @@ class TableChecker {
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
   std::optional<Alias> alias_;                          // The row that a condition is about.
+  std::optional<std::pair<std::size_t, std::size_t>> held_;  // In a mean over time: the step of its rows, and that of the same rows with the valid one.
   std::optional<RowName> beyond_;                       // Its name, where a look along this table hides it.
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.

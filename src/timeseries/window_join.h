@@ -16,6 +16,14 @@ struct RangeAggregates {
   bool valid_at_start = false;   // Whether the last row before the start counts too, if none lies exactly there.
   bool between_units = false;    // Whether no row of the range can lie exactly at the start, as when that lies between two units of the time.
   std::optional<Int128> oldest;  // The distance of the earliest such row.
+  // For a mean over time, which always begins with the row that was valid at the start: distances that are not rounded, in parts of the unit of the time.
+  struct Holding {
+    Int128 unit;  // So many of these parts are one unit.
+    std::optional<Int128> start, valid_for;
+    Int128 end;
+    bool with_valid;  // Whether the range does not end before it starts.
+  };
+  std::optional<Holding> holding;
 };
 // Marks the columns that these aggregates read besides, where `needed` has the marks of their first ones.
 void NeedSecondColumns(const RangeAggregates& all, std::span<uint8_t> needed);
@@ -31,7 +39,7 @@ struct RangeInputs {
   std::vector<std::string> keys;
 };
 RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::string>& keys, const std::string& time,
-                            const std::vector<Expr>& aggregates, const TimeRange& range);
+                            const std::vector<Expr>& aggregates, const TimeRange& range, const std::optional<FrameBound>& held_until = {});
 // `right` has the plan of `inputs`.
 std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right, std::vector<std::string> left_keys,
                                                const std::string& left_time, RangeInputs inputs);

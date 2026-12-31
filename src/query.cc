@@ -566,28 +566,32 @@ Query Compose(const Query& query, const std::vector<Expr>& expressions, bool (*i
 }  // namespace
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
-  if (data_->binding.session != right.data_->binding.session)
+  return detail::QueryAccess::WindowJoin(*this, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(aggregates), std::move(range));
+}
+Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
+                                      std::string right_time, std::vector<Expr> aggregates, TimeRange range, std::optional<FrameBound> held_until) {
+  if (left.data_->binding.session != right.data_->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  if (detail::ComposesReductions(aggregates, detail::ReadsFrame))
-    return Compose(*this, aggregates, detail::ReadsFrame, "the aggregates of a window join require an alias", [](const std::string& name) {
+  if (detail::ComposesReductions(aggregates, detail::ReadsRange))
+    return Compose(left, aggregates, detail::ReadsRange, "the aggregates of a window join require an alias", [](const std::string& name) {
       throw EngineError(ErrorCode::Invalid, "'" + name + "' is no column of the left rows. A value of the other side has to stand inside of an aggregate");
     }, [&](std::vector<Expr> parts) {
-      return WindowJoin(std::move(right), std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range));
+      return WindowJoin(left, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range), std::move(held_until));
     });
   // A step of its own, because the planner may bind the right input again on rows that it shares.
-  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range);
+  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range, held_until);
   const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
-    return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range).plan;
+    return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range, held_until).plan;
   });
   // The results come after the columns of the left rows. The join finds the least or greatest of nested values by keys.
-  detail::NestedKeys nested(data_->plan->schema.fields.size());
+  detail::NestedKeys nested(left.data_->plan->schema.fields.size());
   nested.insert(nested.end(), inputs.nested.begin(), inputs.nested.end());
-  auto join = detail::BindWindowJoin({data_->input, data_->plan}, {read->input, read->plan}, std::move(left_keys),
+  auto join = detail::BindWindowJoin({left.data_->input, left.data_->plan}, {read->input, read->plan}, std::move(left_keys),
                                      left_time, std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   if (std::ranges::any_of(nested, [](const auto& type) { return type.has_value(); })) *plan = detail::BindNestedValues(*plan, nested);
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, read));
+  return Query(std::make_shared<detail::QueryData>(left.data_->binding, std::move(input), std::move(plan), left.data_, read));
 }
 Query Query::UnionAll(Query other) const {
   return detail::QueryAccess::SetOperation(*this, other, detail::SetKind::UnionAll);

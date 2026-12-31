@@ -1,6 +1,7 @@
 """A window join gives each row aggregates over the rows of its series around its time: its arguments and errors in Python. The native
 tests window_join_test and series_types_test check the rows for every type and order."""
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -78,6 +79,69 @@ def test_the_valid_row_with_bounds_finer_than_the_time(session, unit, start, end
     query = left.window_join(right, qe.col("x").sum().alias("x"), on="ts", start=timedelta(microseconds=start), end=timedelta(microseconds=end),
                              closed="left" if age else "both", valid_at_start=True if age is None else timedelta(microseconds=age))
     assert query.collect().to_arrow()["x"].to_pylist() == [found]
+
+
+def over_time(session, values, at, window, unit="us", closed="both", dtype=None, valid=False):
+    """The mean over time of values at these times, for one window (start, end)."""
+    right = pa.table({"ts": pa.array(at, pa.timestamp(unit)), "x": pa.array(values, dtype)})
+    left = pa.table({"ts": pa.array([0], pa.timestamp(unit))})
+    micros = [edge if isinstance(edge, tuple) else timedelta(microseconds=edge) for edge in window]
+    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").time_mean().alias("x"), on="ts",
+                                                 start=micros[0], end=micros[1], closed=closed, valid_at_start=valid)
+    return query.collect().to_arrow()["x"].to_pylist()[0]
+
+
+def test_mean_over_time(session):
+    # From -10 to 0: 2.0 holds for 6, 4.0 for 3 and 8.0 for 1.
+    assert over_time(session, [1.0, 2.0, 4.0, 8.0], [-30, -20, -4, -1], (-10, 0)) == (2 * 6 + 4 * 3 + 8 * 1) / 10
+    assert over_time(session, [4.0, 8.0], [-4, -1], (-10, 0)) == (4 * 3 + 8 * 1) / 4  # Nothing was valid before the first row.
+    assert over_time(session, [2.0, None, 8.0], [-20, -4, -1], (-10, 0)) == (2 * 6 + 8 * 1) / 7  # Nobody knows the value for 3.
+    assert over_time(session, [2.0, 100.0], [-5, 3], (-10, 0)) == 2.0  # What comes after the end does not shorten the last one.
+    for values, at in (([], []), ([None], [-5])):
+        assert over_time(session, values, at, (-10, 0), dtype=pa.float64()) is None
+    # No time counts: the value at the end.
+    assert over_time(session, [2.0, 8.0], [-5, 0], (0, 0)) == 8.0 and over_time(session, [2.0, 8.0], [-5, 0], (0, 0), closed="left") == 2.0
+    assert over_time(session, [8.0], [0], (-10, 0)) == 8.0 and over_time(session, [2.0, None], [0, 0], (-10, 0)) is None
+    assert over_time(session, [2.0], [-5], (0, -1)) is None
+
+
+def test_a_value_that_runs_out_within_the_window(session):
+    # The row is 4 old at the start, so it is valid there, and a mean counts it as a whole. Over time it counts for 2 more, until it is 6 old.
+    age = timedelta(microseconds=6)
+    assert over_time(session, [2.0, 8.0], [-14, -3], (-10, 0), valid=age) == (2 * 2 + 8 * 3) / 5
+    assert over_time(session, [2.0], [-6], (0, 0), valid=age) == 2.0 and over_time(session, [2.0], [-7], (0, 0), valid=age) is None
+
+
+def test_extreme_values_over_time(session):
+    big = 1.7976931348623157e308
+    year = 365 * 86_400_000_000
+    assert over_time(session, [big, big], [-year, -5], (-year, 0)) == big
+    assert over_time(session, [2**63 - 1, 2**63 - 1], [-year, -5], (-year, 0)) == float(2**63 - 1)
+    wide = Decimal("9" * 38)
+    assert over_time(session, [wide, wide], [-year, -5], (-year, 0), dtype=pa.decimal128(38, 0)) == float(wide)
+    assert over_time(session, [5e-324, 5e-324], [-9, -5], (-10, 0)) == 5e-324
+    # What has left the window leaves nothing behind.
+    values = [0.1, 1e300, float("inf"), float("nan"), 0.1, 0.1, 0.3]
+    right = session.from_arrow(pa.table({"ts": pa.array(range(0, 70, 10), pa.timestamp("us")), "x": values}))
+    left = session.from_arrow(pa.table({"ts": pa.array([10, 30, 40, 60, 70], pa.timestamp("us"))}))
+    means = left.window_join(right, qe.col("x").time_mean().alias("x"), on="ts", start=-timedelta(microseconds=10), end=0, closed="left")
+    first, infinite, unknown, same, last = means.collect().to_arrow()["x"].to_pylist()
+    assert (first, infinite, same, last) == (0.1, float("inf"), 0.1, 0.3) and unknown != unknown
+
+
+def test_where_a_mean_over_time_is_refused(session):
+    trades = session.from_arrow(TRADES)
+    with pytest.raises(ValueError, match="a mean over time is a function of a window join"):
+        trades.window(qe.col("price").time_mean().alias("x"), order_by="ts")
+    with pytest.raises(ValueError):
+        trades.group_by("sym").agg(qe.col("price").time_mean().alias("x"))
+    with pytest.raises(ValueError, match="needs an end of the range"):
+        session.from_arrow(NEWS).window_join(trades, qe.col("price").time_mean().alias("x"), on="ts", by="sym", start=0, end=None)
+    with pytest.raises(TypeError, match="a mean over time requires numbers, not"):
+        session.from_arrow(NEWS).window_join(trades, qe.col("venue").time_mean().alias("x"), on="ts", by="sym", start=-MINUTE, end=0)
+    days = session.from_arrow(pa.table({"ts": pa.array([1, 2], pa.date32()), "x": [1.0, 2.0]}))
+    with pytest.raises(NotImplementedError, match="a time that is a date"):
+        days.window_join(days, qe.col("x").time_mean().alias("m"), on="ts", start=(-1, "day"), end=0)
 
 
 def test_functions_of_two_columns(session):

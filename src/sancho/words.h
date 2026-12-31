@@ -42,7 +42,7 @@ inline constexpr auto kFunctions = std::to_array<std::string_view>({
     "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 // Those of many rows.
 inline constexpr auto kFunctionsOfRows = std::to_array<std::string_view>({
-    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "arg_min", "arg_max"});
+    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
     "single", "any", "every", "rank", "place", "decayed_mean"});
 

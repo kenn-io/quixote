@@ -71,9 +71,13 @@ class WindowJoin final : public SeriesProbe {
     auto& work = static_cast<Work&>(local);
     std::pmr::vector<RowRange> ranges(range.count, resource_.get());
     std::pmr::vector<RangeFunctions::Stretch> stretches(resource_.get());
-    FindRanges(range, work, ranges, stretches);
+    Held held(resource_.get());
+    if (aggregates_.holding) held.ranges.resize(range.count), held.spans.resize(range.count);
+    FindRanges(range, work, ranges, stretches, held);
     std::pmr::vector<uint32_t> places(resource_.get());
-    OrderRanges(ranges, stretches, places);
+    OrderRanges(ranges, stretches, places, held);
+    std::optional<TimeSpans> spans;
+    if (const auto& all = aggregates_.holding) spans = {index_->times().data(), all->unit, all->valid_for, held.ranges, held.spans};
     const auto input = Columns(range.left);
     const auto batches = index_->distributed() ? std::span<const Batch>(batches_) : index_->batches();
     std::pmr::vector<Column> columns(resource_.get());
@@ -84,17 +88,26 @@ class WindowJoin final : public SeriesProbe {
         columns.push_back(input[source]);
         columns.back().offset += range.begin;
       } else {
-        columns.push_back(work.functions.Evaluate(source - input.size(), fields[i].type, batches, starts_, stretches,
-                                                  ranges, query));
+        const auto function = source - input.size();
+        const bool over_time = aggregates_.functions[function].op == Op::TimeMean;
+        columns.push_back(work.functions.Evaluate(function, fields[i].type, batches, starts_, stretches, over_time ? held.ranges : ranges, query,
+                                                  over_time ? &*spans : nullptr));
         if (!places.empty()) columns.back() = GatherColumn(budget_, fields[i], columns.back(), places);
       }
     }
     return MakeSinkBatch(budget_, plan_.schema, range.count, columns);
   }
 
+  // For a mean over time: the ranges with the rows that were valid at their starts, and the times from which and until which they go. Else both are empty.
+  struct Held {
+    explicit Held(std::pmr::memory_resource* resource) : ranges(resource), spans(resource) {}
+    std::pmr::vector<RowRange> ranges;
+    std::pmr::vector<TimeSpans::Span> spans;
+  };
+
   // The positions of the right rows for each left row.
   void FindRanges(const Range& range, Work& work, std::span<RowRange> ranges,
-                  std::pmr::vector<RangeFunctions::Stretch>& stretches) const {
+                  std::pmr::vector<RangeFunctions::Stretch>& stretches, Held& held) const {
     const auto left_time = plan_.asof->left_time;
     const auto& time = Columns(range.left)[left_time];
     std::pmr::vector<int64_t> times(range.count, resource_.get());
@@ -108,6 +121,7 @@ class WindowJoin final : public SeriesProbe {
       if (rows.begin == rows.end) {
         stretches.push_back({first, count, nowhere});
         std::fill_n(ranges.begin() + static_cast<std::ptrdiff_t>(first), count, nowhere);
+        if (aggregates_.holding) std::fill_n(held.ranges.begin() + static_cast<std::ptrdiff_t>(first), count, nowhere);
         return;
       }
       stretches.push_back({first, count, {rows.begin, rows.end}});
@@ -115,14 +129,22 @@ class WindowJoin final : public SeriesProbe {
       for (size_t i = first; i < first + count; ++i) {
         if (valid && !bits::GetBit(valid, time.offset + range.begin + i)) {
           ranges[i] = {last.begin, last.begin};
+          if (aggregates_.holding) held.ranges[i] = ranges[i];
           continue;
         }
         auto begin = aggregates_.start ? Edge(all, rows, times[i] + *aggregates_.start, aggregates_.include_start, last.begin)
                                        : rows.begin;
         auto end = aggregates_.end ? Edge(all, rows, times[i] + *aggregates_.end, !aggregates_.include_end, last.end)
                                    : rows.end;
-        if (aggregates_.valid_at_start && begin > rows.begin && ValidAtStart(all, rows, begin, times[i])) end = std::max(end, begin--);
-        ranges[i] = last = {begin, std::max(begin, end)};
+        const bool valid_before = (aggregates_.valid_at_start || (aggregates_.holding && aggregates_.holding->with_valid)) && begin > rows.begin && ValidAtStart(all, rows, begin, times[i]);
+        end = std::max(begin, end);
+        const RowRange with_valid{begin - valid_before, end};
+        ranges[i] = last = aggregates_.valid_at_start ? with_valid : RowRange{begin, end};
+        if (const auto& holding = aggregates_.holding) {
+          const auto time = Int128{times[i]} * holding->unit;
+          held.ranges[i] = with_valid;
+          held.spans[i] = {time + holding->start.value_or(-kFar), time + holding->end};
+        }
       }
       if (!work.hints.empty()) work.hints[series] = last;
     });
@@ -135,7 +157,7 @@ class WindowJoin final : public SeriesProbe {
   // the order of time, or some have no time, that can be most rows of the series for each of them. Then this puts the
   // ranges of each series together and in order, empty ones first, and `places` says where each left row has its result.
   void OrderRanges(std::pmr::vector<RowRange>& ranges, std::pmr::vector<RangeFunctions::Stretch>& stretches,
-                   std::pmr::vector<uint32_t>& places) const {
+                   std::pmr::vector<uint32_t>& places, Held& held) const {
     // The stretches of a series stand side by side.
     const auto begins = [&](size_t s) { return !s || stretches[s - 1].rows.begin != stretches[s].rows.begin; };
     const auto for_neighbors = [&](auto visit) {
@@ -165,10 +187,15 @@ class WindowJoin final : public SeriesProbe {
     }
     for (const auto& stretch : together) {
       const auto first = order.begin() + static_cast<std::ptrdiff_t>(stretch.first);
-      std::ranges::sort(first, first + static_cast<std::ptrdiff_t>(stretch.count), {}, [&](uint32_t i) {
-        const auto [begin, end] = ranges[i];
-        return begin == end ? std::tuple{false, size_t{0}, size_t{0}} : std::tuple{true, begin, end};
-      });
+      const auto all = std::ranges::subrange(first, first + static_cast<std::ptrdiff_t>(stretch.count));
+      // By time both kinds of ranges move forward. One that is empty can be another one with the row that was valid at its start.
+      if (!held.spans.empty())
+        std::ranges::sort(all, {}, [&](uint32_t i) { return held.ranges[i].begin == held.ranges[i].end ? std::tuple{false, Int128{0}} : std::tuple{true, held.spans[i].end}; });
+      else
+        std::ranges::sort(all, {}, [&](uint32_t i) {
+          const auto [begin, end] = ranges[i];
+          return begin == end ? std::tuple{false, size_t{0}, size_t{0}} : std::tuple{true, begin, end};
+        });
     }
     std::pmr::vector<RowRange> ordered(ranges.size(), resource_.get());
     places.resize(ranges.size());
@@ -178,6 +205,11 @@ class WindowJoin final : public SeriesProbe {
     }
     if (put_in_order_) *put_in_order_ += together.size();
     ranges.swap(ordered);
+    if (!held.spans.empty()) {
+      Held in_order(resource_.get());
+      for (const auto i : order) in_order.ranges.push_back(held.ranges[i]), in_order.spans.push_back(held.spans[i]);
+      held.ranges.swap(in_order.ranges), held.spans.swap(in_order.spans);
+    }
     stretches.swap(together);
   }
 
@@ -197,6 +229,7 @@ class WindowJoin final : public SeriesProbe {
               : SearchTime<false>(all, rows.begin, rows.end, static_cast<int64_t>(time), near);
   }
 
+  static constexpr Int128 kFar = kInt128Max / 4;  // Before all times.
   const RangeAggregates& aggregates_;
   const unsigned block_bits_;
   const size_t chunk_rows_, max_hints_;
@@ -250,7 +283,7 @@ std::shared_ptr<const RangeAggregates> KeepAggregates(const RangeAggregates& all
 }
 
 RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::string>& keys, const std::string& time,
-                            const std::vector<Expr>& aggregates, const TimeRange& range) {
+                            const std::vector<Expr>& aggregates, const TimeRange& range, const std::optional<FrameBound>& held_until) {
   // The functions are those of a window over the right rows, with the same types and checks.
   WindowFrame frame;
   frame.start = range.start;
@@ -261,19 +294,21 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   std::vector<std::string> output_names;
   // Computes what the functions read together with the right rows, and not in a stage of its own.
   std::vector<Expr> columns;
+  bool over_time = false;
   for (const auto& field : right.schema.fields) columns.push_back(Col(field.name));
   for (const auto& expression : aggregates) {
     const auto& node = ExprAccess::Get(expression);
     if (node.op != Op::Alias || node.name.empty())
       throw EngineError(ErrorCode::Invalid, "the aggregates of a window join require an alias");
     // The others need the current row, and a left row is none of the right rows.
-    if (!ReadsFrame(node.left->op))
-      throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
+    if (!ReadsRange(node.left->op))
+      throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value, nth_value and time_mean");
     output_names.push_back(node.name);
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;
     while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
     auto function = *node.left;
+    if (function.op == Op::TimeMean) over_time = function.value = 1;
     const auto as_column = [&](TreePtr<const ExprNode>& value, const char* which) {
       if (!value || value->op == Op::Column) return;
       auto input = which + name;
@@ -297,19 +332,28 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   result.aggregates.end = end.distance;
   result.aggregates.include_start = start.included;
   result.aggregates.include_end = end.included;
-  if (range.valid_at_start) {
-    if (!start.distance) throw EngineError(ErrorCode::Invalid, "a range without a start has no row that is valid at it: it takes in all rows before its end");
-    // The bounds as they were given. Rounded to the unit of the time, two of them between the same units would change places.
-    const auto exact = ReadExactly({&range.start, &range.end, &range.valid_for}, type);
-    const auto &from = exact.distances[0], &to = exact.distances[1], &age = exact.distances[2];
-    // Nothing is valid in a range that ends before it starts.
-    result.aggregates.valid_at_start = !to || *to >= *from;
+  // The bounds as they were given. Rounded to the unit of the time, two of them between the same units would change places.
+  const auto exact = ReadExactly({&range.start, &range.end, &range.valid_for, held_until ? &*held_until : &range.end}, type);
+  const auto &from = exact.distances[0], &to = exact.distances[1], &age = exact.distances[2];
+  if (over_time) {
+    if (!to) throw EngineError(ErrorCode::Invalid, "a mean over time needs an end of the range, because the last value holds until then");
+    if (type.is_date()) throw EngineError(ErrorCode::NotImplemented, "a mean over time is not supported for a time that is a date");
+    if (exact.unit > DecimalPower(18)) throw EngineError(ErrorCode::NotImplemented, "a mean over time takes bounds with up to 18 digits after the point");
+    result.aggregates.holding = {exact.unit, from, {}, *exact.distances[3], from && *to >= *from};
+  }
+  if (from && (over_time || range.valid_at_start)) {
     result.aggregates.between_units = start.between_units;
     // The end leaves out all rows at its time. If the range has no length, that is the time of its start, and the last row before that is valid.
     if (to == from && !range.include_end) result.aggregates.include_start = result.aggregates.between_units = true;
+  }
+  if (range.valid_at_start) {
+    if (!start.distance) throw EngineError(ErrorCode::Invalid, "a range without a start has no row that is valid at it: it takes in all rows before its end");
+    // Nothing is valid in a range that ends before it starts.
+    result.aggregates.valid_at_start = !to || *to >= *from;
     if (BindLimit(range.valid_for, true, false, type).distance) {
       if (*age < 0) throw EngineError(ErrorCode::Invalid, "a row is valid for a length of time that is not negative");
       result.aggregates.oldest = exact.Up(*from - *age);
+      if (over_time) result.aggregates.holding->valid_for = age;
     }
   }
 

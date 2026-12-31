@@ -49,6 +49,9 @@ def valid_programs(random, count: int) -> tuple[list[Input], list[str]]:
             asked = [f"count({many})", f"sum({many}.id)", f"first({many}.id)", f"last({many}.id)", f"min({many}.ts)", f"arg_max({many}.id, {many}.size)", f"exists({many})", f"sum({many}.id where {many}.flag)"]
             if not groups:
                 asked += [f"count({many} where {many}.size > size)", f"sum({many}.id * size)"]
+            if " through " in lines[-1] or " before " in lines[-1]:  # The last value holds until an end.
+                over_time = [f"time_mean({many}.size)", f"time_mean({many}.id where {many}.flag)", f"time_mean({many}.size if {many}.flag else missing)"]
+                asked += over_time if groups else [*over_time, f"time_mean({many}.id * size)", f"time_mean({many}.size where {many}.id > size)"]
             columns += [f"  c{number}{place} = {one}" for place, one in enumerate(random.sample(asked, pick([2, 3])))]
         mark = "hindsight " if chance() < 0.6 else ""
         return "\n".join([head, "", f"{above}{mark}table result: {header}", *(line.replace("= quotes of", f"= {other} of") for line in lines), *columns])

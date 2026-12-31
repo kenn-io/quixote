@@ -229,6 +229,10 @@ class QUIXOTE_EXPORT Expr {
   // The same with weights that halve for every `count` of `unit`, such as {5, "minute"}, between the row's
   // order key and that of the current row. For an integer key, leave out the unit.
   Expr EwmMeanByTime(int64_t count, std::string unit = {}) const;
+  // The mean over time, a Float64: each value counts for as long as it holds, which is until the next row of its series. Only in a window
+  // join whose range has an end. It begins with the row that was valid at the start, also without TimeRange::valid_at_start. The time of a
+  // null does not count. If no time counts at all, the result is the value that holds at the end.
+  Expr TimeMean() const;
   Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Alias(std::string name) const;

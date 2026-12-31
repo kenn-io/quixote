@@ -189,6 +189,7 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  TimeMean,  // `value` is 1 inside of a window join, the only place where it can be computed.
   EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
@@ -240,6 +241,8 @@ inline bool IsDistinctAggregate(Op op) {
 }
 // Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
 bool ReadsFrame(Op op);
+// Whether a window join has this function: all that read a frame, and a mean over time.
+bool ReadsRange(Op op);
 // What window() takes.
 bool IsWindowFunction(Op op);
 // What agg() takes: an aggregate, also one of the host.
