@@ -1523,15 +1523,18 @@ class BuildStore {
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r),
         tested_(r), budget_state_(std::move(budget_state)) {
+    if (plan.filter) {
+      tested_.resize(plan.combined.fields.size());
+      for (const auto& predicate : plan.filter->predicates)
+        VisitColumnRefs(*predicate, [&](size_t column) { tested_[column] = true; });
+    }
+    // Register spare callback last, after every budgeted allocation in the constructor.
     if (SingleStringKey() && budget_state_) {
       budget_state_->AddSpare(this, [](void* self) noexcept {
         static_cast<BuildStore*>(self)->DropDictCaches();
       });
       dict_spare_registered_ = true;
     }
-    if (!plan.filter) return;
-    tested_.resize(plan.combined.fields.size());
-    for (const auto& predicate : plan.filter->predicates) VisitColumnRefs(*predicate, [&](size_t column) { tested_[column] = true; });
   }
   ~BuildStore() {
     if (dict_spare_registered_) budget_state_->RemoveSpare(this);
@@ -2925,9 +2928,13 @@ class BuildStore {
     if (!cache) return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
     auto state = cache->NoteRows(noted, *col.children);
     if (state == DictProbeCache::kBuilding) {
-      // Cooperatively build blocks sequentially; never block waiting for a peer's last block.
-      for (size_t b = cache->ClaimBlock(); b < cache->num_blocks(); b = cache->ClaimBlock())
+      // Build at most two 4,096-entry blocks per 1,024-row lookup so large dictionaries
+      // yield to cancellation and concurrent queries instead of monopolizing a worker.
+      for (size_t built = 0; built < 2; ++built) {
+        const size_t b = cache->ClaimBlock();
+        if (b >= cache->num_blocks()) break;
         FillDictBlock(*cache, texts, b, scratch);
+      }
       state = cache->state();
     }
     if (state != DictProbeCache::kReady) return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
