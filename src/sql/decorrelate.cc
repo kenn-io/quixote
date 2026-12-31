@@ -1506,19 +1506,23 @@ class TickComparison {
       common = CommonSqlType(common, c.type, pos);
     }
     if (!converted) return {};
-    TickComparison found{value};
-    const auto to = day ? 86'400 * kNanos : kNanos / detail::TicksPerSecond(value.type.unit());
+    std::vector<std::optional<Wide>> times;  // In nanoseconds.
     for (const auto& constant : constants) {
       const auto c = IsQuotedStringLiteral(constant) ? CoerceTo(st, constant, common, pos) : constant;
       const auto& node = detail::ExprAccess::Get(c.expr);
       if (node.op == detail::Op::TypedNull) {
-        found.ticks_.emplace_back();
+        times.emplace_back();
         continue;
       }
       const auto of = c.type == Type::Date32 ? 86'400 * kNanos : c.type.is_date() ? kNanos / 1000 : kNanos / detail::TicksPerSecond(c.type.unit());
-      const auto nanos = Wide(node.value) * of;
-      const auto last = nanos / to - (nanos % to < 0);
-      found.ticks_.push_back(Around{last + (nanos % to != 0), last});
+      times.push_back(Wide(node.value) * of);
+    }
+    TickComparison found{value.expr, value.type, times};
+    // date_trunc() of the first nanoseconds is before all of them. Microseconds have every start of its steps.
+    if (computed == detail::Op::DateTrunc && value.type.id() == TypeId::Timestamp && value.type.unit() == TimeUnit::Nano &&
+        std::ranges::any_of(found.ticks_, [&](const auto& tick) { return tick && !found.Fits(tick->first); })) {
+      const auto micros = Type::Timestamp(TimeUnit::Micro, value.type.timezone());
+      return TickComparison{value.expr.Cast(micros), micros, times};
     }
     return found;
   }
@@ -1566,7 +1570,12 @@ class TickComparison {
   static constexpr int64_t kNanos = 1'000'000'000;
   struct Around { Wide first, last; };  // The first tick from the constant on, and the last one up to it.
 
-  explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {
+  TickComparison(Expr value, Type type, std::span<const std::optional<Wide>> times) : value_(std::move(value)), type_(std::move(type)) {
+    const auto width = type_.is_date() ? 86'400 * kNanos : kNanos / detail::TicksPerSecond(type_.unit());
+    for (const auto& nanos : times) {
+      const auto last = nanos ? *nanos / width - (*nanos % width < 0) : 0;
+      ticks_.push_back(nanos ? std::optional(Around{last + (*nanos % width != 0), last}) : std::nullopt);
+    }
     if (type_.id() != TypeId::kTime32 && !type_.is_date()) return;
     least_ = std::numeric_limits<int32_t>::min();
     most_ = std::numeric_limits<int32_t>::max();
@@ -1576,9 +1585,9 @@ class TickComparison {
     if (type_.is_date()) return Lit(std::chrono::sys_days{std::chrono::days{static_cast<int>(tick)}});
     return LitTicks(static_cast<int64_t>(tick), type_);
   }
-  // NULL for a NULL, as every comparison.
-  Expr Never() const { return value_.Less(Tick(least_)); }
-  Expr Always() const { return value_.GreaterEqual(Tick(least_)); }
+  // NULL for a NULL, as every comparison. Not `value < least`: a step of date_trunc() can begin before the first tick.
+  Expr Never() const { return detail::ExprAccess::Between(value_, Tick(most_), Tick(least_)); }
+  Expr Always() const { return Never().Not(); }
 
   Expr value_;
   Type type_;

@@ -124,11 +124,14 @@ class Conversion {
     DateUnit unit;   // Of Truncate.
     Values operand;  // All that it can be.
   };
+  // The first and the last value that is wanted. Without one, every value on that side is.
+  struct Wanted { std::optional<Wide> least, most; };
 
   // What a step does with results that its type does not have. All steps but those of the calendar count only without any.
   enum class Beyond { kNone, kCalendar };
   bool Do(Kind kind, Wide number, const std::optional<Type>& type, Beyond beyond = Beyond::kNone, DateUnit unit = DateUnit::Day);
-  static std::optional<Values> Undo(const Step& step, const Values& results, Values wanted);
+  // Which operands of a step with these results give the wanted ones. Nothing if a value is too far away to tell.
+  static std::optional<Wanted> Undo(const Step& step, const Values& results, const Wanted& wanted);
   // Whether the type has all results so far.
   bool Holds(const Type& type) const {
     const auto all = AllOf(type);
@@ -137,6 +140,8 @@ class Conversion {
 
   std::shared_ptr<const BoundExpr> column_;
   std::vector<Step> steps_;
+  // All that comes out of the last step, or a little more. After one of the calendar also what its type does not have: there is a day
+  // behind the last DATE, and a condition on that DATE does not mean it.
   Values results_;
 };
 
@@ -157,10 +162,9 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Bey
       results = {1969 + std::min(FloorDiv(first, 365), FloorDiv(first, 366)), 1971 + std::max(FloorDiv(last, 365), FloorDiv(last, 366))};
     }
   }
-  if (beyond == Beyond::kCalendar) results = {std::max(results.least, AllOf(*type)->least), std::min(results.most, AllOf(*type)->most)};
   steps_.push_back({kind, number, unit, results_});
   results_ = results;
-  return !type || Holds(*type);
+  return !type || beyond == Beyond::kCalendar || Holds(*type);
 }
 
 std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
@@ -234,51 +238,53 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
   }
 }
 
-// Which operands of a step give one of the `wanted` results. `results` are all that it can give.
-std::optional<Values> Conversion::Undo(const Step& step, const Values& results, Values wanted) {
-  // The first operand whose result is not below `result`, and the last one whose result is not above it, if the step goes up.
+std::optional<Conversion::Wanted> Conversion::Undo(const Step& step, const Values& results, const Wanted& wanted) {
+  if (step.kind == Kind::Times && step.number < 0) {
+    const auto turned = [](const std::optional<Wide>& value) { return value ? std::optional(-*value) : std::nullopt; };
+    const Step up{Kind::Times, -step.number, step.unit, step.operand};
+    return Undo(up, {-results.most, -results.least}, {turned(wanted.most), turned(wanted.least)});
+  }
+  // The step goes up. The first operand whose result is not below `result`, which is one that the step can give. So all products here fit
+  // 128 bits: one of a day and a time does, and one of two numbers is not needed.
   const auto first = [&](Wide result) -> std::optional<Wide> {
-    const auto nanos = result * step.number;
     switch (step.kind) {
       case Kind::Add: return result - step.number;
       case Kind::Times: return CeilDiv(result, step.number);
       case Kind::Floor: return result * step.number;
-      case Kind::Truncate:
-        if (const auto at = StepOf(step.unit, nanos)) return CeilDiv(at->first == nanos ? at->first : at->second, step.number);
-        return {};
+      case Kind::Truncate: {
+        const auto nanos = result * step.number;
+        const auto at = StepOf(step.unit, nanos);
+        return at ? std::optional(CeilDiv(at->first == nanos ? at->first : at->second, step.number)) : std::nullopt;
+      }
       case Kind::Year:
         if (result > kLastYear || result < -kLastYear) return {};
         return CeilDiv(MonthStart(static_cast<int64_t>(result) * 12) * kDay, step.number);
     }
     return {};
   };
+  // The last one whose result is not above it.
   const auto last = [&](Wide result) -> std::optional<Wide> {
-    switch (step.kind) {
-      case Kind::Times: return FloorDiv(result, step.number);
-      case Kind::Truncate:
-        if (const auto at = StepOf(step.unit, result * step.number)) return CeilDiv(at->second, step.number) - 1;
-        return {};
-      default: {
-        const auto next = first(result + 1);
-        return next ? std::optional(*next - 1) : std::nullopt;
-      }
+    if (step.kind == Kind::Times) return FloorDiv(result, step.number);
+    if (step.kind == Kind::Truncate) {
+      const auto at = StepOf(step.unit, result * step.number);
+      return at ? std::optional(CeilDiv(at->second, step.number) - 1) : std::nullopt;
     }
+    const auto next = first(result + 1);
+    return next ? std::optional(*next - 1) : std::nullopt;
   };
-  // An end behind which there is no result says nothing.
-  const bool from_first = wanted.least <= results.least, to_last = wanted.most >= results.most;
-  if (step.kind == Kind::Times && step.number < 0) {
-    const Step up{Kind::Times, -step.number, step.unit, step.operand};
-    return Undo(up, {-results.most, -results.least}, {-wanted.most, -wanted.least});
-  }
-  const auto least = from_first ? std::optional(step.operand.least) : first(wanted.least);
-  const auto most = to_last ? std::optional(step.operand.most) : last(wanted.most);
-  if (!least || !most) return {};
-  return Values{std::max(step.operand.least, *least), std::min(step.operand.most, *most)};
+  Wanted operands;
+  if (wanted.least && *wanted.least > results.least && !(operands.least = first(*wanted.least))) return {};
+  if (wanted.most && *wanted.most < results.most && !(operands.most = last(*wanted.most))) return {};
+  return operands;
 }
 
 std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optional<Wide> most) const {
-  Values wanted{std::max(least.value_or(results_.least), results_.least), std::min(most.value_or(results_.most), results_.most)}, results = results_;
-  for (size_t i = steps_.size(); i-- > 0 && wanted.least <= wanted.most;) {
+  Wanted wanted{least, most};
+  Values results = results_;
+  bool none = false;
+  for (size_t i = steps_.size(); i-- > 0;) {
+    none = (wanted.least && *wanted.least > results.most) || (wanted.most && *wanted.most < results.least) || (wanted.least && wanted.most && *wanted.least > *wanted.most);
+    if (none) break;
     const auto operands = Undo(steps_[i], results, wanted);
     if (!operands) return {};
     wanted = *operands;
@@ -294,13 +300,14 @@ std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optio
     return std::make_shared<BoundExpr>(BoundExpr{Op::Literal, column_->type, false, 0, static_cast<int64_t>(value)});
   };
   const auto all = *AllOf(column_->type);
+  const Values range{std::max(wanted.least.value_or(all.least), all.least), std::min(wanted.most.value_or(all.most), all.most)};
   // NULL for a NULL, as every comparison.
-  if (wanted.least > wanted.most) return compare(Op::Less, column_, literal(all.least));
-  if (wanted.most == all.most) return compare(Op::LessEqual, literal(wanted.least), column_);
-  if (wanted.least == all.least) return compare(Op::LessEqual, column_, literal(wanted.most));
-  if (wanted.least == wanted.most) return compare(Op::Equal, column_, literal(wanted.least));
-  auto between = compare(Op::Between, column_, literal(wanted.least));
-  between->otherwise = literal(wanted.most);
+  if (none || range.least > range.most) return compare(Op::Less, column_, literal(all.least));
+  if (range.most == all.most) return compare(Op::LessEqual, literal(range.least), column_);
+  if (range.least == all.least) return compare(Op::LessEqual, column_, literal(range.most));
+  if (range.least == range.most) return compare(Op::Equal, column_, literal(range.least));
+  auto between = compare(Op::Between, column_, literal(range.least));
+  between->otherwise = literal(range.most);
   return between;
 }
 }  // namespace

@@ -59,6 +59,9 @@ const std::vector<Conversion> kConversions = {
     {"i", "-(i::BIGINT)", kSmall},
     {"i", "epoch_ms(i)", kTimes},
     {"tiny", "2 * (tiny + 1) - 7", kSmall},
+    // Close to the largest number of 64 bits.
+    {"small", "small::UBIGINT + 18446744073709486000", {"18446744073709486000", "18446744073709486007", "18446744073709551535", "18446744073709551615", "0", "-1"}},
+    {"small", "18446744073709551615 - small::UBIGINT", {"18446744073709551615", "18446744073709551608", "18446744073709486080", "18446744073709486079", "7"}},
 };
 const std::vector<std::string> kOperators = {"=", "<>", "<", "<=", ">", ">="};
 
@@ -118,6 +121,39 @@ int EndsOfTheTypes(Session& session) {
   int wrong = 0;
   for (const auto& [value, condition, expected] : ends)
     if (const auto got = answer(value, condition); got != expected) std::cerr << value << " AS c, " << condition << "\n  " << got << ", not " << expected << '\n', ++wrong;
+  // The last day that a DATE has, the first one, and times beyond both, which no DATE has. A comparison takes them like all others.
+  constexpr int64_t kDay = 86400, kLast = 2147483647, kFirst = -2147483648;
+  const Schema seconds{{{"s", Type::Timestamp(TimeUnit::Second), true, {}}}}, nanos{{{"n", Type::Timestamp(TimeUnit::Nano), true, {}}}},
+               micros{{{"u", Type::Timestamp(TimeUnit::Micro), true, {}}}};
+  session.RegisterTable("far", Table::FromBatches(seconds, {FixtureBatch(seconds, {{(kLast + 1) * kDay, kLast * kDay + 5, kLast * kDay, kLast * kDay - 1, 0, (kFirst + 1) * kDay - 1, kFirst * kDay, kFirst * kDay - 1, {}}})}));
+  session.RegisterTable("first", Table::FromBatches(nanos, {FixtureBatch(nanos, {{INT64_MIN, INT64_MIN + 1, INT64_MIN + 86'400'000'000'000, 0, INT64_MAX, {}}})}));
+  session.RegisterTable("first_micros", Table::FromBatches(micros, {FixtureBatch(micros, {{INT64_MIN, INT64_MIN + 1, 0, {}}})}));
+  const std::string last = "(DATE '1970-01-01' + 2147483647)", first = "(DATE '1970-01-01' - 2147483648)";
+  const std::string least = "TIMESTAMP_NS '1677-09-21 00:12:43.145224192'";
+  struct Count { std::string table, condition; int64_t rows; };
+  const std::vector<Count> counts = {
+      {"far", "s::DATE = " + last, 2}, {"far", "s::DATE <= " + last, 7}, {"far", "s::DATE > " + last, 1}, {"far", "s::DATE >= " + last, 3}, {"far", "s::DATE < " + last, 5},
+      {"far", "s::DATE = " + first, 2}, {"far", "s::DATE >= " + first, 7}, {"far", "s::DATE < " + first, 1}, {"far", "s::DATE <> " + first, 6},
+      {"far", "s::DATE BETWEEN " + first + " AND " + last, 6}, {"far", "s::DATE IN (" + first + ", " + last + ")", 4},
+      // The first value is no start of a day, so no day is equal to it.
+      {"first", "date_trunc('day', n) = " + least, 0}, {"first", "date_trunc('day', n) <= " + least, 2}, {"first", "date_trunc('day', n) > " + least, 3},
+      {"first", "date_trunc('day', n) IN (" + least + ", TIMESTAMP_NS '1970-01-01')", 1}, {"first", "date_trunc('year', n) < " + least, 3},
+      {"first", "date_trunc('day', n) >= " + least, 3}, {"first", "date_trunc('day', n) < " + least, 2}, {"first", "date_trunc('day', n) <> " + least, 5},
+      {"first", "date_trunc('day', n) BETWEEN " + least + " AND TIMESTAMP_NS '1970-01-01'", 2}, {"first", "date_trunc('day', n) NOT BETWEEN " + least + " AND TIMESTAMP_NS '1970-01-01'", 3},
+      // The year 1677 begins before the first nanosecond, and a DATE has that day, and earlier ones.
+      {"first", "date_trunc('year', n) = DATE '1677-01-01'", 3}, {"first", "date_trunc('year', n) <> DATE '1677-01-01'", 2}, {"first", "date_trunc('year', n) < DATE '1677-06-01'", 3},
+      {"first", "date_trunc('year', n) >= DATE '1677-06-01'", 2}, {"first", "date_trunc('year', n) = DATE '1600-01-01'", 0}, {"first", "date_trunc('year', n) > DATE '1600-01-01'", 5},
+      {"first", "date_trunc('year', n) <= DATE '9999-12-31'", 5}, {"first", "date_trunc('day', n) BETWEEN DATE '0001-01-01' AND DATE '1677-09-21'", 2},
+      {"first", "date_trunc('year', n) NOT BETWEEN DATE '1600-01-01' AND DATE '9999-12-31'", 0}, {"first", "date_trunc('year', n) IN (DATE '1677-01-01', DATE '2262-01-01')", 4},
+      {"first", "date_trunc('year', n)::DATE < DATE '1677-06-01'", 3}, {"first", "year(date_trunc('month', n)) = 1677", 3},
+      // No value is equal to these, not even one before the first of its type.
+      {"first_micros", "date_trunc('year', u) = TIMESTAMP_NS '1970-01-01 00:00:00.000000001'", 0}, {"first_micros", "date_trunc('year', u) <> TIMESTAMP_NS '1970-01-01 00:00:00.000000001'", 3},
+      {"far", "s::DATE = TIMESTAMP '1970-01-01 12:00:00'", 0}, {"far", "s::DATE <> TIMESTAMP '1970-01-01 12:00:00'", 8}, {"far", "s::DATE > TIMESTAMP '1970-01-01 12:00:00'", 4},
+      {"far", "s::DATE BETWEEN DATE '1970-01-02' AND TIMESTAMP '1970-01-01'", 0}, {"far", "s::DATE IN (TIMESTAMP '1970-01-01 12:00:00', " + last + ")", 2},
+  };
+  for (const auto& [table, condition, expected] : counts)
+    if (const auto got = *Values(session.Sql("SELECT count(*) FROM " + table + " WHERE " + condition).Collect()).at(0); got != expected)
+      std::cerr << table << ": " << condition << "\n  " << got << " rows, not " << expected << '\n', ++wrong;
   return wrong;
 }
 

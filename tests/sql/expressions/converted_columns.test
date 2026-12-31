@@ -52,6 +52,19 @@ id int32  eq boolean  le boolean  any boolean  age utf8
 8         false       true        false        old
 9         NULL        NULL        NULL         new
 
+# TIMESTAMP_NS begins in the year 1677, and a DATE has the start of that year.
+statement ok
+CREATE TABLE first (id INTEGER, ts TIMESTAMP_NS)
+
+statement count 4
+INSERT INTO first VALUES (1, '1677-09-22'), (2, '1677-12-31'), (3, '2024-02-29'), (4, NULL)
+
+query
+SELECT (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('year', ts) = DATE '1677-01-01') AS equal, (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('year', ts) < DATE '1677-06-01') AS before, (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('year', ts) >= DATE '1677-06-01') AS after, (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('month', ts) BETWEEN DATE '0001-01-01' AND DATE '1677-09-01') AS between, (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('year', ts) > DATE '1600-01-01') AS all, (SELECT count(*) FROM first WHERE date_trunc('year', ts) = DATE '1600-01-01') AS none
+----
+equal utf8  before utf8  after utf8  between utf8  all utf8  none int64
+1 2         1 2          3           1             1 2 3     0
+
 # A value that leaves its type is an error, whatever the condition says about it.
 statement error Invalid
 SELECT count(*) FROM (SELECT i::BIGINT * 9223372036854775807 AS n FROM t) WHERE n = 0
