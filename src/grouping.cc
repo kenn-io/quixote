@@ -2405,7 +2405,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
-uint64_t GroupState::RadixKeyHash(size_t id) const {
+uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   std::array<int64_t, 4> decoded;
   std::array<uint8_t, 4> presence;
   std::span<const int64_t> key;
@@ -2422,7 +2422,7 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     valid = Valid(id);
   }
   uint64_t h = 0;
-  for (size_t c = 0; c < key_count_; ++c) {
+  for (size_t c = 0; c < std::min<size_t>(key_count_, first_keys); ++c) {
     const bool present = valid.empty() || valid[c] != 0;
     uint64_t lane = 0x9e3779b97f4a7c15ULL;
     if (present) {

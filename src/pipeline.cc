@@ -593,7 +593,8 @@ struct GroupSpill {
 // DISTINCT(a, b, ...) followed by GROUP BY(a, ...) COUNT(*) or COUNT(b) can count
 // the tuples of a partition once they are distinct. The next stage then adds up
 // a few counts in place of every tuple. So one prefix can spread over several
-// partitions. Null is a key in both stages; two null suffixes still represent
+// partitions. If none does, which is the usual case, the next stage has nothing
+// left to do: see OutputState::keys_once and RadixGroupState::DivideByPrefix. Null is a key in both stages; two null suffixes still represent
 // just one distinct tuple, which COUNT(b) leaves out.
 bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
   if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit || distinct.single_row ||
@@ -2047,6 +2048,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
+            if (prefix_ && !rows_wait) radix_->DivideByPrefix(prefix_->keys.size(), g);
             if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt);
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
@@ -3955,6 +3957,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (radix->MarkWorkerFlushedEof()) query.Wake();
       return InvokeResult::Ready;
     }
+    if (!radix->DividedAgain()) {
+      if ((claim = radix->ClaimDivision()) == SIZE_MAX) return InvokeResult::Waiting;
+      ProfileScope divide(output_->op, "GroupBy.RadixDivide", ProfilePhase::Build);
+      lock.unlock();
+      const bool wake = radix->RunDivision(std::exchange(claim, SIZE_MAX));
+      if (wake) query.Wake();
+      return InvokeResult::Ready;
+    }
     if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
     const size_t p = claim;
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
@@ -3981,6 +3991,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     claim = SIZE_MAX;
     lock.lock();
     if (radix->MarkFinalPartitionDone()) {
+      if (prefix_) {
+        lock.unlock();  // All others wait.
+        radix->JoinDivided(*prefix_);
+        lock.lock();
+        if (radix->PrefixesAreCounted()) output_->keys_once.store(true, std::memory_order_relaxed);
+      }
       groups_.swap(radix->targets());
       for (auto& local : locals_) {
         local.scratch = KernelScratch(resource_.get());

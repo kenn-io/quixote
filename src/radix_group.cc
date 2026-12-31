@@ -497,6 +497,9 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       max_recycled_chunks_(std::clamp<size_t>(
           max_queued_bytes / std::max<size_t>(1, num_partitions_ * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
+      crowded_(table_resource),
+      divisions_(table_resource),
+      division_steps_(table_resource),
       targets_(num_partitions_, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
@@ -576,7 +579,7 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
   if (max_bytes != SIZE_MAX) end = state.FitPartials(w.flush_pos, end, max_bytes);
   if (w.flush_buckets.empty()) w.flush_buckets.resize(num_partitions_);
   for (size_t id = w.flush_pos; id < end; ++id) {
-    w.flush_buckets[state.RadixKeyHash(id) >> part_shift_].push_back(static_cast<uint32_t>(id));
+    w.flush_buckets[state.RadixKeyHash(id, dividing_keys_) >> part_shift_].push_back(static_cast<uint32_t>(id));
   }
   const auto& frame_schema = GroupState::SpillSchema(plan_);
   for (size_t p = 0; p < num_partitions_; ++p) {
@@ -803,7 +806,9 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
 // without bound. From here this context groups the partition's rows itself,
 // as it did before the partitions existed.
 void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit) {
-  if (!DrainPartitionTry(w, p) && past_limit && !Full() && !has_dict_codes_) w.own_part[p] = 1;
+  if (DrainPartitionTry(w, p) || !past_limit || Full() || has_dict_codes_) return;
+  if (dividing_keys_ != SIZE_MAX && p < num_partitions_) crowded_[p].store(true, std::memory_order_relaxed);
+  else w.own_part[p] = 1;
 }
 
 inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedChunk& chunk, size_t place) const {
@@ -1193,7 +1198,9 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     size_t text_slot_idx = 0;
 
     // 1. Evaluate keys and accumulate per-row 64-bit hashes.
+    uint8_t* parts_out = w.tile_part.data();
     for (size_t c = 0; c < K; ++c) {
+      if (c == dividing_keys_) for (size_t r = 0; r < n; ++r) parts_out[r] = static_cast<uint8_t>(MixRadixHash64(h64[r]) >> part_shift_);
       const auto& expr = *plan_.keys[c];
       const auto& slot = layout_.keys[c];
       if (slot.kind == RadixGroupLayout::KeyKind::DictCode) {
@@ -1328,13 +1335,13 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     }
 
     // Finalize hashes and write h32 + partition index.
-    uint8_t* parts_out = w.tile_part.data();
+    const bool by_prefix = dividing_keys_ < K;
     for (size_t r = 0; r < n; ++r) {
       const uint64_t h = MixRadixHash64(h64[r]);
       h64[r] = h;
       const uint32_t h32 = static_cast<uint32_t>(h);
       std::memcpy(rows_base + r * stride, &h32, sizeof(uint32_t));
-      parts_out[r] = static_cast<uint8_t>(h >> part_shift_);
+      if (!by_prefix) parts_out[r] = static_cast<uint8_t>(h >> part_shift_);
     }
 
     // 2. Evaluate aggregate inputs into tile_rows (and tile_strs for string aggregates).
@@ -1496,7 +1503,8 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
              MergeStagedRow(st, place - 1, src, w.tile_text_copy, tile_strs.data() + r * text_count);
     };
     for (size_t r = 0; r < n; ++r) {
-      const size_t p = parts_out[r];
+      size_t p = parts_out[r];
+      if (by_prefix && crowded_[p].load(std::memory_order_relaxed)) [[unlikely]] p = FurtherPartition(h64[r]);
       if (w.own_part[p]) {
         for (size_t i = runs ? w.run_starts[r] : r, end = runs ? w.run_starts[r + 1] : r + 1; i < end; ++i)
           w.own_rows.push_back(batch_row(i));
@@ -1592,7 +1600,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   }
   for (size_t p = 0; p < w.blocks.size(); ++p) QueueBlock(w.blocks[p], p);
   std::pmr::vector<StagedChunk>(table_resource_).swap(w.blocks);
-  for (size_t p = 0; p < num_partitions_; ++p) {
+  for (size_t p = 0; p < w.staging.size(); ++p) {
     auto& st = w.staging[p];
     if (st.count) {
       StagedChunk rem(table_resource_);
@@ -2290,6 +2298,91 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   return true;
 }
 
+void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen) {
+  constexpr size_t kSample = 8192;
+  std::pmr::vector<uint64_t> sample(table_resource_);
+  for (size_t id = 0, step = std::max<size_t>(1, seen.size() / kSample); id < seen.size(); id += step) sample.push_back(seen.RadixKeyHash(id, keys));
+  std::ranges::sort(sample);
+  std::pmr::vector<size_t> crowded(table_resource_);
+  size_t in_crowds = 0;
+  for (size_t first = 0, next = 0; first < sample.size(); first = next) {
+    while (next < sample.size() && sample[next] == sample[first]) ++next;
+    if ((next - first) * workers_.size() <= sample.size()) continue;
+    crowded.push_back(sample[first] >> part_shift_);
+    in_crowds += next - first;
+  }
+  if (in_crowds > sample.size() - sample.size() / 4) return;
+  dividing_keys_ = keys;
+  const auto further = std::min<size_t>(256, std::bit_ceil(4 * workers_.size()));
+  further_shift_ = 64 - static_cast<unsigned>(std::countr_zero(further));
+  // The groups of a target point into it, so it could not move later.
+  std::pmr::vector<GroupContext>(num_partitions_ + further, targets_.get_allocator()).swap(targets_);
+  std::pmr::vector<std::atomic<bool>>(num_partitions_, crowded_.get_allocator()).swap(crowded_);
+  for (const auto p : crowded) crowded_[p].store(true, std::memory_order_relaxed);
+  while (partitions_.size() < targets_.size()) partitions_.emplace_back(table_resource_);
+  for (auto& w : workers_) {
+    while (w.staging.size() < targets_.size()) w.staging.emplace_back(table_resource_);
+    w.own_part.resize(targets_.size());
+  }
+}
+
+bool RadixGroupState::DividedAgain() {
+  if (std::exchange(divisions_planned_, true)) return divisions_.empty() || divided_.load(std::memory_order_acquire);
+  if (dividing_keys_ == SIZE_MAX) return true;
+  const auto rows = [&](size_t p) { return QueuedRows(p) + (targets_[p].state ? targets_[p].state->size() : 0); };
+  size_t all = 0;
+  for (size_t p = 0; p < targets_.size(); ++p) all += rows(p);
+  constexpr size_t kLeast = 1 << 17;
+  const auto set = PartitionHooks().divide_rows.load(std::memory_order_relaxed);
+  const auto most = std::max(set ? set : kLeast, all / workers_.size());
+  for (size_t p = 0; p < num_partitions_; ++p)
+    if (crowded_[p].load(std::memory_order_relaxed) || rows(p) > most) divisions_.push_back(p);
+  PartitionHooks().divided_partitions.fetch_add(divisions_.size(), std::memory_order_relaxed);
+  return divisions_.empty();
+}
+
+size_t RadixGroupState::ClaimDivision() {
+  const auto ready = divisions_.size() + (division_steps_ready_.load(std::memory_order_acquire) ? division_steps_.size() : 0);
+  return next_division_ < ready ? next_division_++ : SIZE_MAX;
+}
+
+bool RadixGroupState::RunDivision(size_t step) {
+  const auto finished = [&] { return divisions_done_.fetch_add(1, std::memory_order_acq_rel) + 1; };
+  if (step < divisions_.size()) {
+    (void)DrainPartitionFinal(divisions_[step]);
+    if (finished() < divisions_.size()) return false;
+    // Nobody else works on these partitions now.
+    constexpr size_t kStep = 32768;
+    for (const auto p : divisions_)
+      for (size_t at = 0, size = targets_[p].state ? targets_[p].state->size() : 0; at < size; at += kStep)
+        division_steps_.push_back({p, at, std::min(kStep, size - at)});
+    divided_.store(division_steps_.empty(), std::memory_order_release);
+    division_steps_ready_.store(true, std::memory_order_release);
+    return true;
+  }
+  const auto& [p, begin, count] = division_steps_[step - divisions_.size()];
+  const auto& state = *targets_[p].state;
+  GroupState::Buckets groups(targets_.size() - num_partitions_, table_resource_);
+  for (size_t id = begin; id < begin + count; ++id) groups[FurtherPartition(state.RadixKeyHash(id)) - num_partitions_].push_back(static_cast<uint32_t>(id));
+  for (size_t i = 0; i < groups.size(); ++i)
+    if (!groups[i].empty()) PushPartials(num_partitions_ + i, state.EncodeSelectedPartials(budget_, GroupState::SpillSchema(plan_), groups[i]));
+  if (finished() < divisions_.size() + division_steps_.size()) return false;
+  for (const auto partition : divisions_) targets_[partition].Reset();
+  divided_.store(true, std::memory_order_release);
+  return true;
+}
+
+void RadixGroupState::JoinDivided(const BoundPlan& count) {
+  if (divisions_.empty() || uncounted_.load(std::memory_order_relaxed)) return;
+  auto& target = targets_[divisions_.front()];
+  target.Init(table_resource_, count);
+  for (size_t p = num_partitions_; p < targets_.size(); ++p) {
+    if (targets_[p].state) target.state->Merge(*targets_[p].state, 0, targets_[p].state->size());
+    targets_[p].Reset();
+  }
+  target.state->DropLookup();
+}
+
 bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
   auto& part = partitions_[p];
   auto& target = targets_[p];
@@ -2298,7 +2391,10 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   if (!part.counts) {
     // Each context may hold counts beside its tuples, and a growing array twice.
     const uint64_t row = 2 * (32 + 9 * count.keys.size() + sizeof(Accumulator));
-    if (FreeBytes() / workers_.size() / row < tuples.size()) return true;
+    if (FreeBytes() / workers_.size() / row < tuples.size()) {
+      uncounted_.store(true, std::memory_order_relaxed);
+      return true;
+    }
     const std::pmr::polymorphic_allocator<GroupState> allocator(table_resource_);
     part.counts = std::allocate_shared<GroupState>(allocator, table_resource_, count, &*target.key_storage);
   }
@@ -2309,8 +2405,9 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   part.counted = end;
   const bool done = end == tuples.size();
   // To count a tuple here takes about a quarter of the time that the next stage
-  // needs for a row. So the counts must save it a quarter of its rows.
-  const bool worthwhile = !first || (done ? part.counts->size() : part.counts->EstimatePrefixes()) <=
+  // needs for a row. So the counts must save it a quarter of its rows. If all
+  // tuples of a prefix are here, they save it all of them.
+  const bool worthwhile = dividing_keys_ != SIZE_MAX || !first || (done ? part.counts->size() : part.counts->EstimatePrefixes()) <=
       tuples.size() - tuples.size() / 4;
   if (worthwhile && !done) return false;
   if (worthwhile) {

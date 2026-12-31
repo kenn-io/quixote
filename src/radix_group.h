@@ -111,6 +111,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 struct PartitionTestHooks {
   std::atomic<size_t> chunk_rows{0}, queue_bytes{0};
   std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
+  std::atomic<size_t> divide_rows{0};         // From how many tuples on DivideAgain takes a partition. Zero for the usual number.
+  std::atomic<size_t> divided_partitions{0};  // How many it has taken.
 };
 PartitionTestHooks& PartitionHooks();
 
@@ -377,7 +379,7 @@ class RadixGroupState {
   // Claims the next partition index [0, P) for final drain, or SIZE_MAX if none.
   size_t ClaimFinalPartition() {
     const size_t p = next_final_part_.fetch_add(1, std::memory_order_relaxed);
-    return p < num_partitions_ ? p : SIZE_MAX;
+    return p < targets_.size() ? p : SIZE_MAX;
   }
 
   // Groups what is queued for partition p once no context queues more: about
@@ -392,6 +394,26 @@ class RadixGroupState {
   // whether it is done. The tuples stay as they are if the first of them show
   // that most tuples start a prefix, which leaves little to add up.
   bool CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows = 32768);
+  // Before the first row: all tuples with the same first keys come to one partition, so that CountPrefixes can count all of them there.
+  // `seen` has the tuples of the first rows of one context. Does nothing if a few prefixes have most of these.
+  //
+  // A prefix can have so many tuples that the one context of its partition would work much longer than the others. Such a partition is
+  // crowded: its rows go to further partitions, which all keys choose. It is crowded from the start if a prefix has more of `seen` than
+  // the share of one context, and later as soon as rows reach it faster than one context can group them. Once all workers are flushed,
+  // all contexts together move the tuples that it has to the further partitions as well, and also those of a partition that got more
+  // than the share of one context. So each tuple is in one place. The further partitions are drained and counted like the others, and
+  // JoinDivided adds up their counts.
+  void DivideByPrefix(size_t keys, const GroupState& seen);
+  // Under the pipeline's lock, for each call of the pipeline: whether this is done, or there is nothing to do.
+  bool DividedAgain();
+  // Under the lock: a step, or SIZE_MAX if there is none for now.
+  size_t ClaimDivision();
+  // Returns whether contexts that wait can go on.
+  bool RunDivision(size_t step);
+  // After the last partition is done, on one context. Without memory for some of the counts, the parts stay as they are.
+  void JoinDivided(const BoundPlan& count);
+  // After the last partition is done: whether each prefix is one group now.
+  bool PrefixesAreCounted() const { return dividing_keys_ != SIZE_MAX && !uncounted_.load(std::memory_order_relaxed); }
 
   // The worker or partition a context took at end of input, or to write to
   // disk, and has not finished; or SIZE_MAX. Only that context reads or
@@ -415,7 +437,7 @@ class RadixGroupState {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
   bool MarkFinalPartitionDone() {
-    return final_parts_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == num_partitions_;
+    return final_parts_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == targets_.size();
   }
   bool AllEofWorkersFlushed() const {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
@@ -632,6 +654,21 @@ class RadixGroupState {
   RadixGroupLayout layout_;
   size_t num_partitions_;
   unsigned part_shift_;
+  // How many of the first keys choose the partition of a row. See DivideByPrefix.
+  size_t dividing_keys_ = SIZE_MAX;
+  std::atomic<bool> uncounted_{false};  // Whether CountPrefixes has left the tuples of a partition as they are.
+  // The further partitions are behind the others. `crowded_` has a flag for each of the others.
+  std::pmr::vector<std::atomic<bool>> crowded_;
+  unsigned further_shift_ = 0;
+  size_t FurtherPartition(uint64_t hash) const { return num_partitions_ + static_cast<size_t>(hash >> further_shift_); }
+  // The partitions whose tuples move. The first steps group what is queued for them, one each. Then each step moves a range.
+  struct MovedRange { size_t partition, begin, count; };
+  std::pmr::vector<size_t> divisions_;
+  std::pmr::vector<MovedRange> division_steps_;
+  bool divisions_planned_ = false;
+  size_t next_division_ = 0;
+  std::atomic<size_t> divisions_done_{0};
+  std::atomic<bool> division_steps_ready_{false}, divided_{false};
   size_t chunk_rows_;
   size_t max_queued_bytes_;
   size_t max_queued_rows_;
