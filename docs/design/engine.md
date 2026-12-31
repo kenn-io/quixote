@@ -411,7 +411,7 @@ Q, there is nothing to decide. After that it takes more rows only if that and a
 reserve are free. The reserve is 16 MiB for each context, or Q/16, or twice the
 most that the stages below have taken so far, whichever is largest. It takes the
 memory for its index while the rows come in, so that a scan does not count on it.
-What is missing then, several sorts of a query add up (`BudgetState::sorts_need`).
+What is missing then, the sorts and joins of a query add up (`BudgetState::will_need`).
 Once any stage of the query has written to disk, a third of Q is the limit again.
 
 A stage above can need the memory while the sort still has all its rows, and it
@@ -421,6 +421,16 @@ since the first one is still free. If not, it writes the rows that are left as o
 run and reads that. A sort that never had more than a third of Q does not do that.
 A run takes the memory to order it in one step, and if there is not enough, a part
 of the rows goes first.
+
+A hash join with a spill directory decides once it has all rows of its build side.
+Until then these can go to disk at any time, so it only looks whether their index
+can still fit. It leaves out what the stages below hold, because a sort, for example,
+lets go of its rows with the last one. After the decision nothing of the join can go
+to disk, and it keeps the build side until its end. So it leaves half of Q to the
+others, and its index takes at most half of what is free. If other joins or sorts
+have claimed memory, that has to fit as well, with Q/8 beside it. For a single
+integer key the size of the index is computed from its arrays. All other keys count
+56 bytes for each row.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
 rotation. Sources and functions of the application can wait without end, so they run
