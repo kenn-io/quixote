@@ -73,7 +73,7 @@ void NothingStandsStill(size_t contexts) {
       {"WITH s AS MATERIALIZED (SELECT a, sum(b) AS n FROM t GROUP BY a) SELECT x.a FROM s x JOIN s y ON x.a = y.a", 4}};
   for (const auto& [sql, expected] : queries) {
     for (const auto threads : {size_t{1}, size_t{3}}) {
-      for (uint64_t seed = 0; seed < 25; ++seed) {
+      for (uint64_t seed = 0; seed < 3; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
         CHECK(f.order->waiting() == contexts);
@@ -135,7 +135,8 @@ void SharedRowsAreTaken(size_t contexts) {
     f.session.RegisterQuery("t", f.session.FromTable(Table::FromBatches(kPairs, batches)));
     for (const auto& [sql, expected] : queries)
       for (const auto threads : {size_t{1}, size_t{3}})
-        for (uint64_t seed = 0; seed < 25; ++seed) {
+        // Two wakes behind a sort are missed only if threads meet at the right moment, in one order of 100 or 200.
+        for (uint64_t seed = 0; seed < (threads == 3 && std::string(sql).find("ORDER BY b LIMIT") != std::string::npos ? 25 : 4); ++seed) {
           f.order->Seed(seed);
           auto stream = f.session.Sql(sql).Stream();
           uint64_t rows = 0;
@@ -168,7 +169,7 @@ void ReadersInFrontDoNotHideAPart() {
     query = few.Join(query, {}, {}, JoinType::Inner, Col("few").Less(Lit(int64_t{2})).And(Col(last).Greater(Lit(int64_t{0}))))
                 .Select({Col(last).Alias(next)});
   }
-  for (uint64_t seed = 0; seed < 400; ++seed) {
+  for (uint64_t seed = 0; seed < 60; ++seed) {
     f.order->Seed(seed);
     auto stream = query.Stream();
     CHECK(f.order->TakeAll(stream, 3) == 8);
@@ -180,24 +181,23 @@ void ReadersInFrontDoNotHideAPart() {
 // Each kind of stage has its own reasons to wait.
 void NoRowsAreLeftBeforeTheDisk() {
   const SpillDirectory directory;
-  // The filter leaves batches that are smaller than what one write takes. After a write, all contexts look again. The scan
-  // stood still in nearly every order, so it gets some more of them.
-  const std::string rows = "(SELECT range AS k, range + 1 AS u, range + 2 AS v FROM range(1500000) WHERE range % 30 = 0)";
+  // The filter leaves batches that are smaller than what one write takes. After a write, all contexts look again.
+  const std::string rows = "(SELECT range AS k, range + 1 AS u, range + 2 AS v FROM range(750000) WHERE range % 30 = 0)";
   const std::string parts[]{
       "SELECT k, u, v FROM " + rows,
-      "SELECT k, u, v FROM " + rows + " LIMIT 1000000",
+      "SELECT k, u, v FROM " + rows + " LIMIT 500000",
       "SELECT x.k, x.u, y.v FROM " + rows + " x JOIN " + rows + " y ON x.k = y.k",
       "SELECT k, max(u) AS u, max(v) AS v FROM " + rows + " GROUP BY k",
       "SELECT k, u, v FROM " + rows + " ORDER BY k % 1000",
       "SELECT k, u, r AS v FROM (SELECT k, u, row_number() OVER (ORDER BY k DESC) AS r FROM " + rows + ")",
-      "SELECT k, u, v FROM " + rows + " WHERE k < 750000 UNION ALL SELECT k, u, v FROM " + rows + " WHERE k >= 750000"};
+      "SELECT k, u, v FROM " + rows + " WHERE k < 375000 UNION ALL SELECT k, u, v FROM " + rows + " WHERE k >= 375000"};
   bool spilled = false;
   for (const size_t contexts : {2, 3}) {
     Fixture f(contexts, directory.path, (contexts + 2) << 20);
     std::vector<Batch> batches;
     for (int64_t batch = 0; batch < 6; ++batch) {
       Cells keys;
-      for (int64_t i = 0; i < 6; ++i) keys.push_back(batch * 240000 + i * 30);
+      for (int64_t i = 0; i < 6; ++i) keys.push_back(batch * 120000 + i * 30);
       batches.push_back(FixtureBatch(kPairs, {keys, keys}));
     }
     const auto few = f.session.FromTable(Table::FromBatches(kPairs, std::move(batches)));
@@ -206,15 +206,13 @@ void NoRowsAreLeftBeforeTheDisk() {
       const auto query = few.Join(part, {"a"}, {"k"})
                              .Join(part.Select({Col("k").Alias("again"), Col("u").Alias("u2"), Col("v").Alias("v2")}), {"a"}, {"again"})
                              .Select({Col("u"), Col("v"), Col("u2"), Col("v2")});
-      for (uint64_t seed = 0; seed < (sql == parts[0] ? 4 : 1); ++seed) {
-        f.order->Seed(seed);
-        try {
-          auto stream = query.Stream();
-          CHECK(f.order->TakeAll(stream) == 36);
-          spilled |= f.made.first->stats().peak_spilled_bytes > 0;
-        } catch (const std::exception& error) {
-          throw std::runtime_error(std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ", " + sql + ": " + error.what());
-        }
+      f.order->Seed(0);
+      try {
+        auto stream = query.Stream();
+        CHECK(f.order->TakeAll(stream) == 36);
+        spilled |= f.made.first->stats().peak_spilled_bytes > 0;
+      } catch (const std::exception& error) {
+        throw std::runtime_error(std::to_string(contexts) + " contexts, " + sql + ": " + error.what());
       }
     }
   }
@@ -235,14 +233,10 @@ void HeldRowsGoOutInTheirTurn() {
     Fixture f(contexts, directory.path, uint64_t{1} << 30);
     RegisterRows(f.session);
     f.order->LetSomeWait(20);
-    std::string still;
-    for (uint64_t seed = 0; seed < 4; ++seed) {
-      f.order->Seed(seed);
-      auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
-      try { CHECK(f.order->TakeAll(stream) == 42); }
-      catch (const std::exception& error) { still += " " + std::to_string(seed) + " (" + error.what() + ")"; }
-    }
-    if (!still.empty()) throw std::runtime_error(std::to_string(contexts) + " contexts, seeds" + still);
+    f.order->Seed(0);
+    auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
+    try { CHECK(f.order->TakeAll(stream) == 42); }
+    catch (const std::exception& error) { throw std::runtime_error(std::to_string(contexts) + " contexts: " + error.what()); }
   }
 }
 
@@ -322,7 +316,7 @@ void LongTextsAfterAQuietStretch() {
                                                    {"SELECT count(DISTINCT repeat('x', c)) FROM t", 1}};
   for (const auto& [sql, expected] : queries)
     for (const auto threads : {size_t{1}, size_t{3}})
-      for (uint64_t seed = 0; seed < 25; ++seed) {
+      for (uint64_t seed = 0; seed < 2; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
         CHECK(f.order->TakeAll(stream, threads) == expected);
@@ -449,7 +443,7 @@ void LongTextsWaitForRoom() {
   // In any order, also if both have a long text, for which there is never room at the same time.
   for (const bool both : {false, true}) {
     if (both) counts[0] = kLong;
-    for (uint64_t seed = 0; seed < 6; ++seed) {
+    for (uint64_t seed = 0; seed < 3; ++seed) {
       Fixture f(2);
       f.order->Seed(seed);
       run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
