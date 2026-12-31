@@ -80,7 +80,8 @@ void NeedSettled(const Node& body, const std::string& name) {
   std::vector<const Node*> rows;  // Those around that have a name.
   const auto walk = [&](const Node& node, const auto& self) -> void {
     detail::CheckStack();  // Whoever has made the body has counted its nodes as work.
-    if (node.kind == Node::Kind::Name) throw EngineError(ErrorCode::Internal, "'" + node.text + "' in `" + name + "` has no meaning of its own");
+    if (node.kind == Node::Kind::Name || node.kind == Node::Kind::Table || node.kind == Node::Kind::Source)
+      throw EngineError(ErrorCode::Internal, "'" + node.text + "' in `" + name + "` has no meaning of its own");
     const auto& parts = node.parts;
     const auto named = [&](const Node* r) { return r->alias == parts[0]->text && r->place.use == parts[0]->place.use; };
     if (node.kind != Node::Kind::Column || parts[0]->kind != Node::Kind::Name || std::ranges::none_of(rows, named))
@@ -151,12 +152,8 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
             .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
-  made.table = node.table;
-  if (tables_ && !given && (node.kind == Node::Kind::Name || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
-    if (const auto stands_for = tables_->find(node.text); stands_for != tables_->end()) {
-      made.text = stands_for->second;
-      made.table = true;
-    }
+  if (tables_ && !given && (node.kind == Node::Kind::Table || node.kind == Node::Kind::Source || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
+    if (const auto stands_for = tables_->find(node.text); stands_for != tables_->end()) made.text = stands_for->second;
   for (const auto& part : node.parts) made.parts.push_back(copy(part));
   if (const auto& along = node.along) {
     made.along = std::make_unique<Along>(Along{along->way, place(along->place), copy(along->size), along->rows, {}});
@@ -1434,37 +1431,44 @@ void FinishPattern(Pattern& out) {
       if (stands(name)) Refuse(place, "'" + name + "' is a parameter, and here stands the name of a column", "give its value a name first, as in `amount = " + name + "`, and write that");
   };
   if (auto* source = stands(body.source)) use(*source, body.source_place, true);
-  const auto settle = [&](const NodePtr& value) {
+  const auto before_dot = [](const Node& node, const Node* above) { return above && above->kind == Node::Kind::Column && above->parts[0].get() == &node; };
+  // `about` is the table whose current row the text is about.
+  const auto settle = [&](const NodePtr& value, const std::string& about) {
     if (value) ForEachNode(*value, nullptr, [&](Node& node, const Node* above) {
       if (!node.alias.empty()) new_name(node.alias, node.place);
       if (node.kind == Node::Kind::Call && stands(node.text))
         Refuse(node.place, "'" + node.text + "' is a parameter and no function", stands(body.source) ? "for a measure of the table write `" + body.source + "." + node.text + "(where …)`" : "choose another name for the parameter");
-      const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey;
-      auto* parameter = rows || node.kind == Node::Kind::Name ? stands(node.text) : nullptr;
+      const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey, name = node.kind == Node::Kind::Name;
+      if (about == out.name) {  // A definition, in which the table has its own name.
+        if (node.alias == about) Refuse(node.place, "'" + about + "' already means something here", "choose another name for the row");
+        if (name && node.text == about && before_dot(node, above)) node.kind = Node::Kind::Source;
+      }
+      auto* parameter = rows || name ? stands(node.text) : nullptr;
       if (!parameter) return;
-      const bool table = rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node);
+      const bool table = rows || before_dot(node, above);
       use(*parameter, node.place, table);
-      if (!table) node.kind = Node::Kind::Parameter;
+      if (name) node.kind = !table ? Node::Kind::Parameter : node.text == about ? Node::Kind::Source : Node::Kind::Table;
     });
   };
   for (const auto& key : body.keys) {
     if (stands(key.name)) Refuse(key.place, "'" + key.name + "' is a parameter, and a group key has a name of its own", "write for example `by group = " + key.name + "`");
-    settle(key.value);
+    settle(key.value, body.source);
     out.columns.insert(key.name);
   }
-  settle(body.where);
+  settle(body.where, body.source);
   for (const auto& line : body.lines) {
     if (line.kind == Line::Kind::Let || line.kind == Line::Kind::Equation) new_name(line.name, line.place);
     if (line.kind == Line::Kind::Equation) out.columns.insert(line.name);
     if (line.kind == Line::Kind::Keep && !line.all)
       for (const auto& [name, place] : line.names) out.columns.insert(name);
     columns(line.names);
-    settle(line.value);
-    for (const auto& [key, down] : line.keys) settle(key);
+    settle(line.value, body.source);
+    for (const auto& [key, down] : line.keys) settle(key, body.source);
   }
   for (const auto& definition : body.definitions) {
     new_name(definition.name, definition.place);
-    settle(definition.body);
+    settle(definition.body, out.name);
+    out.columns.insert(definition.name);
   }
   for (const auto& parameter : out.parameters)
     if (parameter.value) ForEachNode(*parameter.value, nullptr, [&](Node& node, const Node* above) {
@@ -1472,7 +1476,11 @@ void FinishPattern(Pattern& out) {
       const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey, name = node.kind == Node::Kind::Name;
       auto* other = rows || name ? stands(node.text) : nullptr;
       if (!other) return;
-      if (rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node)) return use(*other, node.place, true);
+      if (rows || before_dot(node, above)) {
+        use(*other, node.place, true);
+        if (name) node.kind = node.text == body.source ? Node::Kind::Source : Node::Kind::Table;
+        return;
+      }
       const auto* source = stands(body.source);
       Refuse(node.place, "'" + node.text + "' is a parameter, and the default of another one cannot use it", source ? "for the column of the table write `" + source->name + "." + node.text + "`" : "a default is a value or a column of the table");
     });

@@ -312,12 +312,12 @@ void Settle(TableCore& table, const Core& above, std::vector<Place>* needless) {
   }
   const auto& source = above[table.source];
   const auto whole = "write `hindsight table " + table.name + "` if that is meant";
-  const auto marked = std::ranges::find(table.columns, true, &Column::hindsight);
   if (needless && !table.clock) {
     for (auto& column : table.columns)
       if (std::exchange(column.hindsight, false) && !column.from_all) needless->push_back(column.place);
     table.hindsight = false;
   }
+  const auto marked = std::ranges::find(table.columns, true, &Column::hindsight);
   if (table.hindsight) {
     if (!table.clock) Refuse(table.place, "'" + table.name + "' has no time, so nothing in it can be too early", "leave out `hindsight`");
     if (marked != table.columns.end()) Refuse(marked->place, "all of '" + table.name + "' is marked already", "leave out this `hindsight`");

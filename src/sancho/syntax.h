@@ -98,7 +98,9 @@ struct Node {
     Date,        // `text` is the number of days since 1970.
     Instant,     // `text` is the number of nanoseconds since 1970.
     TimeOfDay,   // `text` is the number of nanoseconds since midnight.
-    Name,        // `text`
+    Name,        // `text`. What it means depends on where it stands, and only Sight::Of() and what comes before it there decide that.
+    Table,       // `text` is a table, in front of a dot, and nothing else that has this name. A parameter stands for it.
+    Source,      // The same for the table that the text is about, so this is its current row: `T` in `each row of T`, or in a definition the table that has it.
     Constant,    // `text` is a value for the whole program, also where a column has the same name.
     Parameter,   // `text`, only in the body of a function
     Field,       // `text` is a column of the rows that a definition is about: those of the table that has it, or that the table here goes along.
@@ -132,7 +134,6 @@ struct Node {
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
-  bool table = false;                 // Of a Name in a table with parameters: it is that of a table, whatever else has the name there.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
   bool accepted = false;               // Of an Otherwise in a definition. It was checked where it stands, and can be of no use where that is used.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
@@ -241,7 +242,7 @@ struct Pattern {
   Table body;
   // What stood above it. The body knows no other tables and values of the program.
   std::set<std::string, std::less<>> tables, constants;
-  std::set<std::string, std::less<>> columns = {};  // Those that whoever reads the body sees in it.
+  std::set<std::string, std::less<>> columns = {};  // Its columns and definitions that whoever reads the body sees in it.
   const Parameter* Find(std::string_view parameter) const {
     const auto at = std::ranges::find(parameters, parameter, &Parameter::name);
     return at == parameters.end() ? nullptr : &*at;
@@ -269,8 +270,8 @@ Program Parse(std::string_view text, Uses& uses);
 class WrittenOut {
  public:
   using At = std::function<NodePtr(const Node&, WrittenOut&)>;
-  // `accepted` says that the body has been checked where it stands.
-  // `tables` has the names of tables that stand for others in it, or is null.
+  // `accepted` says that the body has been checked where it stands. `tables` has the names of tables that stand for others in it, or is null. Only what is
+  // a table for sure gets another name: a Table, a Source, Rows or a ByKey.
   using Names = std::map<std::string, std::string, std::less<>>;
   WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at, const Names* tables = nullptr);
   // For the aggregates over the rows that the body is about: one more condition, and the name of these rows. Both can be null.

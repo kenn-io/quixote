@@ -1,0 +1,460 @@
+# Names in the text of a table with parameters that something else has, too: the table of parameters itself, a table that is given, a row, a definition, a
+# value above. A name means what whoever reads the text sees, or the program is refused. So each answer here would be another number for another meaning.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'a', 10::BIGINT, 100::BIGINT), (2, 'a', 20, 200), (3, 'b', 30, 300)) AS t(k, grp, bars, price)
+
+statement ok
+CREATE TABLE rates AS SELECT * FROM (VALUES (1, 5::BIGINT, 1::BIGINT), (2, 6, 250), (3, 7, 3)) AS t(k, n, price)
+
+# `bars` is a column of the given table and of the one that is made, and `bars.x` is a column of that one.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  keep bars
+  x = bars + 1
+  whole = max(bars within all)
+  define twice = bars * 2
+  define its = bars.x * 100
+
+table minutes = bars(trades)
+
+table result: each row of minutes
+  keep x, whole
+  a = twice
+  b = its
+----
+k int64  x int64  whole int64  a int64      b int64
+1        11       30           20           1100
+2        21       30           40           2100
+3        31       30           60           3100
+
+# The same for a key of groups.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each group of T by bars = floor(bars / 20)
+  low = min(price)
+  define next_ = bars + 1
+
+table result = bars(trades)
+----
+bars int64  low int64
+0           100
+1           200
+
+# A row in a condition can have the name of the table with parameters, or of a table that is given: `bars.price` is that of the row.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  above = count(rates as bars where bars.price > T.price)
+  other = count(rates as trades where trades.price < T.price)
+
+table result = bars(trades)
+----
+k int64  above int64  other int64
+1        1            2
+2        1            2
+3        0            3
+
+# So can a line. `trades` is a row here, because the text does not know what is given.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  let bars = rates[k]
+  let trades = rates[4 - k]
+  own   = bars.n
+  their = trades.n
+
+table result = bars(trades)
+----
+k int64  own int64?  their int64?
+1        5           7
+2        6           6
+3        7           5
+
+# `S` is a table with one row, and `trades` defines a row with its name. A default reads the table.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+  define total = rates[k]
+
+table total: one group of trades
+  n = sum(price)
+
+table bars(T, S, value = S.n): each row of T
+  y = value
+  z = S.n
+  define of_all = S.n
+
+table made = bars(trades, total)
+
+table result: each row of made
+  keep all
+  w = of_all
+----
+k int64  y int64  z int64  w int64
+1        600      600      600
+2        600      600      600
+3        600      600      600
+
+# `T.price` is the column, whatever else is called `price`.
+program
+let price = 1
+
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T, value = T.price): each row of T
+  y = value + T.price
+
+table result = bars(trades)
+----
+k int64  y int64
+1        200
+2        400
+3        600
+
+program error Invalid
+let price = 1
+
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T, value = price): each row of T
+  y = value
+
+table result = bars(trades)
+----
+line 14, column 23: 'price' is a value above and also a column of 'trades'
+    in `bars`, used in line 17, column 16
+    write `T.price` for the column, or choose another name for the value
+
+# The given table defines a row that is called like the table which is made. The text does not know that name either.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+  define minutes = rates[k]
+
+table bars(T): each row of T
+  keep all
+  define own = minutes.n
+
+table minutes = bars(trades)
+
+table result: each row of minutes
+  keep price
+  y = own
+----
+k int64  price int64  y int64?
+1        100          5
+2        200          6
+3        300          7
+
+# A table above has the name of a column that is given.
+program error Invalid
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars: one group of trades
+  n = count()
+
+table p(T): each row of T
+  y = 1 if bars is present else 2
+
+table result = p(trades)
+----
+line 16, column 12: 'bars' is a table above and also a column of 'trades'
+    in `p`, used in line 18, column 16
+    write `T.bars` for the column, or choose another name for the table
+
+# In a definition the table with parameters has its name, so no row can have it.
+program error Invalid
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  keep all
+  define y = count(rates as bars where bars.n > 5)
+
+table result = bars(trades)
+----
+line 14, column 20: 'bars' already means something here
+    choose another name for the row
+
+# But it can have the name that the table gets where it is made.
+program
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  keep price
+  define dear = count(rates as minutes where minutes.price > price)
+
+table minutes = bars(trades)
+
+table result: each row of minutes
+  y = dear
+----
+k int64  y int64
+1        1
+2        1
+3        0
+
+# A column of the text itself comes before a value above in its definitions.
+program
+let high = 7
+
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table bars(T): each row of T
+  high = price * 2
+  define more = high + 1
+
+table made = bars(trades)
+
+table result: each row of made
+  y = more
+----
+k int64  y int64
+1        201
+2        401
+3        601
+
+# In the lines above that column the name could be the value or a column of the given table.
+program error Invalid
+let bars = 7
+
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+
+table p(T): each row of T
+  y = bars + 1
+  bars = 3
+
+table result = p(trades)
+----
+line 15, column 7: 'bars' is a value above and also a column of 'trades'
+    in `p`, used in line 18, column 16
+    write `T.bars` for the column, or choose another name for the value
+
+# The name of a table in front of a dot is that table. So nothing else in it can be read by that name.
+program error Invalid
+input rates
+  key k : int
+  n : int
+  price : int
+
+input trades
+  key k : int
+  grp : text
+  bars : int
+  price : int
+  define trades = rates[k]
+
+table result: each row of trades
+  y = trades.price
+----
+line 14, column 7: 'trades' is the table itself and also a row that is defined in it
+    choose another name for the row
+
+statement ok
+CREATE TABLE ticks AS SELECT k, TIMESTAMPTZ '2026-01-05 14:30:00+00' + k * INTERVAL '1 second' AS ts, 10 * k AS x FROM (VALUES (1::BIGINT), (2), (3)) AS t(k)
+
+statement ok
+CREATE TABLE plain AS SELECT k, 100 * k AS x FROM (VALUES (1::BIGINT), (2)) AS t(k)
+
+# A mark for later data can be of use for one table that is made and not for another one.
+program
+input ticks
+  key k : int
+  time ts : instant
+  x : int
+
+input plain
+  key k : int
+  x : int
+
+table p(T, value): each row of T
+  hindsight y = value
+
+table later = p(ticks, next(x))
+table same = p(plain, x)
+
+table result: each row of plain
+  a = same[k].y
+  b = ticks[k].x
+----
+k int64  a int64?  b int64?
+1        100       10
+2        200       20
+
+program
+input ticks
+  key k : int
+  time ts : instant
+  x : int
+
+input plain
+  key k : int
+  x : int
+
+hindsight table p(T, value): each row of T
+  y = value
+
+table same = p(plain, x)
+table result = p(ticks, next(x))
+----
+k int64  ts timestamp(ns, UTC)   y int64?
+1        2026-01-05 14:30:01+00  20
+2        2026-01-05 14:30:02+00  30
+3        2026-01-05 14:30:03+00  NULL
+
+# But something has to need it.
+program error Invalid
+input ticks
+  key k : int
+  time ts : instant
+  x : int
+
+input plain
+  key k : int
+  x : int
+
+table p(T, value): each row of T
+  hindsight y = value
+
+table same = p(plain, x)
+table result = p(plain, x + 1)
+----
+line 11, column 13: no table that is made with `p` needs this `hindsight`
+    leave out the mark
+
+program error Invalid
+input ticks
+  key k : int
+  time ts : instant
+  x : int
+
+input plain
+  key k : int
+  x : int
+
+hindsight table p(T): each row of T
+  y = x
+
+table result = p(plain)
+----
+line 10, column 17: no table that is made with `p` needs this `hindsight`
+    leave out the mark

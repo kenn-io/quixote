@@ -211,6 +211,11 @@ has found belongs to the whole group, so it has no name there. **If the same nam
 another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
 what `sum(volume)` adds up.
 
+In front of a dot stands a row, so there values and columns play no part. The name is a row of a
+condition around it, then a row or rows that a line above has found, then the source itself, then
+a row that the source defines, then a table of the program with one row. A row that a table
+defines under the name of the table itself is refused where somebody reads it.
+
 ### Functions of a program
 
 `function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the
@@ -250,8 +255,10 @@ anything else is looked at, like a function. So it needs no rule for types, miss
 - **What is given for a value is settled first,** as a value of a row of the table that `H` goes along. Nothing in `L` can change that.
 - **A name in `H` and `L` is** a parameter, a line above in `L`, a column of the source, or a value, a function or a table of the program above the pattern. What
   stands below the pattern has no meaning in it, also if it stands above `t`.
-- **If the source is a parameter, a name that is both a column of it and a value above is refused.** The text of the pattern does not show the column. So a new
-  column in the input stops the program and does not change its result.
+- **If the source is a parameter, a name that is both something of it and something above is refused.** Of it are its columns and definitions, and above are values
+  and tables. The text of the pattern does not show the columns. So a new column in the input stops the program and does not change its result.
+- **What `X` and `t` are called plays no part in `L`.** `A.x` is the `x` of the table that is given, whatever else is called `x`, and only a parameter in front of a dot,
+  `of`, `as` or `[` stands for a table.
 - The definitions of the pattern are those of `t`, so in them `f` is another name for `t`. A value that reads columns of the source means nothing there.
 - The pattern itself is not checked further than that each parameter is used, and only for tables or only for values.
 - An `otherwise` or a mark for later data can be right for one table and of no use for another one. It is refused if no table needs it.

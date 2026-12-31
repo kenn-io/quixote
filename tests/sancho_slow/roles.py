@@ -152,8 +152,10 @@ class Reader:
                 if part[1:2] != [":"]:
                     given[parameter] = part
             given |= {part[0]: part[2:] for part in parts if part[1:2] == [":"]}
-            given[rest[0]] = [name]  # In its definitions the table can look into itself.
-            written = [[word for at, token in enumerate(line) for word in self.argument(given, line, at, token)] for line in (header, *lines)]
+            # In its definitions the table can look into itself, by the name that it has there. All else that has this name is something of its own.
+            itself = {rest[0]: [name]}
+            written = [[word for at, token in enumerate(line) for word in self.argument(itself if is_definition(line) and token == rest[0] and line[at + 1:at + 2] in (["."], ["of"], ["as"], ["["]) else given, line, at, token)]
+                       for line in (header, *lines)]
             self.table([name, *written[0]], written[1:])
 
     def define(self, made: Shape, lines: list[list[str]]) -> None:

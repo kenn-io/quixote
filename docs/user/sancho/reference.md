@@ -510,8 +510,8 @@ stand at the end of an input or a table, and every table below can use them:
   changes nothing. It can also look along the rows, as in `price - prior(price)`, or be an aggregate for a table of groups.
 - **Give values in their order, or by name:** `bars(quotes, 1 h, value: ask - bid)`. Those with a default stand last and can be left out. A default can be a
   column of the table that is given.
-- **The text knows only what stands above it.** If a name in it is a value above and also a column of the given table, the program is refused.
-  Nobody who reads the text could see which one is meant. Write `T.limit` for the column.
+- **The text knows only what stands above it.** If a name in it is a value or a table above and also a column of the given table, the program is refused.
+  Nobody who reads the text could see which one is meant. Write `T.limit` for the column: that is always the one of `T`.
 - **It is checked for each table that is made with it.** So `price` in it needs a table with such a column. A message names the line in the text and the line that
   makes the table. Without any table, only its grammar and its parameters are checked.
 - **An `otherwise` or a `hindsight` can be there for one table only.** It is a mistake only if no table needs it.

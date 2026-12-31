@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_tables, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_names, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -1057,6 +1057,19 @@ def not_refused(sqltest, path, programs, head):
     return {program: f"this has to be refused with '{words}':\n  {test.get('refused', 'accepted')}" for (program, words), test in zip(programs, tests, strict=True) if words not in test.get("refused", "")}
 
 
+def names_that_meet(sqltest, path, random, count):
+    """The programs of random_names.py in which a name means something else than whoever reads them thinks, with what the checker says."""
+    programs = [made for _ in range(count) if (made := random_names.a_program(random))]
+    path.write_text(as_tests([], [text for first, second, _ in programs for text in (first, second)]), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
+    found = {first: random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
+    refused = sum("refused" in test for test in tests[1::2])
+    if refused > count / 10:
+        found["any program"] = f"{refused} of {count} programs are refused although their names cannot meet, so this tests little"
+    return {program: difference for program, difference in found.items() if difference}
+
+
 def an_answer(file, core):
     """That of the interpreter for the tables as they are now, or nothing where the engine may say something else."""
     if core is None:
@@ -1118,6 +1131,8 @@ def write_file(sqltest, path, seed, count, counts):
         if definitions or made:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
             pairs = [(random_tables if made else random_definitions).a_pair(random, inputs, lines) for _ in range(20 * count)]
             if made:
+                report(names_that_meet(sqltest, path, random, 50 * count))
+                counts["programs of names that meet"] += 50 * count
                 report(not_refused(sqltest, path, [random_tables.has_to_be_refused(random, inputs, lines) for _ in range(5 * count)], file.parts))
             report(the_same(sqltest, path, pairs, file.parts))
             counts["pairs with names that meet"] += len(pairs)
