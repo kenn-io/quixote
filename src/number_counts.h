@@ -51,21 +51,27 @@ class NumberCounts {
 
   size_t size() const { return numbers_; }
 
+  // The two calls below go through so many slots at most, from `at` on, and move it. The numbers stay where they are
+  // meanwhile, unless one is added. Both return whether there are more slots.
+
   // Calls `take` with each number that occurs at least so many times, and with its count.
-  void Each(uint64_t least, auto take) const {
-    for (const auto& slot : slots_) if (slot.count >= least) take(slot.number, slot.count);
+  bool Each(size_t& at, size_t slots, uint64_t least, auto take) const {
+    const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
+    for (; at < end; ++at) if (slots_[at].count >= least) take(slots_[at].number, slots_[at].count);
+    return at < slots_.size();
   }
 
-  // How many numbers have each count. The last place is for all counts from there on.
-  static constexpr size_t kCounts = 256;
-  std::array<size_t, kCounts> NumbersByCount() const {
+  // Adds up how many numbers have each count. The first place is not for numbers, and the last one is for all counts from
+  // there on.
+  using ByCount = std::array<uint32_t, 64>;  // A partition has fewer groups than that can count.
+  bool CountNumbers(size_t& at, size_t slots, ByCount& numbers) const {
+    const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
     // Most counts are small, so neighbors add to different arrays: the next one need not wait for the last. A free slot
     // counts too, because a test for it would often guess wrong.
-    std::array<std::array<size_t, kCounts>, 4> parts{};
-    for (size_t at = 0; at < slots_.size(); ++at) ++parts[at % 4][std::min<uint64_t>(slots_[at].count, kCounts - 1)];
-    for (size_t i = 0; i < kCounts; ++i) parts[0][i] += parts[1][i] + parts[2][i] + parts[3][i];
-    parts[0][0] = 0;
-    return parts[0];
+    std::array<ByCount, 4> parts{};
+    for (; at < end; ++at) ++parts[at % 4][std::min<uint64_t>(slots_[at].count, numbers.size() - 1)];
+    for (size_t i = 0; i < numbers.size(); ++i) numbers[i] += parts[0][i] + parts[1][i] + parts[2][i] + parts[3][i];
+    return at < slots_.size();
   }
 
  private:

@@ -36,14 +36,17 @@ void ATableGrows() {
   }
   CHECK(counts.size() == expected.size());
   std::map<int64_t, uint64_t> found;
-  counts.Each(1, [&](int64_t number, uint64_t count) { CHECK(found.emplace(number, count).second); });
-  CHECK(found == expected);
+  size_t at = 0, steps = 1;
+  while (counts.Each(at, 1000, 1, [&](int64_t number, uint64_t count) { CHECK(found.emplace(number, count).second); })) ++steps;
+  CHECK(found == expected && steps > expected.size() / 1000);
   size_t many = 0;
-  counts.Each(100, [&](int64_t number, uint64_t count) { ++many; CHECK(count >= 100 && expected.at(number) == count); });
-  const auto by_count = counts.NumbersByCount();
-  std::vector<size_t> numbers(NumberCounts::kCounts);
+  at = 0;
+  CHECK(!counts.Each(at, SIZE_MAX, 100, [&](int64_t number, uint64_t count) { ++many; CHECK(count >= 100 && expected.at(number) == count); }));
+  NumberCounts::ByCount by_count{}, numbers{};
+  for (at = 0; counts.CountNumbers(at, 1000, by_count);) {}
   for (const auto& [number, count] : expected) ++numbers[std::min<uint64_t>(count, numbers.size() - 1)];
-  CHECK(std::ranges::equal(by_count, numbers));
+  by_count[0] = 0;  // Free slots.
+  CHECK(by_count == numbers);
   CHECK(many == size_t(std::ranges::count_if(expected, [](const auto& entry) { return entry.second >= 100; })));
 }
 
@@ -55,7 +58,8 @@ void TheTableIsARing() {
   counts.Add(UINT32_MAX, 4, 10);
   counts.Add(0, 7, 1);
   std::map<int64_t, uint64_t> found;
-  counts.Each(1, [&](int64_t number, uint64_t count) { found[number] = count; });
+  size_t at = 0;
+  counts.Each(at, SIZE_MAX, 1, [&](int64_t number, uint64_t count) { found[number] = count; });
   CHECK((found == std::map<int64_t, uint64_t>{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 15}, {7, 1}}));
 }
 
@@ -103,7 +107,8 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
   size_t made = 0;
   std::vector<std::pair<Cell, uint64_t>> kept;
   for (size_t p = 0; p < kPartitions; ++p) {
-    while (!radix.DrainPartitionFinal(p, 1000, limit ? &*limit : nullptr)) {}
+    // In steps that are smaller than the table and than the groups from before.
+    while (!radix.DrainPartitionFinal(p, 50, limit ? &*limit : nullptr)) {}
     auto& state = *radix.targets()[p].state;
     if (p) made += state.size();
     while (limit && !state.KeepTopK(*limit)) {}

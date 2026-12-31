@@ -539,6 +539,13 @@ class RadixGroupState {
     // Takes the rows that waited in place of the lookup above if only the rows of each number are counted.
     std::optional<NumberCounts> numbers;
     uint64_t null_rows = 0;
+    // How far FinishCounts is.
+    enum class FinishStep : uint8_t { Merge, Count, Make };
+    struct {
+      FinishStep step = FinishStep::Merge;
+      size_t at = 0, least = 1, enough = SIZE_MAX;
+      NumberCounts::ByCount by_count{};
+    } finish;
     std::optional<swiss_util::TempVectorStack> temp;
     // Reusable drain scratch (owned exclusively while draining == true or at EOF/spill).
     std::pmr::vector<int64_t> drain_kbuf;
@@ -593,7 +600,7 @@ class RadixGroupState {
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows);
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
-  void FinishCounts(size_t p, const GroupTopK* limit);
+  bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
   size_t NewGroups(size_t rows) const;
   // Neighboring rows of a tile with the same keys. If they are long enough, adds the values of each run to one staged

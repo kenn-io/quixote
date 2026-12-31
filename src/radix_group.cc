@@ -2200,40 +2200,59 @@ void RadixGroupState::CountStagedRows(Partition& part, const StagedChunk& chunk)
   });
 }
 
-// Makes groups of the numbers. If the query keeps only those with the most rows, the others need not become groups.
-void RadixGroupState::FinishCounts(size_t p, const GroupTopK* limit) {
+// Makes groups of the numbers, one bounded step a call, and returns whether that was the last one. If the query keeps only
+// those with the most rows, the others need not become groups.
+bool RadixGroupState::FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows) {
   auto& part = partitions_[p];
   auto& counts = *part.numbers;
-  // What the contexts had grouped before there were partitions.
-  const auto& before = *targets_[p].state;
-  counts.Expect(before.size());
-  for (size_t id = 0; id < before.size(); ++id) {
-    const uint64_t count = layout_.aggs.empty() ? 1 : before.accumulators()[id * layout_.aggs.size()].count;
-    if (before.Valid(id)[0]) counts.Add(NumberCounts::Hash(before.Key(id)[0]), before.Key(id)[0], count);
-    else part.null_rows += count;
-  }
-  // The least count that a kept group can have, and how many with that count are enough.
-  size_t least = 1, enough = SIZE_MAX, kept = counts.size();
-  if (limit && limit->column && limit->descending && !limit->having) {
-    const auto numbers = counts.NumbersByCount();
-    least = numbers.size() - 1;
-    for (kept = numbers[least]; least > 1 && kept < limit->rows; kept += numbers[least]) --least;
-    if (!limit->keep_ties && kept > limit->rows) {
-      enough = numbers[least] - (kept - limit->rows);
-      kept = limit->rows;
+  auto& last = part.finish;
+  // To read a slot takes far less than to group a row.
+  const size_t slots = max_rows > SIZE_MAX / 16 ? SIZE_MAX : max_rows * 16;
+  using Step = Partition::FinishStep;
+  if (last.step == Step::Merge) {
+    // What the contexts had grouped before there were partitions.
+    const auto& before = *targets_[p].state;
+    const size_t rows = std::min(max_rows, before.size() - last.at);
+    counts.Expect(rows);
+    for (const size_t end = last.at + rows; last.at < end; ++last.at) {
+      const uint64_t count = layout_.aggs.empty() ? 1 : before.accumulators()[last.at * layout_.aggs.size()].count;
+      const int64_t number = before.Key(last.at)[0];
+      if (before.Valid(last.at)[0]) counts.Add(NumberCounts::Hash(number), number, count);
+      else part.null_rows += count;
     }
+    if (last.at < before.size()) return false;
+    targets_[p].state.reset();
+    targets_[p].Init(table_resource_, plan_);
+    if (part.null_rows) targets_[p].state->AppendCountedGroup(0, false, part.null_rows);
+    last.at = 0;
+    last.step = Step::Count;
+    return false;
   }
-  targets_[p].state.reset();
-  targets_[p].Init(table_resource_, plan_);
+  if (last.step == Step::Count) {
+    size_t kept = counts.size();
+    if (limit && limit->column && limit->descending && !limit->having) {
+      if (counts.CountNumbers(last.at, slots, last.by_count)) return false;
+      // The least count that a kept group can have, and how many with that count are enough.
+      last.least = last.by_count.size() - 1;
+      for (kept = last.by_count[last.least]; last.least > 1 && kept < limit->rows; kept += last.by_count[last.least]) --last.least;
+      if (!limit->keep_ties && kept > limit->rows) {
+        last.enough = last.by_count[last.least] - (kept - limit->rows);
+        kept = limit->rows;
+      }
+    }
+    targets_[p].state->Reserve(kept + 1);
+    last.at = 0;
+    last.step = Step::Make;
+    return false;
+  }
   auto& state = *targets_[p].state;
-  state.Reserve(kept + 1);
-  if (part.null_rows) state.AppendCountedGroup(0, false, part.null_rows);
-  counts.Each(least, [&](int64_t number, uint64_t count) {
-    if (count == least && !enough) return;
-    enough -= count == least;
+  const bool more = counts.Each(last.at, slots, last.least, [&](int64_t number, uint64_t count) {
+    if (count == last.least && !last.enough) return;
+    last.enough -= count == last.least;
     state.AppendCountedGroup(number, true, count);
   });
-  part.numbers.reset();
+  if (!more) part.numbers.reset();
+  return !more;
 }
 
 bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const GroupTopK* limit) {
@@ -2345,7 +2364,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
     if (!part.partial_batches.empty() || !part.queue.empty()) return false;
     part.queued_rows.store(0, std::memory_order_relaxed);
   }
-  if (part.numbers) FinishCounts(p, limit);
+  if (part.numbers && !FinishCounts(p, limit, max_rows)) return false;
   DropPartitionLookup(p);
   return true;
 }
