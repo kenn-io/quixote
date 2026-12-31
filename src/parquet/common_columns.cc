@@ -118,6 +118,7 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
   common.names.resize(files.size());
   const auto columns = MatchByName(files);
   const std::string option = ". The option union_by_name reads it as ";
+  const std::string no_nested_null = ", and a NULL for a list, struct or map is not supported there yet";
   const auto type_in = [&](const Part& part) { return part.field->type.ToString() + (part.only_nulls ? " without any value" : "") + " in " + Quoted(names[part.file]); };
   for (size_t place = 0; place < columns.size(); ++place) {
     const auto& [name, parts] = columns[place];
@@ -132,6 +133,13 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
     }
     const auto start = "cannot read the column " + Quoted(name) + " of these Parquet files together: ";
     const auto all = CommonType(parts);
+    // A column without any value is as good as none.
+    if (all && all->is_nested() && std::ranges::any_of(parts, &Part::only_nulls)) {
+      const auto& a = parts.front();
+      const auto& b = *std::ranges::find(parts, !a.only_nulls, &Part::only_nulls);
+      leave_out(all->ToString(), start + "it is " + type_in(a) + " and " + type_in(b) + no_nested_null, ErrorCode::NotImplemented);
+      continue;
+    }
     auto type = union_by_name ? all : std::optional(parts.front().field->type);
     if (!union_by_name) for (const auto& part : parts) if (type) type = TypeForBoth(*type, part.field->type);
     const bool nullable = parts.size() < files.size() || std::ranges::any_of(parts, [](const Part& part) { return part.field->nullable; });
@@ -157,7 +165,7 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
         continue;
       }
       if (type->is_nested()) {
-        leave_out(type->ToString(), start + one_file + ", and a NULL for a list, struct or map is not supported there yet", ErrorCode::NotImplemented);
+        leave_out(type->ToString(), start + one_file + no_nested_null, ErrorCode::NotImplemented);
         continue;
       }
     }

@@ -179,6 +179,23 @@ def test_a_column_without_values_has_the_type_of_the_other_files(session, tmp_pa
         session.sql(f"SELECT x FROM {read(paths)}")
 
 
+@pytest.mark.parametrize("values", [pa.array([[1]]), pa.array([{"a": 1}]), pa.array([[(1, 2)]], pa.map_(pa.int64(), pa.int64()))], ids=["list", "struct", "map"])
+@pytest.mark.parametrize("order", ["vn", "nv", "nvn", "vnm"])
+def test_a_nested_column_without_values_in_one_file(session, tmp_path, values, order):
+    """It cannot be read yet, with the option or without it. The other columns can."""
+    kinds = {"v": {"k": [1], "x": values}, "n": {"k": [2], "x": pa.array([None], pa.null())}, "m": {"k": [3]}}
+    paths = write(tmp_path, **{f"{kind}{i}": kinds[kind] for i, kind in enumerate(order)})
+    for options in ({}, {"union_by_name": "true"}):
+        source = read(paths, **options)
+        assert rows(session.sql(f"SELECT count(*) AS n, sum(k) AS s FROM {source}")).to_pylist() == [{"n": len(order), "s": sum(kinds[kind]["k"][0] for kind in order)}]
+        with pytest.raises(NotImplementedError, match="cannot read the column 'x' of these Parquet files together: it is .* without any value in .* and a NULL for a list, struct or map is not supported there yet"):
+            session.sql(f"SELECT x FROM {source}")
+    # Of the very type, a column without values is read as it is.
+    alike = write(tmp_path, w={"k": [1], "x": values}, z={"k": [2], "x": pa.nulls(1, values.type)})
+    for options in ({}, {"union_by_name": "true"}):
+        assert rows(session.sql(f"SELECT x FROM {read(alike, **options)} ORDER BY k"))["x"].to_pylist() == [values[0].as_py(), None]
+
+
 def test_names_that_differ_in_letter_case(session, tmp_path):
     paths = write(tmp_path, a={"k": [1], "airport_fee": [1.0]}, b={"Airport_Fee": [2.0], "K": [2]})
     for options in ({}, {"union_by_name": "true"}):
