@@ -973,6 +973,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // The application would have to read the dictionaries again for each part.
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.end_row = RowsEnd();
+      if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (host) scan_->SetOwner(*this);
@@ -3229,13 +3230,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t seen_rows = 0, seen_bytes = 0;
   };
 
-  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
-  // ones of the file.
-  uint64_t RowsEnd() const {
-    const bool plain = input_->scan && !filtered_ && !plan_->aggregate && !plan_->row_limit &&
-        plan_->distinct == BoundPlan::Distinct::None;
+  // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
+  // first ones.
+  uint64_t FirstRows() const {
+    const bool plain = input_->scan && !plan_->aggregate && !plan_->row_limit && !plan_->ExtendsRows() && !plan_->single_row &&
+        plan_->order.empty() && plan_->distinct == BoundPlan::Distinct::None;
     return plain && output_->ordered_output ? output_->wanted_rows : UINT64_MAX;
   }
+  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
+  // ones of the file.
+  uint64_t RowsEnd() const { return filtered_ ? UINT64_MAX : FirstRows(); }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
