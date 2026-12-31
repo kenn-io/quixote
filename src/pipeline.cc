@@ -3948,7 +3948,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto& pruning = locals_[index].pruning;
     if (!pruning) {
       const auto queued = radix->QueuedRows(p);
-      const bool done = radix->DrainPartitionFinal(p, step_rows, GroupLimit());
+      const bool done = radix->DrainPartitionFinal(p, step_rows);
       if (queued) {
         PartitionHooks().rows_at_end.fetch_add(queued - radix->QueuedRows(p), std::memory_order_relaxed);
         PartitionHooks().contexts_at_end.fetch_or(uint64_t{1} << (index % 64), std::memory_order_relaxed);

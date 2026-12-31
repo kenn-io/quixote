@@ -333,7 +333,9 @@ uint64_t RadixGroupState::DirectFinalizeBytes(const GroupTopK* top_k) const {
   const bool bounded_topk = top_k != nullptr && !top_k->having && !top_k->keep_ties &&
       top_k->column == 1 && top_k->rows > 0 && top_k->rows <= GroupTopK::max_rows;
   const uint64_t max_groups = bounded_topk
-      ? static_cast<uint64_t>(num_partitions_) * top_k->rows
+      ? std::min<uint64_t>(uint64_t{direct_dict_len_},
+                           static_cast<uint64_t>(workers_.size()) * direct_bucket_span_ +
+                               static_cast<uint64_t>(num_partitions_) * top_k->rows)
       : uint64_t{direct_dict_len_};
   const uint64_t row_bytes = sizeof(int64_t) + sizeof(uint8_t) + sizeof(Accumulator) + 16;
   return PendingBytes() + unalloc + max_groups * row_bytes;
@@ -2024,7 +2026,7 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   if (targets_[p].state) targets_[p].state->DropLookup();
 }
 
-bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const GroupTopK* top_k) {
+bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
   if (direct_dict_mode_) {
     size_t queued = part.queued_rows.load(std::memory_order_relaxed);
@@ -2052,7 +2054,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
       if (!part.direct_queue.empty()) return false;
       part.queued_rows.store(0, std::memory_order_relaxed);
     }
-    MaterializeDirectPartition(p, top_k);
+    MaterializeDirectPartition(p);
     DropPartitionLookup(p);
     return true;
   }
@@ -2486,7 +2488,7 @@ void RadixGroupState::IngestDirectCodes(size_t p, const uint32_t* codes, size_t 
   }
 }
 
-void RadixGroupState::MaterializeDirectPartition(size_t p, const GroupTopK* top_k) {
+void RadixGroupState::MaterializeDirectPartition(size_t p) {
   auto& part = partitions_[p];
   if (part.direct_materialized) return;
   part.direct_materialized = true;
@@ -2529,100 +2531,19 @@ void RadixGroupState::MaterializeDirectPartition(size_t p, const GroupTopK* top_
     return c;
   };
 
-  const bool in_place_topk = top_k != nullptr && !top_k->having && top_k->column == 1 &&
-      top_k->rows > 0 && top_k->rows <= GroupTopK::max_rows;
-
-  if (in_place_topk && !top_k->keep_ties) {
-    struct Entry { uint64_t count; uint32_t code; bool valid; };
-    std::array<Entry, GroupTopK::max_rows> heap;
-    size_t k = 0;
-    const size_t limit = top_k->rows;
-    const bool desc = top_k->descending;
-    auto comp = [desc](const Entry& a, const Entry& b) {
-      return desc ? a.count > b.count : a.count < b.count;
-    };
-    auto consider = [&](uint64_t cnt, uint32_t code, bool valid) {
-      if (k < limit) {
-        heap[k++] = {cnt, code, valid};
-        if (k == limit) std::make_heap(heap.begin(), heap.begin() + k, comp);
-      } else if (desc ? (cnt > heap[0].count) : (cnt < heap[0].count)) {
-        std::pop_heap(heap.begin(), heap.begin() + k, comp);
-        heap[k - 1] = {cnt, code, valid};
-        std::push_heap(heap.begin(), heap.begin() + k, comp);
-      }
-    };
-    if (null_cnt) consider(null_cnt, 0, false);
-    if (has_low) {
-      for (uint32_t i = 0; i < low_end; ++i)
-        if (const uint64_t c = count_at(i)) consider(c, base + i, true);
-    }
-    if (has_counts) {
-      if (!use64) {
-        const uint32_t* cnts = part.direct_counts.data();
-        for (uint32_t i = low_end; i < local_len; ++i)
-          if (const uint32_t c = cnts[i]) consider(c, base + i, true);
-      } else {
-        const uint64_t* cnts = part.direct_counts64.data();
-        for (uint32_t i = low_end; i < local_len; ++i)
-          if (const uint64_t c = cnts[i]) consider(c, base + i, true);
-      }
-    }
-    if (k) {
-      EnsurePartitionInitialized(p);
-      auto& state = *targets_[p].state;
-      state.Reserve(k);
-      for (size_t i = 0; i < k; ++i) state.AppendDirectDictGroup(heap[i].code, heap[i].valid, heap[i].count);
-    }
-  } else if (in_place_topk && top_k->keep_ties) {
-    std::array<uint64_t, GroupTopK::max_rows> heap;
-    size_t k = 0;
-    const size_t limit = top_k->rows;
-    const bool desc = top_k->descending;
-    auto comp = [desc](uint64_t a, uint64_t b) { return desc ? a > b : a < b; };
-    auto consider_cnt = [&](uint64_t cnt) {
-      if (k < limit) {
-        heap[k++] = cnt;
-        if (k == limit) std::make_heap(heap.begin(), heap.begin() + k, comp);
-      } else if (desc ? (cnt > heap[0]) : (cnt < heap[0])) {
-        std::pop_heap(heap.begin(), heap.begin() + k, comp);
-        heap[k - 1] = cnt;
-        std::push_heap(heap.begin(), heap.begin() + k, comp);
-      }
-    };
-    if (null_cnt) consider_cnt(null_cnt);
+  size_t nonzero = null_cnt ? 1 : 0;
+  if (has_counts || has_low) {
+    for (uint32_t i = 0; i < local_len; ++i) nonzero += count_at(i) != 0;
+  }
+  if (nonzero) {
+    EnsurePartitionInitialized(p);
+    auto& state = *targets_[p].state;
+    state.Reserve(nonzero);
+    if (null_cnt) state.AppendDirectDictGroup(0, false, null_cnt);
     if (has_counts || has_low) {
-      for (uint32_t i = 0; i < local_len; ++i)
-        if (const uint64_t c = count_at(i)) consider_cnt(c);
-    }
-    if (k) {
-      const bool has_cutoff = k == limit;
-      const uint64_t cutoff = has_cutoff ? heap[0] : 0;
-      auto passes = [&](uint64_t c) { return !has_cutoff || (desc ? c >= cutoff : c <= cutoff); };
-      EnsurePartitionInitialized(p);
-      auto& state = *targets_[p].state;
-      if (null_cnt && passes(null_cnt)) state.AppendDirectDictGroup(0, false, null_cnt);
-      if (has_counts || has_low) {
-        for (uint32_t i = 0; i < local_len; ++i) {
-          const uint64_t c = count_at(i);
-          if (c && passes(c)) state.AppendDirectDictGroup(base + i, true, c);
-        }
-      }
-    }
-  } else {
-    size_t nonzero = null_cnt ? 1 : 0;
-    if (has_counts || has_low) {
-      for (uint32_t i = 0; i < local_len; ++i) nonzero += count_at(i) != 0;
-    }
-    if (nonzero) {
-      EnsurePartitionInitialized(p);
-      auto& state = *targets_[p].state;
-      state.Reserve(nonzero);
-      if (null_cnt) state.AppendDirectDictGroup(0, false, null_cnt);
-      if (has_counts || has_low) {
-        for (uint32_t i = 0; i < local_len; ++i) {
-          const uint64_t c = count_at(i);
-          if (c) state.AppendDirectDictGroup(base + i, true, c);
-        }
+      for (uint32_t i = 0; i < local_len; ++i) {
+        const uint64_t c = count_at(i);
+        if (c) state.AppendDirectDictGroup(base + i, true, c);
       }
     }
   }

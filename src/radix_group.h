@@ -365,7 +365,7 @@ class RadixGroupState {
   // Groups what is queued for partition p once no context queues more: about
   // `max_rows` rows a call. Returns false while rows remain. The call that
   // finds none releases the partition's SwissTable lookup storage.
-  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX, const GroupTopK* top_k = nullptr);
+  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
   bool DirectDictMode() const noexcept { return direct_dict_mode_; }
   uint64_t DirectFinalizeBytes(const GroupTopK* top_k) const;
 
@@ -544,7 +544,7 @@ class RadixGroupState {
   size_t DrainDirectPass(size_t p, size_t max_rows);
   void EnsureDirectAllocated(size_t p);
   void IngestDirectCodes(size_t p, const uint32_t* codes, size_t n);
-  void MaterializeDirectPartition(size_t p, const GroupTopK* top_k);
+  void MaterializeDirectPartition(size_t p);
 
   bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
   uint64_t FreeBytes() const;
