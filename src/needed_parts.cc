@@ -33,8 +33,8 @@ Type Narrowed(const Type& type, const Parts& parts) {
 namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 
-// Whether the operation asks a list only how many elements it has.
-bool OnlyCounts(const BoundExpr& expr) { return expr.op == Op::ListLength; }
+// Whether the operation asks a list only how many elements it has, and which of them are NULL.
+bool OnlyCounts(const BoundExpr& expr) { return expr.op == Op::ListLength || (expr.op == Op::ListReduce && static_cast<Op>(expr.value) == Op::Count); }
 
 bool HasStruct(const Type& type) {
   CheckStack();

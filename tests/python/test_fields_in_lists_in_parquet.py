@@ -61,11 +61,15 @@ READS = {
     "SELECT [[x + t.n FOR x IN t.by.at] FOR t IN tags] AS a FROM posts": (["tags.n", "tags.by.at"], 1),
     "SELECT id, i, t.n AS a FROM posts, unnest(tags) WITH ORDINALITY AS u(t, i)": (["id", "tags.n"], 1),
     "SELECT len(tags) AS a, [t IS NULL FOR t IN tags] AS b FROM posts": (["tags.n"], 1),
+    "SELECT id, list_count(tags) AS a FROM posts": (["id", "tags.n"], 1),
     "SELECT tags[1].name AS a, count(*) AS n FROM posts WHERE tags[1].n < 9 GROUP BY 1": (["tags.name", "tags.n"], 1),
     "SELECT id, tags[1].name AS a FROM (SELECT * FROM posts UNION ALL SELECT * FROM posts WHERE tags[1].n = 3) v": (["id", "tags.name", "tags.n"], 2),
     "SELECT a.id, b.tags[1].name AS a FROM posts a JOIN posts b ON a.id = b.id + 1 AND len(a.tags) > 0": (["id", "tags.name", "tags.n"], 2),
     "SELECT id, tags[1].name AS a, lag(tags[1].n) OVER (ORDER BY id) AS b FROM (SELECT * FROM posts ORDER BY id LIMIT 3000) v": (["id", "tags.name", "tags.n"], 1),
     "WITH p AS (SELECT * FROM posts WHERE id % 3 = 0) SELECT a.id, a.tags[1].n AS a, b.tags[2].n AS b FROM p a JOIN p b ON a.id = b.id": (["id", "tags.n"], 2),
+    # The rounds of a recursion read whole structs of the rows that they share with others. The other rows are read as before.
+    "WITH RECURSIVE p AS (SELECT * FROM posts LIMIT 9000), q AS (SELECT * FROM posts LIMIT 8000), r AS (SELECT id FROM p WHERE id = 1 UNION ALL SELECT p.id FROM r JOIN p ON p.id = r.id * 2 AND len(p.tags) >= 0) "
+    "SELECT count(*) AS n, (SELECT max(tags[1].name) FROM p) AS a, (SELECT max(tags[1].name) FROM q) AS b FROM r": (["id", "tags"], 1.05),
     # All of a list is read once, whatever else somebody needs of it.
     "SELECT id, tags, tags[1].name AS a, len(tags) AS n FROM posts WHERE tags[1].n = 3": (["id", "tags"], 1),
 }

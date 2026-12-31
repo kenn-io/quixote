@@ -31,6 +31,16 @@ id int64  n int64  none boolean  empty boolean  missing list<item: boolean>  m i
 5         2        false         false          [false, false]               2        [true, true]               [0, NULL]
 
 query
+SELECT id, list_count(tags) AS there, [list_sum(t.by.at) FOR t IN tags]::BIGINT[] AS sums, list_max([t.n FOR t IN tags]) AS most, list_string_agg([t.name FOR t IN tags]) AS names FROM posts ORDER BY id
+----
+id int64  there int64  sums list<item: int64>  most int64  names utf8
+1         2            [3, NULL, NULL]         9           sql
+2         0            []                      NULL        NULL
+3         NULL         NULL                    NULL        NULL
+4         0            [NULL]                  NULL        NULL
+5         2            [NULL, NULL]            4           c++,sql
+
+query
 SELECT id, [t.name FOR t IN tags] AS names, [t.name FOR t IN tags IF t.n > 3] AS large, [{'n': t.n, 'w': t.by.who} FOR t, i IN tags IF i < 3] AS made, [[a + t.n FOR a IN t.by.at] FOR t IN tags] AS deep FROM posts ORDER BY id
 ----
 id int64  names list<item: utf8>  large list<item: utf8>  made list<item: struct<n: int64, w: utf8>>  deep list<item: list<item: int64>>
