@@ -133,16 +133,18 @@ std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
   return buffer.str();
 #else
   // A program that the application starts at this moment must not inherit the file, and a stream has no way to say so.
-  const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) return std::nullopt;
+  const struct File {
+    int number;
+    ~File() { if (number >= 0) ::close(number); }
+  } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (file.number < 0) return std::nullopt;
   std::string text;
   char piece[4096];
   ssize_t bytes;
   do {
-    bytes = ::read(file, piece, sizeof(piece));
+    bytes = ::read(file.number, piece, sizeof(piece));
     if (bytes > 0) text.append(piece, static_cast<std::size_t>(bytes));
   } while (bytes > 0 || (bytes < 0 && errno == EINTR));
-  ::close(file);
   return bytes < 0 ? std::nullopt : std::optional(std::move(text));
 #endif
 }
