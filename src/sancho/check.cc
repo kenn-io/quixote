@@ -269,7 +269,7 @@ class TableChecker {
   // What goes over rows of its own.
   static bool HasItsOwn(const Node& node) {
     return node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey ||
-           (node.kind == Node::Kind::Call && (node.along || words::Has(words::kFunctionsOfRows, node.text) || node.text == "exists"));
+           (node.kind == Node::Kind::Call && (node.along || words::Has(words::kFunctionsOfRows, node.text) || node.text == "exists" || node.text == "prior" || node.text == "next"));
   }
   // The first place in a function where rows of another table are written out that it goes over.
   static const Node* RowsIn(const Node& node) {

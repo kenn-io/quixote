@@ -1001,8 +1001,9 @@ table result: each row of trades
   either = count(near where near.open otherwise open)
   known  = count(near where near.open if near.open is present else open)
   large  = count(near where max(history of size) > 100)
+  past   = sum(near.size * (prior(1 if size < 100 else 2) otherwise 0))
   middle = quantile(near.size, level)
 ----
-sym utf8  ts timestamp(ns, UTC)   either int64  known int64  large int64  middle float64?
-A         2026-01-05 14:30:02+00  2             2            0            150.0
-A         2026-01-05 14:30:04+00  2             2            3            200.0
+sym utf8  ts timestamp(ns, UTC)   either int64  known int64  large int64  past int64  middle float64?
+A         2026-01-05 14:30:02+00  2             2            0            0           150.0
+A         2026-01-05 14:30:04+00  2             2            3            700         200.0
