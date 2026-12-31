@@ -1073,12 +1073,40 @@ def cores(sqltest, path):
 
 
 ITSELF = re.compile(r"line (\d+), column (\d+): " + random_names.WITH_ITSELF)
-RIGHT_SIDE = re.compile(r"(?P<sign>same as|[<>=!]=?) (?P<side>-?[\w.]+|(?=\())")
+SIGN = re.compile(r"(?P<sign>same as|[<>=!]=?|from|after|before|through|in) ")
+BEHIND_A_SIDE = re.compile(r",| (?:and|or|if|else|otherwise|where|from|after|before|through|known|for|is|down)\b")
+SECOND_BOUND = re.compile(r" (?:before|through) ")
+
+
+def end_of_side(line, at):
+    """Where the value ends that begins there."""
+    depth = 0
+    while at < len(line) and (depth or line[at] not in ")]" and not BEHIND_A_SIDE.match(line, at)):
+        if line[at] == '"':
+            at = line.index('"', at + 1)
+        depth += (line[at] in "([") - (line[at] in ")]")
+        at += 1
+    return at
+
+
+def other_side(line, begin):
+    """The line with the right side of the comparison whose sign stands there written in another way, which has the same value."""
+    sign = SIGN.match(line, begin)
+    at = sign.end() + (sign["sign"] == "in")
+    sides = [(at, end_of_side(line, at))]
+    if sign["sign"] == "in":
+        while line[sides[-1][1]] == ",":
+            sides.append((sides[-1][1] + 2, end_of_side(line, sides[-1][1] + 2)))
+    elif second := SECOND_BOUND.match(line, sides[0][1]):
+        sides.append((second.end(), end_of_side(line, second.end())))
+    for begins, ends in reversed(sides):
+        if (value := line[begins:ends]) != "missing":
+            line = f"{line[:begins]}({value} if true else {value}){line[ends:]}"
+    return line
 
 
 def with_two_values(sqltest, path, programs, head):
-    """The same programs, but none compares a value with itself, which is refused. `x == x` stands in many of them, since it is true unless `x` is missing. There
-    the right side becomes another way to write the same."""
+    """The same programs, but none compares a value with itself, which is refused. `x == x` stands in many of them, since it is true unless `x` is missing."""
     programs = list(programs)
     for _ in range(12):
         path.write_text(as_tests(head, programs), encoding="utf-8")
@@ -1087,19 +1115,7 @@ def with_two_values(sqltest, path, programs, head):
         for at, test in enumerate(test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test):
             if found := ITSELF.search(test.get("refused", "")):
                 lines = programs[at].split("\n")
-                line, begin = lines[int(found[1]) - 1], int(found[2]) - 1
-                side = RIGHT_SIDE.match(line, begin)
-                if not side:  # `x in (x, 1)` and `x from x` are few, and stay refused.
-                    continue
-                end = side.end()
-                while line[end:end + 1] and line[end] in "([":  # The rest of a call, or all that stands in brackets.
-                    depth, end = 1, end + 1
-                    while depth:
-                        depth += (line[end] in "([") - (line[end] in ")]")
-                        end += 1
-                    end = re.compile(r"[\w.]*").match(line, end).end()
-                value = line[side.start("side"):end]
-                lines[int(found[1]) - 1] = f"{line[:side.start('side')]}({value} if true else {value}){line[end:]}"
+                lines[int(found[1]) - 1] = other_side(lines[int(found[1]) - 1], int(found[2]) - 1)
                 programs[at], wrong = "\n".join(lines), True
         if not wrong:
             break

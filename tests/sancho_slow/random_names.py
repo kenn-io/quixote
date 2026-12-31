@@ -307,7 +307,7 @@ class Reader:
                 raise Clash
             self.refuses.append(f"there is no '{thing.name}' here")
         except Refused as words:  # For a table that has it. One before that may not.
-            self.refuses += [str(words), f"there is no '{thing.name}' here"]
+            self.refuses += [str(words), f"there is no '{thing.name}' here", f"'{thing.name}' is a table with many rows", f"'{thing.name}' is a row, and one value"]
         return thing.name
 
     def table(self, thing):
