@@ -599,6 +599,17 @@ void OnlyOpenColumnsAreRead() {
   check("file", "memory", "max(ts) AS a, max(ratio) AS b, count(*) AS c FROM {} WHERE " + kRange, 8 + 2 * 3);
   check("file", "memory", "min(id) AS a, max(ratio) AS b FROM {} WHERE " + kRange, 8 + 2 * 2);
   check("file", "memory", "max(id) AS a, min(ratio) AS b FROM {} WHERE ratio > 0.25", 24);
+  // The dictionary of one column is a proof. That of the other one is not, because its last pages do not use it, and there is a NaN.
+  PageColumn proven{PageType("a", format::Type::DOUBLE), {}, Coding::Dictionary, 0, true}, other{PageType("b", format::Type::DOUBLE), {}, Coding::EndsEarly, 0, true};
+  for (int i = 0; i < 800; ++i) proven.values.push_back(Raw(i % 3 + 0.5)), other.values.push_back(Raw(i == 790 ? kNan : i % 4 + 0.25));
+  auto bare = proven, bare_other = other;
+  bare.statistics = bare_other.statistics = false;
+  const PageLayout coded{.page_rows = 20, .exact = true, .page_counts = true};
+  SetFiles(session, "nan", {MakeFile({proven, other}, coded), MakeFile({bare, bare_other}, coded)});
+  for (const std::string query : {"max(a) AS a, max(b) AS b, min(b) AS c", "max(b) AS b, max(a) AS a, min(b) AS c"}) {
+    const auto asked = Ask(session, "SELECT " + query + " FROM nan");
+    CHECK(Rows(asked.table) == Lines{query[4] == 'a' ? "2.500000|nan|0.250000" : "nan|2.500000|0.250000"} && asked.pages == 3 * 40);
+  }
   // Threads share one row group, and each of them reads its own rows.
   for (const uint32_t part_rows : {1, 7, 100}) {
     auto shared = MakeSession(8);

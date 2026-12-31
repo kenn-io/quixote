@@ -2643,6 +2643,14 @@ bool State::BindNegations() {
   return true;
 }
 
+// Whether the dictionary can prove the bounds of the column. If it is clearly smaller than the column, a look into it takes the place of
+// the request for the column. Even for a few hundred rows it costs less than to read them.
+static bool NeedsEntries(const ColumnRange& stats, ValueEncoding encoding, Type type) {
+  constexpr FloatEntries best{.zero = true};
+  return type.is_floating() && 2 * stats.dictionary_bytes <= stats.length && !ExtremeFloats(stats, encoding, type, nullptr) &&
+         ExtremeFloats(stats, encoding, type, &best);
+}
+
 // A bound counts only if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
 State::Known State::HasSummary(const RowGroup& group, GroupStats& kept, Context* context) const {
   if (!summarizes_ || !group.rows) return Known::No;
@@ -2665,10 +2673,7 @@ State::Known State::HasSummary(const RowGroup& group, GroupStats& kept, Context*
     } else if (need.extremes && type.is_floating()) {
       const auto encoding = layout.encodings[c];
       if (!ExtremeFloats(stats, encoding, type, looked && context->entries[i] ? &*context->entries[i] : nullptr)) {
-        // A look into a dictionary that is clearly smaller than the column takes the place of the request for the column. Even for a
-        // few hundred rows it costs less than to read them.
-        constexpr FloatEntries best{.zero = true};
-        entries |= counted && may_look && stats.all_coded && 2 * stats.dictionary_bytes <= stats.length && ExtremeFloats(stats, encoding, type, &best);
+        entries |= counted && may_look && NeedsEntries(stats, encoding, type);
         known = false;
       }
     } else if (need.extremes) {
@@ -2692,9 +2697,8 @@ void State::ReadEntries(QueryState& query, Context& context, const RowGroup& gro
   for (size_t i = 0; i < summaries_.size(); ++i) {
     const auto& [c, need] = summaries_[i];
     const auto type = layout.schema.fields[c].type;
-    if (!need.extremes || !type.is_floating()) continue;
     const auto stats = context.stats.Column(c);
-    if (stats.null_count == group.rows || ExtremeFloats(stats, layout.encodings[c], type, nullptr)) continue;
+    if (!need.extremes || !NeedsEntries(stats, layout.encodings[c], type)) continue;
     chunks.emplace_back(i, stats);
     ranges.push_back({stats.offset, stats.offset + stats.dictionary_bytes});
   }
