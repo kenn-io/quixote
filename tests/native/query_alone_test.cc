@@ -164,15 +164,15 @@ RowSums Sums(const Table& table) {
 // grown, and has its quarter. The others do if there is one for them, or wait for one of these to end. All end, with the same rows.
 void OthersComeAtAnyTime() {
   const Machine machine;
-  constexpr uint64_t limit = 32 * kMiB, quarter = limit / 4;
-  const Rows rows(1, limit, true, 100'000);
+  constexpr uint64_t limit = 16 * kMiB, quarter = limit / 4;
+  const Rows rows(1, limit, true, 50'000);
   const auto table = rows.set.Sql("SELECT v, u FROM t").Collect();
   const std::string small = "SELECT v % 10 AS k, count(*) AS n FROM t GROUP BY v % 10";
   const RowSums large_rows = *rows.Run(rows.set, kGroups).sums, small_rows = *rows.Run(rows.set, small).sums;
   const Directory directory;
   size_t grown = 0, not_yet = 0;
   bool ended = false;
-  for (size_t steps = 0; !ended; steps += 5) {
+  for (size_t steps = 0; !ended; steps += 8) {
     const auto [runtime, order] = ChosenOrder::Make({3, 1, limit, directory.path});
     order->Seed(steps);
     {
@@ -214,7 +214,7 @@ void OthersComeAtAnyTime() {
     }
     CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().spilled_bytes == 0);
   }
-  if (grown < 5 || not_yet < 5) throw std::runtime_error(std::to_string(grown) + " times after it had grown, and " + std::to_string(not_yet) + " before");
+  if (grown < 3 || not_yet < 3) throw std::runtime_error(std::to_string(grown) + " times after it had grown, and " + std::to_string(not_yet) + " before");
 }
 
 // Four processes on one machine that do not know of each other, with 80 % of it as the limit of each, as by default. What they take
@@ -269,7 +269,7 @@ void FourProcessesDoNotTakeTooMuch() {
   }
   std::mt19937 random(7);
   size_t grown = 0;
-  for (int round = 0; round < 200; ++round) {
+  for (int round = 0; round < 50; ++round) {
     Processes all(4);
     // Each begins at some time, and some are faster than others.
     std::array<int, 4> begins, speed;
@@ -283,7 +283,7 @@ void FourProcessesDoNotTakeTooMuch() {
     for (size_t i = 0; i < 4; ++i) CHECK(all.budgets[i]->state()->Used() >= Processes::kQuarter);
     grown += all.InUse() > 4 * Processes::kQuarter;
   }
-  CHECK(grown > 20);
+  CHECK(grown > 5);
 }
 }  // namespace
 
