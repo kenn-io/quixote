@@ -503,7 +503,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (!selection && groups.size() <= GroupState::small_groups &&
-        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
+        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128 && !expr.exact_sum) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
       // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
       // for whole batches, so what repeats in these values is computed again.
@@ -548,6 +548,17 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         if (expr.op == Op::Count) {
           for (std::size_t r = 0; r < rows; ++r)
             state[std::size_t(ids[r]) * aggregates + c].count += valid(index(r));
+        } else if (expr.exact_sum && expr.left->type.id() == TypeId::Decimal128) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExact(state[std::size_t(ids[r]) * aggregates + c], static_cast<Int128>(get(row)), true);
+          }
+        } else if (expr.exact_sum) {
+          const bool is_unsigned = expr.left->type == Type::UInt64;
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
+          }
         } else if (expr.type.id() == TypeId::Decimal128) {
           bool failed = false;
           for (std::size_t r = 0; r < rows; ++r) {
@@ -559,12 +570,6 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
             }
           }
           if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-        } else if (expr.exact_sum) {
-          const bool is_unsigned = expr.type == Type::UInt64;
-          for (std::size_t r = 0; r < rows; ++r) {
-            const auto row = index(r);
-            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
-          }
         } else {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
@@ -799,6 +804,9 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
         return FinishExtended(expr, state[r * aggregates], wide ? &groups.Decimal(begin + r, c) : nullptr,
                               &groups.aggregate_storage);
       },[&](auto r){return AggregateValid(expr.op, state[r*aggregates]);});
+    } else if (expr.exact_sum && field.type.id() == TypeId::Decimal128) {
+      Write(output, field.type, count, [](auto r) { return r; }, [=](auto r) { return ExactTotal(state[r * aggregates]); },
+            [=](auto r) { return state[r * aggregates].count != 0; });
     } else if (field.type.id() == TypeId::Decimal128) {
       bool failed = false;
       Write(output, field.type, count, [](auto r) { return r; },

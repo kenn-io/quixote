@@ -304,6 +304,20 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
+  if (e.op == Op::Divide && e.value == kAverageOfSum) {
+    const int scale = e.left->type.id() == TypeId::Decimal128 ? e.left->type.scale() : 0;
+    for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
+      const auto i = selected ? (*selected)[j] : j;
+      const bool valid = IsValid(left, i) && IsValid(right, i);
+      if (validity) bits::SetBitTo(validity, i, valid);
+      if (!valid) continue;
+      DecimalSum sum;
+      sum.Add(ReadLane(left, i));
+      const auto rows = static_cast<uint64_t>(ReadLane(right, i));
+      out.values[i] = e.type == Type::Int64 ? sum.WholeAverage(rows) : std::bit_cast<int64_t>(sum.Average(rows, scale));
+    }
+    return;
+  }
   if (EvaluateNumbers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {

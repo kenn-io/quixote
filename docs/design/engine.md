@@ -350,6 +350,12 @@ steps even if no two rows are alike and the filter keeps all rows that the stati
 The lengths of the keys come from the metadata of the file or the table, because the texts
 that the look does not see can be longer.
 
+Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
+the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
+second one checks the whole, with the same error as in one step. An average divides the
+exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
+numbers depend on the order of the rows and stay in one step.
+
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
