@@ -389,7 +389,7 @@ void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
     order->Seed(reads);
     {
       Session session(runtime, 64 << 20);
-      tables.Register(session, folder);
+      const auto file = Register(session, folder.File("rows"));  // It hands each read over, also if the system has the bytes in memory.
       auto stream = session.Sql(sql).Stream();
       const auto cancel = QueryAccess::CancelHandle(stream);
       int begun = 0;
