@@ -298,7 +298,9 @@ unless a `sort by` says something else.
   the row that is asked about. Everything else is the current row. A comparison that names no
   column of the rows is refused if it has a name that both tables have: it would be true for all
   rows or for none, and whoever wrote it meant the rows. So is an argument, as in
-  `arg_max(o.price, size)`. The condition can be of any
+  `arg_max(o.price, size)`. Each comparison counts by itself, also inside of an `if`, an
+  `otherwise` or a value. Only a name can stand for what is missing about the rows, as in
+  `o.open otherwise open`. The condition can be of any
   kind. Without an equality each row is compared with all rows of the other table, which takes
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
