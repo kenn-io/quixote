@@ -183,6 +183,15 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   return out;
 }
 
+namespace {
+bool HasField(const Node& node) {
+  detail::CheckStack();
+  const auto in = [](const NodePtr& part) { return part && HasField(*part); };
+  return node.kind == Node::Kind::Field || std::ranges::any_of(node.parts, in) || in(node.lower) || in(node.upper) || in(node.known) || in(node.condition) ||
+         (node.along && (in(node.along->size) || std::ranges::any_of(node.along->peers, in)));
+}
+}  // namespace
+
 WrittenOut::Names TablesOf(const Pattern& pattern, const std::vector<NodePtr>& arguments) {
   WrittenOut::Names tables;
   for (std::size_t i = 0; i < pattern.parameters.size(); ++i)
@@ -195,8 +204,12 @@ Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& 
   const auto& body = pattern.body;
   auto tables = TablesOf(pattern, arguments);
   tables[pattern.name] = use.name;  // In its definitions the table can look into itself.
+  bool defining = false;  // Whether this is a definition, which is about the rows of the table that is made, and not about those of its source.
   const auto argument = [&](const Node& parameter, WrittenOut& out) {
-    auto value = out.Given(*arguments[static_cast<std::size_t>(pattern.Find(parameter.text) - pattern.parameters.data())]);
+    const auto& given = *arguments[static_cast<std::size_t>(pattern.Find(parameter.text) - pattern.parameters.data())];
+    if (defining && HasField(given))
+      Refuse(out.Moved(parameter.place), "'" + parameter.text + "' is made from columns of the source here, and a definition knows only those of its own table", "make a column of it first, as in `amount = " + parameter.text + "`, and write that");
+    auto value = out.Given(given);
     value->bracketed = true;
     return value;
   };
@@ -217,6 +230,7 @@ Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& 
     auto& written = made.lines.emplace_back(Line{line.kind, out.Moved(line.place), line.name, copy(line.value), line.all, names(line.names), {}, line.hindsight});
     for (const auto& [key, down] : line.keys) written.keys.emplace_back(copy(key), down);
   }
+  defining = true;
   for (const auto& [name, place, measure, value] : body.definitions) made.definitions.push_back({name, out.Moved(place), measure, copy(value)});
   return made;
 }

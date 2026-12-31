@@ -855,7 +855,9 @@ class TableChecker {
   // A constant or parameter. Names of a table come first.
   ValuePtr OfProgram(const std::string& name, Place place) const {
     const auto constant = constants_.find(name);
-    if (constant == constants_.end() || (place.use == table_.use && !sight_.OfConstant(name))) Unknown(name, place);
+    if (constant != constants_.end() && place.use == table_.use && !sight_.OfConstant(name))
+      Refuse(place, "there is no '" + name + "' here", "a value with this name stands below `" + sight_.pattern->name + "`, which knows only what is above it: move it up, or make it a parameter");
+    if (constant == constants_.end()) Unknown(name, place);
     detail::ChargePlanWork(constant->second->nodes);  // One can be made of others, and each of them twice.
     if (!constant->second->type.optional) return constant->second;
     auto value = *constant->second;
@@ -1162,7 +1164,9 @@ class TableChecker {
       case Node::Kind::Missing: return Make({.op = Op::Missing, .type = {Kind::Missing, true}});
       case Node::Kind::Name: return Named(node.text, node.place);
       case Node::Kind::Field: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
-        const auto column = *source_.Find(node.text);
+        const auto found = source_.Find(node.text);
+        if (!found) throw EngineError(ErrorCode::Internal, "'" + source_.name + "' has no column '" + node.text + "' for a definition");
+        const auto column = *found;
         if (!Grouped() || scope_ != Scope::Line) return OfSource(column);
         for (std::size_t k = 0; k < out_.keys.size(); ++k)
           if (const auto& value = *out_.columns[k].value; value.op == Op::Source && value.index == column) return OfKey(k);
@@ -1803,7 +1807,8 @@ class Meaning {
     } else if (node.text == table_.name) {
       Refuse(node.place, "'" + node.text + "' is the table itself, and one value is needed", "write one of its columns, such as `" + table_.columns.front().name + "`");
     } else {
-      Refuse(node.place, "there is no '" + node.text + "' in '" + table_.name + "' above", table_.name + " has " + ListOf(table_));
+      const auto other = kind_ == Of::Argument && sight_.pattern ? ". This is a default, so write for example `" + name_ + ": …` where `" + sight_.pattern->name + "` is used" : std::string();
+      Refuse(node.place, "there is no '" + node.text + "' in '" + table_.name + "' above", table_.name + " has " + ListOf(table_) + other);
     }
   }
 

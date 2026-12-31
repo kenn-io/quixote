@@ -115,6 +115,7 @@ class Reader:
         self.moments = moments
         self.values: dict[str, list[str]] = {}  # Of the whole program.
         self.functions: dict[str, tuple[list[str], list[str]]] = {}  # The parameters and the body, in which no other function and no value of the program is left.
+        self.patterns: dict[str, tuple[dict[str, list[str] | None], list[str], list[list[str]]]] = {}  # The parameters of a table with their defaults, its header and its lines.
         self.shapes: dict[str, list[Shape]] = {}  # For each name the table, and one more behind it if `keep only` picks from it.
         declared: list[list[list[str]]] = []
         for belongs, tokens in in_lines(program):
@@ -133,7 +134,27 @@ class Reader:
                 self.shapes[head[1]] = [self.input(head[1], [line for line in lines if not is_definition(line)])]
                 self.define(self.shapes[head[1]][-1], lines)
             else:
-                self.table(head[2:] if head[0] == "hindsight" else head[1:], lines)
+                self.table_or_pattern(head[2:] if head[0] == "hindsight" else head[1:], lines)
+
+    def table_or_pattern(self, head: list[str], lines: list[list[str]]) -> None:
+        """`table bars(T, width): …` is kept, and `table minutes = bars(trades, 1 min)` is the same with what is given in the places of the parameters."""
+        name, sign, *rest = head
+        if sign == ":":
+            self.table(head, lines)
+        elif sign == "(":
+            end = next(n for n in range(2, len(head) + 1) if head[1:n].count("(") == head[1:n].count(")"))
+            parameters = {part[0]: part[2:] or None for part in split(head[2:end - 1])}
+            self.patterns[name] = parameters, head[end:], lines
+        else:
+            parameters, header, lines = self.patterns[rest[0]]
+            given, parts = dict(parameters), split(rest[2:-1])
+            for parameter, part in zip(parameters, parts):
+                if part[1:2] != [":"]:
+                    given[parameter] = part
+            given |= {part[0]: part[2:] for part in parts if part[1:2] == [":"]}
+            given[rest[0]] = [name]  # In its definitions the table can look into itself.
+            written = [[word for at, token in enumerate(line) for word in self.argument(given, line, at, token)] for line in (header, *lines)]
+            self.table([name, *written[0]], written[1:])
 
     def define(self, made: Shape, lines: list[list[str]]) -> None:
         for line in filter(is_definition, lines):
