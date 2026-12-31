@@ -298,8 +298,30 @@ class DictProbeCache {
   uint32_t* mutable_heads() noexcept { return heads_; }
   uint64_t* mutable_bits() noexcept { return bits_; }
 
+  static bool DictOffsetsValid(const NestedColumns& dict) noexcept {
+    if (dict.columns.empty()) return false;
+    const auto& texts = dict.columns.front();
+    const uint64_t entries = dict.length;
+    const uint8_t width = texts.offset_width;
+    if (width != 4 && width != 8) return false;
+    const uint64_t base = texts.offset;
+    if (texts.offsets.size() < (base + entries + 1) * width) return false;
+    const auto* raw = texts.offsets.data();
+    auto check = [&]<class Offset>() -> bool {
+      Offset prev = LoadOffset<Offset>(raw, base);
+      if (prev < 0) return false;
+      for (uint64_t i = 0; i < entries; ++i) {
+        const Offset next = LoadOffset<Offset>(raw, base + i + 1);
+        if (next < prev) return false;
+        prev = next;
+      }
+      return static_cast<uint64_t>(prev) <= texts.values.size();
+    };
+    return width == 8 ? check.template operator()<int64_t>() : check.template operator()<int32_t>();
+  }
+
   // Advances state from kIdle -> kBuilding once enough probe rows have arrived.
-  State NoteRows(uint32_t count) noexcept {
+  State NoteRows(uint32_t count, const NestedColumns& dict) noexcept {
     const auto s = state_.load(std::memory_order_acquire);
     if (s != kIdle) return s;
     const uint64_t seen = probed_rows_.fetch_add(count, std::memory_order_relaxed) + count;
@@ -307,6 +329,18 @@ class DictProbeCache {
     std::lock_guard lock(init_mu_);
     const auto cur = state_.load(std::memory_order_relaxed);
     if (cur != kIdle) return cur;
+    auto* id = dict.dictionary_identity.get();
+    if (!id) {
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
+    }
+    if (!id->offsets_valid.load(std::memory_order_acquire)) {
+      if (!DictOffsetsValid(dict)) {
+        state_.store(kDisabled, std::memory_order_release);
+        return kDisabled;
+      }
+      id->offsets_valid.store(true, std::memory_order_release);
+    }
     if (use_bits_) {
       bits_ = static_cast<uint64_t*>(resource_->TryAllocate(bit_words_ * sizeof(uint64_t), alignof(uint64_t)));
       if (!bits_) {
@@ -1349,27 +1383,6 @@ Column CopyStringRun(const std::shared_ptr<QueryBudget>& budget, const Column& c
   else rebase.template operator()<int32_t>();
   auto bytes = std::span(col.values.data(), col.values.size()).subspan(begin, end - begin);
   return {Buffer::Copy(budget, bytes), {}, 0, 0, std::move(offsets).Freeze(), col.offset_width};
-}
-
-Column MaterializeDictColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
-                             const Column& col, uint64_t rows) {
-  const StringColumnView view(col);
-  return MakeStrings(budget, rows, field.type.offset_width(), [&](size_t i) { return view.Get(i); });
-}
-
-Batch MaterializeDictBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const Batch& batch) {
-  const auto cols = Columns(batch);
-  bool any = false;
-  for (const auto& col : cols) any |= Dictionary(col) != nullptr;
-  if (!any) return batch;
-  std::pmr::vector<Column> flat(resource);
-  flat.reserve(cols.size());
-  for (size_t c = 0; c < cols.size(); ++c) {
-    flat.push_back(Dictionary(cols[c])
-                       ? MaterializeDictColumn(budget, batch.schema().fields[c], cols[c], batch.num_rows())
-                       : cols[c]);
-  }
-  return MakeSinkBatch(budget, batch.schema(), batch.num_rows(), flat);
 }
 
 class BuildStore {
@@ -2549,11 +2562,17 @@ class BuildStore {
       for (uint32_t i = 0; i < n; ++i) {
         const uint32_t code = static_cast<uint32_t>(pos + i);
         codes[i] = code;
-        scratch.hashes[i] = finish(MixKey(0, HashText(texts.NonNullString(code))));
+        const bool ok = texts.Valid(code);
+        scratch.valid[i] = ok;
+        scratch.hashes[i] = ok ? finish(MixKey(0, HashText(texts.NonNullString(code)))) : 0;
       }
       DictKeyBatch dict_keys{*this, texts, codes.data()};
       index_.prefetch_blocks(n, scratch.hashes.data());
       index_.early_filter(n, scratch.hashes.data(), scratch.matches.data(), scratch.slots.data());
+      if (texts.valid) {
+        for (uint32_t i = 0; i < n; ++i)
+          if (!scratch.valid[i]) swiss_util::ClearBit(scratch.matches.data(), i);
+      }
       index_.find(n, scratch.hashes.data(), scratch.matches.data(), scratch.slots.data(),
                   scratch.groups.data(), &scratch.workspace, CompareDict, &dict_keys);
       if (bits) {
@@ -2599,6 +2618,10 @@ class BuildStore {
       }
       uint32_t code;
       std::memcpy(&code, codes + i * sizeof(uint32_t), sizeof(uint32_t));
+      if (!texts.Valid(code)) {
+        scratch.groups[i] = missing;
+        continue;
+      }
       const uint32_t slot = (code * 2654435761u >> 26) & kDedupMask;
       uint16_t pos;
       if (dedup_code[slot] == code) {
@@ -2642,7 +2665,7 @@ class BuildStore {
       return;
     }
     auto cache = GetDictCache(col.children, dict_id_obj->id, scratch);
-    auto state = cache->NoteRows(count);
+    auto state = cache->NoteRows(count, *col.children);
     if (state == DictProbeCache::kBuilding) {
       // Cooperatively build blocks sequentially; never block waiting for a peer's last block.
       for (size_t b = cache->ClaimBlock(); b < cache->num_blocks(); b = cache->ClaimBlock())
@@ -2913,9 +2936,17 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
       const auto& type = left.schema().fields[c].type;
       const auto& col = Columns(left)[c];
       if (type.has_byte_offsets()) {
-        bytes += part.size() * (1 + col.offset_width);
-        for (auto pair : part)
-          bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
+        const auto width = type.offset_width();
+        bytes += part.size() * (1 + width);
+        if (Dictionary(col)) {
+          const StringColumnView view(col);
+          for (auto pair : part) {
+            if (const auto s = view.Get(pair.left)) bytes += s->size();
+          }
+        } else {
+          for (auto pair : part)
+            bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
+        }
       } else {
         for (auto pair : part) bytes += ColumnRangeBytes(type, col, pair.left, 1);
       }
@@ -3232,7 +3263,7 @@ class GraceJoin {
         if (!batch && !left.finished) return InvokeResult::Waiting;
       }
       if (!batch) probe_eof_ = true;
-      else if (batch->num_rows()) staged_.push_back(MaterializeDictBatch(budget_, r_, *batch));
+      else if (batch->num_rows()) staged_.push_back(std::move(*batch));
       q.Wake();
       return InvokeResult::Ready;
     }
@@ -3502,21 +3533,49 @@ class GraceJoin {
     uint64_t bytes;
     for (;;) {
       bytes = n * sizeof(SpillRow);
+      bool overflow = false;
       for (size_t c = 0; c < Columns(batch).size(); ++c) {
         auto type = batch.schema().fields[c].type;
         const auto& col = Columns(batch)[c];
         if (type.has_byte_offsets()) {
-          const auto row = col.offset + first;
-          bytes += n * (1 + col.offset_width) + StringOffset(col, row + n) - StringOffset(col, row);
+          const auto width = type.offset_width();
+          bytes += n * (1 + width);
+          if (Dictionary(col)) {
+            const StringColumnView view(col);
+            uint64_t text_bytes = 0;
+            const uint64_t limit32 = width == 4 ? uint64_t{INT32_MAX} : UINT64_MAX;
+            for (uint64_t r = 0; r < n; ++r) {
+              if (const auto s = view.Get(first + r)) text_bytes += s->size();
+              if (text_bytes > limit32) { overflow = true; break; }
+              if (n > 1 && bytes + text_bytes > frame_bytes) break;
+            }
+            bytes += text_bytes;
+          } else {
+            const auto row = col.offset + first;
+            bytes += StringOffset(col, row + n) - StringOffset(col, row);
+          }
         } else if (type.is_nested()) bytes += ColumnRangeBytes(type, col, first, n);
         else bytes += n * (1 + ValueBitWidth(type) / 8);
+        if (overflow || (n > 1 && bytes > frame_bytes)) break;
       }
-      if (n <= 1 || bytes <= frame_bytes) break;
+      if (n <= 1 || (!overflow && bytes <= frame_bytes)) break;
       n /= 2;
     }
     // Slice first so row indices remain representable for large imported batches.
-    std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), r_);
-    for (auto& col : columns) col.offset += first;
+    std::pmr::vector<Column> columns(r_);
+    columns.reserve(Columns(batch).size() + size_t(order_ && !build && !split_));
+    for (size_t c = 0; c < Columns(batch).size(); ++c) {
+      const auto& col = Columns(batch)[c];
+      if (Dictionary(col)) {
+        const StringColumnView view(col);
+        columns.push_back(MakeStrings(budget_, n, batch.schema().fields[c].type.offset_width(),
+                                      [&](size_t i) { return view.Get(first + i); }));
+      } else {
+        auto sliced = col;
+        sliced.offset += first;
+        columns.push_back(std::move(sliced));
+      }
+    }
     const bool numbers = order_ && !build && !split_;
     if (numbers) {
       auto rows = MutableBuffer::Allocate(budget_, n * sizeof(int64_t));
@@ -4836,22 +4895,63 @@ class JoinState {
     }
     auto selected = std::span<const uint32_t>(p.selection).subspan(p.taken, p.staying - p.taken);
     if (selected.empty()) return;
-    const auto bytes = [&](uint64_t rows) {
-      return rows * copied_.fixed + BatchBytes(*p.left, copied_.left, selected[0], selected[rows - 1] - selected[0] + 1);
-    };
-    const bool whole = selected.size() == p.left->num_rows();
-    if (!whole) selected = selected.first(std::max<uint64_t>(1, LongestFit(selected.size(), p.share, bytes)));
-    p.taken += static_cast<uint32_t>(selected.size());
     const auto input = Columns(*p.left);
+    bool has_dict_out = false;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (Dictionary(input[source])) { has_dict_out = true; break; }
+    }
+    const bool whole = !has_dict_out && selected.size() == p.left->num_rows();
+    if (has_dict_out) {
+      size_t count = 0;
+      uint64_t used = 0;
+      std::pmr::vector<uint64_t> dict_text(plan_.schema.fields.size(), 0, resource_.get());
+      for (size_t i = 0; i < selected.size(); ++i) {
+        const uint32_t row = selected[i];
+        uint64_t row_bytes = copied_.fixed;
+        bool overflow = false;
+        for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+          const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+          const auto& col = input[source];
+          const auto& type = plan_.schema.fields[out].type;
+          if (Dictionary(col)) {
+            const uint8_t width = type.offset_width();
+            const auto s = StringColumnView(col).Get(row);
+            const uint64_t sz = s ? s->size() : 0;
+            row_bytes += 1 + width + sz;
+            if (width == 4 && dict_text[out] + sz > uint64_t{INT32_MAX}) overflow = true;
+          } else if (type.has_byte_offsets() || type.is_nested()) {
+            row_bytes += ColumnRangeBytes(type, col, row, 1);
+          }
+        }
+        if (count && (overflow || used + row_bytes > p.share)) break;
+        used += row_bytes;
+        for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+          const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+          const auto& col = input[source];
+          if (Dictionary(col)) {
+            const auto s = StringColumnView(col).Get(row);
+            if (s) dict_text[out] += s->size();
+          }
+        }
+        ++count;
+      }
+      selected = selected.first(std::max<size_t>(1, count));
+    } else if (!whole) {
+      const auto bytes = [&](uint64_t rows) {
+        return rows * copied_.fixed + BatchBytes(*p.left, copied_.left, selected[0], selected[rows - 1] - selected[0] + 1);
+      };
+      selected = selected.first(std::max<uint64_t>(1, LongestFit(selected.size(), p.share, bytes)));
+    }
+    p.taken += static_cast<uint32_t>(selected.size());
     std::pmr::vector<Column> columns(resource_.get());
     columns.reserve(plan_.schema.fields.size());
     for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
       const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
       const auto& col = input[source];
       if (Dictionary(col)) {
-        if (whole) columns.push_back(MaterializeDictColumn(budget_, plan_.schema.fields[out], col, p.left->num_rows()));
-        else columns.push_back(MakeStrings(budget_, selected.size(), plan_.schema.fields[out].type.offset_width(),
-                                           [&, view = StringColumnView(col)](size_t i) { return view.Get(selected[i]); }));
+        columns.push_back(MakeStrings(budget_, selected.size(), plan_.schema.fields[out].type.offset_width(),
+                                      [&, view = StringColumnView(col)](size_t i) { return view.Get(selected[i]); }));
       } else if (whole) {
         columns.push_back(col);
       } else {

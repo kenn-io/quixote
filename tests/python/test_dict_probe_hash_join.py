@@ -228,3 +228,131 @@ def test_dict_probe_avoids_32bit_offset_overflow():
     # Selective emission of the matching 2 strings also succeeds without overflowing 32-bit offsets.
     emitted = sess.sql("SELECT l.v, OCTET_LENGTH(l.k) AS len, r.w FROM ld l JOIN r ON l.k = r.k ORDER BY l.v").collect().to_arrow().to_pylist()
     assert emitted == [{"v": 5, "len": 32_768, "w": 99}, {"v": 50_000, "len": 32_768, "w": 99}]
+
+
+def test_dict_probe_fit_pairs_splits_oversized_matches():
+    # Duplicate build matches on long dictionary-coded probe strings exceed p.share and force FitPairs splitting.
+    big = "a" * 16_384
+    other = "b" * 16_384
+    dict_vals = pa.array([big, other], type=pa.string())
+    n = 256
+    codes = [0 if i % 2 == 0 else 1 for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 128), "v": pa.array(range(n), type=pa.int64())})
+    # 8 duplicate build rows per key => 128 * 8 = 1024 matched pairs * 16 KiB = 16 MiB > 2 MiB query limit.
+    right = pa.table({
+        "k": pa.array([big] * 8, type=pa.string()),
+        "w": pa.array(range(8), type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=2, io_threads=1, memory_limit=64 << 20)
+    sess = qx.Session(rt, query_memory_limit=2 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("r", sess.from_arrow(right))
+
+    # Stream output while projecting l.k so FitPairs must measure dictionary string lengths and split batches.
+    st = sess.sql("SELECT l.v, l.k, r.w FROM ld l JOIN r ON l.k = r.k").stream()
+    total_rows = 0
+    total_v = 0
+    total_w = 0
+    for batch in st:
+        rb = pa.record_batch(batch)
+        total_rows += rb.num_rows
+        total_v += sum(rb.column("v").to_pylist())
+        total_w += sum(rb.column("w").to_pylist())
+        assert all(len(s) == 16_384 for s in rb.column("k").to_pylist())
+    assert total_rows == 128 * 8
+    assert total_v == sum(range(0, n, 2)) * 8
+    assert total_w == sum(range(8)) * 128
+
+
+def test_dict_probe_range_filter_uses_key_expression():
+    # Enough duplicate build keys to activate RangeSearch with a join filter referencing the probe key text.
+    keys = ["a", "bb", "ccc", "dddd", "eeeee"]
+    dict_vals = pa.array(keys, type=pa.string())
+    n = 4_000
+    codes = [i % len(keys) for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 1000), "v": pa.array(range(n), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n), type=pa.int64())})
+    # 120 duplicate build rows per key so RangeSearch activates on r.w.
+    r_k = [keys[i % len(keys)] for i in range(600)]
+    r_w = [(i % 7) for i in range(600)]
+    right = pa.table({"k": pa.array(r_k, type=pa.string()), "w": pa.array(r_w, type=pa.int64())})
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=128 << 20)
+    sess = qx.Session(rt, query_memory_limit=64 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    sql = "SELECT COUNT(*) AS n, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l JOIN r ON l.k = r.k AND LENGTH(l.k) < r.w"
+    got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
+    exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+    assert got == exp
+    assert got[0]["n"] > 0
+
+
+def test_dict_probe_spill_and_semi_slice_long_strings(tmp_path):
+    # Repeated 16 KiB dictionary strings whose expanded batch (2,048 * 16 KiB = 32 MiB) exceeds the 2 MiB budget.
+    big = "s" * 16_384
+    dict_vals = pa.array([big], type=pa.string())
+    n = 2_048
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array([0] * n, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, n), "v": pa.array(range(n), type=pa.int64())})
+    right_small = pa.table({"k": pa.array([big], type=pa.string()), "w": pa.array([1], type=pa.int64())})
+
+    # 1. Whole-batch SEMI join emitting l.k must slice expanded output to fit the 2 MiB budget.
+    rt = qx.Runtime(cpu_threads=2, io_threads=1, memory_limit=64 << 20)
+    sess = qx.Session(rt, query_memory_limit=2 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("rs", sess.from_arrow(right_small))
+    st = sess.sql("SELECT l.v, l.k FROM ld l WHERE EXISTS (SELECT 1 FROM rs r WHERE r.k = l.k)").stream()
+    rows = 0
+    for batch in st:
+        rb = pa.record_batch(batch)
+        rows += rb.num_rows
+        assert all(len(s) == 16_384 for s in rb.column("k").to_pylist())
+    assert rows == n
+
+    # 2. Spilling join (GraceJoin::WriteInput) must slice before expanding the dictionary batch.
+    spill_dir = (tmp_path / "spill_long").resolve()
+    spill_dir.mkdir()
+    r_keys = [big] + [f"pad_{i:05d}_" + ("p" * 200) for i in range(12_000)]
+    right_big = pa.table({"k": pa.array(r_keys, type=pa.string()), "w": pa.array(range(len(r_keys)), type=pa.int64())})
+    rt_spill = qx.Runtime(cpu_threads=2, io_threads=2, memory_limit=64 << 20,
+                          spill_directory=str(spill_dir), max_spill_bytes=256 << 20)
+    sess_spill = qx.Session(rt_spill, query_memory_limit=2 << 20)
+    sess_spill.register("ld", sess_spill.from_arrow(left_dict))
+    sess_spill.register("rb", sess_spill.from_arrow(right_big))
+    st_spill = sess_spill.sql("SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM ld l JOIN rb r ON l.k = r.k").stream(profile=True)
+    got = pa.Table.from_batches([pa.record_batch(b) for b in st_spill]).to_pylist()
+    assert got == [{"n": n, "sv": sum(range(n))}]
+    assert any(op["spill_bytes_written"] > 0 for op in st_spill.profile.operators if op["name"] == "HashJoin")
+
+
+def test_dict_probe_null_dictionary_entry_never_matches_empty():
+    # A NULL entry inside the dictionary values array must never match "" on the build side,
+    # even after DictProbeCache activates (> 2,048 probe rows).
+    dict_vals = pa.array([None, "", "hit"], type=pa.string())
+    n = 6_000
+    codes = [i % 3 for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 1500), "v": pa.array(range(n), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n), type=pa.int64())})
+    right = pa.table({"k": pa.array(["", "hit"], type=pa.string()), "w": pa.array([10, 20], type=pa.int64())})
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=128 << 20)
+    sess = qx.Session(rt, query_memory_limit=64 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    for sql in [
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l JOIN r ON l.k = r.k",
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
+    ]:
+        got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
+        exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+        assert got == exp

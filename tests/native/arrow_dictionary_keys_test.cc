@@ -305,11 +305,75 @@ void Turn(uint64_t seed, const std::shared_ptr<Runtime>& runtime) {
   else if (end == End::Limit) CHECK(!failed);
   else CHECK(failed == (input.damaged ? std::optional(ErrorCode::Invalid) : std::nullopt));
 }
+void JoinMalformedUnusedDictionaryEntry(const std::shared_ptr<Runtime>& runtime) {
+  // Unreferenced dictionary entry 2 has a falling offset while > 2,048 rows reference only valid entries 0 and 1.
+  // DictProbeCache must detect the invalid offsets before hashing unused entries and fall back to ProbeDictDirect.
+  std::string dict_bytes = "hitmissbadtail";
+  std::vector<int32_t> dict_offsets{0, 3, 7, 6, 14};  // Entry 2 falls from 7 -> 6; never referenced.
+  constexpr int64_t kChunk = 2000;
+  std::vector<int64_t> ids0(kChunk), ids1(kChunk);
+  std::vector<int32_t> codes0(kChunk), codes1(kChunk);
+  for (int64_t i = 0; i < kChunk; ++i) {
+    ids0[i] = i;
+    codes0[i] = static_cast<int32_t>(i % 2);
+    ids1[i] = kChunk + i;
+    codes1[i] = static_cast<int32_t>((kChunk + i) % 2);
+  }
+  auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+  auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+  const void* dbufs[3] = {nullptr, dict_offsets.data(), dict_bytes.data()};
+  const void* id0_bufs[2] = {nullptr, ids0.data()};
+  const void* id1_bufs[2] = {nullptr, ids1.data()};
+  const void* c0_bufs[2] = {nullptr, codes0.data()};
+  const void* c1_bufs[2] = {nullptr, codes1.data()};
+  const void* rbufs[1] = {nullptr};
+  ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+  ArrowSchema ids_s{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+  ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+  ArrowSchema* fps[2] = {&ids_s, &ks};
+  ArrowSchema rs{"+s", "", nullptr, 0, 2, fps, nullptr, drop_s, nullptr};
+  ArrowArray da0{4, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+  ArrowArray da1{4, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+  ArrowArray id_a0{kChunk, 0, 0, 2, 0, id0_bufs, nullptr, nullptr, drop_a, nullptr};
+  ArrowArray id_a1{kChunk, 0, 0, 2, 0, id1_bufs, nullptr, nullptr, drop_a, nullptr};
+  ArrowArray k_a0{kChunk, 0, 0, 2, 0, c0_bufs, nullptr, &da0, drop_a, nullptr};
+  ArrowArray k_a1{kChunk, 0, 0, 2, 0, c1_bufs, nullptr, &da1, drop_a, nullptr};
+  ArrowArray* ch0[2] = {&id_a0, &k_a0};
+  ArrowArray* ch1[2] = {&id_a1, &k_a1};
+  ArrowArray root0{kChunk, 0, 0, 1, 2, rbufs, ch0, nullptr, drop_a, nullptr};
+  ArrowArray root1{kChunk, 0, 0, 1, 2, rbufs, ch1, nullptr, drop_a, nullptr};
+  auto table = std::make_shared<interop::TableInMemory>();
+  table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"k", Type::Utf8, true, {}}}, {}};
+  table->rows = 2 * kChunk;
+  table->open = [&](std::span<const size_t> cols) {
+    auto out = std::make_shared<interop::ForeignBatches>();
+    out->places = {cols.begin(), cols.end()};
+    out->schema.value = rs;
+    out->arrays.push_back(root0);
+    out->arrays.push_back(root1);
+    return out;
+  };
+  table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+
+  Session session(runtime, 128 << 20);
+  session.RegisterQuery("l", interop::ScanTable(session, table));
+  session.RegisterQuery("r", session.Sql("SELECT 'hit'::VARCHAR AS k, 7::BIGINT AS w"));
+  const auto res = session.Sql("SELECT count(*) AS n, sum(r.w)::BIGINT AS s FROM l JOIN r ON l.k = r.k").Collect();
+  CHECK(res.num_rows() == 1);
+  const auto cols = Columns(res.batches().front());
+  CHECK(reinterpret_cast<const int64_t*>(cols[0].values.data())[cols[0].offset] == kChunk);
+  CHECK(reinterpret_cast<const int64_t*>(cols[1].values.data())[cols[1].offset] == kChunk * 7);
+}
 }  // namespace
 
 int main(int count, char** arguments) try {
   const auto argument = [&](int i, uint64_t usual) { return count > i ? std::stoull(arguments[i]) : usual; };
   const auto seed = argument(1, 1), turns = argument(2, 150), threads = argument(3, 8);
+  {
+    const auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    JoinMalformedUnusedDictionaryEntry(runtime);
+    runtime->Close();
+  }
   for (uint64_t turn = seed; turn < seed + turns; ++turn) {
     try {
       const auto runtime = MakeTestRuntime({static_cast<uint32_t>(threads), 1, 1ull << 30});

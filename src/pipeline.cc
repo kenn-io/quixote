@@ -7652,7 +7652,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->accepts_gathered = !ordered;
     if (!join->asof && join->left_keys.size() == 1) {
       const auto key = join->left_keys.front();
-      if (key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
+      bool filter_uses_key = false;
+      if (join->filter) {
+        for (const auto& pred : join->filter->predicates)
+          VisitColumnRefs(*pred, [&](size_t col) { if (col == key) filter_uses_key = true; });
+      }
+      if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
         left->accepts_coded_text = uint64_t{1} << key;
     }
     // Allow multiple batches in flight on internal channels when the budget
