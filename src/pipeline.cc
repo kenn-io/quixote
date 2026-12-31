@@ -2053,9 +2053,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
-            // With so few bytes it does not matter if the rows take twice as much as their groups.
+            // Rows that wait are faster to group, and with so few bytes it does not matter if they take more than their groups.
             constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
-            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, GroupsStay() ? kCheapBytes : UINT64_MAX);
+            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);

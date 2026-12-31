@@ -707,9 +707,10 @@ void RadixGroupState::ReleaseDropped(size_t p) {
   move(*kept.state, *targets_[p].state);
 }
 
-void RadixGroupState::Defer(std::optional<uint64_t> input_rows, uint64_t cheap_bytes) {
+void RadixGroupState::Defer(std::optional<uint64_t> input_rows, uint64_t cheap_bytes, bool groups_stay) {
   expected_rows_ = input_rows;
   cheap_bytes_ = cheap_bytes;
+  groups_stay_ = groups_stay;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
   const uint64_t blocks = workers_.size() * num_partitions_;
   // With many contexts a block of the usual size could be larger than all rows that a context has for a partition.
@@ -2225,20 +2226,25 @@ void RadixGroupState::SampleGroups(size_t rows, size_t bytes) {
   groups_per_row_.store(double(groups.size()) / double(sampled_rows_), std::memory_order_relaxed);
   const auto rows_so_far = input_rows_.load(std::memory_order_relaxed);
   // Texts can get longer than the first ones, so that there is no longer memory for all rows.
-  const bool decided = expected_rows_ && rows_so_far > *expected_rows_ / 4 && rows_so_far <= *expected_rows_ &&
-      queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
-  if (decided) return;
-  if (groups.FilledBytes() < sampled_bytes_ || TooManyRowsForEach(rows_so_far)) deferring_.store(false, std::memory_order_relaxed);
+  const bool all_fit = expected_rows_ && rows_so_far <= *expected_rows_ && queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
+  if (all_fit && rows_so_far > *expected_rows_ / 4) return;
+  if (all_fit ? RowsTakeTooMuch(rows_so_far) : groups.FilledBytes() < sampled_bytes_) deferring_.store(false, std::memory_order_relaxed);
 }
 
-// Later rows start fewer groups than the first ones. So this looks ahead to the end of the input: do the rows then take more
-// than is cheap, and does a key come more than four times? The first eighth shows too little of that.
-bool RadixGroupState::TooManyRowsForEach(uint64_t rows_so_far) const {
-  if (!expected_rows_ || rows_so_far < *expected_rows_ / 8 || rows_so_far > *expected_rows_) return false;
-  constexpr double kMostRows = 4;
-  const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far)), rows = double(sampled_rows_) * all;
-  return double(sampled_bytes_) * all * double(num_partitions_) > double(cheap_bytes_) &&
-         rows > kMostRows * ExpectedGroups(double(targets_[kSampledPartition].state->size()), double(sampled_rows_), rows);
+bool RadixGroupState::RowsTakeTooMuch(uint64_t rows_so_far) const {
+  const auto& groups = *targets_[kSampledPartition].state;
+  const double rows = double(sampled_rows_), row_bytes = double(sampled_bytes_), group_bytes = double(groups.FilledBytes());
+  if (row_bytes / rows * double(*expected_rows_) <= double(cheap_bytes_)) return false;
+  if (!groups_stay_) return group_bytes < row_bytes;
+  // A table takes up to twice as much as what is in it.
+  constexpr double kTable = 2;
+  if (group_bytes * kTable < row_bytes) return true;
+  // Later rows start fewer groups than the first ones, so this looks ahead to the end of the input. The first eighth of it
+  // shows too little for that.
+  if (rows_so_far < *expected_rows_ / 8) return false;
+  const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
+  const double more_groups = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size()));
+  return group_bytes * more_groups * kTable < row_bytes * all;
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.

@@ -294,7 +294,9 @@ class RadixGroupState {
   // rows. `input_rows` is how many are expected at most, if there is memory for
   // all of them. If they will take more than `cheap_bytes`, they do not wait
   // where a key comes often: they would take far more memory than their groups.
-  void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = UINT64_MAX);
+  // If `groups_stay`, the groups of all partitions are in memory in the end, and
+  // not only those that a limit keeps.
+  void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = 0, bool groups_stay = false);
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   // `text` is the average of their keys.
@@ -609,7 +611,8 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows, size_t bytes);
-  bool TooManyRowsForEach(uint64_t rows_so_far) const;
+  // Whether the sample says that the rows take too much memory, though there is enough for all of them.
+  bool RowsTakeTooMuch(uint64_t rows_so_far) const;
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -682,7 +685,8 @@ class RadixGroupState {
   std::atomic<double> groups_per_row_{1};
   // See Defer. Changes only before rows wait.
   std::optional<uint64_t> expected_rows_;
-  uint64_t cheap_bytes_ = UINT64_MAX;
+  uint64_t cheap_bytes_ = 0;
+  bool groups_stay_ = false;
   // How much of the input has come since rows wait.
   std::atomic<uint64_t> input_rows_{0};
   std::pmr::vector<GroupContext> targets_;
