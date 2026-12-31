@@ -273,7 +273,7 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 Two patterns over another table scan many rows per row in this release:
 
 - **A lookup condition without `==`** (`orders as o where o.amount > amount`) compares every row with every row of the other table. On two large tables, keep SQL or join on an equality key.
-- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`—take milliseconds.
+- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds.
 
 <a id="look-along-the-rows"></a>
 ## Windows and rolling rows
@@ -438,7 +438,7 @@ These belong to the language, and the message for them ends with `is not support
 - **Declarations:** `use`, and a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `median`, `quantile` (percentiles), `std` (standard deviation), `corr`, `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, and `distinct`, `weight:` or `down` inside of a function.
+- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
   [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
@@ -447,7 +447,7 @@ These belong to the language, and the message for them ends with `is not support
 ## Together with SQL
 
 Both read the same tables. A view can prepare what Sancho does not take, such as a time without a zone or a column with a space in its
-name, and calculate what it cannot do yet, such as a median:
+name, and calculate what it cannot do yet, such as a rank:
 
 ```sql
 --8<-- "examples/sancho/views.sql"
@@ -455,8 +455,8 @@ name, and calculate what it cannot do yet, such as a median:
 
 For the other direction, `session.register("result", session.sancho(program))` lets SQL read the result.
 
-**Sancho cannot look into a view.** There, "nothing from the future" [is up to you](time.md#what-sancho-cannot-know). `middle` above has
-the later trades in it too, so beside a single trade it tells the future.
+**Sancho cannot look into a view.** There, "nothing from the future" [is up to you](time.md#what-sancho-cannot-know). `place` above
+depends on the later trades too, so beside a single trade it tells the future.
 
 ## Grammar
 

@@ -968,6 +968,8 @@ FROM orders;
 | `LIMIT 10` | `first 10 rows` |
 | `SELECT DISTINCT k FROM t` | `table r: each group of t by k` |
 | `COUNT(DISTINCT x)` | group by `k, x` in one table, then `count(x)` in the next |
+| `median(x)`, `quantile_cont(x, 0.9)` | `median(x)`, `quantile(x, 0.9)` |
+| `stddev(x)`, `corr(x, y)` | `std(x)`, `corr(x, y)`, which is missing and not `NaN` where a value never changes |
 | `sum(x) FILTER (WHERE c)` | `sum(x where c)`, which is `0` for no rows |
 | `LEFT JOIN u ON u.id = t.u_id` | `u[u_id].col`, with `key id` in `u` |
 | `INNER JOIN u ON u.id = t.u_id` | `let r = u[u_id]` then `where r is present` |

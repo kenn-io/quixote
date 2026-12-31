@@ -37,16 +37,15 @@ def test_python_and_adbc_give_the_same_rows():
 
 def test_sancho_reads_views_and_sql_reads_its_result():
     program = "\n".join([
-        "input fills", "  series sym : text", "  time ts : instant", "  price : float",
-        "input middles", "  key sym : text", "  middle : float",
-        "table result: each row of fills", "  above = price - middles[sym].middle", ""])
+        "input ranked", "  series sym : text", "  time ts : instant", "  price : float", "  place : int",
+        "table result: each row of ranked", "  best = place == 1", "  keep price", ""])
     with qe.Session() as session:
         session.execute("""CREATE TABLE trades AS SELECT * FROM (VALUES
             ('A', TIMESTAMP '2026-03-02 09:30:00', 10.0::DOUBLE), ('A', TIMESTAMP '2026-03-02 09:31:00', 14.0)) AS t(sym, local, "Trade Price")""")
         session.execute((EXAMPLES / "views.sql").read_text(encoding="utf-8"))
         session.register("result", session.sancho(program))
-        rows = session.sql("SELECT sym, ts = TIMESTAMPTZ '2026-03-02 14:30:00+00' AS opening, above FROM result ORDER BY ts").to_arrow().to_pylist()
-    assert rows == [{"sym": "A", "opening": True, "above": -2.0}, {"sym": "A", "opening": False, "above": 2.0}]
+        rows = session.sql("SELECT sym, ts = TIMESTAMPTZ '2026-03-02 14:30:00+00' AS opening, best, price FROM result ORDER BY ts").to_arrow().to_pylist()
+    assert rows == [{"sym": "A", "opening": True, "best": False, "price": 10.0}, {"sym": "A", "opening": False, "best": True, "price": 14.0}]
 
 
 if __name__ == "__main__":

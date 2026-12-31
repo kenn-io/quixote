@@ -1,0 +1,4 @@
+sym   spread
+text  float?
+AAPL  0.479
+MSFT  0.354

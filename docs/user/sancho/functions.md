@@ -11,7 +11,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
 
 ## Index
 
-- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`first`](#first), [`last`](#last), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
+- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`median`](#median), [`quantile`](#quantile) (percentile), [`std`](#std) (standard deviation), [`corr`](#corr) (correlation), [`first`](#first), [`last`](#last), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
 - **Row neighbors:** [`prior`](#prior) (SQL `lag`), [`next`](#next) (SQL `lead`)
 - **Table checks:** [`exists`](#exists)
 - **Numbers:** [`abs`](#abs), [`sign`](#sign), [`floor`](#floor) (also `date_trunc` / `time_bucket`), [`ceil`](#ceil), [`round`](#round), [`mod`](#mod), [`sqrt`](#sqrt), [`exp`](#exp), [`ln`](#ln), [`log10`](#log10), [`least`](#least), [`greatest`](#greatest)
@@ -45,8 +45,8 @@ Shared rules for every function in this section (each entry notes only what diff
 
 - **Filter inside with `where`:** `sum(size where size >= 200)` or `count(where size >= 200)`. See [Where in four places](reference.md#where-in-four-places) for how this differs from table and lookup `where`.
 - **In a group table,** every source column not behind `by` needs an aggregate; expressions like `max(price * size)` are fine, and an aggregate cannot read another aggregate line defined above it.
-- **Missing values:** rows where any argument is `missing` are skipped (for two-argument functions such as `arg_max(x, y)`, a row takes part only when **both** `x` and `y` are present).
-- **When the result type has `?`:** `count` and `sum` return `0` for no values (`sum(last up to 2 rows of size)` is `int`, and `sum(history of size where …)` is `int` and `0` when no row matches). Every other aggregate returns `missing` for no values and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
+- **Missing values:** rows where any argument is `missing` are skipped (for two-argument functions such as `arg_max(x, y)` and `corr(x, y)`, a row takes part only when **both** arguments are present).
+- **When the result type has `?`:** `count` and `sum` return `0` for no values (`sum(last up to 2 rows of size)` is `int`, and `sum(history of size where …)` is `int` and `0` when no row matches). `std` and `corr` always have `?`. Every other aggregate returns `missing` for no values and gets `?` if any argument has `?`, if there is a `where` inside, in `one group of`, in `last n rows of` or `next … of`, or over rows of another table.
 - **Full windows (`last n rows of`):** every aggregate—including `count` and `sum`—returns `missing` while fewer than `n` rows exist in the series, so `sum(last 2 rows of size)` has type `int?`. That is the full-window rule, not the rule for no values; write `last up to n rows of` to include partial windows.
 - **Last row vs last present value:** `last(quotes of sym through ts).bid` reads `bid` from the last matching row even if that `bid` is missing; `last((quotes of sym through ts).bid)` is the aggregate over those rows and returns the last present `bid`.
 - **Row order:** in a table with a `time`, `first`, `last`, and ties in `arg_min`/`arg_max` follow `time` (breaking equal times by source order), even across series and after `sort by`. Without a `time`, they follow table order.
@@ -139,6 +139,73 @@ Returns the smallest or largest present value of `x`. Works for every type (`fal
 
 ```sql
 --8<-- "examples/sancho/functions/min_max.sql"
+```
+
+<a id="median"></a>
+<a id="quantile"></a>
+### `median`, `quantile`
+
+`median(x : number) -> float`, `quantile(x : number, q : number) -> float` (or `float?`)
+
+Returns the median (`q = 0.5`) or continuous percentile `q` of `x`, interpolated linearly between the two nearest values (`quantile(x, 0.9)` of `1` and `4` is `3.7`). `q` must be from `0` to `1` and constant across rows (`literal`, `let`, `parameter`, or template parameter). Computes in `float`; for a `duration`, divide by a unit first (`median(gap / 1 s)`).
+
+```sancho
+--8<-- "examples/sancho/functions/median_quantile.sancho"
+```
+
+```text
+--8<-- "examples/sancho/functions/median_quantile.txt"
+```
+
+**In SQL:**
+
+```sql
+--8<-- "examples/sancho/functions/median_quantile.sql"
+```
+
+### `std`
+
+`std(x : number) -> float?`
+
+Returns the sample standard deviation of `x` (dividing by `n - 1`), computed in `float`. For a `duration`, divide by a unit first (`std(gap / 1 s)`).
+
+- **Missing values and edge cases:** always has `?`; returns `missing` for zero or one value, and exactly `0.0` when all values are equal. A `NaN` or infinity in `x` gives `NaN`. The last digits can vary across runs, as in SQL.
+
+```sancho
+--8<-- "examples/sancho/functions/std.sancho"
+```
+
+```text
+--8<-- "examples/sancho/functions/std.txt"
+```
+
+**In SQL:**
+
+```sql
+--8<-- "examples/sancho/functions/std.sql"
+```
+
+### `corr`
+
+`corr(x : number, y : number) -> float?`
+
+Returns the Pearson correlation of rows where **both** `x` and `y` are present, computed in `float`.
+
+- **Windows:** write the window before both arguments or `within` after both (`corr(last 20 rows of price, size)`).
+- **Missing values and constant series:** always has `?`; returns `missing` for zero or one row, and `missing` when `x` or `y` never changes. A `NaN` or infinity in either column gives `NaN`. The last digits can vary across runs, as in SQL.
+
+```sancho
+--8<-- "examples/sancho/functions/corr.sancho"
+```
+
+```text
+--8<-- "examples/sancho/functions/corr.txt"
+```
+
+**In SQL:** when `x` or `y` does not vary, SQL `corr` returns `NaN` while Sancho returns `missing`.
+
+```sql
+--8<-- "examples/sancho/functions/corr.sql"
 ```
 
 <a id="first-and-last"></a>

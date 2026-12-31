@@ -384,7 +384,8 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 - Filters, projections, grouping, `having`, sorting, `first n rows`, and distinct as a group
 - Lookups by key (a left join, or an inner join with `where c is present`), plus semi and anti joins with `exists`
 - Last row up to a time, bars, rolling windows, and days across time zones
-- User-defined functions, table definitions and measures, and tables with parameters
+- Medians, quantiles, standard deviations, and correlations, also over rows around a time
+- [User-defined functions, definitions, measures, and tables with parameters](sancho/reuse.md)
 
 </div>
 

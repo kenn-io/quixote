@@ -385,9 +385,9 @@ input trades
   price : float
 
 table result: each group of trades by sym
-  x = median(price)
+  x = every(price > 1)
 ----
-line 7, column 7: the function `median` is not supported yet
+line 7, column 7: the function `every` is not supported yet
 
 program error Invalid
 input trades
