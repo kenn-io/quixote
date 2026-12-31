@@ -246,7 +246,7 @@ Type TypeOfTime(const ExprAst& text, const Type& beside) {
 
 // Before values are compared: quoted ones become lengths of time, timestamps or times of day if all others, and at least one, are. If
 // all of them have one unit and it holds the texts, these stay as they are here, and take that type later. Else each text gets the
-// coarsest unit that holds it, because a far date has no place in the unit that another constant needs.
+// coarsest unit that holds it, because a far date has no place in the unit that another constant needs, or the column has.
 void ReadQuotedTimes(PlannerState& st, std::span<BoundVal* const> values, Position pos) {
   std::optional<Type> beside;
   std::optional<TimeUnit> coarsest;
@@ -274,10 +274,15 @@ void ReadQuotedTimes(PlannerState& st, std::span<BoundVal* const> values, Positi
     return;
   }
   const auto least = beside->is_time() ? Type::Time(*coarsest) : Type::Timestamp(*coarsest, beside->timezone());
-  const auto finer = [&](const BoundVal* value) { return text(*value) && TypeOfTime(*value->literal_ast, least) != least; };
-  if (!apart && std::ranges::none_of(values, finer)) return;
+  const auto type_of = [&](const ExprAst& literal) {
+    const auto type = TypeOfTime(literal, least);
+    // '9999-12-31' stands for no end, also beside nanoseconds, which end in 2262.
+    if (type.is_time() || type.unit() != TimeUnit::Nano || !OnlyMicrosReach(literal.text, literal.pos, !type.timezone().empty())) return type;
+    return Type::Timestamp(TimeUnit::Micro, type.timezone());
+  };
+  if (!apart && std::ranges::all_of(values, [&](const BoundVal* value) { return !text(*value) || type_of(*value->literal_ast) == least; })) return;
   for (auto* value : values)
-    if (text(*value)) *value = CoerceTo(st, std::move(*value), TypeOfTime(*value->literal_ast, least), pos);
+    if (text(*value)) *value = CoerceTo(st, std::move(*value), type_of(*value->literal_ast), pos);
 }
 
 // A value that is looked for or compared, and nothing else, so that a month of an INTERVAL is one of 30 days.

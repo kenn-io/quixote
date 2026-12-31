@@ -575,8 +575,8 @@ is special about some of them.
   midnight UTC in that timestamp's unit and timezone (`DATE64` keeps its
   milliseconds at millisecond precision or finer). A `TIMESTAMP` column can be
   compared with a constant that its unit does not reach: every `TIMESTAMP_NS`
-  is before `DATE '9999-12-31'`. Two columns are compared in the finer unit,
-  and a value that does not fit it is an error. Casting a `TIMESTAMP` to
+  is before `DATE '9999-12-31'`, or just `'9999-12-31'`. Two columns are compared in
+  the finer unit, and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
   timestamps). So does a cast to `DATE64`, which gives whole days.
