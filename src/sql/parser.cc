@@ -2260,7 +2260,11 @@ class Parser {
       if (t.text == "(" || t.text == "[" || t.text == "{") ++open;
       else if (t.text == ")" || t.text == "]" || t.text == "}") {
         if (!open--) return false;
-      } else if (t.text == "," && !open) return tokens_[i + 1].kind == TokKind::Ident && tokens_[i + 1].folded == "lambda" && tokens_[i + 2].kind != TokKind::Symbol;
+      } else if (t.text == "," && !open) {
+        // A column can have the name `lambda`, so a name has to follow, and a colon or another name.
+        const auto at = i - pos_ + 1;
+        return Peek(at).kind == TokKind::Ident && Peek(at).folded == "lambda" && AtName(at + 1) && (AtSym(":", at + 2) || AtSym(",", at + 2));
+      }
     }
     return false;
   }
