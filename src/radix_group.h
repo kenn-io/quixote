@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "raw_array.h"
 #include "growth_room.h"
 #include "swiss_table.h"
 #include <algorithm>
@@ -221,7 +222,7 @@ class RadixGroupState {
   static constexpr size_t kBlockBytes = 64 << 10;
 
   struct StagedChunk {
-    std::pmr::vector<std::byte> rows;
+    RawArray<std::byte> rows;  // A vector with a memory resource would copy them byte by byte.
     std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;

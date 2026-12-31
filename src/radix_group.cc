@@ -676,7 +676,9 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
   auto& st = w.staging[p];
   auto& block = w.blocks[p];
   if (!block.count) block.rows.reserve(block_bytes_);
-  block.rows.insert(block.rows.end(), st.rows.begin(), st.rows.begin() + st.count * layout_.row_stride);
+  const size_t before = block.rows.size(), bytes = st.count * layout_.row_stride;
+  block.rows.resize_uninitialized(before + bytes);
+  std::memcpy(block.rows.data() + before, st.rows.data(), bytes);
   block.count += st.count;
   st.count = 0;
   if (block.rows.size() < block_bytes_) return;
@@ -752,7 +754,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
     QueueBlock(w.blocks[p], p);
   }
   StagedChunk full(table_resource_);
-  full.rows.swap(st.rows);
+  std::swap(full.rows, st.rows);
   full.text.swap(st.text);
   full.count = st.count;
   st.count = 0;
@@ -1594,7 +1596,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
     auto& st = w.staging[p];
     if (st.count) {
       StagedChunk rem(table_resource_);
-      rem.rows.swap(st.rows);
+      std::swap(rem.rows, st.rows);
       rem.text.swap(st.text);
       rem.count = st.count;
       st.count = 0;
@@ -1605,7 +1607,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       part.queue.push_back(std::move(rem));
       part.queued_rows.fetch_add(rem.count, std::memory_order_relaxed);
     } else {
-      std::pmr::vector<std::byte>(table_resource_).swap(st.rows);
+      st.rows.Release();
       std::pmr::string(table_resource_).swap(st.text);
     }
   }

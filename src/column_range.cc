@@ -374,6 +374,12 @@ ExprPtr OnColumn(ExprPtr condition, const ColumnBounds* bounds) {
 }
 }  // namespace
 
+bool ConvertsColumn(const BoundExpr& value) {
+  if (value.op == Op::Column || value.op == Op::Literal) return false;
+  const auto found = Conversion::Of(value);
+  return found && found->converts();
+}
+
 ExprPtr OnColumn(ExprPtr condition) { return OnColumn(std::move(condition), nullptr); }
 
 ExprPtr OnColumn(const ExprPtr& condition, const ColumnBounds& bounds) {

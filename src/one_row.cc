@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "one_row.h"
+#include "column_range.h"
 #include "kernels.h"
 #include "kernels_ext.h"
 #include "memory.h"
@@ -88,13 +89,31 @@ class Replacer {
       return child != nullptr;
     };
     if (!put(copy->left) || !put(copy->right) || !put(copy->otherwise) || !std::ranges::all_of(copy->fields, put)) return out;
-    out.expr = std::move(copy);
+    out.expr = OnColumn(std::move(copy));
     return out;
   }
 
   const Value& value_;
   const Whole& whole_;
 };
+
+// Whether a condition cannot fail on a row, where NULL stands for constants that come later.
+bool IsSafe(const BoundExpr& e) {
+  CheckStack();
+  const auto constant = [](const auto& operand) { return operand->op == Op::TypedNull || operand->op == Op::Literal; };
+  switch (e.op) {
+    case Op::And: case Op::Or: return IsSafe(*e.left) && IsSafe(*e.right);
+    case Op::Not: return IsSafe(*e.left);
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
+      if ((constant(e.left) && ConvertsColumn(*e.right)) || (constant(e.right) && ConvertsColumn(*e.left))) return true;
+      break;
+    case Op::Between:
+      if (!e.value && constant(e.right) && constant(e.otherwise) && ConvertsColumn(*e.left)) return true;
+      break;
+    default: break;
+  }
+  return IsNonThrowingScanExpr(e);
+}
 
 // Whether a condition is false or NULL for every row, because of its constants.
 bool NeverHolds(const BoundExpr& e) {
@@ -143,9 +162,11 @@ std::optional<std::vector<ExprPtr>> WaitingConditions::WithConstants(const std::
     } catch (const EngineError&) {
       // The same as a value that is not known: only a row that comes to the condition makes that an error.
     }
+    if (condition && NeverHolds(*condition)) return {};
+    // A conversion is left if the value is too far away.
+    if (condition && !IsNonThrowingScanExpr(*condition)) condition = nullptr;
     known.Add(*expr, std::move(condition), Copy::Complete);
     if (known.closed) break;
-    if (!known.empty() && NeverHolds(*known.exprs.back())) return {};
   }
   // What is left of a condition on the values alone says nothing about the rows.
   std::erase_if(known.exprs, [](const auto& condition) { return condition->op == Op::Literal; });
@@ -155,6 +176,6 @@ std::optional<std::vector<ExprPtr>> WaitingConditions::WithConstants(const std::
 bool FailsOnlyByValues(const ExprPtr& condition) {
   const auto null = [](const BoundExpr& column) { return Null(column.type); };
   const auto whole = [](const ExprPtr& expr) { return Null(expr->type); };
-  return IsNonThrowingScanExpr(*Replacer(null, whole).Replace(condition));
+  return IsSafe(*Replacer(null, whole).Replace(condition));
 }
 }  // namespace quixote::detail
