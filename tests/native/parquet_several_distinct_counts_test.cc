@@ -140,7 +140,8 @@ void OthersStayInOneStep(const Folder& folder) {
   for (const bool looks : {true, false}) {
     const auto limited = tables.Run("SELECT k, " + two + " FROM file GROUP BY k LIMIT 3", looks);
     CHECK(limited.num_rows() == 3 && !Tables::Steps(limited, "HashJoin"));
-    for (const auto& step : limited.profile()->operators) if (step.name == "GroupBy") CHECK(step.rows_out < 500);
+    const auto profile = *limited.profile();
+    for (const auto& step : profile.operators) if (step.name == "GroupBy") CHECK(step.rows_out < 500);
   }
   // The keys and the columns of a filter are read again. In a file, these have 40 bytes for each row.
   CHECK(!Tables::Steps(tables.Run("SELECT c, " + two + " FROM file GROUP BY c", true), "HashJoin") && Tables::Steps(tables.Run("SELECT c, " + two + " FROM memory GROUP BY c", true), "HashJoin") == 1);
