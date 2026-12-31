@@ -242,11 +242,10 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 - **`prior` and windows go along the rows of their own table only,** and not along `t`. For the price before a row of `trades`, make a
   table with `former = prior(price)` first, and read `t.former` here.
 - **A condition without `==`** compares each row with all rows of the other table. For two large tables that takes long.
-- **Slow in this release:** over a range of time, some functions go through the whole series for each row. These are `arg_min`,
-  `arg_max`, and any that also use the current row inside, as in `sum(near.price - price)` or `count(near where near.price > price)`.
+- **Slow in this release:** over a range of time, a function that also uses the current row inside goes through the whole series for each
+  row, as in `sum(near.price - price)` or `count(near where near.price > price)`.
   With 20,000 rows in one series that takes seconds. The same as a [join with a range in SQL](../sql.md#joins-and-common-table-expressions)
-  takes milliseconds. `sum`, `min`, `max`, `first` and `last` of the other table alone take
-  milliseconds, and so does `arg_max(last 5 min of price, size)` along the rows of one table.
+  takes milliseconds. Functions of the other table alone take milliseconds, also `arg_max(near.price, near.size)`.
 - `count(own)` counts the rows, `exists(own)` asks whether there is one, and `count(own where own.size > 100)` counts some of
   them. All others take a column: `sum(own.size)`, `max(own.price * own.size)`.
 - For a table without a series there is no `last(T through ts)`. Write `last((market as m through ts).price)`.

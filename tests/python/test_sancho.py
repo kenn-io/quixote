@@ -206,6 +206,13 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
         session.check_sancho(PROGRAM)
 
 
+def test_functions_over_rows_around_a_time_do_not_pair_all_rows(session):
+    program = "input t\n  series s : text\n  time ts : instant\n  x : float\n\ntable r: each row of t\n  let near = t of s from ts - 1 h through ts\n  y = {}\n"
+    session.execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x")
+    for value in ("max(near.x)", "arg_max(near.x, near.ts)", "arg_min(near.ts, near.x * 2 where near.x > 0)"):
+        assert "window join" in session.sancho(program.format(value)).explain(), value
+
+
 def test_a_value_that_fails_says_where_in_the_program(session):
     query = session.sancho("input t\n  x : int\n\ntable r: each row of t\n  y = x * 3\n", tables={"t": pa.table({"x": [2**62]})})
     with pytest.raises(ValueError, match="^Sancho error at line 5, column 9: integer overflow"):

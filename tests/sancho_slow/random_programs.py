@@ -722,8 +722,9 @@ def make_early_or_late(random, inputs, input_lines):
                 conditions.append("o.later is present")
             rows = f"{name} as o{cut} where {pick([' and ', ' or ']).join(random.sample(conditions, pick([1, 2])))}"
         text.append(f"  let many = {rows}")
-        column = pick(sorted(table.columns))
-        text.append(f"  m = {pick(['count(many)', 'exists(many)', f'last(many.{column})', f'max(many.{column})', f'count(many.{column} where many.{table.time} < {time})'])}")
+        column, by = pick(sorted(table.columns)), pick(sorted(table.columns))
+        chosen = f"{pick(['arg_min', 'arg_max'])}(many.{column}, many.{by})"
+        text.append(f"  m = {pick(['count(many)', 'exists(many)', f'last(many.{column})', f'max(many.{column})', f'count(many.{column} where many.{table.time} < {time})', chosen, chosen])}")
     lines.looking = True
     for number in range(pick([0, 1, 1])):
         if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):

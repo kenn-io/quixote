@@ -81,5 +81,7 @@ never undone.
 The functions read their columns by position. If the index had to distribute the
 rows, the columns are put into that order once, before the first left row.
 
-In the plan the right input has one column for each function, followed by the keys
-and the time. Column pruning can therefore drop a function with its column.
+In the plan the right input has one column for each function. Then come the columns
+that some functions read besides, such as what an `arg_max` compares, and then the keys
+and the time. So the number of a function is that of its column, and column pruning can
+drop both together. It keeps a second column as long as one of its functions stays.

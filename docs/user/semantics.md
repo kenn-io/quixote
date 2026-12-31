@@ -775,9 +775,10 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions) that read one column, and
+It takes the aggregates of [window functions](#window-functions), and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
+`qe.col("price").arg_max("size")` is the price of the largest trade in the range, and the first of them in time if several are equally large.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
