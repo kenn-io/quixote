@@ -2309,15 +2309,19 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
     const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
     // All rows of the partition are here, so the arrays and the lookup need not grow step by step.
     if (deferring_.load(std::memory_order_relaxed)) {
-      const size_t here = targets_[p].state->size(), groups = here + NewGroups(queued);
-      // The groups that contexts handed over come first.
-      if (layout_.counts_of_number && here <= queued) {
-        if (chunk && !part.numbers) part.numbers.emplace(table_resource_, groups);
-      } else if (!part.numbers && !std::exchange(part.sized, true)) {
-        targets_[p].state->Reserve(groups);
-        if (part.swiss) {
-          part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
-          part.swiss->reserve(groups);
+      // The groups that contexts handed over come first. The table of counts begins with the first rows after them.
+      if ((chunk || !layout_.counts_of_number) && !std::exchange(part.sized, true)) {
+        const size_t here = targets_[p].state->size(), groups = here + NewGroups(queued);
+        const size_t tables = std::min(workers_.size(), num_partitions_);
+        // That table takes up to twice as much memory as the other one.
+        if (layout_.counts_of_number && here <= queued && NumberCounts::Bytes(groups) <= FreeBytes() / (2 * tables)) {
+          part.numbers.emplace(table_resource_, groups);
+        } else {
+          targets_[p].state->Reserve(groups);
+          if (part.swiss) {
+            part.swiss->share(FreeBytes(), tables);
+            part.swiss->reserve(groups);
+          }
         }
       }
     } else {

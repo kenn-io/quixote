@@ -62,8 +62,9 @@ constexpr size_t kPartitions = 16, kBatchRows = 4096, kBatches = 16;
 
 // Counts the rows of each key as a query does, and compares that with a plain count. Two contexts have rows, and the first
 // one has groups of its own from before. Returns how many groups the partitions made, without the first one: that is the
-// sample, which groups its rows at once.
-size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<GroupTopK> limit, const std::vector<Cell>& keys) {
+// sample, which groups its rows at once. After the input so much memory is `free`.
+size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<GroupTopK> limit, const std::vector<Cell>& keys,
+              std::optional<size_t> free = {}) {
   const Schema schema{{{"k", type, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, values);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
@@ -87,6 +88,8 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
   }
   CHECK(radix.Deferring());
   for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+  std::pmr::vector<std::byte> held(&resource);
+  if (free) held.reserve(budget->state()->Room() - *free);
   // The best groups first. Without a limit all are as good.
   const auto better = [&](const std::pair<Cell, uint64_t>& a, const std::pair<Cell, uint64_t>& b) {
     if (!limit) return false;
@@ -172,6 +175,15 @@ void OnlyTheBestBecomeGroups() {
   CHECK(Counts(Type::Int64, count, other, keys) == all);
 }
 
+// The table of counts takes more memory than the other one. If there is little, a partition does without it, and so it makes
+// all of its groups.
+void LittleMemoryIsEnough() {
+  const auto keys = Keys(INT64_MIN, INT64_MAX, 5);
+  const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
+  CHECK(Counts(Type::Int64, {CountRows()}, most, keys) < 1000);
+  CHECK(Counts(Type::Int64, {CountRows()}, most, keys, 200 << 10) > 5000);
+}
+
 // More numbers have hundreds of rows than the query keeps. The table does not tell such counts apart when it looks for the
 // least one that is needed, so all of them become groups.
 void ManyNumbersAreFrequent() {
@@ -200,6 +212,7 @@ int main() try {
   RUN(TheTableIsARing());
   RUN(NumbersOfEachType());
   RUN(OnlyTheBestBecomeGroups());
+  RUN(LittleMemoryIsEnough());
   RUN(ManyNumbersAreFrequent());
   RUN(ATableCanBeginTooSmall());
 } catch (const std::exception& e) {

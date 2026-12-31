@@ -22,6 +22,9 @@ class NumberCounts {
     return static_cast<uint32_t>(MixRadixHash64(RadixStepHash(0, RadixNumericLaneHash(number, true))));
   }
 
+  // What a table for so many numbers takes.
+  static size_t Bytes(size_t numbers) { return SlotsFor(numbers) * sizeof(Slot); }
+
   // Too small a guess of how many numbers come costs time only.
   NumberCounts(std::pmr::memory_resource* resource, size_t numbers) : slots_(SlotsFor(numbers), resource) {}
 
