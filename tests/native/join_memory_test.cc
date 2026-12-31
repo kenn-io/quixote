@@ -53,10 +53,12 @@ int64_t Key(Keys keys, int64_t i) {
 struct Driver {
   std::filesystem::path disk;
   uint64_t limit = 4 << 20;
-  int64_t rows = 28'000;
+  int64_t rows = 27'000;
   Keys keys = Keys::Far;
   JoinType type = JoinType::Inner;
   size_t joins = 1, contexts = 1;
+  int64_t probes = 1;  // batches of probe rows
+  size_t turns = 1;    // of each context, one after the other
   // Before each step, with the query's budget and the build side of the first join.
   std::function<void(const std::shared_ptr<QueryBudget>&, OutputState&)> before_step = [](const auto&, OutputState&) {};
 
@@ -65,12 +67,14 @@ struct Driver {
   uint64_t claimed = 0;         // what it claimed when it had all rows
   uint64_t claimed_after = 0;   // and once the index was there
   uint64_t peak = 0;            // of the whole query
+  uint64_t left = 0;            // the least memory that is free from then on
   int64_t given_then = 0;       // batches when the first bytes were on disk
 
   int64_t batches() const { return (rows + kBatchRows - 1) / kBatchRows; }
   int64_t probe_rows() const { return rows ? std::min<int64_t>(500, rows / 10) : 500; }
 
   uint64_t Run() {
+    left = limit;
     const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
     const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30, disk});
     {
@@ -84,8 +88,7 @@ struct Driver {
         std::shared_ptr<OutputState> left = std::make_shared<OutputState>(), right = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
         std::shared_ptr<std::atomic<bool>> built = std::make_shared<std::atomic<bool>>(false);
         Invocation invoke;
-        bool probed = false;
-        int64_t got = 0;
+        int64_t probed = 0, got = 0;
       };
       std::vector<One> all(joins);
       for (auto& one : all) one.invoke = MakeJoinPipeline(plan, one.left, one.right, one.output, one.built, contexts, nullptr);
@@ -121,16 +124,18 @@ struct Driver {
         }
         bool finished = true;
         for (auto& one : all) {
-          for (size_t context = 0; context < contexts; ++context) one.invoke(query, context);
-          if (one.right->finished && !*one.built && &one == &all[0]) claimed = std::max<uint64_t>(claimed, budget->state()->will_need.load());
-          if (*one.built && !one.probed) {
-            one.probed = true;
-            // Each tenth row finds its partners.
-            one.left->PushBatch(batch(budget, 0, probe_rows(), [](int64_t i) { return i * 10; }), 0);
-            one.left->has_batch = true;
-            one.left->finished = true;
+          for (size_t context = 0; context < contexts; ++context) {
+            if (*one.built && one.probed < probes && !one.left->batch) {
+              // Each tenth row finds its partners.
+              one.left->PushBatch(batch(budget, 0, probe_rows(), [](int64_t i) { return i * 10; }), 0);
+              one.left->has_batch = true;
+              one.left->finished = ++one.probed == probes;
+            }
+            for (size_t turn = 0; turn < turns; ++turn) one.invoke(query, context);
+            if (const auto out = one.output->TakeBatch()) one.got += out->num_rows();
+            if (*one.built) left = std::min(left, limit - budget->state()->Used());
           }
-          if (const auto out = one.output->TakeBatch()) one.got += out->num_rows();
+          if (one.right->finished && !*one.built && &one == &all[0]) claimed = std::max<uint64_t>(claimed, budget->state()->will_need.load());
           finished &= one.output->finished && !one.output->batch;
         }
         if (all[0].built->load() && !built) built = true;
@@ -141,13 +146,13 @@ struct Driver {
       // Of the probe rows, which are each tenth one, none has a 7 at its end.
       const bool twice = type == JoinType::Inner && (keys == Keys::CloseTwice || keys == Keys::FarTwice);
       // A full join gives out each build row once.
-      const auto expected = type == JoinType::Full || !rows ? rows : probe_rows() * (twice ? 2 : 1);
+      const auto expected = type == JoinType::Full || !rows ? rows : probes * probe_rows() * (twice ? 2 : 1);
       for (const auto& one : all) CHECK(one.got == expected);
       before_step = {};  // With all that it holds.
       for (auto& one : all) one = {};
     }
     const auto stats = runtime->stats();
-    CHECK(stats.working_live_bytes == 0 && std::filesystem::is_empty(disk));
+    CHECK(stats.working_live_bytes == 0 && (disk.empty() || std::filesystem::is_empty(disk)));
     peak = stats.peak_working_bytes;
     return stats.total_spilled_bytes;
   }
@@ -158,7 +163,7 @@ void DecidesByWhatIsFree(const std::filesystem::path& disk) {
   Driver fits{.disk = disk}, large{.disk = disk, .rows = 60'000};
   CHECK(!fits.Run() && large.Run() >= 60'000 * kRowBytes);
   // It says what the index will take until that is there, and not after that.
-  CHECK(fits.claimed > 28'000 * 20 && !fits.claimed_after && !large.claimed_after);
+  CHECK(fits.claimed > 27'000 * 20 && !fits.claimed_after && !large.claimed_after);
   // It is clear long before the last row that these do not fit. So the join does not wait for that to begin to write.
   for (const auto keys : {Keys::SomeMissing, Keys::Far, Keys::FarTwice}) {
     Driver early{.disk = disk, .limit = 16 << 20, .rows = 200'000, .keys = keys};
@@ -188,7 +193,7 @@ struct Holder {
     }
   }
 };
-uint64_t WrittenBeside(const std::filesystem::path& disk, Holder holder, int64_t rows = 28'000, Keys keys = Keys::Far) {
+uint64_t WrittenBeside(const std::filesystem::path& disk, Holder holder, int64_t rows = 27'000, Keys keys = Keys::Far) {
   Driver driver{.disk = disk, .rows = rows, .keys = keys};
   driver.before_step = [&driver, holder = std::make_shared<Holder>(std::move(holder))](const auto& budget, OutputState& right) { (*holder)(driver, budget, right); };
   return driver.Run();
@@ -210,7 +215,7 @@ void WhatIsReleasedDoesNotCount(const std::filesystem::path& disk) {
 // Another stage has said that it will need memory, as a sort does for the order of its rows. That is not free for the index, and
 // it does not matter when the other one says so, as long as the join has not decided.
 void WhatOthersNeedIsNotFree(const std::filesystem::path& disk) {
-  for (const int64_t when : {0, 27, 28}) {
+  for (const int64_t when : {0, 26, 27}) {
     Driver driver{.disk = disk};
     driver.before_step = [&, claimed = false](const std::shared_ptr<QueryBudget>& budget, OutputState&) mutable {
       if (driver.given < when || claimed || driver.built) return;
@@ -229,6 +234,17 @@ void SomeDecideAtTheSameMoment(const std::filesystem::path& disk) {
   CHECK(!two.Run() && !room.Run());
   const auto written = three.Run(), rows = three.rows * kRowBytes;
   CHECK(written >= rows && written < 2 * rows);
+}
+
+// Each thread that looks up probe rows needs memory for itself. Those of a join take half of what is free, all together, and leave
+// the other half to the readers of the probe rows.
+void ManyThreadsLeaveHalf(const std::filesystem::path& disk) {
+  for (const auto& path : {disk, std::filesystem::path{}})
+    for (const uint64_t limit : {2 << 20, 3 << 20, 4 << 20}) {
+      Driver driver{.disk = path, .limit = limit, .rows = 5'000, .contexts = 64, .probes = 640, .turns = 3};
+      CHECK(!driver.Run());
+      if (driver.left < limit * 2 / 5) throw std::runtime_error("of " + std::to_string(limit) + " bytes " + std::to_string(driver.left) + " stay free");
+    }
 }
 
 // The index of single integers never takes more than the join says before.
@@ -316,6 +332,7 @@ int main() {
     RUN(WhatIsReleasedDoesNotCount(disk));
     RUN(WhatOthersNeedIsNotFree(disk));
     RUN(SomeDecideAtTheSameMoment(disk));
+    RUN(ManyThreadsLeaveHalf(disk));
     RUN(TheIndexTakesWhatWasSaid(disk));
     RUN(MoreMemoryNeverFails(disk));
   } catch (const std::exception& error) {

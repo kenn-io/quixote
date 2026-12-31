@@ -12,6 +12,7 @@
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "group_hash.h"
+#include "growth_room.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
 #include "spill.h"
@@ -1725,9 +1726,10 @@ class BuildStore {
   uint64_t IndexBytes(uint64_t rows, size_t contexts, bool nulls, const KeyRange* range) const {
     if (!SingleInteger() || nulls || !rows) return rows * kIndexRow;
     if (range && Int128(range->high) - range->low < Int128(rows) * 2) return SlotBytes(rows, *range);
-    // A table for each part, and beside it a list of the keys that doubles.
+    // A table for each part, and beside it a list of the keys that grows with it.
     const uint64_t parts = std::min<uint64_t>({contexts, 8, (rows + 32767) / 32768}), each = (rows + parts - 1) / parts;
-    return std::min(rows * kIndexRow, KeyBytes(rows) + parts * (index_.GrowthBytes(each) + std::bit_ceil(each) / 2 * 3 * sizeof(Chain)));
+    const auto [list, before] = FillVector(each);
+    return std::min(rows * kIndexRow, KeyBytes(rows) + parts * (index_.GrowthBytes(each) + (list + before) * sizeof(Chain)));
   }
 
   // The same with a slot for each value from the first to the last one. More rows can only make that larger.
@@ -4105,7 +4107,7 @@ class JoinState {
           if (ordered) wake |= publisher_.Publish(output);
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
-          if (!plenty_ && !HasRoom(kScratchBytes + share_)) locals_[index].reset();
+          if (!plenty_ && !HasRoom(index)) locals_[index].reset();
         }
         wake |= !current_ && left.finished && publisher_.Idle();
         return leave(InvokeResult::Ready);
@@ -4150,7 +4152,7 @@ class JoinState {
                    plan_.left.input->shared->coalesce ? SharedResult::kReplayRows : kPairs);
       // The contexts that have a range go on with the next one. So this one can
       // leave the join to them if a further range has no room.
-      if (!plenty_ && !publisher_.Idle() && !HasRoom(kScratchBytes + share_)) {
+      if (!plenty_ && !publisher_.Idle() && !HasRoom(index)) {
         locals_[index].reset();
         wake |= consumed;
         return leave(InvokeResult::Waiting);
@@ -4376,9 +4378,13 @@ class JoinState {
     return bytes;
   }
 
-  // Whether there is room for so many bytes when each range has made another
-  // batch. That leaves half of the free memory to the rest of the query.
-  bool HasRoom(uint64_t bytes) const { return reserved_ + bytes <= Free() / 2; }
+  // Called with mutex_ held. Whether this context can have scratch space and a range when each range has made another batch.
+  // That leaves half of the memory to the rest of the query, such as the readers of the probe side. So the scratch space that
+  // contexts have by now counts too, or each further one would take half of what the others have left.
+  bool HasRoom(size_t index) const {
+    const uint64_t have = std::ranges::count_if(locals_, [](const auto& local) { return local != nullptr; });
+    return reserved_ + share_ + kScratchBytes * (have + !locals_[index]) <= (Free() + kScratchBytes * have) / 2;
+  }
 
   ProbeContext& Local(std::size_t i) {
     if (!locals_[i]) locals_[i] = std::allocate_shared<ProbeContext>(
