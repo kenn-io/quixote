@@ -55,6 +55,7 @@ def valid_programs(random, count: int) -> tuple[list[Input], list[str]]:
                 asked += [f"count({many} where {many}.size > size)", f"sum({many}.id * size)"]
             if " through " in lines[-1] or " before " in lines[-1]:  # The last value holds until an end.
                 over_time = [f"time_mean({many}.size)", f"time_mean({many}.id where {many}.flag)", f"time_mean({many}.size if {many}.flag else missing)"]
+                over_time += [f"time_mean({many}.id * count({many}))", f"time_mean({many}.id - max({many}.id where {many}.flag))"]
                 asked += over_time if groups else [*over_time, f"time_mean({many}.id * size)", f"time_mean({many}.size where {many}.id > size)"]
                 asked += [f"time_mean({many}.id if {many}.note > 1 else 0)"] * 3 * noted
             asked += [f"sum({many}.id if {many}.note > 1 else 0)"] * noted
