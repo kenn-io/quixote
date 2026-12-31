@@ -2368,8 +2368,9 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
       if ((chunk || !layout_.counts_of_number) && !std::exchange(part.sized, true)) {
         const size_t here = targets_[p].state->size(), groups = here + NewGroups(queued);
         const size_t tables = std::min(workers_.size(), num_partitions_);
-        // That table takes up to twice as much memory as the other one.
-        if (layout_.counts_of_number && here <= queued && NumberCounts::Bytes(groups) <= FreeBytes() / (2 * tables)) {
+        // That table takes up to twice as much memory as the other one. If more numbers come than the sample shows, it grows,
+        // at most until each row has a place. Meanwhile the last one is still there, which is half as large.
+        if (layout_.counts_of_number && here <= queued && NumberCounts::Bytes(here + queued) <= FreeBytes() / tables / 3 * 2) {
           part.numbers.emplace(table_resource_, groups);
         } else {
           targets_[p].state->Reserve(groups);

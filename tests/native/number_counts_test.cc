@@ -66,18 +66,19 @@ void TheTableIsARing() {
 // NULL must not belong to the first partition, which is the sample.
 constexpr size_t kPartitions = 16, kBatchRows = 2048, kBatches = 16;
 
-// Counts the rows of each key as a query does, and compares that with a plain count. Two contexts have rows, and the first
+// Counts the rows of each key as a query does, and compares that with a plain count. All contexts have rows, and the first
 // one has groups of its own from before. Returns how many groups the partitions made, without the first one: that is the
 // sample, which groups its rows at once. After the input so much memory is `free`.
 size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<GroupTopK> limit, const std::vector<Cell>& keys,
-              std::optional<size_t> free = {}) {
+              std::optional<size_t> free = {}, size_t contexts = 2) {
   const Schema schema{{{"k", type, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, values);
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
-  RadixGroupState radix(&resource, &resource, budget, plan, 2, kPartitions, 64, 64 << 10);
-  CHECK(radix.layout().counts_of_number);
+  RadixGroupState radix(&resource, &resource, budget, plan, contexts, kPartitions, 64, 64 << 10);
+  // UBIGINT has the same rows and no table of counts.
+  CHECK(radix.layout().counts_of_number == (type != Type::UInt64));
   radix.Defer(keys.size());
   std::map<Cell, uint64_t> expected;
   for (const auto& key : keys) ++expected[key];
@@ -89,11 +90,11 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
       AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, *own.state);
       CHECK(radix.FlushLocalGroupState(0, own));
     } else {
-      CHECK(radix.ScatterBatch(first / kBatchRows % 2, scratch, Columns(input), 0, input.num_rows(), {}, 4 * kBatchRows).empty());
+      CHECK(radix.ScatterBatch(first / kBatchRows % contexts, scratch, Columns(input), 0, input.num_rows(), {}, 4 * kBatchRows).empty());
     }
   }
   CHECK(radix.Deferring());
-  for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+  for (size_t worker = 0; worker < contexts; ++worker) radix.FinishWorkerFlush(worker);
   std::pmr::vector<std::byte> held(&resource);
   if (free) held.reserve(budget->state()->Room() - *free);
   // The best groups first. Without a limit all are as good.
@@ -112,6 +113,7 @@ size_t Counts(const Type& type, const std::vector<Expr>& values, std::optional<G
     auto& state = *radix.targets()[p].state;
     if (p) made += state.size();
     while (limit && !state.KeepTopK(*limit)) {}
+    if (limit) state.ShrinkToFit();
     for (size_t id = 0; id < state.size(); ++id) {
       const Cell key = state.Valid(id)[0] ? Cell(state.Key(id)[0]) : Cell();
       for (size_t a = 0; a < values.size(); ++a) CHECK(state.accumulators()[id * values.size() + a].count == expected.at(key));
@@ -192,7 +194,7 @@ void LittleMemoryIsEnough() {
   try {
     for (size_t free = 800 << 10; free; free -= 50 << 10) without = std::max(without, Counts(Type::Int64, {CountRows()}, most, keys, free));
   } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
-  CHECK(without > 2500);
+  CHECK(without > 1000);
 }
 
 // More numbers have hundreds of rows than the query keeps. The table does not tell such counts apart when it looks for the
@@ -205,16 +207,30 @@ void ManyNumbersAreFrequent() {
   Counts(Type::Int64, {CountRows()}, GroupTopK{.column = 1, .rows = 2, .descending = true, .nulls_first = false}, keys);
 }
 
-// Partitions differ. The sampled one repeats its numbers here, so that the tables of the others begin too small.
+// Partitions differ. After the first quarter of the rows, those of the sampled one all have the same number here, and all others
+// go on with new ones. So the tables of the others begin far too small.
 void ATableCanBeginTooSmall() {
   std::vector<Cell> keys;
   int64_t last = 0;
   for (int64_t number = 1; keys.size() < kBatches * kBatchRows; ++number) {
     const bool sampled = MixRadixHash64(RadixStepHash(0, RadixNumericLaneHash(number, true))) >> 60 == 0;
-    if (sampled) last = number;
-    keys.push_back(sampled || number % 16 || !last ? number : last);
+    if (sampled && keys.size() < kBatches * kBatchRows / 4) last = number;
+    keys.push_back(sampled ? last : number);
   }
   Counts(Type::Int64, {CountRows()}, {}, keys);
+  // The table grows then, for which it needs a second one. The query must not need more memory for that than with the other
+  // lookup, which grows too.
+  const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
+  for (const size_t contexts : {1, 2}) {
+    const auto least = [&](const Type& type) {
+      size_t free = 1 << 20;
+      try {
+        for (; free > 1000; free = free / 5 * 4) Counts(type, {CountRows()}, most, keys, free, contexts);
+      } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+      return free;
+    };
+    CHECK(least(Type::Int64) <= least(Type::UInt64));
+  }
 }
 }  // namespace
 
