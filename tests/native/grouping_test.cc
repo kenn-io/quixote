@@ -3091,6 +3091,46 @@ void RowsDoNotWaitForALateSample() {
   }
 }
 
+// Rows with few groups do not wait: the groups take less memory. But only the beginning of an input of known length
+// decides that. If the rows start to repeat groups later, those that waited have taken the memory already, and only one
+// pass over all of them repays it. The minimum keeps rows with the same key apart until they are grouped.
+void TheBeginningDecidesWhetherRowsWait() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, batches = 64, rows = batches * batch_rows;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  // The share of all rows that wait at the end of input, if the keys repeat after so many.
+  const auto waiting = [&](size_t keys, std::optional<uint64_t> input_rows) {
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 64 << 10);
+    radix.Defer(input_rows);
+    for (size_t first = 0; first < rows; first += batch_rows) {
+      std::vector<Cell> batch;
+      for (size_t i = first; i < first + batch_rows; ++i) batch.push_back(int64_t(i % keys * 7919));
+      const auto input = FixtureBatch(schema, {batch, batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, batch_rows, {}, 4 * batch_rows).empty());
+    }
+    const auto queued = radix.queued_bytes();
+    radix.FinishWorkerFlush(0);
+    size_t groups = 0, counted = 0;
+    for (size_t p = 0; p < partitions; ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      const auto& group = *radix.targets()[p].state;
+      groups += group.size();
+      for (size_t id = 0; id < group.size(); ++id) counted += group.accumulators()[id * 2 + 1].count;
+    }
+    CHECK(groups == keys && counted == rows);
+    return double(queued) / double(rows * radix.layout().row_stride);
+  };
+  CHECK(waiting(rows, rows) > 0.8);
+  CHECK(waiting(rows / 4, rows) > 0.8);   // The first quarter has a new key in each row.
+  CHECK(waiting(rows / 16, rows) < 0.2);  // It has each key four times.
+  // Nobody knows how far the input goes on, so its rows wait only as long as they need no more than their groups.
+  CHECK(waiting(rows / 4, {}) < 0.2);
+}
+
 // A pass over few rows finds little of a large table in the cache. So the rows of a partition wait until there are
 // enough for one: 768 KiB with their text, or fewer if the free memory could not take a group for each.
 void PartitionsCollectRowsForAPass() {
@@ -5322,6 +5362,7 @@ int main(int argc, char** argv) {
       RUN(RowsWaitForTheEndOfTheInput());
       RUN(PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext());
       RUN(RowsDoNotWaitForALateSample());
+      RUN(TheBeginningDecidesWhetherRowsWait());
       RUN(RowsOfNewGroupsWaitInAnyOrder());
       RUN(GrowthBytesCoverTheNextBatch());
       RUN(RepeatedKeysShareAStagedRow());

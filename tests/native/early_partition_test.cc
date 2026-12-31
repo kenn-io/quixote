@@ -403,6 +403,23 @@ void RowsOfManyReadersDoNotWait() {
   CHECK(LeftForTheEnd(64, 16, 32, 0).first > 32 * LastReaders::kSliceRows / 2);
   CHECK(LeftForTheEnd(68, 17, 34, 0).first < 34 * LastReaders::kSliceRows / 8);
 }
+
+// A context joins neighbors with the same key before their row reaches a partition. So with two rows for each group, one
+// after the other, each row that arrives there starts a group, and all of them wait until the input ends.
+void RowsWaitIfFewOfThemShareAGroup() {
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 256;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;
+  hooks.rows_at_end = 0;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}), 384 << 20);
+  session.Execute("CREATE TABLE t AS SELECT range // 2 * 7919 % 1000003 * 1000003 AS k FROM range(200000)");
+  const auto top = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 5").Collect({.max_contexts = 2});
+  CHECK(top.num_rows() == 5 && *Values(top, 1)[0] == 2);
+  CHECK(hooks.rows_at_end > 50'000);
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
 }  // namespace
 
 int main() try {
@@ -419,6 +436,7 @@ int main() try {
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();
+  RowsWaitIfFewOfThemShareAGroup();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;
