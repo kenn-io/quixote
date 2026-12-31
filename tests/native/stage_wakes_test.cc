@@ -380,15 +380,18 @@ void NobodyWakesForASingleRow() {
     return FixtureBatch(kPairs, columns);
   };
   struct News { const char* what; std::vector<size_t> batches; bool little_memory, others; };
-  for (const bool groups : {true, false})
+  const auto input = BindInput(kPairs);
+  const auto sums = BindSelect(input, {Col("a"), Col("b").Add(Lit(int64_t{1}))});
+  // Whoever takes the row carries it on to the next stage, here a sort.
+  for (const auto& [kind, bound] : {std::pair{"grouped", BindGroupBy(input, {Col("a")}, {Col("b").Sum()})}, std::pair{"computed", sums},
+                                    std::pair{"sorted", BindSort(sums, {{"a", true}})}})
     for (const auto& news : {News{"one row", {1}, false, false}, News{"many rows", {200000}, false, true}, News{"two batches", {1, 1}, false, true},
                              News{"one row and little memory", {1}, true, true}}) {
       Fixture f(kContexts, {}, kLimit);
       const auto channel = std::make_shared<OutputState>();
       channel->internal_sink = true;
       channel->max_buffered = 4;
-      const auto plan = std::make_shared<BoundPlan>(groups ? BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()})
-                                                           : BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))}));
+      const auto plan = std::make_shared<BoundPlan>(bound);
       const auto output = std::make_shared<OutputState>();
       auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
       bool alone = false;
@@ -403,6 +406,7 @@ void NobodyWakesForASingleRow() {
           ++came;
         }
         const auto result = invoke(state, index);
+        if (output->table) state.Wake();  // With the table the query is over. A caller would end it here.
         return output->table ? InvokeResult::Finished : result;
       }, {}, [output] { output->Fail(); }, kContexts);
       BudgetResource memory(query->budget());
@@ -419,7 +423,7 @@ void NobodyWakesForASingleRow() {
       alone = true;
       query->Wake();
       f.order->RunAll();
-      if ((came > 0) != news.others) throw std::runtime_error(std::string(news.what) + (groups ? ", grouped" : "") + ": others came " + std::to_string(came) + " times");
+      if ((came > 0) != news.others) throw std::runtime_error(std::string(news.what) + ", " + kind + ": others came " + std::to_string(came) + " times");
       if (held) memory.deallocate(held, kLimit / 16 * 15);
       channel->finished = true;
       query->Wake();

@@ -2056,7 +2056,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         const auto bytes = ahead_ && result ? FollowConsumer(slice_ordinal, *result) : 0;
         ordered_.Publish(slot, std::move(result), bytes);
-        if (scan_ && !plan_->row_limit && TakeWaiting(DrainOrdered())) wake_all = true;
+        // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
+        // work, all others would be woken for them.
+        if ((input_->channel || (scan_ && !plan_->row_limit)) && TakeWaiting(DrainOrdered())) wake_all = true;
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
