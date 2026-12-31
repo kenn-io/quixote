@@ -519,7 +519,7 @@ BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, u
 BudgetState::~BudgetState() { if (registered && !ledger->IsForkedChild()) ledger->Unregister(this); }
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-    std::optional<uint64_t> reservation, QueryProfiler* profiler, uint64_t most) {
+    std::optional<uint64_t> reservation, QueryProfiler* profiler, uint64_t most, bool if_it_fits) {
   const auto grant = reservation.value_or(limit);
   if (!ledger || limit == 0 || grant == 0 || grant > limit) {
     throw EngineError(ErrorCode::Invalid, "query budget and ledger must be valid");
@@ -530,6 +530,10 @@ QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
   } else state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant, most);
   std::lock_guard lock(state_->ledger->mutex);
   auto& counters = state_->ledger->counters;
+  if (if_it_fits && Add(state_->ledger->held.load(std::memory_order_relaxed), Add(counters.active_reserved_bytes, grant)) > state_->ledger->memory_limit) {
+    state_->active = false;
+    return;
+  }
   counters.active_reserved_bytes = Add(counters.active_reserved_bytes, grant);
   counters.peak_reserved_bytes = std::max(counters.peak_reserved_bytes, counters.active_reserved_bytes);
 }

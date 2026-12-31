@@ -1664,10 +1664,7 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   tbl.InsertBatch(kbuf, vbuf, hbuf);
 }
 
-uint64_t DistinctState::FreeBytes() const {
-  const auto& memory = *budget_->state();
-  return memory.limit - std::min<uint64_t>(memory.limit, memory.Used());
-}
+uint64_t DistinctState::FreeBytes() const { return budget_->state()->Room(); }
 
 std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, size_t rows) {
   auto& op = operands_[d];

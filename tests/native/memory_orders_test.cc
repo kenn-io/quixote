@@ -209,6 +209,12 @@ struct World {
     block.memory->Export();
     block.held = true;
   }
+  // As in the runtime: a look first, and then the grant.
+  void Begin(uint64_t grant) {
+    const auto [held, reserved] = ledger->commitments();
+    if (held + reserved + grant > ledger->memory_limit) return;
+    third = std::make_unique<QueryBudget>(ledger, grant, std::nullopt, nullptr, 0, true);
+  }
   void Shrink(int q, uint64_t left) { budgets[q]->RestrictRemaining(left); }
   // The queries are read one after the other. So for each this is at least what it used all the time meanwhile, but not for
   // both together: one can claim after it was read, and the other can free before.
@@ -265,10 +271,12 @@ struct World {
       CHECK(in_use == used[q] && told >= in_use && told <= 2 * in_use + 5 * std::max<uint64_t>(in_use / 8, 64 << 10));
       announced += told;
     }
+    if (third && third->state()->active.load()) reserved += third->state()->reservation.load();
     CHECK(ledger->working_announced.load() == announced && ledger->counters.active_reserved_bytes == reserved);
     const auto stats = ledger->stats();
     // A quarter is left for the next query, however much these two have asked for.
-    if (states[0]->most) CHECK(stats.peak_reserved_bytes <= ledger->memory_limit / 4 * 3 && states[0]->limit <= states[0]->most && states[1]->limit <= states[1]->most);
+    CHECK(stats.peak_reserved_bytes <= ledger->memory_limit);
+    if (states[0]->most) CHECK((third || stats.peak_reserved_bytes <= ledger->memory_limit / 4 * 3) && states[0]->limit <= states[0]->most && states[1]->limit <= states[1]->most);
     CHECK(stats.working_live_bytes == used[0] + used[1]);
     CHECK(stats.peak_working_bytes >= peak && stats.peak_working_bytes <= states[0]->limit + states[1]->limit);
     CHECK(stats.held_bytes == held);
@@ -276,7 +284,7 @@ struct World {
   }
 
   std::shared_ptr<MemoryLedger> ledger;
-  std::unique_ptr<QueryBudget> budgets[2];
+  std::unique_ptr<QueryBudget> budgets[2], third;
   BudgetState* states[2];
   uint64_t used[2] = {}, peak = 0;  // What claims have got, once they have returned.
   uint64_t held = 0;                // By the application, which has no limit.
@@ -449,6 +457,8 @@ int main(int argc, char** argv) {
          auto one_step = maybe(grows, 1);
          one_step.grants[1] = 112 * M;
          AllOrders(name, one_step, taken({}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Need(1, 120 * M); }}); }},
+      {"claim that needs more, a query begins", [&](auto name) {
+         AllOrders(name, maybe(grows, 1), taken({}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Begin(128 * M); }}); }},
       {"claim that needs more, shrink", [&](auto name) {
          AllOrders(name, maybe(grows, 1), taken({{0, 9 * M}}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
       {"claim that needs more, close", [&](auto name) {

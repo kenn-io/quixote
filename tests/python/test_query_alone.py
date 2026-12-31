@@ -40,7 +40,12 @@ def test_a_query_that_writes_a_file_gets_more_too(tmp_path):
         assert session.sql(GROUPS).sink_parquet(str(tmp_path / "out.parquet"), profile=True).memory_limit > 40 * MIB
 
 
-def test_the_limit_of_the_environment_is_exact(monkeypatch):
-    monkeypatch.setenv("QUIXOTE_QUERY_MEMORY_LIMIT", str(64 * MIB))
-    with qe.Session() as session:
-        assert session.sql("SELECT 1").collect(profile=True).profile.memory_limit == 64 * MIB
+def test_the_limit_of_the_environment_is_exact(monkeypatch, tmp_path):
+    with qe.Runtime(cpu_threads=4, memory_limit=160 * MIB, spill_directory=str(tmp_path)) as runtime:
+        monkeypatch.setattr(qe, "default_runtime", lambda: runtime)
+        with qe.Session() as usual:
+            assert ran(usual, tmp_path)[0] > 40 * MIB
+        monkeypatch.setenv("QUIXOTE_QUERY_MEMORY_LIMIT", str(40 * MIB))
+        with qe.Session() as exact:
+            limit, written = ran(exact, tmp_path)
+            assert limit == 40 * MIB and written > 0

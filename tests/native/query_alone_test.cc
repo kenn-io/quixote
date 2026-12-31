@@ -160,10 +160,17 @@ void WhoGetsNoMore() {
   RuntimeAccess::LetQueriesGrow(session);
   session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(rows.usual.Sql("SELECT v, u FROM t").Collect())));
   CHECK(reserved(rows, session, kGroups) == quarter);
-  // Results that the application keeps take a third of the memory, so there is less for a query that grows.
-  std::optional<Table> kept = rows.set.Sql("SELECT v, u FROM t").Collect();
+  // Results that the application keeps take 24.4 of the 64 MiB. A quarter stays free for the next query, so there is room for a
+  // single step of 4 MiB.
+  std::string columns = "v + 1 AS c0";
+  for (int i = 1; i < 16; ++i) columns += ", v + " + std::to_string(i + 1) + " AS c" + std::to_string(i);
+  std::optional<Table> kept = rows.set.Sql("SELECT " + columns + " FROM t").Collect({.memory_limit = 48 * kMiB});
   const auto held = rows.runtime->stats().held_bytes;
-  CHECK(held > 0 && rows.usual.Sql(kGroups).Collect({.profile = true}).profile()->peak_reserved_bytes <= limit - limit / 4 - held);
+  CHECK(held > 24 * kMiB && held < 28 * kMiB);
+  const auto with_results = [&] { return rows.usual.Sql(kGroups).Collect({.profile = true}).profile()->peak_reserved_bytes; };
+  CHECK(with_results() == quarter + limit / 16);
+  kept.reset();
+  CHECK(with_results() > quarter + limit / 16);
 }
 
 RowSums Sums(const Table& table) {

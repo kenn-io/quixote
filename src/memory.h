@@ -234,8 +234,10 @@ struct BudgetState {
 
 class QueryBudget {
  public:
+  // With `if_it_fits`, it is closed from the start if this grant and what others have are more than the runtime has. A query
+  // that runs can get more at any moment, so a look before does not say that.
   QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-              std::optional<uint64_t> reservation = {}, QueryProfiler* profiler = nullptr, uint64_t most = 0);
+              std::optional<uint64_t> reservation = {}, QueryProfiler* profiler = nullptr, uint64_t most = 0, bool if_it_fits = false);
   ~QueryBudget();
   QueryBudget(const QueryBudget&) = delete;
   QueryBudget& operator=(const QueryBudget&) = delete;

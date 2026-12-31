@@ -348,7 +348,8 @@ struct RuntimeState : MemoryObserver {
       return {};
     const auto [held, reserved] = ledger->commitments();
     if (held >= options.memory_limit || reserved >= options.memory_limit - held || bytes > options.memory_limit - held - reserved) return {};
-    return std::make_shared<QueryBudget>(ledger, bytes);
+    auto budget = std::make_shared<QueryBudget>(ledger, bytes, std::nullopt, nullptr, 0, true);
+    return budget->state()->active ? budget : nullptr;
   }
 
   void AdmitLocked() noexcept {
@@ -367,14 +368,20 @@ struct RuntimeState : MemoryObserver {
               std::to_string(options.memory_limit) + "; release results and retry");
         }
         const auto free = reserved >= held_free ? 0 : held_free - reserved;
+        const auto waits = [&] { if (!std::exchange(query->waits_, true)) ledger->waiting.fetch_add(1, std::memory_order_relaxed); };
         if (query->reservation_ > free) {
-          if (!std::exchange(query->waits_, true)) ledger->waiting.fetch_add(1, std::memory_order_relaxed);
+          waits();
           continue;
         }
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
-        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_);
+        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_, true);
+        if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
+          query->budget_.reset();
+          waits();
+          continue;
+        }
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());

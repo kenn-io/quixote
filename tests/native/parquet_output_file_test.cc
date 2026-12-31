@@ -20,6 +20,7 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
 #include "quixote/parquet.h"
@@ -598,6 +599,10 @@ void FromAThreadOfTheRuntime() {
 // Code of the application can wait for another query. So a query that writes to a file of the application gets no more memory than
 // its quarter, and one that writes to a path does.
 void AnOwnFileGivesNoMoreMemory(const std::filesystem::path& dir) {
+  struct Machine {  // It has enough memory.
+    Machine() { detail::AvailableMemoryForTests() = []() noexcept { return std::optional(uint64_t{1} << 40); }; }
+    ~Machine() { detail::AvailableMemoryForTests() = nullptr; }
+  } const machine;
   for (const bool own : {false, true}) {
     const auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::absolute(dir) / "disk"});
     Session session(runtime, 16 << 20);
