@@ -6,13 +6,18 @@
 #include "shared_subplan.h"
 
 namespace quixote::detail {
+// What a stage of a plan does. The rows of SingleRow, Sort and Limit have the columns of their input, in its order. Window and
+// Call add columns behind them.
+enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
+StageKind Classify(const BoundPlan& stage);
 // Prune unused columns top-down across joins, set operations, unary stages,
 // and shared producers, preserving root output schemas. What nobody reads is
 // not computed, so it cannot fail. Only scalar subqueries are still checked.
 // Also gives each table of a host its narrowed source for this execution.
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers);
-// For each part of the plan that reads a scan, by the plan of its stages: which columns of the first stage anybody needs.
-std::unordered_map<const BoundPlan*, std::vector<uint8_t>> NeededAboveScans(const JoinChild& root, const std::vector<SharedProducer>& producers);
+// For each stage of a plan, which of its columns anybody needs.
+using NeededColumns = std::unordered_map<const BoundPlan*, std::vector<uint8_t>>;
+NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers);
 // The columns that a first stage reads of its input, and the stage for an input that has only those.
 struct NarrowedStage {
   std::vector<size_t> columns;

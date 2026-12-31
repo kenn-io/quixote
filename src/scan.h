@@ -209,7 +209,7 @@ inline std::vector<size_t> PlacesOfOthers(const UnreadColumns* unread, size_t co
 struct FieldPath {
   size_t column;
   std::vector<size_t> path;
-  bool operator==(const FieldPath&) const = default;
+  auto operator<=>(const FieldPath&) const = default;
 };
 
 class ScanPlan {

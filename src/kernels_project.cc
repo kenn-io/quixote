@@ -380,6 +380,30 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& fie
   return output.Finish();
 }
 
+namespace {
+// The column in which a field of a struct is stored, if it can stand for the field in these rows: no struct is NULL there,
+// or the fields have no NULLs of their own and those of the structs can take their place.
+std::optional<Column> StoredField(const BoundExpr& expr, std::span<const Column> input, uint64_t begin, uint64_t count) {
+  if (expr.op == Op::Column) return input[expr.column];
+  if (expr.op != Op::StructField) return {};
+  const auto structs = StoredField(*expr.left, input, begin, count);
+  if (!structs || !structs->children) return {};
+  auto field = structs->children->columns[expr.column];
+  const auto* valid = structs->validity.size() ? reinterpret_cast<const uint8_t*>(structs->validity.data()) : nullptr;
+  bool all = true;
+  for (uint64_t row = 0; valid && all && row < count; row += 64) {
+    const auto rows = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
+    all = !(~ValidityMask(valid, structs->offset + begin + row, rows) << (64 - rows));
+  }
+  if (!all) {
+    if (field.validity.size() || field.offset) return {};
+    field.validity = structs->validity;
+  }
+  field.offset += structs->offset;
+  return field;
+}
+}  // namespace
+
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
@@ -389,8 +413,18 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
+  std::pmr::vector<uint8_t> passed(plan.values.size() + row_positions.has_value(), resource);
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    passed[c] = expr.op == Op::Column;
+    if (expr.op == Op::StructField) {
+      if (auto column = StoredField(expr, input, begin, count)) {
+        column->offset += begin;
+        passed[c] = true;
+        columns.push_back(filtered ? GatherColumn(budget, plan.schema.fields[c], *column, *selection, true) : std::move(*column));
+        continue;
+      }
+    }
     if (IsQuantile(expr.op) && expr.left->op == Op::Column && c + 1 < plan.values.size()) {
       const auto values = ColumnVector(expr.left->type, input[expr.left->column], begin);
       if (const auto n = ProjectQuantiles(budget, plan, c, values, count, selection, columns, scratch.query)) {
@@ -459,8 +493,6 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   }
   if (row_positions) columns.push_back(std::move(*row_positions));
   if (checked && !filtered) {
-    std::pmr::vector<uint8_t> passed(columns.size(), resource);
-    for (size_t c = 0; c < plan.values.size(); ++c) passed[c] = plan.values[c]->op == Op::Column;
     return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage);
   }
   return preserve_storage ? MakeSinkBatch(budget, plan.schema, rows, columns) :

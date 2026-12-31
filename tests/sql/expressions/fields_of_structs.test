@@ -153,6 +153,86 @@ WITH large AS (SELECT * FROM visits WHERE shop.size > 10) SELECT a.id, b.id AS o
 id int64  other int64
 1         7
 
+# A field of a struct that a join adds as NULL, or that one branch of a UNION ALL does not have.
+query
+SELECT a.id, b.shop.size AS size, b.shop.at.x AS x, b.shop IS NULL AS missing FROM visits a LEFT JOIN visits b ON a.id = b.id + 3 ORDER BY a.id
+----
+id int64  size int64  x decimal128(2, 1)  missing boolean
+1         NULL        NULL                true
+2         NULL        NULL                true
+3         NULL        NULL                true
+4         40          1.5                 false
+5         42          NULL                false
+6         NULL        NULL                false
+7         NULL        NULL                true
+
+query
+SELECT a.shop.size AS a, b.shop.size AS b FROM (SELECT * FROM visits WHERE id < 3) a FULL JOIN (SELECT * FROM visits WHERE id > 1) b ON a.id = b.id AND a.shop.size = b.shop.size ORDER BY b.id NULLS FIRST
+----
+a int64  b int64
+40       NULL
+42       42
+NULL     NULL
+NULL     NULL
+NULL     42
+NULL     7
+NULL     40
+
+query
+SELECT id, shop.note AS note, shop.at.tags AS tags FROM (SELECT * FROM visits WHERE id > 5 UNION ALL SELECT 8, NULL UNION ALL SELECT id + 10, shop FROM visits WHERE id < 2) u ORDER BY id
+----
+id int64  note utf8  tags list<item: utf8>
+6         ""         [NULL, "c"]
+7         corner     ["a", "b"]
+8         NULL       NULL
+11        corner     ["a", "b"]
+
+# Steps that make or compare whole structs.
+query
+SELECT shop.size AS size, shop.at.x AS x FROM (SELECT DISTINCT shop FROM visits) d ORDER BY size NULLS LAST, x NULLS LAST
+----
+size int64  x decimal128(2, 1)
+7           0.5
+40          1.5
+42          -2.5
+42          NULL
+NULL        NULL
+NULL        NULL
+
+query
+SELECT v.pair.a.size AS size, v.pair.b AS b FROM (SELECT {'a': shop, 'b': id} AS pair FROM visits ORDER BY id LIMIT 2) v ORDER BY b
+----
+size int64  b int64
+40          1
+42          2
+
+query
+SELECT m.last.note AS note, m.last.at.x AS x FROM (SELECT arg_max(shop, id) AS last FROM visits) m
+----
+note utf8  x decimal128(2, 1)
+corner     1.5
+
+# Two readers of one part, each with other fields, and a sort by one that is not in the answer.
+query
+WITH v AS (SELECT *, row_number() OVER (ORDER BY id DESC) AS n FROM visits) SELECT a.id, a.shop.size AS size, b.shop.note AS note, b.n FROM v a JOIN v b ON a.id = b.id + 1 ORDER BY b.shop.at.x NULLS LAST, a.id
+----
+id int64  size int64  note utf8  n int64
+6         7           corner     3
+7         40          ""         2
+2         42          corner     7
+3         NULL        NULL       6
+4         NULL        closed     5
+5         42          NULL       4
+
+query
+SELECT v.id, v.shop.size AS size, u.e FROM (SELECT * FROM visits ORDER BY id LIMIT 2) v, unnest([v.shop.size, v.id]) AS u(e) ORDER BY v.id, u.e
+----
+id int64  size int64  e int64
+1         40          1
+1         40          40
+2         42          2
+2         42          42
+
 # The same field in several places, one of which can fail for other rows.
 query
 SELECT CASE WHEN shop.size <> 7 THEN 100 // (shop.size - 7) END AS q, coalesce(shop.size, -1) AS size FROM visits ORDER BY id

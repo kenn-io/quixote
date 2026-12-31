@@ -34,20 +34,6 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
-
-StageKind Classify(const BoundPlan& stage) {
-  if (stage.single_row) return StageKind::SingleRow;
-  if (stage.window) return StageKind::Window;
-  if (stage.call) return StageKind::Call;
-  if (stage.unnest) return StageKind::Unnest;
-  if (stage.host_groups) return StageKind::HostGroups;
-  if (!stage.order.empty()) return StageKind::Sort;
-  if (stage.row_limit) return StageKind::Limit;
-  if (stage.aggregate) return StageKind::Aggregate;
-  return StageKind::Project;
-}
-
 bool IsPositionalPassThrough(StageKind kind) {
   return kind == StageKind::SingleRow ||
          kind == StageKind::Sort || kind == StageKind::Limit;
@@ -329,7 +315,7 @@ struct Analysis {
   Demand demand;
   std::unordered_map<Needed, Found, NeededHash> found;
   std::vector<const Input*> tables;  // read by the parts that are being analyzed
-  std::unordered_map<const BoundPlan*, ColMask> above_scans;  // See NeededAboveScans.
+  NeededColumns* needed = nullptr;  // See NeededOf.
   size_t unions = 0;  // Below none, nothing is asked again, and nothing is kept.
 };
 
@@ -379,6 +365,9 @@ ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analy
   const auto stages = FlattenStages(*child.plan);
   auto [stage_kept, cur, idle_sorts] = RequireForStages(stages, child.input->schema.fields.size(), out_needed);
 
+  if (analysis.needed)
+    for (size_t i = 0; i < stages.size(); ++i) UnionMask((*analysis.needed)[stages[i]], stage_kept[i]);
+
   ColMask input_kept;
   if (child.input->shared) {
     UnionMask(demand.shared[child.input->shared.get()], cur);
@@ -414,7 +403,6 @@ ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analy
       table.filters.insert(stages.front());
       analysis.tables.push_back(child.input.get());
     }
-    if (child.input->scan) UnionMask(analysis.above_scans[child.plan.get()], stage_kept.front());
     input_kept = ColMask(child.input->schema.fields.size(), 1);
   }
 
@@ -795,6 +783,18 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
 }
 }  // namespace
 
+StageKind Classify(const BoundPlan& stage) {
+  if (stage.single_row) return StageKind::SingleRow;
+  if (stage.window) return StageKind::Window;
+  if (stage.call) return StageKind::Call;
+  if (stage.unnest) return StageKind::Unnest;
+  if (stage.host_groups) return StageKind::HostGroups;
+  if (!stage.order.empty()) return StageKind::Sort;
+  if (stage.row_limit) return StageKind::Limit;
+  if (stage.aggregate) return StageKind::Aggregate;
+  return StageKind::Project;
+}
+
 bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
   if (column == key) return true;
   if (Classify(plan) != StageKind::Project) return false;
@@ -803,11 +803,13 @@ bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
   return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
 }
 
-std::unordered_map<const BoundPlan*, ColMask> NeededAboveScans(const JoinChild& root, const std::vector<SharedProducer>& producers) {
+NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers) {
+  NeededColumns needed;
   Analysis analysis;
+  analysis.needed = &needed;
   (void)AnalyzeChild(root, ColMask(root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(producers, analysis);
-  return std::move(analysis.above_scans);
+  return needed;
 }
 
 NarrowedStage Narrow(const BoundPlan& stage, size_t input_columns) {

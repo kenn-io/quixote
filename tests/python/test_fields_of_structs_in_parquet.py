@@ -18,7 +18,7 @@ def shop(i):
     if i % 11 == 0:
         return None
     at = None if i % 7 == 0 else {"x": i / 4, "tags": [f"tag {i}", None][: i % 3]}
-    return {"size": None if i % 5 == 0 else i // 100, "note": f"{i * 2654435761 % 2**32:x} nobody asks for this", "at": at}
+    return {"size": None if i % 5 == 0 else i // 100, "note": f"{i * 2654435761 % 2**32:x} nobody asks for this" * 4, "at": at}
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +64,64 @@ def test_only_the_field_is_read(session, path):
     rows, read, _ = ask(session, f"SELECT shop.at.tags AS tags FROM '{path}' ORDER BY id")
     assert [r["tags"] for r in rows] == [(s and s["at"] or {}).get("tags") for s in map(shop, range(ROWS))]
     assert read < stored(path, "shop.at.tags", "id") * 1.2
+
+
+STEPS = {
+    "a join": "SELECT sum(v.shop.size) AS s FROM '{0}' v JOIN (SELECT id FROM '{0}') r ON v.id = r.id",
+    "the condition of a join": "SELECT count(*) AS s FROM '{0}' v JOIN (SELECT id FROM '{0}') r ON v.id = r.id AND v.shop.size + r.id > 5000",
+    "an outer join": "SELECT sum(v.shop.size) AS s FROM (SELECT id FROM '{0}') r LEFT JOIN '{0}' v ON v.id = r.id",
+    "the key of a join": "SELECT count(*) AS s FROM (SELECT * FROM '{0}' ORDER BY id LIMIT 9000) v JOIN (SELECT 42 AS k) r ON v.shop.size = r.k",
+    "a semi join": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' v WHERE EXISTS (SELECT 1 FROM '{0}' r WHERE r.id = v.id + 1)) w",
+    "a window": "SELECT sum(shop.size) AS s FROM (SELECT *, row_number() OVER (PARTITION BY id % 7 ORDER BY id) AS n FROM '{0}') w WHERE n < 900",
+    "a sort and a limit": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' ORDER BY id DESC LIMIT 5000) v",
+    "a UNION ALL": "SELECT sum(shop.size) AS s FROM (SELECT * FROM '{0}' UNION ALL SELECT * FROM '{0}' UNION ALL SELECT NULL, NULL) v",
+    "an unnest": "SELECT sum(v.shop.size) AS s FROM '{0}' v, unnest([1, 2]) AS u(e)",
+    "a shared part": "WITH v AS (SELECT * FROM '{0}' ORDER BY id LIMIT 9000) SELECT sum(a.shop.size) AS s FROM v a JOIN v b ON a.id = b.id WHERE b.shop.at.x > 9",
+    "several of them": "SELECT max(w.shop.at.x) AS s FROM (SELECT v.*, row_number() OVER (ORDER BY v.id) AS n FROM '{0}' v JOIN '{0}' r ON v.id = r.id) w",
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_fields_are_taken_out_below_other_steps(session, path, shops, step):
+    rows, read, _ = ask(session, STEPS[step].format(path))
+    session.register("t", shops)
+    in_memory = [r for r in pa.table(session.sql(STEPS[step].replace("'{0}'", "t")).collect()).to_pylist()]
+    assert rows == in_memory and rows[0]["s"]
+    # At most twice the columns that the query names, and none of the texts and lists.
+    assert read < 2.2 * stored(path, "id", "shop.size", "shop.at.x") < stored(path, "shop") / 2
+
+
+def test_a_view_over_files_with_whole_structs(session, path, shops, tmp_path):
+    later = tmp_path / "later.parquet"
+    pq.write_table(shops, later, row_group_size=GROUP)
+    session.execute(f"CREATE VIEW visits AS SELECT * FROM '{path}' UNION ALL SELECT * FROM '{later}'")
+    expected = [r for r in shops.slice(4200, 100).to_pylist() if r["shop"] and r["shop"]["size"] == 42 for _ in range(2)]
+    for columns, of in [("*", lambda r: r), ("shop", lambda r: {"shop": r["shop"]}), ("id, shop.note AS note", lambda r: {"id": r["id"], "note": r["shop"]["note"]})]:
+        rows, read, pruned = ask(session, f"SELECT {columns} FROM visits WHERE shop.size = 42 ORDER BY id")
+        assert rows == [of(r) for r in expected] and pruned == 2 * 9, columns
+        assert read < stored(path, "shop") / 2
+    # A field that nobody tests is taken out of the struct, which is read once.
+    read = ask(session, "SELECT shop, shop.note AS note FROM visits")[1]
+    assert read < 2.2 * stored(path, "shop")
+
+
+def test_a_view_over_many_files_stays_one_step(session, path):
+    # With a step for each branch above the one before, 200 branches took seconds.
+    union = " UNION ALL ".join([f"SELECT * FROM '{path}'"] * 20)
+    steps = {column: session.sql(f"SELECT sum({column}) AS s FROM ({union}) v").collect(profile=True).profile.operators for column in ("id", "shop.size")}
+    assert [op["name"] for op in steps["shop.size"]] == [op["name"] for op in steps["id"]]
+    rows, _, pruned = ask(session, f"SELECT count(*) AS n FROM ({union}) v WHERE shop.size = 42")
+    assert rows == [{"n": 20 * sum(1 for i in range(4200, 4300) if i % 11 and i % 5)}] and pruned == 20 * 9
+
+
+def test_an_asof_join(session, path):
+    before = session.sql(f"SELECT id + 1 AS at, shop AS last FROM '{path}'")
+    joined = session.sql(f"SELECT id AS at, shop FROM '{path}'").asof_join(before, on="at")
+    result = joined.select("at", qe.col("last").struct_field("size").alias("last"), qe.col("shop").struct_field("size").alias("size")).collect(profile=True)
+    rows = sorted(pa.table(result).to_pylist(), key=lambda row: row["at"])
+    sizes = [s and s["size"] for s in map(shop, range(ROWS))]
+    assert rows == [{"at": i, "last": sizes[i - 1] if i else None, "size": sizes[i]} for i in range(ROWS)]
+    assert sum(op["io_bytes"] for op in result.profile.operators if op["name"] == "ParquetScan") < 2.2 * stored(path, "id", "shop.size")
 
 
 def test_bounds_of_a_field_leave_out_row_groups(session, path, shops):
