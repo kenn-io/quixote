@@ -225,7 +225,8 @@ def test_shared_join_replays_small_batches_in_order(contexts, batches_in):
 def test_shared_replay_with_spillable_probe(tmp_path, limit, spills):
     batches = [pa.record_batch({"k": keys}) for keys in ([5, None, 1], [20, 6, 4], [100, 3, 9])]
     reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
-    build = pa.record_batch({"k": range(4096)})
+    # With a key far away, its index needs more than half of 4 MiB.
+    build = pa.record_batch({"k": [*range(4095), 10**12]})
     with make_runtime(cpu_threads=4, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         shared = session.from_arrow(reader)
         right = session.from_arrow(pa.Table.from_batches([build] * 16))
@@ -451,7 +452,8 @@ def test_cancel_spilled_join(tmp_path, phase, key_type):
 
     entered, release = threading.Event(), threading.Event()
     start = 2**63 if key_type == pa.uint64() else -2048
-    batch = pa.record_batch({"k": pa.array(range(start, start + 4096), key_type)})
+    # Keys so far apart need a hash table, which does not fit.
+    batch = pa.record_batch({"k": pa.array(range(start, start + 4096 * 100_000, 100_000), key_type)})
     data = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
