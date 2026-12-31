@@ -37,7 +37,7 @@ nullable, because no input still returns one row.
 and return null when nothing is left. The continuous form interpolates between
 the two nearest values. It returns Float64 for integers, a microsecond
 Timestamp for dates, and the input type for floating-point numbers, decimals,
-timestamps, times and lengths of time, rounding decimals and times toward zero. The discrete form
+timestamps, times and lengths of time, rounding decimals, times and lengths toward zero. The discrete form
 returns the first value with at least that fraction of the values at or before
 it, and accepts every sortable type. `median()` is continuous where the type
 allows it, and takes the lower middle value of strings, bytes and booleans.
@@ -406,14 +406,18 @@ with the sign of the length.
 Two lengths with different units compare by how long they are, wherever values are compared:
 in conditions, `IN`, `CASE`, joins and searches in lists and maps. That is exact, and works for
 lengths that do not fit into the unit of the other one. Only if whole lists or structs with
-different units inside are compared, such a length is an error. A result that can be either of two, as
-of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does not fit.
+different units inside are compared, such a length is an error. A result that can be either of
+two, as of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does
+not fit.
 In the C++ and Python API, the keys of a join need the same unit.
 
+Calculations with two units are exact, too, and only the result has to fit: `1700-01-01` in
+nanoseconds minus `1600-01-01` in seconds are 100 years, although 1600 has no place among
+nanoseconds.
+
 `sum()` adds the ticks up exactly and fails if the total does not fit into 64 bits: that is
-292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick up
-to 104 days in nanoseconds or 285 years in microseconds, and the first 16 digits of longer ones.
-`stddev()` and `variance()` need numbers, such as `epoch()`.
+292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick, and
+the even one of two that are as near. `stddev()` and `variance()` need numbers, such as `epoch()`.
 
 ### Date formats
 

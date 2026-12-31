@@ -153,7 +153,11 @@ Expr Literal(nb::handle input) {
     const auto seconds = nb::cast<int64_t>(input.attr("days")) * 86400 + nb::cast<int64_t>(input.attr("seconds"));
     if (seconds >= INT64_MAX / 1000000 || seconds <= INT64_MIN / 1000000)
       throw EngineError(ErrorCode::Invalid, "a timedelta literal is longer than 292,000 years");
-    return LitTicks(seconds * 1000000 + nb::cast<int64_t>(input.attr("microseconds")), Type::Duration(TimeUnit::Micro));
+    const auto micros = seconds * 1000000 + nb::cast<int64_t>(input.attr("microseconds"));
+    // One of pandas has nanoseconds beside them, and is never as long as the microseconds reach.
+    const auto nanos = nb::getattr(input, "nanoseconds", nb::int_(0));
+    if (const auto rest = nb::cast<int64_t>(nanos)) return LitTicks(micros * 1000 + rest, Type::Duration(TimeUnit::Nano));
+    return LitTicks(micros, Type::Duration(TimeUnit::Micro));
   }
   if (nb::isinstance(input, date)) {
     // Python ordinals start at 0001-01-01; Date32 starts at 1970-01-01.

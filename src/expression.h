@@ -137,6 +137,9 @@ enum class Op {
   AtTimeZone,
   DateAddInterval,
   DateDiff,
+  // The arithmetic operator `value` for times and lengths of time with two units, which are those of the operands. Only the result
+  // has to fit into its type.
+  OfTwoUnits,
   Strftime,
   Strptime,
   MakeDate,
@@ -305,6 +308,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
+    case Op::OfTwoUnits:
     case Op::Strptime:
     case Op::MakeDate:
     case Op::MakeTime:
@@ -327,6 +331,8 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
+// The `value` of an Avg whose result is an Int64: the nearest integer to the exact average, and the even one of two that are as near.
+constexpr int64_t kWholeAverage = 1;
 // The `value` of a FindText node.
 enum class TextPlace { Anywhere, Begin, End };
 // The `value` of a MathFunction node.

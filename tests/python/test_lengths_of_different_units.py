@@ -238,6 +238,71 @@ def test_results_of_two_tables(session, a, b):
     assert get("SELECT v FROM l FULL JOIN r USING (v)") == order([*(({*left} | {*right}) - {None}), None, None])
 
 
+YEAR = 31556952 * SECOND
+# Some are too long for nanoseconds, and some for microseconds.
+FAR = [0, SECOND, -3 * SECOND // 2, 7, 100 * YEAR, 270 * YEAR, -270 * YEAR, 330 * YEAR, -370 * YEAR, 9000 * YEAR, -9000 * YEAR, 300_000 * YEAR]
+
+
+def divide(x, y):
+    """Toward zero, as integers are divided."""
+    return abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
+
+
+CALCULATIONS = {
+    "t - t": lambda x, y: x - y, "t + l": lambda x, y: x + y, "l + t": lambda x, y: x + y, "t - l": lambda x, y: x - y, "l + l": lambda x, y: x + y, "l - l": lambda x, y: x - y,
+    "l / l": lambda x, y: x / y, "l // l": divide, "l % l": lambda x, y: x - y * divide(x, y),
+}
+
+
+@pytest.mark.parametrize("calculation", CALCULATIONS)
+@pytest.mark.parametrize(("a", "b"), PAIRS)
+def test_only_the_result_has_to_fit(session, a, b, calculation):
+    """Also if one of the two has no place in the unit of the result, as 1600-01-01 has none among nanoseconds."""
+    first, operator, second = calculation.split()
+    kinds = {"t": pa.timestamp, "l": pa.duration}
+    unit = min(a, b, key=NANOS.get)
+    divides = operator in ("/", "//", "%")
+    pairs = [(x, y) for x in FAR for y in FAR if x % NANOS[a] == 0 == y % NANOS[b] and abs(x // NANOS[a]) < 2**63 > abs(y // NANOS[b]) and (y or not divides)]
+    results = [CALCULATIONS[calculation](x, y) for x, y in pairs]
+    fits = [operator == "/" or -(2**63) <= (result if operator == "//" else result // NANOS[unit]) < 2**63 for result in results]
+
+    def calculate(some):
+        x, y = (pa.array([None if v is None else v // NANOS[u] for v in part], pa.int64()).cast(kinds[kind](u)) for part, u, kind in zip(zip(*some), (a, b), (first, second)))
+        session.register("t", pa.table({"n": range(len(some)), "x": x, "y": y}))
+        return pa.table(session.sql(f"SELECT x {operator} y AS v FROM t ORDER BY n").collect())["v"]
+
+    # A row with a NULL computes nothing, also beside one of the largest.
+    good = [pair for pair, fit in zip(pairs, fits) if fit] + [(None, FAR[1]), (FAR[1], None)]
+    expected = [result for result, fit in zip(results, fits) if fit] + [None, None]
+    got = calculate(good)
+    if operator == "/":
+        assert all(g == e if e is None else g == pytest.approx(e, rel=1e-15) for g, e in zip(got.to_pylist(), expected, strict=True))
+    else:
+        assert got.type == (pa.int64() if operator == "//" else kinds["t" if "t" in (first, second) and calculation != "t - t" else "l"](unit))
+        scale = 1 if operator == "//" else NANOS[unit]
+        assert [None if v is None else v * scale for v in got.cast(pa.int64()).to_pylist()] == expected
+    for pair in [pair for pair, fit in zip(pairs, fits) if not fit][:3]:
+        with pytest.raises(ValueError, match="does not fit into|overflow"):
+            calculate([(FAR[1], FAR[1]), pair])
+
+
+def test_dates_and_times_of_day(session):
+    """A date is the midnight on which it begins."""
+    days = [0, 1, -1, 19723, -134774, 2932896]  # the last ones are 1601-01-01 and 9999-12-31
+    for unit, stamp in itertools.product(NANOS, (0, 1_700_000_000, -5_000_000_000, 9_000_000_000)):
+        ticks = stamp * SECOND // NANOS[unit]
+        good = [day for day in days if abs((day * 86400 - stamp) * SECOND // NANOS[unit]) < 2**63]
+        session.register("t", pa.table({"d": pa.array(good, pa.int32()).cast(pa.date32()), "t": pa.array([ticks] * len(good), pa.int64()).cast(pa.timestamp(unit))}))
+        result = pa.table(session.sql("SELECT d - t AS a, t - d AS b FROM t").collect())
+        expected = [(day * 86400 - stamp) * SECOND for day in good]
+        assert nanos(result["a"]) == expected and nanos(result["b"]) == [-length for length in expected], (unit, stamp)
+    times = {"s": pa.time32("s"), "ms": pa.time32("ms"), "us": pa.time64("us"), "ns": pa.time64("ns")}
+    for (a, one), (b, other) in itertools.product(times.items(), repeat=2):
+        table = pa.table({"x": pa.array([0, 86399 * SECOND // NANOS[a]], one.bit_width == 32 and pa.int32() or pa.int64()).cast(one), "y": pa.array([SECOND // NANOS[b], 0], other.bit_width == 32 and pa.int32() or pa.int64()).cast(other)})
+        session.register("t", table)
+        assert nanos(pa.table(session.sql("SELECT x - y AS v FROM t").collect())["v"]) == [-SECOND, 86399 * SECOND], (a, b)
+
+
 @pytest.mark.parametrize("unit", NANOS)
 def test_window_frames(session, unit):
     lengths = values(unit, False)
@@ -246,6 +311,23 @@ def test_window_frames(session, unit):
         frame = f"{constant(before, 'us')} PRECEDING AND {constant(after, 'us')} FOLLOWING"
         result = pa.table(session.sql(f"SELECT count(*) OVER (ORDER BY x RANGE BETWEEN {frame}) AS v FROM t ORDER BY n").collect())
         assert result["v"].to_pylist() == [sum(x - before <= y <= x + after for y in lengths) for x in lengths], (unit, before, after)
+
+
+@pytest.mark.parametrize(("a", "b"), PAIRS)
+def test_lookups_in_python(session, a, b):
+    """Of a `timedelta` or a column in lists and maps with another unit."""
+    from datetime import timedelta
+    known = [SECOND, -2 * SECOND]
+    wanted = [length for length in values(a) if length is not None]
+    lists = pa.array([[length // NANOS[b] for length in known]] * len(wanted), pa.list_(pa.duration(b)))
+    maps = pa.array([[(length // NANOS[b], i) for i, length in enumerate(known)]] * len(wanted), pa.map_(pa.duration(b), pa.int64()))
+    query = session.from_arrow(pa.table({"x": column(wanted, a), "l": lists, "m": maps}))
+    x, items, places = qe.col("x"), qe.col("l"), qe.col("m")
+    found = pa.table(query.select(items.list_contains(x).alias("a"), places.map_get(x).alias("b")).collect())
+    assert found["a"].to_pylist() == [length in known for length in wanted] and found["b"].to_pylist() == [known.index(length) if length in known else None for length in wanted]
+    for seconds, place in ((1, 0), (1.5, None), (-2, 1), (1.000001, None)):
+        found = pa.table(query.limit(1).select(items.list_contains(timedelta(seconds=seconds)).alias("a"), places.map_get(timedelta(seconds=seconds)).alias("b")).collect())
+        assert found.to_pylist() == [{"a": place is not None, "b": place}], seconds
 
 
 def test_in_python(session):

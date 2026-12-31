@@ -652,6 +652,7 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
   if (e.left->type.is_floating()) return std::bit_cast<int64_t>(std::bit_cast<double>(a.sum) / a.count);
   DecimalSum sum;
   if (!wide) sum.Add(AverageTotal(a, *storage, e.left->type));
+  if (e.type == Type::Int64) return (wide ? *wide : sum).WholeAverage(a.count);
   return std::bit_cast<int64_t>((wide ? *wide : sum).Average(a.count, e.left->type.scale()));
 }
 

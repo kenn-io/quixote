@@ -857,16 +857,20 @@ class TimeArithmetic {
     if (op == Op::Subtract && ((Instant(a) && Instant(b)) || (a.is_time() && b.is_time()))) return Difference(node, left, right);
     if (!a.is_duration() && !b.is_duration()) return {};
     if (lengths && op != Op::Multiply) {
-      const auto type = Type::Duration(FinerUnit(a.unit(), b.unit()));
-      const auto result = op == Op::Divide ? Type::Float64 : op == Op::IntDivide ? Type::Int64 : type;
-      return Make(node, op, Ticks(left, type), Ticks(right, type), result);
+      const auto finer = Type::Duration(FinerUnit(a.unit(), b.unit()));
+      const auto result = op == Op::Divide ? Type::Float64 : op == Op::IntDivide ? Type::Int64 : finer;
+      // How often one goes into the other does not depend on the unit.
+      for (const auto& type : {finer, a, b})
+        if ((type == finer || op == Op::Divide || op == Op::IntDivide) && Has(left, type) && Has(right, type))
+          return Make(node, op, Ticks(left, type), Ticks(right, type), result);
+      return Mixed(node, left, right, result);
     }
     if ((op == Op::Add && (Instant(a) || Instant(b))) || (op == Op::Subtract && Instant(a))) {
       const auto& instant = Instant(a) ? a : b;
       const auto unit = FinerUnit(UnitOf(instant), (Instant(a) ? b : a).unit());
       const auto type = Type::Timestamp(unit, instant.timezone());
-      const auto length = Type::Duration(unit);
-      return Make(node, op, Ticks(left, Instant(a) ? type : length), Ticks(right, Instant(a) ? length : type), type);
+      const auto length = Type::Duration(unit), &x = Instant(a) ? type : length, &y = Instant(a) ? length : type;
+      return Has(left, x) && Has(right, y) ? Make(node, op, Ticks(left, x), Ticks(right, y), type) : Mixed(node, left, right, type);
     }
     if ((op == Op::Multiply && (Numeric(a) || Numeric(b))) || (op == Op::Divide && Numeric(b))) {
       const auto type = a.is_duration() ? a : b;
@@ -917,24 +921,42 @@ class TimeArithmetic {
   static bool Instant(const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; }
   static TimeUnit UnitOf(const Type& type) { return type == Type::Date32 ? TimeUnit::Second : type.is_date() ? TimeUnit::Milli : type.unit(); }
   static Binding As(Binding x, const Type& type) { return Widen(x, type), x; }
+  // Whether `x` has the unit of `type`, or is a constant that is a whole number of its ticks.
+  static bool Has(const Binding& x, const Type& type) {
+    return (x.field.type.id() == type.id() && x.field.type.unit() == type.unit()) || HasTicksIn(x, type);
+  }
   // The number of ticks that `x` has as a value of `type`.
   static Binding Ticks(Binding x, const Type& type) { return As(As(std::move(x), type), Type::Int64); }
 
   static Binding Difference(const ExprNode& node, const Binding& left, const Binding& right) {
     const auto &a = left.field.type, &b = right.field.type;
     const auto unit = FinerUnit(UnitOf(a), UnitOf(b));
-    if (a.is_time()) return Make(node, node.op, Ticks(left, Type::Duration(unit)), Ticks(right, Type::Duration(unit)), Type::Duration(unit));
+    if (a.is_time()) return a.unit() == b.unit() ? Make(node, node.op, Ticks(left, Type::Duration(unit)), Ticks(right, Type::Duration(unit)), Type::Duration(unit))
+                                                 : Mixed(node, left, right, Type::Duration(unit));
     if (!a.is_date() && !b.is_date() && a.timezone().empty() != b.timezone().empty())
       throw EngineError(ErrorCode::Type, "a timestamp with a time zone and one without have no difference; cast one of them");
     const auto type = Type::Timestamp(unit, a.is_date() ? b.timezone() : a.timezone());
     // Two zones name the same instants.
+    if (!Has(left, type) || !Has(right, type)) return Mixed(node, left, right, Type::Duration(unit));
     const auto ticks = [&](const Binding& x) { return Ticks(x, x.field.type.is_date() ? type : Type::Timestamp(unit, x.field.type.timezone())); };
     return Make(node, node.op, ticks(left), ticks(right), Type::Duration(unit));
   }
 
+  static std::string Name(const ExprNode& node, const Binding& left, const Binding& right) {
+    const auto op = node.op;
+    const auto* symbol = op == Op::Add ? " + " : op == Op::Subtract ? " - " : op == Op::Multiply ? " * " : op == Op::Modulo ? " % " : op == Op::IntDivide ? " // " : " / ";
+    return "(" + left.field.name + symbol + right.field.name + ")";
+  }
+  static Binding Mixed(const ExprNode& node, const Binding& left, const Binding& right, const Type& type) {
+    const bool nullable = left.field.nullable || right.field.nullable;
+    auto expr = std::make_shared<BoundExpr>(BoundExpr{Op::OfTwoUnits, type, nullable, 0, static_cast<int64_t>(node.op)});
+    expr->left = left.expr;
+    expr->right = right.expr;
+    expr->place = node.place;
+    return {std::move(expr), {Name(node, left, right), type, nullable, {}}};
+  }
   // `op` is the operator that computes what `node` says.
   static Binding Make(const ExprNode& node, Op op, Binding left, Binding right, const Type& type) {
-    const auto shown = node.op;
     const bool nullable = left.field.nullable || right.field.nullable;
     const bool real = op == Op::Divide || left.field.type == Type::Float64;
     auto expr = std::make_shared<BoundExpr>(BoundExpr{op, real ? Type::Float64 : Type::Int64, nullable});
@@ -943,8 +965,7 @@ class TimeArithmetic {
     expr->place = node.place;
     expr->can_overflow = CanOverflow(*expr);
     if (type.has_unit()) expr->text = type.ToString();  // for the error
-    const auto* symbol = shown == Op::Add ? " + " : shown == Op::Subtract ? " - " : shown == Op::Multiply ? " * " : shown == Op::Modulo ? " % " : shown == Op::IntDivide ? " // " : " / ";
-    Binding result{std::move(expr), {"(" + left.field.name + symbol + right.field.name + ")", real ? Type::Float64 : Type::Int64, nullable, {}}};
+    Binding result{std::move(expr), {Name(node, left, right), real ? Type::Float64 : Type::Int64, nullable, {}}};
     return As(std::move(result), type);
   }
   static Binding Of(const ExprNode& node, const Binding& length, const char* name) {
@@ -1250,6 +1271,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
       if (IsVariance(node.op) || node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
+      if (node.op == Op::Avg && node.value == kWholeAverage) result->type = binding.field.type = Type::Int64;
       if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
       if (KeepsKey(node.op) && node.type.is_nested()) result->type = binding.field.type = node.type;  // reads keys
       result->left = child.expr;
@@ -1416,7 +1438,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->right = Bind(*node.right, input, false, extract).expr;
       const auto& key = map.key_field().type;
       const auto& needle = result->right->type;
-      if (key != needle && !(node.value && CanBeEqual(key, needle)) && !(key.integer_bits() && needle.integer_bits()) &&
+      const bool lengths = key != needle && key.is_duration() && needle.is_duration();
+      if (lengths) result->value = 1;  // Always by how long they are.
+      if (key != needle && !lengths && !(node.value && CanBeEqual(key, needle)) && !(key.integer_bits() && needle.integer_bits()) &&
           !(key.is_text() && needle.is_text()) && !(key.is_binary() && needle.is_binary()))
         throw EngineError(ErrorCode::Type, "map_get requires a compatible key");
     }
@@ -1493,7 +1517,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
         const bool texts = (item.is_text() && needle.is_text()) || (item.is_binary() && needle.is_binary());
-        const bool numbers = node.op == Op::ListContains ? (node.value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits())
+        if (node.op == Op::ListContains && item != needle && item.is_duration() && needle.is_duration()) result->value = 1;  // As for a map.
+        const bool numbers = node.op == Op::ListContains ? (result->value && CanBeEqual(item, needle)) || (item.integer_bits() && needle.integer_bits())
                                                          : item.id() == TypeId::Decimal128 && needle.id() == TypeId::Decimal128;
         if (item.is_nested() ? !SameValues(item, needle) : needle != item && !texts && !numbers)
           throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
@@ -3201,6 +3226,7 @@ std::optional<std::vector<Expr>> AddUpTicks(const BoundPlan& input, const std::v
   for (size_t i = 0; i < found.size(); ++i) {
     auto node = *found[i];
     node.left = ExprAccess::Node(ExprAccess::Make(*node.left).Cast(Type::Int64));
+    if (BaseAggregateOp(node.op) == Op::Avg) node.value = kWholeAverage;
     sums.push_back(ExprAccess::Make(std::move(node)).Cast(Type::Int64).Cast(fields[i].type));
   }
   auto rewritten = expressions;
@@ -3708,6 +3734,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           field.nullable = true;
         } else {
           if (keys || lengths) base.left = ExprAccess::Node(ExprAccess::ColumnAt(fn.column));
+          if (lengths && base.op == Op::Avg) base.value = kWholeAverage;
           auto aggregate = Bind(base, keys || lengths ? projected : source, true);
           field.type = aggregate.field.type;
           field.nullable = aggregate.field.nullable;

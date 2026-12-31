@@ -185,8 +185,11 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 
 std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
-  if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
-  if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  const bool two_units = expr.op == Op::OfTwoUnits;
+  if (two_units && expr.value != static_cast<int64_t>(Op::Modulo) && expr.value != static_cast<int64_t>(Op::IntDivide))
+    return "a time or a length of time does not fit into " + expr.type.ToString();
+  if (expr.op == Op::Modulo || (two_units && expr.value == static_cast<int64_t>(Op::Modulo))) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::IntDivide || two_units) return "invalid integer division: division by zero or operand overflow";
   if (!expr.part_casts.empty()) {
     const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
     if (std::ranges::count_if(expr.part_casts, converts) == 1)

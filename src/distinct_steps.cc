@@ -55,7 +55,7 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         break;
       case Op::CountRows: case Op::Count: break;
       case Op::Sum: case Op::Avg:
-        if (!AddsUp(*value, rows)) return {};
+        if (!AddsUp(*value, rows) || (value->op == Op::Avg && value->type == Type::Int64)) return {};
         break;
       case Op::Min: case Op::Max:
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.

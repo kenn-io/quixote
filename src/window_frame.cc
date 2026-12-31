@@ -759,7 +759,7 @@ class CountInFrame : public FrameFunction {
 void SetExact(FixedOutput& output, size_t row, const WindowFunction& function, Type type, const DecimalSum& sum,
               uint64_t count) {
   if (!count) return output.SetNull(row);
-  if (type == Type::Float64)
+  if (BaseAggregateOp(function.op) == Op::Avg || type == Type::Float64)
     return output.Set(row, static_cast<int64_t>(FinishExtended(*function.aggregate, {0, count}, &sum, {})));
   Int128 value;
   if (!sum.Get(type, value)) ThrowWindowSum(function, type);

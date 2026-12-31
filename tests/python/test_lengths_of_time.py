@@ -170,6 +170,73 @@ def test_zones(session):
         query.select(col("utc") - col("plain"))
 
 
+def nearest(total, count):
+    """The nearest whole number to a quotient, and the even one of two that are as near."""
+    whole, rest = divmod(total, count)
+    return whole + (2 * rest > count or (2 * rest == count and whole % 2))
+
+
+def test_the_mean_is_exact_in_every_form(session):
+    """A third above the odd number: rounded to a DOUBLE first, it would be half a tick above and then go to the even number."""
+    odd = 2**51 + 1
+    values = [odd - 1, odd, odd + 2]
+    rows = pa.table({"g": [k % 40 for k in range(120)], "n": range(120), "x": pa.array([values[k // 40] for k in range(120)], pa.duration("ns")), "one": [1] * 120})
+    session.register("near", rows)
+    mean = "avg(x)"
+    queries = {
+        "all rows": f"SELECT {mean} AS a FROM near", "a constant key": f"SELECT one, {mean} AS a FROM near GROUP BY one", "groups": f"SELECT g, {mean} AS a FROM near GROUP BY g", "text keys": f"SELECT g::VARCHAR || 'k' AS t, {mean} AS a FROM near GROUP BY 1",
+        "two keys": f"SELECT g, one, {mean} AS a FROM near GROUP BY g, one", "distinct": "SELECT avg(DISTINCT x) AS a FROM near", "distinct in groups": "SELECT g, avg(DISTINCT x) AS a FROM near GROUP BY g", "distinct beside others": "SELECT g, avg(DISTINCT x) AS a, count(DISTINCT x) AS n, count(*) AS c FROM near GROUP BY g",
+        "a condition": f"SELECT g, {mean} FILTER (WHERE n >= 0) AS a FROM near GROUP BY g", "with others": f"SELECT g, sum(x) - sum(x) + {mean} AS a, max(x) AS b FROM near GROUP BY g", "rollup": f"SELECT g, {mean} AS a FROM near GROUP BY ROLLUP (g)",
+        "a partition": f"SELECT {mean} OVER (PARTITION BY g) AS a FROM near", "all rows as a window": f"SELECT {mean} OVER () AS a FROM near",
+        "a whole frame": f"SELECT {mean} OVER (PARTITION BY g ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS a FROM near", "a wide frame": f"SELECT {mean} OVER (PARTITION BY g ORDER BY n ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING) AS a FROM near",
+        "a range": f"SELECT {mean} OVER (PARTITION BY g ORDER BY n RANGE BETWEEN 200 PRECEDING AND 200 FOLLOWING) AS a FROM near", "groups of a frame": f"SELECT {mean} OVER (PARTITION BY g ORDER BY n GROUPS BETWEEN 3 PRECEDING AND 3 FOLLOWING) AS a FROM near",
+        "distinct in a window": "SELECT avg(DISTINCT x) OVER (PARTITION BY g) AS a FROM near", "a subquery": f"SELECT (SELECT {mean} FROM near AS i WHERE i.g = o.g) AS a FROM near AS o", "of a union": f"SELECT {mean} AS a FROM (SELECT x FROM near UNION ALL SELECT x FROM near) AS u",
+    }
+    for name, query in queries.items():
+        means = answer(session.sql(query))["a"]
+        assert means.type == pa.duration("ns") and set(means.cast(pa.int64()).to_pylist()) == {odd}, name
+    # Frames that move, against whole numbers.
+    ticks = rows["x"].cast(pa.int64()).to_pylist()
+    for low, high in ((0, 0), (2, 0), (1, 1), (0, 4), (7, 3), (30, 30)):
+        moving = answer(session.sql(f"SELECT avg(x) OVER (ORDER BY n * 7919 % 120 ROWS BETWEEN {low} PRECEDING AND {high} FOLLOWING) AS a, n * 7919 % 120 AS o, n FROM near ORDER BY o"))
+        order = moving["n"].to_pylist()
+        parts = [[ticks[k] for k in order[max(0, i - low):i + high + 1]] for i in range(120)]
+        assert moving["a"].cast(pa.int64()).to_pylist() == [nearest(sum(part), len(part)) for part in parts], (low, high)
+    at = datetime(2024, 1, 1)
+    asked, seen = session.from_arrow(pa.table({"t": [at]})), session.from_arrow(pa.table({"t": [at] * 3, "x": pa.array(values, pa.duration("ns"))}))
+    joined = answer(asked.window_join(seen, col("x").avg().alias("a"), on="t", start=timedelta(minutes=-1), end=timedelta(minutes=1)))
+    assert joined["a"].cast(pa.int64()).to_pylist() == [odd]
+
+
+@pytest.mark.parametrize(("ticks", "mean", "middle"), [([1, 2], 2, 1), ([2, 3], 2, 2), ([-1, -2], -2, -1), ([-2, -3], -2, -2), ([1, 1, 2], 1, 1), ([0, -1], 0, 0)])
+def test_half_a_tick(session, ticks, mean, middle):
+    """The mean goes to the even tick, as every cast of a number does, and the median toward zero."""
+    session.register("halves", pa.table({"x": pa.array(ticks, pa.duration("s"))}))
+    row = answer(session.sql("SELECT avg(x) AS a, median(x) AS m FROM halves"))
+    assert row.to_pylist() == [{"a": timedelta(seconds=mean), "m": timedelta(seconds=middle)}]
+    window = answer(session.sql("SELECT avg(x) OVER () AS a, median(x) OVER () AS m FROM halves"))
+    assert set(window["a"].to_pylist()) == {timedelta(seconds=mean)} and set(window["m"].to_pylist()) == {timedelta(seconds=middle)}
+
+
+def test_a_timedelta_with_nanoseconds_keeps_them(session):
+    """As one of pandas, which is a `timedelta` that has them besides."""
+    class Precise(timedelta):
+        nanoseconds = 500
+
+    column = answer(session.from_arrow(pa.table({"i": [1]})).select(qe.lit(Precise(microseconds=-2)).alias("x")))["x"]
+    assert column.type == pa.duration("ns") and column.cast(pa.int64()).to_pylist() == [-1500]
+
+
+def test_missing_values_and_nanoseconds_of_pandas(session):
+    pd = pytest.importorskip("pandas")
+    session.register("gaps", pd.DataFrame({"x": pd.to_timedelta(["1 day", None, "-1 hour"])}))
+    assert answer(session.sql("SELECT count(x) AS n, count(*) AS rows, sum(x) AS s FROM gaps")).to_pylist() == [{"n": 2, "rows": 3, "s": timedelta(hours=23)}]
+    one = session.from_arrow(pa.table({"i": [1]}))
+    for value, unit, ticks in ((pd.Timedelta(1500, "ns"), "ns", 1500), (pd.Timedelta(-1, "ns"), "ns", -1), (pd.Timedelta("1 day"), "us", 86_400_000_000)):
+        column = answer(one.select(qe.lit(value).alias("x")))["x"]
+        assert column.type == pa.duration(unit) and column.cast(pa.int64()).to_pylist() == [ticks]
+
+
 def test_pandas_and_polars(session):
     pd, pl = pytest.importorskip("pandas"), pytest.importorskip("polars")
     frame = pd.DataFrame({"x": pd.to_timedelta(["1 day", None, "-90 min"])})

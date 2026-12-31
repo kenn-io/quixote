@@ -2100,8 +2100,12 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
   // What has no type gets the one that goes with the other side.
   if (open(l)) l = CoerceTo(st, std::move(l), scales && r.type.is_duration() ? Type::Float64 : r.type, pos);
   if (open(r)) r = CoerceTo(st, std::move(r), scales && l.type.is_duration() ? Type::Float64 : l.type, pos);
-  const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
-  if (op == "-" && instant(l.type) && instant(r.type)) std::tie(l, r) = UnifyPair(st, std::move(l), std::move(r), pos);
+  // A timestamp without a zone is one of UTC beside another one.
+  const auto stamp = [](const Type& type) { return type.id() == TypeId::Timestamp; };
+  if (op == "-" && stamp(l.type) && stamp(r.type) && l.type.timezone().empty() != r.type.timezone().empty()) {
+    auto& plain = l.type.timezone().empty() ? l : r;
+    plain = CoerceTo(st, std::move(plain), Type::Timestamp(plain.type.unit(), (&plain == &l ? r : l).type.timezone()), pos);
+  }
   const auto apply = [&](const Expr& a, const Expr& b) {
     return op == "+" ? a.Add(b) : op == "-" ? a.Subtract(b) : op == "*" ? a.Multiply(b) : op == "/" ? a.Divide(b) : op == "//" ? a.IntDivide(b) : a.Modulo(b);
   };
