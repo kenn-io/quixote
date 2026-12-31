@@ -80,6 +80,17 @@ TableColumns::TableColumns(ParquetScanOptions options, std::shared_ptr<MemoryLed
   }
 }
 
+TableColumns TableColumns::OfFiles(std::vector<ParquetColumn> columns, std::shared_ptr<MemoryLedger> ledger) {
+  TableColumns table;
+  table.ledger_ = std::move(ledger);
+  table.columns_ = std::move(columns);
+  table.stored_ = table.columns_.size();
+  table.of_files_ = true;
+  for (const auto& column : table.columns_)
+    table.missing_.push_back(column.missing ? MakeConstant(column, *column.missing, table.ledger_) : nullptr);
+  return table;
+}
+
 std::vector<std::shared_ptr<const MadeUpColumn>> TableColumns::MadeUp(
     const std::function<bool(size_t)>& has, const std::map<std::string, Value>& values, std::span<const int64_t> rows,
     size_t file) const {

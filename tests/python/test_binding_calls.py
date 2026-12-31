@@ -61,6 +61,8 @@ def test_parquet_columns_by_name(tmp_path):
         assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
         pq.write_table(pa.table({"b": [b"x"]}), tmp_path / "bytes.parquet")
         assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
+        both = session.scan_parquet([tmp_path / "t.parquet", tmp_path / "bytes.parquet"], columns=["a"], union_by_name=True)
+        assert pa.table(both.collect()).to_pydict() == {"a": [1, 2, None]}
 
 
 def test_statistics_of_pairs():

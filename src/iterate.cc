@@ -57,15 +57,8 @@ Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<Ou
                      std::optional<uint64_t> quota, bool spill_enabled)
     : plan_(std::move(plan)), seed_(std::move(seed)), output_(std::move(output)), schema_(std::move(schema)),
       contexts_(contexts), limit_(limit), quota_(quota), spill_enabled_(spill_enabled), kept_(std::move(kept)),
-      held_(contexts), team_(contexts) {
+      gate_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
-}
-
-bool Iteration::Enter() {
-  auto state = gate_.load(std::memory_order_acquire);
-  while (!(state & kClosed))
-    if (gate_.compare_exchange_weak(state, state + kInside, std::memory_order_acquire)) return true;
-  return false;
 }
 
 void Iteration::RequestCancel() noexcept {
@@ -78,18 +71,10 @@ void Iteration::RequestCancel() noexcept {
   if (cancel) (*cancel)();
 }
 
-// Whether the caller was the last one in a round that is over. It then owns the work after it.
-bool Iteration::Leave() {
-  return gate_.fetch_sub(kInside, std::memory_order_acq_rel) == (kInside | kClosed);
-}
-
 InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
-  if (held_[context].value) {
-    held_[context].value = false;
-    if (Leave()) return Between(query, context);
-  }
+  if (std::exchange(gate_.Held(context), false) && gate_.Leave()) return Between(query, context);
   if (context >= team_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
-  if (Enter()) {
+  if (gate_.Enter()) {
     auto result = InvokeResult::Waiting;
     // A smaller round can have begun since the look at team_.
     if (context < round_->invocations.size()) {
@@ -101,13 +86,13 @@ InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
     // A pipeline that collects ends with a table.
     if (auto& output = *round_->output; output.sink_wake.exchange(false)) {
       std::lock_guard lock(output.mutex);
-      if (output.table) gate_.fetch_or(kClosed, std::memory_order_acq_rel);
+      if (output.table) gate_.Close();
     }
     if (query.HasOutstandingIO(context)) {
-      held_[context].value = true;
+      gate_.Held(context) = true;
       return InvokeResult::Waiting;
     }
-    if (Leave()) return Between(query, context);
+    if (gate_.Leave()) return Between(query, context);
     return result == InvokeResult::Ready || result == InvokeResult::Cancelled ? result : InvokeResult::Waiting;
   }
   if (!between_.load(std::memory_order_relaxed) || !between_.exchange(false, std::memory_order_acquire))
@@ -204,7 +189,7 @@ void Iteration::Open(QueryState& query, size_t context) {
   const bool others = contexts > 1 || context;
   round_ = std::move(round);
   phase_ = Phase::Run;
-  gate_.store(0, std::memory_order_release);
+  gate_.Open();
   if (others) query.Wake();
 }
 
