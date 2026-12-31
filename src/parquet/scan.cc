@@ -1328,13 +1328,14 @@ class Plan final : public ScanPlan {
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
-  // column needs one, and those of the columns with larger pages stay.
-  ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, uint64_t rows) const {
+  // column needs one, and those of the columns with larger pages stay. The first `early` columns are read for the conditions,
+  // and only their own pages limit such a batch. The others then get it in parts if their pages are smaller.
+  ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, size_t early, uint64_t rows) const {
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1));
     // Calls visit(column, pages, width, text, growth). A page takes `growth` times as much once its values are converted.
-    const auto each = [&](const auto& visit) {
-      for (const auto c : columns) {
+    const auto each = [&](std::span<const size_t> of, const auto& visit) {
+      for (const auto c : of) {
         if (SharesValue(group, c)) continue;
         const auto& type = metadata.schema.fields[c].type;
         if (type.is_nested()) {
@@ -1347,25 +1348,28 @@ class Plan final : public ScanPlan {
         }
       }
     };
-    auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
-    each([&](const ColumnRange&, double pages, double, bool, double) { batch = std::min(batch, all / pages); });
     double bytes = 0, largest = 0, passing = 0;
-    double zstd = 0, gzip = 0, brotli = 0;  // The working memory of these. A context has one of each for all columns.
-    each([&](const ColumnRange& column, double pages, double width, bool text, double growth) {
-      const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
-      const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
-      const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
-      if (column.codec == Codec::Zstd) zstd = static_cast<double>(ZSTD_estimateDCtxSize());
-      if (column.codec == Codec::Gzip) gzip = sizeof(parquet_gzip::Decoder);
-      if (column.codec == Codec::Brotli) brotli = std::max(brotli, sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20)));
-      if (all / pages > batch) bytes += page;
-      else largest = std::max(largest, page);
-      // A list has several values in a row. Two batches exist while the stage after this one works on the first.
-      const auto values = batch * std::max(positive(column.values) / all, 1.0) * width;
-      bytes += dictionary + 2 * values;
-      passing += values;
-      if (text) bytes += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
-    });
+    double zstd = 0, brotli = 0, gzip = 0;  // The working memory of these. All columns share the first one.
+    auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
+    early = std::min(early, columns.size());
+    for (const auto of : {columns.first(early), columns.subspan(early)}) {
+      each(of, [&](const ColumnRange&, double pages, double, bool, double) { batch = std::min(batch, all / pages); });
+      each(of, [&](const ColumnRange& column, double pages, double width, bool text, double growth) {
+        const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
+        const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
+        const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
+        if (column.codec == Codec::Zstd) zstd = static_cast<double>(ZSTD_estimateDCtxSize());
+        if (column.codec == Codec::Gzip) gzip += sizeof(parquet_gzip::Decoder);
+        if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));
+        if (all / pages > batch) bytes += page;
+        else largest = std::max(largest, page);
+        // A list has several values in a row. Two batches exist while the stage after this one works on the first.
+        const auto values = batch * std::max(positive(column.values) / all, 1.0) * width;
+        bytes += dictionary + 2 * values;
+        passing += values;
+        if (text) bytes += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
+      });
+    }
     // A damaged footer can say anything.
     bytes += largest + zstd + gzip + brotli;
     return {static_cast<uint64_t>(std::min(bytes, 1e15)), static_cast<uint64_t>(std::min(passing, 1e15))};
@@ -2441,7 +2445,7 @@ bool State::Claim(Context& context, const Part& part) {
 
 ReaderNeeds State::Needs(const Range& range) const {
   const auto rows = range.end - range.begin, batch = std::min<uint64_t>(rows, 32768);
-  auto needs = plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, rows);
+  auto needs = plan_.ReaderBytes(plan_.metadata.groups[range.group], selected_, eager_columns_, rows);
   // The numbers of the rows that a condition leaves. And their places, which take more in the next stage than narrow values.
   if (!predicates_.empty() || cutoff_ || text_cutoff_) needs.all += batch * sizeof(uint32_t);
   if (const auto places = batch * sizeof(uint64_t); passes_places_ && places > needs.passing) {
