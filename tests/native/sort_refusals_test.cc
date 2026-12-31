@@ -21,6 +21,7 @@
 #include "merge_parts.h"
 #include "pipeline.h"
 #include "run_test.h"
+#include "run_writer.h"
 #include "runtime.h"
 #include "sort.h"
 #include "test_platform.h"
@@ -82,7 +83,7 @@ struct Sort {
   bool ordered;     // Batches in another order say where their rows belong.
   const std::vector<int64_t> expected = Expected();
 
-  struct Outcome { bool failed; uint64_t written; size_t asked, steps = 0; bool cancelled = false; };
+  struct Outcome { bool failed; uint64_t written; size_t asked, steps = 0; bool cancelled = false; uint64_t peak = 0; };  // `peak` is the most on disk at once.
 
   int64_t Size(size_t batch) const { return by == By::Codes ? shape.batches[batch] : (shape.batches[batch] + 3) / 4; }
   int64_t RowsBefore(size_t batch) const {
@@ -170,7 +171,9 @@ struct Sort {
         if (finished) return InvokeResult::Finished;
         CHECK(++count < 200'000);  // It comes to an end.
         if (count == refused.cancel) query.Cancel();
+        bool wakes = false;  // The stages before and after the sort do that.
         if (!channel->batch && !channel->finished) {
+          wakes = true;
           if (given == order.size()) channel->finished = true;
           else {
             const auto b = order[given++];
@@ -182,14 +185,15 @@ struct Sort {
           }
         }
         const auto result = invoke(query, index);
-        if (const auto batch = output->TakeBatch()) check(*batch);
+        if (const auto batch = output->TakeBatch()) check(*batch), wakes = true;
         if (output->table) {
           for (const auto& batch : output->table->batches()) check(batch);
           output->table.reset();
           finished = true;
         }
         if (result == InvokeResult::Finished) finished = true;
-        return finished ? InvokeResult::Finished : result == InvokeResult::Cancelled ? result : InvokeResult::Ready;
+        if (wakes || finished) query.Wake();
+        return finished ? InvokeResult::Finished : result == InvokeResult::Waiting && wakes ? InvokeResult::Ready : result;
       }, {}, {}, contexts);
       try {
         steps->RunToEnd(*query);
@@ -204,7 +208,7 @@ struct Sort {
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
     CHECK(!state->Used() && !state->in_sorts && !state->will_need && !state->sorts_on_disk);
-    return {failed, stats.total_spilled_bytes, state->asked, count, cancelled};
+    return {failed, stats.total_spilled_bytes, state->asked, count, cancelled, stats.peak_spilled_bytes};
   }
 
   // The least memory with which it works, or with which it writes nothing, to about 2 %.
@@ -293,15 +297,20 @@ int main(int argc, char** argv) {
       }
     }
   }
-  // A merge of many small parts by several contexts. The first part has to go on where it was, and the others begin again.
+  // Several contexts write the runs, and merge them in many small parts. A context that is refused leaves the run to the others. Of
+  // the merge, the first part has to go on where it was, and the others begin again.
   const Shape many{"many batches", std::vector<int64_t>(60, 400)};
   for (const bool ordered : {true, false}) {
     const Sort sort{many, By::Numbers, {}, false, 4, ordered};
-    const auto divided = MergeParts::Divided().load();
+    const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
     for (const uint64_t memory : {320 << 10, 380 << 10}) RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
-    CHECK(MergeParts::Divided() - divided > 100);
+    CHECK(MergeParts::Divided() - divided > 100 && RunWriter::Shared() - shared > 100);
   }
-  std::cout << MergeParts::Divided() << " merges divided" << std::endl;
+  // The disk gets the space of merged runs back before the next merge, also from those that several contexts have written.
+  const Shape longer{"longer batches", std::vector<int64_t>(60, 1600)};
+  const auto twice = Sort{longer, By::Numbers, {}, false, 4, true}.Run(260 << 10, disk.path);
+  CHECK(!twice.failed && twice.written > 1500 << 10 && twice.peak < twice.written / 6 * 5);
+  std::cout << MergeParts::Divided() << " merges divided, " << RunWriter::Shared() << " runs written by several contexts" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
   CHECK(tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs);
 }

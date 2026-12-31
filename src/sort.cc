@@ -1894,16 +1894,14 @@ class SortState {
   bool GoesToDisk(uint64_t more = 0) {
     const SortMemory memory{*budget_, input_->channel.get()};
     claims_.Needs(BytesToOrder() + more);
-    const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0);
-    const auto used = budget_->state()->Used(), known = claims_.AllHave() + index + input_->channel->Held();
-    const auto below = used > known ? used - known : 0;
+    const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0), used = budget_->state()->Used(), below = Below();
     most_below_ = std::max(most_below_, below);
     beyond_third_ = memory.Short(cut_.rows) || (more && used + more >= budget_->state()->limit / 3);
     if (!beyond_third_) return false;
     if (budget_->state()->on_disk.load(std::memory_order_relaxed)) return true;
-    // The stages below can take as much again as they once did, and also twice that. With long texts one batch can be most of it.
-    // They make the next one out of another, and it takes a copy to write one. With twice a batch, such queries failed.
-    const auto kept = std::max({kept_free_, 2 * most_below_ - below, 4 * OwnBytes(batches_.back())});
+    // With long texts one batch can be most of what the stages below have. They make the next one out of another, and it takes a
+    // copy to write one. With twice a batch, such queries failed.
+    const auto kept = std::max({kept_free_, BelowCanTake(below), 4 * OwnBytes(batches_.back())});
     const auto free = memory.Free(claims_.OthersNeed());
     if (BytesToOrder() + more + kept <= free) return false;
     if (!ranks_ || 2 * cut_.rows * sizeof(SortRow) + kept > free + index) return true;
@@ -1912,6 +1910,14 @@ class SortState {
     claims_.Needs(BytesToOrder());
     return false;
   }
+
+  // What the stages below hold, apart from the batches that wait for this one.
+  uint64_t Below() const {
+    const auto used = budget_->state()->Used(), known = claims_.AllHave() + IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + input_->channel->Held();
+    return used > known ? used - known : 0;
+  }
+  // They can take as much again as they once did, and also twice that.
+  uint64_t BelowCanTake(uint64_t below) const { return 2 * std::max(most_below_, below) - below; }
 
   // How many rows of the next batch the sort can take. The batches of a table can be longer than any index. The codes and the
   // index of a dictionary sort take up to 96 bytes for a row while they grow and at the end, and any other index up to 32.
@@ -2434,11 +2440,16 @@ class SortState {
   }
 
   // How many contexts can write a run of so many rows at the same time. Each has a copy of the rows of a block and its bytes.
-  size_t RunWriters(uint64_t rows) const {
+  // The stages below go on meanwhile, and need some of what is free.
+  size_t RunWriters(uint64_t rows) {
     if (!HasRoomForParts()) return 1;
     const uint64_t each = 2 * FrameBudget() + FrameBudget() / 4 + 1024 * external_->spill_schema.fields.size();
+    claims_.Needs(contexts_ * each);  // The others hear of it before this one looks.
     const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed());
-    return std::min<uint64_t>({contexts_, free / 2 / each, rows / RowsOfStretch()});
+    const auto kept = std::max(std::min(kept_free_, budget_->state()->limit / 8), input_finished_ ? 0 : BelowCanTake(Below()));
+    const auto writers = std::min<uint64_t>({contexts_, (free - std::min(free, kept)) / each, rows / RowsOfStretch()});
+    claims_.Needs(writers > 1 ? writers * each : 0);
+    return writers;
   }
 
   // About a block. If rows are of different lengths, it can be more than one.
@@ -2451,9 +2462,11 @@ class SortState {
     if (writer_->working()) return writer_->Step(query, index);
     if (index) return InvokeResult::Waiting;
     auto& ext = *external_;
-    ext.largest_frame = std::max(ext.largest_frame, writer_->largest());
+    claims_.Needs(0);
     ForgetOrder();  // So that there is room for the list of blocks.
-    ext.index.emplace(writer_->Index(resource_.get()));
+    auto [blocks, largest] = writer_->End(resource_.get());
+    ext.index.emplace(std::move(blocks));
+    ext.largest_frame = std::max(ext.largest_frame, largest);
     writes_run_.store(false, std::memory_order_release);
     return FinishRun();
   }

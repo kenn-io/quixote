@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "batch.h"
@@ -37,9 +38,10 @@ class RunWriter {
   // Begins with the rows from `begin` to `end`. Nobody works on another run any more.
   void Begin(std::shared_ptr<SpillFile> file, uint64_t begin, uint64_t end, uint64_t stretch, std::size_t contexts);
   bool working() const { return working_.load(std::memory_order_acquire); }
-  // Once all is written.
-  RunIndex Index(std::pmr::memory_resource* resource) const;
-  uint64_t largest() const;
+  // Once all is written: lets go of the file, and gives the index of the run and how long its largest block is.
+  std::pair<RunIndex, uint64_t> End(std::pmr::memory_resource* resource);
+  // How many runs more than one context has written so far, for tests.
+  static std::atomic<uint64_t>& Shared();
   InvokeResult Step(QueryState& query, std::size_t context);
 
  private:

@@ -20,20 +20,19 @@ RunWriter::RunWriter(std::pmr::memory_resource* resource, Sort sort, std::size_t
 void RunWriter::Begin(std::shared_ptr<SpillFile> file, uint64_t begin, uint64_t end, uint64_t stretch, std::size_t contexts) {
   std::lock_guard lock(mutex_);
   file_ = std::move(file);
-  for (auto& worker : workers_) {
-    worker.index = RunIndex(worker.rows.get_allocator().resource());
-    worker.rows.clear();
-    worker.largest = 0;
-  }
   next_ = begin, end_ = end, stretch_ = stretch;
   allowed_ = std::min(contexts, workers_.size());
   working_.store(true, std::memory_order_release);
 }
 
-RunIndex RunWriter::Index(std::pmr::memory_resource* resource) const {
+std::pair<RunIndex, uint64_t> RunWriter::End(std::pmr::memory_resource* resource) {
   RunIndex index(resource);
-  std::size_t blocks = 0, bytes = 0;
-  for (const auto& worker : workers_) blocks += worker.index.size(), bytes += worker.index.key_bytes();
+  std::size_t blocks = 0, bytes = 0, writers = 0;
+  uint64_t largest = 1;
+  for (const auto& worker : workers_) {
+    blocks += worker.index.size(), bytes += worker.index.key_bytes(), writers += worker.index.size() > 0;
+    largest = std::max(largest, worker.largest);
+  }
   index.Reserve(blocks, bytes);
   // Each context has written its blocks in their order, unless it went on with what another one gave back.
   std::pmr::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> order(resource);
@@ -42,13 +41,20 @@ RunIndex RunWriter::Index(std::pmr::memory_resource* resource) const {
     for (uint32_t block = 0; block < workers_[w].rows.size(); ++block) order.push_back({workers_[w].rows[block], {w, block}});
   std::sort(order.begin(), order.end());
   for (const auto& [row, at] : order) index.Append(workers_[at.first].index, at.second);
-  return index;
+  // A merge must be able to give the disk back once it has read the run.
+  file_.reset();
+  for (auto& worker : workers_) {
+    worker.index = RunIndex(resource);
+    std::pmr::vector<uint64_t>(resource).swap(worker.rows);
+    worker.largest = 0;
+  }
+  if (writers > 1) Shared().fetch_add(1, std::memory_order_relaxed);
+  return {std::move(index), largest};
 }
 
-uint64_t RunWriter::largest() const {
-  uint64_t largest = 1;
-  for (const auto& worker : workers_) largest = std::max(largest, worker.largest);
-  return largest;
+std::atomic<uint64_t>& RunWriter::Shared() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
 }
 
 // With the lock held. Whether there is something left to write.

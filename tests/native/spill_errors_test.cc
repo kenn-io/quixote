@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -27,8 +28,10 @@
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "run_writer.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "sort.h"
 #include "test_platform.h"
 
 namespace {
@@ -123,7 +126,7 @@ const std::vector<Shape> kShapes{
 
 struct Engine {
   explicit Engine(unsigned threads, uint64_t disk = 64 << 20)
-      : threads(threads), runtime(MakeTestRuntime({.cpu_threads = threads, .io_threads = 1, .memory_limit = 64 << 20, .spill_directory = directory.path, .max_spill_bytes = disk})), session(runtime, 32 << 20) { session.Execute(kTable); }
+      : threads(threads), runtime(MakeTestRuntime({.cpu_threads = threads, .io_threads = threads, .memory_limit = 64 << 20, .spill_directory = directory.path, .max_spill_bytes = disk})), session(runtime, 32 << 20) { session.Execute(kTable); }
   std::vector<std::string> Rows(const Shape& shape) {
     std::vector<std::string> rows;
     auto stream = session.Sql(shape.sql).Stream({.memory_limit = (shape.kib + shape.kib_per_thread * (threads - 1)) << 10});
@@ -231,6 +234,11 @@ void ADirectoryThatCannotBe() {
 int main() {
   RUN(EachCallThatFails(1));
   RUN(EachCallThatFails(4));
+  // With such short blocks, several threads write a run of a sort to the same file at once.
+  sort_step_rows.piece = 4 << 10;
+  RUN(EachCallThatFails(4));
+  std::cout << "  " << RunWriter::Shared() << " runs written by several threads" << std::endl;
+  CHECK(RunWriter::Shared() > 20);
   RUN(ManyFailuresTakeNoRoom());
   RUN(ADirectoryThatCannotBe());
 }
