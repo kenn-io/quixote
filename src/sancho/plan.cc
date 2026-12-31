@@ -337,7 +337,7 @@ class Planner {
     std::vector<const Value*> inner, both;  // The parts of the condition that read only such a row, or the current one as well.
     std::string lower, upper, known;
     std::vector<const Value*> values;
-    bool decimals = false;          // Whether a key is one.
+    bool needs_join = false;        // Whether a key is of a type that the window join does not take.
   };
 
   // The rows of one table while its steps are computed.
@@ -959,15 +959,15 @@ class Planner {
           continue;
         }
         // Where two values have to be equal, the join looks for them.
-        const auto kind = condition->parts.empty() ? Kind::Float : condition->parts[0]->type.kind;
         const auto of = [&](std::size_t i) { return Reads(*condition->parts[i], value.step); };
         const std::pair mine{false, true}, theirs{true, false};
-        if (condition->op != Op::Equal || kind == Kind::Float || !((of(0) == mine && of(1) == theirs) || (of(0) == theirs && of(1) == mine))) {
+        if (condition->op != Op::Equal || !((of(0) == mine && of(1) == theirs) || (of(0) == theirs && of(1) == mine))) {
           other.both.push_back(condition);
           continue;
         }
         const std::size_t outer = of(0) == mine ? 0 : 1;
-        other.decimals = other.decimals || kind == Kind::Decimal;
+        const auto kind = condition->parts[0]->type.kind;
+        other.needs_join = other.needs_join || kind == Kind::Decimal || kind == Kind::Float;
         const auto current = Compile(work, *condition->parts[outer]);
         work.steps[value.step] = rows.names;
         const auto there = Compile(work, *condition->parts[1 - outer]);
@@ -1090,8 +1090,8 @@ class Planner {
     };
     const bool cut = lookup.lower || lookup.upper || lookup.known;
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
-    const auto around = cut && alone && !other.decimals ? AroundOne(work, lookup) : std::nullopt;
-    const auto between = cut && alone && !other.decimals && !around ? Between(lookup, other) : std::nullopt;
+    const auto around = cut && alone && !other.needs_join ? AroundOne(work, lookup) : std::nullopt;
+    const auto between = cut && alone && !other.needs_join && !around ? Between(lookup, other) : std::nullopt;
     const auto join = [&](const Query& with, const Names& left, const Names& right) {
       const auto out = work.query.Join(with, left, right, JoinType::Left);
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
