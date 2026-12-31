@@ -75,6 +75,9 @@ struct RadixGroupLayout {
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
+  // The inputs of MIN and MAX that are fixed-width numbers, dates, timestamps, booleans, floats, or decimals.
+  struct ExtremeNumber { size_t offset, bit; uint8_t bytes; bool largest, wide128, floating, float32; };
+  std::vector<ExtremeNumber> extreme_numbers;
   // The keys start with so many words, and may end with half of one.
   size_t key_words = 0;
   bool key_half = false;

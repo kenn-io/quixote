@@ -182,10 +182,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
       }
     } else {
       const bool extreme = agg->op == Op::Min || agg->op == Op::Max;
-      if (in_type.has_byte_offsets() && extreme)
+      if (in_type.has_byte_offsets() && extreme) {
         layout.extreme_texts.push_back({texts, K + layout.aggs.size(), agg->op == Op::Max});
-      else
+      } else if (!(extreme && !StagesRowState(*agg))) {
         layout.mergeable = false;
+      }
       if (agg->op == Op::KeepNumber) {
         const bool decimal = agg->type.id() == TypeId::Decimal128;
         layout.aggs.push_back({AggKind::KeptNumber, uint8_t(sizeof(UInt128) + (decimal ? sizeof(Int128) : 8)), decimal});
@@ -208,10 +209,24 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
     for (auto& key : layout.keys) if ((key.bytes == 4) == narrow) key.offset = std::exchange(off, off + key.bytes);
   layout.key_words = (off - keys_begin) / 8;
   layout.key_half = (off - keys_begin) % 8 != 0;
-  const size_t keys_end = off;
   for (const bool narrow : {true, false})
     for (auto& agg : layout.aggs) if ((agg.bytes == 4) == narrow) agg.offset = std::exchange(off, off + agg.bytes);
-  layout.has_sums = off > keys_end;
+  layout.has_sums = false;
+  for (size_t a = 0; a < A; ++a) {
+    const auto& slot = layout.aggs[a];
+    const auto& agg = *plan.values[a];
+    if (slot.kind == AggKind::SumInt || slot.kind == AggKind::AvgInt ||
+        slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64 ||
+        slot.kind == AggKind::SumDecimal128 || slot.kind == AggKind::AvgDecimal128) {
+      layout.has_sums = true;
+    } else if ((agg.op == Op::Min || agg.op == Op::Max) &&
+               (slot.kind == AggKind::ExtendedScalar64 || slot.kind == AggKind::ExtendedDecimal128)) {
+      const Type in_type = agg.left->type;
+      layout.extreme_numbers.push_back({slot.offset, K + a, slot.bytes, agg.op == Op::Max,
+                                        slot.kind == AggKind::ExtendedDecimal128, in_type.is_floating(),
+                                        in_type == Type::Float32});
+    }
+  }
   layout.row_stride = off;
   for (const auto& key : layout.keys) if (key.kind == KeyKind::Text) layout.text_offsets.push_back(key.offset);
   for (const auto& agg : layout.aggs)
@@ -848,6 +863,25 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
     if (*first < *second) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
+  for (const auto& extreme : layout_.extreme_numbers) {
+    if (!GetValidBit(row, extreme.bit)) [[unlikely]] continue;
+    if (extreme.wide128) {
+      Int128 staged, next;
+      std::memcpy(&staged, row + extreme.offset, sizeof(staged));
+      std::memcpy(&next, src + extreme.offset, sizeof(next));
+      if (extreme.largest ? (next > staged) : (next < staged))
+        std::memcpy(row + extreme.offset, &next, sizeof(next));
+    } else {
+      const int64_t staged = FetchLane(row + extreme.offset, extreme.bytes);
+      const int64_t next = FetchLane(src + extreme.offset, extreme.bytes);
+      const bool better = extreme.floating
+          ? (FloatCompare(extreme.float32 ? static_cast<double>(Float32Value(next)) : std::bit_cast<double>(next),
+                          extreme.float32 ? static_cast<double>(Float32Value(staged)) : std::bit_cast<double>(staged)) ==
+             (extreme.largest ? 1 : -1))
+          : (extreme.largest ? (next > staged) : (next < staged));
+      if (better) StoreLane(row + extreme.offset, next, extreme.bytes);
+    }
+  }
   row[kRepeatOffset] = static_cast<std::byte>(repeats);
   return true;
 }
@@ -1535,7 +1569,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
       else if (entry) *entry = tag(r) | st.count;
     }
-    if (look && !layout_.extreme_texts.empty()) {
+    if (look && (!layout_.extreme_texts.empty() || !layout_.extreme_numbers.empty())) {
       w.look_backoff = joined >= n / 4 ? 0 : std::clamp<uint32_t>(2 * w.look_backoff, 1, 64);
       w.tiles_without_look = w.look_backoff;
     }
