@@ -69,7 +69,8 @@ on memory is a number of bytes: `"64 MiB"`, as in Python, is an error here.
 quixote.adbc.connect(db_kwargs={"quixote.memory_limit": str(64 * 1024 * 1024)})
 ```
 
-This gives each query 16 MiB, a quarter. Read resolved values with
+This gives each query 16 MiB, a quarter, and up to half to a statement such as `INSERT` or
+`CREATE TABLE ... AS` that is [alone](python.md#runtimes-sessions-and-limits). Read resolved values with
 `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
 | Option | Unit | Default |
@@ -77,7 +78,7 @@ This gives each query 16 MiB, a quarter. Read resolved values with
 | `quixote.cpu_threads` | threads | The hardware threads that the process may use, often two for each core |
 | `quixote.io_threads` | threads | `min(cpu_threads, 8)` |
 | `quixote.memory_limit` | bytes | 80% of the memory of the machine or the container, however much of it is free. [Less in a small container](python.md#runtimes-sessions-and-limits) |
-| `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit` |
+| `quixote.query_memory_limit` | bytes | A quarter of `quixote.memory_limit`. A limit that you set stays exact |
 | `quixote.kept_memory_limit` | bytes | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
 
 ## Other languages

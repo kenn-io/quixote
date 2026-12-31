@@ -816,7 +816,7 @@ void Bind(nb::module_& module) {
     })
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
+  nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit, and a query that is alone can get up to half. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
     .def("__init__", [](PySession* self, nb::handle runtime, nb::handle memory) {
       nb::object default_rt;
       nb::object env_query_limit = nb::none();
@@ -1688,6 +1688,7 @@ void Bind(nb::module_& module) {
     .def_ro("peak_working_bytes", &QueryProfile::peak_working_bytes)
     .def_ro("peak_spilled_bytes", &QueryProfile::peak_spilled_bytes)
     .def_ro("total_spilled_bytes", &QueryProfile::total_spilled_bytes)
+    .def_ro("memory_limit", &QueryProfile::memory_limit, "How much memory the query could use in the end. If nobody has set its limit,\nthat can be more than session.query_memory_limit.")
     .def_ro("cpu_threads", &QueryProfile::cpu_threads)
     .def_ro("io_threads", &QueryProfile::io_threads)
     .def_ro("spans_dropped", &QueryProfile::spans_dropped);

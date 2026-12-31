@@ -500,7 +500,7 @@ struct ProfiledBudgetState final : BudgetState {
     }
     return working;
   }
-  void Grew() noexcept override { profile.peak_reserved = reservation; }
+  void Grew() noexcept override { profile.Grew(limit); }
   QueryProfiler& profile;
 };
 }  // namespace

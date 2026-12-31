@@ -21,7 +21,7 @@ template<class F> void VisitProfileMetrics(const OperatorProfile& p, F emit) {
 template<class F> void VisitProfileMetrics(const QueryProfile& p, F emit) {
 #define FIELD(x) emit(#x, p.x)
   FIELD(total_wall_ns); FIELD(total_cpu_ns); FIELD(start_unix_ns); FIELD(peak_working_bytes);
-  FIELD(peak_reserved_bytes); FIELD(peak_spilled_bytes); FIELD(total_spilled_bytes);
+  FIELD(peak_reserved_bytes); FIELD(peak_spilled_bytes); FIELD(total_spilled_bytes); FIELD(memory_limit);
   FIELD(cpu_threads); FIELD(io_threads); FIELD(spans_dropped);
 #undef FIELD
 }
@@ -77,6 +77,8 @@ class QueryProfiler {
   QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads);
   uint64_t Reservation(uint64_t plan, uint64_t limit) const;
   void Admit(const std::shared_ptr<QueryBudget>& budget);
+  // The query has got more. Under the mutex of the ledger.
+  void Grew(uint64_t limit) noexcept { peak_reserved = result_.memory_limit = limit; }
   void Seal();
   ProfileSlot* Operator(std::string name, std::string detail = {});
   uint64_t Now() const;
