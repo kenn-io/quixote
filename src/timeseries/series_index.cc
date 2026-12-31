@@ -77,12 +77,12 @@ void CheckSeriesTypes(const Schema& schema, const SeriesColumns& columns) {
   for (const auto key : columns.keys) {
     const auto type = schema.fields[key].type;
     if (!type.integer_bits() && !type.has_byte_offsets() && !type.is_date() && !type.is_time() &&
-        type != Type::Boolean && type.id() != TypeId::Timestamp)
+        type != Type::Boolean && type.id() != TypeId::Timestamp && !type.is_duration())
       throw EngineError(ErrorCode::Type, "a series key must be an integer, boolean, string, date or time, not " +
                                              type.ToString());
   }
   const auto time = schema.fields[columns.time].type;
-  if (!time.integer_bits() && !time.is_date() && !time.is_time() && time.id() != TypeId::Timestamp)
+  if (!time.integer_bits() && !time.is_date() && !time.has_unit())
     throw EngineError(ErrorCode::Type, "the time of a series must be a timestamp, date, time or integer, not " +
                                            time.ToString());
 }

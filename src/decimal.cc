@@ -192,6 +192,14 @@ double DecimalSum::Average(uint64_t count, int scale) const noexcept {
   return quotient + Rest(sum, divisor, quotient) / units;
 }
 
+int64_t DecimalSum::WholeAverage(uint64_t count) const noexcept {
+  const auto sum = std::bit_cast<Int128>(low);  // Fewer than 2^64 numbers of 64 bits.
+  const auto rows = static_cast<Int128>(count);
+  const auto whole = sum / rows, rest = sum % rows, twice = 2 * (rest < 0 ? -rest : rest);
+  const bool away = twice > rows || (twice == rows && whole % 2 != 0);
+  return static_cast<int64_t>(whole + (away ? (sum < 0 ? -1 : 1) : 0));
+}
+
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {
   const auto sign = low >> 127;
   if (high != (sign ? ~UInt128{0} : 0)) return false;

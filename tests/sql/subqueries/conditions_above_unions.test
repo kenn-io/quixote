@@ -204,3 +204,91 @@ statement error Invalid
 SELECT count(*) FROM (SELECT day AS d, (SELECT shop FROM y2 WHERE y2.day > 0) AS x FROM y1 UNION ALL SELECT day, shop FROM y3) t WHERE d > 21
 ----
 scalar subquery returned more than one row
+
+# A constant that each branch gives to its rows. The planner knows which branches have it, also for tables in memory.
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT year, day, note FROM sales WHERE year = 2012 ORDER BY day
+----
+year int64  day int64  note utf8
+2012        21         x
+2012        22         y
+2012        23         z
+
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT day, label FROM sales WHERE label LIKE '%s%' AND shop = 2 ORDER BY day
+----
+day int64  label utf8
+2          first
+5          first
+12         second
+
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT year, count(*) AS n FROM sales WHERE label IS NULL OR day = 11 GROUP BY year ORDER BY year
+----
+year int64  n int64
+2011        1
+2012        3
+
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT count(*) AS n, max(day) AS d FROM sales WHERE year = 1999
+----
+n int64  d int64
+0        NULL
+
+# Parts of a condition that a constant decides, and one that is NULL there.
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT year, day FROM sales WHERE (year > 2011 AND day < 23) OR (year = 2011 AND day >= 13) OR (label = 'first' AND shop = 3) ORDER BY year, day
+----
+year int64  day int64
+2010        NULL
+2011        13
+2011        14
+2012        21
+2012        22
+
+query
+WITH sales AS (SELECT 2010 AS year, 'first' AS label, * FROM y1 UNION ALL SELECT 2011, 'second', * FROM y2 UNION ALL SELECT 2012, NULL, * FROM y3)
+SELECT year, day FROM sales WHERE (label <> 'first' OR day = 1) AND NOT (label = 'second' AND day < 14) ORDER BY year, day
+----
+year int64  day int64
+2010        1
+2011        14
+
+# The constant is computed, of another type in each branch, or beside a LIMIT, a grouping and a condition of the branch.
+query
+SELECT k, day FROM (SELECT 1 + 1 AS k, day FROM y1 UNION ALL SELECT 2.5, day FROM y2 UNION ALL SELECT day, day FROM y3) t WHERE k > 2 AND k < 23 ORDER BY day
+----
+k decimal128(20, 1)  day int64
+2.5                  11
+2.5                  12
+2.5                  13
+2.5                  14
+21.0                 21
+22.0                 22
+
+query
+SELECT k, day FROM (SELECT 1 AS k, day FROM y1 WHERE day > 3 UNION ALL (SELECT 2, day FROM y2 ORDER BY day LIMIT 1) UNION ALL SELECT 3, max(day) FROM y3) t WHERE k <> 1 ORDER BY k
+----
+k int64  day int64
+2        11
+3        23
+
+# A view on a view, and a branch that is a union itself.
+query
+WITH a AS (SELECT 1 AS part, day FROM y1 UNION ALL SELECT 2, day FROM y2), b AS (SELECT 'old' AS age, * FROM a UNION ALL SELECT 'new', 3, day FROM y3)
+SELECT age, part, count(day) AS n FROM b WHERE age = 'old' AND part = 2 GROUP BY age, part
+----
+age utf8  part int64  n int64
+old       2           4
+
+# The subquery has two rows for one value. That is an error, although the constant wants no row of this branch.
+skipif duckdb
+statement error Invalid
+SELECT count(*) FROM (SELECT 1 AS k, day, (SELECT shop FROM y2 WHERE y2.day > 0) AS x FROM y1 UNION ALL SELECT 2, day, shop FROM y3) t WHERE k = 2
+----
+scalar subquery returned more than one row

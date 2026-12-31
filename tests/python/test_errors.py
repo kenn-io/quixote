@@ -24,7 +24,7 @@ def test_binding_errors():
         with pytest.raises(TypeError):
             q.select(qe.col("x") + qe.col("b"))
         with pytest.raises(NotImplementedError):
-            session.from_arrow(pa.array([1], type=pa.duration("ms")))
+            session.from_arrow(pa.nulls(1))
 
 
 # A row that fails names the operator that failed on it, wherever the expression is

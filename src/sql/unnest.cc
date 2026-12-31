@@ -64,7 +64,7 @@ std::optional<Expr> NullPlaceholder(Type type) {
     case TypeId::Utf8: return LitUtf8("");
     case TypeId::kLargeUtf8: return LitUtf8("").Cast(type);
     case TypeId::Date32: return Lit(std::chrono::sys_days{});
-    case TypeId::Timestamp: return LitTicks(0, type);
+    case TypeId::Timestamp: case TypeId::kDuration: return LitTicks(0, type);
     case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
     case TypeId::UInt8: case TypeId::UInt16: case TypeId::UInt32: case TypeId::UInt64:
     case TypeId::Float32: case TypeId::Float64: case TypeId::Decimal128:

@@ -74,7 +74,7 @@ inline void AddIntBounds(const Column& column, const Type& type, uint64_t row, u
     case TypeId::Int8: AddBounds<int8_t>(column, row, rows, bounds); break;
     case TypeId::Int16: AddBounds<int16_t>(column, row, rows, bounds); break;
     case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(column, row, rows, bounds); break;
-    case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(column, row, rows, bounds); break;
+    case TypeId::Int64: case TypeId::Timestamp: case TypeId::kDuration: AddBounds<int64_t>(column, row, rows, bounds); break;
     default: break;
   }
 }

@@ -384,12 +384,15 @@ std::optional<Bytes> Decode(quixote::detail::parquet_gzip::Decoder& decoder, con
   std::unique_ptr<uint8_t[]> in(new uint8_t[page.size()]), out(new uint8_t[size + guard]);
   std::ranges::copy(page, in.get());
   std::memset(out.get(), 0xa5, size + guard);
+  // A step can go over what it was given by two literals and the longest copy.
+  constexpr size_t kOver = 2 + 258 - 1;
+  size_t steps = 0;
   bool good = false;
   try {
     decoder.Begin(std::as_bytes(std::span(in.get(), page.size())), std::as_writable_bytes(std::span(out.get(), size)));
     // Every step takes from its quantum, so that a query can stop here.
-    for (size_t steps = 0;; ++steps) {
-      CHECK(steps <= 2 * (page.size() + size) + 100);
+    for (;;) {
+      CHECK(++steps <= 2 * (page.size() + size) + 100);
       size_t quantum = step;
       if (decoder.Advance(quantum)) break;
       CHECK(!quantum);
@@ -398,6 +401,7 @@ std::optional<Bytes> Decode(quixote::detail::parquet_gzip::Decoder& decoder, con
   } catch (const quixote::EngineError& error) {
     CHECK(error.code() == quixote::ErrorCode::Invalid);
   }
+  if (good && step < size) CHECK(steps >= size / (step + kOver));
   CHECK(std::all_of(out.get() + size, out.get() + size + guard, [](uint8_t byte) { return byte == 0xa5; }));
   return good ? std::optional(Bytes(out.get(), out.get() + size)) : std::nullopt;
 }

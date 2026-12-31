@@ -145,13 +145,13 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
       col_type.id() == TypeId::Int32 || col_type.id() == TypeId::Int64 ||
       col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
       col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-      col_type.id() == TypeId::kTime64;
+      col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (!is_dec_col && !is_int_like_col) return std::nullopt;
 
   // Temporal columns only compare directly with matching temporal units (not scaled decimals).
   const bool is_temporal = col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
                            col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-                           col_type.id() == TypeId::kTime64;
+                           col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (is_temporal && lit.type != col_type) return std::nullopt;
 
   const int target_scale = is_dec_col ? col_type.scale() : 0;
