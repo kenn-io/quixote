@@ -113,10 +113,13 @@ Only `read_parquet` also takes:
 - `binary_as_string => true` after the path, for files that
   [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
   `binary_as_string = true` means the same.
+- `union_by_name => true` after the path, for
+  [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
+  where a file does not have it, and gets a common type.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
-glob. Glob matches are read in sorted path order, and all matched files must
-have the same schema.
+glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
+reads a column that the files do not all have with one type.
 
 ## Query Vortex files
 
@@ -543,6 +546,8 @@ is special about some of them.
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`, or a `FLOAT` beside a
   `FLOAT`: `1 / '2.5'` is 0.4. If it cannot be converted, the statement fails before it runs.
+  A quoted time keeps its digits. Beside a column in seconds, `'2024-05-05 10:00:00.5'` is one in
+  milliseconds, so no value of that column is equal to it, and `coalesce` gives milliseconds.
   Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.

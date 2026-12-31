@@ -86,7 +86,7 @@ endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
-  src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
+  src/time_format.cc src/needed_parts.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
@@ -231,7 +231,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -274,6 +274,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(write_file_test PRIVATE Quixote::parquet)
     add_test(NAME write_file COMMAND write_file_test)
     set_tests_properties(write_file PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(needed_parts_test tests/native/needed_parts_test.cc)
+    target_include_directories(needed_parts_test PRIVATE src tests/support)
+    target_link_libraries(needed_parts_test PRIVATE Quixote::parquet)
+    add_test(NAME needed_parts COMMAND needed_parts_test)
+    set_tests_properties(needed_parts PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_output_file_test tests/native/parquet_output_file_test.cc)
     target_include_directories(parquet_output_file_test PRIVATE src tests/support)
     target_link_libraries(parquet_output_file_test PRIVATE Quixote::parquet)

@@ -838,6 +838,21 @@ trades.window_join(
 - To choose among the quotes, filter them before the join. Then the last one of those is valid.
 - `closed` changes nothing for a row exactly at the start: it was valid then, so it counts.
 
+**`time_mean()` is the mean over time:** each value counts for as long as it holds, which is until the next row of its
+series comes, or until the end of the range. Only `window_join()` has it, and the range needs an end.
+
+- It always begins with the row that was valid at the start, also without `valid_at_start`. If there is none, it
+  begins with the first row of the range.
+- The time of a null does not count. To leave out other values, make them null, as in
+  `qe.null_if(qe.col("bid"), 0).time_mean()`.
+- If no time counts at all, the result is that of a range which ends a moment later: the value that holds at the
+  end, or null. So a range without any length gives the value that is valid then.
+- With `valid_at_start=timedelta(minutes=5)`, `avg()` takes the row before the start if it is at most 5 minutes old
+  there. `time_mean()` counts every value until it is 5 minutes old, which can be in the middle of the range.
+- Integers and decimals are rounded to a `double` first. The result never lies outside of the values, and a value that
+  does not change comes out as it is. Of several rows with one time the last one counts.
+- The time cannot be a date yet.
+
 The left rows can be in any order. If they are many, it is quicker to sort them by time
 first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
 right rows again for each batch of left rows.

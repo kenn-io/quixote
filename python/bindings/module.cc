@@ -875,7 +875,7 @@ void Bind(nb::module_& module) {
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
-                           std::optional<std::vector<std::string>> columns, bool binary_as_string) -> std::unique_ptr<PyQuery> {
+                           std::optional<std::vector<std::string>> columns, bool binary_as_string, bool union_by_name) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_PARQUET
       std::vector<std::string> paths;
       if (PyUnicode_Check(path.ptr()) || PyBytes_Check(path.ptr()) || PyByteArray_Check(path.ptr()) ||
@@ -886,13 +886,14 @@ void Bind(nb::module_& module) {
       }
       WithoutGil unlock;
       return std::make_unique<PyQuery>(
-          detail::parquet_scan::ScanParquetPaths(*self.value, paths, std::move(columns), binary_as_string), self.value);
+          detail::parquet_scan::ScanParquetPaths(*self.value, paths, std::move(columns), {.binary_as_string = binary_as_string, .union_by_name = union_by_name}), self.value);
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
-    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "binary_as_string"_a = false,
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "binary_as_string"_a = false, "union_by_name"_a = false,
        "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\n"
-       "With binary_as_string, bytes are text where a file does not say what they are.\nMetadata is read during planning; data reads and decode run on execution.")
+       "With binary_as_string, bytes are text where a file does not say what they are.\n"
+       "With union_by_name, a column is NULL where a file does not have it, and has a common type.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("scan_vortex", [](PySession& self, nb::handle path,
                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_VORTEX
@@ -1342,6 +1343,10 @@ void Bind(nb::module_& module) {
          "Read the last row of the window frame.")
     .def("nth_value", &Expr::NthValue, "n"_a, nb::kw_only(), "ignore_nulls"_a = false,
          "Read the nth row of the window frame, counted from one. A shorter frame returns null.")
+    .def("time_mean", &Expr::TimeMean,
+         "The mean over time in a window join whose range has an end: each value counts for as long as it holds, which is until\n"
+         "the next row of its series. It begins with the row that was valid at the start, also without valid_at_start. The time of\n"
+         "a null does not count. If no time counts at all, the result is the value that holds at the end.")
     .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
       if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
         throw nb::value_error("give one of span, half_life and alpha");

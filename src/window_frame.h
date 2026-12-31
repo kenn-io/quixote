@@ -42,6 +42,15 @@ struct SortedInput {
   std::span<const size_t> partitions;  // The first peer group of each partition, then the end.
   size_t peer_base = 0;
 };
+// What a mean over time needs besides the rows: from when to when each output row looks, and how long each row holds.
+struct TimeSpans {
+  struct Span { Int128 start, end; };
+  const int64_t* times;  // Of the rows by their number.
+  Int128 unit;           // One unit of these times. All other times and lengths here are in the same smaller parts of it.
+  std::optional<Int128> valid_for;  // How long a value holds at most.
+  std::span<const RowRange> ranges;  // With the row that was valid at the start.
+  std::span<const Span> spans;
+};
 class FramedFunctions;
 
 // Evaluates the functions of a window that need more than a running aggregate:
@@ -90,7 +99,7 @@ class RangeFunctions {
   ~RangeFunctions();
   // `starts` has the first row of each batch. Every output row belongs to one stretch. These can be in any order.
   Column Evaluate(size_t function, Type output, std::span<const Batch> batches, std::span<const size_t> starts,
-                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query);
+                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query, const TimeSpans* spans = nullptr);
 
  private:
   struct State;

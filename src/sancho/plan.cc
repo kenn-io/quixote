@@ -671,6 +671,7 @@ class Planner {
       case Op::Corr: return detail::ExprAccess::CorrIfVaried(of, Argument(work, value, 1));
       case Op::First: return of.FirstValue(true);
       case Op::Last: return of.LastValue(true);
+      case Op::TimeMean: return of.TimeMean();
       default: return detail::ExprAccess::ArgExtreme(of, Argument(work, value, 1), value.op == Op::ArgMax, {}, {});
     }
   }
@@ -779,7 +780,7 @@ class Planner {
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
       case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
-      case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax:
+      case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax:
       case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
         return {};
@@ -995,6 +996,7 @@ class Planner {
   struct Around {
     const Value* moment = nullptr;
     TimeRange range = {};
+    std::optional<FrameBound> held_until = {};
   };
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
@@ -1022,6 +1024,8 @@ class Planner {
       auto [moment, by] = Apart(work, *lookup.known);
       if (!same(moment) || __builtin_sub_overflow(by, core_[lookup.table].delay, &by)) return {};
       if (lookup.valid && by < start) return {};  // Among the rows that are known by then one is still valid at the start.
+      // Until the end nobody knows of a later row, so for a mean over time the last value holds until then.
+      if (end) out.held_until = {*end, "nanosecond"};
       if (!end || by < *end) end = by, out.range.include_end = true;
     }
     if (end) out.range.end = {*end, "nanosecond"};
@@ -1047,6 +1051,7 @@ class Planner {
     const auto aggregates = [&](bool window, bool every_group = false) {
       std::vector<Expr> out;
       for (const auto* value : other.values) {
+        if (value->op == Op::TimeMean && !window) continue;  // See JoinOverTime().
         const detail::PlaceScope there(PlaceOf(work.text, value->place));
         if (every_group && value->op == Op::Sum && value->type.kind == Kind::Int) {
           out.push_back(Argument(work, *value, 0).Cast(quixote::Type::Decimal128(19, 0)).Sum().Alias(AggregateThere(work, *value)));
@@ -1068,7 +1073,7 @@ class Planner {
       std::erase_if(order, [&](const SortKey& key) { return key.name == other.found[*table.time] || std::ranges::find(other.right, key.name) != other.right.end(); });
       if (!order.empty() && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; }))) rows = rows.Sort(order);
       const auto moment = PlainThere(work, *around->moment);
-      work.query = work.query.WindowJoin(rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range);
+      work.query = detail::QueryAccess::WindowJoin(work.query, rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range, around->held_until);
     } else if (!cut && alone) {
       if (other.left.empty()) {
         // One result for all rows.
@@ -1110,10 +1115,53 @@ class Planner {
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
       auto both = work.query.Join(rows, other.left, other.right, JoinType::Inner);
       if (!conditions.empty()) both = both.Filter(sql::FoldBalanced(std::move(conditions), &Expr::And));
-      const auto number = Fresh();
-      join(both.GroupBy({Col(work.row).Alias(number)}, aggregates(false)), {work.row}, {number});
+      if (auto values = aggregates(false); !values.empty()) {
+        const auto number = Fresh();
+        join(both.GroupBy({Col(work.row).Alias(number)}, std::move(values)), {work.row}, {number});
+      }
+      if (std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::TimeMean; })) JoinOverTime(work, lookup, other, both, order);
     }
     work.steps[step].clear();
+  }
+
+  // Adds the means over time, where `both` has the rows that a cut lets through beside each row of this table. They become a series for each of these rows,
+  // which begins at its start.
+  void JoinOverTime(Work& work, const Lookup& lookup, const Other& other, const Query& both, const std::vector<SortKey>& order) {
+    const auto begin = Col(There(work, other.found, *core_[lookup.table].time)), until = Col(other.upper);
+    const auto row = Fresh(), time = Fresh(), added = Fresh(), runs_out = Fresh();
+    std::vector<Expr> columns{Col(work.row).Alias(row), (lookup.lower ? Greatest({begin, Col(other.lower)}) : begin).Alias(time), Lit(false).Alias(added)}, means;
+    const auto moment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
+    if (lookup.valid_for) {
+      // A value that is not too old at the end needs no other row for that. No time is so late that this one would not fit.
+      const auto least = LitTicks(std::numeric_limits<int64_t>::min() + *lookup.valid_for, moment);
+      columns.push_back(IfElse(begin.Less(Earlier(Greatest({until, least}), *lookup.valid_for)), Earlier(begin, -*lookup.valid_for), LitNull(moment)).Alias(runs_out));
+    }
+    Names values;
+    for (const auto* value : other.values) {
+      if (value->op != Op::TimeMean) continue;
+      const detail::PlaceScope there(PlaceOf(work.text, value->place));
+      columns.push_back(Argument(work, *value, 0).Alias(values.emplace_back(Fresh())));
+      means.push_back(Col(values.back()).TimeMean().Alias(AggregateThere(work, *value)));
+    }
+    std::vector<SortKey> in_order{{time}, {added}};
+    for (const auto& key : order) {
+      const auto name = Fresh();
+      columns.push_back(Col(key.name).Alias(name));
+      in_order.push_back({name, key.descending});
+    }
+    auto rows = both.Select(std::move(columns));
+    if (lookup.valid_for) {
+      // From then on until the next row comes the value is missing.
+      const auto next = Fresh();
+      const auto names = rows.schema().fields;
+      auto old = rows.Window({row}, in_order, {Col(time).Lead().Alias(next)}).Filter(Col(runs_out).Less(Col(next)).Or(Col(next).IsNull().And(Col(runs_out).IsNotNull())));
+      std::vector<Expr> of_old;
+      for (const auto& field : names) of_old.push_back((field.name == row ? Col(row) : field.name == time ? Col(runs_out) : field.name == added ? Lit(true) : LitNull(field.type)).Alias(field.name));
+      rows = rows.UnionAll(old.Select(std::move(of_old)));
+    }
+    TimeRange range;
+    range.end = {0, "nanosecond"};
+    work.query = work.query.WindowJoin(rows.Sort(std::move(in_order)), {work.row}, {row}, other.upper, time, std::move(means), std::move(range));
   }
 
   // Adds a column with the number of the row that is valid where a cut begins: the last one up to then that is known. `rows` are in their order.
@@ -1302,7 +1350,7 @@ class Planner {
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
       case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
-      case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax: {
+      case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
         if (OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) out = out.Cast(quixote::Type::Int64);
         if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});

@@ -39,6 +39,7 @@ Expr Expr::EwmMeanByTime(int64_t count, std::string unit) const {
   if (count <= 0) throw EngineError(ErrorCode::Invalid, "the half-life of an exponentially weighted mean must be positive");
   return detail::ExprAccess::Make({detail::Op::EwmMean, std::move(unit), 1, Type::Float64, node_, Lit(count).node_});
 }
+Expr Expr::TimeMean() const { return detail::ExprAccess::Make({detail::Op::TimeMean, {}, 0, Type::Float64, node_}); }
 Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
   return ReadValue(detail::Op::Lag, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
 }

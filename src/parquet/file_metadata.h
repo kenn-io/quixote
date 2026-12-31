@@ -25,19 +25,33 @@ struct ValueEncoding {
   // Not 0 for texts and bytes that are all as long, so that the file has no lengths: how many bytes each has there. The
   // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
   uint32_t fixed = 0;
-  bool uuid = false;  // The column has the texts of these UUIDs.
-  bool unmarked = false;  // The file has bytes and does not say what they are.
+  // Each file has several of these for each column, so they are small.
+  bool uuid : 1 = false;  // The column has the texts of these UUIDs.
+  bool unmarked : 1 = false;  // The file has bytes and does not say what they are.
+  bool only_nulls : 1 = false;  // The file says that the column has no values.
+  // More about `stored` numbers: whether they are integers and those of the column DOUBLE, whether they are UINT32 or UINT64,
+  // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
+  bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
+  uint8_t thousandths = 0;
+  // How many ticks of the column one of them is.
+  int64_t factor() const {
+    int64_t ticks = days ? 86400 : 1;
+    for (int i = 0; i < thousandths; ++i) ticks *= 1000;
+    return ticks;
+  }
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
+static_assert(sizeof(ValueEncoding) == 12);
 constexpr uint32_t kUuidBytes = 16;
 // Writes 36 characters: lower case, with hyphens. Texts have the same order as the bytes.
 void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
-// Turns INT32 into INT64, FLOAT into DOUBLE, FLOAT16 into either of FLOAT and DOUBLE, or INT96 into a timestamp, for a
-// column of type `to_type`. `stored` is the width of the numbers in the file. False if a timestamp does not fit.
-bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to);
+// Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
+// not fit, or if a DOUBLE is not exactly the integer.
+bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
@@ -102,6 +116,8 @@ class FooterColumns {
                       std::move(made_up), std::move(ledger), nullptr) {}
   // The same with more columns, whose leaves are among those of `all`.
   FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more);
+  // The same with other leaves for its columns, which are among those of `all`.
+  FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::shared_ptr<const Sources> sources);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
@@ -188,6 +204,8 @@ struct FileLayout {
 // The same with a column for each field, see ScanPlan::WithFields. The types are those of `scan`. The groups of a FileMetadata
 // still refer to the old columns.
 FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan);
+// The same with fewer fields in its nested columns, see ScanPlan::WithParts.
+FileLayout WithParts(const FileLayout& file, std::span<const Parts> parts);
 // The new column for a field, with the type that it has in `schema`.
 Field ColumnOf(const FieldPath& field, const Schema& schema);
 struct FileMetadata : FileLayout {
@@ -222,6 +240,8 @@ struct TableFile {
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
   size_t number = 0;  // its place in the list
+  // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
+  const std::vector<std::optional<std::string>>* names = nullptr;
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},

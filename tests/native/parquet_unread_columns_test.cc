@@ -225,9 +225,12 @@ void AllFilesHaveTheSameColumns() {
   const auto both = [&](const std::string& a, const std::string& b) { return " FROM read_parquet(['" + tables.Path(a) + "', '" + tables.Path(b) + "'])"; };
   tables.Is("SELECT sum(i) AS n" + both("t", "same"), {"12"});
   tables.Unread("SELECT x" + both("t", "same"));
-  for (const auto& [a, b] : {std::pair{"t", "without"}, {"without", "t"}, {"t", "more"}, {"more", "t"}}) tables.Refuses("SELECT sum(i) AS n" + both(a, b), "Parquet column: ", ErrorCode::Invalid);
-  // Only the first file decides what is left out.
-  tables.Unread("SELECT sum(i) AS n" + both("another", "t"));
+  // A column that one of them does not have, or that only one can be read in, matters as little until a query reads it.
+  for (const auto& [a, b] : {std::pair{"t", "without"}, {"without", "t"}, {"t", "more"}, {"more", "t"}, {"another", "t"}, {"t", "another"}}) {
+    tables.Is("SELECT sum(i) AS n" + both(a, b), {"12"});
+    tables.Unread("SELECT x" + both(a, b));
+    tables.Unread("SELECT *" + both(a, b));
+  }
 }
 
 void ARegisteredFileThatChanges() {

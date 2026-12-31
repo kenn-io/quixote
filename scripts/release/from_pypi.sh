@@ -47,7 +47,7 @@ for python in 3.11 3.14 3.15; do
     "python-$python/bin/python" getting_started.py > log 2>&1 &&
     "python-$python/bin/python" which.py "$version" || { echo "FAIL Python $python"; tail -n 5 log; bad=1; }
 done
-docker run --rm --init --cpus 2 --memory 2g -v "$folder:/release:ro" debian:trixie-slim timeout 300 bash -c "
+docker run --rm --init --cpus 2 --memory 2g -v "$folder:/release:ro" debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 timeout 300 bash -c "
   { apt-get -qq update && apt-get -qq install -y python3-venv; } > /tmp/log 2>&1 && python3 -m venv /tmp/environment &&
   /tmp/environment/bin/pip install -q --disable-pip-version-check quixote-engine==$version pyarrow &&
   /tmp/environment/bin/python /release/getting_started.py > /tmp/log && /tmp/environment/bin/python /release/which.py $version" ||
