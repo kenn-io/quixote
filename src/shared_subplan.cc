@@ -7,6 +7,7 @@
 #include "iterate.h"
 #include "scan_predicate.h"
 #include "semi_joins.h"
+#include "needed_parts.h"
 #include "struct_fields.h"
 #include "sort.h"
 #include <algorithm>
@@ -785,6 +786,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  ReadNeededParts(root, producers);
   MoveFiltersIntoUnions(root, producers);
   UseSemiJoins(root, producers);
   auto looks = LooksOf(root, producers, limit);

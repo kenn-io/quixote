@@ -128,16 +128,36 @@ struct TextSize {
   double times = 0, bytes = 0;
   void Add(const TextSize& other) { times += other.times; bytes += other.bytes; }
 };
-TextSize ComputedText(const BoundExpr& expr, size_t& nodes, TextSize& built) {
+bool HoldsText(const Type& type) { return type.has_byte_offsets() || type.is_nested(); }
+// `parts` are those that a function over a list reads: the element, its place, and what the function needs of the row.
+TextSize ComputedText(const BoundExpr& expr, size_t& nodes, TextSize& built, std::span<const TextSize> parts = {}) {
   CheckStack();
-  if (!nodes || expr.op == Op::Column) return {.times = 1};
+  if (expr.op == Op::CastPart && expr.column < parts.size()) return parts[expr.column];
+  if (!nodes || expr.op == Op::Column || expr.op == Op::CastPart) return {.times = 1};
   --nodes;
   if (expr.op == Op::Literal) return {.bytes = static_cast<double>(expr.text.size())};
   TextSize size;
   const auto add = [&](const auto& operand, TextSize& to) {
-    if (operand) to.Add(ComputedText(*operand, nodes, built));
+    if (operand) to.Add(ComputedText(*operand, nodes, built, parts));
   };
   add(expr.left, size);
+  if (expr.op == Op::ListApply) {
+    // The function runs for each element. How many there are is a guess, unless the list is written out.
+    const auto count = expr.left->op == Op::ListPack ? static_cast<double>(expr.left->fields.size()) : 10;
+    built.Add(size);
+    std::vector<TextSize> inside{{size.times / std::max(count, 1.0), size.bytes / std::max(count, 1.0)}, {}};
+    for (const auto& field : expr.fields) {
+      const auto of_row = ComputedText(*field, nodes, built, parts);
+      built.Add(of_row);
+      inside.push_back(HoldsText(field->type) ? of_row : TextSize{});
+    }
+    for (const auto& part : expr.part_casts) {  // The last one is the value, and the others are conditions.
+      const auto of_one = ComputedText(*part, nodes, built, inside);
+      size = {of_one.times * count, of_one.bytes * count};
+      if (&part != &expr.part_casts.back()) built.Add(size);
+    }
+    return size;
+  }
   if (expr.op == Op::Repeat || expr.op == Op::LPad || expr.op == Op::RPad) {
     const bool constant = expr.right->op == Op::Literal;
     const auto length = constant ? std::max(0.0, static_cast<double>(expr.right->value)) : 1024;
@@ -2882,7 +2902,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const bool scan = input_->scan != nullptr;
     // A limit has a stage of its own, which only hands on columns. It could end while a context still keeps rows.
     if (input_->shared || (!scan && !plan_->aggregate && plan_->row_limit)) return;
-    const auto holds_text = [](const Type& type) { return type.has_byte_offsets() || type.is_nested(); };
     auto found_texts = std::make_unique<LongTexts>();
     auto& texts = *found_texts;
     bool found = false, makes = false;
@@ -2891,7 +2910,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto look = [&](const auto& self, const BoundExpr& e) -> void {
       CheckStack();
       if (e.op == Op::Column) {
-        if (!scan && holds_text(input_->schema.fields[e.column].type) && std::ranges::find(texts.columns, e.column) == texts.columns.end())
+        if (!scan && HoldsText(input_->schema.fields[e.column].type) && std::ranges::find(texts.columns, e.column) == texts.columns.end())
           texts.columns.push_back(static_cast<uint32_t>(e.column));
         return;
       }
@@ -2910,7 +2929,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     for (const auto& value : plan_->values) {
       if (!copied(*value)) continue;
       // An aggregate keeps one text for each group, and copies none for each row.
-      found |= !plan_->aggregate && holds_text(value->type);
+      found |= !plan_->aggregate && HoldsText(value->type);
       look(look, *value);
     }
     for (const auto& key : plan_->keys) look(look, *key);

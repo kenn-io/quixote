@@ -21,6 +21,7 @@ def valid_programs(random, count: int) -> tuple[list[Input], list[str]]:
         "sorted_": f"table sorted_: each row of quotes\n  keep all\n  sort by {pick(['size', 'id', 'flag'])}{pick(['', ' down'])}, id{pick(['', ' down'])}\n\n",
         "grouped": "table grouped: each group of quotes by sym, ts, flag\n  size = max(size)\n  id = max(id)\n\n",
         "again": "table again: each row of grouped\n  keep all\n\n",
+        "noted": "table noted: each row of quotes\n  keep all\n  note = size if flag else missing\n\n",
     }
 
     def cut(now: str) -> str:
@@ -43,12 +44,21 @@ def valid_programs(random, count: int) -> tuple[list[Input], list[str]]:
             theirs = [" where q.flag", " where q.size == 1", " where q.id > 5 and q.size > 1", " where not q.flag or q.size == 2", f" where q.id != {pick([1, 2, 3])}"]
             same = [] if groups else [" where q.flag == flag", " where q.size == size and q.id > 3", " where trades.flag"]
             where = pick([*theirs, *same]) if chance() < 0.5 else ""
+            noted = other == "noted" and chance() < 0.7
+            if noted:  # So whoever asks about it further on needs no `otherwise`.
+                where = " where q.note is present" + where.replace(" where ", " and (") + ")" * bool(where)
             lines.append(f"  let {many} = quotes of sym{' as q' * bool(where)} {pick(['valid ', 'valid ', 'valid ', ''])}{cut(now)}{where}")
             if " for up to " in lines[-1] and " valid " not in lines[-1]:
                 lines[-1] = lines[-1].replace("quotes of sym as q ", "quotes of sym as q valid ").replace("quotes of sym from", "quotes of sym valid from").replace("quotes of sym after", "quotes of sym valid after")
             asked = [f"count({many})", f"sum({many}.id)", f"first({many}.id)", f"last({many}.id)", f"min({many}.ts)", f"arg_max({many}.id, {many}.size)", f"exists({many})", f"sum({many}.id where {many}.flag)"]
             if not groups:
                 asked += [f"count({many} where {many}.size > size)", f"sum({many}.id * size)"]
+            if " through " in lines[-1] or " before " in lines[-1]:  # The last value holds until an end.
+                over_time = [f"time_mean({many}.size)", f"time_mean({many}.id where {many}.flag)", f"time_mean({many}.size if {many}.flag else missing)"]
+                over_time += [f"time_mean({many}.id * count({many}))", f"time_mean({many}.id - max({many}.id where {many}.flag))"]
+                asked += over_time if groups else [*over_time, f"time_mean({many}.id * size)", f"time_mean({many}.size where {many}.id > size)"]
+                asked += [f"time_mean({many}.id if {many}.note > 1 else 0)"] * 3 * noted
+            asked += [f"sum({many}.id if {many}.note > 1 else 0)"] * noted
             columns += [f"  c{number}{place} = {one}" for place, one in enumerate(random.sample(asked, pick([2, 3])))]
         mark = "hindsight " if chance() < 0.6 else ""
         return "\n".join([head, "", f"{above}{mark}table result: {header}", *(line.replace("= quotes of", f"= {other} of") for line in lines), *columns])

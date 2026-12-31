@@ -448,7 +448,7 @@ These belong to the language, and the message for them ends with `is not support
 - **Declarations:** `use`, and a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, and `distinct`, `weight:` or `down` inside of a function.
+- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
   [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series

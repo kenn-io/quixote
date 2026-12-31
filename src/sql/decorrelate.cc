@@ -237,18 +237,47 @@ BoundVal LengthOfText(const ExprAst& text, const Type& beside, bool compared = f
   Fail(text.pos, "no unit from seconds to nanoseconds holds INTERVAL '" + text.text + "' exactly");
 }
 
-// Before values are compared: quoted ones become lengths of time if all others, and at least one, are.
-void ReadQuotedLengths(std::span<BoundVal* const> values) {
-  const BoundVal* length = nullptr;
+// The type of a timestamp or a time of day that is quoted beside one of the type `beside`: that one, or with the first finer unit that
+// holds all digits of the text.
+Type TypeOfTime(const ExprAst& text, const Type& beside) {
+  const auto unit = UnitOfText(text.text, beside, text.pos);
+  return beside.is_time() ? Type::Time(unit) : Type::Timestamp(unit, beside.timezone());
+}
+
+// Before values are compared: quoted ones become lengths of time, timestamps or times of day if all others, and at least one, are. If
+// all of them have one unit and it holds the texts, these stay as they are here, and take that type later. Else each text gets the
+// coarsest unit that holds it, because a far date has no place in the unit that another constant needs.
+void ReadQuotedTimes(PlannerState& st, std::span<BoundVal* const> values, Position pos) {
+  std::optional<Type> beside;
+  std::optional<TimeUnit> coarsest;
+  bool quoted = false, apart = false;
   for (const auto* value : values) {
-    if (value->is_untyped_null || IsQuotedStringLiteral(*value)) continue;
-    if (!value->type.is_duration()) return;
-    if (!length) length = value;
+    if (value->is_untyped_null) continue;
+    if (IsQuotedStringLiteral(*value)) {
+      quoted = true;
+      continue;
+    }
+    const auto& type = value->type;
+    if (!type.has_unit() && !type.is_date()) return;
+    if (!beside) beside = type;
+    else if (type.is_duration() != beside->is_duration() || type.is_time() != beside->is_time()) return;
+    else if (!type.is_duration()) beside = CommonSqlType(*beside, type, pos);
+    if (type.is_date()) continue;
+    apart |= coarsest && *coarsest != type.unit();
+    if (!coarsest || detail::TicksPerSecond(type.unit()) < detail::TicksPerSecond(*coarsest)) coarsest = type.unit();
   }
-  if (!length) return;
-  const auto beside = length->type;
+  if (!quoted || !beside || beside->is_date()) return;
+  const auto text = [](const BoundVal& value) { return !value.is_untyped_null && IsQuotedStringLiteral(value); };
+  if (beside->is_duration()) {
+    for (auto* value : values)
+      if (text(*value)) *value = LengthOfText(*value->literal_ast, *beside, true);
+    return;
+  }
+  const auto least = beside->is_time() ? Type::Time(*coarsest) : Type::Timestamp(*coarsest, beside->timezone());
+  const auto finer = [&](const BoundVal* value) { return text(*value) && TypeOfTime(*value->literal_ast, least) != least; };
+  if (!apart && std::ranges::none_of(values, finer)) return;
   for (auto* value : values)
-    if (!value->is_untyped_null && IsQuotedStringLiteral(*value)) *value = LengthOfText(*value->literal_ast, beside, true);
+    if (text(*value)) *value = CoerceTo(st, std::move(*value), TypeOfTime(*value->literal_ast, least), pos);
 }
 
 // A value that is looked for or compared, and nothing else, so that a month of an INTERVAL is one of 30 days.
@@ -1191,7 +1220,8 @@ namespace {
 // evaluate once during binding so scans and SIMD range filters see literals.
 // `seen` counts the nodes. Those of the longest chain that the parser allows, 1,000 terms, are not charged: each term of
 // `a + 1 + 2 + ...` looks through all terms before it again, which allocates nothing.
-bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
+// `own` is the lowest number of a function over a list inside of the whole expression: its elements belong to it.
+bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT64_MAX) {
   detail::CheckStack();
   if (++seen > 4096) detail::ChargePlanWork();
   using Op = detail::Op;
@@ -1199,8 +1229,17 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::Literal:
     case Op::TypedNull:
       return true;
+    case Op::CastPart:
+      return n.value / 2 >= own;
     case Op::ListPack:
     case Op::ListConcat:
+    case Op::ListApply:
+    case Op::ListReduce:
+    case Op::ListLength:
+    case Op::ListElement:
+    case Op::ListContains:
+    case Op::ListPosition:
+    case Op::ListAny:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
@@ -1330,11 +1369,12 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     default:
       return false;
   }
-  if (n.left && !IsFoldableScalar(*n.left, seen)) return false;
-  if (n.right && !IsFoldableScalar(*n.right, seen)) return false;
-  if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen)) return false;
+  if (n.op == Op::ListApply) own = std::min(own, n.value);  // Those inside of this one have higher numbers.
+  if (n.left && !IsFoldableScalar(*n.left, seen, own)) return false;
+  if (n.right && !IsFoldableScalar(*n.right, seen, own)) return false;
+  if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen, own)) return false;
   for (const auto& f : n.fields) {
-    if (!IsFoldableScalar(*f.second, seen)) return false;
+    if (!IsFoldableScalar(*f.second, seen, own)) return false;
   }
   return true;
 }
@@ -2053,6 +2093,7 @@ bool IsQuotedStringLiteral(const BoundVal& v) {
 Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos) {
   if (!typed) return quoted.type;
   if (typed->is_duration()) return CommonSqlType(*typed, LengthOfText(*quoted.literal_ast, *typed).type, pos);
+  if (typed->has_unit()) return TypeOfTime(*quoted.literal_ast, *typed);
   return QuotedStringCoercesTo(*typed) || IsNumeric(*typed) ? *typed : CommonSqlType(*typed, quoted.type, pos);
 }
 
@@ -2158,9 +2199,7 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
     const bool scales = op == "*" || (op == "/" && &v == &r), quoted = IsQuotedStringLiteral(v);
     if (scales && other.is_duration()) v = CoerceTo(st, std::move(v), Type::Float64, pos);
     else if (quoted && other.is_duration()) v = LengthOfText(*v.literal_ast, other);
-    else if (quoted && other.is_time()) v = CoerceTo(st, std::move(v), Type::Time(UnitOfText(v.literal_ast->text, other, pos)), pos);
-    else if (quoted && other.id() == TypeId::Timestamp)
-      v = CoerceTo(st, std::move(v), Type::Timestamp(UnitOfText(v.literal_ast->text, other, pos), other.timezone()), pos);
+    else if (quoted && other.has_unit()) v = CoerceTo(st, std::move(v), TypeOfTime(*v.literal_ast, other), pos);
     else v = CoerceTo(st, std::move(v), other, pos);
   };
   if (open(l)) give(l, r.type);
@@ -2184,8 +2223,8 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
 
 // Two lengths of time with different units, or more of them, become seconds that hold every length, only to be compared. NULL is left
 // as it is.
-void CompareAsSeconds(std::span<BoundVal* const> values) {
-  ReadQuotedLengths(values);
+void CompareAsSeconds(PlannerState& st, std::span<BoundVal* const> values, Position pos) {
+  ReadQuotedTimes(st, values, pos);
   const Type* first = nullptr;
   bool differ = false;
   for (const auto* value : values) {
@@ -2203,7 +2242,7 @@ void CompareAsSeconds(std::span<BoundVal* const> values) {
 
 // For two sides of a comparison.
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
-  CompareAsSeconds(std::array{&a, &b});
+  CompareAsSeconds(st, std::array{&a, &b}, pos);
   if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, pos);
   return UnifyValues(st, std::move(a), std::move(b), pos);
 }
@@ -2231,7 +2270,10 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   const auto find = [&](const Expr& wanted) { return list ? in.ListContains(wanted) : in.MapGet(wanted); };
   const auto unknown = [&] { return list ? in.ListContains(std::nullopt) : in.MapGet(std::nullopt); };
   if (value.is_untyped_null) return find(CoerceTo(st, std::move(value), type, pos).expr);
-  if (type.is_duration() && IsQuotedStringLiteral(value)) value = LengthOfText(*value.literal_ast, type, true);
+  if (IsQuotedStringLiteral(value)) {
+    BoundVal element{LitNull(type), type, false, nullptr};
+    ReadQuotedTimes(st, std::array{&element, &value}, pos);
+  }
   const auto time = [](const Type& t) { return t.is_date() || t.id() == TypeId::Timestamp; };
   const bool lengths = value.type.is_duration() && type.is_duration();
   const bool numbers = IsNumeric(value.type) && IsNumeric(type), integers = value.type.integer_bits() && type.integer_bits();
@@ -2452,7 +2494,7 @@ namespace {
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
 BoundVal BindConstant(PlannerState& st, const ExprAst& ast, const Type& type, const std::string& what) {
   const auto varies = [](const auto& self, const ExprAst& a) -> bool {
-    return a.kind == ExprKind::Column || a.kind == ExprKind::Element || a.subquery ||
+    return a.kind == ExprKind::Column || a.subquery ||
            std::ranges::any_of(a.args, [&](const ExprAst& child) { return self(self, child); });
   };
   if (varies(varies, ast)) Fail(ast.pos, what + " must be a constant");
@@ -2771,7 +2813,7 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
 std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::vector<BoundVal>& items, Position pos) {
   std::vector<BoundVal*> values{&probe};
   for (auto& item : items) values.push_back(&item);
-  CompareAsSeconds(values);
+  CompareAsSeconds(st, values, pos);
   std::vector<std::pair<const BoundVal*, Position>> all{{&probe, pos}};
   for (const auto& it : items) all.emplace_back(&it, pos);
   if (std::ranges::any_of(all, [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); })) {
@@ -3549,7 +3591,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return element;
       }
       // An aggregate or a window function gets its argument for each row, before there are elements.
-      Fail(ast.pos, "'" + ast.text + "' is an element of a list, which an aggregate or a window function inside of the lambda cannot read. "
+      Fail(ast.pos, "'" + ast.text + "' is an element of a list, which an aggregate, a window function or a function of the host inside of the lambda cannot read. "
                     "Take the list apart with unnest for that");
 
     case ExprKind::Outer:
@@ -3818,7 +3860,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       };
       auto l = side(ast.args[0]);
       auto r = side(ast.args[1]);
-      if (compares) ReadQuotedLengths(std::array{&l, &r});
+      if (compares) ReadQuotedTimes(st, std::array{&l, &r}, ast.pos);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         NarrowComparisonLiterals(l, r);
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
@@ -3972,11 +4014,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Between: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       const auto side = [&](const ExprAst& arg) { return BindCompared(st, arg, cols, group_env, windows); };
       std::array<BoundVal, 3> ops{side(ast.args[0]), side(ast.args[1]), side(ast.args[2])};
+      ReadQuotedTimes(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
       if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
         Expr res = steps->Between();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
-      ReadQuotedLengths(std::array{&ops[0], &ops[1], &ops[2]});
       if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
@@ -3993,7 +4035,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = detail::ExprAccess::Between(std::move(ops[0].expr), std::move(ops[1].expr), std::move(ops[2].expr), ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
-      CompareAsSeconds(std::array{&ops[0], &ops[1], &ops[2]});
+      CompareAsSeconds(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -4131,7 +4173,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       std::vector<BoundVal*> compared{&probe};
       for (auto& item : items) compared.push_back(&item);
-      ReadQuotedLengths(compared);
+      ReadQuotedTimes(st, compared, ast.pos);
       // A test of many ranges would cost more than the function and one look into a list.
       if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
         Expr res = steps->In();
@@ -4300,11 +4342,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
-      if (ast.filter) {
-        auto unfiltered = ast;
-        unfiltered.filter.reset();
-        RefuseUnsupportedCall(st, unfiltered, cols);
-        Fail(ast.pos, "FILTER is only valid on aggregate functions");
+      if (ast.filter || ast.flag) {
+        auto plain = ast;
+        plain.filter.reset();
+        plain.flag = false;
+        RefuseUnsupportedCall(st, plain, cols);
+        Fail(ast.pos, std::string(ast.filter ? "FILTER" : "DISTINCT") + " is only valid on aggregate functions");
       }
       if (auto bound = BindDateFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
       if (auto bound = BindMathFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
@@ -4454,7 +4497,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // The result is the first argument as it was, also if the comparison needs another type. It stands only once in
         // the expression, because one inside of the other would make that grow by powers.
         const auto keep = [&](Expr value) -> BoundVal { return {std::move(value), a.type, false, nullptr}; };
-        if (!IsQuotedStringLiteral(a)) ReadQuotedLengths(std::array{&a, &b});
+        if (!IsQuotedStringLiteral(a)) ReadQuotedTimes(st, std::array{&a, &b}, ast.pos);
         NarrowComparisonLiterals(a, {&b, 1});
         if ((a.type.is_nested() || b.type.is_nested()) && (a.type != b.type || a.untyped_parts || b.untyped_parts)) {
           const auto value = UnifyForCompare(st, a, std::move(b), ast.pos).second.expr;

@@ -92,7 +92,10 @@ struct Value {
     // The parts of a Quantile, a Std and a Corr are floats, and so is the result. A Quantile has the share of the values below it in `text`, from
     // 0 to 1, and lies between two values in proportion. A Std is that of a sample. It is missing for one row, and a Corr also where a part is the
     // same in all rows.
-    Count, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, ArgMin, ArgMax,
+    // A TimeMean is one of floats, too, and only over rows of another table that is cut at an end. There the row that is valid at the start always
+    // belongs to them. Each value counts from the time of its row, or the start, until the next row, or the end, and no longer than a row is valid. The
+    // time of a missing one does not count. If no time does, it is the value of the last row if that is still valid at the end.
+    Count, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, TimeMean, ArgMin, ArgMax,
     Prior, Next,  // The part, for the row that stands `index` places before or behind this one in its series.
   };
   Op op;

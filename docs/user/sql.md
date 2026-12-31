@@ -546,6 +546,8 @@ is special about some of them.
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`, or a `FLOAT` beside a
   `FLOAT`: `1 / '2.5'` is 0.4. If it cannot be converted, the statement fails before it runs.
+  A quoted time keeps its digits. Beside a column in seconds, `'2024-05-05 10:00:00.5'` is one in
+  milliseconds, so no value of that column is equal to it, and `coalesce` gives milliseconds.
   Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.

@@ -298,9 +298,11 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
       Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
       if (file) RegisterParquet(session, "u", folder.File("long"));
       else session.RegisterTable("u", keys);
-      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM u GROUP BY 1").Collect({.profile = true}).profile());
+      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM u GROUP BY ALL").Collect({.profile = true}).profile());
     };
     if (file && (steps(480 << 20, "st.name") != 2 || steps(300 << 20, "st.name") != 1)) throw std::runtime_error("keys in a struct");
+    // Two pieces of one text take twice as much, if each is nearly all of it.
+    if (steps(480 << 20, "substr(k, 2) AS other, k") != 2 || steps(380 << 20, "substr(k, 2) AS other, k") != 1 || steps(380 << 20) != 2) throw std::runtime_error("two pieces of a key, every " + apart + " rows");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
   }
 }

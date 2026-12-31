@@ -1343,6 +1343,10 @@ void Bind(nb::module_& module) {
          "Read the last row of the window frame.")
     .def("nth_value", &Expr::NthValue, "n"_a, nb::kw_only(), "ignore_nulls"_a = false,
          "Read the nth row of the window frame, counted from one. A shorter frame returns null.")
+    .def("time_mean", &Expr::TimeMean,
+         "The mean over time in a window join whose range has an end: each value counts for as long as it holds, which is until\n"
+         "the next row of its series. It begins with the row that was valid at the start, also without valid_at_start. The time of\n"
+         "a null does not count. If no time counts at all, the result is the value that holds at the end.")
     .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
       if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
         throw nb::value_error("give one of span, half_life and alpha");

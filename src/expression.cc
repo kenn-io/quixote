@@ -2528,11 +2528,13 @@ BoundPlan StageInput(const BoundPlan& input) {
 }
 }  // namespace
 
-bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean; }
+bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean || op == Op::TimeMean; }
 bool IsReduction(Op op) { return IsAggregate(op) || op == Op::CallAggregate; }
 bool ReadsFrame(Op op) {
   return IsAggregate(op) || op == Op::FirstValue || op == Op::LastValue || op == Op::NthValue;
 }
+
+bool ReadsRange(Op op) { return ReadsFrame(op) || op == Op::TimeMean; }
 
 BoundPlan BindInput(const Schema& schema) {
   CheckNames(schema);
@@ -3819,13 +3821,15 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
     const bool reads_value = ReadsFrame(node.op) && !IsAggregate(node.op);
     if (ReadsFrame(node.op)) fn.frame = bound_frame;
-    if (node.op == Op::EwmMean) {
+    if (node.op == Op::EwmMean || node.op == Op::TimeMean) {
+      const bool over_time = node.op == Op::TimeMean;
+      if (over_time && !node.value) throw EngineError(ErrorCode::Invalid, "a mean over time is a function of a window join, which says when the time begins and ends");
       const auto input = Bind(*node.left, source, false).field.type;
       if (!input.integer_bits() && !input.is_floating() && input.id() != TypeId::Decimal128)
-        throw EngineError(ErrorCode::Type, "an exponentially weighted mean requires numbers, not " + input.ToString());
+        throw EngineError(ErrorCode::Type, (over_time ? "a mean over time" : "an exponentially weighted mean") + std::string(" requires numbers, not ") + input.ToString());
       const auto real = ExprAccess::Make(*node.left).Cast(Type::Float64);
       fn.column = WindowValueColumn(projected, Bind(ExprAccess::Get(real), source, false));
-      fn.decay = BindDecay(node, order_types);
+      if (!over_time) fn.decay = BindDecay(node, order_types);
       field.type = Type::Float64;
       field.nullable = true;
     } else if (navigation || reads_value || (IsAggregate(node.op) && node.op != Op::CountRows)) {

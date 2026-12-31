@@ -1,0 +1,132 @@
+# Of the structs in a list a query often needs one field. A scan then reads no other one, which must not show: not in the lengths, and
+# not in what is NULL, a list, a struct in it, or a field.
+statement ok
+CREATE TABLE posts AS
+SELECT * FROM (VALUES
+  (1, [{'name': 'sql', 'n': 4, 'by': {'who': 'ann', 'at': [1, 2]}}, {'name': NULL, 'n': 9, 'by': NULL}, NULL], {'id': 7, 'tags': [{'a': 1, 'b': 'x'}]}),
+  (2, [], {'id': NULL, 'tags': []}),
+  (3, NULL, NULL),
+  (4, [NULL], {'id': 8, 'tags': NULL}),
+  (5, [{'name': 'c++', 'n': NULL, 'by': {'who': NULL, 'at': []}}, {'name': 'sql', 'n': 4, 'by': {'who': 'bob', 'at': NULL}}], {'id': 9, 'tags': [NULL, {'a': NULL, 'b': 'y'}]})) AS v(id, tags, more)
+
+query
+SELECT id, tags[1].name AS first, tags[-1].by.who AS who, tags[2].by.at[1] AS place, more.tags[2].b AS b FROM posts ORDER BY id
+----
+id int64  first utf8  who utf8  place int64  b utf8
+1         sql         NULL      NULL         NULL
+2         NULL        NULL      NULL         NULL
+3         NULL        NULL      NULL         NULL
+4         NULL        NULL      NULL         NULL
+5         c++         bob       NULL         y
+
+# Which lists and structs are there, without any field.
+query
+SELECT id, len(tags) AS n, tags IS NULL AS none, tags[1] IS NULL AS empty, [t IS NULL FOR t IN tags] AS missing, len(more.tags) AS m, [t.by IS NOT NULL FOR t IN tags] AS known, [len(t.by.at) FOR t IN tags] AS sizes FROM posts ORDER BY id
+----
+id int64  n int64  none boolean  empty boolean  missing list<item: boolean>  m int64  known list<item: boolean>  sizes list<item: int64>
+1         3        false         false          [false, false, true]         1        [true, false, false]       [2, NULL, NULL]
+2         0        false         true           []                           0        []                         []
+3         NULL     true          true           NULL                         NULL     NULL                       NULL
+4         1        false         true           [true]                       NULL     [false]                    [NULL]
+5         2        false         false          [false, false]               2        [true, true]               [0, NULL]
+
+query
+SELECT id, list_count(tags) AS there, [list_sum(t.by.at) FOR t IN tags]::BIGINT[] AS sums, list_max([t.n FOR t IN tags]) AS most, list_string_agg([t.name FOR t IN tags]) AS names FROM posts ORDER BY id
+----
+id int64  there int64  sums list<item: int64>  most int64  names utf8
+1         2            [3, NULL, NULL]         9           sql
+2         0            []                      NULL        NULL
+3         NULL         NULL                    NULL        NULL
+4         0            [NULL]                  NULL        NULL
+5         2            [NULL, NULL]            4           c++,sql
+
+query
+SELECT id, [t.name FOR t IN tags] AS names, [t.name FOR t IN tags IF t.n > 3] AS large, [{'n': t.n, 'w': t.by.who} FOR t, i IN tags IF i < 3] AS made, [[a + t.n FOR a IN t.by.at] FOR t IN tags] AS deep FROM posts ORDER BY id
+----
+id int64  names list<item: utf8>  large list<item: utf8>  made list<item: struct<n: int64, w: utf8>>  deep list<item: list<item: int64>>
+1         ["sql", NULL, NULL]     ["sql", NULL]           [{n: 4, w: "ann"}, {n: 9, w: NULL}]         [[5, 6], NULL, NULL]
+2         []                      []                      []                                          []
+3         NULL                    NULL                    NULL                                        NULL
+4         [NULL]                  []                      [{n: NULL, w: NULL}]                        [NULL]
+5         ["c++", "sql"]          ["sql"]                 [{n: NULL, w: NULL}, {n: 4, w: "bob"}]      [[], NULL]
+
+query
+SELECT id, i, t.name, t.by.who AS who, t IS NULL AS missing FROM posts, unnest(tags) WITH ORDINALITY AS u(t, i) ORDER BY id, i
+----
+id int64  i int64  name utf8  who utf8  missing boolean
+1         1        sql        ann       false
+1         2        NULL       NULL      false
+1         3        NULL       NULL      true
+4         1        NULL       NULL      true
+5         1        c++        NULL      false
+5         2        sql        bob       false
+
+query
+SELECT count(*) AS rows, count(t) AS structs, count(t.n) AS numbers, max(t.name) AS last FROM posts, unnest(tags) AS u(t)
+----
+rows int64  structs int64  numbers int64  last utf8
+6           4              3              sql
+
+# One step needs a field and another one the whole struct or the whole list.
+query
+SELECT id, tags, tags[1].n AS n FROM posts WHERE tags[1].name = 'sql' OR tags[1].name = 'c++' ORDER BY id
+----
+id int64  tags list<item: struct<name: utf8, n: int64, by: struct<who: utf8, at: list<item: int64>>>>  n int64
+1         [{name: "sql", n: 4, by: {who: "ann", at: [1, 2]}}, {name: NULL, n: 9, by: NULL}, NULL]  4
+5         [{name: "c++", n: NULL, by: {who: NULL, at: []}}, {name: "sql", n: 4, by: {who: "bob", at: NULL}}]  NULL
+
+query
+SELECT a.id, b.id AS other, b.tags[1].name AS name FROM posts a JOIN posts b ON a.tags[1].n = b.tags[2].n AND a.tags[1] <> b.tags[2] ORDER BY a.id
+----
+id int64  other int64  name utf8
+1         5            c++
+
+query
+SELECT tags[1:1] AS first, tags[1:1][1].n AS n FROM posts WHERE len(tags) > 0 ORDER BY id
+----
+first list<item: struct<name: utf8, n: int64, by: struct<who: utf8, at: list<item: int64>>>>  n int64
+[{name: "sql", n: 4, by: {who: "ann", at: [1, 2]}}]  4
+[NULL]                                               NULL
+[{name: "c++", n: NULL, by: {who: NULL, at: []}}]    NULL
+
+# Steps between the table and the field. Both sides of a UNION ALL give the same columns, also if one needs more.
+query
+SELECT id, tags[1].name AS name FROM (SELECT * FROM posts WHERE tags[1].n = 4 UNION ALL SELECT * FROM posts WHERE tags = [NULL] UNION ALL SELECT 6, NULL, NULL) v ORDER BY id
+----
+id int64  name utf8
+1         sql
+4         NULL
+6         NULL
+
+query
+SELECT id, tags[1].name AS name, before FROM (SELECT *, lag(tags[1].name) OVER (ORDER BY id) AS before FROM posts) v WHERE id > 1 ORDER BY id LIMIT 3
+----
+id int64  name utf8  before utf8
+2         NULL       sql
+3         NULL       NULL
+4         NULL       NULL
+
+query
+WITH p AS (SELECT * FROM posts WHERE id <> 2) SELECT a.id, a.tags[1].name AS name, b.tags[1].n AS n, len(b.tags) AS len FROM p a LEFT JOIN p b ON a.id = b.id ORDER BY a.id
+----
+id int64  name utf8  n int64  len int64
+1         sql        4        3
+3         NULL       NULL     NULL
+4         NULL       NULL     1
+5         c++        NULL     2
+
+query
+SELECT id, more.id AS m, (SELECT max(t.a) FROM unnest(more.tags) AS u(t)) AS a FROM posts WHERE EXISTS (SELECT 1 FROM posts q WHERE q.id = posts.id AND len(q.tags) > 0) ORDER BY id
+----
+id int64  m int64  a int64
+1         7        1
+4         8        NULL
+5         9        NULL
+
+query
+SELECT tags[1].name AS name, count(*) AS n, max(len(tags)) AS len FROM posts GROUP BY tags[1].name ORDER BY n DESC, name NULLS LAST
+----
+name utf8  n int64  len int64
+NULL       3        1
+c++        1        2
+sql        1        3

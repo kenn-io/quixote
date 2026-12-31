@@ -116,6 +116,8 @@ class FooterColumns {
                       std::move(made_up), std::move(ledger), nullptr) {}
   // The same with more columns, whose leaves are among those of `all`.
   FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more);
+  // The same with other leaves for its columns, which are among those of `all`.
+  FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::shared_ptr<const Sources> sources);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
@@ -202,6 +204,8 @@ struct FileLayout {
 // The same with a column for each field, see ScanPlan::WithFields. The types are those of `scan`. The groups of a FileMetadata
 // still refer to the old columns.
 FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan);
+// The same with fewer fields in its nested columns, see ScanPlan::WithParts.
+FileLayout WithParts(const FileLayout& file, std::span<const Parts> parts);
 // The new column for a field, with the type that it has in `schema`.
 Field ColumnOf(const FieldPath& field, const Schema& schema);
 struct FileMetadata : FileLayout {
