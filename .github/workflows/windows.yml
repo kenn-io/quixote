@@ -70,10 +70,10 @@ jobs:
           printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
           "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
           rm prefix/llvm.tar.xz
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip -o prefix/ccache/ccache.zip
-          printf '%s  %s\n' 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84 prefix/ccache/ccache.zip | sha256sum --check
-          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
-          rm prefix/ccache/ccache.zip
+          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip -o prefix/ccache/archive
+          printf '%s  %s\n' 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84 prefix/ccache/archive | sha256sum --check
+          "$bsdtar" -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
+          rm prefix/ccache/archive
           uv python install --no-bin 3.14.4
           uv venv prefix/tools --python 3.14.4
           uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2

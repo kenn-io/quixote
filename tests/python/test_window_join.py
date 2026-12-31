@@ -1,6 +1,7 @@
 """A window join gives each row aggregates over the rows of its series around its time: its arguments and errors in Python. The native
 tests window_join_test and series_types_test check the rows for every type and order."""
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -80,6 +81,71 @@ def test_the_valid_row_with_bounds_finer_than_the_time(session, unit, start, end
     assert query.collect().to_arrow()["x"].to_pylist() == [found]
 
 
+def over_time(session, values, at, window, unit="us", closed="both", dtype=None, valid=False):
+    """The mean over time of values at these times, for one window (start, end)."""
+    right = pa.table({"ts": pa.array(at, pa.timestamp(unit)), "x": pa.array(values, dtype)})
+    left = pa.table({"ts": pa.array([0], pa.timestamp(unit))})
+    micros = [edge if isinstance(edge, tuple) else timedelta(microseconds=edge) for edge in window]
+    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").time_mean().alias("x"), on="ts",
+                                                 start=micros[0], end=micros[1], closed=closed, valid_at_start=valid)
+    return query.collect().to_arrow()["x"].to_pylist()[0]
+
+
+def test_mean_over_time(session):
+    # From -10 to 0: 2.0 holds for 6, 4.0 for 3 and 8.0 for 1.
+    assert over_time(session, [1.0, 2.0, 4.0, 8.0], [-30, -20, -4, -1], (-10, 0)) == (2 * 6 + 4 * 3 + 8 * 1) / 10
+    assert over_time(session, [4.0, 8.0], [-4, -1], (-10, 0)) == (4 * 3 + 8 * 1) / 4  # Nothing was valid before the first row.
+    assert over_time(session, [2.0, None, 8.0], [-20, -4, -1], (-10, 0)) == (2 * 6 + 8 * 1) / 7  # Nobody knows the value for 3.
+    assert over_time(session, [2.0, 100.0], [-5, 3], (-10, 0)) == 2.0  # What comes after the end does not shorten the last one.
+    for values, at in (([], []), ([None], [-5])):
+        assert over_time(session, values, at, (-10, 0), dtype=pa.float64()) is None
+    # No time counts: the value at the end.
+    assert over_time(session, [2.0, 8.0], [-5, 0], (0, 0)) == 8.0 and over_time(session, [2.0, 8.0], [-5, 0], (0, 0), closed="left") == 2.0
+    assert over_time(session, [8.0], [0], (-10, 0)) == 8.0 and over_time(session, [2.0, None], [0, 0], (-10, 0)) is None
+    assert over_time(session, [2.0], [-5], (0, -1)) is None
+
+
+def test_a_value_that_runs_out_within_the_window(session):
+    # The row is 4 old at the start, so it is valid there, and a mean counts it as a whole. Over time it counts for 2 more, until it is 6 old.
+    age = timedelta(microseconds=6)
+    assert over_time(session, [2.0, 8.0], [-14, -3], (-10, 0), valid=age) == (2 * 2 + 8 * 3) / 5
+    assert over_time(session, [2.0], [-6], (0, 0), valid=age) == 2.0 and over_time(session, [2.0], [-7], (0, 0), valid=age) is None
+
+
+def test_extreme_values_over_time(session):
+    big = 1.7976931348623157e308
+    year = 365 * 86_400_000_000
+    assert over_time(session, [big, big], [-year, -5], (-year, 0)) == big
+    assert over_time(session, [2**63 - 1, 2**63 - 1], [-year, -5], (-year, 0)) == float(2**63 - 1)
+    wide = Decimal("9" * 38)
+    assert over_time(session, [wide, wide], [-year, -5], (-year, 0), dtype=pa.decimal128(38, 0)) == float(wide)
+    assert over_time(session, [5e-324, 5e-324], [-9, -5], (-10, 0)) == 5e-324
+    # What has left the window leaves nothing behind. Each window has four quotes that hold equally long, and the next one begins a quote later. So each
+    # value is the last one, then in the middle, which windows share, and then the first one.
+    nan, inf = float("nan"), float("inf")
+    values = [1.0, 2.0, 3.0, 1e300, 4.0, 8.0, 16.0, 32.0, inf, 1.0, 2.0, 4.0, 8.0, nan, 1.0, 2.0, 3.0, 4.0, 5.0]
+    right = session.from_arrow(pa.table({"ts": pa.array(range(0, 190, 10), pa.timestamp("us")), "x": values}))
+    left = session.from_arrow(pa.table({"ts": pa.array(range(40, 200, 10), pa.timestamp("us"))}))
+    means = left.window_join(right, qe.col("x").time_mean().alias("x"), on="ts", start=-timedelta(microseconds=40), end=0, closed="left")
+    expected = [2.5e299] * 4 + [15.0] + [inf] * 4 + [3.75] + [nan] * 4 + [2.5, 3.5]
+    assert list(map(repr, means.collect().to_arrow()["x"].to_pylist())) == list(map(repr, expected))
+
+
+def test_where_a_mean_over_time_is_refused(session):
+    trades = session.from_arrow(TRADES)
+    with pytest.raises(ValueError, match="a mean over time is a function of a window join"):
+        trades.window(qe.col("price").time_mean().alias("x"), order_by="ts")
+    with pytest.raises(ValueError):
+        trades.group_by("sym").agg(qe.col("price").time_mean().alias("x"))
+    with pytest.raises(ValueError, match="needs an end of the range"):
+        session.from_arrow(NEWS).window_join(trades, qe.col("price").time_mean().alias("x"), on="ts", by="sym", start=0, end=None)
+    with pytest.raises(TypeError, match="a mean over time requires numbers, not"):
+        session.from_arrow(NEWS).window_join(trades, qe.col("venue").time_mean().alias("x"), on="ts", by="sym", start=-MINUTE, end=0)
+    days = session.from_arrow(pa.table({"ts": pa.array([1, 2], pa.date32()), "x": [1.0, 2.0]}))
+    with pytest.raises(NotImplementedError, match="a time that is a date"):
+        days.window_join(days, qe.col("x").time_mean().alias("m"), on="ts", start=(-1, "day"), end=0)
+
+
 def test_functions_of_two_columns(session):
     size, price, venue = qe.col("size"), qe.col("price"), qe.col("venue")
     query = session.from_arrow(NEWS).window_join(
@@ -108,6 +174,28 @@ def test_open_sides_and_explain(session):
     assert query.collect().to_arrow().to_pydict() == {"trades": [1, 0, 0]}
 
 
+def test_ends_that_are_times_of_the_row(session):
+    # The trades of A come at 5, 9, 10 and 15 minutes, and the one of B at 7.
+    news = NEWS.append_column("since", stamps([5, 8, 0])).append_column("until", pa.array([START + 9 * MINUTE, None, START], pa.timestamp("us", "UTC")))
+    left, right = session.from_arrow(news), session.from_arrow(TRADES)
+
+    def trades(start, end, count=qe.count_rows(), **names):
+        return left.window_join(right, count.alias("n"), by="sym", start=start, end=end, **names).collect().to_arrow()["n"].to_pylist()
+
+    since, until, ts = qe.col("since"), qe.col("until"), qe.col("ts")
+    assert trades(since, until, right_on="ts") == [2, 0, 0]  # B has no end.
+    assert trades(since, 0, on="ts") == [3, 0, 0]
+    assert trades(-5 * MINUTE, until, on="ts") == [2, 0, 0]
+    assert trades(since, None, right_on="ts") == [4, 0, 0]
+    assert trades(until, since, right_on="ts") == [0, 0, 0]  # It ends before it starts.
+    assert trades(ts.date_trunc("hour"), ts, right_on="ts") == trades(None, 0, on="ts") == [3, 1, 0]
+    assert trades(since, until, qe.col("price").first_value(), right_on="ts", closed="right") == [2.0, None, None]
+    # The trade at 5 is there from the start on, and the one of B at 7 was still valid at 8.
+    price = qe.col("price")
+    assert trades(since, 0, price.first_value(), on="ts", closed="right", valid_at_start=True) == [1.0, 5.0, None]
+    assert trades(since, 0, price.time_mean(), on="ts") == [pytest.approx((4 * 1 + 1 * 2) / 5), 5.0, None]
+
+
 def test_errors(session):
     news, trades = session.from_arrow(NEWS), session.from_arrow(TRADES)
     volume = qe.col("size").sum().alias("volume")
@@ -119,3 +207,30 @@ def test_errors(session):
         news.window_join(trades, volume, on="ts", by="sym", start=(-1, "month"), end=0)
     with pytest.raises(TypeError):
         news.window_join(trades, volume, on="ts", by="sym")
+    with pytest.raises(ValueError, match="needs the time of the left rows"):
+        news.window_join(trades, volume, right_on="ts", by="sym", start=qe.col("ts"), end=0)
+    with pytest.raises(TypeError, match="the start of the range has the type int64, and the time on the right has timestamp"):
+        news.window_join(trades, volume, on="ts", by="sym", start=qe.col("id"), end=0)
+    # A column of lengths is no moment. The message says how to make one of it.
+    back = session.from_arrow(NEWS.append_column("back", pa.array([5 * MINUTE] * 3, pa.duration("us"))))
+    with pytest.raises(TypeError, match="has the type duration.*for a distance write for example ts - lookback"):
+        back.window_join(trades, volume, on="ts", by="sym", start=qe.col("back"), end=0)
+    since = back.window_join(trades, volume, on="ts", by="sym", start=qe.col("ts") - qe.col("back"), end=0).collect().to_arrow()
+    assert since["volume"].to_pylist() == [151, 7, None] and since.column_names == ["id", "sym", "ts", "back", "volume"]
+
+
+def test_an_aggregate_does_not_read_the_left_row(session):
+    news, trades = session.from_arrow(NEWS.append_column("limit", pa.array([2.5, 2.5, 2.5]))), session.from_arrow(TRADES)
+    price, limit = qe.col("price"), qe.col("limit")
+
+    def join(aggregate):
+        return news.window_join(trades, aggregate.alias("x"), on="ts", by="sym", start=-5 * MINUTE, end=0)
+    for aggregate in ((price - limit).avg(), qe.if_else(price <= limit, qe.col("size"), 0).sum(), price.avg() - (price - limit).max()):
+        with pytest.raises(ValueError, match=r"'limit' is a column of the left rows, .* as in bid.avg\(\) - limit\. For a value of both sides"):
+            join(aggregate)
+    with pytest.raises(ValueError, match="unknown field: nobody"):
+        join(qe.col("nobody").sum())
+    assert join(price.avg() - limit).to_arrow()["x"].to_pylist() == [-0.5, 2.5, None]
+    # Both sides have an id then, and that of the other side counts.
+    ids = session.from_arrow(TRADES.append_column("id", pa.array([10, 20, 30, 40, 50])))
+    assert news.window_join(ids, qe.col("id").sum().alias("x"), on="ts", by="sym", start=-5 * MINUTE, end=0).to_arrow()["x"].to_pylist() == [80, 20, None]

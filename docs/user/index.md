@@ -422,7 +422,7 @@ and [Errors and diagnostics](sancho/errors.md).
 ### Memory budgets and disk spilling
 
 By default, Python and ADBC use 80% of the machine's or container's memory,
-with a quarter per query, and you can set explicit bounds per runtime, session,
+with a quarter per query and up to half for one that is alone, and you can set explicit bounds per runtime, session,
 or query. With a [spill directory](python.md#disk-spilling), sorts, Grace hash
 joins, grouped aggregates, and set operations write temporary runs to disk when
 the budget runs short. Without one, such a query fails. The budget does not
@@ -456,7 +456,7 @@ component, it also reads and writes [Vortex files](vortex.md).
 
 ### Platforms
 
-Release `0.7.2` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+Release `0.8.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
 and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
 installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
 release later than PyPI. The C++20 SDK for Linux and macOS is
@@ -484,7 +484,7 @@ see how to [contribute](contribute.md).
 
 ## Status
 
-Quixote `0.7.2` is alpha software and runs on a single machine. The Python,
+Quixote `0.8.0` is alpha software and runs on a single machine. The Python,
 C++, and SQL APIs can change in every release. So can the language and the
 calls of Sancho, which is experimental.
 

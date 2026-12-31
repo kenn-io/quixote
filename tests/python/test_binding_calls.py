@@ -62,6 +62,8 @@ def test_parquet_columns_by_name(tmp_path):
         assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
         pq.write_table(pa.table({"b": [b"x"]}), tmp_path / "bytes.parquet")
         assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
+        both = session.scan_parquet([tmp_path / "t.parquet", tmp_path / "bytes.parquet"], columns=["a"], union_by_name=True)
+        assert pa.table(both.collect()).to_pydict() == {"a": [1, 2, None]}
 
 
 def test_statistics_of_pairs():
@@ -148,6 +150,14 @@ def test_python_frames():
             window(v.sum(), frame(), order_by)
     with pytest.raises(ValueError):
         window(v.nth_value(0), None)
+
+
+def test_a_program_in_sancho_takes_a_value_from_a_file():
+    program = 'use one from "a"\n\ninput t\n  x : int\n\ntable r: each row of t\n  y = x + one\n'
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"x": [1, 2]}))
+        assert session.sancho(program, files={"a": "let one = 1\n"}).to_arrow()["y"].to_pylist() == [2, 3]
+        assert session.check_sancho(program, files={"a": "let one = 1 +\n"})[0]["file"] == "a"
 
 
 def test_a_value_of_a_wrong_type_is_named():

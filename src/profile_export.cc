@@ -119,7 +119,8 @@ std::string QueryProfile::Summary() const {
   s << std::fixed << std::setprecision(2) << "Query " << total_wall_ns / 1e6 << " ms wall, " << total_cpu_ns / 1e6
     << " ms CPU, " << query_threads << " of " << cpu_threads << " threads";
   if (estimated_cpu_ns) s << " for an estimated " << estimated_cpu_ns / 1e6 << " ms CPU";
-  s << '\n';
+  if (memory_limit) s << ", " << peak_working_bytes / 1048576. << " of " << memory_limit / 1048576. << " MiB";
+  s << "\n";
   std::vector<std::vector<size_t>> children(operators.size());
   std::vector<std::pair<size_t, size_t>> pending;
   for (size_t i = operators.size(); i--;) {

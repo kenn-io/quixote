@@ -46,6 +46,7 @@ int main() {
 
 #include "all_orders.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "quixote/error.h"
 #include "quixote/memory.h"
 
@@ -82,6 +83,7 @@ class PageHeap {
   uint64_t stored = 0, taken = 0;
   bool in_pieces = false;  // None of the kept ones is large enough.
 };
+std::optional<uint64_t> AvailableMemory(FilePages) noexcept { return UINT64_MAX / 2; }  // The machine has enough for everybody.
 }  // namespace quixote::detail
 
 namespace std {
@@ -140,11 +142,12 @@ struct Block {
 
 // Two queries of a runtime, and what is really true about them.
 struct World {
-  World(uint64_t limit, std::array<uint64_t, 2> grants) {
+  World(uint64_t limit, std::array<uint64_t, 2> grants, uint64_t most) {
     g_fork_epoch.store(0);
     ledger = std::make_shared<MemoryLedger>();
+    ledger->memory_limit = limit;
     ledger->pages = std::make_unique<PageHeap>(limit);
-    for (int q = 0; q < 2; ++q) budgets[q] = std::make_unique<QueryBudget>(ledger, grants[q]), states[q] = budgets[q]->state().get();
+    for (int q = 0; q < 2; ++q) budgets[q] = std::make_unique<QueryBudget>(ledger, grants[q], std::nullopt, nullptr, most), states[q] = budgets[q]->state().get();
   }
   void Watch() const {
     auto& e = orders::Explorer::Get();
@@ -165,15 +168,17 @@ struct World {
     return block;
   }
   // For claims that may not fit. These do not throw: an exception is at another address each time.
-  void Claim(int q, uint64_t bytes) {
+  void Claim(int q, uint64_t bytes, bool optional = true) {
     try {
-      if (const auto working = states[q]->Reserve(bytes, true)) {
+      if (const auto working = states[q]->Reserve(bytes, optional)) {
         ledger->MakeRoom(*working);
         ledger->pages->taken += bytes;
         NowUsed(q, bytes);
       } else ++refused;
     } catch (const EngineError&) { ++refused; }  // The query is closed.
   }
+  // Raises the limit of the query if it can and has to.
+  void Need(int q, uint64_t bytes) { Claim(q, bytes, false); }
   void NowUsed(int q, uint64_t bytes) {
     used[q] += bytes;
     peak = std::max(peak, used[0] + used[1]);
@@ -203,6 +208,12 @@ struct World {
     NoLonger(block.query, block.bytes, block.bytes);
     block.memory->Export();
     block.held = true;
+  }
+  // As in the runtime: a look first, and then the grant.
+  void Begin(uint64_t grant) {
+    const auto [held, reserved] = ledger->commitments();
+    if (held + reserved + grant > ledger->memory_limit) return;
+    third = std::make_unique<QueryBudget>(ledger, grant, std::nullopt, nullptr, 0, true);
   }
   void Shrink(int q, uint64_t left) { budgets[q]->RestrictRemaining(left); }
   // The queries are read one after the other. So for each this is at least what it used all the time meanwhile, but not for
@@ -251,16 +262,21 @@ struct World {
     if (forked) return;
     if (settle) settle(*this);
     CHECK(refused <= allowed_to_fail);
-    uint64_t announced = 0;
+    uint64_t announced = 0, reserved = 0;
     for (int q = 0; q < 2; ++q) {
       const auto& state = *states[q];
+      if (state.active.load()) reserved += state.reservation.load();
       const auto in_use = state.Used(), told = state.announced.load();
       CHECK(state.active.load() || in_use || (!told && !state.registered.load()));  // Nothing of a closed query is left.
       CHECK(in_use == used[q] && told >= in_use && told <= 2 * in_use + 5 * std::max<uint64_t>(in_use / 8, 64 << 10));
       announced += told;
     }
-    CHECK(ledger->working_announced.load() == announced);
+    if (third && third->state()->active.load()) reserved += third->state()->reservation.load();
+    CHECK(ledger->working_announced.load() == announced && ledger->counters.active_reserved_bytes == reserved);
     const auto stats = ledger->stats();
+    // A quarter is left for the next query, however much these two have asked for.
+    CHECK(stats.peak_reserved_bytes <= ledger->memory_limit);
+    if (states[0]->most) CHECK((third || stats.peak_reserved_bytes <= ledger->memory_limit / 4 * 3) && states[0]->limit <= states[0]->most && states[1]->limit <= states[1]->most);
     CHECK(stats.working_live_bytes == used[0] + used[1]);
     CHECK(stats.peak_working_bytes >= peak && stats.peak_working_bytes <= states[0]->limit + states[1]->limit);
     CHECK(stats.held_bytes == held);
@@ -268,7 +284,7 @@ struct World {
   }
 
   std::shared_ptr<MemoryLedger> ledger;
-  std::unique_ptr<QueryBudget> budgets[2];
+  std::unique_ptr<QueryBudget> budgets[2], third;
   BudgetState* states[2];
   uint64_t used[2] = {}, peak = 0;  // What claims have got, once they have returned.
   uint64_t held = 0;                // By the application, which has no limit.
@@ -288,6 +304,7 @@ struct Options {
   uint64_t limit = 1024 * M;
   std::array<uint64_t, 2> grants{512 * M, 512 * M};
   int may_fail = 0;  // How many claims can be refused. The others always fit.
+  uint64_t most = 0;  // How far the limits can rise that begin with the grants.
   size_t most_stops = SIZE_MAX;
   bool quiet = false;
 };
@@ -300,7 +317,7 @@ size_t AllOrders(const char* name, const Options& options, const std::function<v
     world.reset();
     arena_used = 0;
     arena_open = true;
-    world = std::make_unique<World>(options.limit, options.grants);
+    world = std::make_unique<World>(options.limit, options.grants, options.most);
     start(*world);
     arena_open = false;
     world->Watch();  // The list lasts longer than an order.
@@ -387,6 +404,8 @@ int main(int argc, char** argv) {
   using W = World;
   // Two queries whose grants together are the limit of the runtime, so what is kept has no room when both use theirs.
   const Options tight{.limit = 128 * M, .grants = {64 * M, 64 * M}};
+  // Each query begins with a quarter, and gets more in steps of 16 MiB.
+  const Options grows{.limit = 256 * M, .grants = {64 * M, 64 * M}, .most = 128 * M};
   const auto maybe = [](Options options, int may_fail) { options.may_fail = may_fail; return options; };
   const auto taken = [](std::vector<std::pair<int, uint64_t>> wanted) {
     return [wanted](W& w) { for (const auto& [q, bytes] : wanted) w.blocks.push_back(w.Take(q, bytes)); };
@@ -423,6 +442,29 @@ int main(int argc, char** argv) {
          AllOrders(name, maybe(tight, 1), taken({{0, 9 * M}}), {[](W& w) { w.Claim(0, 20 * M); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
       {"release, shrink", [&](auto name) {
          AllOrders(name, tight, taken({{0, 9 * M}, {0, 20 * M}}), {[&](W& w) { w.Give(w.blocks[1]); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
+      {"two claims of which one needs more", [&](auto name) {
+         AllOrders(name, grows, taken({}), {[](W& w) { w.Need(0, 40 * M); }, [](W& w) { w.Need(0, 40 * M); }}); }},
+      {"two claims that need more", [&](auto name) {
+         auto few_stops = grows;
+         few_stops.most_stops = 3;
+         AllOrders(name, few_stops, [&](W& w) { w.settle = [](W& w) { CHECK(w.states[0]->limit == 80 * M); }; taken({{0, 60 * M}})(w); },
+                   {[](W& w) { w.Need(0, 8 * M); }, [](W& w) { w.Need(0, 9 * M); }}); }},  // One step is enough for both.
+      {"claim that needs more, release", [&](auto name) {
+         AllOrders(name, grows, taken({{0, 60 * M}}), {[](W& w) { w.Need(0, 20 * M); }, [](W& w) { w.Give(w.blocks[0]); }}); }},
+      {"claim that needs more, claim of another query", [&](auto name) {
+         AllOrders(name, grows, after(50 * M, taken({})), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Need(1, 70 * M); }}); }},
+      {"claims of two queries that need too much", [&](auto name) {
+         auto one_step = maybe(grows, 1);
+         one_step.grants[1] = 112 * M;
+         AllOrders(name, one_step, taken({}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Need(1, 120 * M); }}); }},
+      {"claim that needs more, a query begins", [&](auto name) {
+         AllOrders(name, maybe(grows, 1), taken({}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Begin(128 * M); }}); }},
+      {"claim that needs more, shrink", [&](auto name) {
+         AllOrders(name, maybe(grows, 1), taken({{0, 9 * M}}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Shrink(0, 10 * M); }}); }},
+      {"claim that needs more, close", [&](auto name) {
+         AllOrders(name, maybe(grows, 1), taken({}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.budgets[0]->Close(); }}); }},
+      {"claim that needs more, stats", [&](auto name) {
+         AllOrders(name, grows, taken({{0, 9 * M}}), {[](W& w) { w.Need(0, 70 * M); }, [](W& w) { w.Stats(0); }}); }},
       {"export, claim", [&](auto name) {
          AllOrders(name, tight, after(29 * M, taken({{0, 30 * M}})),
                    {[&](W& w) { Block block = w.blocks[0]; w.Export(block); w.Give(block); }, [](W& w) { w.Take(0, 30 * M); }}); }},

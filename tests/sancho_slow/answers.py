@@ -14,14 +14,17 @@ from .values import NeverMissing, ProgramFails, Type, Unsettled, fits, to_float
 __all__ = ["NeverMissing", "ProgramFails", "Unsettled", "answer"]
 
 ARROW = {"bool": pa.bool_(), "int": pa.int64(), "float": pa.float64(), "text": pa.string(), "instant": pa.timestamp("ns", "UTC"),
-         "date": pa.date32(), "time_of_day": pa.time64("ns")}
-STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64()}  # As which whole numbers their values are computed.
+         "date": pa.date32(), "time_of_day": pa.time64("ns"), "duration": pa.duration("ns")}
+STORED = {"instant": pa.int64(), "date": pa.int32(), "time_of_day": pa.int64(), "duration": pa.int64()}  # As which whole numbers their values are computed.
 
 
 def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
     """The rows of the last table of a program, or `ProgramFails`."""
+    # Two files can each have an input of one name, with the columns that they need. Here each is a table of its own.
+    named = {f"{printed['name']} {at}": printed["name"] for at, printed in enumerate(core)}
+    core = [{**printed, "name": name} for name, printed in zip(named, core)]
     tables = read(core)
-    inputs = {table.name: data[table.name] for table in tables if table.kind == "input"}
+    inputs = {table.name: data[named[table.name]] for table in tables if table.kind == "input"}
     for printed in core:
         if printed["name"] in inputs:
             must_fit(printed, inputs[printed["name"]])
@@ -71,13 +74,15 @@ def holds(kind: Type, have: pa.DataType) -> bool:
             return whole >= {8: 3, 16: 5, 32: 10, 64: 20 if pa.types.is_unsigned_integer(have) else 19}[have.bit_width]
         return pa.types.is_decimal(have) and have.scale <= kind.scale and have.precision - have.scale <= whole
     return {"bool": pa.types.is_boolean, "int": pa.types.is_integer, "text": pa.types.is_string,
-            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None, "date": pa.types.is_date, "time_of_day": pa.types.is_time}[kind.name](have)
+            "instant": lambda t: pa.types.is_timestamp(t) and t.tz is not None, "date": pa.types.is_date, "time_of_day": pa.types.is_time, "duration": lambda t: pa.types.is_duration(t) or t == pa.month_day_nano_interval()}[kind.name](have)
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
     if kind.name == "date":
         found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
-    elif kind.name in ("instant", "time_of_day"):
+    elif column.type == pa.month_day_nano_interval():  # What DuckDB has. The difference of two times has no months.
+        found = [None if value is None else value.days * 86_400 * 10**9 + value.nanoseconds for value in column.to_pylist()]
+    elif kind.name in ("instant", "time_of_day", "duration"):
         ticks = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[column.type.unit]
         found = [None if value is None else value * ticks for value in column.cast(pa.int32() if column.type.bit_width == 32 else pa.int64()).cast(pa.int64()).to_pylist()]
     else:
@@ -187,7 +192,7 @@ class Reader:
             return Expr("round_to", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
-        if op in ("count", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "arg_min", "arg_max"):
+        if op in ("count", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"):
             line = self.along(e, whose) if "along" in e else Members("member")
             inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one. Beside others it stays.
             condition = self.expr(e["where"], inside) if "where" in e else None

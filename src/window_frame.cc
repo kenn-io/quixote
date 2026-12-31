@@ -5,6 +5,7 @@
 #include "quantile.h"
 #include "sort.h"
 #include "temporal.h"
+#include "weighted_mean.h"
 
 #include <algorithm>
 #include <bit>
@@ -489,15 +490,23 @@ void ForEachIn(RowRange rows, const Interrupt& interrupt, Visit visit) {
   }
 }
 
-// Reports the rows by which each frame differs from the one before it. Either end can step back.
+void CountMoved(size_t rows) {
+  if (window_rows_moved) [[unlikely]] window_rows_moved->fetch_add(rows, std::memory_order_relaxed);
+}
+
+// Reports the rows by which each frame differs from the one before it. Either end can step back. A row that leaves has entered before, so all steps
+// together are at most twice the rows of all frames.
 class MovingFrame {
  public:
   void Restart(size_t row) { rows_ = {row, row}; }
   template <class Enter, class Leave>
   void Move(RowRange next, const Interrupt& interrupt, Enter enter, Leave leave) {
     if (next.begin >= rows_.end || next.end <= rows_.begin) {
+      CountMoved(rows_.end - rows_.begin);
       ForEachIn(std::exchange(rows_, {next.begin, next.begin}), interrupt, leave);
     }
+    const auto apart = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
+    CountMoved(apart(rows_.begin, next.begin) + apart(rows_.end, next.end));
     ForEachIn({next.begin, rows_.begin}, interrupt, enter);
     ForEachIn({rows_.end, next.end}, interrupt, enter);
     ForEachIn({rows_.begin, next.begin}, interrupt, leave);
@@ -556,12 +565,19 @@ class FoldWindow {
   Value Move(RowRange next, const Interrupt& interrupt, Load load) {
     if (next.begin == next.end || next.begin >= rows_.end || next.begin < seeded_ || next.end < split_)
       Restart(next.begin);
+    if (next.begin > split_) {
+      // None of the rows that entered since stay in the part from the left, so it is not needed for this frame, wherever that ends.
+      rows_ = next;
+      StartTail();
+      Seed(interrupt, load);
+    }
     if (next.end < rows_.end) {
       const auto block = (next.end - split_) >> block_bits_;
       rows_.end = split_ + (block << block_bits_);
       tail_ = tails_[block];
       tails_.resize(block, Op::Identity());
     }
+    if (rows_.end < next.end) CountMoved(next.end - rows_.end);
     ForEachIn({rows_.end, next.end}, interrupt, [&](size_t row) {
       if (!((row - split_) & (BlockRows() - 1))) tails_.push_back(tail_);
       tail_ = Op::Fold(tail_, load(row));
@@ -570,10 +586,6 @@ class FoldWindow {
     // The block at hand may have been filled only as far as the start of a later frame.
     if (next.begin < rows_.begin) block_ = kNoRow;
     rows_.begin = next.begin;
-    if (rows_.begin > split_) {
-      StartTail();
-      Seed(interrupt, load);
-    }
     if (rows_.begin == split_) return tail_;
     const auto distance = split_ - 1 - rows_.begin;
     if (distance >> block_bits_ != block_) FillBlock(distance >> block_bits_, load);
@@ -596,6 +608,7 @@ class FoldWindow {
     seeds_.clear();
     seeds_.push_back(Op::Identity());
     const auto last = (split_ - 1 - rows_.begin) >> block_bits_;
+    CountMoved(last << block_bits_);
     auto row = split_;
     for (size_t block = 0; block < last; ++block) {
       auto value = seeds_.back();
@@ -610,6 +623,7 @@ class FoldWindow {
     block_ = block;
     const auto end = split_ - (block << block_bits_);
     const auto count = std::min(end - rows_.begin, BlockRows());
+    CountMoved(count);
     if (suffix_.size() < count) suffix_.resize(count, Op::Identity());
     auto value = seeds_[block];
     for (size_t i = 0; i < count; ++i) suffix_[i] = value = Op::Fold(load(end - 1 - i), value);
@@ -685,6 +699,7 @@ struct FunctionInput {
   size_t first, count;
   Type output;
   Interrupt interrupt;
+  const TimeSpans* spans = nullptr;
 };
 
 class FrameFunction {
@@ -1447,6 +1462,67 @@ class QuantileInFrame : public PickedRow {
   uint64_t present_ = 0;
 };
 
+struct WeightedFold {
+  using Value = WeightedMean;
+  static Value Identity() { return {}; }
+  static Value Fold(Value a, const Value& b) {
+    a.Add(b);
+    return a;
+  }
+};
+
+// Each row counts from its own time to that of the next one. The parts of the rows inside of a range are the same for all ranges, and are folded. Its
+// first row can have begun before the range, and its last one holds until the range ends: what comes after that is not read.
+class TimeMeanInRange : public FrameFunction {
+ public:
+  explicit TimeMeanInRange(FunctionContext context) : FrameFunction(std::move(context)), fold_(context_.resource.get(), context_.block_bits) {}
+
+  Column Evaluate(const FunctionInput& input) override {
+    const auto& all = *input.spans;
+    FixedOutput output(context_.budget, input.output, input.count);
+    auto inside = Cursor(input), ends = Cursor(input);
+    const auto time = [&](size_t row) { return Int128{all.times[row]} * all.unit; };
+    // From `start` or the time of the row to `end`, or until its value is too old.
+    const auto part = [&](ColumnCursor& values, size_t row, Int128 start, Int128 end, double factor) {
+      const auto begin = time(row);
+      if (all.valid_for) end = std::min(end, begin + *all.valid_for);
+      start = std::max(start, begin);
+      return end > start && values.Valid(row) ? WeightedMean(values.Get<double>(row), end - start, factor) : WeightedMean();
+    };
+    const auto until_next = [&](size_t row) { return part(inside, row, time(row), time(row + 1), 1); };
+    ForEachRow(input, [&](RowRange rows) { fold_.Restart(rows.begin); }, [&](size_t i) {
+      const auto [first, end] = input.frames.ranges[0][i];
+      if (first == end) return output.SetNull(i);
+      const auto last = end - 1;
+      const auto& span = all.spans[i];
+      const auto total = [&](double factor, auto rows_between) {
+        auto sum = first == last ? WeightedMean() : part(ends, first, span.start, time(first + 1), factor);
+        if (first + 1 < last) sum.Add(rows_between());
+        sum.Add(part(ends, last, span.start, span.end, factor));
+        return sum;
+      };
+      auto mean = total(1, [&] { return fold_.Move({first + 1, last}, input.interrupt, until_next); });
+      double factor = 1;
+      if (mean.NeedsFactor()) {
+        factor = WeightedMean::kFactor;
+        mean = total(factor, [&] {
+          WeightedMean sum;
+          ForEachIn({first + 1, last}, input.interrupt, [&](size_t row) { sum.Add(part(inside, row, time(row), time(row + 1), factor)); });
+          return sum;
+        });
+      }
+      if (!mean.empty()) output.Set(i, mean.Mean() / factor);
+      // No time counts. The result is that of a range which ends a moment later.
+      else if (ends.Valid(last) && (!all.valid_for || time(last) + *all.valid_for >= span.end)) output.Set(i, ends.Get<double>(last));
+      else output.SetNull(i);
+    });
+    return output.Finish();
+  }
+
+ private:
+  FoldWindow<WeightedFold> fold_;
+};
+
 template <bool max>
 std::unique_ptr<FrameFunction> MakeExtremum(FunctionContext context) {
   const auto type = context.input;
@@ -1506,6 +1582,7 @@ std::unique_ptr<FrameFunction> MakeFunction(FunctionContext context) {
     case Op::LastValue:
     case Op::NthValue: return std::make_unique<ValueInFrame>(std::move(context));
     case Op::EwmMean: return std::make_unique<DecayedMean>(std::move(context));
+    case Op::TimeMean: return std::make_unique<TimeMeanInRange>(std::move(context));
     default: throw EngineError(ErrorCode::Internal, "no such window function");
   }
 }
@@ -1566,13 +1643,13 @@ RangeFunctions::RangeFunctions(RangeFunctions&&) noexcept = default;
 RangeFunctions::~RangeFunctions() = default;
 Column RangeFunctions::Evaluate(size_t function, Type output, std::span<const Batch> batches,
                                 std::span<const size_t> starts, std::span<const Stretch> stretches,
-                                std::span<const RowRange> ranges, const QueryState& query) {
+                                std::span<const RowRange> ranges, const QueryState& query, const TimeSpans* spans) {
   auto& frames = state_->frames;
   frames.partitions.clear();
   for (const auto& stretch : stretches) frames.partitions.push_back({stretch.first, stretch.count, stretch.rows});
   frames.ranges[0].assign(ranges.begin(), ranges.end());
   const SortedInput rows{batches, starts, {}, {}};
-  return state_->functions[function]->Evaluate({rows, frames, 0, ranges.size(), output, Interrupt{query}});
+  return state_->functions[function]->Evaluate({rows, frames, 0, ranges.size(), output, Interrupt{query}, spans});
 }
 
 WindowFrames::WindowFrames(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,

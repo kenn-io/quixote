@@ -25,19 +25,33 @@ struct ValueEncoding {
   // Not 0 for texts and bytes that are all as long, so that the file has no lengths: how many bytes each has there. The
   // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
   uint32_t fixed = 0;
-  bool uuid = false;  // The column has the texts of these UUIDs.
-  bool unmarked = false;  // The file has bytes and does not say what they are.
+  // Each file has several of these for each column, so they are small.
+  bool uuid : 1 = false;  // The column has the texts of these UUIDs.
+  bool unmarked : 1 = false;  // The file has bytes and does not say what they are.
+  bool only_nulls : 1 = false;  // The file says that the column has no values.
+  // More about `stored` numbers: whether they are integers and those of the column DOUBLE, whether they are UINT32 or UINT64,
+  // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
+  bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
+  uint8_t thousandths = 0;
+  // How many ticks of the column one of them is.
+  int64_t factor() const {
+    int64_t ticks = days ? 86400 : 1;
+    for (int i = 0; i < thousandths; ++i) ticks *= 1000;
+    return ticks;
+  }
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
+static_assert(sizeof(ValueEncoding) == 12);
 constexpr uint32_t kUuidBytes = 16;
 // Writes 36 characters: lower case, with hyphens. Texts have the same order as the bytes.
 void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
-// Turns INT32 into INT64, FLOAT into DOUBLE, FLOAT16 into either of FLOAT and DOUBLE, or INT96 into a timestamp, for a
-// column of type `to_type`. `stored` is the width of the numbers in the file. False if a timestamp does not fit.
-bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to);
+// Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
+// not fit, or if a DOUBLE is not exactly the integer.
+bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
@@ -64,6 +78,8 @@ struct ColumnRange {
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   int64_t data_pages = 0;  // Zero if the footer does not tell.
   int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
+  // The chunk begins with a dictionary, and the footer says that every data page has the numbers of its entries.
+  bool all_coded = false;
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
@@ -83,7 +99,7 @@ class FooterColumns {
   // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
   // file does not have has no leaves.
   struct Source {
-    struct Leaf { size_t slot; bool type_order; };
+    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; };  // The last one as in ValueEncoding.
     Type type;
     std::vector<Leaf> leaves;
     ValueEncoding encoding{0, false};  // Of a column that is not nested.
@@ -102,6 +118,8 @@ class FooterColumns {
                       std::move(made_up), std::move(ledger), nullptr) {}
   // The same with more columns, whose leaves are among those of `all`.
   FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more);
+  // The same with other leaves for its columns, which are among those of `all`.
+  FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::shared_ptr<const Sources> sources);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
@@ -123,7 +141,8 @@ class FooterColumns {
   struct Extent {
     double compressed = 0, plain = 0, pages = 1;
     double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
-    double text = 0;                       // Of the texts alone. If that is not known, the same as `plain`.
+    double text = 0;                       // Of the texts alone. If that is not certain, the same as `plain`.
+    bool text_certain = true;
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
@@ -188,6 +207,8 @@ struct FileLayout {
 // The same with a column for each field, see ScanPlan::WithFields. The types are those of `scan`. The groups of a FileMetadata
 // still refer to the old columns.
 FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan);
+// The same with fewer fields in its nested columns, see ScanPlan::WithParts.
+FileLayout WithParts(const FileLayout& file, std::span<const Parts> parts);
 // The new column for a field, with the type that it has in `schema`.
 Field ColumnOf(const FieldPath& field, const Schema& schema);
 struct FileMetadata : FileLayout {
@@ -222,6 +243,8 @@ struct TableFile {
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
   size_t number = 0;  // its place in the list
+  // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
+  const std::vector<std::optional<std::string>>* names = nullptr;
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
@@ -247,6 +270,15 @@ Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
+// Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,
+// and never what it has.
+struct FloatEntries {
+  bool nan = false, zero = false, minus_zero = false;
+};
+// The same for REAL and DOUBLE, as the bits of the numbers. Statistics leave out NaN, which is the greatest value here, and may name
+// either zero. So the bounds count only with a proof that there is no NaN, and for a bound of zero that the column has one kind of it.
+// The footer can say the first. The entries of a dictionary that all pages use can show both.
+std::optional<std::pair<Int128, Int128>> ExtremeFloats(const ColumnRange&, ValueEncoding, Type, const FloatEntries* entries);
 // The same for text and binary values.
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange&, Type);
 // The statistics of one row group. Each look at them decodes a part of the footer, so this keeps the first few.

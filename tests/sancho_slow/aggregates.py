@@ -180,6 +180,8 @@ def aggregate(name: str, steps: list[Step], options: Options, result: Type):
         return 1 + sum(before(s.args[0], mine.args[0], options.down) or name == "place" and s.place < mine.place and same(s.args[0], mine.args[0]) for s in steps)
     if not steps:
         return None
+    if name == "mean" and result.name == "duration":  # A whole number of nanoseconds. A half goes to the even one.
+        return round(Fraction(sum(line), len(line)))
     if name == "mean":
         return mean(line, [step.args[-1] for step in steps] if options.weighted else None)
     if name in ("median", "quantile"):

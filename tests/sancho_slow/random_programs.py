@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_names, random_rows, random_tables, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_rows, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
 from sancho_slow.random_valid import valid_programs  # noqa: E402
@@ -1072,6 +1072,56 @@ def cores(sqltest, path):
     return [test.get("core") for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
 
 
+ITSELF = re.compile(r"line (\d+), column (\d+): " + random_names.WITH_ITSELF)
+SIGN = re.compile(r"(?P<sign>same as|[<>=!]=?|from|after|before|through|in) ")
+BEHIND_A_SIDE = re.compile(r",| (?:and|or|if|else|otherwise|where|from|after|before|through|known|for|is|down)\b")
+SECOND_BOUND = re.compile(r" (?:before|through) ")
+
+
+def end_of_side(line, at):
+    """Where the value ends that begins there."""
+    depth = 0
+    while at < len(line) and (depth or line[at] not in ")]" and not BEHIND_A_SIDE.match(line, at)):
+        if line[at] == '"':
+            at = line.index('"', at + 1)
+        depth += (line[at] in "([") - (line[at] in ")]")
+        at += 1
+    return at
+
+
+def other_side(line, begin):
+    """The line with the right side of the comparison whose sign stands there written in another way, which has the same value."""
+    sign = SIGN.match(line, begin)
+    at = sign.end() + (sign["sign"] == "in")
+    sides = [(at, end_of_side(line, at))]
+    if sign["sign"] == "in":
+        while line[sides[-1][1]] == ",":
+            sides.append((sides[-1][1] + 2, end_of_side(line, sides[-1][1] + 2)))
+    elif second := SECOND_BOUND.match(line, sides[0][1]):
+        sides.append((second.end(), end_of_side(line, second.end())))
+    for begins, ends in reversed(sides):
+        if (value := line[begins:ends]) != "missing":
+            line = f"{line[:begins]}({value} if true else {value}){line[ends:]}"
+    return line
+
+
+def with_two_values(sqltest, path, programs, head):
+    """The same programs, but none compares a value with itself, which is refused. `x == x` stands in many of them, since it is true unless `x` is missing."""
+    programs = list(programs)
+    for _ in range(12):
+        path.write_text(as_tests(head, programs), encoding="utf-8")
+        listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+        wrong = False
+        for at, test in enumerate(test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test):
+            if found := ITSELF.search(test.get("refused", "")):
+                lines = programs[at].split("\n")
+                lines[int(found[1]) - 1] = other_side(lines[int(found[1]) - 1], int(found[2]) - 1)
+                programs[at], wrong = "\n".join(lines), True
+        if not wrong:
+            break
+    return programs
+
+
 def the_same(sqltest, path, pairs, head):
     """The programs that mean something else than the same without functions and definitions, with what the checker says of both."""
     path.write_text(as_tests(head, [program for pair in pairs for program in pair]), encoding="utf-8")
@@ -1080,8 +1130,34 @@ def the_same(sqltest, path, pairs, head):
     for (program, _), a, b in zip(pairs, tests[::2], tests[1::2], strict=True):
         # A definition is checked where it stands. So it does not know what the table around its use has asked, and it can have an `otherwise` that is of no use there.
         settled = "can be missing, and then neither side is right" in a.get("refused", "") or "this is never missing, so `otherwise`" in b.get("refused", "")
+        # A function can get the same value twice. Whoever writes its body out compares that value with itself.
+        settled = settled or any(random_names.WITH_ITSELF in one.get("refused", "") for one in (a, b))
         if a.get("core") != b.get("core") and not settled:
             found[program] = f"another program than without functions and definitions:\n  {a.get('refused', a.get('core'))}\n  {b.get('refused', b.get('core'))}"
+    return found
+
+
+def in_files(sqltest, path, random, programs, counts):
+    """The programs that mean something else when they are cut into files, with what the checker says of both. A message has to name the same place."""
+    cuts = [(program, made) for program in programs if (made := random_files.cut(random, program))]
+    if not cuts:
+        return {}
+    text = [MARK, ""]
+    for _, made in cuts:
+        for name, content in made.files.items():
+            text += [f"file {name}", content, "----", ""]
+        text += ["program", made.program, "----", "x", "", "program", made.whole, "----", "x", ""]
+    path.write_text("\n".join(text), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests, found = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test], {}
+    for (_, made), a, b in zip(cuts, tests[::2], tests[1::2], strict=True):
+        counts["cut into files"] += 1
+        counts["cut into files, and refused"] += "refused" in b
+        counts["cut into files, and with names that meet"] += bool(made.renamed)
+        first, second = random_files.of_both(made, a, b)
+        if first != second:
+            shown = "".join(f"--- {name}\n{content}\n" for name, content in made.files.items())
+            found[f"{shown}--- the program\n{made.program}"] = f"another program than without files, where these have other names: {made.renamed}\n  {first}\n  {second}"
     return found
 
 
@@ -1096,11 +1172,15 @@ def not_refused(sqltest, path, programs, head):
 def names_that_meet(sqltest, path, random, count):
     """The programs of random_names.py in which a name means something else than whoever reads them thinks, with what the checker says."""
     programs = [made for _ in range(count) if (made := random_names.a_program(random))]
-    path.write_text(as_tests([], [text for first, second, _ in programs for text in (first, second)]), encoding="utf-8")
+    text = [MARK, ""]
+    for first, second, _ in programs:
+        text += [f"file {random_names.LIBRARY}", first.library, "----", ""] if first.library else []
+        text += ["program", *first.splitlines(), "----", "x", "", "program", second, "----", "x", ""]
+    path.write_text("\n".join(text), encoding="utf-8")
     listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
     tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
-    found = {first: random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
-    refused = sum("refused" in test for test in tests[1::2])
+    found = {str(first): random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
+    refused = sum("refused" in test and random_names.WITH_ITSELF not in test["refused"] for test in tests[1::2])
     if refused > count / 10:
         found["any program"] = f"{refused} of {count} programs are refused although their names cannot meet, so this tests little"
     return {program: difference for program, difference in found.items() if difference}
@@ -1156,7 +1236,7 @@ def write_answers(file, programs, answers):
 def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
-    inputs, lines, wrong = [], [], {}
+    inputs, lines, pairs, wrong = [], [], [], {}
 
     def report(found):  # At once, so that nothing which happens later can lose it.
         for program, difference in found.items():
@@ -1193,6 +1273,7 @@ def write_file(sqltest, path, seed, count, counts):
         else:
             make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
             programs = [make(random, inputs, lines) for _ in range(many)]
+        programs = with_two_values(sqltest, path, programs, file.parts)
     if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
         report(faults(sqltest, path, programs, file.parts))
         programs = [program for program in programs if program not in wrong]
@@ -1210,6 +1291,7 @@ def write_file(sqltest, path, seed, count, counts):
     changed = [pair for pair in zip(programs, plain, strict=True) if pair[0] != pair[1]]
     report(the_same(sqltest, path, changed, file.parts))
     counts["with and without definitions"] += len(changed)
+    report(in_files(sqltest, path, random, [*programs, *(program for pair in pairs for program in pair)], counts))
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()

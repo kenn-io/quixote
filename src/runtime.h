@@ -49,8 +49,11 @@ struct ExecutionContext {
   ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
   bool io_pending = false, io_running = false;
+  uint32_t begun_io = 0;  // See QueryState::BegunIO(). Only the thread that runs the context looks at it.
   // Set by I/O completion while its CPU callback is still running.
   bool io_wake = false;
+  // How many wakes were for the first few contexts alone, and this one is among them. See QueryState::Team.
+  uint64_t news = 0;
 };
 
 class QueryState {
@@ -71,6 +74,23 @@ class QueryState {
   // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
   // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
+  // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
+  // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
+  // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
+  // the end of the part, does so after this. One inside another changes nothing.
+  class Team {
+   public:
+    Team(QueryState& query, std::size_t size) noexcept;
+    ~Team();
+    Team(const Team&) = delete;
+    Team& operator=(const Team&) = delete;
+
+   private:
+    friend class QueryState;
+    QueryState* const query_;
+    const std::size_t size_;
+    const Team* const before_;
+  };
   void StartIO(std::size_t context, std::function<void()> body);
   // For a part of the query that it can do without. From now on, an exception of a read sets `failed` and does not end the
   // query. The context goes on as after any read. Null ends that. Only while no context reads or is about to.
@@ -93,6 +113,7 @@ class QueryState {
   bool IsLastTask() const noexcept;
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
+  void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
@@ -118,6 +139,8 @@ class QueryState {
   }
   void BeginsPart() noexcept { begun_parts_.fetch_add(1, std::memory_order_seq_cst); }
   bool HasOutstandingIO(std::size_t context) const;
+  // How many reads and writes a context has begun so far. Only for a context that runs.
+  uint32_t BegunIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
   // The table of states for a regular expression, which all contexts of this query share. Only for a
@@ -142,11 +165,12 @@ class QueryState {
   uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
+  void WakeTeam(std::size_t size) noexcept;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
   uint64_t session_id_;
-  uint64_t limit_, reservation_;
+  uint64_t limit_, reservation_, most_ = 0;  // See BudgetState::most.
   MetadataCharge metadata_;
   Invocation prepared_;
   std::function<void()> cancel_hook_;
@@ -177,6 +201,8 @@ class QueryState {
   std::atomic<bool> works_{false};
   // Low bit records parked contexts. Each broadcast advances the generation by two.
   std::atomic<uint64_t> wake_state_{0};
+  // No context before this one is parked. It can be too low after a read, and never too high. Changes under the lock.
+  std::atomic<std::size_t> first_parked_{SIZE_MAX};
   // Keep frequently updated context I/O bits off the scheduler bookkeeping line.
   alignas(64) std::atomic<uint64_t> first_io_word_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> extra_io_words_;
@@ -189,6 +215,7 @@ class QueryState {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
+  bool waits_ = false;  // In MemoryLedger::waiting.
 };
 
 struct SessionBinding {
@@ -219,6 +246,10 @@ struct RuntimeAccess {
   // How many queries the runtime has now, those that wait for memory included.
   static std::size_t Queries(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
+  // The limit of this session is the usual one, and nobody has asked for it.
+  static void LetQueriesGrow(const Session& session) noexcept;
+  // How much a query may ask for beyond that, or zero if somebody has set its limit.
+  static uint64_t MostMemory(const SessionBinding&, std::optional<uint64_t> override);
   static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1);
@@ -226,7 +257,7 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

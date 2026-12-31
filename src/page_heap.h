@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -33,6 +34,8 @@ namespace quixote::detail {
 // because of it. The memory ledger instead makes room whenever used and held
 // memory grow, and after each block that is freed. So what is kept never takes
 // the sum of the three above the runtime's memory limit.
+//
+// Other processes need memory too. So no more is kept than the system still has free.
 class PageHeap {
  public:
   // Smaller requests are left to the C++ allocator, which reuses them well.
@@ -41,6 +44,13 @@ class PageHeap {
   static constexpr std::size_t kShared = 1 << 20;
   // The heap gives everything back once this many ticks in a row saw no request since the tick before.
   static constexpr unsigned kQuietTicks = 4;
+  // While there are requests, it gives back what was left over all the time during this many ticks. That is longer, because a large
+  // query that comes every few seconds would otherwise get all of its pages from the system again, and need a fifth more CPU time.
+  static constexpr unsigned kSpareTicks = 20;
+  // It asks how much the system has free at each tick. Between two ticks queries can free some GB, so it also asks once they
+  // have freed half of what was free beyond the kept memory at the last answer, and at least so many bytes. A question can
+  // take milliseconds: for a group with a limit the kernel first adds up the counts of all processors.
+  static constexpr int64_t kAskAfter = 64 << 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -108,6 +118,7 @@ class PageHeap {
   struct Extents {
     std::map<uintptr_t, std::size_t> by_address;
     std::set<std::pair<std::size_t, uintptr_t>> by_size;
+    uint64_t total = 0, least = 0;  // The bytes in all of them now, and the least since the last tick.
     void Add(uintptr_t at, std::size_t bytes);
     uintptr_t Take(std::size_t bytes) noexcept;  // The best fit, or zero.
     std::pair<uintptr_t, std::size_t> TakeUpTo(std::size_t most) noexcept;
@@ -125,6 +136,8 @@ class PageHeap {
     uintptr_t next = 0, end = 0;  // Space that was never used.
     Extents kept, empty;          // With and without pages.
     std::atomic<uint64_t> uses{0};
+    // What was left over all the time between two ticks, for the last few. Only Tick uses it.
+    std::array<uint64_t, kSpareTicks> spare{};
     // The largest kept extent, so that a search in other parts passes this one by.
     alignas(64) std::atomic<std::size_t> largest{0};
   };
@@ -149,6 +162,10 @@ class PageHeap {
   std::size_t Home() const noexcept;
   Shard& ShardOf(uintptr_t at) noexcept { return shards_[(at - begin_) / shard_bytes_]; }
   uint64_t Uses() const noexcept;
+  // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns how many bytes it had.
+  uint64_t ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
+  // If more is kept than the system has free, gives back half of the difference. Several processes that do so share what is left.
+  void YieldToOthers() noexcept;
   // Stops early if the heap is used again after `uses`.
   void Shrink(uint64_t most, uint64_t uses = kAnyUse) noexcept;
   void Watch() noexcept;
@@ -161,13 +178,14 @@ class PageHeap {
   const uint64_t fork_epoch_;
   std::unique_ptr<Shard[]> shards_;
   alignas(64) std::atomic<uint64_t> stored_{0};  // In the parts now.
+  std::atomic<int64_t> until_question_{kAskAfter};  // The bytes that may still come before the next one.
   // All bytes that ever left the parts for the system, counted before they leave stored_, and
   // all that the system has. The two only grow. Their difference is on its way.
   alignas(64) std::atomic<uint64_t> leaving_{0};
   std::atomic<uint64_t> returned_{0};
   alignas(64) std::atomic<bool> closed_{false};
-  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these two.
-  unsigned quiet_ = 0;
+  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these three.
+  unsigned quiet_ = 0, ticks_ = 0;
   std::unique_ptr<Watcher> watch_;
 };
 

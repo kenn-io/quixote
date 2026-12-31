@@ -317,7 +317,7 @@ which a subquery inside the function cannot read
 statement error Invalid
 SELECT list_transform(l, lambda x: sum(x)) FROM posts
 ----
-which an aggregate or a window function inside of the lambda cannot read
+which an aggregate, a window function or a function of the host inside of the lambda cannot read
 
 statement error Invalid
 SELECT x, [x FOR x IN l] FROM posts

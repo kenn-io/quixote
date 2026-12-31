@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "expression.h"
 #include "batch.h"
+#include <algorithm>
 #include <atomic>
 #include <optional>
 
@@ -46,6 +47,15 @@ struct ScanSummary {
   explicit ScanSummary(std::pmr::memory_resource* resource) : extremes(resource), present(resource) {}
   std::pmr::vector<Column> extremes;  // Two rows for each output: its least and its greatest value, or two NULLs.
   std::pmr::vector<uint64_t> present;  // For each output, how many values are not NULL.
+};
+// What metadata say of all values of a column.
+struct ColumnTotals {
+  uint64_t present = 0;  // How many are not NULL.
+  std::shared_ptr<const BoundExpr> least, greatest;  // Constants, or null if there is no value.
+};
+struct ScanTotals {
+  uint64_t rows = 0;
+  std::vector<std::optional<ColumnTotals>> columns;  // For each that was asked for. Nothing if the metadata do not tell.
 };
 struct ScanResult {
   ScanStatus status;
@@ -95,6 +105,21 @@ class ScanOwner {
 struct ReaderCounts {
   std::atomic<uint32_t> readers{0}, resting{0}, room{0};
   std::atomic<uint64_t> starting{0};
+  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them. A
+  // step can take them out of a queue just before this looks there, and put them into another one just after. So it starts over
+  // if any step has begun or ended meanwhile. To say "in use" would be wrong then: maybe nobody is left to wake the caller.
+  bool InUse() const {
+    for (;;) {
+      const auto before = steps.load(std::memory_order_seq_cst);
+      if (static_cast<uint32_t>(before) || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); })) return true;
+      if (steps.load(std::memory_order_seq_cst) == before) return false;
+    }
+  }
+  void BeginStep() { steps.fetch_add(1, std::memory_order_seq_cst); }
+  void EndStep() { steps.fetch_add((uint64_t{1} << 32) - 1, std::memory_order_seq_cst); }
+  std::vector<const std::atomic<bool>*> queues;
+  std::atomic<uint64_t> steps{0};  // How many run now, in the low half, and how many have ended.
+  std::atomic<bool> held_back{false};  // Nobody reads, and somebody waits until nothing is in use.
 };
 
 class ScanState {
@@ -201,6 +226,7 @@ struct UnreadColumn {
   size_t place;           // Among all columns of the file.
   std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
+  ErrorCode code = ErrorCode::NotImplemented;
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
@@ -222,6 +248,17 @@ struct FieldPath {
   std::vector<size_t> path;
   auto operator<=>(const FieldPath&) const = default;
 };
+
+// What a query reads of a nested value: all of it, or only some fields of the structs in it. Of a list it always knows the number of
+// elements, and of each value whether it is NULL.
+struct Parts {
+  bool all = true;
+  std::vector<size_t> places;  // Of the fields of a struct, in their order, or 0 for the elements of a list.
+  std::vector<Parts> parts;    // What is read of each.
+  bool operator==(const Parts&) const = default;
+};
+// The type of a value of which only these parts are read.
+Type Narrowed(const Type& type, const Parts& parts);
 
 class ScanPlan {
  public:
@@ -278,9 +315,10 @@ class ScanPlan {
   virtual CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // The first position from this one on whose row is not hidden. It can be behind the last one.
   virtual uint64_t NextVisible(uint64_t position) const { return position; }
-  // How many bytes the texts of a column, or in a nested one, take in the rows that the metadata do not rule out for these conditions. If a file does
-  // not say so, it is what the column takes there without compression. That is less only if texts repeat. Nothing without metadata.
-  virtual std::optional<double> TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
+  // How many bytes the texts of a column, or in a nested one, take at most in the rows that the metadata do not rule out for these conditions.
+  // It can be more, and is not `certain`, if a file has a text that repeats only once and does not say so, or does not have the column.
+  struct TextSize { double bytes = 0; bool certain = false; };
+  virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
@@ -318,6 +356,9 @@ class ScanPlan {
       const std::vector<bool>& /*wanted*/) const {
     return {};
   }
+  // What the metadata alone say of all rows, so that a query need not read them. It fails like a scan if a file is no longer
+  // the one that was planned. Nothing if that cannot be told, or if the metadata do not describe the rows of a query.
+  virtual std::optional<ScanTotals> Totals(std::span<const std::pair<size_t, SummaryNeed>> /*columns*/) const { return {}; }
   // Whether the rows are in memory, like those of a table.
   virtual bool IsInMemory() const { return false; }
   // So many rows from each of `begins`, which increase. A piece can come in several batches, and each says to which one it
@@ -332,6 +373,9 @@ class ScanPlan {
   // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
   // in it. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
+  // The same scan with fewer fields in its nested columns, which have the types from Narrowed(). `parts` has one entry for each
+  // column. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> /*parts*/) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

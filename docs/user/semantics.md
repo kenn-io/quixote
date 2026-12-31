@@ -811,9 +811,26 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
+**Each of the two can also be a time that the left row has itself**, such as when an order was opened, or 9:30 of its day:
+
+```python
+orders.window_join(
+    trades, qe.col("size").sum().alias("volume"),
+    by="sym", right_on="ts", start=qe.col("opened"), end=qe.col("closed"))
+```
+
+- It is a column or an expression with one, such as `qe.col("ts").date_trunc("day")`, and has the type of the time on the right.
+- A column is always the moment itself, and never a distance, also if both are numbers. For a distance that is
+  another one in each row write `start=qe.col("ts") - qe.col("lookback")`.
+- The other end can be a distance, as in `start=qe.col("opened"), end=0`. Only a distance needs the time of the left row,
+  so here `left_on` can stay out.
+- If such a time is null, or the range ends before it starts, no row is in it.
+
 It takes the aggregates of [window functions](#window-functions), and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
+An aggregate reads the rows of the right side, and the left row can stand outside of it: `qe.col("bid").avg() - qe.col("price")`. For a value of
+both inside of one, [join the pairs and group them](python.md#match-rows-by-time).
 `qe.col("price").arg_max("size")` is the price of the largest trade in the range, and the first of them in time if several are equally large.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
@@ -837,6 +854,21 @@ trades.window_join(
   nothing looks further back.
 - To choose among the quotes, filter them before the join. Then the last one of those is valid.
 - `closed` changes nothing for a row exactly at the start: it was valid then, so it counts.
+
+**`time_mean()` is the mean over time:** each value counts for as long as it holds, which is until the next row of its
+series comes, or until the end of the range. Only `window_join()` has it, and the range needs an end.
+
+- It always begins with the row that was valid at the start, also without `valid_at_start`. If there is none, it
+  begins with the first row of the range.
+- The time of a null does not count. To leave out other values, make them null, as in
+  `qe.null_if(qe.col("bid"), 0).time_mean()`.
+- If no time counts at all, the result is that of a range which ends a moment later: the value that holds at the
+  end, or null. So a range without any length gives the value that is valid then.
+- With `valid_at_start=timedelta(minutes=5)`, `avg()` takes the row before the start if it is at most 5 minutes old
+  there. `time_mean()` counts every value until it is 5 minutes old, which can be in the middle of the range.
+- Integers and decimals are rounded to a `double` first. The result never lies outside of the values, and a value that
+  does not change comes out as it is. Of several rows with one time the last one counts.
+- The time cannot be a date yet.
 
 The left rows can be in any order. If they are many, it is quicker to sort them by time
 first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
@@ -932,7 +964,11 @@ memory of the host, or of the container's cgroup if that is less (`R`). In a
 container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
 does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
-headroom for a nested `collect()` while a `stream()` is open. In C++,
+headroom for a nested `collect()` while a `stream()` is open. A query with this
+default can get more, up to `R // 2`, when it would otherwise go to disk or fail:
+if it ends by itself (not a stream), runs no code of the application, no query
+waits, `R // 4` stays unreserved, and the system says that the memory is there.
+A limit that is set, for a session or for one execution, never changes. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
 MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
 `DefaultQueryMemoryLimit()` compute the same host-sized defaults on request. A

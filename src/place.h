@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <typeinfo>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -18,6 +21,8 @@ class SourceText {
   // The error `message` with the place in this text. `at` is the number that the frontend gave to the expression. It means
   // nothing to anybody else.
   virtual std::string Describe(uint64_t at, const std::string& message) const = 0;
+  // Whether a message comes from Describe().
+  virtual bool Describes(std::string_view message) const = 0;
   // Another text reads the query made of this one, as `name`. From then on a place has to say in which text it is. Any thread
   // can call this.
   virtual void ReadAs(const std::string& name) const = 0;
@@ -49,6 +54,23 @@ class DroppedErrors {
 // Reports a value that failed.
 [[noreturn]] inline void ThrowAt(const Place& place, ErrorCode code, std::string message) {
   throw EngineError(code, place.text && !drops_errors ? place.text->Describe(place.at, message) : std::move(message));
+}
+
+// Returns run(). If that fails with an error about the types or the use of an expression that names no place yet, the error gets this
+// one. For functions that call themselves: the innermost place is the first here.
+template <class Run>
+auto WithPlace(const Place& place, const Run& run) {
+  std::exception_ptr error;
+  try {
+    return run();
+  } catch (const EngineError& e) {
+    const auto code = e.code();
+    const bool about_expression = code == ErrorCode::Type || code == ErrorCode::Invalid || code == ErrorCode::NotImplemented;
+    // One of the host stays as it is.
+    if (!about_expression || typeid(e) != typeid(EngineError) || !place.text || drops_errors || place.text->Describes(e.what())) error = std::current_exception();
+    else error = std::make_exception_ptr(EngineError(code, place.text->Describe(place.at, e.what())));
+  }
+  std::rethrow_exception(std::move(error));  // Not in the handler, as in WithCleanup().
 }
 
 // The place of the operators that this thread makes; see PlaceScope.

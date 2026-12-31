@@ -309,6 +309,20 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.adbc_prepare("SELECT 1::SMALLINT BETWEEN ? AND 10").field(0).type == pa.int64()
 
 
+def test_a_parameter_added_to_a_timestamp_is_a_length_of_time(conn):
+    import datetime
+
+    hour = datetime.timedelta(hours=1)
+    with conn.cursor() as cur:
+        for sql in ("SELECT TIMESTAMP '2024-01-10' + ?", "SELECT ? + TIMESTAMP '2024-01-10'"):
+            schema = cur.adbc_prepare(sql)
+            assert schema.field(0).type == pa.duration("us"), sql
+            cur.execute(sql, pa.record_batch([pa.array([hour, None], pa.duration("us"))], schema=schema))
+            assert cur.fetchall() == [(datetime.datetime(2024, 1, 10, 1),), (None,)], sql
+            cur.execute(sql, (None,))
+            assert cur.fetch_arrow_table().column(0).combine_chunks().equals(pa.array([None], pa.timestamp("us"))), sql
+
+
 def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
     import datetime
 

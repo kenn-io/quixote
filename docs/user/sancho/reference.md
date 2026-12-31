@@ -59,7 +59,7 @@ is rounded or converted from text.
 | `date` | DATE | `date32` |
 | `date in "America/New_York"` | DATE. These are days of that place. | `date32` |
 | `time_of_day` | TIME | `time64[ns]` |
-| `duration` | none: declare the number, and write `size * 1 s` | none in the final result (allowed in `let` and intermediate tables; divide by a unit, as in `gap / 1 s`, for the final output) |
+| `duration` | INTERVAL, which is `duration` in Arrow, of any unit. For a number write `size * 1 s`. | `duration[ns]` |
 
 - **A BIGINT is an `int`,** and no `float`, because not every one has the same value there.
   Beside a `float` it can be used as it is, as in `price * size`.
@@ -225,7 +225,7 @@ A lookup never changes the number of rows. The other table is an input or a tabl
 - An input has a key if it says so with `key`. The key of a table of groups are its groups: `sectors["drinks"]`, or
   `bars[sym, floor(ts, 5 min) - 5 min]`.
 - A cut can stand behind it: `orders[id - 1] through ts`.
-- **A table with `one group of` has one row and needs no key:** `size / whole.total`.
+- **A table with `one group of` has one row and needs no key:** `size / whole.total`. By itself it is that row, so `let w = whole` gives it a shorter name.
 - Missing finds missing, for a key as for a series: a row without a sector finds the group of the rows without one.
 
 ### Many rows
@@ -279,10 +279,14 @@ the current row. The same holds for an argument by itself, as in `arg_max(q.bid,
 
 ## What is slow
 
-Two patterns over another table scan many rows per row in this release:
+A lookup finds the rows with the same series, those within its cut, and those that a `==` or a range of numbers and times in its `where` allows. It goes through these for
+each row of the table, and through no others. So with many rows two things take long:
 
-- **A lookup condition without `==`** (`orders as o where o.amount > amount`) compares every row with every row of the other table. On two large tables, keep SQL or join on an equality key.
-- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds.
+- **A condition of another kind compares every row with every row:** `o.a == a or o.b == b`, a range of texts such as `o.name > name`, or `abs(o.price - price) < 5`. With
+  20,000 rows on both sides that takes seconds. Write the last one as `o.price > price - 5 and o.price < price + 5`, which takes milliseconds.
+- **A long range together with the current row:** `count(near where near.price > price)` and `sum(near.price - price)` go through the whole range again for each row. A few
+  minutes are quick, also for a million rows. A range that has half of a long series is not. Aggregates that read only the other table, such as `mean(near.price)`,
+  `median(near.price)` or `arg_max(near.price, near.size)`, mostly need no second look at a row.
 
 <a id="look-along-the-rows"></a>
 ## Windows and rolling rows
@@ -427,12 +431,13 @@ column before it reads any data. An empty text `""` is a value, not `missing`: `
 
 | From | Call | Gives |
 | --- | --- | --- |
-| Python | `session.sancho(program, params=None, tables=None)` | a lazy `Query`, as `session.sql` does |
-| C++ | `session.Sancho(program, params, tables)` | a `quixote::Query` |
+| Python | `session.sancho(program, params=None, tables=None, files=None)` | a lazy `Query`, as `session.sql` does |
+| C++ | `session.Sancho(program, params, tables, files)` | a `quixote::Query` |
 | ADBC | statement option `quixote.statement.language` = `sancho`, then the program as the query | the Arrow stream of the result |
 
 `tables` maps names to sources for this call only, and its names come before those of the
-session. `params` maps the names of [parameters](reuse.md#program-values-and-parameters) to their values. A column of the result whose type has no `?` is
+session. `params` maps the names of [parameters](reuse.md#program-values-and-parameters) to their values, and `files` the names of the [files](reuse.md#files) that
+the program uses to their texts. A column of the result whose type has no `?` is
 marked as not nullable in the Arrow schema.
 
 To check a program without reading data, see [`session.check_sancho` and diagnostics](errors.md#check-a-program-as-data).
@@ -445,10 +450,10 @@ All error messages, Python exception types, and `check_sancho` fields now have t
 
 These belong to the language, and the message for them ends with `is not supported yet`:
 
-- **Declarations:** `use`, and a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
+- **Declarations:** a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, and `distinct`, `weight:` or `down` inside of a function.
+- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
   [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
@@ -475,6 +480,7 @@ depends on the later trades too, so beside a single trade it tells the future.
 ```text
 program  = declaration { declaration } ;                  at least one table
 declaration = input | table | pattern | made
+         | "use" name { "," name } "from" text nl
          | "let" name "=" value nl
          | "parameter" name ":" type [ "=" value ] nl
          | "function" name "(" name { "," name } ")" "=" value nl ;

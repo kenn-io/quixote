@@ -217,7 +217,7 @@ struct Driver {
     CHECK(stats.working_live_bytes == 0 && std::filesystem::is_empty(disk));
     return stats.total_spilled_bytes;
   }
-  static uint64_t Room(const QueryBudget& budget) { return budget.state()->limit - std::min(budget.state()->limit, budget.state()->Used()); }
+  static uint64_t Room(const QueryBudget& budget) { return budget.state()->Room(); }
 };
 constexpr uint64_t kRowBytes = uint64_t{kRows} * 24;
 

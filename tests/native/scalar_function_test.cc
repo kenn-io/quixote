@@ -390,6 +390,9 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs()", "requires 1 argument");
   rejects("SELECT acme_abs(1, 2)", "requires 1 argument");
   rejects("SELECT acme_abs(DISTINCT 1)", "plain arguments");
+  rejects("SELECT acme_abs(1) FILTER (WHERE true)", "plain arguments");
+  rejects("SELECT acme_abs(1 ORDER BY 1)", "which is not an aggregate");
+  rejects("SELECT acme_abs(1) WITHIN GROUP (ORDER BY 1)", "WITHIN GROUP is not supported");
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
 }
 
@@ -1277,6 +1280,9 @@ const std::vector<Refused> kRefused{
     {"SELECT @(x) AS x, count(*) FROM t GROUP BY x", "GROUP BY"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t", "constant"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t GROUP BY ALL", "constant"},
+    // It gets its arguments for each row, before there are elements.
+    {"SELECT [@(e) FOR e IN [x, 1]] FROM t", "a function of the host inside of the lambda"},
+    {"SELECT [e FOR e IN [x, 1] IF @(e + x) > 1] FROM t", "a function of the host inside of the lambda"},
     // A stored view would outlive the function.
     {"CREATE VIEW v AS SELECT @(x) AS s FROM m", "persistent view"},
     {"CREATE VIEW v AS SELECT id FROM m a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM m b WHERE b.id = a.id)", "persistent view"},

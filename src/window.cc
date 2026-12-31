@@ -39,6 +39,7 @@ Expr Expr::EwmMeanByTime(int64_t count, std::string unit) const {
   if (count <= 0) throw EngineError(ErrorCode::Invalid, "the half-life of an exponentially weighted mean must be positive");
   return detail::ExprAccess::Make({detail::Op::EwmMean, std::move(unit), 1, Type::Float64, node_, Lit(count).node_});
 }
+Expr Expr::TimeMean() const { return detail::ExprAccess::Make({detail::Op::TimeMean, {}, 0, Type::Float64, node_}); }
 Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
   return ReadValue(detail::Op::Lag, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
 }
@@ -632,8 +633,7 @@ uint64_t LongestText(const Column& column, size_t rows) {
 
 // The working memory that the query has left.
 uint64_t MemoryLeft(const QueryBudget& budget) {
-  const auto& state = *budget.state();
-  return state.limit - std::min(state.limit, state.Used());
+  return budget.state()->Room();
 }
 
 class WindowState {
@@ -2373,7 +2373,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       ProfileScope init(output->op);
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
-      const auto limit = budget->state()->limit;
+      const uint64_t limit = budget->state()->limit;
       const auto rows = needs ? RowWindows::RangeRows(needs->reach, chunk) : chunk;
       const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, rows) : 0;
       if (eligible && needs)

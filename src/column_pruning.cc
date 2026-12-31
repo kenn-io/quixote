@@ -223,7 +223,11 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   need_right.assign(nright, 0);
   for (auto k : join.left_keys) need_left[k] = 1;
   for (auto k : join.right_keys) need_right[k] = 1;
-  if (join.asof) need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+  if (join.asof) {
+    need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+    for (const auto& end : {join.asof->left_start, join.asof->left_end})
+      if (end) need_left[*end] = 1;
+  }
   if (join.filter) {
     for (const auto& pred : join.filter->predicates) {
       VisitColumnRefs(*pred, [&](size_t c) {
@@ -426,6 +430,7 @@ void AnalyzeProducers(std::span<const SharedProducer> producers, Analysis& analy
 }
 
 void AnalyzeRound(const IteratePlan& plan, Analysis& analysis) {
+  if (!plan.round.root.plan) return;  // Not planned yet, see NeededOf.
   (void)AnalyzeChild(plan.round.root, ColMask(plan.round.root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(plan.round.producers, analysis);
   AnalyzeProducers(plan.inputs, analysis);
@@ -675,6 +680,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      for (auto* end : {&new_join->asof->left_start, &new_join->asof->left_end})
+        if (*end) *end = lmap.slots[**end];
       if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
@@ -807,6 +814,7 @@ bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
 NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers) {
   NeededColumns needed;
   Analysis analysis;
+  analysis.unions = 1;  // Before its shared parts are found, a plan can read one part very often.
   analysis.needed = &needed;
   (void)AnalyzeChild(root, ColMask(root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(producers, analysis);

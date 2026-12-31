@@ -347,8 +347,26 @@ one whose rows it has not taken yet. No query may fail on account of this choice
 reads rows that the query may never get to, so an error in it only means that nothing is
 known. Without a directory for the disk, half of the memory limit has to be enough for two
 steps even if no two rows are alike and the filter keeps all rows that the statistics leave.
-The lengths of the keys come from the metadata of the file or the table, because the texts
-that the look does not see can be longer.
+The lengths of the keys, and of texts in `x`, `min()` and `max()`, come from the metadata of
+the file or the table, because the texts that the look does not see can be longer. Nobody
+knows the length of a text that an expression makes, or that comes from a dictionary in a
+file without the sizes of its texts. Beside the keys, such a text means one step.
+
+Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
+the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
+second one checks the whole, with the same error as in one step. An average divides the
+exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
+numbers depend on the order of the rows and stay in one step.
+
+With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
+in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
+other aggregates are in the first grouping. Every grouping has every group, because none
+of them leaves out rows, so each row of the join has one partner. A NULL key gets a value
+that stands for it, and a second join key that says so. This is the last change of a plan,
+after the look, so nothing that reasons about joins sees one that nobody has written. The
+input is read once for each argument. So it has to be a file or a table, and the keys and
+the columns of the filters may have 16 bytes for each row in a file. Under a `LIMIT`
+without an order there is one step, because it ends after a few groups.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
@@ -453,8 +471,18 @@ parts go out in their order, and those that are ready too early wait in memory, 
 to a limit. All of this takes at most Q/4, because the stages above need room for
 the rows as well. If memory is refused, the later parts give theirs back and fewer
 contexts go on. One context merges at most 16 runs at once, several up to 64.
+
+Several contexts also make a run. They order its rows together. Then each takes
+the next stretch of them (`RunWriter`), copies the rows, makes the bytes of a block
+and writes these behind what the others have written so far. So the blocks of a run
+lie in the file in any order, and the list of blocks says which comes first. The
+stages below the sort go on meanwhile. So only as many contexts write as fit into
+what is free without the bytes that these stages may ask for again. A context that
+is refused memory leaves the rest of its stretch to the others. The last one can
+write a block without a copy of its bytes.
+
 With less than 8 MiB a block has to be shorter than 256 KiB, and every kilobyte
-counts. There one context merges and no blocks are noted.
+counts. There one context writes and merges, and no blocks are noted.
 
 16 runs of a level share a file, because a process may have only a few hundred
 files open. A merge takes that many of them at once, so the disk gets the space
@@ -631,10 +659,26 @@ implicit retry or opt-in wait policy in the first version.
 An admitted query reserves input, scratch and output within its own budget.
 If irreversible state growth (for example a hash table or `collect()` output)
 would exceed that budget, fail **the requesting query** with `ResourceLimit`.
-Do not wait for another query, silently raise its limit or select a victim.
+Do not wait for another query, raise a limit that somebody has set or select a victim.
 Transient waits for an in-flight read or the next consumer pull are allowed only
 when progress needs no additional unavailable working capacity. Reserve a context's
 minimum progress capacity before starting it; otherwise fail the request.
+
+If nobody has set the limit of a query, its budget is the usual quarter of R, and that can
+rise (`BudgetState::AskForMore`). The query asks where a stage would go to disk, and before
+an allocation would fail. It gets R/16 at a time, up to a half (`kMostSixteenths`), if no
+query waits for admission, if R/4 stays unreserved after that, and if the system says that
+beside all that this runtime has promised, the memory is there for this step and for three
+times R/4. So a second and a third query begin as if the first had not grown.
+
+The three quarters are for other processes, which do not know of each other: what one was
+promised shows only when it uses it. By default four queries together have 80 % of the
+machine, in one process or in four. So a query gets more only if it can be alone on the
+machine, and less than a half if other programs use much memory. Memory is never taken back,
+because a stage that has decided to stay in memory cannot always go to disk later. That is
+why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
+application can start another query and wait for it. Whatever is chosen when the pipeline is
+prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.
@@ -678,6 +722,19 @@ enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
 K is also at most a quarter of R and at most 8 GiB by default, however small R is.
+Each part of K belongs to a thread and notes the least that it had left over since it was
+last asked, twice a second. What was left over for ten seconds goes back while queries run.
+If nothing runs, all of K goes back after two seconds. Two seconds would be too short for
+the first case: a large query that comes every three seconds would fetch all of its pages
+from the system each time, which takes a fifth more CPU time.
+
+K also yields to other processes. Twice a second a runtime asks how much memory the system
+has left. It asks again once queries have freed half of what was left beyond K, and at least
+64 MiB. In between it does not ask, because an answer can take milliseconds: for a group with
+a limit the kernel first adds up the counts of all processors. If less is left than K, half of
+the difference goes back. Then both are equal, and several processes that do the same share
+what is left. The pages of files count as free, in a container too, because the system drops
+them if it needs room. Asking glibc for its freed memory as well did not help.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory
@@ -864,6 +921,20 @@ preparation and a local-file sink. It reports success only after footer completi
 and close. Define cancellation and partial-file cleanup before exposing the
 Python sink. Cross-read output with official readers; do not validate it only
 with our own reader. Keep writer throughput as a separate measurement from scans.
+
+The writer has many row groups at once, so that each thread has a column to encode.
+One thread at a time fills the next group from the input. Any thread takes a column
+of any full group, the oldest first, and leaves the result with the group. All
+columns that are ready go to the file together, in its order. So the order of the
+rows, the size of the groups and the bytes do not depend on the threads.
+
+Rows cannot be given back once the writer has them. So a further group begins only
+if there is room for what all of them can need, and the stages below can still take
+twice what they once had. If an encoder is refused memory, it drops its column,
+later groups drop those that they have finished, and the writer goes on with one
+group at a time. The query fails only if a single encoder does not get what it needs.
+With one full group no more encoders than columns take turns, because each keeps
+its buffers.
 
 ## Python interface
 

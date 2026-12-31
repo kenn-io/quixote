@@ -16,36 +16,75 @@
 
 #include "decimal.h"
 #include "plan_work.h"
+#include "sancho/core.h"
 #include "sancho/words.h"
 #include "stack_guard.h"
 #include "temporal.h"
 #include "utf8_check.h"
 
 namespace quixote::sancho {
+namespace {
+std::string TextOf(const std::optional<std::string>& file, std::size_t line, std::size_t column, const std::string& message, const std::string& hint) {
+  return "Sancho error" + (file ? " in " + *file : std::string()) + " at line " + std::to_string(line) + ", column " + std::to_string(column) + ": " + message + (hint.empty() ? "" : "\n    " + hint);
+}
+}  // namespace
 Mistake::Mistake(SanchoMistake what)
-    : EngineError(what.kind, Message({what.line, what.column}, what.message + InFunctions(what.uses), what.hint)), parts_(std::make_shared<const SanchoMistake>(std::move(what))) {}
+    : EngineError(what.kind, TextOf(what.file, what.line, what.column, what.message + InFunctions(what.uses, what.file), what.hint)), parts_(std::make_shared<const SanchoMistake>(std::move(what))) {}
 
-std::string Message(Place place, const std::string& message, const std::string& hint) {
-  return "Sancho error at line " + std::to_string(place.line) + ", column " + std::to_string(place.column) + ": " + message +
-         (hint.empty() ? "" : "\n    " + hint);
+std::size_t Files::Of(std::size_t line) const {
+  const auto after = std::ranges::upper_bound(files, line, {}, &File::first_line);
+  return static_cast<std::size_t>(after - files.begin()) - (after != files.begin());
+}
+
+namespace {
+// No program has this sign in a name.
+constexpr char kOfFile = '\x1f';
+}  // namespace
+std::string NameIn(std::size_t file, const std::string& name) { return file ? name + kOfFile + std::to_string(file) : name; }
+std::string Shown(std::string text) {
+  for (auto at = text.find(kOfFile); at != text.npos; at = text.find(kOfFile, at)) {
+    auto end = at + 1;
+    while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+    text.erase(at, end - at);
+  }
+  return text;
 }
 
 namespace {
 constinit thread_local const Uses* current_uses = nullptr;
+constinit thread_local const Files* current_files = nullptr;
+
+
+}  // namespace
+InFile FileOf(std::size_t line) {
+  if (!current_files || current_files->files.empty()) return {line};
+  const auto& file = current_files->files[current_files->Of(line)];
+  return {line - file.first_line + 1, file.path.empty() ? std::nullopt : std::optional(file.path)};
 }
-UsesScope::UsesScope(const Uses& uses) : previous_(std::exchange(current_uses, &uses)) {}
-UsesScope::~UsesScope() { current_uses = previous_; }
+UsesScope::UsesScope(const Uses& uses, const Files& files) : previous_(std::exchange(current_uses, &uses)), files_(std::exchange(current_files, &files)) {}
+UsesScope::~UsesScope() { current_uses = previous_, current_files = files_; }
+
+std::string Message(Place place, const std::string& message, const std::string& hint) {
+  const auto [line, file] = FileOf(place.line);
+  return TextOf(file, line, place.column, Shown(message), Shown(hint));
+}
+std::string LineOf(Place place, Place from) {
+  const auto at = FileOf(place.line);
+  return "line " + std::to_string(at.line) + (at.file && at.file != FileOf(from.line).file ? " of " + *at.file : "");
+}
 
 std::vector<SanchoMistake::Use> UsesOf(const Uses& uses, std::uint32_t use) {
   std::vector<SanchoMistake::Use> out;
   for (; use && use < uses.size(); use = uses[use].inside) {
     const auto& at = uses[use].place;
-    out.push_back({*uses[use].function, at.line, at.column, at.line, at.column + at.length});
+    auto [line, file] = FileOf(at.line);
+    out.push_back({Shown(*uses[use].function), line, at.column, line, at.column + at.length, std::move(file)});
   }
   std::ranges::reverse(out);
   return out;
 }
-std::string InFunctions(const std::vector<SanchoMistake::Use>& uses) {
+std::string InFunctions(const std::vector<SanchoMistake::Use>& uses, const std::optional<std::string>& file) {
+  const bool files = file || std::ranges::any_of(uses, [](const auto& use) { return use.file.has_value(); });
   constexpr std::size_t kMostNamed = 4;
   std::string out;
   for (std::size_t i = 0; i < uses.size(); ++i) {
@@ -54,12 +93,14 @@ std::string InFunctions(const std::vector<SanchoMistake::Use>& uses) {
       i = uses.size() - 1;
     }
     out += (i ? ", in `" : "\n    in `") + uses[i].function + "`, used in line " + std::to_string(uses[i].line) + ", column " + std::to_string(uses[i].column);
+    if (files) out += " of " + uses[i].file.value_or("the program");
   }
   return out;
 }
 
 void Refuse(Place place, const std::string& message, const std::string& hint, ErrorCode code) {
-  SanchoMistake mistake{.kind = code, .line = place.line, .column = place.column, .end_line = place.line, .end_column = place.column + place.length, .message = message, .hint = hint};
+  auto [line, file] = FileOf(place.line);
+  SanchoMistake mistake{.kind = code, .line = line, .column = place.column, .end_line = line, .end_column = place.column + place.length, .file = std::move(file), .message = Shown(message), .hint = Shown(hint)};
   if (current_uses) mistake.uses = UsesOf(*current_uses, place.use);
   throw Mistake(std::move(mistake));
 }
@@ -215,7 +256,7 @@ Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& 
   const auto source = tables.find(body.source);
   Table made{.name = use.name, .place = use.place, .kind = body.kind, .source = source == tables.end() ? body.source : source->second,
              .source_place = out.Moved(body.source_place), .where = copy(body.where), .hindsight = body.hindsight, .pattern = use.pattern,
-             .pattern_place = use.pattern_place, .use = out.use()};
+             .pattern_place = use.pattern_place, .use = out.use(), .file = use.file};
   for (const auto& key : body.keys) made.keys.push_back({key.name, out.Moved(key.place), key.time, copy(key.value)});
   const auto names = [&](const std::vector<std::pair<std::string, Place>>& from) {
     std::vector<std::pair<std::string, Place>> moved;
@@ -361,9 +402,10 @@ struct LogicalLine {
   Tokens tokens;
 };
 
-std::vector<LogicalLine> SplitLines(std::string_view text) {
+// `first` is the number of its first line.
+std::vector<LogicalLine> SplitLines(std::string_view text, std::size_t first = 1) {
   std::vector<LogicalLine> lines;
-  std::size_t number = 0;
+  auto number = first - 1;
   while (true) {
     const auto end = text.find('\n');
     auto tokens = Lexer(text.substr(0, end), ++number).All();
@@ -397,14 +439,16 @@ struct Function {
 
 // What the lines above have given a name.
 struct Declared {
-  std::set<std::string, std::less<>> tables, constants;
-  std::map<std::string, Function, std::less<>> functions;
-  std::map<std::string, std::size_t, std::less<>> all_functions;  // Also those further down, with their lines.
-  std::set<std::string, std::less<>> measures;  // Of all tables.
+  Seen tables, constants;
+  std::map<std::string, std::shared_ptr<const Function>, std::less<>> functions;
+  std::map<std::string, Place, std::less<>> all_functions;  // Also those further down.
   std::map<std::string, std::shared_ptr<const Pattern>, std::less<>> patterns;  // The tables with parameters.
   std::string defining;  // The function whose body is being read, or empty, and
   std::vector<std::string> parameters;  // its own.
   Uses& uses;
+  std::size_t file = 0;  // The number of the file that this is, or 0 for the program itself.
+  std::set<std::string, std::less<>> own;  // What it declares itself.
+  std::map<std::string, std::string, std::less<>> taken;  // What it takes from other files, with their names.
 };
 
 // One logical line.
@@ -444,7 +488,7 @@ class Parser {
     else if (word == "over") hint = "write `sum(size within sym)` or `sum(history of size)`";
     else if (word == ">" && at_ && tokens_[at_ - 1].text == "<") hint = "unequal is `!=`";
     else if (word == "otherwise") hint = "write brackets around the values that it is for, as in `through (a otherwise b)`";
-    else if (word == "desc" || word == "asc") hint = "write `sort by size down`, or without `down` for upward";
+    else if (word == "desc" || word == "asc" || word == "descending" || word == "ascending" || word == "DESC" || word == "ASC") hint = "write `sort by size down`, or without `down` for upward";
     Refuse(place(), message, hint);
   }
   void End() const {
@@ -454,6 +498,7 @@ class Parser {
                                  : tokens_[at_ - 1].text == ")" ? "a condition for a function stands inside of its brackets, as in `max(price where size > 1)`"
                                                                 : "write `price if size > 1 else missing` for this value alone, or `where size > 1` as a line of its own for the whole row");
     }
+    if (Sees(",") && at_ == rows_end_) Fail("unexpected ','", "several series stand in brackets, as in `quotes of (sym, venue) through ts`. A column that is none stands behind `where`, as in `quotes of sym as q through ts where q.venue == venue`");
     if (token().kind != Token::Kind::End) Fail("unexpected " + Found());
   }
 
@@ -482,6 +527,7 @@ class Parser {
     if (!tables_.contains(name.first))
       Refuse(name.second, "there is no table '" + name.first + "' above", "a table can only be made from tables above it");
     if (Sees("(")) Fail("unexpected '('", "'" + name.first + "' is a table and has no parameters");
+    name.first = tables_.find(name.first)->second;
     return name;
   }
 
@@ -817,7 +863,8 @@ class Parser {
     if (SeesName()) {
       if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
-      if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !(Sees("where", 2) && declared_.measures.contains(t.text))) return OwnCall();
+      // `volume(where size > 1)` can only be a measure, also of a table that this text does not know.
+      if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !Sees("where", 2)) return OwnCall();
       if (declared_.patterns.contains(t.text) && ((Sees("(", 1) && !Sees("where", 2)) || Sees("[", 1) || Sees("of", 1) || Sees("as", 1))) NeedsName(word, t.place);
       if (Sees("(", 1)) return Call();
       if ((Sees("[", 1) || Sees("of", 1)) && std::ranges::find(declared_.parameters, t.text) != declared_.parameters.end())
@@ -952,7 +999,7 @@ class Parser {
   }
 
   QUIXOTE_OWN_FRAME NodePtr RowsOf() {
-    auto node = Make(Node::Kind::Rows, place(), token().text);
+    auto node = Make(Node::Kind::Rows, place(), tables_.find(token().text)->second);
     ++at_;
     const bool key = Take("[");
     if (key) node.kind = Node::Kind::ByKey;
@@ -1047,9 +1094,9 @@ class Parser {
     const auto found = declared_.functions.find(name);
     if (found == declared_.functions.end()) {
       if (name == declared_.defining) Refuse(at, shown + " uses itself", "a function is written out where it is used, so it can only use functions above it");
-      Refuse(at, "the function " + shown + " stands further down, in line " + std::to_string(declared_.all_functions.at(name)), "move it above its first use");
+      Refuse(at, "the function " + shown + " stands further down, in " + LineOf(declared_.all_functions.at(name), at), "move it above its first use");
     }
-    const auto& function = found->second;
+    const auto& function = *found->second;
     ++at_;
     const auto taken = [&] { return shown + " is a function of the program and takes values"; };
     std::vector<NodePtr> arguments;
@@ -1064,7 +1111,7 @@ class Parser {
     Need(")");
     if (arguments.size() != function.parameters.size())
       Refuse(at, shown + " takes " + Count(function.parameters.size()) + ", and this gives " + (arguments.empty() ? "none" : std::to_string(arguments.size())),
-             "line " + std::to_string(function.place.line) + " defines " + Written(function));
+             LineOf(function.place, at) + " defines " + Written(function));
     const auto argument = [&](const Node& parameter, WrittenOut& out) {
       const auto place = std::ranges::find(function.parameters, parameter.text) - function.parameters.begin();
       auto value = out.Given(*arguments[static_cast<std::size_t>(place)]);
@@ -1089,7 +1136,7 @@ class Parser {
  private:
   std::string Written(const Function& function) const {
     for (const auto& [name, other] : declared_.functions)
-      if (&other == &function) return Written(name, function.parameters);
+      if (other.get() == &function) return Written(name, function.parameters);
     return {};
   }
 
@@ -1129,7 +1176,7 @@ class Parser {
 
   Tokens tokens_;
   Declared& declared_;
-  const std::set<std::string, std::less<>>& tables_;
+  const Seen& tables_;
   const std::size_t most_levels_;
   std::size_t at_ = 0, nested_ = 0;
   std::size_t rows_end_ = 0;  // Behind the last rows of another table that have no name.
@@ -1172,7 +1219,7 @@ struct RoleWord {
 constexpr std::array<RoleWord, 3> kRoleWords{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
 
 // Such as `define paid = price * size` or `measure volume = sum(size)`, at the end of an input or a table.
-void ParseDefinition(Parser& in, std::vector<Definition>& definitions, std::set<std::string, std::less<>>& measures) {
+void ParseDefinition(Parser& in, std::vector<Definition>& definitions) {
   const bool measure = in.Sees("measure");
   in.Skip();
   auto [name, place] = in.Name(measure ? "a measure" : "a definition");
@@ -1180,13 +1227,12 @@ void ParseDefinition(Parser& in, std::vector<Definition>& definitions, std::set<
   if (in.Sees("(")) Refuse(in.place(), std::string("a ") + (measure ? "measure" : "definition") + " has no parameters", "a calculation with parameters is a `function` in the first column");
   in.Need("=", example);
   auto body = in.Expression();
-  if (measure) measures.insert(name);
   definitions.push_back({std::move(name), place, measure, std::move(body)});
 }
 
 void ParseInputLine(Parser& in, Input& input, Declared& declared) {
   const auto start = in.place();
-  if (!in.Sees(":", 1) && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, input.definitions, declared.measures);
+  if (!in.Sees(":", 1) && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, input.definitions);
   if (!input.definitions.empty()) Refuse(start, "this line comes too late", "an input has its columns first, and then `define` and `measure`");
   const auto sees = [&](const RoleWord& r) { return in.Sees(r.word); };
   const auto role = std::ranges::find_if(kRoleWords, sees);
@@ -1232,7 +1278,7 @@ void ParseTableLine(Parser& in, Table& table, Declared& declared) {
     if ((in.Sees("let") || in.Sees("define") || in.Sees("measure")) && !in.Sees("=", 1)) Refuse(start, "a `" + std::string(in.token().text) + "` is not in the result, so it needs no mark", "mark the columns that use it");
   }
   const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
-  if (plain && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, table.definitions, declared.measures);
+  if (plain && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, table.definitions);
   if (!table.definitions.empty()) Refuse(start, "this line comes too late", "`define` and `measure` stand at the end of a table");
   if (plain && in.Sees("known")) NotYet(start, "`known` in a table");
   if (in.Take("where")) {
@@ -1349,8 +1395,9 @@ class Body {
       if (const auto parameter = std::ranges::find(parameters_, node.text); parameter != parameters_.end()) {
         node.kind = Node::Kind::Parameter;
         used_[static_cast<std::size_t>(parameter - parameters_.begin())] = true;
-      } else if (declared_.constants.contains(node.text)) {
+      } else if (const auto constant = declared_.constants.find(node.text); constant != declared_.constants.end()) {
         node.kind = Node::Kind::Constant;
+        node.text = constant->second;
       } else {
         Refuse(node.place, "there is no '" + node.text + "' in the function `" + name_ + "`",
                declared_.tables.contains(node.text) ? "a function gets its values from where it is used: make them parameters"
@@ -1408,7 +1455,7 @@ Pattern ParsePattern(Parser& in, const std::string& name, Place place, Declared&
   if (OfTheLanguage(name)) Refuse(place, "the language has a function `" + name + "`", "choose another name");
   const std::string example = "write for example `table bars(T, width): each group of T by sym, start = floor(ts, width)`";
   detail::ChargePlanWork(declared.tables.size() + declared.constants.size());
-  Pattern out{.name = name, .place = place, .tables = declared.tables, .constants = declared.constants};
+  Pattern out{.name = NameIn(declared.file, name), .place = place, .file = declared.file, .tables = declared.tables, .constants = declared.constants};
   in.Need("(", example);
   if (in.Sees(")")) Refuse(in.place(), "`" + name + "` has no parameters", "a table without any has no brackets: `table " + name + ": …`");
   do {
@@ -1421,7 +1468,7 @@ Pattern ParsePattern(Parser& in, const std::string& name, Place place, Declared&
     Pattern::Parameter made{parameter, at};
     if (in.Take("=")) made.value = in.Expression();
     else if (!out.parameters.empty() && out.parameters.back().value) Refuse(at, "'" + parameter + "' has no default, and one before it has", "put those with a default last");
-    declared.tables.insert(parameter);
+    declared.tables.emplace(parameter, parameter);
     out.parameters.push_back(std::move(made));
   } while (in.Take(","));
   in.Need(")", example);
@@ -1443,12 +1490,13 @@ void ForEachNode(Node& node, const Node* above, const Visit& visit) {
 // Once its last line is there: what each parameter stands for, and which names whoever reads it sees.
 void FinishPattern(Pattern& out) {
   auto& body = out.body;
+  const auto own = Shown(out.name);
   const auto stands = [&](const std::string& text) { return const_cast<Pattern::Parameter*>(out.Find(text)); };
   std::map<const Pattern::Parameter*, std::pair<Place, bool>> found;  // Where it stands first, and whether for a table.
   const auto use = [&](Pattern::Parameter& parameter, Place place, bool table) {
     const auto [at, added] = found.try_emplace(&parameter, place, table);
     if (!added && at->second.second != table)
-      Refuse(place, "'" + parameter.name + "' stands for a " + (table ? "table" : "value") + " here, and for a " + (table ? "value" : "table") + " in line " + std::to_string(at->second.first.line), "use two parameters");
+      Refuse(place, "'" + parameter.name + "' stands for a " + (table ? "table" : "value") + " here, and for a " + (table ? "value" : "table") + " in " + LineOf(at->second.first, place), "use two parameters");
     parameter.table = table;
   };
   const auto new_name = [&](const std::string& name, Place place) {
@@ -1467,7 +1515,7 @@ void FinishPattern(Pattern& out) {
       if (node.kind == Node::Kind::Call && stands(node.text))
         Refuse(node.place, "'" + node.text + "' is a parameter and no function", stands(body.source) ? "for a measure of the table write `" + body.source + "." + node.text + "(where …)`" : "choose another name for the parameter");
       const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey, name = node.kind == Node::Kind::Name;
-      if (about == out.name) {  // A definition, in which the table has its own name.
+      if (about == own) {  // A definition, in which the table has its own name.
         if (node.alias == about) Refuse(node.place, "'" + about + "' already means something here", "choose another name for the row");
         if (name && node.text == about && before_dot(node, above)) node.kind = Node::Kind::Source;
       }
@@ -1495,7 +1543,7 @@ void FinishPattern(Pattern& out) {
   }
   for (const auto& definition : body.definitions) {
     new_name(definition.name, definition.place);
-    settle(definition.body, out.name);
+    settle(definition.body, own);
     out.columns.insert(definition.name);
   }
   for (const auto& parameter : out.parameters)
@@ -1512,6 +1560,9 @@ void FinishPattern(Pattern& out) {
       const auto* source = stands(body.source);
       Refuse(node.place, "'" + node.text + "' is a parameter, and the default of another one cannot use it", source ? "for the column of the table write `" + source->name + "." + node.text + "`" : "a default is a value or a column of the table");
     });
+  for (const auto& parameter : out.parameters)
+    if (parameter.table && parameter.value && parameter.value->kind == Node::Kind::Name)
+      if (const auto table = out.tables.find(parameter.value->text); table != out.tables.end()) parameter.value->text = table->second;
   for (const auto& parameter : out.parameters)
     if (!found.contains(&parameter)) Refuse(parameter.place, "the table `" + out.name + "` does not use its parameter '" + parameter.name + "'", "leave it out, or write it into the table");
 }
@@ -1560,20 +1611,109 @@ void ParseUse(Parser& in, Table& table, const Declared& declared) {
     const auto& value = table.given[i] ? table.given[i] : parameter.value;
     if (!value) Refuse(place, shown + " needs " + (parameter.table ? "a table" : "a value") + " for '" + parameter.name + "'", form);
     const auto at = table.given[i] ? value->place : place;
-    if (parameter.table && (value->kind != Node::Kind::Name || !declared.tables.contains(value->text)))
+    // A default is one that the pattern sees, and has the name of that inside already.
+    const auto& seen = table.given[i] ? declared.tables : pattern.tables;
+    const auto known = value->kind == Node::Kind::Name ? seen.find(Shown(value->text)) : seen.end();
+    if (parameter.table && table.given[i] && known != seen.end()) value->text = known->second;
+    if (parameter.table && known == seen.end())
       Refuse(at, "'" + parameter.name + "' of " + shown + " stands for a table" + (value->kind == Node::Kind::Name ? ", and there is no table '" + value->text + "' above" : ""), "write the name of one that stands above");
     if (!parameter.table && value->kind == Node::Kind::Rows) Refuse(at, "these are rows of a table, and '" + parameter.name + "' of " + shown + " stands for a value", "give the table, and choose its rows in " + shown);
   }
 }
 }  // namespace
 
-Program Parse(std::string_view text, Uses& uses) {
+namespace {
+constexpr std::string_view kUseForm = "write for example `use bars, vwap from \"library/bars.sancho\"`";
+
+// A line such as `use bars, vwap from "library/bars.sancho"`, behind its first word.
+struct Taken {
+  std::vector<std::pair<std::string, Place>> names;
+  std::string path;
+  Place place;
+};
+Taken ParseTaken(Parser& in) {
+  Taken out;
+  out.names = in.Names("a name of the file");
+  in.Need("from", std::string(kUseForm));
+  out.place = in.place();
+  if (in.token().kind != Token::Kind::Text) in.Fail("expected the name of a file, found " + in.Found(), std::string(kUseForm));
+  out.path = Unquote(in.token().text);
+  in.Skip();
+  in.End();
+  return out;
+}
+
+void NeedText(std::string_view text, const std::string& path) {
   if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
-    throw EngineError(ErrorCode::Invalid, "Sancho error: the program is not UTF-8 text");
-  Program program;
-  uses.assign(1, {});
-  Declared declared{.uses = uses};
-  auto& [tables, constants, functions, all_functions, measures, patterns, defining, parameters, all_uses] = declared;
+    throw EngineError(ErrorCode::Invalid, "Sancho error" + (path.empty() ? ": the program" : ": the file " + path) + " is not UTF-8 text");
+}
+// Whether a line begins with this word. Few programs have such a line, and only those are read twice.
+bool MayTake(std::string_view text) {
+  return text.starts_with("use") || text.find("\nuse") != text.npos;
+}
+
+// Goes through the files from the program on. Each gets its place behind all that it uses.
+class Gathering {
+ public:
+  Gathering(const std::map<std::string, std::string>& given, const std::function<void()>& check) : given_(given), check_(check) {}
+  Files Run(std::string_view program) {
+    Visit({}, program);
+    return std::move(out_);
+  }
+
+ private:
+  void Visit(const std::string& path, std::string_view text) {
+    detail::CheckStack();
+    if (check_) check_();
+    NeedText(text, path);
+    if (MayTake(text)) {
+      around_.push_back(path);
+      // Nobody knows yet where this one stands among the others.
+      const Uses none;
+      const Files alone{{{path}}, {}};
+      const UsesScope scope(none, alone);
+      Uses uses;
+      Declared nothing{.uses = uses};
+      for (auto& [belongs, tokens] : SplitLines(text)) {
+        detail::ChargePlanWork();
+        if (belongs || tokens.front().text != "use") continue;
+        Parser in(std::move(tokens), nothing, MostLevels());
+        in.Skip();
+        const auto taken = ParseTaken(in);
+        if (seen_.contains(taken.path)) continue;
+        if (const auto at = std::ranges::find(around_, taken.path); at != around_.end() && !taken.path.empty()) {
+          std::string way;
+          for (auto next = at + 1; next != around_.end(); ++next) way += (way.empty() ? ", through " : " and ") + *next;
+          Refuse(taken.place, "'" + taken.path + "' uses itself" + way, "put what both need into a file of its own");
+        }
+        const auto file = given_.find(taken.path);
+        if (taken.path.empty() || file == given_.end()) {
+          std::vector<std::string> names;
+          for (const auto& [name, ignored] : given_) names.push_back("'" + name + "'");
+          Refuse(taken.place, "there is no file '" + taken.path + "'", names.empty() ? "the caller gives the texts of all files with the program, as `files`" : "the caller has given " + List(names));
+        }
+        Visit(file->first, file->second);
+      }
+      around_.pop_back();
+    }
+    seen_.insert(path);
+    if (!out_.files.empty()) out_.whole += '\n';
+    out_.files.push_back({path, line_, out_.whole.size(), text.size()});
+    out_.whole += text;
+    line_ += static_cast<std::size_t>(std::ranges::count(text, '\n')) + 1;
+  }
+
+  const std::map<std::string, std::string>& given_;
+  const std::function<void()>& check_;
+  Files out_;
+  std::size_t line_ = 1;
+  std::vector<std::string> around_;  // The files that are being read, from the program on.
+  std::set<std::string, std::less<>> seen_;
+};
+
+// What a file declares goes to `program`, and its names to `declared`. `others` has those of the files before it.
+void ParseFile(const Files::File& file, Declared& declared, const std::vector<std::unique_ptr<Declared>>& others, const Files& files, Program& program) {
+  auto& [tables, constants, functions, all_functions, patterns, defining, parameters, all_uses, number, own, taken] = declared;
   const auto most_levels = MostLevels();
   enum class In : uint8_t { Nothing, Input, Table, Pattern, Made } inside = In::Nothing;
   std::optional<Pattern> pattern;  // The one whose lines are being read. Its names are those of tables as long as that lasts.
@@ -1581,14 +1721,42 @@ Program Parse(std::string_view text, Uses& uses) {
     if (!pattern) return;
     FinishPattern(*pattern);
     tables = pattern->tables;
-    auto name = pattern->name;
+    auto name = Shown(pattern->name);
     patterns.emplace(std::move(name), std::make_shared<const Pattern>(std::move(*pattern)));
     pattern.reset();
   };
-  auto lines = SplitLines(text);
+  const auto need_free = [&](const std::string& name, Place place) {
+    if (const auto from = taken.find(name); from != taken.end()) Refuse(place, "'" + name + "' comes from " + from->second + " already", "choose another name, or take that one in another file");
+    if (tables.contains(name) || patterns.contains(name)) Refuse(place, "there is a table '" + name + "' above", "choose another name");
+    if (constants.contains(name)) Refuse(place, "'" + name + "' has a value above", "choose another name");
+    if (functions.contains(name)) Refuse(place, "there is a function '" + name + "' above", "choose another name");
+  };
+  const auto take = [&](const Taken& line) {
+    const auto at = std::ranges::find(files.files, line.path, &Files::File::path) - files.files.begin();
+    const auto& other = *others[static_cast<std::size_t>(at)];
+    for (const auto& [name, place] : line.names) {
+      if (!other.own.contains(name)) {
+        if (const auto from = other.taken.find(name); from != other.taken.end())
+          Refuse(place, "'" + name + "' is not from " + line.path + ", which takes it from " + from->second + " itself", "write `use " + name + " from \"" + from->second + "\"`");
+        std::vector<std::string> names;
+        for (const auto& has : other.own)
+          if (has[0] != '_') names.push_back(has);
+        Refuse(place, "there is no '" + name + "' in " + line.path, names.empty() ? "it declares nothing that others can use" : "it has " + List(names));
+      }
+      if (name[0] == '_') Refuse(place, "'" + name + "' stays inside of " + line.path, "a name that begins with `_` is only for the file that declares it");
+      if (const auto twice = taken.find(name); twice != taken.end() && twice->second == line.path) Refuse(place, "'" + name + "' is taken from " + line.path + " twice", "leave one of them out");
+      need_free(name, place);
+      if (const auto found = other.tables.find(name); found != other.tables.end()) tables.insert(*found);
+      if (const auto found = other.constants.find(name); found != other.constants.end()) constants.insert(*found);
+      if (const auto found = other.functions.find(name); found != other.functions.end()) functions.insert(*found), all_functions.emplace(name, found->second->place);
+      if (const auto found = other.patterns.find(name); found != other.patterns.end()) patterns.insert(*found);
+      taken.emplace(name, line.path);
+    }
+  };
+  auto lines = SplitLines(files.Text(file), file.first_line);
   for (const auto& [belongs, tokens] : lines)
     if (!belongs && tokens.size() > 2 && tokens[0].text == "function" && tokens[1].kind == Token::Kind::Name && !OfTheLanguage(tokens[1].text))
-      all_functions.emplace(tokens[1].text, tokens[1].place.line);
+      all_functions.emplace(tokens[1].text, tokens[1].place);
   for (auto& [belongs, tokens] : lines) {
     detail::ChargePlanWork();
     Parser in(std::move(tokens), declared, most_levels);
@@ -1600,7 +1768,11 @@ Program Parse(std::string_view text, Uses& uses) {
       else ParseTableLine(in, inside == In::Pattern ? pattern->body : program.tables.back(), declared);
     } else {
       finish();
-      if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
+      if (in.Take("use")) {
+        take(ParseTaken(in));
+        inside = In::Nothing;
+        continue;
+      }
       const bool hindsight = in.Take("hindsight");
       if (hindsight && !in.Sees("table")) in.Fail("expected 'table', found " + in.Found(), "`hindsight` in the first column marks a whole table");
       const bool let = in.Take("let"), parameter = !let && in.Take("parameter");
@@ -1610,41 +1782,43 @@ Program Parse(std::string_view text, Uses& uses) {
         in.Fail("expected 'input' or 'table', found " + in.Found(),
                 in.Sees("=", 1) ? "the lines of a table are indented by two spaces"
                                 : "a program is made of tables, such as `table t: each row of trades`, and indented lines below that give each row its values");
+      if (parameter && number) Refuse(start, "a file that others use has no `parameter`: only the program that is run gets values", "make it a parameter of the function or of the table that needs it, and the program gives its own");
       auto [name, place] = in.Name();
-      if (tables.contains(name) || patterns.contains(name)) Refuse(place, "there is a table '" + name + "' above", "choose another name");
-      if (constants.contains(name)) Refuse(place, "'" + name + "' has a value above", "choose another name");
-      if (functions.contains(name)) Refuse(place, "there is a function '" + name + "' above", "choose another name");
+      need_free(name, place);
       if (function) {
         auto made = ParseFunction(in, name, place, declared);
         in.End();
-        functions.emplace(name, std::move(made));
+        functions.emplace(name, std::make_shared<const Function>(std::move(made)));
+        own.insert(std::move(name));
         inside = In::Nothing;
         continue;
       }
       if (let || parameter) {
-        Constant constant{name, place};
+        Constant constant{.name = NameIn(number, name), .place = place, .file = number};
         if (parameter) {
           in.Need(":", "a parameter has a type, as in `parameter least : float = 0`");
           constant.type = ParseType(in);
         }
         if (let) in.Need("=");
         if (let || in.Take("=")) constant.value = in.Expression();
+        constants.emplace(name, constant.name);
         program.constants.push_back(std::move(constant));
-        constants.insert(name);
+        own.insert(std::move(name));
         inside = In::Nothing;
         in.End();
         continue;
       }
       if (input) {
-        program.inputs.push_back({name, place});
+        program.inputs.push_back({.name = NameIn(number, name), .place = place, .file = number});
         inside = In::Input;
       } else {
-        Table table{.name = name, .place = place};
+        Table table{.name = NameIn(number, name), .place = place, .file = number};
         if (in.Take("=")) {
           if (hindsight) Refuse(start, "this mark stands where the table has its lines", "write `hindsight table " + std::string(in.token().text) + "(…): …`");
           ParseUse(in, table, declared);
+          tables.emplace(name, table.name);
           program.tables.push_back(std::move(table));
-          tables.insert(std::move(name));
+          own.insert(std::move(name));
           inside = In::Made;
           in.End();
           continue;
@@ -1657,15 +1831,40 @@ Program Parse(std::string_view text, Uses& uses) {
         else program.tables.push_back(std::move(table));
         inside = pattern ? In::Pattern : In::Table;
       }
-      tables.insert(std::move(name));
+      own.insert(name);
+      auto inner = NameIn(number, name);
+      tables.emplace(std::move(name), std::move(inner));
     }
     in.End();
   }
   finish();
+}
+}  // namespace
+
+Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check) { return Gathering(given, check).Run(program); }
+
+Program Parse(const Files& files, Uses& uses) {
+  Program program;
+  uses.assign(1, {});
+  std::vector<std::unique_ptr<Declared>> declared;
+  program.seen.resize(files.files.size() + 1);
+  for (const auto& file : files.files) {
+    // The program itself is the last one, and its names stay as they are.
+    const auto number = &file == &files.files.back() ? 0 : declared.size() + 1;
+    if (!number) program.start.line = file.first_line;
+    declared.push_back(std::make_unique<Declared>(Declared{.uses = uses, .file = number}));
+    auto& names = *declared.back();
+    ParseFile(file, names, declared, files, program);
+    auto& seen = program.seen[number];
+    seen = names.tables;
+    seen.insert(names.constants.begin(), names.constants.end());
+  }
   for (const auto& input : program.inputs)
     if (input.columns.empty()) Refuse(input.place, "the input '" + input.name + "' has no columns");
-  if (program.tables.empty() && !patterns.empty()) Refuse({}, "the program makes no table", "write one with `" + patterns.begin()->first + "`, as in `table made = " + patterns.begin()->first + "(…)`");
-  if (program.tables.empty()) Refuse({}, "the program has no table", "for example `table fills: each row of trades`");
-  return program;
+  // The result is a table of the program itself.
+  if (!program.tables.empty() && !program.tables.back().file) return program;
+  const auto& own = *declared.back();
+  if (!own.patterns.empty()) Refuse(program.start, "the program makes no table", "write one with `" + own.patterns.begin()->first + "`, as in `table made = " + own.patterns.begin()->first + "(…)`");
+  Refuse(program.start, "the program has no table", own.taken.empty() || own.tables.empty() ? "for example `table fills: each row of trades`" : "write one, such as `table result: each row of " + own.tables.begin()->first + "`");
 }
 }  // namespace quixote::sancho

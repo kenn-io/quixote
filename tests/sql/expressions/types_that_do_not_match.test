@@ -1,0 +1,52 @@
+# An error about the types of an expression says where it stands, and names both types if there are two.
+statement ok
+CREATE TABLE t (i INTEGER, s VARCHAR, d DATE, ts TIMESTAMP, b BLOB, l INTEGER[])
+
+statement error Type
+SELECT i, max(ts + ts) FROM t GROUP BY i
+----
+line 1, column 18: a value of type timestamp(us) cannot be added to one of type timestamp(us)
+
+statement error Type
+SELECT i FROM t WHERE i > 1 ORDER BY s * s
+----
+line 1, column 40: a value of type utf8 cannot be multiplied by one of type utf8
+
+statement error Type
+SELECT d + d FROM t
+----
+line 1, column 10: a value of type date32 cannot be added to one of type date32
+
+# The innermost expression is the one at fault, also in a window and in a view.
+statement error Type
+SELECT sum(i + sqrt(ts)) OVER (ORDER BY i) FROM t
+----
+line 1, column 16: sqrt requires numeric input
+
+statement error Type
+SELECT
+  sum(i),
+  sum(s)
+FROM t
+----
+line 3, column 3: aggregate requires numeric input
+
+statement error Type
+SELECT -s FROM t
+----
+line 1, column 8: numeric operand required
+
+# DuckDB fails only if there is a row.
+skipif duckdb
+statement error Type
+SELECT i AND d FROM t
+----
+cannot cast date32 to boolean
+
+statement ok
+CREATE VIEW v AS SELECT ts, d FROM t
+
+statement error Type
+SELECT count(*) FROM v WHERE year(ts) = 2024 AND ts * ts IS NULL
+----
+line 1, column 53: a value of type timestamp(us) cannot be multiplied by one of type timestamp(us)

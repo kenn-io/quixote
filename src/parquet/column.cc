@@ -18,6 +18,7 @@
 #include "vendor/parquet/parquet_types.h"
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
+#include <cmath>
 #include <cstring>
 #include <utility>
 #include "quixote/error.h"
@@ -294,11 +295,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     }
     if (decoding_) {
       if (!AdvanceDecoder(decode_bytes)) return false;
-      auto decoded = std::move(decoded_).Freeze();
-      if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
-      encoded_.data = std::move(decoded);
-      decoding_ = false;
-      FinishPage(std::move(encoded_));
+      FinishDecoded();
       continue;
     }
     page_ = {};
@@ -327,6 +324,34 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     } else LoadPage(std::move(page));
   }
   return true;
+}
+
+void ColumnReader::FinishDecoded() {
+  auto decoded = std::move(decoded_).Freeze();
+  if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
+  encoded_.data = std::move(decoded);
+  decoding_ = false;
+  FinishPage(std::move(encoded_));
+}
+
+FloatEntries ColumnReader::ReadFloatEntries(PageInput& dictionary) {
+  if (!dictionary.Prepare()) Invalid("truncated Parquet dictionary");
+  auto page = dictionary.Take();
+  if (page.type != format::PageType::DICTIONARY_PAGE || page.skipped) Invalid("invalid Parquet dictionary page order");
+  LoadPage(std::move(page));
+  while (decoding_)
+    if (size_t quantum = SIZE_MAX; AdvanceDecoder(quantum)) FinishDecoded();
+  FloatEntries found;
+  const auto look = [&]<class Float>(Float value) {
+    for (size_t at = 0; at + sizeof(value) <= dictionary_.size(); at += sizeof(value)) {
+      std::memcpy(&value, dictionary_.data() + at, sizeof(value));
+      found.nan |= std::isnan(value);
+      if (value == 0) (std::signbit(value) ? found.minus_zero : found.zero) = true;
+    }
+  };
+  if (type_ == Type::Float32) look(float{});
+  else look(double{});
+  return found;
 }
 
 void ColumnReader::CheckDictionary(const Page& page) const {
@@ -713,7 +738,7 @@ void ColumnReader::FinishPage(Page page) {
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
-      if (type_.is_floating() || encoding_.big_endian || width > 8)
+      if ((type_.is_floating() && !physical_.integers) || encoding_.big_endian || width > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
@@ -743,13 +768,17 @@ void ColumnReader::FinishPage(Page page) {
       plain_bytes_ = 0;
     } else if (delta_active_) {
       replace(present, encoding_.bytes, [&](std::byte* dest) {
-        std::array<int32_t, 1024> numbers;
-        for (uint32_t done = 0; done < present;) {
-          const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
-          delta_.Read(part);
-          Convert(std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
-          done += static_cast<uint32_t>(part.size());
-        }
+        const auto read = [&]<class Number>(Number) {
+          std::array<Number, 1024> numbers;
+          for (uint32_t done = 0; done < present;) {
+            const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
+            delta_.Read(part);
+            Convert(std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+            done += static_cast<uint32_t>(part.size());
+          }
+        };
+        if (width == sizeof(int64_t)) read(int64_t{});
+        else read(int32_t{});
       });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
@@ -778,9 +807,12 @@ void ColumnReader::AddLengths(std::span<const uint8_t> values, std::byte* to) co
 }
 
 void ColumnReader::Convert(std::span<const std::byte> from, std::byte* to) const {
-  if (ConvertNumbers(type_, physical_.stored, from, to)) return;
-  throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has an INT96 timestamp outside of the range of its type " +
-                                        type_.ToString() + ", in file \"" + std::string(file_) + "\"");
+  if (ConvertNumbers(type_, physical_, from, to)) return;
+  const auto start = "Parquet column \"" + std::string(name_) + "\" has ", file = "in file \"" + std::string(file_) + "\"";
+  if (physical_.integers)
+    throw EngineError(ErrorCode::Invalid, start + "an integer " + file + " that " + type_.ToString() + ", its type in other files, does not hold exactly. Read this file apart to keep it");
+  throw EngineError(ErrorCode::Invalid, start + (physical_.stored == kInt96Bytes ? "an INT96 timestamp" : "a time") + " outside of the range of its type " +
+                                        type_.ToString() + ", " + file);
 }
 
 // A column of up to 18 digits is stored in 64 bits in many places. Only a field of more than eight bytes can

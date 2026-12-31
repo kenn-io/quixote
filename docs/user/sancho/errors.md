@@ -13,14 +13,15 @@ In Python, a mistake in the program raises `ValueError`, an incompatible input c
 
 ## Check a program as data
 
-Call `session.check_sancho(program, params=None, tables=None)` in Python, or `session.CheckSancho(...)` in C++, to check a program without running it. It returns an empty list if `sancho` would accept the program, or a list with the first mistake as a structured record. Empty tables with schemas are enough ([example](index.md#find-mistakes-before-there-are-data)).
+Call `session.check_sancho(program, params=None, tables=None, files=None)` in Python, or `session.CheckSancho(...)` in C++, to check a program without running it. It returns an empty list if `sancho` would accept the program, or a list with the first mistake as a structured record. Empty tables with schemas are enough ([example](index.md#find-mistakes-before-there-are-data)).
 
 | Field | Meaning |
 | --- | --- |
 | `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
+| `file` | The name of the [file](reuse.md#files) that has the mistake, or `None` for the program itself. |
 | `line`, `column`, `end_line`, `end_column` | The span, counted from 1 in characters. The end stands past the last character. |
 | `message`, `hint` | What is wrong, and what to write. `hint` can be empty. |
-| `uses` | When the error lies inside a [user-defined function](reuse.md#user-defined-functions), [definition](reuse.md#definitions-and-measures), or [table with parameters](reuse.md#tables-with-parameters), a list of call sites from innermost to the table. Each has `function` and the four position numbers. Otherwise empty. |
+| `uses` | When the error lies inside a [user-defined function](reuse.md#user-defined-functions), [definition](reuse.md#definitions-and-measures), or [table with parameters](reuse.md#tables-with-parameters), a list of call sites from innermost to the table. Each has `function`, `file` and the four position numbers. Otherwise empty. |
 
 ## Look-ahead and hindsight
 
@@ -41,6 +42,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `this condition can be missing, and then neither side is right` | An `if` condition cannot be missing. Ask `x is present` first, or write `(condition) otherwise false`. |
 | `` `otherwise` can be read in two ways here `` | Add parentheses around the part you mean; the second line shows both readings. |
 | `this is never missing, so `otherwise` has nothing to do` | Remove `otherwise`. |
+| `both sides are the same value` | `size > size` says nothing, also if one side has another name by `let`. In a window both are of the row in the window. To compare that row with the current one, give the rows a name: `let near = trades of sym after ts - 30 s through ts`, and `count(near where near.size > size)`. For whether a value is there write `price is present`. |
 | `comparisons cannot be chained` | Write `x from a before b` instead of `a <= x < b`. |
 | `'=' defines a name` | Compare with `==`. |
 | `nothing equals missing` | Ask `x is missing` or use `same as`. |
@@ -55,7 +57,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `an int is compared with a float, and not every int is one` | Wrap the `int` column in `float(size)`. |
 | `a decimal and a float have no exact result together` | Wrap the `decimal` column in `float(x)`. |
 | `integer overflow: a result of * does not fit into an int` | Compute with `float(x)` or `decimal(x, 38, 0)`. |
-| `'span' is a length of time, and a result has none` | Divide by a unit before outputting, as in `span / 1 s`. |
+| `trips.took is a duration(us) in the data, which is no int` | Declare it as `took : duration`. `took / 1 s` is the number of seconds. |
 | `where a day begins depends on the time zone` | Add the zone: `floor(ts, 1 day, "America/New_York")`. |
 | `instant + period has no meaning` | Add a duration (`ts + 24 h`), or add days to `date(ts, zone)`. |
 | `data.word is a utf8 in the data, which is no int` | Declare the actual column type, or convert it in a SQL view. |
@@ -89,7 +91,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `'customers' has no key` | Mark the column with `key` in the `input` declaration. |
 | `'customers' has several rows with this key` | Remove duplicate keys in the data, or use `last(…)` if there is a `time`. |
 | `'quotes.sym' is text, and this is float` | Behind `of`, pass a value matching the series column type. |
-| `the series of 'quotes' are sym, and here are 2 values` | Pass one value per series column, in order. |
+| `the series of 'quotes' are sym, and here are 2 values` | Pass one value per series column, in order. For a column that is no series write `quotes of sym as q through ts where q.venue == venue`. |
 
 ## Functions, definitions, and parameters
 
@@ -101,6 +103,10 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `'trades' defines it, and 'fills' hands on only what it has all columns for` | Use `keep all` in `fills`, or define the formula again there. |
 | `'limit' is a value above and also a column of 'quotes'` | Inside a table with parameters, write `T.limit` for the column or rename the outer value. |
 | `there is no 'price' in 'quotes' above` | The template parameter's default column does not exist in this table; pass an argument such as `value: bid`. |
+| `there is no file 'library/bars.sancho'` | Give its text in `files`, under exactly this name. The second line lists the names that are there. |
+| `there is no 'wide' in library/bars.sancho` | The second line lists what the file declares. |
+| `'vwap' comes from library/prices.sancho already` | In one file a name means one thing. Rename your own, or take only one of both. |
+| `a file that others use has no `parameter`` | Make it a parameter of the function or the table that needs it. |
 | `the program needs values for its parameters: 'least', 'most'` | Pass them in `params`, or add defaults in the program. |
 
 ## Names, inputs, and syntax

@@ -44,6 +44,21 @@ NULL     NULL      NULL      NULL
 NULL     NULL      NULL      NULL
 NULL     NULL      NULL      NULL
 
+# Only a length of time can be added to a timestamp, so NULL is one, and the timestamp keeps its unit and its zone.
+query
+SELECT ts + NULL AS a, NULL + ts AS b, ts::TIMESTAMP_NS + NULL AS c, tz + NULL AS d, NULL + tz AS e, ts + NULL + INTERVAL 1 DAY AS f, ts + NULL - ts AS g, coalesce(ts + NULL, ts) AS h FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00', TIMESTAMPTZ '2024-01-01 10:00:00+00')) v(ts, tz)
+----
+a timestamp(us)  b timestamp(us)  c timestamp(ns)  d timestamp(us, UTC)  e timestamp(us, UTC)  f timestamp(us)  g duration(us)  h timestamp(us)
+NULL             NULL             NULL             NULL                  NULL                  NULL             NULL            2024-01-01 10:00:00
+
+# DuckDB gives microseconds here.
+skipif duckdb
+query
+SELECT TIMESTAMP_S '2024-01-01' + NULL AS a, NULL + TIMESTAMP_MS '2024-01-01' AS b
+----
+a timestamp(s)  b timestamp(ms)
+NULL            NULL
+
 query
 SELECT avg(a - b) AS a, min(a + 1) AS b, max(b - a) AS c FROM t
 ----

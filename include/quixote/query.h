@@ -156,6 +156,8 @@ struct AsofOptions {
 // The times around that of a row whose rows Query::WindowJoin aggregates. An offset is a distance from the
 // row's own time, negative before it: an integer, or a pair such as {-5, "minute"}. Without an offset the
 // range has no end on that side. Months have no fixed length and are rejected.
+// An offset can also be a time of the left row, such as Col("opened"): any expression with one of its columns, of the type of the time
+// on the right. A row whose start or end is null has no range, and neither has one that ends before it starts.
 struct TimeRange {
   FrameBound start, end;
   // Whether rows exactly at the end points count.

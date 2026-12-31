@@ -1,0 +1,126 @@
+# DISTINCT, FILTER and ORDER BY are for the rows of an aggregate. Other functions once ignored DISTINCT: abs(DISTINCT x) gave a
+# value for each row.
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (-2, 'b')) AS v(x, s)
+
+statement error Invalid
+SELECT abs(DISTINCT x) FROM t
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT upper(DISTINCT s) FROM t
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT len(DISTINCT [1, 1])
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT coalesce(DISTINCT NULL, 1)
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT date_trunc(DISTINCT 'month', DATE '2026-12-31')
+----
+DISTINCT is only valid on aggregate functions
+
+foreach call "list_sum(DISTINCT [1, 1])" "list_max(DISTINCT [1, 1])" "list_sort(DISTINCT [1, 1])" "list_distinct(DISTINCT [1, 1])" "list_zip(DISTINCT [1], [1])" "map_entries(DISTINCT MAP {'a': 1})"
+
+statement error Invalid
+SELECT ${call}
+----
+DISTINCT is only valid on aggregate functions
+
+endloop
+
+foreach call "abs(x) FILTER (WHERE x > 0)" "coalesce(x, 1) FILTER (WHERE x > 0)" "list_sum([x, 1]) FILTER (WHERE x > 0)" "position('a' IN s) FILTER (WHERE x > 0)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+FILTER is only valid on aggregate functions
+
+endloop
+
+foreach call "abs(x ORDER BY x)" "concat(s, s ORDER BY x)" "list_sum([x, 1] ORDER BY x)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+which is not an aggregate
+
+endloop
+
+statement error NotImplemented
+SELECT abs(x) WITHIN GROUP (ORDER BY x) FROM t
+----
+WITHIN GROUP is not supported for abs
+
+statement error Invalid
+SELECT abs(x IGNORE NULLS) FROM t
+----
+IGNORE NULLS and RESPECT NULLS require an OVER clause
+
+foreach call "abs(x)" "list_sum([x, 1])" "abs(DISTINCT x)" "abs(x) FILTER (WHERE x > 0)"
+
+statement error NotImplemented
+SELECT ${call} OVER () FROM t
+----
+window function
+
+endloop
+
+statement error Invalid
+SELECT abs(x IGNORE NULLS) OVER () FROM t
+----
+IGNORE NULLS is not supported for the window function abs
+
+# Wherever the function stands.
+statement error Invalid
+SELECT x FROM t WHERE abs(DISTINCT x) = 1
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT abs(DISTINCT x), count(*) FROM t GROUP BY abs(DISTINCT x)
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT abs(DISTINCT sum(x)) FROM t
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT sum(abs(DISTINCT x)) FROM t
+----
+DISTINCT is only valid on aggregate functions
+
+statement error Invalid
+SELECT x FROM t ORDER BY abs(DISTINCT x)
+----
+DISTINCT is only valid on aggregate functions
+
+# One that does not exist is still unknown.
+statement error NotImplemented
+SELECT no_such_function(DISTINCT x) FROM t
+----
+unknown SQL function: no_such_function
+
+query
+SELECT count(DISTINCT x) AS n, sum(DISTINCT x)::BIGINT AS total, abs(sum(DISTINCT x))::BIGINT AS size, sum(DISTINCT abs(x))::BIGINT AS sizes, list(DISTINCT s ORDER BY s) AS texts, string_agg(DISTINCT s, ',' ORDER BY s) AS joined, median(DISTINCT x) AS middle FROM t
+----
+n int64  total int64  size int64  sizes int64  texts list<item: utf8>  joined utf8  middle float64
+2        -1           1           3            ["a", "b"]              a,b          -0.5
+
+query
+SELECT x, count(DISTINCT s) OVER () AS n FROM t ORDER BY x
+----
+x int64  n int64
+-2       2
+1        2
+1        2

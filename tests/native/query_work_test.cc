@@ -9,6 +9,7 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
@@ -169,11 +170,34 @@ void WhatIsNotOnTheListIsUnknown() {
   CHECK(!detail::EstimateWork(detail::QueryAccess::Data(times.AsofJoinUsing(times, {"k"}, "id", "id"))));
   for (const std::string sql : {"SELECT sum(id) FROM lists", "SELECT upper(s) AS u, count(*) FROM (SELECT CASE WHEN k > 3 THEN 'a' ELSE 'bcd' END AS s FROM t) AS v GROUP BY u ORDER BY u"}) CHECK(known(sql));
 }
+// The runtime has more threads than the query takes. Those that it does take come in any order, and wake each other.
+void SomeOfTheThreadsFinishAQuery() {
+  Files files;
+  auto [runtime, order] = ChosenOrder::Make({48, 1, 1 << 30});
+  const uint64_t in_tests = detail::RowsPerContext();
+  Session session(runtime);
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(Session(MakeTestRuntime()).Sql("SELECT range AS id, range % 1000 AS k FROM range(100000)"), path, {.row_group_rows = 1000, .page_rows = 1000});
+  detail::RowsPerContext() = detail::kRowsPerContext;
+  session.RegisterQuery("t", ScanParquet(session, path));
+  struct Case { std::string sql; uint64_t rows; };
+  for (const auto& [sql, rows] : {Case{"SELECT k, count(*) AS n FROM t GROUP BY k", 1000}, Case{"SELECT * FROM t WHERE k < 500", 50000}, Case{"SELECT * FROM t ORDER BY k, id", 100000},
+                                  Case{"SELECT a.id, b.k FROM t AS a JOIN t AS b ON a.id = b.id WHERE b.k < 100", 10000}, Case{"SELECT id FROM t WHERE k = 7 UNION ALL SELECT k FROM t", 100100}})
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      order->Seed(seed);
+      order->LetSomeWait(seed % 2 ? 8 : 1);
+      auto stream = session.Sql(sql).Stream();
+      CHECK(order->waiting() == detail::kFewestThreads);
+      CHECK(order->TakeAll(stream, seed % 3 ? 1 : 3) == rows);  // Throws if the query stands still.
+    }
+  detail::RowsPerContext() = in_tests;
+}
 }  // namespace
 
 int main() {
   RUN(ThreadsGrowWithTheRootOfTheWork());
   RUN(AQueryOverAFileTakesWhatItIsWorth());
+  RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());
   RUN(WhatIsNotOnTheListIsUnknown());
 }

@@ -164,7 +164,7 @@ In the 30 seconds before 14:36:10 no quote came, so `low_came` is missing. For t
   added. If there is no row before, nothing is.
 - **`for up to 1 h` says how old it may be:** `quotes of sym valid from ts - 2 min through ts for up to 1 h`. In the morning the last quote is
   from yesterday.
-- `mean` counts each value once, however long it was valid.
+- `mean` counts each value once, however long it was valid. [`time_mean`](#the-mean-over-time) counts how long.
 
 **What stands behind the rows says which rows there are,** and the valid one is the last of those. These quotes come from two venues:
 
@@ -180,6 +180,25 @@ A `where` inside of a function chooses afterwards, among the rows that are there
 `too_late` does not find the one of N that was valid, and `low_of_n` does.
 
 The condition can read the other table, or compare one of its columns with a value of this row by `==`, as in `where o.venue == venue`.
+
+### The mean over time
+
+A quote that held for a minute says more about the price than one that held for a second. `time_mean` counts each value for as long as it holds:
+
+```sancho
+--8<-- "examples/sancho/mean_over_time.sancho"
+```
+
+```text
+--8<-- "examples/sancho/mean_over_time.txt"
+```
+
+- **It always begins with the row that was valid at the beginning,** also without `valid`. The two minutes before 14:36:10 have 180.25 for 65 seconds and 180.75
+  for 55, so the mean is 180.4792.
+- **A value that runs out:** with `for up to 4 min`, `mean` takes the row that is valid at the beginning if it is at most four minutes old *there*. `time_mean`
+  counts it *until* it is four minutes old. For MSFT the bid of 420.0 is from 14:30:20. It counts for 50 seconds, then for a minute nobody knows the price, and
+  420.5 counts for 5.
+- [More about `time_mean`](functions.md#time_mean): missing values, the share of time, and bars.
 
 ### Let the caller set how far to look back
 

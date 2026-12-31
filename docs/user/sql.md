@@ -113,10 +113,13 @@ Only `read_parquet` also takes:
 - `binary_as_string => true` after the path, for files that
   [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
   `binary_as_string = true` means the same.
+- `union_by_name => true` after the path, for
+  [files whose columns differ](parquet.md#files-whose-columns-differ). A column is `NULL`
+  where a file does not have it, and gets a common type.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
-glob. Glob matches are read in sorted path order, and all matched files must
-have the same schema.
+glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
+reads a column that the files do not all have with one type.
 
 ## Query Vortex files
 
@@ -278,6 +281,15 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `list_sum` and `list_avg` add `DOUBLE`s from the first element to the last, so a list always has the same sum. The last
   digits of `sum` can change with the order of the rows.
 - `array_to_string(l, ', ')` joins the elements, also numbers, and leaves out NULLs.
+- `list_sort(l)` puts the elements in order, with NULLs last. `list_sort(l, 'desc', 'nulls first')` turns that around, and
+  `list_reverse_sort(l)` sorts down. `list_reverse(l)` begins with the last element. `flatten(l)` joins the lists in a list.
+- `list_distinct(l)` has each value once, in the place where it comes first, and no NULL. In DuckDB the order can be any.
+  `list_unique(l)` counts these values.
+- `list_has_any(l, m)`, or `l && m`, says whether two lists share a value. `list_has_all(l, m)`, or `l @> m` and `m <@ l`, says
+  whether `l` has all values of `m`. `list_intersect(l, m)` gives the values that both have, in the order of `l`. A NULL
+  in a list counts for nothing here.
+- `list_zip(l, m)` makes structs of the first elements, the second ones and so on, with the fields `element1` and `element2`.
+  Where a list is too short there is NULL. `list_zip(l, m, true)` stops at the end of the shortest list.
 - `l || m` joins two lists and is NULL if one of them is. `list_concat(l, m, ...)` takes any number, and a
   NULL among them has no elements. `list_append(l, x)` and `list_prepend(x, l)` add one element.
   `l || NULL` is a NULL of the type of `l`. DuckDB forgets the type there, so its
@@ -286,7 +298,9 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
   here. `MAP(keys, values)` makes one of two lists. A key that is NULL or there twice is an error, also
   `1` beside `1.0`. The entries keep their order, and two maps are equal only if it is the same.
 - `m[k]` is the value of a key, or NULL. `map_keys(m)`, `map_values(m)` and `cardinality(m)` read the whole map.
+  `map_contains(m, k)` says whether the key is there, also if its value is NULL.
   `map_extract(m, k)` and `element_at(m, k)` give the value too, where DuckDB gives a list of it.
+- `map_entries(m)` is a list of structs with the fields `key` and `value`, and `map_from_entries(l)` makes a map of such a list.
 - Two structs that you compare need the same fields. DuckDB gives null to a field that
   only one of them has.
 
@@ -459,8 +473,8 @@ is special about some of them.
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
 | Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
-| Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_max`, `list_min`, `list_sum`, `list_avg`, `list_count`, `list_first`, `list_last`, `list_any_value`, `list_bool_and`, `list_bool_or`, `list_string_agg`, `list_aggregate` (`list_aggr`, `array_aggregate`, `array_aggr`, `aggregate`), `array_to_string`, `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
-| Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
+| Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_max`, `list_min`, `list_sum`, `list_avg`, `list_count`, `list_first`, `list_last`, `list_any_value`, `list_bool_and`, `list_bool_or`, `list_string_agg`, `list_aggregate` (`list_aggr`, `array_aggregate`, `array_aggr`, `aggregate`), `array_to_string`, `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `list_sort` (`array_sort`), `list_reverse_sort` (`array_reverse_sort`), `list_reverse` (`array_reverse`), `list_distinct` (`array_distinct`), `list_unique` (`array_unique`), `list_has_any` (`array_has_any`, `&&`), `list_has_all` (`array_has_all`, `@>`, `<@`), `list_intersect` (`array_intersect`), `list_zip` (`array_zip`), `flatten`, `range`, `generate_series`, `unnest` (`unlist`) |
+| Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_contains`, `map_keys`, `map_values`, `map_entries`, `map_from_entries`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
 | Aggregates | `count`, `sum`, `avg`, `min`, `max`, `count_if` (`countif`), `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `stddev` (`stddev_samp`), `stddev_pop`, `variance` (`var_samp`), `var_pop`, `corr`, `covar_pop`, `covar_samp`, `regr_slope`, `regr_count`, `median`, `quantile_cont`, `quantile_disc` (`quantile`), `percentile_cont`, `percentile_disc`, `string_agg` (`group_concat`, `listagg`), `list` (`array_agg`), `arg_max` (`argmax`, `max_by`), `arg_min` (`argmin`, `min_by`), `first`, `last`, `any_value`, `grouping` |
 | Windows, with `OVER` | `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, and [most aggregates](#grouping-and-aggregates) |
@@ -543,6 +557,8 @@ is special about some of them.
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic, but in a division it is a `DOUBLE`, or a `FLOAT` beside a
   `FLOAT`: `1 / '2.5'` is 0.4. If it cannot be converted, the statement fails before it runs.
+  A quoted time keeps its digits. Beside a column in seconds, `'2024-05-05 10:00:00.5'` is one in
+  milliseconds, so no value of that column is equal to it, and `coalesce` gives milliseconds.
   Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
@@ -570,8 +586,8 @@ is special about some of them.
   midnight UTC in that timestamp's unit and timezone (`DATE64` keeps its
   milliseconds at millisecond precision or finer). A `TIMESTAMP` column can be
   compared with a constant that its unit does not reach: every `TIMESTAMP_NS`
-  is before `DATE '9999-12-31'`. Two columns are compared in the finer unit,
-  and a value that does not fit it is an error. Casting a `TIMESTAMP` to
+  is before `DATE '9999-12-31'`, or just `'9999-12-31'`. Two columns are compared in
+  the finer unit, and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
   timestamps). So does a cast to `DATE64`, which gives whole days.
@@ -968,8 +984,9 @@ links that go round in a circle:
   of a round are still joined to all of them, and a Parquet file without a filter
   is read again, so each round costs at least one pass over the tables it reads.
 - `UNION` keeps every distinct row in memory. This does not spill to disk.
-- A round takes up to a third of a millisecond on many cores, even for one row. Use
-  `range()` for a series of numbers, and not a recursion that counts one by one.
+- A round takes 10 to 25 microseconds, even for one row. On many cores it can be up to
+  a millisecond if the query computes a text from each row. Use `range()` for a series
+  of numbers, and not a recursion that counts one by one.
 - Anywhere but after the last `UNION`, the name means a table or an expression
   defined before, as in DuckDB.
 

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
@@ -49,6 +51,22 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
 // What a runtime may use by default in a container with `bytes` for all of its processes: 80%. But some of what a process
 // needs is counted nowhere, such as the memory of Python itself. So it leaves 96 MiB, or half of a very small container.
 uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept;
+
+// How much memory this process could take now without that the system has to push out what others use: that of the machine, or
+// less in a container. What files take only to be read faster again counts as free. Nothing if the system does not say, and
+// then nobody may take more on account of it. It reads a few small files, so it takes some ten microseconds.
+//
+// The system can also push out the pages of files that somebody has read again lately. For the whole machine it counts them as free. In
+// a container they are free only with FilePages::All: a query that wants more memory must not count on them, because then others read
+// their files again. But if they counted as used, a container that reads its files again and again would look full all the time.
+enum class FilePages : uint8_t { Idle, All };
+std::optional<uint64_t> AvailableMemory(FilePages free = FilePages::Idle) noexcept;
+// A test answers in place of the system. Null for the system itself.
+std::atomic<std::optional<uint64_t> (*)() noexcept>& AvailableMemoryForTests();
+std::optional<uint64_t> ParseMemAvailable(std::string_view meminfo);
+// What is left in a container of this limit, or nothing without a limit or if one of the texts makes no sense. The lines of `stat` with
+// these names have the bytes of files that do not count as used.
+std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::initializer_list<std::string_view> reclaimable);
 
 // What a thread has of the fastest cache that is large enough for data: the L2 cache of its core, or its part of one that
 // several cores share. 1 MiB if the system does not say.

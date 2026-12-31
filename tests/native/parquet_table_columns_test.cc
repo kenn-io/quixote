@@ -187,6 +187,45 @@ void FieldsInsideAColumnHaveIdsToo() {
   CHECK(f.Ask("SELECT sum(c[1]), sum(c[2]) FROM t") == std::vector<std::string>{"1124250|1125750"});
 }
 
+// Without columns of a table, files find each other by name. If one of them has both a and A, each is a column of its own, and NULL
+// where a file has only the other one. Else both are one column.
+void NamesInOtherLetters() {
+  Fixture f;
+  using Names = std::vector<std::string>;
+  const std::vector<Names> sets{{}, {"a"}, {"A"}, {"a", "A"}, {"A", "a"}};
+  // The types differ in how many bytes they have, so that the column of another name would not even have the right size.
+  const std::pair<Type, Type> types[]{{Type::Int32, Type::Float64}, {Type::Int64, Type::Float32}};
+  for (const auto& first : sets) for (const auto& second : sets) for (const bool turned : {false, true}) {
+    const auto value = [](size_t file, const std::string& name) { return static_cast<int64_t>((file + 1) * 10 + (name == "A" ? 1 : 0)); };
+    std::vector<ParquetFile> files;
+    for (const auto* names : {&first, &second}) {
+      const auto number = files.size();
+      const auto& [one, other] = types[number ^ size_t{turned}];
+      std::vector<Expr> columns{Lit(static_cast<int64_t>(number)).Alias("k")};
+      for (const auto& name : *names) columns.push_back(Lit(value(number, name)).Cast(name == "a" ? one : other).Alias(name));
+      files.push_back({.path = (f.dir / ("l" + std::to_string(f.files++) + ".parquet")).string()});
+      WriteParquet(f.session.Sql("SELECT 1 AS one").Select(columns), files.back().path);
+    }
+    const bool apart = first.size() == 2 || second.size() == 2;
+    Names expected;
+    for (const auto* names : {&first, &second})
+      for (const auto& name : *names)
+        if (std::ranges::find(expected, name) == expected.end() && (apart || expected.empty())) expected.push_back(name);
+    const auto scan = ScanParquet(f.session, files, {.union_by_name = true});
+    Names found;
+    for (const auto& field : scan.schema().fields) found.push_back(field.name);
+    CHECK(found.front() == "k" && Names(found.begin() + 1, found.end()) == expected);
+    for (const auto& name : expected) {
+      const auto cell = [&](size_t file, const Names& own) {
+        if (std::ranges::find(own, name) != own.end()) return std::to_string(value(file, name));
+        return apart || own.empty() ? std::string("null") : std::to_string(value(file, own.front()));
+      };
+      f.session.RegisterQuery("t", scan.Select({Col("k"), Col(name).Cast(Type::Int64).Alias("v")}));
+      CHECK(f.Ask("SELECT v FROM t ORDER BY k") == (Names{cell(0, first), cell(1, second)}));
+    }
+  }
+}
+
 // A file notes the unit of a length of time beside a number of 64 bits. The numbers of one unit are not those of another one.
 void LengthsKeepTheirUnit() {
   Fixture f;
@@ -479,6 +518,7 @@ int main() {
       {"only IDs", OnlyTheIdsDecide},
       {"doubts", ADoubtIsAnError},
       {"nested", FieldsInsideAColumnHaveIdsToo},
+      {"letters", NamesInOtherLetters},
       {"lengths", LengthsKeepTheirUnit},
       {"maps", MapsHaveIdsForKeysAndValues},
       {"names for IDs", ANameCanStandForAnId},

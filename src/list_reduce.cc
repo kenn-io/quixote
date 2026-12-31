@@ -2,12 +2,8 @@
 #include "list_reduce.h"
 
 #include "decimal.h"
-#include "kernels_ext.h"
-#include "kernels_visit.h"
-#include "list_elements.h"
-#include "nested.h"
+#include "flat_lists.h"
 #include "nested_copy.h"
-#include "utf8.h"
 
 #include <algorithm>
 #include <limits>
@@ -15,155 +11,12 @@
 
 namespace quixote::detail {
 namespace {
-// How many elements are done between two looks at whether the query is cancelled. One list can have billions of them.
-constexpr uint64_t kBlock = 1 << 16;
-// The elements of a list: `size` from `first` on, in the vector that all lists of a batch share.
-struct Run {
-  uint64_t first = 0, size = 0;
-};
-
-// The lists of a batch, with all of their elements in one vector.
-class FlatLists {
- public:
-  FlatLists(KernelScratch& scratch, const BoundExpr& expr, const Vector& lists, uint64_t count, Selection selection)
-      : runs(count, scratch.slots.get_allocator().resource()), type_(expr.type), item_(type_.value_field().type), lists_(lists),
-        count_(count), selection_(selection) {
-    if (!lists.nested_rows) ReadColumn();
-    else if (!ReadPlaces()) Gather(scratch, expr);
-  }
-  Vector elements;
-  std::pmr::vector<Run> runs;  // for each row, and empty where it has no list
-
-  bool Failed(uint64_t row) const { return lists_.errors && bits::GetBit(lists_.errors, row); }
-  bool Has(uint64_t row) const { return !Failed(row) && IsValid(lists_, row); }
-  template <class Fn>
-  void ForRows(const Fn& fn) const {
-    if (selection_) for (const uint64_t row : *selection_) fn(row);
-    else for (uint64_t row = 0; row < count_; ++row) fn(row);
-  }
-
- private:
-  template <class Fn>
-  void ForLists(const Fn& fn) const { ForRows([&](uint64_t row) { if (Has(row)) fn(row); }); }
-
-  void ReadColumn() {
-    const auto& column = *lists_.nested_column;
-    elements = ColumnVector(item_, column.children->columns.front());
-    const auto read = [&]<class Offset>() {
-      const auto* ends = column.offsets.data();
-      ForLists([&](uint64_t row) {
-        const auto first = static_cast<uint64_t>(LoadOffset<Offset>(ends, lists_.offset + row));
-        runs[row] = {first, static_cast<uint64_t>(LoadOffset<Offset>(ends, lists_.offset + row + 1)) - first};
-      });
-    };
-    if (column.offset_width == 8) read.template operator()<int64_t>();
-    else read.template operator()<int32_t>();
-  }
-
-  // For lists that are places in one column or in one vector. False if some are not, as those that a group has collected.
-  bool ReadPlaces() {
-    const NestedRow* one = nullptr;
-    uint64_t shift = 0;
-    bool same = true;
-    ForLists([&](uint64_t row) {
-      const auto& list = lists_.nested_rows[row];
-      const auto size = same ? ListSize(list) : 0;
-      if (!size) return;
-      if (!one) {
-        one = &list;
-        if (!list.encoded.empty() || list.across || (list.packed_fields && list.map_projection)) return void(same = false);
-        const auto* const values = list.packed_fields ? nullptr : &list.column->children->columns.front();
-        if (!values) elements = list.packed_fields[0];
-        else if (!list.map_projection) elements = ColumnVector(item_, *values);
-        else {  // the keys or the values of maps, a field of their entries
-          elements = ColumnVector(item_, values->children->columns[list.map_projection->op == Op::MapValues]);
-          shift = values->offset;
-        }
-      }
-      same = list.encoded.empty() && !list.across && list.column == one->column && list.packed_fields == one->packed_fields &&
-             list.map_projection == one->map_projection;
-      if (!same) return;
-      const bool counted = list.packed_fields || list.slice;
-      runs[row] = {shift + (counted ? list.row : static_cast<uint64_t>(StringOffset(*list.column, list.column->offset + list.row))), size};
-    });
-    return same;
-  }
-
-  // Puts the elements of all lists into one vector.
-  void Gather(KernelScratch& scratch, const BoundExpr& expr) {
-    uint64_t total = 0;
-    ForLists([&](uint64_t row) {
-      runs[row] = {total, ListSize(lists_.nested_rows[row])};
-      total += runs[row].size;
-    });
-    const auto slot = scratch.next++;
-    while (slot >= scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
-    auto& store = scratch.slots[slot];
-    if (store.keeps) store.keeps.reset();
-    store.validity.assign((total + 7) / 8, 0xff);
-    if (item_.is_nested()) {
-      auto* resource = scratch.slots.get_allocator().resource();
-      if (!store.nested) store.nested = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
-      store.nested->rows.resize(total);
-    }
-    Elements all(item_, total, item_.is_nested() ? store.nested->rows.data() : nullptr, store.validity.data(), store);
-    StopCheck stop(scratch.query, "a function over lists cancelled");
-    if (expr.op == Op::ListPack && !item_.is_nested()) {
-      // All of these lists point to the same vectors, one for each element.
-      const Vector* parts = nullptr;
-      ForLists([&](uint64_t row) { parts = lists_.nested_rows[row].packed_fields; });
-      for (size_t i = 0; parts && i < expr.fields.size(); ++i) {
-        stop.Add(count_ * sizeof(int64_t));
-        all.Copy(parts[i], [&](const auto& copy) { ForLists([&](uint64_t row) { copy(runs[row].first + i, row, 1); }); });
-      }
-    } else ForLists([&](uint64_t row) {
-      const auto run = runs[row];
-      for (uint64_t i = 0; i < run.size; ++i) {
-        if (i % kBlock == 0) stop.Add(std::min(kBlock, run.size - i) * sizeof(int64_t));
-        all.Set(run.first + i, ChildAt(type_, lists_.nested_rows[row], i));
-      }
-    });
-    elements = all.vector();
-  }
-
-  const Type& type_;
-  const Type& item_;
-  const Vector& lists_;
-  const uint64_t count_;
-  const Selection selection_;
-};
-
-// Calls fn(read), where read(i) is a number as its type has it: a double, an integer of 64 bits, or an Int128 for a decimal.
-template <class Fn>
-void VisitNumbers(const Type& type, const Vector& values, const Fn& fn) {
-  const auto stored = [&]<class Stored, class Number>(Stored, Number) {
-    fn([data = values.values + values.offset * sizeof(Stored)](uint64_t i) {
-      Stored value;
-      std::memcpy(&value, data + i * sizeof(Stored), sizeof(Stored));
-      return static_cast<Number>(value);
-    });
-  };
-  if (type.id() == TypeId::Decimal128) return VisitDecimals(values, fn);
-  if (type.is_floating()) {
-    if (type == Type::Float64 && values.kind == Vector::Integers) return stored(double{}, double{});
-    if (type == Type::Float32 && values.kind == Vector::Integers32) return stored(float{}, double{});
-    return fn([&](uint64_t i) { return FloatValue(ReadLane(values, i), type); });
-  }
-  if (type == Type::UInt64) {
-    if (values.kind == Vector::UInt64) return stored(uint64_t{}, uint64_t{});
-    return fn([&](uint64_t i) { return static_cast<uint64_t>(ReadLane(values, i)); });
-  }
-  if (values.kind == Vector::Integers) return stored(int64_t{}, int64_t{});
-  if (values.kind == Vector::Integers32) return stored(int32_t{}, int64_t{});
-  fn([&](uint64_t i) { return static_cast<int64_t>(ReadLane(values, i)); });
-}
-
 // Finds the value of each list and stores it in a slot.
 class ListReduction {
  public:
   ListReduction(const BoundExpr& expr, const FlatLists& lists, KernelScratch::Slot& out, const QueryState* query)
       : expr_(expr), op_(static_cast<Op>(expr.value)), item_(expr.left->type.value_field().type), lists_(lists), elements_(lists.elements),
-        out_(out), stop_(query, "a function over lists cancelled") {}
+        out_(out), stop_(query, kListsCancelled) {}
 
   void Compute() {
     switch (op_) {
@@ -187,10 +40,10 @@ class ListReduction {
   }
   // Calls fn(i, valid) for the elements of a list, from the first to the last.
   template <class Fn>
-  void ForElements(Run run, const Fn& fn) {
+  void ForElements(ListRun run, const Fn& fn) {
     const auto each = [&](const auto& valid) {
       for (auto i = run.first; run.size;) {
-        const auto end = i + std::min(kBlock, run.size);
+        const auto end = i + std::min(kElementBlock, run.size);
         run.size -= end - i;
         stop_.Add((end - i) * sizeof(int64_t));
         for (; i < end; ++i) fn(i, valid(i));
@@ -199,7 +52,7 @@ class ListReduction {
     if (!elements_.validity) return each([](uint64_t) { return std::true_type{}; });
     each([bits = elements_.validity, offset = elements_.offset](uint64_t i) { return bits::GetBit(bits, offset + i); });
   }
-  uint64_t CountValid(Run run) {
+  uint64_t CountValid(ListRun run) {
     const auto* const bits = elements_.validity;
     if (!bits) return run.size;
     stop_.Add(run.size / 8);  // A billion of them take some milliseconds.
@@ -215,9 +68,9 @@ class ListReduction {
     return valid;
   }
   static constexpr uint64_t kNone = UINT64_MAX;
-  uint64_t FirstValid(Run run) {
+  uint64_t FirstValid(ListRun run) {
     for (uint64_t i = 0; i < run.size; ++i) {
-      if (i % kBlock == 0) stop_.Add(std::min(kBlock, run.size - i));
+      if (i % kElementBlock == 0) stop_.Add(std::min(kElementBlock, run.size - i));
       if (IsValid(elements_, run.first + i)) return run.first + i;
     }
     return kNone;
@@ -300,7 +153,7 @@ class ListReduction {
   }
   // The place of the first of the least or greatest elements.
   template <bool greatest, class Read, class Order>
-  uint64_t Best(Run run, const Read& read, const Order& order) {
+  uint64_t Best(ListRun run, const Read& read, const Order& order) {
     auto best = kNone;
     decltype(read(0)) of_best{};
     ForElements(run, [&](uint64_t i, bool is) {

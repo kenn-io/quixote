@@ -51,7 +51,8 @@ struct RuntimeOptions {
   // The most memory to keep between queries, instead of giving it back to the
   // system at once. Zero keeps none. By default a quarter of memory_limit and
   // at most 8 GiB. It goes back when a query or its result needs the room, and
-  // after about two seconds without use.
+  // after about two seconds without use. While queries go on, what none of them
+  // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
   // Linux with 4 KiB pages only so far. Elsewhere nothing is kept.
   std::optional<uint64_t> kept_memory_limit{};
@@ -109,12 +110,15 @@ struct SanchoMistake {
   // The words that are wrong: from the first character to the one before the end. Lines and columns count from 1, and columns count
   // characters. Both places are the same if something is missing there.
   std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
+  // Of the files that the program uses, the one that has these words, or nothing for the program itself.
+  std::optional<std::string> file{};
   std::string message{};
   std::string hint{};  // What to write instead, or empty.
   // Where the program uses a function, a definition or a measure of its own.
   struct Use {
     std::string function;
     std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
+    std::optional<std::string> file{};
   };
   // If the words stand in the body of one of these: where that is used. If this is in the body of another one, then where that one is
   // used, and so on up to a table.
@@ -201,12 +205,14 @@ class QUIXOTE_EXPORT Session {
   // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
   // series and tables. Its inputs are tables that SQL finds by the same names. `params` has the values of its parameters by
   // name. One fits if the type in the program has the same value: 3 is a float, too, and 0.1 is no int. A value is never read
-  // as text of the program.
-  Query Sancho(std::string_view program, const std::map<std::string, Value>& params = {}, const std::map<std::string, Query>& tables = {}) const;
+  // as text of the program. `files` has the texts of the files that the program uses, `use bars from "library/bars.sancho"`, under
+  // these names. They are only names: Quixote opens no file.
+  Query Sancho(std::string_view program, const std::map<std::string, Value>& params = {}, const std::map<std::string, Query>& tables = {},
+               const std::map<std::string, std::string>& files = {}) const;
   // EXPERIMENTAL: the mistakes for which Sancho() would refuse a program, or nothing if it would not. For now it gives only
   // the first one. All other errors are thrown, as Sancho() does.
   std::vector<SanchoMistake> CheckSancho(std::string_view program, const std::map<std::string, Value>& params = {},
-                                         const std::map<std::string, Query>& tables = {}) const;
+                                         const std::map<std::string, Query>& tables = {}, const std::map<std::string, std::string>& files = {}) const;
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
                              ExecutionOptions options);
