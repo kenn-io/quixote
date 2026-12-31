@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "filter_pushdown.h"
 #include "column_pruning.h"
+#include "column_range.h"
 #include "kernels.h"
 #include "query.h"
 #include "scan_predicate.h"
@@ -174,8 +175,21 @@ class Pusher {
   // What conditions on the rows of a stage say about the rows that pass its own conditions.
   WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
     WaitingConditions below{{}, conditions.values};
-    if (!LetsThrough(stage)) return below;
+    // A conversion of a column that a view makes can stand in the condition itself.
+    const bool selects = Computes(stage) && !stage.aggregate && stage.distinct == BoundPlan::Distinct::None;
+    const auto converts = [&](const auto& value) { return value->op != Op::Column && ConvertsColumn(*value); };
+    if (!LetsThrough(stage) &&
+        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide) || converts(e); }))) return below;
     for (const auto& condition : conditions.exprs) {
+      if (selects) {
+        bool some = false;
+        VisitColumnRefs(*condition, [&](size_t c) { some = some || (c < stage.values.size() && converts(stage.values[c])); });
+        auto moved = some ? WithConversions(stage, condition) : nullptr;
+        if (moved && FailsOnlyByValues(moved)) {
+          below.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
+          continue;
+        }
+      }
       bool all = true;
       VisitColumnRefs(*condition, [&](size_t c) { all = all && (c >= WaitingConditions::kFirstValue || !stage.order.empty() || ColumnBelow(stage, c)); });
       auto moved = Below(stage, {condition, 0});
@@ -288,6 +302,18 @@ class Pusher {
   // What it takes at least to group a row by these keys, in comparisons of two numbers.
   static uint64_t WorkForRow(const std::vector<std::shared_ptr<const BoundExpr>>& keys) {
     return std::ranges::any_of(keys, [](const auto& key) { return key->type.has_byte_offsets(); }) ? 48 : 4;
+  }
+
+  // The condition with what the stage computes in place of its columns.
+  static ExprPtr WithConversions(const BoundPlan& stage, const ExprPtr& condition) {
+    auto columns = stage.values;
+    const auto numbered = RemapColumns(condition, [&](const ExprPtr& column) {
+      if (column->column < WaitingConditions::kFirstValue) return column->column;
+      columns.push_back(column);
+      return columns.size() - 1;
+    });
+    ExprCopies copies;
+    return ReplaceColumns(numbered, columns, false, copies);
   }
 
   // The column of the rows that a stage reads which it hands on as this one, or none if it computes it.

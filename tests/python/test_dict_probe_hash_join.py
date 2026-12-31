@@ -356,3 +356,39 @@ def test_dict_probe_null_dictionary_entry_never_matches_empty():
         got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
         exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
         assert got == exp
+
+
+def test_dict_probe_selective_large_dict_partners_and_right_semi():
+    # >= 65,536 dictionary entries activates the combined bits + heads DictProbeCache path.
+    # Row 0 of every chunk is a miss so MarkPartners (RIGHT SEMI / RIGHT ANTI) and ExpandInner (INNER)
+    # both exercise partners-bitset skipping and groups[0] == missing initialization.
+    n_dict = 70_000
+    dict_vals = pa.array([f"k_{i:06d}" for i in range(n_dict)], type=pa.string())
+    # 140,000 probe rows (2 * n_dict) across chunks so DictProbeCache activates after the first chunk.
+    # Only code 42 matches the build side (very selective: ~0.1% hit rate, row 0 of every chunk misses).
+    n_probe = 140_000
+    codes = [42 if (i % 1000 == 77) else (i % n_dict if (i % n_dict) != 42 else 0) for i in range(n_probe)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 10_000), "v": pa.array(range(n_probe), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n_probe), type=pa.int64())})
+    right = pa.table({
+        "k": pa.array(["k_000042", "k_never_matched_a", "k_never_matched_b"], type=pa.string()),
+        "w": pa.array([10, 20, 30], type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess = qx.Session(rt, query_memory_limit=128 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    for sql in [
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l JOIN r ON l.k = r.k",
+        "SELECT COUNT(*) AS n, SUM(r.w) AS sw FROM r WHERE EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k)",
+        "SELECT COUNT(*) AS n, SUM(r.w) AS sw FROM r WHERE NOT EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k)",
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
+        "SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
+    ]:
+        got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
+        exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+        assert got == exp

@@ -26,6 +26,13 @@ SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE s >= (SELECT 'ab')) AS
 text utf8  empty utf8  days utf8  day utf8  last utf8
 2 5 6      3           3 5 6      6         6
 
+# A conversion of the column, in the condition or in a view. Behind the first condition that is too far away to turn around, the second waits.
+query
+SELECT (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE date_trunc('week', ts) = (SELECT min(ts) FROM t)) AS week, (SELECT string_agg(n, ' ' ORDER BY n) FROM (SELECT n, ts::DATE AS day FROM t) WHERE day >= (SELECT max(ts)::DATE - 1 FROM t)) AS days, (SELECT string_agg(n, ' ' ORDER BY n) FROM (SELECT n, n * 10 + 1 AS tens FROM t) WHERE tens < (SELECT 31)) AS tens, (SELECT string_agg(n, ' ' ORDER BY n) FROM t WHERE year(ts) < (SELECT 30000) AND n > (SELECT 4)) AS far
+----
+week utf8  days utf8  tens utf8  far utf8
+1 2 3 5 6  5 6        1 2        5 6
+
 # No row passes a comparison with NULL, whether the subquery finds one or finds no row.
 query
 SELECT (SELECT count(*) FROM t WHERE n > (SELECT NULL::INTEGER)) AS nothing, (SELECT count(*) FROM t WHERE n <> (SELECT n FROM t WHERE n > 9)) AS no_row, (SELECT count(*) FROM t WHERE n BETWEEN 2 AND (SELECT NULL::INTEGER)) AS ends, (SELECT count(*) FROM t WHERE NOT (n BETWEEN 5 AND (SELECT NULL::INTEGER))) AS outside, (SELECT count(*) FROM t WHERE n = 2 OR n > (SELECT NULL::INTEGER)) AS either, (SELECT count(*) FROM t WHERE n IS DISTINCT FROM (SELECT NULL::INTEGER)) AS differ
