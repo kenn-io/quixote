@@ -37,7 +37,7 @@ nullable, because no input still returns one row.
 and return null when nothing is left. The continuous form interpolates between
 the two nearest values. It returns Float64 for integers, a microsecond
 Timestamp for dates, and the input type for floating-point numbers, decimals,
-timestamps and times, rounding decimals and times toward zero. The discrete form
+timestamps, times and lengths of time, rounding decimals, times and lengths toward zero. The discrete form
 returns the first value with at least that fraction of the values at or before
 it, and accepts every sortable type. `median()` is continuous where the type
 allows it, and takes the lower middle value of strings, bytes and booleans.
@@ -85,6 +85,7 @@ fit the query budget together with its result, or the query raises
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
+| Duration | A length of time: a signed 64-bit count of seconds, milliseconds, microseconds or nanoseconds, with days of 24 hours and without months. In SQL it is an `INTERVAL`. Comparisons, sorting, grouping, joins, reductions, and calculations with times, numbers and other lengths. A result that does not fit is an error. |
 | Boolean | Comparisons, where false is less than true, sorting, grouping, null tests and three-valued logic. `sum()` counts the rows where it is true. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
@@ -324,7 +325,10 @@ Casting a timestamp to Int64 gives its signed count in the unit of its type, sin
 1970-01-01 UTC: seconds, milliseconds, microseconds or nanoseconds. Casting an
 Int64 to a timestamp reads it in the unit of the target. So 1 becomes one second
 after midnight as `timestamp("s")` and one nanosecond after it as
-`timestamp("ns")`. Cast through the unit that your numbers have.
+`timestamp("ns")`. Cast through the unit that your numbers have. A Duration converts to and
+from Int64 in the same way in Python and C++. In SQL such a cast is an error that names
+`epoch(x)` and `to_seconds(n)`, whose unit is clear. A cast of a Duration to a coarser unit
+cuts off what that cannot say, and one to text gives `33 days 01:30:00.5`.
 
 Casting Date64 to Date32 floors to the start of the day. For example,
 `-1` millisecond becomes 1969-12-31. Casting to Timestamp converts the
@@ -383,6 +387,38 @@ end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
 flooring to the target unit) across dates, timestamps, or compatible times.
 Calendar interval shifts and `date_diff` compute calendar fields in UTC while
 keeping the input timezone. These date operations propagate nulls and check overflow.
+
+### Lengths of time
+
+`end - start` of two timestamps, of a date and a timestamp, or of two times of day is a
+Duration in the finer unit of the two. For two dates it is the number of days, an Int64. A
+timestamp with a time zone and one without have no difference: cast one of them. In SQL the
+one without a zone counts as UTC.
+
+A Duration can be added to and subtracted from a date or a timestamp, which gives a timestamp.
+Multiplied or divided by a number it stays a Duration. An integer and a Decimal give the exact
+result, cut toward zero after a division by an integer and rounded to the nearest tick for a
+Decimal. A float has 53 bits, so more ticks than that are not exact. Divided by another
+Duration it is a Float64. `int_divide()` gives the whole quotient of two of them, and `%` the rest.
+`abs()` and a minus sign work, too. `epoch()` returns the seconds as Float64. `day()` is the
+number of whole days, and `hour()`, `minute()` and `second()` are the parts beside them, all
+with the sign of the length.
+
+Two lengths with different units compare by how long they are, wherever values are compared:
+in conditions, `IN`, `CASE`, joins and searches in lists and maps. That is exact, and works for
+lengths that do not fit into the unit of the other one. Only if whole lists or structs with
+different units inside are compared, such a length is an error. A result that can be either of
+two, as of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does
+not fit.
+In the C++ and Python API, the keys of a join need the same unit.
+
+Calculations with two units are exact, too, and only the result has to fit: `1700-01-01` in
+nanoseconds minus `1600-01-01` in seconds are 100 years, although 1600 has no place among
+nanoseconds.
+
+`sum()` adds the ticks up exactly and fails if the total does not fit into 64 bits: that is
+292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick, and
+the even one of two that are as near. `stddev()` and `variance()` need numbers, such as `epoch()`.
 
 ### Date formats
 
@@ -574,7 +610,7 @@ measures distance in the only order key, so `range_between(-10, 0)` takes the
 rows whose key is at most 10 less than the current one. For a descending key,
 rows before the current one have larger keys. `None` reaches the end of the
 partition. An integer or decimal key takes an integer or `Decimal` distance, and
-only a floating-point key takes a float. Dates, timestamps and times take a `timedelta` or a pair such as
+only a floating-point key takes a float. Dates, timestamps, times and lengths of time take a `timedelta` or a pair such as
 `(-1, "month")`, which clamps to the end of a shorter month, or `(-500, "nanosecond")`, which a `timedelta` cannot say. A row with a null
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
@@ -740,7 +776,7 @@ has the same name, so that you can tell how old the match is.
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
   A `timedelta` is a whole number of microseconds. For times in nanoseconds a pair such as
-  `(500, "nanosecond")` goes further.
+  `(500, "nanosecond")` goes further, and so does a `Timedelta` of pandas.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,
@@ -877,7 +913,7 @@ pandas frame is read in parts of up to 32,768 neighbouring rows. The columns of 
 are checked in every part, and the others only in parts where a row passes. Registering a
 table checks all of its data.
 
-Arrow data can have a column of a type that Quixote does not have, such as a duration. In SQL,
+Arrow data can have a column of a type that Quixote does not have, such as a calendar interval. In SQL,
 only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`
 leaves it out. `from_arrow()` fails at once: leave the column out of the data first.
 

@@ -60,6 +60,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
@@ -89,7 +90,7 @@ class SortRanks {
     return plan.order.size() >= 2 && plan.order.size() <= 8 &&
         std::ranges::all_of(plan.order, [&](const auto& key) {
           const auto type = plan.schema.fields[key.column].type;
-          return type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.is_time() || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
+          return type == Type::Int64 || type == Type::Date64() || type.has_unit() || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
         });
   }
 
@@ -149,7 +150,7 @@ class SortRanks {
           }
           return true;
         };
-        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64;
+        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || type.is_duration();
         const bool encoded = wide ? integers.template operator()<int64_t>() : integers.template operator()<int32_t>();
         if (!encoded) return false;
       }
@@ -327,7 +328,7 @@ bool WithIntegers(Type type, const Column& column, Work&& work) {
   else if (type == Type::UInt64) work.template operator()<uint64_t>();
   else if (type == Type::Int32 || type == Type::Date32 || type.id() == TypeId::kTime32 || column.value_width == 4)
     work.template operator()<int32_t>();
-  else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || column.value_width == 8)
+  else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || type.is_duration() || column.value_width == 8)
     work.template operator()<int64_t>();
   else work.template operator()<Int128>();
   return true;
@@ -439,7 +440,7 @@ KeyWords::Source SourceOf(const Type& type, const Column& column) {
       case TypeId::Int8: return Load::I8;
       case TypeId::Int16: return Load::I16;
       case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32: return Load::I32;
-      case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: return Load::I64;
+      case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: case TypeId::kDuration: return Load::I64;
       case TypeId::UInt8: return Load::U8;
       case TypeId::UInt16: return Load::U16;
       case TypeId::UInt32: return Load::U32;
@@ -3104,6 +3105,8 @@ class ParallelTopKState {
         active_workers_(workers),
         memory_{*budget_, input_->channel.get()},
         locals_(resource_.get()),
+        idle_(resource_.get()),
+        held_(workers, nullptr, resource_.get()),
         merge_src_bids_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
@@ -3111,6 +3114,8 @@ class ParallelTopKState {
     locals_.reserve(workers);
     for (size_t i = 0; i < workers; ++i)
       locals_.emplace_back(std::make_shared<BudgetResource>(budget_), memory_);
+    idle_.reserve(workers);
+    for (size_t i = workers; i-- > 0;) idle_.push_back(&locals_[i]);
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
@@ -3122,8 +3127,8 @@ class ParallelTopKState {
 
     auto phase = phase_.load(std::memory_order_acquire);
     if (phase == Phase::Accumulate) {
-      auto& local = locals_[index];
-      if (!local.pending) {
+      auto*& local = held_[index];
+      if (!local) {
         if (index >= active_workers_.load(std::memory_order_acquire)) {
           return InvokeResult::Waiting;
         }
@@ -3168,6 +3173,8 @@ class ParallelTopKState {
               }
               if (batch && batch->num_rows()) {
                 ++in_flight_;
+                local = idle_.back();
+                idle_.pop_back();
               } else if (eof) {
                 input_eof_ = true;
                 if (in_flight_ == 0) {
@@ -3185,10 +3192,10 @@ class ParallelTopKState {
           if (index != 0) return InvokeResult::Waiting;
         } else if (batch) {
           if (batch->num_rows() == 0) return InvokeResult::Ready;
-          local.pending.emplace(std::move(*batch));
-          local.pending_ordinal = batch_ordinal;
-          local.next_row = 0;
-          local.pending_batch_id = UINT32_MAX;
+          local->pending.emplace(std::move(*batch));
+          local->pending_ordinal = batch_ordinal;
+          local->next_row = 0;
+          local->pending_batch_id = UINT32_MAX;
         } else {
           return InvokeResult::Waiting;
         }
@@ -3206,7 +3213,7 @@ class ParallelTopKState {
         } guard{*this};
         {
           ProfileScope scope(output_->op);
-          completed = local.Step(*plan_, budget_, limit_, input_->channel->cutoff.get());
+          completed = local->Step(*plan_, budget_, limit_, input_->channel->cutoff.get());
         }
         if (!completed) {
           guard.active = false;
@@ -3218,6 +3225,7 @@ class ParallelTopKState {
           std::lock_guard state_lock(state_mutex_);
           guard.active = false;
           --in_flight_;
+          idle_.push_back(std::exchange(local, nullptr));
           if (pressure && !folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1)) {
             folding_ = true;
           }
@@ -3271,6 +3279,7 @@ class ParallelTopKState {
         {
           std::lock_guard state_lock(state_mutex_);
           active_workers_.store(1, std::memory_order_release);
+          idle_.assign(1, &locals_[0]);  // The only one that is not empty.
           folding_ = false;
           phase_.store(input_eof_ ? Phase::Merge : Phase::Accumulate, std::memory_order_release);
         }
@@ -3607,6 +3616,9 @@ class ParallelTopKState {
   uint64_t next_row_ordinal_ = 0;
   SortMemory memory_;
   std::pmr::vector<LocalTopKHeap> locals_;
+  // A context takes the heap that was used last, for one batch. If few rows come, because a filter leaves few, one or two
+  // heaps get them all. A heap of its own for each context would fill late or never, and only a full one bounds the scan.
+  std::pmr::vector<LocalTopKHeap*> idle_, held_;
   bool merge_started_ = false;
   size_t merge_target_ = 0, merge_idx_ = 0, merge_pos_ = 0;
   std::pmr::vector<uint32_t> merge_src_bids_;
@@ -3631,7 +3643,7 @@ bool KeyOrder::Supports(std::span<const Key> keys) {
       case TypeId::Boolean: case TypeId::Int8: case TypeId::Int16: case TypeId::Int32: case TypeId::Int64:
       case TypeId::UInt8: case TypeId::UInt16: case TypeId::UInt32: case TypeId::UInt64:
       case TypeId::kTime32: case TypeId::Date32: case TypeId::kDate64: case TypeId::Timestamp:
-      case TypeId::kTime64: case TypeId::Decimal128: case TypeId::Float32: case TypeId::Float64:
+      case TypeId::kTime64: case TypeId::kDuration: case TypeId::Decimal128: case TypeId::Float32: case TypeId::Float64:
         return true;
       default:
         return key.type.has_byte_offsets();
@@ -3675,7 +3687,7 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
     return;
   }
   if (!column.validity.size() && (type == TypeId::Int64 || type == TypeId::kDate64 ||
-                                  type == TypeId::Timestamp || type == TypeId::kTime64)) {
+                                  type == TypeId::Timestamp || type == TypeId::kTime64 || type == TypeId::kDuration)) {
     const auto* data = column.values.data() + (column.offset + begin) * sizeof(int64_t);
     int64_t low = INT64_MAX, high = INT64_MIN;
     for (uint64_t i = 0; i < end - begin; ++i) {

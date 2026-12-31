@@ -141,17 +141,17 @@ SELECT ts + n * INTERVAL '1 month 2 days' FROM t
 ----
 an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY
 
-statement error Invalid
+statement error Type
 SELECT n * INTERVAL 1 DAY - ts FROM t
 ----
-cannot subtract temporal value from INTERVAL
+a value of type timestamp(us) cannot be subtracted from one of type duration(us)
 
-# DuckDB has a type for intervals.
+# A length of time has no months.
 skipif duckdb
 statement error Invalid
-SELECT n * INTERVAL 1 DAY FROM t
+SELECT n * INTERVAL 1 MONTH FROM t
 ----
-INTERVAL can only be added to or subtracted from a DATE or TIMESTAMP
+an INTERVAL with months or years has no fixed length
 
 statement error Invalid
 SELECT ts + INTERVAL (n) PARSECS FROM t

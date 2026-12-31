@@ -257,6 +257,14 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `l[2]` is an element and `l[2:4]` the list of these elements, both ends included.
   Positions count from 1, as in strings, and can be computed: `l[i]`, `l[i:]`. Where there is
   no element, as in `l[0]`, `l[i]` is NULL and a slice is empty.
+- `[x * 2 FOR x IN l IF x > 1]` is a new list with a value for each element that meets the
+  condition. Without `IF` it has one for every element. `list_transform(l, lambda x: x * 2)` and
+  `list_filter(l, lambda x: x > 1)` do the same as functions. A second name is the place of the
+  element, from 1: `[x * i FOR x, i IN l]`, `lambda x, i: x * i`. To get one field of the structs
+  in a list, write `[t.name FOR t IN tags]`.
+- The value and the condition can use columns of the row and further functions over lists. The
+  name of an element goes before a column or table with the same name. An aggregate, a window
+  function or a subquery in there cannot use the element: take the list apart with `unnest` for that.
 - `x IN l` is true if the list has a value equal to `x`, as `list_contains(l, x)` and `array_has(l, x)`
   are, and `list_position(l, x)` says where: from 1, or NULL if it is not there.
 - `x = ANY(l)` and `x < ALL(l)` compare with the elements as with the rows of a subquery, so
@@ -444,7 +452,7 @@ is special about some of them.
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
 | Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
-| Lists | `list_value` (`list_pack`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
+| Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
 | Aggregates | `count`, `sum`, `avg`, `min`, `max`, `count_if` (`countif`), `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `stddev` (`stddev_samp`), `stddev_pop`, `variance` (`var_samp`), `var_pop`, `corr`, `covar_pop`, `covar_samp`, `regr_slope`, `regr_count`, `median`, `quantile_cont`, `quantile_disc` (`quantile`), `percentile_cont`, `percentile_disc`, `string_agg` (`group_concat`, `listagg`), `list` (`array_agg`), `arg_max` (`argmax`, `max_by`), `arg_min` (`argmin`, `min_by`), `first`, `last`, `any_value`, `grouping` |
@@ -635,8 +643,29 @@ is special about some of them.
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
   dividing elapsed days by 7 toward zero, matching DuckDB); nanosecond inputs
   floor to the target unit rather than rounding through microseconds.
-- Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
-  engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
+- **The difference of two times.** `dropoff - pickup` is an `INTERVAL`: a length of time, such
+  as `33 days 01:30:00.5`. Dates and timestamps can be mixed, and two `TIME` values work, too.
+  Two dates give the number of days between them, a `BIGINT`, as in DuckDB and PostgreSQL.
+  You can compare lengths, sort, group and join by them, store them in a table, and use
+  `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
+
+  ```sql
+  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+  FROM trips
+  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+  GROUP BY zone;
+  ```
+
+  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+  days, and `hour`, `minute` and `second` are those beside the days.
+- **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
+  microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
+  `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
+  comparison a month counts as 30 days, as in DuckDB and PostgreSQL. A text column cannot be
+  cast to `INTERVAL`, and a text constant can. Beside a length, such a constant is one, too, as
+  in `x > '1.5 seconds'`, with all digits up to nanoseconds. `INTERVAL '...'` has microseconds.
 
 Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
@@ -729,7 +758,7 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
 - `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
-  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  distance is a number, or an `INTERVAL` for dates, timestamps, times and intervals. Integer
   and decimal keys take only integer and decimal distances, so write `0.5` and
   not `5e-1`. DuckDB compares those keys in floating point instead. As in
   PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB

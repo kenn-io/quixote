@@ -124,6 +124,7 @@ Field ReadField(const ArrowSchema* schema, unsigned depth = 0) {
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64:
       type = Type::Time(UnitFromArrow(view.time_unit));
       break;
+    case NANOARROW_TYPE_DURATION: type = Type::Duration(UnitFromArrow(view.time_unit)); break;
     case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
@@ -200,6 +201,9 @@ void WriteField(const Field& field, ArrowSchema* child) {
       Check(ArrowSchemaSetTypeDateTime(child,
                                        field.type.id() == TypeId::kTime32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
                                        UnitToArrow(field.type.unit()), nullptr), error);
+      break;
+    case TypeId::kDuration:
+      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_DURATION, UnitToArrow(field.type.unit()), nullptr), error);
       break;
     case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
     case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;

@@ -727,16 +727,16 @@ void AColumnThatCannotBeRead() {
   const Schema schema{{{"a", Type::Int64, false}, {"b", Type::Int64, true}, {"c", Type::Int64, false}}, {}};
   const auto batch = FixtureBatch(schema, {{1, 2}, {{}, 4}, {5, 6}});
   const auto table = Table::FromBatches(schema, {batch, FixtureBatch(schema, {{7}, {8}, {9}})});
-  const auto change = [](ArrowSchema* column) { CHECK(ArrowSchemaSetFormat(column, "tDs") == 0); };
+  const auto change = [](ArrowSchema* column) { CHECK(ArrowSchemaSetFormat(column, "tiD") == 0); };
   ArrowArrayStream stream{};
   ExportTable(table, &stream);
   static int (*get_schema)(ArrowArrayStream*, ArrowSchema*);
   get_schema = std::exchange(stream.get_schema, [](ArrowArrayStream* from, ArrowSchema* out) {
     const auto status = get_schema(from, out);
-    CHECK(ArrowSchemaSetFormat(out->children[1], "tDs") == 0);
+    CHECK(ArrowSchemaSetFormat(out->children[1], "tiD") == 0);
     return status;
   });
-  const std::string why = "cannot read the Arrow column 'b': the type duration('s') is not supported";
+  const std::string why = "cannot read the Arrow column 'b': the type interval_day_time is not supported";
   const auto refused = [&](const auto& import) {
     try { import(); }
     catch (const EngineError& e) { return e.code() == ErrorCode::NotImplemented && e.what() == why; }
@@ -746,7 +746,7 @@ void AColumnThatCannotBeRead() {
 
   detail::UnreadColumns unread;
   const auto source = ImportReadable(&stream, unread);
-  const detail::UnreadColumns expected{{1, "b", "duration('s')", why, false}};
+  const detail::UnreadColumns expected{{1, "b", "interval_day_time", why, false}};
   CHECK(unread == expected && source->schema() == (Schema{{schema.fields[0], schema.fields[2]}, {}}));
   // Places in the schema of the source mean the right columns of the stream.
   const auto turned = SelectColumns(source, std::array<size_t, 2>{1, 0});

@@ -343,6 +343,34 @@ std::vector<std::string> Shown(const Table& table) {
   return rows;
 }
 
+// A few rows of each row group pass the filter. Together they are soon enough to bound the scan, also if many contexts take
+// them in turns. One thread makes the turns the same each time.
+void FewRowsBoundTheScanOfManyContexts() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 1 << 30}));
+  WriteParquet(session.Sql("SELECT range * 7919 % 65536 AS k, range * 7919 % 65536 // 128 AS ties, range AS id, range % 64 AS g, 'text ' || (range * 31 % 65536) AS s, "
+                           "CASE WHEN range % 8192 <> 7 THEN range * 7919 % 65536 END AS n FROM range(65536)"),
+               folder / "t.parquet", {.row_group_rows = 1024, .page_rows = 128});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (const std::string order : {"k LIMIT 40", "k LIMIT 30 OFFSET 10", "k DESC LIMIT 40", "n NULLS FIRST LIMIT 40", "n DESC NULLS LAST LIMIT 40", "ties LIMIT 40",
+                                  "ties, id DESC LIMIT 40", "s LIMIT 40"}) {
+    const auto query = session.Sql("SELECT * FROM t WHERE g = 7 ORDER BY " + order);
+    const auto run = [&](size_t contexts) {
+      const auto result = query.Collect({.max_contexts = contexts, .profile = true});
+      const auto profile = *result.profile();
+      return std::pair(Shown(result), Find(profile, "TopK")->rows_in);
+    };
+    const auto [rows, taken] = run(1);
+    CHECK(rows.size() >= 30 && taken < 800);  // Of 1,024 that pass.
+    for (const size_t contexts : {4, 16, 32}) {
+      const auto [same, more] = run(contexts);
+      if (same != rows || more > taken + 128)
+        throw std::runtime_error(order + " with " + std::to_string(contexts) + " contexts: " + (same == rows ? "the right rows, " : "other rows, ") + std::to_string(more) +
+                                 " taken, and " + std::to_string(taken) + " with one");
+    }
+  }
+}
+
 // The answers over the file `t` are those over the same rows in memory. With one context, the best row group comes first.
 void SameAsInMemory(Session& session, const Table& rows, const std::string& path, const std::vector<Reads>& queries, std::vector<size_t> contexts = {1}) {
   for (const auto& query : queries) {
@@ -567,6 +595,7 @@ int main() {
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 250, 64 << 10));
   RUN(ReadsOnlyGroupsThatCanWin());
+  RUN(FewRowsBoundTheScanOfManyContexts());
   RUN(NullsAfterTheBestValue());
   RUN(EqualKeysInSeveralFiles());
   RUN(AnErrorInARowThatLoses());
