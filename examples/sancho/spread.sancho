@@ -7,5 +7,5 @@ input trades
 table result: each group of trades by sym
   middle = median(price)
   large  = quantile(size, 0.9)
-  spread = std(price)
-  moves  = corr(price, size)
+  spread = round(std(price), 3)
+  moves  = round(corr(price, size), 3)
