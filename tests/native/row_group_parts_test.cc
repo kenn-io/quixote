@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -81,6 +82,45 @@ Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other ki
   release.reset();
   if (other) other->Wait();
   return {std::move(values), std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name)};
+}
+
+// The rows that a stream over the file gives with these stages above the scan, and how many parts it had.
+Outcome Stages(const std::string& path, uint64_t ahead, const std::function<Query(Query)>& above, size_t contexts = 4) {
+  ReadAheadSettings().ahead_bytes = ahead;
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  auto batches = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = contexts, .profile = true});
+  std::vector<Cell> values;
+  while (const auto batch = batches.Next()) std::ranges::copy(Values(Table::FromBatches(batches.schema(), {*batch})), std::back_inserter(values));
+  return {std::move(values), std::ranges::count(batches.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name)};
+}
+
+// A scan with a filter divides its row groups as if all rows passed.
+void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values) {
+  const auto at_most = [](int64_t most) { return [=](Query query) { return query.Filter(Col("x").LessEqual(Lit(most))); }; };
+  const auto passing = [&](int64_t most) {
+    std::vector<Cell> some;
+    std::ranges::copy_if(values, std::back_inserter(some), [&](const Cell& cell) { return *cell <= most; });
+    return some;
+  };
+  for (const int64_t most : {100'003, 50'000}) {
+    const auto [read, parts] = Stages(path, kGroupBytes / 5, at_most(most));
+    CHECK(read == passing(most) && parts == 5 * kGroups);
+  }
+  // Here the page index rules out nearly all rows. After the first parts have shown that, one context takes the rest of a row
+  // group at once.
+  const auto few = Stages(path, kGroupBytes / 5, at_most(200));
+  CHECK(few.values == passing(200) && few.parts < 3 * kGroups);
+  // One context can hold a row group.
+  CHECK(Stages(path, kGroupBytes, at_most(100'003)).parts == 0);
+  // The statistics rule out all row groups, so none is divided.
+  const auto none = Stages(path, kGroupBytes / 5, at_most(-1));
+  CHECK(none.values.empty() && none.parts == 0);
+  // More readers would read more that nobody needs behind a limit.
+  const auto first = Stages(path, kGroupBytes / 5, [&](Query query) { return at_most(50'000)(query).Limit(7); });
+  const auto some = passing(50'000);
+  CHECK(first.values == std::vector<Cell>(some.begin(), some.begin() + 7) && first.parts == 0);
 }
 
 // One query asks the scan for ranges, and where the next one would begin. All of it runs on one thread, so the
@@ -313,6 +353,7 @@ int main() {
     const auto [read, found] = Read(one_group, ahead, 1, Other::None, 4, 10, stream);
     CHECK(read == values && found == parts);
   }
+  PartsWithAFilter(path, values);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);

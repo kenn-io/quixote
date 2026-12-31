@@ -856,6 +856,8 @@ class State final : public ScanState {
   bool preserve_storage_;
   const uint64_t end_row_;  // no range from here on is read
   bool parts_ahead_ = false;  // the boundaries are there only to keep more contexts busy
+  // Of the parts whose page index a filter could use so far, and what that left of them.
+  std::atomic<uint64_t> indexed_rows_{0}, rows_left_{0};
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
@@ -2220,17 +2222,21 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     for (uint64_t i = 1; i < count; ++i)
       boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
   };
-  const bool reads_all = predicates_.empty() && keys.empty() && !plan_.positions;
-  if (groups.size() > contexts / 2 && reads_all) {
+  // All contexts have a row group to read, but few of these fit in memory at once.
+  const auto split_ahead = [&](const auto& survives) {
     if (!part_bytes) return;
     parts_ahead_ = true;
-    // All contexts have a row group to read, but few of these fit in memory at once.
     for (size_t g = 0; g < groups.size(); ++g) {
       const auto& group = groups[GroupAt(g)];
-      if (group.ordinal < end_row_) split(g, plan_.PartsAhead(group, selected_, part_bytes, contexts));
+      if (group.ordinal >= end_row_) continue;
+      if (const auto count = plan_.PartsAhead(group, selected_, part_bytes, contexts); count > 1 && survives(group)) split(g, count);
     }
-    return;
-  }
+  };
+  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions)
+    return split_ahead([](const RowGroup&) { return true; });
+  // Without an index each part walks over all pages before its own. A filter can leave so little to do that this takes longer
+  // than all the rest.
+  const auto may_split = [&](const RowGroup& group) { return group.indexed || (predicates_.empty() && keys.empty()); };
   GroupStats stats;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
@@ -2239,11 +2245,12 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
            MayMatch(layout, group, selected_, predicates_, &stats) && MatchesKeys(layout, group, selected_, keys) &&
            HasSummary(group, stats) != Known::Yes;
   };
-  // Split only when every survivor can get at least two readers. Keep the
+  // Share the groups out only when every survivor can get at least two readers. Keep the
   // original tickets for pruned groups so they still advance source order.
   size_t survivors = 0;
   for (const auto& group : groups)
-    if (survives(group) && ++survivors > contexts / 2) return;
+    if (survives(group) && ++survivors > contexts / 2)
+      return split_ahead([&](const RowGroup& group) { return may_split(group) && survives(group); });
   if (!survivors) return;
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   for (size_t g = 0; g < groups.size(); ++g) {
@@ -2251,7 +2258,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     if (!survives(group)) continue;
     auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
-    if (reads_all && part_bytes && !projection.keeps_rows)
+    if (part_bytes && !projection.keeps_rows && may_split(group))
       count = std::max(count, plan_.PartsAhead(group, selected_, part_bytes, contexts));
     if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
     split(g, count);
@@ -2963,8 +2970,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       std::optional<Part> part;
       do {
         // Parts that are read ahead cost more work, which pays only on threads that would idle otherwise. The same
-        // holds for parts of few rows with many bytes.
-        part = MayRead(context, query.OthersWork());
+        // holds for parts of few rows with many bytes. And if the page index rules out nearly all rows, most of the work is
+        // to read that index, which each part does again.
+        const bool few_left = rows_left_.load(std::memory_order_relaxed) < indexed_rows_.load(std::memory_order_relaxed) / 16;
+        part = MayRead(context, few_left || query.OthersWork());
         if (!part) return {ScanStatus::Waiting, {}, 0};
       } while (part->range && !Claim(context, *part));
       if (!part->range) {
@@ -3182,6 +3191,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                         context.begin, context.end, hidden_, !context.host ? std::function<void()>{} : [&] {
                           FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
                         });
+          if (use_bounds) {
+            uint64_t left = 0;
+            for (const auto& [begin, end] : selection.ranges) left += end - begin;
+            indexed_rows_.fetch_add(context.end - context.begin, std::memory_order_relaxed);
+            rows_left_.fetch_add(left, std::memory_order_relaxed);
+          }
           if (seek && selection.locations.empty()) {
             selection.ranges.emplace_back(context.begin, context.end);
             selection.locations.resize(selected_.size());

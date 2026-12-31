@@ -970,8 +970,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
       auto parts = projection;
       const bool host = input_->scan->ReadsHostFiles();
-      // The application would have to read the dictionaries again for each part.
-      if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      // The application would have to read the dictionaries again for each part. And nobody knows how far a limit behind a
+      // filter has to read, so more readers would only read more for nothing.
+      const bool stops_early = filtered_ && (output_->may_stop & OutputState::kLimit);
+      if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = collect_;
       parts.end_row = RowsEnd();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
