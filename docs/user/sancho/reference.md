@@ -271,6 +271,11 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 --8<-- "examples/sancho/where_places.txt"
 ```
 
+**Whose column is a bare name?** In a table line, a window, or a group, `size` in a condition is the column of the rows that are chosen. In a condition about
+rows of *another* table it is that of the current row, so write `q.size` for theirs. If both tables have a `size` and a comparison says nothing about the
+rows, as in `count(q where size > 100)`, the program is refused, because it would count all of them or none. Write `q.size`, or `trades.size` if you mean
+the current row. The same holds for an argument by itself, as in `arg_max(q.bid, size)`.
+
 ## What is slow
 
 Two patterns over another table scan many rows per row in this release:
@@ -352,7 +357,8 @@ another order.
   `price * (1 - 0.25)` is refused, because the brackets give a decimal. Write
   `price * float(1 - 0.25)`.
 - If a side is missing, the result is missing.
-- `x ^ y` is a `float`, and missing where there is none, such as `0 ^ -1` or `(-1) ^ 0.5`.
+- `x ^ y` is a `float`, and missing where there is none, such as `0 ^ -1` or `(-1) ^ 0.5`. So the result has a `?`, unless
+  `y` is a whole number from 0 on that is written out, as in `size ^ 2`.
 - Texts have no operators except comparisons and `like`. [`concat`](functions.md#concat) joins them.
 
 **With times:**

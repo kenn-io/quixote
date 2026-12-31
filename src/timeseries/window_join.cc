@@ -335,10 +335,11 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   // The bounds as they were given. Rounded to the unit of the time, two of them between the same units would change places.
   const auto exact = ReadExactly({&range.start, &range.end, &range.valid_for, held_until ? &*held_until : &range.end}, type);
   const auto &from = exact.distances[0], &to = exact.distances[1], &age = exact.distances[2];
+  if ((over_time || range.valid_at_start) && exact.unit > DecimalPower(18))
+    throw EngineError(ErrorCode::NotImplemented, "a window join that needs the row before the range takes bounds with up to 18 digits after the point");
   if (over_time) {
     if (!to) throw EngineError(ErrorCode::Invalid, "a mean over time needs an end of the range, because the last value holds until then");
     if (type.is_date()) throw EngineError(ErrorCode::NotImplemented, "a mean over time is not supported for a time that is a date");
-    if (exact.unit > DecimalPower(18)) throw EngineError(ErrorCode::NotImplemented, "a mean over time takes bounds with up to 18 digits after the point");
     result.aggregates.holding = {exact.unit, from, {}, *exact.distances[3], from && *to >= *from};
   }
   if (from && (over_time || range.valid_at_start)) {

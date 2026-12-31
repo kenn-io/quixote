@@ -112,12 +112,74 @@ table result: each row of numbers
   both   = x ^ n
   less   = 2 ^ -x
 ----
-id int64  square float64?  minus float64?  tower float64?  root float64?       under float64?  both float64?  less float64?
+id int64  square float64?  minus float64   tower float64?  root float64?       under float64?  both float64?  less float64?
 1         6.25             -4.0            512.0           3.5                 0.4             610.3515625    0.1767766952966369
 2         6.25             -4.0            512.0           NULL                -0.4            -0.0016384     5.656854249492381
 3         0.0              -4.0            512.0           0.0                 NULL            1.0            1.0
 4         nan              -4.0            512.0           1111.1111060555554  nan             nan            nan
 5         NULL             -4.0            512.0           NULL                NULL            NULL           NULL
+
+# A number to a whole power from 0 on is always there, and to any other one it can be missing. 1 / x is no whole power of a number that can be 0.
+program
+input numbers
+  key id : int
+
+table result: each row of numbers
+  where id <= 2
+  square = id ^ 2
+  none   = (id - 1) ^ 0
+  root   = id ^ 0.5
+  under  = (id - 1) ^ -1
+  other  = id ^ id
+----
+id int64  square float64  none float64  root float64?       under float64?  other float64?
+1         1.0             1.0           1.0                 NULL            1.0
+2         4.0             1.0           1.4142135623730951  1.0             4.0
+
+# A parameter says how many digits stay. The type is that of the value, whatever is given.
+program
+let one = 1
+parameter digits : int = 1
+parameter many : int = 5
+
+input numbers
+  key id : int
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id <= 2
+  near  = round(x / 3, digits)
+  dimes = round(cost, one)
+  same  = round(cost, many)
+----
+id int64  near float64?  dimes decimal128(9, 2)?  same decimal128(9, 2)?
+1         0.8            12.30                    12.25
+2         -0.8           -0.50                    -0.50
+
+# A decimal has its digits in its type, so there a number stands.
+program error Invalid
+parameter digits : int = 1
+
+input numbers
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  y = decimal(cost, 9, digits)
+----
+line 7, column 24: how many digits stand after the point is the same for all rows, and stands here as a number
+    write for example `decimal(x, 9, 2)`
+
+program error Invalid
+parameter digits : int = -1
+
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = round(x, digits)
+----
+line 7, column 16: the number of digits after the point is not below 0
 
 # Each value as a program writes it.
 statement ok
@@ -206,8 +268,8 @@ input numbers
 table result: each row of numbers
   y = round(x, id)
 ----
-line 6, column 16: how many digits stay after the point is the same for all rows, and stands here as a number
-    write for example `round(x, 2)`
+line 6, column 16: how many digits stay after the point is the same for all rows
+    write for example `round(x, 2)`, or use a `let` or a parameter of the program
 
 program error Invalid
 input numbers

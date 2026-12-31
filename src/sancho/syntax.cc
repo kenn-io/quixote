@@ -448,6 +448,12 @@ class Parser {
     Refuse(place(), message, hint);
   }
   void End() const {
+    if (Sees("where") && at_ > 0) {
+      const bool rows = at_ == rows_end_;
+      Fail("unexpected 'where'", rows ? "give the rows a name to choose from them, as in `quotes of sym as q through ts where q.price > 1`"
+                                 : tokens_[at_ - 1].text == ")" ? "a condition for a function stands inside of its brackets, as in `max(price where size > 1)`"
+                                                                : "write `price if size > 1 else missing` for this value alone, or `where size > 1` as a line of its own for the whole row");
+    }
     if (token().kind != Token::Kind::End) Fail("unexpected " + Found());
   }
 
@@ -822,7 +828,9 @@ class Parser {
       ++at_;
       return Finish(std::move(node));
     }
-    Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`" : "");
+    const bool rows = Sees("within") || (at_ > 0 && tokens_[at_ - 1].text == "of");
+    Fail("expected a value, found " + Found(), Sees("this") ? "`this` stands after `of`, or in `this within k`"
+                                               : rows ? "`this` is the rows themselves, as in `count(history of this where size > 1)` or `count(this within sym)`" : "");
   }
 
   // Two digits, or so many.
@@ -994,6 +1002,7 @@ class Parser {
       limit();
     }
     if (!node.alias.empty() && Take("where")) node.condition = Either();
+    if (node.alias.empty()) rows_end_ = at_;
     if (!key && Sees("last")) NotYet(place(), "`last` after rows");
     return Finish(std::move(node));
   }
@@ -1026,7 +1035,7 @@ class Parser {
       if (!rows && number && size->kind != Node::Kind::Duration) Fail("expected 'rows', found " + Found(), "write for example " + example);
       if (!rows && way == Way::LastUpTo) Refuse(size->place, "`up to` is for a number of rows", "a length of time takes what is there: leave out `up to`");
     }
-    Need("of");
+    Need("of", rows ? "write for example `count(last 20 rows of this)`, where `this` is the rows themselves" : "");
     return std::make_unique<Along>(Along{way, start, std::move(size), rows, {}});
   }
 
@@ -1123,6 +1132,7 @@ class Parser {
   const std::set<std::string, std::less<>>& tables_;
   const std::size_t most_levels_;
   std::size_t at_ = 0, nested_ = 0;
+  std::size_t rows_end_ = 0;  // Behind the last rows of another table that have no name.
 };
 
 TypeName ParseType(Parser& in) {

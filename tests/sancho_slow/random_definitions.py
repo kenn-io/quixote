@@ -4,6 +4,7 @@ In the first text the names of rows, values, definitions, functions and paramete
 text says the same without definitions and functions: they are written out in brackets, the columns stand behind the name of their row, and no name is there twice.
 The checker has to make the same of both. If a name in a body gets its meaning only where the body is used, the first text means something else.
 """
+import copy
 import itertools
 
 POOL = ["price", "size", "last", "x_y", "fee", "cost", "flag", "note", "near", "q", "id", "top"]  # The first are columns of many tables.
@@ -35,6 +36,12 @@ class Short:
     def conditions(self, own):
         return f" where {own(self)}" if own else ""
 
+    def beside(self, names):
+        """The same in a comparison about this row alone, in the condition of rows that have these names, too. By itself such a name is refused."""
+        other = copy.copy(self)
+        other.hidden = self.hidden | names
+        return other
+
 
 class Written:
     """The same in the second text, for the row or the rows called `row`. `outer` are the conditions that the uses around it have."""
@@ -64,6 +71,9 @@ class Written:
         given = [f"({argument(self)})" for argument in arguments]
         return f"({function.body(given, self)})"
 
+    def beside(self, names):
+        return self
+
     def parameter(self, name):  # Only of tables with parameters, see random_tables.py. Here to find out what a value reads.
         return f"{self.row}.{name}"
 
@@ -92,6 +102,7 @@ class Maker:
     def __init__(self, random, table, others, constants, functions):
         self.random, self.table, self.others, self.constants, self.functions = random, table, others, constants, functions
         self.made, self.flat, self.inside = [], False, False  # In a measure no count of other rows can stand, and in the condition of one no lookup.
+        self.shared = set()  # Names that a value with no name in front cannot have, because the rows that are looked at have them, too.
         self.hidden = [name for name in POOL if name in table.columns and name not in (*table.keys, *table.series)] or POOL  # The table of the use can hide these.
         self.rows = POOL  # Names for rows.
         self.free = [name for name in random.sample(POOL, len(POOL)) if name not in table.columns and name not in [c for c, _ in constants] and name not in [f.name for f in functions]]
@@ -101,7 +112,7 @@ class Maker:
 
     def constant_of(self, kind):
         # A column of the table comes before a value for the whole program.
-        return [name for name, is_a in self.constants if is_a == kind and name not in self.table.columns]
+        return [name for name, is_a in self.constants if is_a == kind and name not in self.table.columns and name not in self.shared]
 
     def atom(self, kind):
         """A value of a row that is never missing."""
@@ -152,13 +163,16 @@ class Maker:
         other, name, cut = random.choice(self.others), random.choice(self.hidden if random.random() < 0.6 else self.rows), random.choice(["through", "before"])
         kind = random.choice(["int", "float"])
         theirs, sign = self.columns(kind, other), random.choice(["<", ">=", "=="])
-        ours, more = self.value(kind, depth + 1), self.condition(depth + 1) if random.random() < 0.6 else None
+        ours = self.value(kind, depth + 1)
+        self.shared = shared = {*other.columns, *POOL} if other is self.table else {*other.columns}
+        more = self.condition(depth + 1) if random.random() < 0.6 else None
+        self.shared = set()
         their = random.choice(theirs) if theirs else None
         time, own_time = other.time, self.table.time
 
         def text(to):
             row = to.of_row(name)
-            parts = [f"{row}.{their} {sign} ({ours(to)})" if their else f"{row}.{time} is present", *([more(to)] if more else [])]
+            parts = [f"{row}.{their} {sign} ({ours(to)})" if their else f"{row}.{time} is present", *([more(to.beside(shared))] if more else [])]
             return f"count({other.name} as {row} {cut} {to.column(own_time, False)} where {' and '.join(f'({part})' for part in parts)})"
         return text
 

@@ -133,6 +133,10 @@ void ValidAtStart() {
   CHECK(of({9}, aged)[1] == V{50});
   aged.valid_for = part("3.25");
   CHECK(of({9}, aged)[0] == V{0});
+  bool refused = false;
+  aged.valid_for = part("0.1234567890123456789");
+  try { of({9}, aged); } catch (const EngineError& e) { refused = e.code() == ErrorCode::NotImplemented; }
+  CHECK(refused);
   const Rows ends{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}};
   TimeRange first{0, 0}, before{-1, 0};
   first.valid_at_start = before.valid_at_start = true;

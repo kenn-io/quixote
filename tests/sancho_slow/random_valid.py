@@ -41,7 +41,7 @@ def valid_programs(random, count: int) -> tuple[list[Input], list[str]]:
         for number in range(pick([1, 1, 2])):
             many = f"many_{number}"
             theirs = [" where q.flag", " where q.size == 1", " where q.id > 5 and q.size > 1", " where not q.flag or q.size == 2", f" where q.id != {pick([1, 2, 3])}"]
-            same = [] if groups else [" where q.flag == flag", " where q.size == size and q.id > 3", " where flag"]
+            same = [] if groups else [" where q.flag == flag", " where q.size == size and q.id > 3", " where trades.flag"]
             where = pick([*theirs, *same]) if chance() < 0.5 else ""
             lines.append(f"  let {many} = quotes of sym{' as q' * bool(where)} {pick(['valid ', 'valid ', 'valid ', ''])}{cut(now)}{where}")
             if " for up to " in lines[-1] and " valid " not in lines[-1]:

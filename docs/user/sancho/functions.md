@@ -425,7 +425,7 @@ Rounds `x` down (`floor`) or up (`ceil`) to an `int`. Fails if the result does n
 
 Rounds `x` to the nearest integer (1 argument; fails on overflow or `NaN`) or to `digits` decimal places in the same type (2 arguments). Halves round away from zero: `round(2.5)` is `3` and `round(-2.5)` is `-3`.
 
-- **Second argument:** `digits` is a non-negative whole number, the same for all rows. `round(x, 0)` keeps `float` or `decimal(p, s)` rather than returning `int`. For the nearest quarter, write `round(price * 4) / 4`.
+- **Second argument:** `digits` is a non-negative whole number, the same for all rows (a literal, a `let`, or a `parameter`). `round(x, 0)` keeps `float` or `decimal(p, s)` rather than returning `int`. For the nearest quarter, write `round(price * 4) / 4`.
 
 ```sancho
 --8<-- "examples/sancho/functions/round.sancho"
