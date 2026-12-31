@@ -18,12 +18,14 @@
 #include "query.h"
 #include "parquet_answers.h"
 #include "parquet_files.h"
+#include "parquet_pages.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -100,13 +102,6 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     // Keys of all kinds, also with NULL, and several.
     for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "zero", "empty", "empty, zero", "CASE WHEN few > 0 THEN price + k END"})
       if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
-    // Each type has a value that stands for NULL in the join, such as the first day of 1970. A group with that value stays apart.
-    // Without a directory, nobody knows how long the texts are that an expression makes.
-    for (const std::string key : {"DATE '1970-01-01' + zero::INTEGER", "epoch_ms(zero)", "epoch_ms(zero * 1000)::TIMESTAMP_S", "epoch_ms(zero)::TIMESTAMP_NS", "to_timestamp(zero)", "zero::SMALLINT", "zero::USMALLINT", "zero::INTEGER",
-                                  "zero::UINTEGER", "zero::UBIGINT", "zero::DECIMAL(9, 2)", "zero::DECIMAL(38, 0)", "zero::VARCHAR", "ltrim(zero::VARCHAR, '0')::BLOB", "nullif(zero, 5) = 0, k"}) {
-      const auto took = joins(key, two);
-      if (took != (disk || key.find("VARCHAR") == std::string::npos)) throw std::runtime_error(std::to_string(took) + " joins by " + key);
-    }
     // Lists and structs are grouped by their bytes. Nobody knows how many these are, so without a directory there is one step.
     for (const std::string keys : {"[k, v] AS l", "CASE WHEN n IS NOT NULL THEN [n / 2.0, 0.0] END AS l", "struct_pack(a := nt, b := n) AS s"}) CHECK(joins(keys, two) == disk);
     CHECK(joins("k", "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(DISTINCT z) AS zs") == 2);
@@ -159,6 +154,78 @@ void OthersStayInOneStep(const Folder& folder) {
   // A source can be read only once.
   const Looks looks(true);
   CHECK(!Tables::Steps(tables.session().Sql("SELECT k, " + two + " FROM file GROUP BY k").Collect({.profile = true}), "Source"));
+}
+
+// A row each for the numbers 0 to 1,999, three times. The key is the number as a value of this type, or its last two digits if the type is
+// narrow, and NULL for some if it may be.
+Table KeysOf(const Type& type, bool nulls) {
+  constexpr int64_t kRows = 6000, kNumbers = 2000;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{64} << 20);
+  const int64_t most = type == Type::Boolean ? 2 : type.integer_bits() == 8 ? 100 : kNumbers, day = type.id() == TypeId::kDate64 ? 86'400'000 : 1;
+  std::vector<Cell> keys, seconds, xs, ys;
+  for (int64_t r = 0; r < kRows; ++r) {
+    const auto n = r * 7919 % kNumbers;
+    keys.push_back(nulls && n % 9 == 1 ? Cell() : Cell(n % most * day)), seconds.push_back(n / 10), xs.push_back(r * r % 17), ys.push_back(r % 4);
+  }
+  const auto others = FixtureBatch(Schema{{{"second", Type::Int64}, {"x", Type::Int64}, {"y", Type::Int64}}}, {seconds, xs, ys});
+  std::vector<Column> columns;
+  if (type.has_byte_offsets()) {
+    std::string kept;
+    columns.push_back(MakeStrings(budget, kRows, type.offset_width(), [&](size_t i) { return keys[i] ? StringValue(kept = *keys[i] ? std::to_string(static_cast<int64_t>(*keys[i])) : "") : StringValue(); }));
+  } else columns.push_back(Columns(FixtureBatch(Schema{{{"key", type == Type::Float32 ? Type::Int32 : type}}}, {keys}))[0]);  // The bits of a number.
+  for (const auto& column : Columns(others)) columns.push_back(column);
+  const Schema schema{{{"key", type, nulls}, {"second", Type::Int64}, {"x", Type::Int64}, {"y", Type::Int64}}};
+  return Table::FromBatches(schema, {MakeBatch(budget, schema, kRows, columns)});
+}
+
+// The join has a value that stands for a NULL key: 0, an empty text, false or the first day of 1970. A group with that value stays apart.
+// These are all types that are not nested. Those that have no such value are not joined.
+void EachTypeOfKey(const Folder& folder) {
+  std::vector<Type> types{Type::Boolean, Type::Int8, Type::Int16, Type::Int32, Type::Int64, Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64, Type::Utf8, Type::LargeUtf8(), Type::Binary(), Type::LargeBinary(),
+                          Type::Date32, Type::Date64(), Type::Float32, Type::Float64, Type::Decimal128(4, 0), Type::Decimal128(9, 2), Type::Decimal128(18, 3), Type::Decimal128(38, 10)};
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano}) {
+    for (const std::string zone : {"", "UTC", "Europe/Berlin"}) types.push_back(Type::Timestamp(unit, zone));
+    types.push_back(Type::Time(unit)), types.push_back(Type::Duration(unit));
+  }
+  for (int id = 0; id <= static_cast<int>(TypeId::kDuration); ++id) {
+    const auto type = static_cast<TypeId>(id);
+    const bool nested = type == TypeId::kStruct || type == TypeId::kList || type == TypeId::kLargeList || type == TypeId::kMap;
+    CHECK(nested || std::ranges::count(types, type, &Type::id));
+  }
+  Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30, folder.disk}), 256 << 20);
+  for (const auto& type : types)
+    for (const bool nulls : {false, true})
+      for (const bool dictionary : {false, true}) {
+        if (dictionary && type != Type::Utf8) continue;
+        const auto rows = KeysOf(type, nulls);
+        session.RegisterTable("t", rows);
+        if (dictionary) {
+          PageColumn texts = Texts("key", {}, Coding::Dictionary, nulls);
+          std::vector<int64_t> numbers[3];
+          for (uint64_t r = 0; r < rows.num_rows(); ++r) {
+            const auto text = StringAt(Columns(rows.batches()[0])[0], r);
+            texts.values.push_back(text ? std::optional(std::string(*text)) : std::nullopt);
+          }
+          for (size_t c = 0; c < 3; ++c) for (const auto& value : Values(rows, c + 1)) numbers[c].push_back(static_cast<int64_t>(*value));
+          auto second = Integers("second", numbers[0]);
+          second.coding = Coding::Dictionary;  // The keys may have at most 16 bytes for each row in a file.
+          session.RegisterQuery("t", ScanParquet(session, std::vector{InMemory(MakeFile({texts, second, Integers("x", numbers[1]), Integers("y", numbers[2])}, {.group_rows = 1000, .page_rows = 500}))}));
+        }
+        std::optional<RowSums> answers[2];
+        int64_t joins = 0;
+        const auto where = type.ToString() + (nulls ? " with NULL" : "") + (dictionary ? ", dictionary" : "");
+        for (const bool looks : {false, true}) {
+          const Looks on(looks);
+          try {
+            const auto table = session.Sql("SELECT key, second, count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(*) AS n FROM t GROUP BY key, second").Collect({.profile = true});
+            RowSums sums;
+            for (const auto& batch : table.batches()) sums.Add(batch);
+            answers[looks] = sums, joins = Tables::Steps(table, "HashJoin");
+          } catch (const EngineError& error) { throw std::runtime_error(where + ": " + error.what()); }
+        }
+        const bool stays = type.is_floating() || type.is_time() || type.is_duration() || type.id() == TypeId::kDate64;
+        if (joins == stays || !answers[1]->SameRows(*answers[0])) throw std::runtime_error(std::to_string(joins) + " joins or other rows by " + where);
+      }
 }
 
 // Each call of this function gives other values, although a host promises that it does not.
@@ -298,6 +365,7 @@ void RandomQueries(const Folder& folder) {
 int main() try {
   const Folder folder;
   RUN(EachArgumentHasAGrouping(folder));
+  RUN(EachTypeOfKey(folder));
   RUN(OthersStayInOneStep(folder));
   RUN(TheApplicationIsAskedOnce(folder));
   RUN(NoQueryFailsBecauseOfTheJoin(folder));

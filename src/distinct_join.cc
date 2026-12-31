@@ -27,15 +27,15 @@ bool IsKey(const BoundPlan& stage, const BoundExpr& count) {
   return std::ranges::any_of(stage.keys, [&](const auto& key) { return BoundExprEqual(key, count.left); });
 }
 
-// Whether equal keys are the same, and NULL can have a value that stands for it. The key of a list, a struct or a map is a BLOB here.
-bool CanJoinBy(const Type& type) {
-  return type.integer_bits() || type == Type::Boolean || type.has_byte_offsets() || type == Type::Date32 || type.id() == TypeId::Timestamp ||
-         type.id() == TypeId::Decimal128;
-}
-Expr KeyWithoutNull(Expr key, const Type& type) {
-  const auto none = type.has_byte_offsets() ? LitUtf8("").Cast(type) : type == Type::Boolean ? Lit(false) :
-                    type == Type::Date32 ? Lit(std::chrono::sys_days{}) : type.has_unit() ? LitTicks(0, type) : Lit(int64_t{0}).Cast(type);
-  return Coalesce({std::move(key), none});
+// A value that stands for NULL in the join by keys of this type, and nothing if there is no join by such keys: 0.0 and -0.0 are equal
+// and not the same. The key of a list, a struct or a map is a BLOB here.
+std::optional<Expr> ValueForNull(const Type& type) {
+  if (type.has_byte_offsets()) return LitUtf8("").Cast(type);
+  if (type == Type::Boolean) return Lit(false);
+  if (type == Type::Date32) return Lit(std::chrono::sys_days{});
+  if (type.id() == TypeId::Timestamp) return LitTicks(0, type);
+  if (type.integer_bits() || type.id() == TypeId::Decimal128) return Lit(int64_t{0}).Cast(type);
+  return {};
 }
 
 // Every grouping reads the keys and the columns of the filters again. In a file, these may have so many bytes for each row.
@@ -122,7 +122,7 @@ class Rewriter {
             join_keys.push_back(field.name);
             continue;
           }
-          columns.push_back(KeyWithoutNull(Col(field.name), field.type).Alias(field.name + "_value"));
+          columns.push_back(Coalesce({Col(field.name), *ValueForNull(field.type)}).Alias(field.name + "_value"));
           columns.push_back(Col(field.name).IsNull().Alias(field.name + "_null"));
           join_keys.push_back(field.name + "_value");
           join_keys.push_back(field.name + "_null");
@@ -191,7 +191,7 @@ std::vector<BoundPlan> GroupingsByArgument(const BoundPlan& stage, const Input& 
     else if (std::ranges::none_of(arguments, [&](const auto& known) { return BoundExprEqual(known, value->left); })) arguments.push_back(value->left);
   }
   if (arguments.empty() || arguments.size() > kMostArguments || (arguments.size() == 1 && !counts_key)) return {};
-  if (arguments.size() > 1 && (!std::ranges::all_of(stage.keys, [](const auto& key) { return CanJoinBy(key->type); }) ||
+  if (arguments.size() > 1 && (!std::ranges::all_of(stage.keys, [](const auto& key) { return ValueForNull(key->type).has_value(); }) ||
                                (input.scan && input.scan->ReadsHostFiles()) || !IsCheapToReadAgain(stage, input))) return {};
   for (const auto* below = stage.upstream.get(); below; below = below->upstream.get()) if (below->ExtendsRows() || below->aggregate || below->row_limit) return {};
   std::vector<BoundPlan> out;
