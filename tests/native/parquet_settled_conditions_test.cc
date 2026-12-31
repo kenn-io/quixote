@@ -215,9 +215,12 @@ void CountedColumns(bool version_2) {
     const auto name = "\"" + kind.name + "\"";
     const auto fails = [&](const std::string& sql) { Fails(ErrorCode::Invalid, [&] { session.Sql(sql).Collect(); }); };
     // The values are needed as well, there are NULLs in the row group, or nobody knows whether there are any.
-    fails("SELECT sum(i) AS s, count(" + name + ") AS n, max(" + name + ") AS m FROM t");
+    const std::string some = " WHERE i % 7 = 3";  // The footers do not say which rows these are.
+    fails("SELECT sum(i) AS s, count(" + name + ") AS n, max(" + name + ") AS m FROM t" + some);
     fails("SELECT count(" + name + ") AS n, " + name + " AS k FROM t GROUP BY " + name);
-    fails("SELECT sum(i) AS s, count(" + name + ") AS n FROM other");
+    fails("SELECT sum(i) AS s, count(" + name + ") AS n FROM other" + some);
+    // Of all rows they know how many are not NULL.
+    CHECK(Rows(session.Sql("SELECT CAST(sum(i) AS BIGINT) AS s, count(" + name + ") AS n FROM other").Collect()) == Lines{"16110|105"});
     for (const std::string group : {"", " GROUP BY i % 2"}) fails("SELECT sum(i) AS s, count(" + name + ") AS n FROM unknown" + group);
   }
 }

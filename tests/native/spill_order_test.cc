@@ -7,11 +7,15 @@
 #include <string>
 #include <vector>
 
+#include "array_fixture.h"
+#include "batches_source.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "grouping.h"
 #include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "show_row.h"
 #include "test_platform.h"
 
@@ -86,6 +90,46 @@ void ArraysLeaveRoomForTheirGroups() {
   CHECK(std::filesystem::remove(path));
 }
 
+// When the groups go to disk, the rows that still wait for a partition are grouped first, in a table that takes memory too. In a
+// few orders many rows wait for one partition. The table must not take all the memory that is left then. The rows come from
+// the application, because those of a table never wait like that.
+void WaitingRowsLeaveRoom() {
+  constexpr uint64_t kLimit = 3450 << 10;
+  constexpr int64_t kRows = 40000;
+  const auto path = MakeTestDirectory("quixote-waiting-rows");
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}, {"w", Type::Int16}}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows;) {
+    std::vector<Cell> k, v, w;
+    for (const auto end = row + 500; row < end; ++row) k.push_back(row), v.push_back(row * 7919 % kRows), w.push_back(row % 100);
+    batches.push_back(FixtureBatch(schema, {std::move(k), std::move(v), std::move(w)}));
+  }
+  const auto table = Table::FromBatches(schema, batches);
+  // Partitions for few groups, with small chunks of rows.
+  auto& hooks = detail::NumericPartitionHooks();
+  const auto groups = detail::PartitionedGroupingActivationGroups().exchange(300);
+  const auto headroom = hooks.headroom_per_context.exchange(1);
+  const auto chunk = hooks.max_rows.exchange(64);
+  for (uint64_t seed = 0; seed < 30; ++seed) {
+    auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20, path, 64 << 20}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    order->LetSomeWait(5);
+    Session session(runtime, kLimit);
+    const auto v = Col("v"), w = Col("w");
+    auto stream = session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(table); }, {.estimated_rows = kRows})
+        .GroupBy({Col("k")}, {CountRows().Alias("n"), v.Sum().Alias("a"), w.Avg().Alias("b"), w.Min().Alias("c"), w.Max().Alias("d")})
+        .Sort({{"n", true}, {"k", true}}).Limit(10).Stream({.max_contexts = 2, .profile = true});
+    CHECK(order->TakeAll(stream) == 10);
+    CHECK(runtime->stats().total_spilled_bytes > 1 << 20);
+    if (const auto most = stream.profile()->peak_working_bytes; most > kLimit - (150 << 10))
+      throw std::runtime_error("seed " + std::to_string(seed) + ": only " + std::to_string(kLimit - most) + " bytes stayed free");
+  }
+  detail::PartitionedGroupingActivationGroups() = groups;
+  hooks.headroom_per_context = headroom;
+  hooks.max_rows = chunk;
+  CHECK(std::filesystem::remove(path));
+}
+
 // A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
 // merge its runs with what is left, and then it must not write the same rows again and again.
 void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
@@ -155,6 +199,7 @@ int main() {
     AKeyIsMarkedOnce();
     CountsNeedRoomToo();
     ArraysLeaveRoomForTheirGroups();
+    WaitingRowsLeaveRoom();
     ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
     ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);

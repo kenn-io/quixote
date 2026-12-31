@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include "one_row.h"
 #include "pipeline.h"
 
 namespace quixote::detail {
@@ -92,5 +93,5 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,
-    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {});
+    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {}, std::shared_ptr<OnlyRow> only_row = {});
 }  // namespace quixote::detail
