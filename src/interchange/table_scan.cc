@@ -561,6 +561,9 @@ class State final : public ScanState {
     const uint64_t share = PerContextShare();
     const uint64_t entry_budget = std::min<uint64_t>(256 * 1024, share);
     const uint64_t byte_budget = DecodeByteBudget(work, entry_budget);
+    if (byte_length_cols_) {
+      max_rows = std::min(max_rows, std::max<uint64_t>(64, share / (9 * byte_length_cols_)));
+    }
     while (c.begin == c.rows) {
       c.Drop();
       if (query.IsTerminal()) return {ScanStatus::Yield, {}, 0, 0};
@@ -663,11 +666,11 @@ class State final : public ScanState {
   }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
-    if (selection.empty() && ((ReadsLater() && c.later.empty()) || has_decode_selected_ || has_byte_lengths_)) {
+    if (selection.empty() && ((ReadsLater() && c.later.empty()) || has_decode_selected_ || byte_length_cols_)) {
       c.output.assign(outputs_.size(), Column{});
       return {c.output, true};
     }
-    if (!selection.empty() && (has_decode_selected_ || (has_byte_lengths_ && selection.size() < rows))) {
+    if (!selection.empty() && (has_decode_selected_ || (byte_length_cols_ && selection.size() < rows))) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
       c.output.clear();
       c.output.reserve(outputs_.size());
@@ -1266,7 +1269,7 @@ class State final : public ScanState {
     }
     for (const auto column : wanted_outputs_) {
       const bool is_len = contains(byte_lengths_, column);
-      if (is_len) has_byte_lengths_ = true;
+      if (is_len) ++byte_length_cols_;
       Wanted output = is_len ? wanted(column, byte_lengths_) : wanted(column, coded_text_);
       // Under a filter, keep dictionary text outputs coded in first/later and decode only surviving rows in Hydrate.
       bool decode_sel = false;
@@ -1347,7 +1350,7 @@ class State final : public ScanState {
   std::vector<EntryFilter> entry_filters_;
   bool errors_wait_ = false;
   bool has_decode_selected_ = false;
-  bool has_byte_lengths_ = false;
+  size_t byte_length_cols_ = 0;
   std::vector<size_t> columns_;                                                       // All columns of the table that are read.
   std::mutex open_mutex_;
   std::exception_ptr open_error_;

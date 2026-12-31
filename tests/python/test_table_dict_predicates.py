@@ -220,3 +220,25 @@ def test_long_dictionary_hydration_bounded_memory():
             )
     finally:
         rt.close()
+
+
+def test_flat_column_byte_lengths_under_tight_limit():
+    # A 65,536-row flat text column would allocate 256 KiB+ per 32,768-row batch in DecodeByteLengths
+    # if row count were not bounded by per-context share; it must succeed under a 128 KiB limit.
+    n = 65_536
+    vals = [None if i % 17 == 0 else f"item_{i % 500}" for i in range(n)]
+    flat = pa.table({"k": pa.array(vals, type=pa.string()), "v": pa.array([i % 50 for i in range(n)], type=pa.int64())})
+    exp_all = sum(len(s) for s in vals if s is not None)
+    exp_filt = sum(len(s) for i, s in enumerate(vals) if s is not None and (i % 50) < 25)
+
+    for threads in (1, 4):
+        rt = qe.Runtime(cpu_threads=threads, memory_limit=64 * 1024 * 1024)
+        try:
+            with qe.Session(rt, query_memory_limit=128 * 1024) as sess:
+                sess.register("t", sess.from_arrow(flat))
+                got_all = sess.sql("SELECT SUM(OCTET_LENGTH(k)) AS s FROM t").collect().to_arrow().to_pylist()
+                got_filt = sess.sql("SELECT SUM(OCTET_LENGTH(k)) AS s FROM t WHERE v < 25").collect().to_arrow().to_pylist()
+                assert got_all == [{"s": exp_all}]
+                assert got_filt == [{"s": exp_filt}]
+        finally:
+            rt.close()
