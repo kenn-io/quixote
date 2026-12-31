@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.taxi.prepare import ZONES
-from benchmarks.taxi.queries import QUERIES, TRIPS
+from benchmarks.taxi.queries import QUERIES, quoted, trips_view
 
 ANSWERS = Path(__file__).with_name("answers.json")
 
@@ -64,8 +64,8 @@ def compute(directory: Path) -> dict[str, dict]:
 
     answers = {}
     with duckdb.connect() as connection:
-        connection.execute(TRIPS.format(trips=directory / "trips"))
-        connection.execute(f"CREATE VIEW zones AS SELECT * FROM read_csv('{directory / ZONES}')")
+        connection.execute(trips_view(directory))
+        connection.execute(f"CREATE VIEW zones AS SELECT * FROM read_csv({quoted(directory / ZONES)})")
         for query in QUERIES:
             answers[query.name] = as_answer(connection.sql(query.check or query.sql).to_arrow_table())
     return answers

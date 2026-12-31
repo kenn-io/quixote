@@ -13,6 +13,7 @@ their input use fewer years, so that all of them together take minutes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 # Written down here, so that a new default of the engine does not look like a faster or slower
 # query. 8 GiB for a query are too few for "duplicates" and "sort-to-disk" on any machine.
@@ -24,12 +25,21 @@ SETTINGS = {
 }
 QUERY_MEMORY_LIMIT = "8 GiB"
 
-TRIPS = "CREATE VIEW trips AS SELECT * FROM read_parquet('{trips}/*.parquet', union_by_name => true)"
+TRIPS = "CREATE VIEW trips AS SELECT * FROM read_parquet({trips}, union_by_name => true)"
 
 CLEAN = (
     "fare_amount >= 0 AND total_amount >= 0 AND trip_distance > 0 AND trip_distance < 200"
     " AND tpep_dropoff_datetime > tpep_pickup_datetime"
 )
+
+
+def quoted(path: Path) -> str:
+    """A path as a text in SQL."""
+    return "'" + str(path).replace("'", "''") + "'"
+
+
+def trips_view(directory: Path) -> str:
+    return TRIPS.format(trips=quoted(directory / "trips" / "*.parquet"))
 
 
 def _between(first: str, end: str) -> str:
@@ -151,7 +161,7 @@ QUERIES = (
     Query(
         "write",
         "One clean year into a new file, in the order in which it is read",
-        f"COPY (SELECT * FROM trips WHERE {CLEAN_2024}) TO '{{out}}' (FORMAT PARQUET)",
+        f"COPY (SELECT * FROM trips WHERE {CLEAN_2024}) TO {{out}} (FORMAT PARQUET)",
         timed_runs=2,
         check=_file_check(CLEAN_2024),
     ),
@@ -168,10 +178,10 @@ QUERIES = (
         "sort-to-disk",
         "Half a year sorted by zone and time and written: more than fits into the memory",
         f"COPY (SELECT * FROM trips WHERE {HALF_OF_2017} ORDER BY PULocationID, tpep_pickup_datetime,"
-        " tpep_dropoff_datetime, total_amount) TO '{out}' (FORMAT PARQUET)",
+        " tpep_dropoff_datetime, total_amount) TO {out} (FORMAT PARQUET)",
         timed_runs=2,
         check=_file_check(HALF_OF_2017),
-        sorted_by=("PULocationID", "tpep_pickup_datetime"),
+        sorted_by=("PULocationID", "tpep_pickup_datetime", "tpep_dropoff_datetime", "total_amount"),
         records_disk=True,
     ),
 )

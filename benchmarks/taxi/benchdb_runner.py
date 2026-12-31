@@ -29,7 +29,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.taxi import answers, prepare
-from benchmarks.taxi.queries import QUERIES, QUERY_MEMORY_LIMIT, SETTINGS, TRIPS, Query
+from benchmarks.taxi.queries import (
+    QUERIES,
+    QUERY_MEMORY_LIMIT,
+    SETTINGS,
+    Query,
+    quoted,
+    trips_view,
+)
 from benchmarks.tpch.benchdb_runner import (
     _env_path,
     _import_staged_quixote,
@@ -118,11 +125,11 @@ def _run_query(qe, query: Query, corpus: Path, scratch: Path, threads: int, want
         qe.Session(runtime, query_memory_limit=QUERY_MEMORY_LIMIT) as session,
     ):
         session.register("zones", pa.csv.read_csv(corpus / prepare.ZONES))
-        session.execute(TRIPS.format(trips=corpus / "trips"))
+        session.execute(trips_view(corpus))
         out = Path(directory) / "out.parquet"
         for _ in range(1 + query.timed_runs):
             if query.writes:
-                run, _ = _measure(runtime, lambda: session.execute(query.sql.format(out=out)))
+                run, _ = _measure(runtime, lambda: session.execute(query.sql.format(out=quoted(out))))
                 got = _read_back(out, query.sorted_by)
                 out.unlink()
             else:
@@ -174,6 +181,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if wrong := prepare.damaged(corpus, prepare.FILES):
         raise SystemExit(f"{corpus} does not have the files of files.json: {', '.join(wrong)}")
     right = json.loads(answers.ANSWERS.read_text(encoding="utf-8"))
+    scratch.mkdir(parents=True, exist_ok=True)
     runs = {}
     print(f"{threads} threads, {QUERY_MEMORY_LIMIT} for a query. Medians after one run without a clock")
     for query in (query for query in QUERIES if query.name in names):

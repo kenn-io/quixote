@@ -87,7 +87,7 @@ def test_run_measures_every_query_and_stops_at_a_wrong_answer(
         pytest.skip("requires Parquet")
     if not Path("/proc/self/clear_refs").exists():
         pytest.skip("the peak of the memory comes from /proc")
-    corpus, results, stored = tmp_path / "corpus", tmp_path / "results", tmp_path / "answers.json"
+    corpus, results, stored = tmp_path / "Ann's trips", tmp_path / "results", tmp_path / "answers.json"
     monkeypatch.setattr(prepare, "FILES", files)
     monkeypatch.setattr(answers, "ANSWERS", stored)
     monkeypatch.setattr(benchdb_runner, "_import_staged_quixote", lambda _path: qe)
@@ -95,7 +95,7 @@ def test_run_measures_every_query_and_stops_at_a_wrong_answer(
     answers.main([str(corpus)])
     assert all(answer["rows"] for answer in json.loads(stored.read_text()).values())
     run = ["run", "--build-out", str(tmp_path), "--corpus-dir", str(corpus), "--results-dir", str(results),
-           "--scratch-dir", str(tmp_path), "--threads", "2"]  # fmt: skip
+           "--scratch-dir", str(tmp_path / "Ann's" / "scratch"), "--threads", "2"]  # fmt: skip
 
     benchdb_runner.main(run)
     records = {record["tags"]["name"]: record["stats"] for record in json.loads((results / "taxi.json").read_text())}
@@ -154,23 +154,33 @@ def test_a_written_file_has_to_be_in_order(
 ) -> None:
     monkeypatch.setattr(benchdb_runner, "ROWS_AT_ONCE", rows_at_once)
 
-    def read(order: list[tuple[int, int]]) -> dict:
-        times = pa.array([dt.datetime(2017, 1, day) for _, day in order], pa.timestamp("us"))
+    order = next(query.sorted_by for query in QUERIES if query.name == "sort-to-disk")
+
+    def read(*rows: tuple[int, int, int, float]) -> dict:
+        zone, pickup, dropoff, total = zip(*rows, strict=True)
         table = pa.table({
-            "PULocationID": [zone for zone, _ in order],
-            "tpep_pickup_datetime": times,
-            "tpep_dropoff_datetime": times,
-            "total_amount": [1.5] * len(order),
+            "PULocationID": zone,
+            "tpep_pickup_datetime": pa.array([dt.datetime(2017, 1, day) for day in pickup], pa.timestamp("us")),
+            "tpep_dropoff_datetime": pa.array([dt.datetime(2017, 2, day) for day in dropoff], pa.timestamp("us")),
+            "total_amount": total,
         })  # fmt: skip
         pq.write_table(table, tmp_path / "out.parquet")
-        return benchdb_runner._read_back(tmp_path / "out.parquet", ("PULocationID", "tpep_pickup_datetime"))
+        return benchdb_runner._read_back(tmp_path / "out.parquet", order)
 
-    assert read([(1, 3), (1, 3), (1, 9), (2, 1), (4, 5)])["rows"] == [
-        [5, 7.5, "2017-01-01T00:00:00", "2017-01-09T00:00:00"]
+    assert read((1, 3, 3, 2.0), (1, 3, 3, 2.0), (1, 3, 3, 9.0), (1, 3, 4, 1.0), (1, 9, 1, 1.0), (2, 1, 1, 0.5))["rows"] == [
+        [6, 15.5, "2017-01-01T00:00:00", "2017-02-04T00:00:00"]
     ]
-    for order in ([(1, 3), (2, 3), (1, 9)], [(1, 3), (1, 9), (1, 4)], [(1, 1), (2, 5), (2, 4), (3, 1)]):
-        with pytest.raises(RuntimeError, match="not sorted"):
-            read(order)
+    first, last = (1, 1, 1, 1.0), (9, 9, 9, 9.0)
+    for later, earlier in (
+        ((3, 1, 1, 1.0), (2, 5, 5, 5.0)),
+        ((2, 5, 1, 1.0), (2, 4, 5, 5.0)),
+        ((2, 5, 5, 1.0), (2, 5, 4, 5.0)),
+        ((2, 5, 5, 5.0), (2, 5, 5, 4.0)),
+    ):
+        # The two are in one batch or in two, depending on what is before them.
+        for before in ([first], [first, first]):
+            with pytest.raises(RuntimeError, match="not sorted"):
+                read(*before, later, earlier, last)
 
 
 def test_prepare_takes_only_the_right_files_and_goes_on_where_it_stopped(
