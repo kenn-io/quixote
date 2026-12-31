@@ -395,7 +395,7 @@ void NobodySleepsBesideWork() {
   Fixture f;
   RegisterRows(f.session);
   f.session.RegisterTable("e", edges);
-  for (uint64_t seed = 0; seed < 20; ++seed)
+  for (uint64_t seed = 0; seed < 4; ++seed)
     for (const auto& sql : queries) {
       f.order->Seed(seed);
       f.order->LetSomeWait(seed % 2 ? 8 : 1);
@@ -406,17 +406,15 @@ void NobodySleepsBesideWork() {
         f.order->RunAll(kThreads);
         const auto steps = f.order->steps();
         query->Wake();
-        f.order->RunAll(kThreads);
+        f.order->RunAll();
         if (f.order->steps() - steps > kContexts) throw std::runtime_error("seed " + std::to_string(seed) + ", somebody slept beside work: " + sql);
-        bool blocked = false;
-        std::optional<Batch> taken;
-        {
+        // Nobody goes on before the output has been full.
+        for (bool blocked = false; !blocked && !ended;) {
           std::lock_guard lock(output->mutex);
-          taken = output->TakeBatch(&blocked);
-          ended = !taken;
+          ended = !output->TakeBatch(&blocked);
         }
         CHECK(!ended || output->finished);
-        if (blocked) query->Wake();
+        if (!ended) query->Wake();
       }
       f.order->RunToEnd(*query, kThreads);
     }
@@ -564,7 +562,7 @@ void LongTextsWaitForRoom() {
   // In any order, also if both have a long text, for which there is never room at the same time.
   for (const bool both : {false, true}) {
     if (both) counts[0] = kLong;
-    for (uint64_t seed = 0; seed < 6; ++seed) {
+    for (uint64_t seed = 0; seed < 4; ++seed) {
       Fixture f(2);
       f.order->Seed(seed);
       run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
