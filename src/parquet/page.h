@@ -16,6 +16,8 @@ class VectoredFile : public File {
                         size_t gap, std::span<std::byte> second) const = 0;
   // Asks for these bytes to be in memory soon, and does not wait for them. It may do nothing.
   virtual void Prepare(int64_t /*offset*/, int64_t /*bytes*/) const noexcept {}
+  // Whether the system by itself reads at least this many bytes ahead. Most disks have a setting of 128 KiB.
+  virtual bool ReadsAhead(int64_t /*bytes*/) const noexcept { return false; }
 };
 
 // Per-context hysteresis: a single scheduling interruption must not widen reads.

@@ -63,7 +63,9 @@ struct SlowFile final : parquet_scan::VectoredFile {
     std::lock_guard lock(mutex);
     asked.push_back({offset, offset + length});
   }
+  bool ReadsAhead(int64_t length) const noexcept override { return system_reads >= length; }
   const std::shared_ptr<const Bytes> bytes;
+  int64_t system_reads = 128 << 10;
   mutable std::mutex mutex;
   mutable std::vector<Range> read, asked;
 };
@@ -211,6 +213,14 @@ void AsksForNothingUnderALimit(Fixture& f) {
   CHECK(f.Run([&](const Query& scan) { return rows(scan).Select({Col("value").Sum()}).Limit(1); }).num_rows() == 1);
   CHECK(f.file->asked.empty() != kAsks);
 }
+// Somebody can set a disk to read far ahead by itself.
+void LeavesItToTheSystem(Fixture& f) {
+  const auto sum = [](const Query& scan) { return scan.Select({Col("value").Sum()}); };
+  f.file->system_reads = PageInput::kReadAhead;
+  CHECK(f.Run(sum).num_rows() == 1 && f.file->asked.empty());
+  f.file->system_reads = PageInput::kReadAhead / 2;
+  CHECK(f.Run(sum).num_rows() == 1 && f.file->asked.empty() != kAsks);
+}
 }  // namespace
 
 int main() {
@@ -223,6 +233,7 @@ int main() {
     LearnsFromTheLastRowGroup(f);
     StopsAfterADictionaryWithoutAMatch(f);
     AsksForNothingUnderALimit(f);
+    LeavesItToTheSystem(f);
     CHECK(f.runtime->stats().working_live_bytes == 0);
   }
 }

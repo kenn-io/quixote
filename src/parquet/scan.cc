@@ -46,6 +46,11 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <charconv>
+#include <cstdio>
+#include <sys/sysmacros.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -217,6 +222,23 @@ class LocalFile final : public VectoredFile {
 #else
   static constexpr bool kCanPrepare = false;
   void Prepare(int64_t, int64_t) const noexcept override {}
+#endif
+#if defined(__linux__)
+  bool ReadsAhead(int64_t bytes) const noexcept override {
+    // The first is there for a whole disk and for NFS, the second for a partition.
+    for (const char* place : {"/sys/class/bdi/%u:%u/read_ahead_kb", "/sys/dev/block/%u:%u/../queue/read_ahead_kb"}) {
+      char path[64], text[24];
+      std::snprintf(path, sizeof(path), place, major(version_.device), minor(version_.device));
+      const int file = ::open(path, O_RDONLY | O_CLOEXEC);
+      if (file < 0) continue;
+      const auto length = ::read(file, text, sizeof(text));
+      ::close(file);
+      int64_t kilobytes = 0;
+      if (length > 0) (void)std::from_chars(text, text + length, kilobytes);
+      return kilobytes >= bytes >> 10;
+    }
+    return false;
+  }
 #endif
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
@@ -567,6 +589,11 @@ struct Context {
     return error.code() == ErrorCode::ResourceLimit && !(host && host->failed());
   }
   const VectoredFile* vectored = nullptr;
+  std::optional<bool> system_reads_ahead;  // For `vectored`, once it matters.
+  bool SystemReadsAhead() {
+    if (!system_reads_ahead) system_reads_ahead = vectored->ReadsAhead(PageInput::kReadAhead);
+    return *system_reads_ahead;
+  }
   const FileLayout* layout = nullptr;
   GroupStats stats;
   void OpenForRead() {
@@ -576,6 +603,7 @@ struct Context {
     opened = std::make_unique<LocalFile>(partition->path, false);
     CheckFile(*opened, *partition->version, *partition->layout.columns);
     file = vectored = opened.get();
+    system_reads_ahead.reset();
   }
 
   ZstdDecoder decoder;
@@ -4177,7 +4205,8 @@ void State::ReadPending(Context& context) {
 #if defined(__linux__)
   // Linux guesses what comes next from the last reads, but does not know where a column ends or which pages no row needs.
   // So the scan asks for just the bytes that it will need. All columns come first, for the disk can read them at once.
-  if (asks_ahead_ && context.vectored && context.blocking_io.preferred()) {
+  // But if somebody has set it to read far ahead, it goes on beyond the row group, and that can be worth more.
+  if (asks_ahead_ && context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
     for (auto& column : context.columns) {
       if (context.io_query->IsTerminal()) return;
       if (!column.input.pending()) continue;
