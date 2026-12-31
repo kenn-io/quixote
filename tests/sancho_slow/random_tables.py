@@ -254,6 +254,13 @@ def has_to_be_refused(random, inputs, input_lines):
     elif way < 0.25:  # What is given has columns of the source, and a definition is about the table that is made.
         below, value = False, "let nobody = 1"
         head, use, words = "table made_of(T, v): each row of T\n  keep all\n  define d = 1 if v is present else 2", f"{table.name}, {pick(columns)[0]}", "'v' is made from columns of the source here"
+    if way > 0.9:  # In `both.x`, `both` can be a table above with one row, or a row that the given table defines.
+        at = next(at for at, line in enumerate(input_lines) if line == f"input {table.name}")
+        end = next((n for n in range(at, len(input_lines)) if not input_lines[n]), len(input_lines))
+        its = [*input_lines[:end], f"  define both = last({table.name} of {series} through {time})", *input_lines[end:]]
+        lines = pick([f"y = both.{time}", f"y = prior(both.{time})", f"let y = 1\n  z = both.{time} is present", f"keep all\n  define d = both.{time}", f"where both.{time} is present\n  y = 1"])
+        head, above = f"table made_of(T): each row of T\n  {lines}", f"table both: one group of {table.name}\n  {time} = max({time})"
+        return "\n".join([*its, above, "", head, "", f"table made_0 = made_of({table.name})"]), f"'both' is a table above and also defined in '"
     if below:
         words = f"there is no '{name}'"
         if way > 0.8:  # A table with one row has columns without a lookup.

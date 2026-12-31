@@ -186,6 +186,11 @@ struct Sight {
     if (SourceIsGiven() && pattern->constants.contains(name))
       Refuse(place, "'" + name + "' is a value above and also a column of '" + table + "'", (of_source ? "write `" + pattern->body.source + "." + name + "` for the column, or " : "") + "choose another name for the value");
   }
+  // The same for `whole` in `whole.size`, which can be a table above with one row, or a row that the given table defines.
+  void NeedOneRow(const std::string& name, Place place, const std::string& table) const {
+    if (SourceIsGiven() && pattern->tables.contains(name))
+      Refuse(place, "'" + name + "' is a table above and also defined in '" + table + "'", "choose another name for the table, or give the row a name with `let`");
+  }
 };
 
 // What stands in the text of a table with parameters and was of no use, or of use, for one table that is made with it: marks for later data,
@@ -932,7 +937,9 @@ class TableChecker {
     if (node.kind == Node::Kind::Name) {
       if (const auto step = StepOf(rows_, node, "write the lookup itself here")) return step;
       const auto* defined = Foreign(node) ? nullptr : DefinedIn(source_, node.text);
-      return defined && defined->kind == Defined::Kind::Row ? std::optional(OfDefined(node, *defined, nullptr)) : std::nullopt;
+      if (!defined || defined->kind != Defined::Kind::Row) return {};
+      sight_.NeedOneRow(node.text, node.place, source_.name);
+      return OfDefined(node, *defined, nullptr);
     }
     if (node.kind == Node::Kind::Column) return RowOfRow(node);
     if (node.kind == Node::Kind::ByKey) return ByKey(node, Above(node), node.parts);
@@ -1009,7 +1016,7 @@ class TableChecker {
     written_[&node] = step;
     if (!node.condition) return step;
     out_.steps.emplace_back(std::move(out));
-    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == source_.name)) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
+    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || (node.alias == source_.name && !sight_.SourceIsGiven()))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
     const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step});
     Asked asked;
     auto where = Condition(*node.condition, asked);
@@ -1750,6 +1757,8 @@ class Meaning {
         at->kind = Node::Kind::Name;
         return Name(at);
       }
+      if (const auto* defined = DefinedIn(table_, of); defined && defined->kind == Defined::Kind::Row && !(sight_.pattern && sight_.pattern->columns.contains(of)))
+        sight_.NeedOneRow(of, node.parts[0]->place, table_.name);
     }
     // `vwap(where size > 1)`. A function with that name comes first, as in a table.
     if (node.kind == Node::Kind::Call && node.condition && node.parts.empty() && !node.along && !TableChecker::IsFunction(node.text))
@@ -1868,7 +1877,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
     }
     return WriteTable(table, arguments, uses);
   };
-  std::map<const Pattern*, std::vector<Needless>> needless;
+  std::map<std::size_t, std::pair<const Pattern*, std::vector<Needless>>> needless;  // By the line of the pattern.
   std::size_t given = 0;
   for (const auto& input : program.inputs) {
     places[input.name] = core.size();
@@ -1881,7 +1890,9 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
     Needless* unused = nullptr;
     if (table.pattern) {
       table = write(table);
-      unused = &needless[table.pattern.get()].emplace_back();
+      auto& [pattern, tables] = needless[table.pattern->place.line];
+      pattern = table.pattern.get();
+      unused = &tables.emplace_back();
     }
     auto checked = TableChecker(table, core, places, constants.Above(table.place.line), uses, unused).Run();
     Settle(checked, core, unused ? &marks : nullptr);
@@ -1896,7 +1907,8 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
     define(core.size() - 1, table.definitions, &table, unused);
   }
   // What is of no use for one table can be right for another one. But something has to need it.
-  for (const auto& [pattern, tables] : needless)
+  for (const auto& [line, made] : needless) {
+    const auto& [pattern, tables] = made;
     for (const auto& [at, what] : tables.front().needless) {
       const auto lacks = [&](const Needless& of) { return of.needless.contains(at) && !of.needed.contains(at); };
       if (!std::ranges::all_of(tables, lacks)) continue;
@@ -1904,6 +1916,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
       place.use = 0;
       Refuse(place, "no table that is made with `" + pattern->name + "` needs this " + what.second, what.second == "`otherwise`" ? "the value before it is never missing: leave it out" : "leave out the mark");
     }
+  }
   for (; given < program.inputs.size(); ++given) define(given, program.inputs[given].definitions);
   (void)constants.Above(std::size_t(-1));
   for (const auto& column : core.back().columns)

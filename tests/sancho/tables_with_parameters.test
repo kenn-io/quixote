@@ -200,6 +200,37 @@ sym utf8  y float64?  n float64
 A  13.375  1.0
 B  5.0  0.5
 
+# A table that only a default reads, and a row that is called like the table that is given.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, Q, v = last(Q of sym through ts).bid): each row of T
+  y = v
+  n = count(quotes as trades through ts where trades.sym == sym and trades.bid > 10)
+  keep only id, y, n
+
+table result = f(trades, quotes)
+----
+id int64  y float64?  n int64
+1  10.0  0
+2  14.0  1
+4  20.0  2
+5  20.0  2
+3  NULL  0
+
 # Whoever reads the pattern does not know the columns of the table that is given.
 program error Invalid
 let bid = 100
@@ -279,6 +310,34 @@ table result = large(quotes)
 line 17, column 7: there is no 'later' here
     in `large`, used in line 20, column 16
     a value with this name stands below `large`, which knows only what is above it: move it up, or make it a parameter
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define whole = last(trades of sym through ts)
+
+table whole: one group of trades
+  size = count()
+
+table f(T): each row of T
+  hindsight y = whole.size
+
+table result = f(quotes)
+----
+line 20, column 17: 'whole' is a table above and also defined in 'quotes'
+    in `f`, used in line 22, column 16
+    choose another name for the table, or give the row a name with `let`
 
 # A mistake in the pattern names the line there and the use, and one in what is given only that.
 program error Invalid

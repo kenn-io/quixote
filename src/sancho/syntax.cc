@@ -1379,8 +1379,8 @@ Function ParseFunction(Parser& in, const std::string& name, Place place, Declare
   return out;
 }
 
-// Behind the name of a table with parameters, up to the colon.
-Pattern ParsePattern(Parser& in, const std::string& name, Place place, const Declared& declared) {
+// Behind the name of a table with parameters, up to the colon. As long as its text is read, the parameters count as tables.
+Pattern ParsePattern(Parser& in, const std::string& name, Place place, Declared& declared) {
   const std::string example = "write for example `table bars(T, width): each group of T by sym, start = floor(ts, width)`";
   detail::ChargePlanWork(declared.tables.size() + declared.constants.size());
   Pattern out{.name = name, .place = place, .tables = declared.tables, .constants = declared.constants};
@@ -1396,6 +1396,7 @@ Pattern ParsePattern(Parser& in, const std::string& name, Place place, const Dec
     Pattern::Parameter made{parameter, at};
     if (in.Take("=")) made.value = in.Expression();
     else if (!out.parameters.empty() && out.parameters.back().value) Refuse(at, "'" + parameter + "' has no default, and one before it has", "put those with a default last");
+    declared.tables.insert(parameter);
     out.parameters.push_back(std::move(made));
   } while (in.Take(","));
   in.Need(")", example);
@@ -1465,17 +1466,18 @@ void FinishPattern(Pattern& out) {
     new_name(definition.name, definition.place);
     settle(definition.body);
   }
-  for (const auto& parameter : out.parameters) {
-    if (!found.contains(&parameter)) Refuse(parameter.place, "the table `" + out.name + "` does not use its parameter '" + parameter.name + "'", "leave it out, or write it into the table");
-    if (parameter.value) ForEachNode(*parameter.value, nullptr, [&](const Node& node, const Node* above) {
+  for (const auto& parameter : out.parameters)
+    if (parameter.value) ForEachNode(*parameter.value, nullptr, [&](Node& node, const Node* above) {
       if (!node.alias.empty()) new_name(node.alias, node.place);
       const bool rows = node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey, name = node.kind == Node::Kind::Name;
-      const auto* other = rows || name ? stands(node.text) : nullptr;
-      if (!other || (other->table && (rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node)))) return;
+      auto* other = rows || name ? stands(node.text) : nullptr;
+      if (!other) return;
+      if (rows || (above && above->kind == Node::Kind::Column && above->parts[0].get() == &node)) return use(*other, node.place, true);
       const auto* source = stands(body.source);
       Refuse(node.place, "'" + node.text + "' is a parameter, and the default of another one cannot use it", source ? "for the column of the table write `" + source->name + "." + node.text + "`" : "a default is a value or a column of the table");
     });
-  }
+  for (const auto& parameter : out.parameters)
+    if (!found.contains(&parameter)) Refuse(parameter.place, "the table `" + out.name + "` does not use its parameter '" + parameter.name + "'", "leave it out, or write it into the table");
 }
 
 // Behind `table minutes =`.
@@ -1611,10 +1613,7 @@ Program Parse(std::string_view text, Uses& uses) {
           in.End();
           continue;
         }
-        if (in.Sees("(")) {
-          pattern = ParsePattern(in, name, place, declared);
-          for (const auto& parameter : pattern->parameters) tables.insert(parameter.name);
-        }
+        if (in.Sees("(")) pattern = ParsePattern(in, name, place, declared);
         in.Need(":");
         table.hindsight = hindsight;
         ParseHeader(in, table);
