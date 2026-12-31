@@ -7685,14 +7685,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (probe_filters) probe_filters->downstream = filters;
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
-    const auto only_row = pairs ? std::make_shared<OnlyRow>() : nullptr;
+    const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
+    auto right_waiting = OnRightRows(*join, *plans.back(), waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
                  probe_filters ? probe_filters : filters, choices, std::move(waiting));
     waiting = {};
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
-    // nested right branch can read and build its index independently.
+    // nested right branch can read and build its index independently. Only a
+    // scan there that tests its rows with a value waits for that.
     auto build_input = join->right.input;
     if (contexts > 1 && probe_filters && probe_filters->keys.size() == 1 && join->type == JoinType::Inner &&
         join->left.input->scan && !join->left.plan->predicates.empty() && join->right_keys.size() == 1 &&
@@ -7715,7 +7717,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices);
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
@@ -7844,11 +7846,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     else if (auto page = BindGroupPage(*stage, next, plans.rend()))
       groups.pruning = *page;
     const bool reads = (input->scan || input->table || input->source) && stage->order.empty();
+    auto gates = reads ? waiting.Gates() : decltype(waiting.Gates()){};
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups), std::move(reader),
                                       reads ? std::exchange(waiting, {}) : WaitingConditions{});
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
     stages.back().cancel = std::move(prepared.cancel_sources);
+    stages.back().build_gates = std::move(gates);
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);
   }
 }
