@@ -202,18 +202,19 @@ void WhatOthersNeedIsNotFree(const std::filesystem::path& disk) {
     driver.before_step = [&, claimed = false](const std::shared_ptr<QueryBudget>& budget, OutputState&) mutable {
       if (driver.given < when || claimed || driver.built) return;
       claimed = true;
-      budget->state()->will_need += 3 << 19;
+      budget->state()->will_need += 2 << 20;
     };
     CHECK(driver.Run() >= driver.rows * kRowBytes);
   }
 }
 
-// Two joins get their last rows at the same moment. Each of them fits alone, and both together do not. So one goes to disk.
-void TwoDecideAtTheSameMoment(const std::filesystem::path& disk) {
-  constexpr uint64_t limit = 19 << 18;
-  Driver alone{.disk = disk, .limit = limit}, two{.disk = disk, .limit = limit, .joins = 2}, room{.disk = disk, .limit = 2 * limit, .joins = 2};
-  CHECK(!alone.Run() && !room.Run());
-  const auto written = two.Run(), rows = two.rows * kRowBytes;
+// Some joins get their last rows at the same moment. Each of them would fit without the claims of the others, and all together
+// do not. So one of them goes to disk, and that is enough.
+void SomeDecideAtTheSameMoment(const std::filesystem::path& disk) {
+  constexpr uint64_t limit = 25 << 18;
+  Driver two{.disk = disk, .limit = limit, .joins = 2}, three{.disk = disk, .limit = limit, .joins = 3}, room{.disk = disk, .limit = 35 << 18, .joins = 3};
+  CHECK(!two.Run() && !room.Run());
+  const auto written = three.Run(), rows = three.rows * kRowBytes;
   CHECK(written >= rows && written < 2 * rows);
 }
 
@@ -301,7 +302,7 @@ int main() {
     RUN(DecidesByWhatIsFree(disk));
     RUN(WhatIsReleasedDoesNotCount(disk));
     RUN(WhatOthersNeedIsNotFree(disk));
-    RUN(TwoDecideAtTheSameMoment(disk));
+    RUN(SomeDecideAtTheSameMoment(disk));
     RUN(TheIndexTakesWhatWasSaid(disk));
     RUN(MoreMemoryNeverFails(disk));
   } catch (const std::exception& error) {

@@ -2941,8 +2941,7 @@ class GraceJoin {
     const auto used = std::min(state.Used(), state.limit), below = std::min(held, used);
     // Until then the rows must still be able to go to disk.
     if (used - below >= state.limit / 2 || (below && state.limit - used < state.limit / 8)) return 0;
-    const auto free = state.limit - (used - below), others = state.will_need.load() - claimed_.load();
-    return free - std::min(free, others);
+    return state.limit - (used - below);
   }
 
   // While rows come in, they can go to disk at any time. So wait unless the index cannot fit any more. The stages below hold
@@ -2953,12 +2952,15 @@ class GraceJoin {
   }
 
   // With all rows, whether to keep them and make the index. That is for good: once the probe has begun, nothing of it can go to
-  // disk. So leave half of what is free for the others, and for the output.
+  // disk. So leave half of what is free for the others. If some of these have claimed theirs already, all of it has to fit, and
+  // an eighth of the limit beside it.
   bool Fits(const BuildStore& store) {
     const auto fits = [&](const KeyRange* range) {
       const auto index = store.IndexBytes(build_rows_, all_contexts_, null_keys_, range) + key_bytes_;
       Claim(index);
-      return index + probe_bytes_ < FreeForIndex() / 2;
+      const auto& state = *budget_->state();
+      const auto free = FreeForIndex(), others = state.will_need.load() - claimed_.load();
+      return index + probe_bytes_ < free / 2 && (!others || index + probe_bytes_ + others + state.limit / 8 < free);
     };
     if (fits(nullptr)) return true;
     if (!store.SingleInteger() || null_keys_) return false;
