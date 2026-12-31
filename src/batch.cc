@@ -661,6 +661,7 @@ std::optional<Type> TypeForBoth(const Type& a, const Type& b) {
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return Type::LargeUtf8();
   if (a.is_binary() && b.is_binary()) return Type::LargeBinary();
+  if ((a.is_duration() && b == Type::Int64) || (a == Type::Int64 && b.is_duration())) return Type::Int64;
   const auto both = [](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
     auto type = TypeForBoth(x.type, y.type);
     if (!type) return {};

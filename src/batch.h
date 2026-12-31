@@ -143,7 +143,8 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
 // be null, metadata, and the name for the elements of a list say nothing about that.
 bool SameColumns(const Schema& to, const Schema& from);
 // Programs note other Arrow types for the same column: whether offsets have 64 bits, how the items of a list are called,
-// whether the keys of a map are sorted, or that a field inside is never null. This is the type for the values of both, and
+// whether the keys of a map are sorted, that a field inside is never null, or that the numbers of a BIGINT are lengths of
+// time. If only one says that, they are numbers. This is the type for the values of both, and
 // nothing if the types differ in anything else. It does not depend on their order.
 std::optional<Type> TypeForBoth(const Type& a, const Type& b);
 // The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
