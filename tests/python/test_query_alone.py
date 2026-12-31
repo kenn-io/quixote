@@ -20,7 +20,7 @@ def test_the_usual_limit_can_rise_and_a_set_one_cannot(tmp_path):
         with qe.Session(runtime) as usual, qe.Session(runtime, query_memory_limit=40 * MIB) as exact:
             assert usual.query_memory_limit == exact.query_memory_limit == 40 * MIB
             limit, written = ran(usual, tmp_path)
-            assert 40 * MIB < limit <= 120 * MIB and written == 0
+            assert 40 * MIB < limit <= 80 * MIB and written == 0
             for session, options in (exact, {}), (usual, {"memory_limit": 40 * MIB}):
                 limit, written = ran(session, tmp_path, **options)
                 assert limit == 40 * MIB and written > 0

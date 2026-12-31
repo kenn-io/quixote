@@ -439,12 +439,17 @@ bool BudgetState::TakeStep(uint64_t seen) noexcept {
   constexpr uint64_t kProcesses = 4;
   const auto available = AvailableMemory();
   if (!available) return false;
-  const auto working = ledger->Working(), kept = ledger->pages ? ledger->pages->kept() : 0;
-  std::lock_guard lock(ledger->mutex);
+  const auto working = ledger->Working();
+  std::unique_lock lock(ledger->mutex);
   if (limit.load(std::memory_order_relaxed) > seen) return true;
   const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
   if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + all / 4 > all) return false;
-  if (*available + kept < reserved - std::min(reserved, working) + kProcesses * step) return false;
+  if (const auto kept = ledger->pages ? ledger->pages->kept() : 0; *available + kept < reserved - std::min(reserved, working) + kProcesses * step) {
+    // Then other processes need what is only kept for later queries.
+    lock.unlock();
+    if (kept) ledger->pages->MakeRoom(UINT64_MAX);
+    return false;
+  }
   Exact exact(*this);
   if (reservation.load(std::memory_order_relaxed) < seen) return false;  // It has shown that it needs less than its limit.
   grant_changes_.fetch_add(1, std::memory_order_seq_cst);
