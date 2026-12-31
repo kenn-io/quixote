@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from types import SimpleNamespace
 
 POOL = ["price", "size", "fee", "near", "top", "note", "low", "bid", "q", "id", "total"]
 KINDS = {  # Everything that has a name, and what else can have the same one.
@@ -321,8 +322,7 @@ class Maker:
     """Makes values. What they can read changes from place to place."""
     def __init__(self, random):
         self.random = random
-        self.things, self.values, self.functions = [], [], []
-        self.things_with_names = []
+        self.functions, self.things_with_names = [], []
 
     def new(self, kind, **more):
         thing = Thing(kind, **more)
@@ -379,7 +379,7 @@ def a_program(random):
     apart(look.things)
     shared = []  # Definitions that each of the inputs has, with a body of its own.
     for _ in range(pick([0, 1, 2])):
-        shared.append(new(pick(["definition", "definition", "measure"]), simple=True))
+        shared.append(new(pick(["definition", "definition", "measure"])))
     if chance() < 0.5:
         shared.append(new("row", simple=False))
     inputs = [new("input", timed=True, things=[sym, time, *columns, *([new("column")] if chance() < 0.6 else []), *shared]) for _ in range(pick([1, 2]))]
@@ -396,15 +396,12 @@ def a_program(random):
         there = [thing for thing in (*columns, *shared) if thing.kind in kinds]
         return [lambda: Of(pick(there), chance() < whole)] if there else []
 
-    def count(reads, tables, now):
+    def count(reads, tables, now, its_columns=None):
         """`count(quotes as q through ts where q.bid > price)`: what stands in the condition can be about both rows."""
         def made():
-            table = pick(tables)
-            alias = new("alias")
-            theirs, their_columns = (look, look_columns) if table is not only else (only, [only.n])
-            row = [lambda: ColumnOf(alias, pick(their_columns if table is look or table.kind == "table parameter" else columns))]
+            table, alias = pick(tables), new("alias")
+            row = [lambda: ColumnOf(alias, pick(its_columns or look_columns))]
             condition = Joined("({} " + pick(["<", ">", ">="]) + " {})", row[0](), make.expression([*simple(reads), *row], 1))
-            condition.alias_of = theirs
             aliases.append(alias)
             return Rows(table, None, now, pick(["through", "before"]), alias, condition)
         return [made]
@@ -460,7 +457,7 @@ def a_program(random):
         before = [line for line in lines if line.kind in ("line", "let")]
         rows = [line for line in lines if line.kind == "found"]
         kind = pick(["line", "line", "line", "let", "found" if timed and not grouped else "line"])
-        line = new(kind, simple=True)
+        line = new(kind)
         own = [lambda before=before: Own(pick(before))] if before else []
         if kind == "found":
             line.rows = Rows(pick(others), series, now, pick(["through", "before"]))
@@ -485,14 +482,14 @@ def a_program(random):
     used = written_with(lines, keys)
     for value in values:
         if value not in used:
-            line = new("line", simple=True)
+            line = new("line")
             line.value = Aggregate("max", Members(Joined("({} + {})", Of(columns[0]), Value(value))), None) if grouped else Value(value)
             lines.append(line)
     if width and width not in used:
-        lines.append(line := new("line", simple=True))
+        lines.append(line := new("line"))
         line.value = Joined("max(last up to {} rows of {})", Value(width), Of(columns[0]))
     if second and second not in used:
-        lines.append(line := new("line", simple=True))
+        lines.append(line := new("line"))
         if second_is is only:
             line.value = Joined("({} + 1)", ColumnOf(second, only.n), simple=False)
         else:
@@ -503,7 +500,7 @@ def a_program(random):
     keeps_all = not grouped and chance() < 0.4
     where = make.condition(simple(from_source)) if chance() < 0.25 else None
     if not any(line.kind == "line" for line in lines):
-        lines.append(line := new("line", simple=True))
+        lines.append(line := new("line"))
         line.value = Joined("count()") if grouped else Text("7")
 
     # What the uses give. A default is about the given table, too.
@@ -560,7 +557,8 @@ def a_program(random):
         ways += [lambda before=before: Of(pick(before), chance() < 0.2)] if before else []
         if not grouped and timed:
             ways += count([lambda: Of(pick(made_columns)), *value_of(visible)], [look], now)
-        thing = new("own", simple=True)
+            ways += count([lambda: Of(pick(made_columns)), *value_of(visible)], [pattern], now, made_columns)  # The table looks into itself.
+        thing = new("own")
         thing.body = Joined("({} + {})", Of(pick(made_columns)), make.expression(ways))
         thing.simple = thing.body.simple
         own_ones.append(thing)
@@ -569,12 +567,12 @@ def a_program(random):
     result = new("made", things=[])
     ends = []
     for _ in range(pick([1, 2, 3])):
-        line = new(pick(["line", "line", "let"]), simple=True)
+        line = new(pick(["line", "line", "let"]))
         there = [*made_columns, *own_ones, *own_ones, *handed_on]
         line.value = Joined("({} + {})", Of(pick(there), chance() < 0.3) if there else Text("1"), pick([Text("1"), *(Value(value) for value in [*visible, *below])]))
         ends.append(line)
     if not any(line.kind == "line" for line in ends):
-        ends.append(line := new("line", simple=True))
+        ends.append(line := new("line"))
         line.value = Text("5")
 
     # --- What the language keeps apart.
@@ -678,8 +676,8 @@ def marked_lines(lines, use):
 
 
 def first_text(random, made):
-    m = type("Made", (), made)
-    refuses, chance = m.refuses, random.random
+    m = SimpleNamespace(**made)
+    refuses = m.refuses
     text = [f"let {value.name} = {3 + at}" for at, value in enumerate(m.early)]
     for function in m.functions:
         a, b = (parameter.name for parameter in function.parameters)
@@ -689,7 +687,7 @@ def first_text(random, made):
     for table in m.inputs:
         text += input_text(table, m.sym, m.time if table.timed else None)
         for at, thing in enumerate(m.shared):
-            its = type("Its", (), {"things": [thing for thing in table.things if thing not in m.shared[at:]]})
+            its = SimpleNamespace(things=[thing for thing in table.things if thing not in m.shared[at:]])
             # The program above an input is all that has come before it.
             reader = Reader(random, [its], above=[*m.early, m.look, *m.inputs[:m.inputs.index(table)]], call=table.name)
             body = m.bodies[table][thing].write(reader)
@@ -705,7 +703,8 @@ def first_text(random, made):
         return Reader(random, [use.of for use in m.uses], own, m.above, m.parameters, given=True, members=members, call=call, refuses=refuses)
     header = [parameter.name for parameter in m.parameters if parameter not in m.default]
     condition = f" where {m.where.write(in_pattern([]))}" if m.where else ""
-    header += [f"{parameter.name} = {value.write(Reader(random, [use.of for use in m.uses], above=m.above, parameters=m.parameters, given=True, call=m.given.name, refuses=refuses))}" for parameter, value in m.default.items()]
+    # A default means something only for the tables that take it.
+    header += [f"{parameter.name} = {value.write(Reader(random, [use.of for use in m.uses if parameter not in use.arguments], above=m.above, parameters=m.parameters, given=True, call=m.given.name, refuses=refuses))}" for parameter, value in m.default.items()]
     kind = f"each row of {m.given.name}"
     if m.grouped:
         kind = f"each group of {m.given.name} by " + ", ".join(f"{key.name} = {key.value.write(in_pattern([]))}" for key in m.keys)
@@ -734,7 +733,7 @@ def first_text(random, made):
         text.append(f"table {use.name} = {m.pattern.name}({', '.join([one for _, one in given[:by_place]] + [f'{parameter.name}: {one}' for parameter, one in tail])})")
     last = m.uses[-1]
     text += ["", f"table {m.result.name}: each row of {last.name}"]
-    of_last = type("Last", (), {"things": [*m.of_made, *m.handed_on, *m.own_ones]})
+    of_last = SimpleNamespace(things=[*m.of_made, *m.handed_on, *m.own_ones])
     for at, line in enumerate(m.ends):
         reader = Reader(random, [of_last], m.ends[:at], [*m.above, *m.below, *m.uses], call=last.name)
         text.append(f"  {line_text(line, reader)}")
@@ -745,7 +744,7 @@ class DefinitionReader(Reader):
     """A definition of the pattern is about the table that is made, which whoever reads it calls like the pattern."""
     def __init__(self, random, m, at, refuses):
         # `keep all` hands on the definitions, too. Without it a table of rows has the series and the time.
-        tables = [use.of if m.keeps_all else type("Roles", (), {"things": [] if m.grouped else [thing for thing in (m.sym, m.time) if thing in use.of.things]}) for use in m.uses]
+        tables = [use.of if m.keeps_all else SimpleNamespace(things=[] if m.grouped else [thing for thing in (m.sym, m.time) if thing in use.of.things]) for use in m.uses]
         super().__init__(random, tables, above=m.above, parameters=m.parameters, given=True, call=m.pattern.name, refuses=refuses)
         self.its_own = [*(line for line in m.lines if line.kind == "line"), *m.keys, *m.own_ones[:at]]
 
@@ -770,7 +769,7 @@ def line_text(line, to, mark=False):
 
 
 def second_text(made):
-    m = type("Made", (), made)
+    m = SimpleNamespace(**made)
     text = [f"let {value.only} = {3 + at}" for at, value in enumerate(m.early)]
     spelled = [f"let {value.only} = {30 + at}" for at, value in enumerate(m.later_values)] + [f"let {value.only} = {300 + at}" for at, value in enumerate(m.below)]
     text += [*spelled, ""]
@@ -798,7 +797,7 @@ def second_text(made):
         text.append("")
     last = m.uses[-1]
     bodies = m.bodies[last.of]
-    stands_for = {m.second: m.second_is.only} if m.second else {}
+    stands_for = {m.pattern: last.only, **({m.second: m.second_is.only} if m.second else {})}
     text.append(f"table {m.result.only}: each row of {last.only}")
     text += [f"  {line_text(line, Unfolded(stands_for, bodies))}" for line in m.ends]
     return "\n".join(text)
