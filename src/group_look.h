@@ -37,7 +37,7 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
 bool HasMemoryFor(const GroupLook& look, uint64_t limit);
 // Its plan. The result has a row for each different group among these few rows, see Guess().
 std::shared_ptr<const QueryData> LookQuery(const GroupLook& look);
-// The plan that only counts them. CountedRows() says from its result how many rows the grouping reads.
+// The plan that only counts them, in each second place. CountedRows() says from its result how many rows the grouping reads.
 std::shared_ptr<const QueryData> CountQuery(const GroupLook& look);
 double CountedRows(const GroupLook& look, const Table& result);
 struct GroupGuess {

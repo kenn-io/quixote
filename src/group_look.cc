@@ -52,11 +52,11 @@ void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& 
   for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
-// The rows of each piece, or of each second one, from the first or the second one on.
-std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<bool>& wanted, size_t first = 0, size_t step = 1) {
+// The rows of each second piece, from the first or the second one on.
+std::shared_ptr<Input> RowsOfHalf(const GroupLook& look, const std::vector<bool>& wanted, size_t half) {
   const auto& input = *look.rows->input;
   std::vector<uint64_t> begins;
-  for (size_t i = first; i < look.begins.size(); i += step) begins.push_back(look.begins[i]);
+  for (size_t i = half; i < look.begins.size(); i += 2) begins.push_back(look.begins[i]);
   if (!IsInMemory(input)) {
     auto positions = std::make_shared<std::pmr::vector<uint64_t>>();
     uint64_t next = 0;
@@ -173,7 +173,7 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
   const auto half = [&](size_t half) {
     auto all = columns;
     all.push_back(Lit(static_cast<int64_t>(half)).Alias("half"));
-    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfPieces(look, wanted, half, 2), after)).Select(std::move(all));
+    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfHalf(look, wanted, half), after)).Select(std::move(all));
   };
   return QueryAccess::Share(half(0).UnionAll(half(1)).GroupBy(std::move(keys), {CountRows().Alias("rows"), Col("half").Min().Alias("first"), Col("half").Max().Alias("last")}));
 }
@@ -181,19 +181,19 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
 std::shared_ptr<const QueryData> CountQuery(const GroupLook& look) {
   const auto& [binding, input, plan] = std::tie(look.rows->binding, look.rows->input, look.rows->plan);
   const std::vector count{CountRows().Alias("rows")};
-  auto rows = RowsOfPieces(look, ColumnsFor(*input, BindSelect(*plan, count)));
+  auto rows = RowsOfHalf(look, ColumnsFor(*input, BindSelect(*plan, count)), 0);
   return QueryAccess::Share(QueryAccess::Of(std::make_shared<QueryData>(binding, std::move(rows), AfterReading(*plan, input->schema))).Select(count));
 }
 
 namespace {
-// How many rows of the table stand behind one that the look has read.
+// How many rows of the table stand behind one that the look reads.
 double RowsForEach(const GroupLook& look) {
   return std::max(1.0, static_cast<double>(RowsOf(*look.rows->input)) / static_cast<double>(look.begins.size() * look.piece_rows));
 }
 }  // namespace
 
 double CountedRows(const GroupLook& look, const Table& result) {
-  return static_cast<double>(Int64At(Columns(result.batches().front()).front(), 0)) * RowsForEach(look);
+  return static_cast<double>(Int64At(Columns(result.batches().front()).front(), 0)) * 2.0 * RowsForEach(look);
 }
 
 GroupGuess Guess(const GroupLook& look, const Table& result) {
