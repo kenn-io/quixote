@@ -89,7 +89,7 @@ void OnlyKnownWorkIsEstimated() {
   // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
   CHECK(*part < *groups / 5 && *first < *all / 5);
   // Many first rows are sorted like all of them, and so are some after a long way. Rows from every page need every page.
-  for (const std::string rows : {"50000", "10 OFFSET 50000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 2);
+  for (const std::string rows : {"50000", "10 OFFSET 5000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 2);
   CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT 10000") > 1.5 * *first);
   for (const std::string sql : {"SELECT sum(id), count(*) FROM t WHERE k > 5", "SELECT * FROM t ORDER BY id LIMIT 10", "SELECT id FROM t WHERE s LIKE '%9%'"}) CHECK(!work(sql)->merges);
   for (const std::string sql : {"SELECT k, count(*) FROM t GROUP BY k", "SELECT DISTINCT k FROM t", "SELECT count(DISTINCT id) FROM t", "SELECT * FROM t ORDER BY id",
