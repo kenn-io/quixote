@@ -44,12 +44,12 @@ class SpillFile {
   uint64_t rows() const { return rows_; }
   void Append(std::span<const std::byte> bytes);
   void Read(uint64_t offset, std::span<std::byte> bytes) const;
+  // Drops what was appended after the file had this size.
+  void Truncate(uint64_t size, uint64_t rows);
  private:
   friend class SpillWriter;
   SpillFile(std::shared_ptr<MemoryLedger> ledger, SpillHandle file);
   void Discard() noexcept;
-  // Drops what was appended after the file had this size.
-  void Truncate(uint64_t size, uint64_t rows);
   std::shared_ptr<MemoryLedger> ledger_;
   SpillHandle fd_;
   struct ProfileSlot* profile_;

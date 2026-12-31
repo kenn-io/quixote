@@ -1,0 +1,10 @@
+input trades
+  series sym : text
+  time   ts : instant
+
+input quotes
+  series sym : text
+  time   ts : instant
+
+table result: each row of trades where sym == "MSFT"
+  has_quote = exists(quotes of sym through ts)

@@ -1,0 +1,5 @@
+sym   head  tail
+text  text  text
+AAPL  tech  pple
+KO    drin  Cola
+MSFT  tech  soft

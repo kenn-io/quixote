@@ -1,0 +1,9 @@
+input readings
+  series place : text
+  time   ts : instant
+  celsius : float
+
+table result: each row of readings where place == "roof"
+  keep celsius
+  mag = abs(celsius)
+  dir = sign(celsius)

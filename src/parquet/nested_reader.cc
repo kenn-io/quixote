@@ -320,7 +320,7 @@ struct NestedReader::Assembly {
       }
       values = &values->children[child];
     }
-    reader.emplace(budget, decoder, values->type, path.definition != 0, range.values,
+    reader.emplace(budget, decoder, values->type, path.definition, range.values,
                    range.codec, leaves[leaf].encoding);
     reader->SetPageLevels(*levels);
     reader->SetSource(column, file);

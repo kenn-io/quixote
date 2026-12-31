@@ -85,7 +85,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -237,9 +237,11 @@ if(QUIXOTE_BUILD_PARQUET)
     src/vendor/thrift/transport/TTransportException.cpp
     src/vendor/thrift/transport/TBufferTransports.cpp)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_sources(quixote_parquet PRIVATE src/parquet/rle_avx2.cc src/parquet/delta_avx2.cc src/parquet/write_avx2.cc)
+    target_sources(quixote_parquet PRIVATE src/parquet/rle_avx2.cc src/parquet/delta_avx2.cc src/parquet/write_avx2.cc src/parquet/gzip_crc_pclmul.cc)
     set_source_files_properties(src/parquet/rle_avx2.cc src/parquet/delta_avx2.cc src/parquet/write_avx2.cc
       PROPERTIES COMPILE_OPTIONS "-mavx2")
+    set_source_files_properties(src/parquet/gzip_crc_pclmul.cc PROPERTIES COMPILE_OPTIONS "-mpclmul;-msse4.1")
+    set_source_files_properties(src/parquet/gzip_codec.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_CRC_PCLMUL=1)
     set_source_files_properties(src/parquet/delta.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_DELTA_AVX2=1)
     set_source_files_properties(src/parquet/rle.cc src/parquet/column.cc PROPERTIES
       COMPILE_DEFINITIONS QUIXOTE_HAS_RLE_AVX2=1)
@@ -337,6 +339,11 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME brotli_codec COMMAND brotli_codec_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(brotli_codec PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(gzip_random_test tests/native/gzip_random_test.cc)
+    target_include_directories(gzip_random_test PRIVATE src tests/support)
+    target_link_libraries(gzip_random_test PRIVATE Quixote::parquet)
+    add_test(NAME gzip_random COMMAND gzip_random_test)
+    set_tests_properties(gzip_random PROPERTIES LABELS parquet TIMEOUT 120)
     add_executable(parquet_footer_test tests/native/parquet_footer_test.cc)
     target_include_directories(parquet_footer_test PRIVATE src tests/support)
     target_link_libraries(parquet_footer_test PRIVATE Quixote::parquet)
@@ -656,8 +663,10 @@ if(QUIXOTE_BUILD_ADBC)
     add_executable(stack_depth_test tests/native/stack_depth_test.cc tests/support/failing_new.cc)
     target_include_directories(stack_depth_test PRIVATE src tests/support)
     target_link_libraries(stack_depth_test PRIVATE Quixote::adbc)
-    add_test(NAME stack_depth COMMAND stack_depth_test)
-    set_tests_properties(stack_depth PROPERTIES LABELS adbc TIMEOUT 120 PROCESSORS 4)
+    foreach(part session sancho adbc)
+      add_test(NAME stack_depth_${part} COMMAND stack_depth_test ${part})
+      set_tests_properties(stack_depth_${part} PROPERTIES LABELS adbc TIMEOUT 120 PROCESSORS 2)
+    endforeach()
     add_executable(adbc_dlopen_test tests/native/adbc_dlopen_test.c)
     set_target_properties(adbc_dlopen_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(adbc_dlopen_test PRIVATE third_party/adbc/include tests/support)

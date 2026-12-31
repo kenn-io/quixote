@@ -252,8 +252,16 @@ class SortRanks {
 struct ExternalSort {
   static constexpr size_t max_fan_in = 16;
   static constexpr size_t max_frame_rows = 32768;
+  // So many runs of a level share a file, because a process may have only a few hundred of them open. A merge takes that many
+  // runs of a level at once, and then the disk gets the space back.
+  static constexpr size_t runs_per_file = max_fan_in;
+  struct Shared {
+    std::shared_ptr<SpillFile> file;
+    size_t runs = 0;
+  };
   struct Run {
-    SpillFile file;
+    std::shared_ptr<SpillFile> file;
+    uint64_t begin, end;  // Where it is in the file.
     unsigned level;
     SpillReader reader;
     uint64_t row = 0;
@@ -267,7 +275,11 @@ struct ExternalSort {
   const RowSizes sizes;
   const KeyBytes keys;
   std::pmr::vector<Run> runs;
-  std::optional<SpillFile> destination;
+  std::shared_ptr<SpillFile> destination;
+  uint64_t begin = 0, rows_before = 0;  // What the file had before the run that is written now.
+  std::vector<Shared> shared;  // The file of each level that takes the next run.
+  // The level of the run that is written now: one more than those that are merged, or a new run.
+  unsigned level() const { return merge_count ? runs[runs.size() - merge_count].level + 1 : 0; }
   std::optional<RunIndex> index;  // Of the blocks in there.
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
@@ -754,7 +766,8 @@ class SortState {
   const Schema& SpillSchema() const { return external_->spill_schema; }
 
   void AdoptSpilledRun(SpillFile file, uint64_t largest_frame) {
-    external_->runs.push_back({std::move(file), 0, {}});
+    const auto size = file.size();
+    external_->runs.push_back({std::make_shared<SpillFile>(std::move(file)), 0, size, 0, SpillReader()});
     external_->largest_frame = std::max(external_->largest_frame, largest_frame);
   }
 
@@ -2344,9 +2357,15 @@ class SortState {
 
   InvokeResult WriteFrame(QueryState& query, Batch batch) {
     query.StartIO(0, [this, batch = std::move(batch)] {
-      if (!external_->destination) {
-        external_->destination.emplace(resource_->ledger());
-        if (contexts_ > 1) external_->index.emplace(resource_.get());
+      if (auto& ext = *external_; !ext.destination) {
+        if (ext.shared.size() <= ext.level()) ext.shared.resize(ext.level() + 1);
+        auto& shared = ext.shared[ext.level()];
+        if (!shared.file || shared.runs == ExternalSort::runs_per_file) shared = {std::make_shared<SpillFile>(resource_->ledger())};
+        ++shared.runs;
+        ext.destination = shared.file;
+        ext.begin = ext.destination->size();
+        ext.rows_before = ext.destination->rows();
+        if (HasRoomForParts()) external_->index.emplace(resource_.get());
       }
       auto& file = *external_->destination;
       const auto start = file.size();
@@ -2436,10 +2455,12 @@ class SortState {
   // What has been written becomes a run.
   void AddRun(unsigned level) {
     auto& ext = *external_;
-    ext.runs.push_back({std::move(*ext.destination), level, {}});
+    ext.runs.push_back({ext.destination, ext.begin, ext.destination->size(), level, SpillReader(ext.begin)});
     ext.runs.back().index = std::move(ext.index);
     ext.destination.reset();
     ext.index.reset();
+    // All runs of lower levels are merged now. The next ones get new files, so that the space of the old ones is free.
+    for (unsigned lower = 0; lower < std::min<size_t>(level, ext.shared.size()); ++lower) ext.shared[lower] = {};
   }
 
   // How much memory the merges of this sort may take. All sorts of the query share half of the limit for that. Several contexts
@@ -2450,10 +2471,14 @@ class SortState {
     return state.limit / (several ? 4 : 2) / std::max<uint64_t>(1, state.sorts_on_disk.load());
   }
 
+  // With less memory, in which even a block has to be shorter than usual, every kilobyte counts: for the lists of blocks as
+  // well as for a second context. There one context does it with as little as it can.
+  bool HasRoomForParts() const { return contexts_ > 1 && budget_->state()->limit / 32 >= piece_bytes_; }
+
   // How many runs one merge can take if several contexts do it, or none if they cannot. It takes memory for two of them.
   size_t RunsForParts() const {
     const auto& ext = *external_;
-    if (contexts_ < 2 || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
+    if (!HasRoomForParts() || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
     return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(ext.spill_schema, MergeBytes(true), ext.largest_frame, FrameBudget()));
   }
 
@@ -2462,7 +2487,7 @@ class SortState {
     auto& ext = *external_;
     const auto fits = GetsMemory([&] {
       std::vector<MergeParts::Run> runs;
-      for (const auto& run : ext.runs) runs.push_back({&run.file, &*run.index});
+      for (const auto& run : ext.runs) runs.push_back({run.file.get(), &*run.index, run.end - run.begin});
       const auto& state = *budget_->state();
       // As much as all sorts of the query may take for their merges, but of what is free, and without the reserve. The others
       // hear of it before this one looks.
@@ -2507,6 +2532,7 @@ class SortState {
     if (state == MergeParts::State::Done) {
       external_->merge_count = 0;
       external_->runs.clear();
+      external_->shared.clear();
       claims_.OnDisk(false);
       sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
     } else {
@@ -2549,6 +2575,7 @@ class SortState {
   // stage has already got some of the rows.
   bool MergeFewer(size_t have) {
     auto& ext = *external_;
+    const auto level = ext.level();
     const auto count = std::max<size_t>(have / 2, 2);
     if ((ext.emitted && ext.final_merge) || have < 2 || count >= ext.merge_count) return false;
     const auto others = ext.runs.size() - count;
@@ -2557,13 +2584,18 @@ class SortState {
       run.row = 0;
       if (i >= others && !ext.emitted) continue;  // This is still its first head.
       run.head.reset();
-      run.reader = {};
+      run.reader = SpillReader(run.begin);
       run.eof = false;
     }
     ext.merge_count = count;
     ext.final_merge = false;
     ext.fan_in = count;
     ext.emitted = 0;
+    if (ext.destination) {  // The other runs in the file stay.
+      ext.destination->Truncate(ext.begin, ext.rows_before);
+      --ext.shared[level].runs;
+      ext.index.reset();
+    }
     ext.destination.reset();
     return true;
   }
@@ -2590,7 +2622,7 @@ class SortState {
         if (!run.head && !run.eof) {
           query.StartIO(0, [this, &run, have = ext.emitted ? runs.size() : runs.size() - 1 - i] {
             try {
-              run.head = run.reader.Next(run.file, external_->spill_schema, budget_);
+              if (run.reader.offset() < run.end) run.head = run.reader.Next(*run.file, external_->spill_schema, budget_);
             } catch (const EngineError& error) {
               if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
               return;
@@ -2642,6 +2674,7 @@ class SortState {
     while (ext.runs.size() > first) ext.runs.pop_back();
     ext.merge_count = ext.emitted = 0;
     if (ext.final_merge) {
+      ext.shared.clear();
       claims_.OnDisk(false);
       sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
     } else {

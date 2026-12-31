@@ -122,7 +122,7 @@ void MergeRows(std::span<MergeHead> heads, const KeyWords& words, uint64_t most,
 class MergeParts {
  public:
   static constexpr std::size_t most_runs = 64;  // Each is an open file.
-  struct Run { const SpillFile* file; const RunIndex* index; };  // The oldest first.
+  struct Run { const SpillFile* file; const RunIndex* index; uint64_t bytes; };  // The oldest first.
   enum class Given : uint8_t { Yes, Full, Failed };
   struct Sort {
     std::shared_ptr<QueryBudget> budget;
@@ -221,6 +221,8 @@ class MergeParts {
   void GiveLocked(bool& wake, bool& full, bool& failed);
   void ShrinkLocked();
   void FreeLocked(Part& part);
+  // Lets go of everything, once no context holds anything. The object itself can live on, because contexts still ask for its state.
+  void EndLocked(State state);
   void HoldLocked(Worker& worker, bool holds);
   void TellNeedsLocked() const;
 

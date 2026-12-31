@@ -256,4 +256,43 @@ void RleDecoder::Decode(std::span<T> out) {
 }
 void RleDecoder::Read(std::span<uint32_t> out) { Decode(out); }
 void RleDecoder::Read(std::span<int16_t> out) { Decode(out); }
+
+unsigned DefinitionLevels::BitsOf(int16_t highest) { return std::bit_width(static_cast<unsigned>(highest)); }
+
+void DefinitionLevels::Reset(std::span<const uint8_t> data, int16_t highest) {
+  levels_.Reset(data, BitsOf(highest));
+  packed_ = {};
+  highest_ = highest;
+}
+
+void DefinitionLevels::ResetPacked(std::span<const uint8_t> data, int16_t highest) {
+  packed_ = data;
+  bit_ = 0;
+  highest_ = highest;
+}
+
+uint32_t DefinitionLevels::Read(std::span<int16_t> out) {
+  if (packed_.data()) {
+    const auto bits = BitsOf(static_cast<int16_t>(highest_));
+    if (out.size() > (packed_.size() * 8 - bit_) / bits) Invalid("truncated Parquet packed levels");
+    for (auto& level : out) {
+      level = 0;
+      for (unsigned i = 0; i < bits; ++i, ++bit_) level = static_cast<int16_t>(level * 2 + ((packed_[bit_ / 8] >> (7 - bit_ % 8)) & 1));
+    }
+  } else levels_.Read(out);
+  uint32_t values = 0;
+  if (highest_ == 1) {
+    for (const auto level : out) values += level;
+    return values;
+  }
+  const auto highest = static_cast<int16_t>(highest_);
+  bool above = false;
+  for (auto& level : out) {
+    above |= level > highest;
+    level = level == highest;
+    values += level;
+  }
+  if (above) Invalid("Parquet level exceeds its schema");
+  return values;
+}
 }  // namespace quixote::detail::parquet_scan

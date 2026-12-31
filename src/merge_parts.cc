@@ -113,7 +113,7 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   uint64_t blocks = 0, all_bytes = 0;
   for (const auto& run : runs) {
     if (!run.index->size()) return false;
-    blocks += run.index->size(), all_bytes += run.file->size();
+    blocks += run.index->size(), all_bytes += run.bytes;
   }
   // A context has a block of each run and makes one piece. While it does that, its part waits in memory, and so does the piece
   // that goes out. The larger a part, the fewer blocks are read twice: at the border, that is one of each run.
@@ -283,6 +283,16 @@ void MergeParts::FreeLocked(Part& part) {
   part.phase = Part::Phase::Free;
 }
 
+void MergeParts::EndLocked(State state) {
+  const auto free = [&]<class T>(std::pmr::vector<T>& list) { std::pmr::vector<T>(list.get_allocator()).swap(list); };
+  // The list of contexts stays, since others can be about to look at theirs. Without the lock they touch these lists only while
+  // they hold memory, and now none does.
+  for (auto& worker : workers_)
+    free(worker.cursors), free(worker.blocks), free(worker.heads), free(worker.runs), free(worker.batches), free(worker.rows);
+  free(window_), free(borders_), free(runs_);
+  state_.store(state, std::memory_order_release);
+}
+
 void MergeParts::ShrinkLocked() {
   ahead_ = std::max<std::size_t>(1, ahead_ / 2);
   // Those that a context still works on it gives back itself.
@@ -350,7 +360,8 @@ InvokeResult MergeParts::Step(QueryState& query, std::size_t context) {
         error = worker.refused;
       } else {
         worker.part = kNone;
-        state_.store(State::NoMemory, std::memory_order_release);
+        worker.refused = nullptr;
+        EndLocked(State::NoMemory);
         wake = true;
       }
     }
@@ -380,14 +391,13 @@ InvokeResult MergeParts::Step(QueryState& query, std::size_t context) {
   if (!works) {
     // A context that waits for its turn keeps its blocks. Without a part, or at the end, it lets go of all.
     if (ended || (worker.part == kNone && worker.holds)) {
-      Drop(worker);
+      if (worker.holds) Drop(worker);
       worker.part = kNone;
       std::lock_guard lock(mutex_);
       const bool held = worker.holds;
       HoldLocked(worker, false);
       if (ended && !active_ && state() == State::Working) {
-        window_.clear();
-        state_.store(State::Done, std::memory_order_release);
+        EndLocked(State::Done);
         wake = true;
       } else {
         wake = held;

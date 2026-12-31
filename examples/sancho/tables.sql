@@ -27,3 +27,8 @@ CREATE TABLE readings AS SELECT * FROM (VALUES
 -- 100 shares on each day of January, and 200 on each day of February.
 CREATE TABLE daily AS SELECT 'AAPL' AS sym, d::DATE AS day, CASE WHEN month(d) = 1 THEN 100 ELSE 200 END::BIGINT AS shares
   FROM (SELECT unnest(generate_series(DATE '2026-01-01', DATE '2026-02-28', INTERVAL 1 DAY)) AS d);
+
+CREATE TABLE offers AS SELECT * FROM (VALUES
+  ('AAPL', TIMESTAMPTZ '2026-03-02 14:31:35+00', 'N', 180.25::DOUBLE),
+  ('AAPL', TIMESTAMPTZ '2026-03-02 14:33:00+00', 'Q', 180.50),
+  ('AAPL', TIMESTAMPTZ '2026-03-02 14:35:15+00', 'N', 180.75)) AS t(sym, ts, venue, bid);

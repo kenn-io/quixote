@@ -7,6 +7,15 @@ namespace quixote::detail {
 // Null when `frame` selects the rows of the default frame. `order` holds the
 // types of the order keys.
 std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<const Type> order);
+// Distances that are not rounded to the unit of the time, so that they can be compared and subtracted. `unit` of them are one unit of it.
+struct ExactBounds {
+  std::vector<std::optional<Int128>> distances;
+  Int128 unit = 1;
+  // The distance in units of the time, rounded up.
+  Int128 Up(Int128 distance) const;
+};
+// For bounds that BindFrame takes and that have a fixed length.
+ExactBounds ReadExactly(std::initializer_list<const FrameBound*> bounds, const Type& time);
 // The weights of an exponentially weighted mean. `order` holds the types of the order keys.
 std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order);
 // Whether a frame is all rows up to the current one, and the function an aggregate that can add

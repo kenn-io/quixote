@@ -1,0 +1,9 @@
+input readings
+  series place : text
+  time   ts : instant
+  celsius : float
+
+table result: each row of readings where place == "roof"
+  keep celsius
+  nat    = round(ln(celsius), 2)
+  base10 = round(log10(celsius), 2)

@@ -47,6 +47,39 @@ def test_end_points(session):
         assert first == {"trades": trades, "volume": volume}, closed
 
 
+def test_the_row_that_was_valid_at_the_start(session):
+    # The trades of A come at 5, 9, 10 and 15 minutes, and the one of B at 7.
+    def around_valid(valid, start=-2 * MINUTE):
+        volume, first = qe.col("size").sum().alias("volume"), qe.col("price").first_value().alias("first")
+        query = session.from_arrow(NEWS).window_join(session.from_arrow(TRADES), qe.count_rows().alias("trades"), volume, first, on="ts", by="sym",
+                                                     start=start, end=0, valid_at_start=valid)
+        return query.select("trades", "volume", "first").collect().to_arrow().to_pydict()
+
+    assert around_valid(False) == {"trades": [2, 0, 0], "volume": [51, None, None], "first": [2.0, None, None]}
+    assert around_valid(True) == {"trades": [3, 1, 0], "volume": [151, 7, None], "first": [1.0, 5.0, None]}
+    for age in (MINUTE, (1, "minute")):  # At the start, 8 minutes, the trade of B is one minute old and that of A three.
+        assert around_valid(age) == {"trades": [2, 1, 0], "volume": [51, 7, None], "first": [2.0, 5.0, None]}
+    assert around_valid(True, -5 * MINUTE)["trades"] == [3, 1, 0]  # A trade stands exactly at the start.
+    with pytest.raises(ValueError, match="a range without a start"):
+        around_valid(True, None)
+    with pytest.raises(ValueError, match="a length of time that is not negative"):
+        around_valid(-MINUTE)
+    with pytest.raises(TypeError):
+        around_valid(None)
+
+
+@pytest.mark.parametrize("unit, start, end, age, found", [
+    ("ms", -500, -500, None, 1), ("ms", -1500, -1499, None, 1), ("ms", -1499, -1500, None, None),  # In microseconds: none is a whole unit.
+    ("s", -19_500_000, 0, 2_500_000, 1), ("s", -19_500_000, 0, 2_499_999, None), ("ms", -13_500, 0, 20_500, 1), ("ms", -13_500, 0, 20_499, None)])
+def test_the_valid_row_with_bounds_finer_than_the_time(session, unit, start, end, age, found):
+    at = {"ms": 34 if age else 10, "s": 22}[unit]
+    left = session.from_arrow(pa.table({"ts": pa.array([at], pa.timestamp(unit))}))
+    right = session.from_arrow(pa.table({"ts": pa.array([0], pa.timestamp(unit)), "x": [1]}))
+    query = left.window_join(right, qe.col("x").sum().alias("x"), on="ts", start=timedelta(microseconds=start), end=timedelta(microseconds=end),
+                             closed="left" if age else "both", valid_at_start=True if age is None else timedelta(microseconds=age))
+    assert query.collect().to_arrow()["x"].to_pylist() == [found]
+
+
 def test_functions_of_two_columns(session):
     size, price, venue = qe.col("size"), qe.col("price"), qe.col("venue")
     query = session.from_arrow(NEWS).window_join(

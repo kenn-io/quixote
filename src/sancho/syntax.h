@@ -133,6 +133,8 @@ struct Node {
   NodePtr lower = {}, known = {};  // Of Rows and ByKey: the other bounds of a cut.
   bool from = false;               // Whether `lower` itself belongs to it.
   bool at = false;                 // `upper` is the only time that belongs to it.
+  bool valid = false;              // Of Rows: the row that was valid at `lower` belongs to it, too, and
+  NodePtr valid_for = {};          // how long a row is valid at most, or null.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.

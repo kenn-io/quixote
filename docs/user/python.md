@@ -245,6 +245,12 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+A quote or a level holds until the next one comes. `valid_at_start=True` also takes the one that was still valid when the range begins:
+
+```python
+--8<-- "examples/valid_at_start.py"
+```
+
 `fill_gaps` adds the rows that are missing between the times of a series:
 
 ```python

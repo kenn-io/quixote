@@ -1,0 +1,4 @@
+sym   shares  large_shares
+text  int     int
+AAPL  750     500
+MSFT  300     250
