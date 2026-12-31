@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "A person updates what no manager here reads. third_party/ and src/vendor/ hold edited or generated copies, whose hashes are in third_party/provenance.json. cmake/Vortex.cmake checks a commit and a header hash. The oneTBB of ci.yml is the oldest that the TBB executor accepts. Published times name the engine versions in benchmarks/. The guide in docs/development.md names a ccache and a mold that were qualified. To find the new hash of the LLVM for Windows, Renovate would download 4 GB."
+    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a checkout with the same hashes, and CI does not build it. The oneTBB of ci.yml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
   ],
   "addLabels": ["dependencies"],
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
@@ -11,10 +11,21 @@
   "constraints": {
     "ghActionsLock": "v0.3.0"
   },
+  "pep723": {
+    "managerFilePatterns": ["/^benchmarks/.+\\.py$/"]
+  },
+  "customDatasources": {
+    "llvm-windows": {
+      "description": "The LLVM releases that have an archive for Windows, with the hash that GitHub shows for it.",
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/llvm/llvm-project/releases?per_page=30",
+      "transformTemplates": ["{\"releases\": [$[prerelease = false].($file := assets[$match(name, /^clang\\+llvm-[0-9.]+-x86_64-pc-windows-msvc\\.tar\\.xz$/)]; $file.digest ? {\"version\": $substringAfter(tag_name, \"llvmorg-\"), \"releaseTimestamp\": published_at, \"digest\": $substringAfter($file.digest, \"sha256:\")})]}"]
+    }
+  },
   "packageRules": [
     {
-      "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint, the one kenn-io dependency, is in none of them."],
+      "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint and the benchmarks are in none of them."],
       "matchPackageNames": ["!go.kenn.io/**"],
+      "matchFileNames": ["!benchmarks/**"],
       "addLabels": ["run-wheels"]
     },
     {
@@ -56,33 +67,40 @@
       "overrideDatasource": "python-version"
     },
     {
-      "description": ["Every Python stays on its minor version. The wheels are built and tested for a fixed list of them."],
-      "matchDatasources": ["python-version"],
-      "versioning": "regex:^(?<compatibility>3\\.\\d+)\\.(?<patch>\\d+)$"
+      "description": ["The version is also in CMakeLists.txt and in the records of its license."],
+      "matchPackageNames": ["nanobind"],
+      "groupName": "nanobind",
+      "groupSlug": "nanobind"
+    },
+    {
+      "matchPackageNames": ["https://github.com/adbc-drivers/validation"],
+      "groupName": "ADBC validation suite",
+      "groupSlug": "adbc-validation"
+    },
+    {
+      "matchFileNames": ["benchmarks/**", "tests/tools/test_clickbench.py"],
+      "groupName": "Benchmark engines",
+      "groupSlug": "benchmark-engines"
+    },
+    {
+      "description": ["prepare_vortex.py writes files for the Vortex of cmake/Vortex.cmake, so it needs the same version."],
+      "matchPackageNames": ["vortex-data"],
+      "enabled": false
+    },
+    {
+      "description": ["The jobs that build the SDKs name their runners in the matrix of wheels.yml, which Renovate does not read. A newer Ubuntu there would need a newer glibc from everybody who uses the SDK."],
+      "matchDepTypes": ["github-runner"],
+      "groupName": "CI runners",
+      "groupSlug": "ci-runners"
+    },
+    {
+      "description": ["From 3.0 on, mold for ARM needs glibc 2.30. The image of the wheels has 2.28."],
+      "matchDepTypes": ["aarch64-linux.tar.gz"],
+      "allowedVersions": "<3"
     },
     {
       "description": ["The oldest supported Python changes only on purpose."],
       "matchDepTypes": ["requires-python"],
-      "enabled": false
-    },
-    {
-      "description": ["CMakeLists.txt asks for this exact version, and third_party/provenance.json has the hash of its license."],
-      "matchPackageNames": ["nanobind"],
-      "enabled": false
-    },
-    {
-      "description": ["tzdata 2026.6 holds the IANA rules 2026f, the same as src/time_zones.inc. Update the two together."],
-      "matchPackageNames": ["tzdata"],
-      "enabled": false
-    },
-    {
-      "description": ["The ADBC validation suite has no releases, and new tests in it can need new entries in validation/tests/quixote.py."],
-      "matchPackageNames": ["https://github.com/adbc-drivers/validation"],
-      "enabled": false
-    },
-    {
-      "description": ["The Linux SDK is built on Ubuntu 24.04, which sets the GCC and glibc that its users need."],
-      "matchDepTypes": ["github-runner"],
       "enabled": false
     },
     {
@@ -92,6 +110,7 @@
     },
     {
       "description": ["Release checks name the Ubuntu and AlmaLinux releases that they cover, so only their digests update."],
+      "matchDatasources": ["docker"],
       "matchPackageNames": ["almalinux", "ubuntu"],
       "matchUpdateTypes": ["major", "minor", "patch"],
       "enabled": false
@@ -119,11 +138,11 @@
       "datasourceTemplate": "github-release-attachments"
     },
     {
-      "description": ["The same two in the matrix of wheels.yml, without the mold for ARM: newer ones need a newer glibc than the image of the wheels has."],
+      "description": ["The same two in the matrix of wheels.yml."],
       "customType": "regex",
       "managerFilePatterns": ["/^\\.github/workflows/wheels\\.yml$/"],
       "matchStrings": [
-        "(?<depName>ccache|mold)-archive: (?<currentValue>v[\\d.]+)/\\w+-[\\d.]+-(?<depType>(?:darwin|linux|windows|x86_64)\\S+)\\n(?<indentation> +)\\w+-sha: (?<currentDigest>[a-f0-9]{64})"
+        "(?<depName>ccache|mold)-archive: (?<currentValue>v[\\d.]+)/\\w+-[\\d.]+-(?<depType>\\S+)\\n(?<indentation> +)\\w+-sha: (?<currentDigest>[a-f0-9]{64})"
       ],
       "autoReplaceStringTemplate": "{{{depName}}}-archive: {{{newValue}}}/{{{depName}}}-{{{replace '^v' '' newValue}}}-{{{depType}}}\n{{{indentation}}}{{{depName}}}-sha: {{{newDigest}}}",
       "packageNameTemplate": "{{#if (equals depName 'mold')}}rui314/mold{{else}}ccache/ccache{{/if}}",
@@ -137,19 +156,46 @@
       "datasourceTemplate": "pypi"
     },
     {
-      "description": ["The Python that uv installs, also for the tests of each wheel."],
+      "description": ["The Python that runs the tools."],
       "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^vercel\\.json$/"],
-      "matchStrings": ["\\b(?<currentValue>3\\.1\\d\\.\\d+)\\b"],
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^vercel\\.json$/", "/^docs/development\\.md$/"],
+      "matchStrings": ["(?:--no-bin |--python |cpython-)(?<currentValue>3\\.\\d+\\.\\d+)(?:[^ .\\d]| [^\\d])"],
       "depNameTemplate": "python",
       "datasourceTemplate": "python-version"
     },
     {
+      "description": ["The Pythons that test the wheels. Each stays on its minor version, because the wheels are for a fixed list of those."],
       "customType": "regex",
-      "managerFilePatterns": ["/^docs/development\\.md$/"],
-      "matchStrings": ["(?:--no-bin |--python |cpython-)(?<currentValue>3\\.\\d+\\.\\d+)"],
+      "managerFilePatterns": ["/^\\.github/workflows/wheels\\.yml$/"],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": ["(?:(?:--no-bin|for version in)(?: 3\\.\\d+\\.\\d+){2,}|--managed-python 3\\.\\d+\\.\\d+\\))", "(?<currentValue>3\\.\\d+\\.\\d+)"],
       "depNameTemplate": "python",
-      "datasourceTemplate": "python-version"
+      "datasourceTemplate": "python-version",
+      "versioningTemplate": "regex:^(?<compatibility>3\\.\\d+)\\.(?<patch>\\d+)$"
+    },
+    {
+      "description": ["The LLVM that builds for Windows, with the hash of its archive on the next line."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/"],
+      "matchStrings": ["llvmorg-[\\d.]+/clang\\+llvm-(?<currentValue>[\\d.]+)-x86_64-pc-windows-msvc\\.tar\\.xz -o \\S+\\n +printf '%s  %s\\\\n' (?<currentDigest>[a-f0-9]{64}) "],
+      "depNameTemplate": "llvm",
+      "datasourceTemplate": "custom.llvm-windows",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^CMakeLists\\.txt$/", "/^docs/provenance\\.md$/", "/^third_party/provenance\\.json$/"],
+      "matchStrings": [
+        "(?<depName>nanobind|scikit-build-core) (?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "\"component\": \"(?<depName>nanobind) license\",\\s+\"version\": \"(?<currentValue>[\\d.]+)\",\\s+\"source\": \"nanobind-[\\d.]+\\.dist-info"
+      ],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^benchmarks/engines\\.py$/", "/^tests/tools/test_clickbench\\.py$/"],
+      "matchStrings": ["\"(?<depName>[a-z][a-z0-9-]*)==(?<currentValue>\\d[\\w.]*)\""],
+      "datasourceTemplate": "pypi"
     },
     {
       "customType": "regex",
