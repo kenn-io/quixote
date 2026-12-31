@@ -45,6 +45,19 @@ const std::vector<Case> kCases = {
     {"SELECT count(*) FROM f WHERE id = (SELECT v FROM one) OR id = (SELECT min(v) FROM three)", 2, 2},
     {"SELECT count(*) FROM f WHERE ts >= (SELECT max(at) FROM moment) - INTERVAL 5 SECOND", 56, 1},
     {"SELECT count(*) FROM f WHERE day = (SELECT max(at)::DATE FROM moment)", 1000, 10},
+    // On a conversion of the column, as if the value stood in the query. Through a view the conversion is a step below the join.
+    {"SELECT count(*) FROM f WHERE date_trunc('minute', ts) = (SELECT date_trunc('minute', max(at)) FROM moment)", 60, 1},
+    {"SELECT count(*) FROM f WHERE ts::DATE = (SELECT max(at)::DATE FROM moment)", 1000, 10},
+    {"SELECT count(*) FROM f WHERE ts::DATE > (SELECT max(at)::DATE FROM moment)", 0, 0},
+    {"SELECT count(*) FROM (SELECT id, date_trunc('minute', ts) AS minute FROM f) WHERE minute >= (SELECT max(at) FROM moment)", 40, 1},
+    {"SELECT count(*) FROM (SELECT date_trunc('minute', ts) AS minute FROM f UNION ALL SELECT ts FROM f) WHERE minute >= (SELECT max(at) FROM moment)", 91, 2},
+    // The statistics do not decide a NOT of two conditions, with a constant either.
+    {"SELECT count(*) FROM f WHERE NOT (date_trunc('minute', ts) < (SELECT max(at) FROM moment) OR id = (SELECT v FROM one))", 40, 10},
+    {"SELECT count(*) FROM f WHERE NOT (ts < TIMESTAMP '2024-01-01 00:16:00' OR id = 950)", 40, 10},
+    {"SELECT count(*) FROM f WHERE date_trunc('minute', ts) = (SELECT NULL::TIMESTAMP)", 0, 0},
+    // Too far away to turn the condition around, and a condition behind it that has to wait then.
+    {"SELECT count(*) FROM f WHERE year(ts) < (SELECT v + 30000 FROM one) AND id >= (SELECT v FROM one)", 50, 10},
+    {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM one) AND year(ts) < (SELECT v + 30000 FROM one)", 50, 1},
     {"SELECT count(*) FROM f WHERE name >= (SELECT 'n950')", 50, 1},
     {"SELECT count(*) FROM f WHERE price >= (SELECT 95.0::DECIMAL(9, 2))", 50, 1},
     // The value is NULL, so there is nothing to read. If only a part of the condition is, the statistics do not help.

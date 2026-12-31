@@ -8,6 +8,131 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.8.0
+
+<small>2026-12-31</small>
+
+SQL can subtract two times, work with the elements of a list, and read files of one table whose columns differ. Queries with a spill directory stay in
+memory in most cases where they fit, and what does not fit is sorted by all threads. Distinct counts beside other aggregates, views over many Parquet files
+and fields of nested columns take a small part of the time. Programs in Sancho can define functions and share them between files. **A few programs have to
+change: look at the list below first.**
+
+**When you upgrade**
+
+- **Columns with a `timedelta` in Parquet files** of PyArrow, pandas or Polars are an `INTERVAL` now. Until now they were whole numbers. You get a
+  `duration` in Arrow and a `timedelta` in Python, also from a plain `SELECT took`. `took > 600000000` is an error, so write `took > INTERVAL 10 MINUTE`,
+  or in Python `qe.col("took") > timedelta(minutes=10)`. **`took / 1000000` gives no error, but no longer the seconds:** write `epoch(took)`.
+- **`COPY t TO 'result.csv'`** is an error, and so are other names that promise another format. It wrote a Parquet file under this name. If you want that,
+  add `(FORMAT PARQUET)` (#1347).
+- **In Sancho,** `count(quotes of sym through ts where size > 100)` is an error if both tables have a `size`. Until now it took the one of the current row
+  without a word, and counted all rows or none. The message says what to write (#1362).
+- **Quoted times and pandas `Timedelta` keep all their digits,** so some conditions find other rows than before.
+- **A query that runs alone can use more memory:** on a machine with 32 GB up to about 13 instead of 6.4 GB. See [all changes](#changes-080).
+
+### What changes for your code { #changes-080 }
+
+- **A stored `timedelta`:** `took::BIGINT` is an error, too. `epoch(took)` gives seconds, and `took / INTERVAL 1 MINUTE` minutes. In C++,
+  `ParquetScanOptions::columns` has to name the type `Duration` with the unit of the file (#1348).
+- **A time in quotes** beside a column with a coarser unit was cut to that unit. `ts = '2024-01-01 00:00:01.0005'` found a row with `00:00:01` in a column
+  with milliseconds, and now does not. Where the text can be the result, the type gets finer: `coalesce(ts, '2024-01-01 00:00:01.5')` over seconds gives
+  milliseconds. The same goes for `greatest`, `least`, `CASE`, `IF` and `VALUES` (#1382).
+- **A pandas `Timedelta` with nanoseconds** was cut to microseconds. `asof_join(..., within=pd.Timedelta(1500, "ns"))` now finds rows that it missed. This
+  concerns `asof_join`, `window_join`, `range_between`, `fill_gaps` and `ewm_mean`. `time_bucket` needs whole microseconds, and 1500 ns is an error there
+  (#1369).
+- **`DISTINCT` in a function that is no aggregate,** as in `abs(DISTINCT x)`, is an error. It was ignored (#1379).
+- **Memory:** a query gets up to half of the runtime's limit instead of a quarter. That happens only with the default limits, if no other one waits and the
+  machine has the memory. Set `query_memory_limit` to keep it lower. `profile.memory_limit` says what it had (#1385).
+- **Fewer errors.** Above a `UNION ALL`, a cast that fails is no error any more in rows that your condition drops (#1340, #1364, #1398).
+  `ts < '9999-12-31'` works beside nanoseconds, and `TIMESTAMP + NULL` is NULL (#1394). A condition on `ts::DATE` or `date_trunc` that comes from a view or
+  a subquery works for times at the very end of what their type can hold. Only a comparison of `date_trunc` with exactly the first nanosecond of the type
+  is an error now, if there is a row so early (#1407).
+
+### New in SQL { #sql-080 }
+
+- **`dropoff - pickup` gives a length of time,** an `INTERVAL` in SQL and a `duration` in Arrow. It can be compared, sorted, grouped, added up and
+  averaged: `avg(dropoff - pickup)`, `WHERE dropoff - pickup > INTERVAL 5 HOUR`. A month has no fixed length, so `INTERVAL 1 MONTH` still works only beside
+  a date or a time (#1348).
+- **Something for each element of a list:** `[t.name FOR t IN tags IF t.n > 3]`, or `list_transform` and `list_filter` with a `lambda` (#1361). **One value
+  of a list:** `list_max`, `list_sum`, `list_avg`, `array_to_string` and others (#1366). **Lists from lists:** `list_sort`, `list_distinct`,
+  `list_intersect`, `list_has_any`, `list_zip`, `flatten` and others (#1383). Most take a fifth to a tenth of the time of a subquery with `unnest`.
+  `map_contains(m, k)` says whether a map has a key (#1399).
+- **Files of one table whose columns differ in type or name** can be read together (#1355). With `union_by_name => true`, as in
+  `read_parquet('trips/*.parquet', union_by_name => true)`, or `union_by_name=True` in `scan_parquet`, such a column gets a common type, and is NULL where
+  a file does not have it. Without the option, it is an error in SQL only if the query reads the column. In Python, name the others with `columns=[...]`.
+- **Errors about types** say where in the statement, and which types they are (#1394).
+
+### New in Python and C++ { #python-080 }
+
+- **Several aggregates in one expression:** `(price * size).sum() / size.sum()` works in `agg`, `select`, `window` and `window_join`, so an ordinary
+  function can give it a name (#1299).
+- **`window_join`** can begin and end at times of the row, as in `start=qe.col("opened")` (#1392), begin with the row that was still valid
+  (`valid_at_start=True`, #1353), and compute `arg_max`, `arg_min`, `corr`, `covar_pop`, `covar_samp` and `regr_slope` (#1332). `time_mean()` counts each
+  value for as long as it held (#1375). A column of the left rows inside of an aggregate gets a message that says what to write (#1415).
+
+### New in Sancho { #sancho-080 }
+
+- **Say it once:** `function vwap(p, s) = sum(p * s) / sum(s)` (#1302), `define` and `measure` in a table (#1326), tables with parameters (#1335), and
+  `use bars from "library/bars.sancho"` for other files. You hand over their texts, and Quixote opens no file (#1401). [How to reuse
+  code](https://quixote.sh/sancho/reuse/).
+- **New functions:** `median`, `quantile`, `std`, `corr` (#1339) and `time_mean` (#1375). `quotes of sym valid from ts - 30 s through ts` begins with the
+  row that was still valid (#1353). Columns, results and parameters can be a `duration` (#1390).
+- **Windows such as "since 9:30 today"** over a million rows take 29 ms instead of 6 seconds (#1392). **Lookups that compare with the current row,** such
+  as "how many quotes of the last 30 seconds were below my price", take 0.3 seconds for a million trades and a million quotes, and took more than 25
+  (#1421).
+
+### Faster { #faster-080 }
+
+Each change was measured against the code right before it, mostly with 16 threads, on workstations that others used too.
+
+- **With a spill directory, sorts, joins and `count(DISTINCT)` mostly stay in memory if they fit.** This was the known problem of 0.7.2, and most of it is
+  repaired. The first row of each user in 100 million rows takes 2.7 instead of 46 seconds with a limit of 6,400 MiB, and a distinct count over 30 million
+  rows 1.1 instead of 13 (#1303, #1313, #1331).
+- **Sorts that do not fit** use all threads and compare rows faster. 25 million taxi trips with 400 MiB: from 22 to 12 seconds with 4 threads (#1342), and
+  from 17 to 8 with 16 (#1357). To sort 100 million rows into a Parquet file: from 38 to 14 seconds (#1386).
+- **`count(DISTINCT x)` beside other aggregates** with many groups: 1.0 instead of 15 seconds for 6 million texts with a spill directory, and 2.7 instead
+  of 5.6 with half of the memory for 18 million without one (#1301, #1352). The same goes for distinct counts beside sums and averages of 64-bit integers
+  (#1393), and of texts (#1404). Two or three distinct counts in one query take two thirds of the time and a quarter to half of the memory (#1422).
+- **Views over many files:** a condition above a `UNION ALL` reaches each file, 2.3 instead of 82 ms (#1340). `WHERE year = 2012` opens only the files of
+  that year if each branch sets a `year` (#1364). `count`, `min` and `max` come from the footers (#1398). Small files are read at the same time, 32 instead
+  of 207 ms for 200 of them (#1359).
+- **A condition on a day,** also in a view with `ts::DATE AS day`, uses the statistics of the file: 1.4 instead of 106 ms for one day of 40 million rows
+  (#1407).
+- **Fields of nested columns** are read without the rest: `sum(shop.size)` takes 2.3 instead of 49 ms, also behind joins and views (#1351, #1368), and
+  `tags[1].name` reads 0.1 instead of 31 MiB (#1378).
+- **"The last 7 days",** `WHERE ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)`, takes 4 instead of 108 ms (#1402).
+- **Gzip** in Parquet is unpacked seven times as fast, and five times on Apple Silicon (#1349).
+- **pandas categories and Arrow dictionaries** as keys: 131 instead of 870 ms for 20 million taxi trips with one thread, and 78 instead of 135 with 16
+  (#1330). Counting 2.6 million different texts: 19 instead of 96 ms, and 36 instead of 593 MB (#1336, #1341). Arrow streams gain three to six times
+  (#1235).
+- **`list({'item': item, 'shop': shop})`** for each of 2 million groups takes 0.5 instead of 6.2 seconds (#1403).
+- **The top few of many groups,** such as the ten users with the most page views, take about a quarter less time if few rows share a group (#1414).
+- **Small gains:** counts by a whole number (#1377), joins below a range of dates that a view makes from numbers (#1306), rows that come back from disk
+  (#1395), joins with a condition over both tables (#1411), a `WITH` that a recursion reads several times (#1405, #1416), and `ORDER BY ... LIMIT` behind a
+  filter with many threads (#1363).
+
+### Memory { #memory-080 }
+
+- **A program that stays in use gives memory back.** What no query has needed for ten seconds goes to the system: 150 MB instead of 2.6 GB after one large
+  query, with a small one every second. This concerns Linux (#1423).
+- **Fewer failures with little memory.** Several `count(DISTINCT)` in one query failed at limits where they should have used the disk (#1303), and so did
+  small joins over files with 32 threads and 1 to 3 MiB (#1331). A grouping on its way to disk failed about once in 2,000 runs (#1408).
+
+### What can disappoint { #disappoint-080 }
+
+- **Near its memory limit, a grouping by categories or dictionaries can fail** where it worked. With 16 threads one needed 86 instead of 60 MB. Fewer
+  threads or a spill directory help (#1235, #1330).
+- **With a spill directory, some queries still go to disk although they fit** (#1297): joins with a limit below about twice of what they need, and
+  `count(DISTINCT)` of a text that the query computes, beside other aggregates. If your data fit into memory, leave the directory out.
+- **The new way to count distinct values is sometimes slower:** 6.0 instead of 4.7 seconds where nearly every row is a group of its own (#1352). `min` and
+  `max` of texts beside one take more memory, 4.9 instead of 2.8 GB (#1404).
+- **Groupings by a number with three to six rows for each group** that keep only the top few can take up to 1.8 times the memory, if it is free (#1414).
+- **Lookups in Sancho stay slow** with an `or`, a range of texts, or a very long range (#1421).
+- **A grouping or sort above a join** can be slower at some limits, because the join now keeps its memory: 0.73 instead of 0.29 seconds in one case
+  (#1331).
+- **A sort that is a little too large** still writes all of its rows to disk (#1325).
+- **A filter with the value of a subquery** that nearly all rows pass can take 20 % longer (#1402).
+- **Files that Quixote still cannot read together:** decimals with different scales, and lists or structs with other types inside, if a query reads them
+  (#1355).
 ## 0.7.2
 
 <small>2026-12-31</small>
