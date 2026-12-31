@@ -370,6 +370,64 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+// The rounds of a recursion can give one row each. If all threads woke for each of these rows, that would take far longer than the
+// rows. So whoever takes a batch wakes the others only if there is something that they can wait for.
+void NobodyWakesForASingleRow() {
+  constexpr uint64_t kLimit = 64 << 20;
+  const auto batch = [](int64_t first, size_t rows) {
+    std::vector<Cells> columns(2);
+    for (size_t i = 0; i < rows; ++i) columns[0].push_back(first + int64_t(i)), columns[1].push_back(1);
+    return FixtureBatch(kPairs, columns);
+  };
+  struct News { const char* what; std::vector<size_t> batches; bool little_memory, others; };
+  for (const bool groups : {true, false})
+    for (const auto& news : {News{"one row", {1}, false, false}, News{"many rows", {200000}, false, true}, News{"two batches", {1, 1}, false, true},
+                             News{"one row and little memory", {1}, true, true}}) {
+      Fixture f(kContexts, {}, kLimit);
+      const auto channel = std::make_shared<OutputState>();
+      channel->internal_sink = true;
+      channel->max_buffered = 4;
+      const auto plan = std::make_shared<BoundPlan>(groups ? BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()})
+                                                           : BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))}));
+      const auto output = std::make_shared<OutputState>();
+      auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+      bool alone = false;
+      size_t asleep = 0, came = 0;
+      const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        if (alone) {
+          if (index) { ++asleep; return InvokeResult::Waiting; }
+          if (asleep + 1 < kContexts) return InvokeResult::Ready;  // Not before all others sleep.
+          alone = false;
+        } else if (index) {
+          ++came;
+        }
+        const auto result = invoke(state, index);
+        return output->table ? InvokeResult::Finished : result;
+      }, {}, [output] { output->Fail(); }, kContexts);
+      BudgetResource memory(query->budget());
+      f.order->RunAll();  // Nobody finds anything.
+      void* const held = news.little_memory ? memory.allocate(kLimit / 16 * 15) : nullptr;
+      int64_t rows = 0;
+      {
+        std::lock_guard lock(channel->mutex);
+        // Of the query's own memory. Everybody wakes when memory of the application is given back.
+        for (const auto n : news.batches) channel->PushBatch(OwnSharedBuffers(query->budget(), &memory, batch(rows, n), true)), rows += int64_t(n);
+        channel->Notify();
+      }
+      came = 0;
+      alone = true;
+      query->Wake();
+      f.order->RunAll();
+      if ((came > 0) != news.others) throw std::runtime_error(std::string(news.what) + (groups ? ", grouped" : "") + ": others came " + std::to_string(came) + " times");
+      if (held) memory.deallocate(held, kLimit / 16 * 15);
+      channel->finished = true;
+      query->Wake();
+      f.order->RunToEnd(*query);
+      CHECK(output->table && int64_t(output->table->num_rows()) == rows);
+    }
+}
+
 // Between its steps a thread keeps the memory that it works with. A long text of another one may need that. The query must
 // not fail because the steps come in an unlucky order: whoever has too little waits until the others give theirs back.
 // Only that wakes it here. The test wakes nobody while a context waits, so the query stands still if the engine does not.
@@ -470,7 +528,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
-      {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
+      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }

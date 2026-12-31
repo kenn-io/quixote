@@ -2063,7 +2063,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if (!scan_ || (eof_ && !active_)) wake_all = true;
+      if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
           active_ == 0 && current_ && table_index_ == input_->table->batches().size() &&
@@ -3290,6 +3290,23 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                ahead.seen_rows, static_cast<double>(ahead.max_rows));
     ahead.rows = std::max(ahead.rows, std::min(2 * ahead.rows, static_cast<uint64_t>(fits)));
     return bytes;
+  }
+
+  // Whether another context can wait for something that a step over a batch of the stage before has changed. Such batches
+  // can have a single row each, and to wake all contexts for each of them takes far longer than the step. Holds mutex_.
+  // A context that finds nothing to do in any stage sleeps until the next wake. From this step it can wait for
+  //  - the rest of the batch, of which each step takes a part: everybody who comes here,
+  //  - the next batch, which can be there without a wake of its own: the same,
+  //  - its turn to hand on rows: who has them, or has no place for more, and has set `ordered_waiting_`,
+  //  - memory that the batch has given back: a join or a sort in a stage before that has left the work to others,
+  //  - the end of the input: who merges, writes to disk or finishes. The caller looks at that, and at a flush to disk.
+  // Room for the stage before is no news of the step. Whoever takes a batch tells that at once. The stage after this one gets
+  // news with the rows. Everything else wakes as if it were waited for: other kinds of input, and stages that share more
+  // than this between contexts, such as partitions, sets and long texts.
+  bool OthersMayWait() const {
+    if (!input_->channel || replay_ || radix_ || distinct_ || texts_ || spill_ || Page()) return true;
+    const bool rest = current_ && position_ < current_->num_rows();
+    return rest || input_->channel->has_batch.load(std::memory_order_acquire) || ordered_waiting_ || !HasRoom();
   }
 
   // Whether contexts that wait for their turn can go on, now that the scan has got further. `drained` says
