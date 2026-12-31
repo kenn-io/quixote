@@ -29,6 +29,7 @@
 #include <cstring>
 #include <deque>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 
 namespace quixote::detail {
@@ -269,22 +270,25 @@ class DictProbeCache {
   static constexpr uint32_t kBlockSize = 4096;  // Multiple of 64 for lock-free bitset words.
   static constexpr uint64_t kMaxCacheBytes = uint64_t{64} << 20;
 
-  DictProbeCache(BudgetResource* resource, std::weak_ptr<const NestedColumns> owner,
-                 uint64_t entries, bool keys_only, std::optional<uint64_t> known_probe_rows)
-      : resource_(resource), owner_(std::move(owner)), entries_(entries),
+  DictProbeCache(BudgetResource* resource, BudgetState* budget_state,
+                 std::atomic<uint64_t>* cache_bytes, std::atomic<bool>* caches_disabled,
+                 std::weak_ptr<const NestedColumns> owner, uint64_t entries, bool keys_only)
+      : resource_(resource), budget_state_(budget_state), cache_bytes_(cache_bytes),
+        caches_disabled_(caches_disabled), owner_(std::move(owner)), entries_(entries),
         keys_only_(keys_only),
         use_bits_(keys_only || entries >= 65536),
         num_blocks_(static_cast<size_t>((entries + kBlockSize - 1) / kBlockSize)),
         bit_words_(use_bits_ ? static_cast<size_t>((entries + 63) / 64) : 0),
-        threshold_((known_probe_rows && *known_probe_rows >= 2 * entries)
-                       ? std::max<uint64_t>(2048, std::min<uint64_t>(entries, 131072))
-                       : std::max<uint64_t>(2048, entries)) {
-    if (!entries_ || (!keys_only_ && entries_ * sizeof(uint32_t) > kMaxCacheBytes))
+        threshold_(std::max<uint64_t>(2048, entries < 16384 ? 2 * entries : entries)) {
+    if (!entries_ ||
+        (!keys_only_ && entries_ > kMaxCacheBytes / sizeof(uint32_t)) ||
+        (use_bits_ && bit_words_ > kMaxCacheBytes / sizeof(uint64_t)))
       state_.store(kDisabled, std::memory_order_relaxed);
   }
   ~DictProbeCache() {
     if (heads_) resource_->deallocate(heads_, static_cast<size_t>(entries_) * sizeof(uint32_t), alignof(uint32_t));
     if (bits_) resource_->deallocate(bits_, bit_words_ * sizeof(uint64_t), alignof(uint64_t));
+    if (charged_bytes_) cache_bytes_->fetch_sub(charged_bytes_, std::memory_order_relaxed);
   }
   DictProbeCache(const DictProbeCache&) = delete;
   DictProbeCache& operator=(const DictProbeCache&) = delete;
@@ -324,11 +328,15 @@ class DictProbeCache {
   State NoteRows(uint32_t count, const NestedColumns& dict) noexcept {
     const auto s = state_.load(std::memory_order_acquire);
     if (s != kIdle) return s;
-    const uint64_t seen = probed_rows_.fetch_add(count, std::memory_order_relaxed) + count;
-    if (seen < threshold_) return kIdle;
+    const uint64_t seen_before = probed_rows_.fetch_add(count, std::memory_order_relaxed);
+    if (seen_before < threshold_) return kIdle;
     std::lock_guard lock(init_mu_);
     const auto cur = state_.load(std::memory_order_relaxed);
     if (cur != kIdle) return cur;
+    if (caches_disabled_->load(std::memory_order_acquire)) {
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
+    }
     auto* id = dict.dictionary_identity.get();
     if (!id) {
       state_.store(kDisabled, std::memory_order_release);
@@ -341,24 +349,62 @@ class DictProbeCache {
       }
       id->offsets_valid.store(true, std::memory_order_release);
     }
+    const uint64_t bits_bytes = use_bits_ ? bit_words_ * sizeof(uint64_t) : 0;
+    const uint64_t heads_bytes = !keys_only_ ? static_cast<uint64_t>(entries_) * sizeof(uint32_t) : 0;
+    const uint64_t needed = bits_bytes + heads_bytes;
+    if (needed > kMaxCacheBytes) {
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
+    }
+    // Keep all live caches within a sixteenth of free memory so later stages are not starved.
+    if (budget_state_) {
+      const uint64_t free = std::min(budget_state_->Room(), budget_state_->Available());
+      const uint64_t total_free = free + cache_bytes_->load(std::memory_order_relaxed);
+      const uint64_t cap = std::min(kMaxCacheBytes, total_free / 16);
+      uint64_t used = cache_bytes_->load(std::memory_order_relaxed);
+      while (true) {
+        if (needed > cap || used > cap - needed) {
+          state_.store(kDisabled, std::memory_order_release);
+          return kDisabled;
+        }
+        if (cache_bytes_->compare_exchange_weak(used, used + needed, std::memory_order_relaxed)) break;
+      }
+    } else {
+      cache_bytes_->fetch_add(needed, std::memory_order_relaxed);
+    }
     if (use_bits_) {
-      bits_ = static_cast<uint64_t*>(resource_->TryAllocate(bit_words_ * sizeof(uint64_t), alignof(uint64_t)));
+      bits_ = static_cast<uint64_t*>(resource_->TryAllocate(static_cast<size_t>(bits_bytes), alignof(uint64_t)));
       if (!bits_) {
+        cache_bytes_->fetch_sub(needed, std::memory_order_relaxed);
         state_.store(kDisabled, std::memory_order_release);
         return kDisabled;
       }
     }
     if (!keys_only_) {
-      heads_ = static_cast<uint32_t*>(
-          resource_->TryAllocate(static_cast<size_t>(entries_) * sizeof(uint32_t), alignof(uint32_t)));
+      heads_ = static_cast<uint32_t*>(resource_->TryAllocate(static_cast<size_t>(heads_bytes), alignof(uint32_t)));
       if (!heads_) {
         if (bits_) {
-          resource_->deallocate(bits_, bit_words_ * sizeof(uint64_t), alignof(uint64_t));
+          resource_->deallocate(bits_, static_cast<size_t>(bits_bytes), alignof(uint64_t));
           bits_ = nullptr;
         }
+        cache_bytes_->fetch_sub(needed, std::memory_order_relaxed);
         state_.store(kDisabled, std::memory_order_release);
         return kDisabled;
       }
+    }
+    charged_bytes_ = needed;
+    if (caches_disabled_->load(std::memory_order_acquire)) {
+      if (heads_) {
+        resource_->deallocate(heads_, static_cast<size_t>(heads_bytes), alignof(uint32_t));
+        heads_ = nullptr;
+      }
+      if (bits_) {
+        resource_->deallocate(bits_, static_cast<size_t>(bits_bytes), alignof(uint64_t));
+        bits_ = nullptr;
+      }
+      cache_bytes_->fetch_sub(std::exchange(charged_bytes_, 0), std::memory_order_relaxed);
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
     }
     state_.store(kBuilding, std::memory_order_release);
     return kBuilding;
@@ -373,6 +419,9 @@ class DictProbeCache {
 
  private:
   BudgetResource* resource_;
+  BudgetState* budget_state_;
+  std::atomic<uint64_t>* cache_bytes_;
+  std::atomic<bool>* caches_disabled_;
   std::weak_ptr<const NestedColumns> owner_;
   uint64_t entries_;
   bool keys_only_;
@@ -380,6 +429,7 @@ class DictProbeCache {
   size_t num_blocks_;
   size_t bit_words_;
   uint64_t threshold_;
+  uint64_t charged_bytes_ = 0;
   std::mutex init_mu_;
   std::atomic<uint64_t> probed_rows_{0};
   std::atomic<size_t> next_block_{0};
@@ -399,7 +449,9 @@ struct Lookup {
   std::array<uint16_t, kLookup> absent;
   const BuildStore* last_store = nullptr;
   uint64_t last_dict_id = 0;
-  std::shared_ptr<DictProbeCache> last_cache;
+  uint32_t last_dict_seen = 0;
+  bool last_dict_looked_up = false;
+  std::weak_ptr<DictProbeCache> last_cache;
   std::array<uint64_t, kLookup / 64> partners;  // a bit for each row that has one
 
   // Sets `partners` from `groups`.
@@ -1466,15 +1518,26 @@ Column CopyStringRun(const std::shared_ptr<QueryBudget>& budget, const Column& c
 
 class BuildStore {
  public:
-  BuildStore(const JoinPlan& plan, BudgetResource* r)
+  BuildStore(const JoinPlan& plan, BudgetResource* r, std::shared_ptr<BudgetState> budget_state = {})
       : integer_(plan, r), plan_(plan), resource_(r), batches_(r), views_(r), widths_(r), key_columns_(r),
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r),
-        tested_(r), dict_caches_(r) {
+        tested_(r), budget_state_(std::move(budget_state)) {
+    if (SingleStringKey() && budget_state_) {
+      budget_state_->AddSpare(this, [](void* self) noexcept {
+        static_cast<BuildStore*>(self)->DropDictCaches();
+      });
+      dict_spare_registered_ = true;
+    }
     if (!plan.filter) return;
     tested_.resize(plan.combined.fields.size());
     for (const auto& predicate : plan.filter->predicates) VisitColumnRefs(*predicate, [&](size_t column) { tested_[column] = true; });
   }
+  ~BuildStore() {
+    if (dict_spare_registered_) budget_state_->RemoveSpare(this);
+  }
+  BuildStore(const BuildStore&) = delete;
+  BuildStore& operator=(const BuildStore&) = delete;
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
@@ -1560,13 +1623,14 @@ class BuildStore {
     }
   }
 
-  void SetKnownProbeRows(std::optional<uint64_t> rows) noexcept { known_probe_rows_ = rows; }
-
   // Puts the first partner of each row into `groups`.
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
   }
   // Sets `partners` as well. If there are none, it returns false and leaves out both.
+  // For every 64-row word of `partners` that has at least one partner, writes `groups` for all
+  // rows of that word (`missing` for rows without a partner); words with no partner may stay
+  // unwritten, except `groups[0]` is written when any row matches.
   bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (SingleStringKey()) {
       const auto& col = Columns(batch)[plan_.left_keys.front()];
@@ -2614,27 +2678,46 @@ class BuildStore {
     *mismatches = missed;
   }
 
+  static constexpr size_t kMaxLiveDictCaches = 64;
+
+  void DropDictCaches() noexcept {
+    dict_caches_disabled_.store(true, std::memory_order_release);
+    std::unordered_map<uint64_t, std::shared_ptr<DictProbeCache>> doomed;
+    {
+      std::lock_guard lock(dict_cache_mu_);
+      doomed.swap(dict_caches_);
+    }
+  }
+
   std::shared_ptr<DictProbeCache> GetDictCache(const std::shared_ptr<const NestedColumns>& dict,
-                                               uint64_t dict_id, Lookup& scratch) const {
-    if (scratch.last_store == this && scratch.last_dict_id == dict_id) return scratch.last_cache;
+                                               uint64_t dict_id) const {
+    if (dict_caches_disabled_.load(std::memory_order_acquire)) return {};
+    std::vector<std::shared_ptr<DictProbeCache>> expired;
     std::shared_ptr<DictProbeCache> found;
     {
       std::lock_guard lock(dict_cache_mu_);
-      std::erase_if(dict_caches_, [](const auto& entry) { return entry.second->Expired(); });
-      for (const auto& entry : dict_caches_) {
-        if (entry.first == dict_id) {
-          found = entry.second;
-          break;
+      if (dict_caches_disabled_.load(std::memory_order_acquire)) return {};
+      if (const auto it = dict_caches_.find(dict_id); it != dict_caches_.end()) {
+        if (!it->second->Expired()) return it->second;
+        expired.push_back(std::move(it->second));
+        dict_caches_.erase(it);
+      }
+      if (dict_caches_.size() >= dict_cache_next_prune_) {
+        for (auto it = dict_caches_.begin(); it != dict_caches_.end();) {
+          if (it->second->Expired()) {
+            expired.push_back(std::move(it->second));
+            it = dict_caches_.erase(it);
+          } else {
+            ++it;
+          }
         }
+        dict_cache_next_prune_ = std::max<size_t>(32, dict_caches_.size() * 2);
       }
-      if (!found) {
-        found = std::make_shared<DictProbeCache>(resource_, dict, dict->length, KeysOnly(), known_probe_rows_);
-        dict_caches_.emplace_back(dict_id, found);
-      }
+      if (dict_caches_.size() >= kMaxLiveDictCaches) return {};
+      found = std::make_shared<DictProbeCache>(resource_, budget_state_.get(), &dict_cache_bytes_,
+                                               &dict_caches_disabled_, dict, dict->length, KeysOnly());
+      dict_caches_.emplace(dict_id, found);
     }
-    scratch.last_store = this;
-    scratch.last_dict_id = dict_id;
-    scratch.last_cache = found;
     return found;
   }
 
@@ -2753,9 +2836,33 @@ class BuildStore {
     if (rows_.size() == 0) return false;
     const PayloadView texts(*Dictionary(col));
     const auto* dict_id_obj = col.children->dictionary_identity.get();
-    if (!dict_id_obj) return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
-    auto cache = GetDictCache(col.children, dict_id_obj->id, scratch);
-    auto state = cache->NoteRows(count, *col.children);
+    if (!dict_id_obj || dict_caches_disabled_.load(std::memory_order_acquire))
+      return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
+    const uint64_t dict_id = dict_id_obj->id;
+    std::shared_ptr<DictProbeCache> cache;
+    uint32_t noted = count;
+    if (scratch.last_store != this || scratch.last_dict_id != dict_id) {
+      scratch.last_store = this;
+      scratch.last_dict_id = dict_id;
+      scratch.last_dict_seen = count;
+      scratch.last_dict_looked_up = false;
+      scratch.last_cache.reset();
+      return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
+    }
+    if (!scratch.last_dict_looked_up) {
+      if (scratch.last_dict_seen < kLookup) {
+        scratch.last_dict_seen += count;
+        return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
+      }
+      noted = scratch.last_dict_seen + count;
+      scratch.last_dict_looked_up = true;
+      cache = GetDictCache(col.children, dict_id);
+      scratch.last_cache = cache;
+    } else {
+      cache = scratch.last_cache.lock();
+    }
+    if (!cache) return ProbeDictDirect(col, texts, start, count, scratch, want_partners);
+    auto state = cache->NoteRows(noted, *col.children);
     if (state == DictProbeCache::kBuilding) {
       // Cooperatively build blocks sequentially; never block waiting for a peer's last block.
       for (size_t b = cache->ClaimBlock(); b < cache->num_blocks(); b = cache->ClaimBlock())
@@ -2793,13 +2900,21 @@ class BuildStore {
           }
         }
         scratch.partners[base / 64] = word;
-        if (word && !any && !want_partners && base) std::fill_n(scratch.groups.begin(), base, missing);
-        any |= word;
-        if (!want_partners && any) {
-          for (uint32_t j = 0; j < n; ++j)
-            scratch.groups[base + j] = ((word >> j) & 1u) ? 0u : missing;
+        if (want_partners) {
+          if (word) {
+            for (uint32_t j = 0; j < n; ++j)
+              scratch.groups[base + j] = ((word >> j) & 1u) ? 0u : missing;
+          }
+        } else {
+          if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
+          if (any || word) {
+            for (uint32_t j = 0; j < n; ++j)
+              scratch.groups[base + j] = ((word >> j) & 1u) ? 0u : missing;
+          }
         }
+        any |= word;
       }
+      if (any && want_partners && (scratch.partners[0] & 1u) == 0) scratch.groups[0] = missing;
       return any != 0;
     }
 
@@ -2822,12 +2937,14 @@ class BuildStore {
         }
         scratch.partners[base / 64] = word;
         if (want_partners) {
-          // ProbePartners callers only inspect `groups[lane]` at set bits of `partners`.
-          uint64_t w = word;
-          while (w) {
-            const uint32_t j = static_cast<uint32_t>(std::countr_zero(w));
-            w &= w - 1;
-            scratch.groups[base + j] = heads[load_code(base + j)];
+          if (word) {
+            std::fill_n(scratch.groups.data() + base, n, missing);
+            uint64_t w = word;
+            while (w) {
+              const uint32_t j = static_cast<uint32_t>(std::countr_zero(w));
+              w &= w - 1;
+              scratch.groups[base + j] = heads[load_code(base + j)];
+            }
           }
         } else {
           if (word && !any && base) std::fill_n(scratch.groups.begin(), base, missing);
@@ -2992,9 +3109,13 @@ class BuildStore {
   std::pmr::vector<FilterInsertTask> filter_insert_tasks_;
   std::pmr::vector<uint64_t> filter_insert_distinct_;
   std::pmr::vector<bool> tested_;  // Which columns of both sides the filter reads. Empty without a filter.
-  std::optional<uint64_t> known_probe_rows_;
+  std::shared_ptr<BudgetState> budget_state_;
+  bool dict_spare_registered_ = false;
+  mutable std::atomic<bool> dict_caches_disabled_{false};
+  mutable std::atomic<uint64_t> dict_cache_bytes_{0};
   mutable std::mutex dict_cache_mu_;
-  mutable std::pmr::vector<std::pair<uint64_t, std::shared_ptr<DictProbeCache>>> dict_caches_;
+  mutable size_t dict_cache_next_prune_ = 32;
+  mutable std::unordered_map<uint64_t, std::shared_ptr<DictProbeCache>> dict_caches_;
 };
 
 // What one kind of batch copies. The rows of the columns in `left` and
@@ -3980,7 +4101,7 @@ class GraceJoin {
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
       chunk_begin_ = build_reader_.offset();
-      chunk_.emplace(plan_, r_);
+      chunk_.emplace(plan_, r_, budget_->state());
       matches_.build_largest = matches_.build_bytes = 0;
     }
     if (frame_) {
@@ -4292,7 +4413,7 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
+        store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(FilterNeverThrows(plan)),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
@@ -4363,7 +4484,6 @@ class JoinState {
         if (filter_only_) {
           SettleInScan(built);
         } else {
-          store_->SetKnownProbeRows(KnownRows(*plan_.left.input));
           store_->InsertStaged(Local(index).lookup, query);
           const auto count = store_->Prepare(locals_.size(), filters, KnownRows(*plan_.left.input), query);
           if (count) {
@@ -4537,8 +4657,7 @@ class JoinState {
             merge_tasks_.store(merges, std::memory_order_release);
             build_phase_.store(BuildPhase::Merge, std::memory_order_release);
           } else {
-            store_->SetKnownProbeRows(KnownRows(*plan_.left.input));
-          store_->InsertStaged(Local(index).lookup, query);
+            store_->InsertStaged(Local(index).lookup, query);
             publish();
           }
           wake = true;
@@ -4552,7 +4671,6 @@ class JoinState {
         if (completed_merge_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           store_->FinishMerge();
-          store_->SetKnownProbeRows(KnownRows(*plan_.left.input));
           store_->InsertStaged(Local(index).lookup, query);
           publish();
           wake = true;
@@ -5029,44 +5147,44 @@ class JoinState {
     auto selected = std::span<const uint32_t>(p.selection).subspan(p.taken, p.staying - p.taken);
     if (selected.empty()) return;
     const auto input = Columns(*p.left);
-    bool has_dict_out = false;
+    struct DictOut {
+      uint8_t width;
+      StringColumnView view;
+      uint64_t text_bytes = 0;
+    };
+    std::pmr::vector<DictOut> dict_outs(resource_.get());
+    std::pmr::vector<std::pair<size_t, size_t>> var_outs(resource_.get());
     for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
       const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-      if (Dictionary(input[source])) { has_dict_out = true; break; }
+      const auto& type = plan_.schema.fields[out].type;
+      if (Dictionary(input[source])) {
+        dict_outs.push_back({type.offset_width(), StringColumnView(input[source])});
+      } else if (type.has_byte_offsets() || type.is_nested()) {
+        var_outs.emplace_back(out, source);
+      }
     }
+    const bool has_dict_out = !dict_outs.empty();
     const bool whole = !has_dict_out && selected.size() == p.left->num_rows();
     if (has_dict_out) {
       size_t count = 0;
       uint64_t used = 0;
-      std::pmr::vector<uint64_t> dict_text(plan_.schema.fields.size(), 0, resource_.get());
+      std::pmr::vector<uint64_t> row_dict_sz(dict_outs.size(), 0, resource_.get());
       for (size_t i = 0; i < selected.size(); ++i) {
         const uint32_t row = selected[i];
         uint64_t row_bytes = copied_.fixed;
         bool overflow = false;
-        for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
-          const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-          const auto& col = input[source];
-          const auto& type = plan_.schema.fields[out].type;
-          if (Dictionary(col)) {
-            const uint8_t width = type.offset_width();
-            const auto s = StringColumnView(col).Get(row);
-            const uint64_t sz = s ? s->size() : 0;
-            row_bytes += 1 + width + sz;
-            if (width == 4 && dict_text[out] + sz > uint64_t{INT32_MAX}) overflow = true;
-          } else if (type.has_byte_offsets() || type.is_nested()) {
-            row_bytes += ColumnRangeBytes(type, col, row, 1);
-          }
+        for (size_t d = 0; d < dict_outs.size(); ++d) {
+          const auto s = dict_outs[d].view.Get(row);
+          const uint64_t sz = s ? s->size() : 0;
+          row_dict_sz[d] = sz;
+          row_bytes += 1 + dict_outs[d].width + sz;
+          if (dict_outs[d].width == 4 && dict_outs[d].text_bytes + sz > uint64_t{INT32_MAX}) overflow = true;
         }
+        for (const auto [out, source] : var_outs)
+          row_bytes += ColumnRangeBytes(plan_.schema.fields[out].type, input[source], row, 1);
         if (count && (overflow || used + row_bytes > p.share)) break;
         used += row_bytes;
-        for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
-          const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-          const auto& col = input[source];
-          if (Dictionary(col)) {
-            const auto s = StringColumnView(col).Get(row);
-            if (s) dict_text[out] += s->size();
-          }
-        }
+        for (size_t d = 0; d < dict_outs.size(); ++d) dict_outs[d].text_bytes += row_dict_sz[d];
         ++count;
       }
       selected = selected.first(std::max<size_t>(1, count));

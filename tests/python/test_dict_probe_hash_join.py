@@ -384,6 +384,10 @@ def test_dict_probe_selective_large_dict_partners_and_right_semi():
 
     for sql in [
         "SELECT COUNT(*) AS n, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l JOIN r ON l.k = r.k",
+        "SELECT COUNT(*) AS n, COUNT(r.w) AS nw, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l LEFT JOIN r ON l.k = r.k",
+        "SELECT COUNT(*) AS n, COUNT(r.w) AS nw, SUM(l.v) AS sv, SUM(r.w) AS sw FROM {L} l FULL OUTER JOIN r ON l.k = r.k",
+        "SELECT l.v, r.w FROM {L} l LEFT JOIN r ON l.k = r.k WHERE l.v BETWEEN 110000 AND 112000 ORDER BY l.v, r.w",
+        "SELECT l.v, r.w FROM {L} l FULL OUTER JOIN r ON l.k = r.k WHERE l.v IS NULL OR l.v BETWEEN 110000 AND 112000 ORDER BY l.v, r.w",
         "SELECT COUNT(*) AS n, SUM(r.w) AS sw FROM r WHERE EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k)",
         "SELECT COUNT(*) AS n, SUM(r.w) AS sw FROM r WHERE NOT EXISTS (SELECT 1 FROM {L} l WHERE l.k = r.k)",
         "SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
@@ -392,3 +396,32 @@ def test_dict_probe_selective_large_dict_partners_and_right_semi():
         got = sess.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
         exp = sess.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
         assert got == exp
+
+
+def test_dict_probe_large_dict_cache_respects_tight_limit_with_downstream_group_by():
+    # With a tight query memory limit, DictProbeCache stays within 1/16 of free memory (and yields
+    # via AddSpare) so a downstream GROUP BY / ORDER BY still succeeds with exact results.
+    n_dict = 70_000
+    dict_vals = pa.array([f"key_{i:06d}" for i in range(n_dict)], type=pa.string())
+    n_probe = 180_000
+    codes = [i % n_dict for i in range(n_probe)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 15_000), "v": pa.array([i % 17 for i in range(n_probe)], type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array([i % 17 for i in range(n_probe)], type=pa.int64())})
+    right = pa.table({
+        "k": pa.array([f"key_{i:06d}" for i in range(0, n_dict, 50)], type=pa.string()),
+        "w": pa.array([i % 11 for i in range(n_dict // 50)], type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=128 << 20)
+    sess_tight = qx.Session(rt, query_memory_limit=4 << 20)
+    sess_ref = qx.Session(rt, query_memory_limit=64 << 20)
+    sess_tight.register("ld", sess_tight.from_arrow(left_dict))
+    sess_tight.register("r", sess_tight.from_arrow(right))
+    sess_ref.register("lf", sess_ref.from_arrow(left_flat))
+    sess_ref.register("r", sess_ref.from_arrow(right))
+
+    sql = "SELECT r.w, COUNT(*) AS n, SUM(l.v) AS sv FROM {L} l LEFT JOIN r ON l.k = r.k GROUP BY r.w ORDER BY r.w"
+    got = sess_tight.sql(sql.format(L="ld")).collect().to_arrow().to_pylist()
+    exp = sess_ref.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+    assert got == exp
