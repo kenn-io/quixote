@@ -225,7 +225,7 @@ A lookup never changes the number of rows. The other table is an input or a tabl
 - An input has a key if it says so with `key`. The key of a table of groups are its groups: `sectors["drinks"]`, or
   `bars[sym, floor(ts, 5 min) - 5 min]`.
 - A cut can stand behind it: `orders[id - 1] through ts`.
-- **A table with `one group of` has one row and needs no key:** `size / whole.total`.
+- **A table with `one group of` has one row and needs no key:** `size / whole.total`. By itself it is that row, so `let w = whole` gives it a shorter name.
 - Missing finds missing, for a key as for a series: a row without a sector finds the group of the rows without one.
 
 ### Many rows

@@ -86,6 +86,19 @@ class ChosenOrder : public quixote::detail::Executor {
     return steps;
   }
 
+  // Keeps back the reads and writes that steps hand over. So a test sees what the others do meanwhile.
+  void HoldIo() {
+    std::lock_guard lock(mutex_);
+    holds_io_ = true;
+  }
+  // Lets those go that have been kept back so far, and returns how many. Those after them wait again.
+  std::size_t LetIoGo() {
+    std::lock_guard lock(mutex_);
+    for (auto& task : held_) tasks_.push_back(std::move(task));
+    changed_.notify_all();
+    return std::exchange(held_, {}).size();
+  }
+
   // Called when a step hands over a read or a write (false), and again when that begins (true). With one thread the step has
   // ended by then.
   std::function<void(bool)> on_io;
@@ -165,7 +178,8 @@ class ChosenOrder : public quixote::detail::Executor {
     std::lock_guard lock(mutex_);
     if (closed_) return false;
     if (kind == Kind::Io && on_io) on_io(false);
-    tasks_.push_back([this, task = std::move(task), kind]() mutable {
+    auto& tasks = kind == Kind::Io && holds_io_ ? held_ : tasks_;
+    tasks.push_back([this, task = std::move(task), kind]() mutable {
       const auto worked = std::exchange(works_, kind);
       if (kind == Kind::Io && on_io) on_io(true);
       task();
@@ -202,7 +216,8 @@ class ChosenOrder : public quixote::detail::Executor {
   const std::size_t contexts_;
   std::mutex mutex_;
   std::condition_variable changed_;
-  std::vector<std::function<void()>> tasks_;
+  std::vector<std::function<void()>> tasks_, held_;
+  bool holds_io_ = false;
   std::size_t running_ = 0, steps_ = 0;
   bool closed_ = false;
   std::mt19937_64 random_;

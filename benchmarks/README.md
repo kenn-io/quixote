@@ -252,6 +252,31 @@ other programs that it may have.
 we choose a commit. A suite goes on only at the commit where it began. So leave this checkout
 where it is until the set is complete, and name a second one with `--main` for that commit.
 
+## A billion taxi trips
+
+TPC-H and ClickBench read files that one program wrote at one time. The taxi benchmark reads what grew over
+twelve years: 154 files with 1,004,946,312 trips of New York's yellow taxis, from January 2014 to October 2026, as the city
+publishes them. Some are compressed with GZIP and some with ZSTD. Columns change their type or come later, a few dates are
+wrong, and some files say nothing about their smallest and largest values. `taxi/queries.py` has the 13 queries, each with a
+sentence about what it stands for. Two of them need more memory than they get, so they write to disk.
+
+The files take 14.6 GB. The queries need up to 11 GB more for a while, and a machine with 24 GB of memory. It has to be Linux.
+
+```sh
+uv run --no-project benchmarks/taxi/prepare.py build/taxi-data --download
+uv run --no-sync python benchmarks/taxi/benchdb_runner.py build --build-out build/taxi --scratch-dir build/taxi-scratch
+uv run --no-sync python benchmarks/taxi/benchdb_runner.py run --build-out build/taxi --corpus-dir build/taxi-data \
+  --scratch-dir build/taxi-scratch --results-dir build/taxi-results --threads 8
+```
+
+The download takes one file at a time with a pause after each, because the city's server refuses faster clients. With
+`--raw-dir`, `prepare.py` takes files that you already have. It accepts only the files whose checksum is in `files.json`.
+
+Each query runs once without a clock and then two or three times. `taxi.json` in the results has the time, the CPU time and the
+peak of the memory for each run. For queries that write to disk it also has how much they wrote. `queries.py` sets the memory limits, so a new default of the
+engine does not change the numbers. Every answer is compared with `answers.json`, which was checked with a second engine.
+`taxi/answers.py` makes that file again after a change of a query.
+
 ## Publishing results
 
 `scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
