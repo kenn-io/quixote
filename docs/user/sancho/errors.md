@@ -13,14 +13,15 @@ In Python, a mistake in the program raises `ValueError`, an incompatible input c
 
 ## Check a program as data
 
-Call `session.check_sancho(program, params=None, tables=None)` in Python, or `session.CheckSancho(...)` in C++, to check a program without running it. It returns an empty list if `sancho` would accept the program, or a list with the first mistake as a structured record. Empty tables with schemas are enough ([example](index.md#find-mistakes-before-there-are-data)).
+Call `session.check_sancho(program, params=None, tables=None, files=None)` in Python, or `session.CheckSancho(...)` in C++, to check a program without running it. It returns an empty list if `sancho` would accept the program, or a list with the first mistake as a structured record. Empty tables with schemas are enough ([example](index.md#find-mistakes-before-there-are-data)).
 
 | Field | Meaning |
 | --- | --- |
 | `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
+| `file` | The name of the [file](reuse.md#files) that has the mistake, or `None` for the program itself. |
 | `line`, `column`, `end_line`, `end_column` | The span, counted from 1 in characters. The end stands past the last character. |
 | `message`, `hint` | What is wrong, and what to write. `hint` can be empty. |
-| `uses` | When the error lies inside a [user-defined function](reuse.md#user-defined-functions), [definition](reuse.md#definitions-and-measures), or [table with parameters](reuse.md#tables-with-parameters), a list of call sites from innermost to the table. Each has `function` and the four position numbers. Otherwise empty. |
+| `uses` | When the error lies inside a [user-defined function](reuse.md#user-defined-functions), [definition](reuse.md#definitions-and-measures), or [table with parameters](reuse.md#tables-with-parameters), a list of call sites from innermost to the table. Each has `function`, `file` and the four position numbers. Otherwise empty. |
 
 ## Look-ahead and hindsight
 
@@ -102,6 +103,10 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `'trades' defines it, and 'fills' hands on only what it has all columns for` | Use `keep all` in `fills`, or define the formula again there. |
 | `'limit' is a value above and also a column of 'quotes'` | Inside a table with parameters, write `T.limit` for the column or rename the outer value. |
 | `there is no 'price' in 'quotes' above` | The template parameter's default column does not exist in this table; pass an argument such as `value: bid`. |
+| `there is no file 'library/bars.sancho'` | Give its text in `files`, under exactly this name. The second line lists the names that are there. |
+| `there is no 'wide' in library/bars.sancho` | The second line lists what the file declares. |
+| `'vwap' comes from library/prices.sancho already` | In one file a name means one thing. Rename your own, or take only one of both. |
+| `a file that others use has no `parameter`` | Make it a parameter of the function or the table that needs it. |
 | `the program needs values for its parameters: 'least', 'most'` | Pass them in `params`, or add defaults in the program. |
 
 ## Names, inputs, and syntax

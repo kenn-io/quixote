@@ -151,6 +151,14 @@ def test_python_frames():
         window(v.nth_value(0), None)
 
 
+def test_a_program_in_sancho_takes_a_value_from_a_file():
+    program = 'use one from "a"\n\ninput t\n  x : int\n\ntable r: each row of t\n  y = x + one\n'
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"x": [1, 2]}))
+        assert session.sancho(program, files={"a": "let one = 1\n"}).to_arrow()["y"].to_pylist() == [2, 3]
+        assert session.check_sancho(program, files={"a": "let one = 1 +\n"})[0]["file"] == "a"
+
+
 def test_a_value_of_a_wrong_type_is_named():
     x, by_time = qe.col("x"), qe.col("t").time_bucket
     total = x.sum().alias("s")

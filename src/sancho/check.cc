@@ -174,13 +174,25 @@ TableCore CheckInput(const Input& input) {
 struct Sight {
   const Pattern* pattern = nullptr;  // Null for all other text, which sees everything above it.
   bool defining = false;  // Whether the text is a definition, which is about the table itself. Else it is about the source of that.
+  const Seen* seen = nullptr;  // What the file sees that has the text, also further down.
 
-  bool OfConstant(const std::string& name) const { return !pattern || pattern->constants.contains(name); }
-  bool OfTable(const std::string& name) const { return !pattern || pattern->tables.contains(name); }
+  // The value or the table that the text calls so, by the name which that has inside. Null if there is none.
+  const std::string* ValueOf(const std::string& name) const { return Find(pattern ? pattern->constants : *seen, name); }
+  const std::string* TableOf(const std::string& name) const { return Find(pattern ? pattern->tables : *seen, name); }
+  static const std::string* Find(const Seen& in, const std::string& name) {
+    const auto at = in.find(name);
+    return at == in.end() ? nullptr : &at->second;
+  }
   // Whoever reads the text then does not know the columns of its source, nor how that is called where the text is used.
   bool SourceIsGiven() const { return pattern && pattern->Find(pattern->body.source); }
-  // Whether the text can call the table that it is about by the name which that has here.
-  bool KnowsItsTable() const { return defining ? !pattern : !SourceIsGiven(); }
+  // How the text calls the table that it is about. Nothing if it cannot: another file can have a table of its own with this name.
+  std::string NameOf(const TableCore& source) const {
+    if (pattern && defining) return Shown(pattern->name);
+    if (SourceIsGiven()) return pattern->body.source;
+    auto name = Shown(source.name);
+    const auto* const table = TableOf(name);
+    return table && *table == source.name ? name : "";
+  }
 
   // What a name means that is no row of a condition around it and that the text does not make itself. All who ask that ask here. If the name stands
   // `before_dot`, it is a row, and values play no part.
@@ -188,27 +200,31 @@ struct Sight {
   Is Of(const std::string& name, Place place, const TableCore& source, bool before_dot, const std::map<std::string, ValuePtr>& constants, const std::map<std::string, std::size_t>& tables) const {
     const auto* defined = DefinedIn(source, name);
     const bool row = defined && defined->kind == Defined::Kind::Row;
-    if (before_dot && KnowsItsTable() && name == source.name) {
+    if (before_dot && name == NameOf(source)) {
       if (row) Refuse(place, "'" + name + "' is the table itself and also a row that is defined in it", "choose another name for the row");
       return Is::Source;
     }
     if (row || (!before_dot && (defined || source.Find(name)))) {
-      NeedOneMeaning(name, place, source, row);
+      NeedOneMeaning(name, place, source, row, constants, tables);
       return Is::OfSource;
     }
-    if (!before_dot && OfConstant(name) && constants.contains(name)) return Is::Value;
-    return OfTable(name) && tables.contains(name) ? Is::Table : Is::Nothing;
+    if (!before_dot && Has(constants, ValueOf(name))) return Is::Value;
+    return Has(tables, TableOf(name)) ? Is::Table : Is::Nothing;
   }
 
  private:
-  // Whoever reads the text would take the name for what stands above it, and not for something of a table that is given.
-  void NeedOneMeaning(const std::string& name, Place place, const TableCore& source, bool row) const {
-    if (!SourceIsGiven() || (defining && pattern->columns.contains(name))) return;
-    const bool value = pattern->constants.contains(name);
-    if (!value && !pattern->tables.contains(name)) return;
-    Refuse(place, "'" + name + "' is a " + (value ? "value" : "table") + " above and also " + (row ? "defined in" : "a column of") + " '" + source.name + "'",
-           row ? "choose another name for the " + std::string(value ? "value" : "table") + ", or give the row a name with `let`"
-               : (!defining ? "write `" + pattern->body.source + "." + name + "` for the column, or " : "") + "choose another name for the " + (value ? "value" : "table"));
+  template <class Above>
+  static bool Has(const Above& above, const std::string* inside) { return inside && above.contains(*inside); }
+
+  // Whoever reads the text would take the name for what stands above it, and not for something of a table that is given or that only another file has.
+  void NeedOneMeaning(const std::string& name, Place place, const TableCore& source, bool row, const std::map<std::string, ValuePtr>& constants, const std::map<std::string, std::size_t>& tables) const {
+    if (pattern ? !SourceIsGiven() || (defining && pattern->columns.contains(name)) : !NameOf(source).empty()) return;
+    const bool value = Has(constants, ValueOf(name));
+    if (!value && !Has(tables, TableOf(name))) return;
+    const std::string what = value ? "value" : "table";
+    Refuse(place, "'" + name + "' is a " + what + " above and also " + (row ? "defined in" : "a column of") + " '" + source.name + "'" + (pattern ? "" : " in " + LineOf(source.place, place)),
+           pattern && row ? "choose another name for the " + what + ", or give the row a name with `let`"
+                          : (pattern && !defining ? "write `" + pattern->body.source + "." + name + "` for the column, or " : "") + "choose another name for the " + what);
   }
 };
 
@@ -227,7 +243,7 @@ struct ChosenRows {
   static Meant Here(Sight::Is is, const Sight& sight, const TableCore& source, const std::string& name) {
     if (is == Sight::Is::Value) return {"a value of the program", "give that value another name"};
     if (is != Sight::Is::OfSource) return {};
-    const auto own = sight.KnowsItsTable() ? source.name : sight.pattern ? sight.pattern->body.source : "";
+    const auto own = sight.NameOf(source);
     return {"that of the current row", own.empty() ? "" : "`" + own + "." + name + "` for the current row"};
   }
   bool Have(const std::string& column) const { return table.Find(column) || DefinedIn(table, column); }
@@ -374,7 +390,7 @@ class TableChecker {
         continue;
       }
       if (line.kind == Line::Kind::Let) {
-        if (const auto row = IsOnlyRow(*line.value) ? ByKey(*line.value, places_.at(line.value->text), {}) : Row(*line.value)) {
+        if (const auto row = IsOnlyRow(*line.value) ? ByKey(*line.value, PlaceOf(*line.value), {}) : Row(*line.value)) {
           Define(line);
           rows_[line.name] = *row;
           continue;
@@ -924,18 +940,19 @@ class TableChecker {
         if (const auto* defined = DefinedIn(source_, name)) return Use(name, *defined, place);
         if (!Grouped() || scope_ != Scope::Line) return OfSource(*source_.Find(name));
         NotHere(name, place);
-      case Sight::Is::Value: return OfProgram(name, place);
+      case Sight::Is::Value: return OfProgram(*sight_.ValueOf(name), place);
       case Sight::Is::Table: {
         if (chosen_ && chosen_->Have(name)) NotHere(name, place);
-        const auto& table = above_[places_.at(name)];
+        const auto& inside = *sight_.TableOf(name);
+        const auto& table = above_[places_.at(inside)];
         const auto column = table.columns.back().name;
-        if (name == source_.name && sight_.KnowsItsTable()) Refuse(place, "'" + name + "' is the table itself, and one value is needed", "write one of its columns, such as `" + column + "`");
+        if (name == sight_.NameOf(source_)) Refuse(place, "'" + name + "' is the table itself, and one value is needed", "write one of its columns, such as `" + column + "`");
         if (table.at_most_one) Refuse(place, "'" + name + "' is a row, and one value is needed", "write one of its columns, such as `" + name + "." + column + "`");
-        ManyRows(Node{.kind = Node::Kind::Table, .place = place, .text = name}, "last");
+        ManyRows(Node{.kind = Node::Kind::Table, .place = place, .text = inside}, "last");
       }
       case Sight::Is::Source: case Sight::Is::Nothing: break;
     }
-    if (constants_.contains(name))
+    if (const auto* below = Sight::Find(*sight_.seen, name); below && constants_.contains(*below))
       Refuse(place, "there is no '" + name + "' here", "a value with this name stands below `" + sight_.pattern->name + "`, which knows only what is above it: move it up, or make it a parameter");
     NotHere(name, place);
   }
@@ -978,6 +995,7 @@ class TableChecker {
     return Known(std::move(value));
   }
 
+  std::size_t PlaceOf(const Node& table) const { return places_.at(table.kind == Node::Kind::Name ? *sight_.TableOf(table.text) : table.text); }
   // The place of the table whose rows these are. The parser knows the name, but it can be that of this table.
   std::size_t Above(const Node& rows) const {
     const auto table = places_.find(rows.text);
@@ -1004,7 +1022,7 @@ class TableChecker {
 
   // The name of a table stands where one value is needed, or rows for a function.
   [[noreturn]] void ManyRows(const Node& table, const std::string& function, std::string column = {}) const {
-    const auto& other = above_[places_.at(table.text)];
+    const auto& other = above_[PlaceOf(table)];
     if (column.empty()) column = other.columns.back().name;
     const auto example = other.series.empty() || function != "last" ? function + "((" + Example(other, nullptr, true) + ")." + column + ")" : Example(other) + "." + column;
     Refuse(table.place, "'" + table.text + "' is a table with many rows", "write for example `" + example + "`");
@@ -1039,7 +1057,7 @@ class TableChecker {
 
   // Whether this is the name of a table with one row, by itself.
   bool IsOnlyRow(const Node& node) const {
-    return node.kind == Node::Kind::Name && node.place.use == table_.use && !IsOwn(node.text) && sight_.Of(node.text, node.place, source_, false, constants_, places_) == Sight::Is::Table && above_[places_.at(node.text)].at_most_one;
+    return node.kind == Node::Kind::Name && node.place.use == table_.use && !IsOwn(node.text) && sight_.Of(node.text, node.place, source_, false, constants_, places_) == Sight::Is::Table && above_[PlaceOf(node)].at_most_one;
   }
   // The step of the lookup, if `node` is one row of another table or a name for one.
   std::optional<std::size_t> Row(const Node& node) {
@@ -1088,7 +1106,7 @@ class TableChecker {
     else if (const auto many = Many(of)) table = &Seen(*many);
     else if (const auto row = Row(of)) table = &Seen(*row), can_lack = CanLack(*row);
     else if (Before(of) == Front::Source) return rows(source_) ? std::optional(OfDefined(node, *DefinedIn(source_, node.text), nullptr)) : std::nullopt;
-    else if (Before(of) == Front::Table && above_[places_.at(of.text)].at_most_one) table = &above_[places_.at(of.text)], can_lack = !table->exactly_one;
+    else if (Before(of) == Front::Table && above_[PlaceOf(of)].at_most_one) table = &above_[PlaceOf(of)], can_lack = !table->exactly_one;
     if (!table || !rows(*table)) return {};
     const auto& defined = *DefinedIn(*table, node.text);
     if (can_lack && !OnlyFindsWithRow(*defined.body))
@@ -1130,7 +1148,7 @@ class TableChecker {
     written_[&node] = step;
     if (!node.condition) return step;
     out_.steps.emplace_back(std::move(out));
-    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || (node.alias == source_.name && sight_.KnowsItsTable()))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
+    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == sight_.NameOf(source_))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
     const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step, &node});
     const ChosenRows chosen{above_[place], node, true};
     const auto* const around = std::exchange(chosen_, &chosen);
@@ -1347,7 +1365,7 @@ class TableChecker {
     Describe(left, one), Describe(right, other);
     if (one != other) return;
     const auto& side = *node.parts[0];
-    const auto name = side.kind == Node::Kind::Name || side.kind == Node::Kind::Column ? side.text : "size";
+    const auto name = side.kind == Node::Kind::Name || side.kind == Node::Kind::Column ? side.text : "x";
     const auto example = "`near." + name + (node.kind == Node::Kind::Same ? " same as " : " " + node.text + " ") + name + "`";
     std::string hint = "so this is the same for all rows";
     if (found) hint = "a name by itself is that of the current row, as in " + example;
@@ -1665,7 +1683,7 @@ class TableChecker {
       Unknown(node.text, node.place);
     }
     if (Before(of) == Front::Table) {
-      const auto table = places_.at(of.text);
+      const auto table = PlaceOf(of);
       const auto& other = above_[table];
       if (!other.at_most_one) ManyRows(of, "last", node.text);
       if (const auto* defined = defined_in(other)) return UseOf(node, *defined, of, {}, other.exactly_one ? std::nullopt : std::optional(ByKey(of, table, {})));
@@ -1720,6 +1738,7 @@ class TableChecker {
           {"row_number", "count(history of this)"}, {"cumsum", "sum(history of x)"}, {"cummax", "max(history of x)"}, {"cummin", "min(history of x)"}};
       if (const auto other = others.find(node.text); other != others.end()) Refuse(node.place, "there is no function '" + node.text + "'", "write `" + other->second + "`");
       if (words::Has(words::kFunctionsLater, node.text) ) NotYet(node.place, "the function `" + node.text + "`");
+      if (node.condition && node.parts.empty() && !node.along && node.place.use == table_.use) Refuse(node.place, "'" + source_.name + "' has no measure '" + node.text + "'", "a function of the program takes values, and has a `where` in its body");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
     return by_itself([&] { return Aggregate(node, aggregate->second); });
@@ -1820,7 +1839,7 @@ class TableChecker {
       const auto* rows = node.parts.empty() ? nullptr : node.parts[0].get();
       if (rows && rows->kind == Node::Kind::Column) rows = rows->parts[0].get();
       if (rows && rows->kind == Node::Kind::Between) rows = rows->parts[0].get();
-      const bool table = rows && (rows->kind == Node::Kind::Table || rows->kind == Node::Kind::Source || (rows->kind == Node::Kind::Name && sight_.OfTable(rows->text) && places_.contains(rows->text)));
+      const bool table = rows && (rows->kind == Node::Kind::Table || rows->kind == Node::Kind::Source || (rows->kind == Node::Kind::Name && sight_.TableOf(rows->text) && places_.contains(*sight_.TableOf(rows->text))));
       if (table) ManyRows(*rows, name);
       if ((op == Op::Min || op == Op::Max) && node.parts.size() > 1) Refuse(node.place, "`" + name + "` is for many rows", std::string("write `") + (op == Op::Min ? "least" : "greatest") + "(a, b)` for values of one row");
       const std::string x = pair ? (op == Op::Quantile ? "price, 0.9" : "price, size") : "price";
@@ -2070,7 +2089,7 @@ class ConstantChecker {
     }
     for (const auto& [name, value] : params)
       if (!names.contains(name))
-        Refuse({}, "there is a value for '" + name + "', and the program has no such parameter", known.empty() ? "it has none" : "it has " + sancho::List(known));
+        Refuse(program.start, "there is a value for '" + name + "', and the program has no such parameter", known.empty() ? "it has none" : "it has " + sancho::List(known));
     if (first) Refuse(*first, "the program needs values for its parameters: " + sancho::List(lacking), "the caller gives them by name, or the program has one, as in `parameter least : float = 0`");
   }
 
@@ -2079,7 +2098,7 @@ class ConstantChecker {
     for (; next_ < program_.constants.size() && program_.constants[next_].place.line < line; ++next_) {
       const auto& constant = program_.constants[next_];
       detail::ChargePlanWork();
-      TableChecker checker(nothing_, none_, places_, values_, uses_);
+      TableChecker checker(nothing_, none_, places_, values_, uses_, {.seen = &program_.seen[constant.file]});
       auto value = constant.type ? Parameter(constant, checker) : checker.Constant(*constant.value);
       values_.emplace(constant.name, std::move(value));
     }
@@ -2185,14 +2204,15 @@ class Meaning {
     switch (is) {
       case Sight::Is::OfSource: case Sight::Is::Value:
         if (is == Sight::Is::OfSource && defined) WriteOut(node, *defined);
-        else node.kind = is == Sight::Is::Value ? Node::Kind::Constant : Node::Kind::Field;
+        else if (is == Sight::Is::OfSource) node.kind = Node::Kind::Field;
+        else node.kind = Node::Kind::Constant, node.text = *sight_.ValueOf(node.text);
         node.bare = std::move(bare);
         return;
-      case Sight::Is::Table: if (node.text == table_.name) break; return OnlyRow(node);
+      case Sight::Is::Table: if (node.text == sight_.NameOf(table_)) break; return OnlyRow(node);
       case Sight::Is::Source: case Sight::Is::Nothing: break;
     }
     if (node.text == name_ && kind_ != Of::Argument) Refuse(node.place, "'" + node.text + "' uses itself", "a definition can only use those above it");
-    if (node.text == (sight_.defining && sight_.pattern ? sight_.pattern->name : table_.name))
+    if (node.text == sight_.NameOf(table_))
       Refuse(node.place, "'" + node.text + "' is the table itself, and one value is needed", "write one of its columns, such as `" + table_.columns.front().name + "`");
     const auto other = kind_ == Of::Argument && sight_.pattern ? ". This is a default, so write for example `" + name_ + ": …` where `" + sight_.pattern->name + "` is used" : std::string();
     Refuse(node.place, "there is no '" + node.text + "' in '" + table_.name + "' above", table_.name + " has " + ListOf(table_) + other);
@@ -2210,6 +2230,7 @@ class Meaning {
   }
   // A table above by itself is its only row.
   void OnlyRow(Node& node) const {
+    if (node.kind == Node::Kind::Name) node.text = *sight_.TableOf(node.text);
     if (!above_[places_.at(node.text)].at_most_one) Refuse(node.place, "'" + node.text + "' is a table with many rows", "write one of them, such as `last(" + node.text + " of sym through ts)`, or `" + node.text + "[id]`");
     node.kind = Node::Kind::ByKey;
   }
@@ -2248,8 +2269,9 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
   std::map<std::string, std::size_t> places;
   ConstantChecker constants(program, uses, params);
   // Gives a table its definitions. Each can use those above it.
-  const auto define = [&](std::size_t of, std::vector<Definition>& definitions, const Table* made = nullptr, Needless* needless = nullptr) {
-    const Sight sight{.pattern = made ? made->pattern.get() : nullptr, .defining = true};
+  const auto define = [&](std::size_t of, std::size_t file, std::vector<Definition>& definitions, const Table* made = nullptr, Needless* needless = nullptr) {
+    const auto* pattern = made ? made->pattern.get() : nullptr;
+    const Sight sight{.pattern = pattern, .defining = true, .seen = &program.seen[pattern ? pattern->file : file]};
     for (auto& definition : definitions) {
       detail::ChargePlanWork();
       const auto& [name, place, measure, body] = definition;
@@ -2282,7 +2304,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
     for (std::size_t i = 0; i < arguments.size(); ++i) {
       const auto& parameter = pattern.parameters[i];
       if (parameter.table) continue;
-      Meaning(core, of, places, constants.Above(table.place.line), parameter.name, Meaning::Of::Argument, Sight{.pattern = own[i] ? nullptr : &pattern}, uses).Settle(arguments[i]);
+      Meaning(core, of, places, constants.Above(table.place.line), parameter.name, Meaning::Of::Argument, Sight{.pattern = own[i] ? nullptr : &pattern, .seen = &program.seen[own[i] ? table.file : pattern.file]}, uses).Settle(arguments[i]);
       NeedSettled(*arguments[i], parameter.name);
     }
     return WriteTable(table, arguments, uses);
@@ -2295,7 +2317,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
     Settle(core.back(), core);
   }
   for (auto& table : program.tables) {
-    for (; given < program.inputs.size() && program.inputs[given].place.line < table.place.line; ++given) define(given, program.inputs[given].definitions);
+    for (; given < program.inputs.size() && program.inputs[given].place.line < table.place.line; ++given) define(given, program.inputs[given].file, program.inputs[given].definitions);
     std::vector<Place> marks;
     Needless* unused = nullptr;
     if (table.pattern) {
@@ -2304,7 +2326,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
       pattern = table.pattern.get();
       unused = &tables.emplace_back();
     }
-    auto checked = TableChecker(table, core, places, constants.Above(table.place.line), uses, {.pattern = table.pattern.get()}, unused).Run();
+    auto checked = TableChecker(table, core, places, constants.Above(table.place.line), uses, {.pattern = table.pattern.get(), .seen = &program.seen[table.pattern ? table.pattern->file : table.file]}, unused).Run();
     if (unused && table.hindsight && !checked.clock) marks.push_back(table.pattern->place);
     Settle(checked, core, unused ? &marks : nullptr);
     for (const auto place : marks) unused->needless.try_emplace(Needless::Of(place), place, "`hindsight`");
@@ -2315,7 +2337,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
       core.push_back(std::move(picked));
     }
     places[table.name] = core.size() - 1;
-    define(core.size() - 1, table.definitions, &table, unused);
+    define(core.size() - 1, table.file, table.definitions, &table, unused);
   }
   // What is of no use for one table can be right for another one. But something has to need it.
   for (const auto& [line, made] : needless) {
@@ -2328,7 +2350,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
       Refuse(place, "no table that is made with `" + pattern->name + "` needs this " + what.second, what.second == "`otherwise`" ? "the value before it is never missing: leave it out" : "leave out the mark");
     }
   }
-  for (; given < program.inputs.size(); ++given) define(given, program.inputs[given].definitions);
+  for (; given < program.inputs.size(); ++given) define(given, program.inputs[given].file, program.inputs[given].definitions);
   (void)constants.Above(std::size_t(-1));
   for (const auto& column : core.back().columns)
     if (column.type.kind == Kind::Period) Refuse(column.place, "'" + column.name + "' is a number of days or months, and a result has none");

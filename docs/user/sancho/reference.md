@@ -427,12 +427,13 @@ column before it reads any data. An empty text `""` is a value, not `missing`: `
 
 | From | Call | Gives |
 | --- | --- | --- |
-| Python | `session.sancho(program, params=None, tables=None)` | a lazy `Query`, as `session.sql` does |
-| C++ | `session.Sancho(program, params, tables)` | a `quixote::Query` |
+| Python | `session.sancho(program, params=None, tables=None, files=None)` | a lazy `Query`, as `session.sql` does |
+| C++ | `session.Sancho(program, params, tables, files)` | a `quixote::Query` |
 | ADBC | statement option `quixote.statement.language` = `sancho`, then the program as the query | the Arrow stream of the result |
 
 `tables` maps names to sources for this call only, and its names come before those of the
-session. `params` maps the names of [parameters](reuse.md#program-values-and-parameters) to their values. A column of the result whose type has no `?` is
+session. `params` maps the names of [parameters](reuse.md#program-values-and-parameters) to their values, and `files` the names of the [files](reuse.md#files) that
+the program uses to their texts. A column of the result whose type has no `?` is
 marked as not nullable in the Arrow schema.
 
 To check a program without reading data, see [`session.check_sancho` and diagnostics](errors.md#check-a-program-as-data).
@@ -445,7 +446,7 @@ All error messages, Python exception types, and `check_sancho` fields now have t
 
 These belong to the language, and the message for them ends with `is not supported yet`:
 
-- **Declarations:** `use`, and a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
+- **Declarations:** a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
 - **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
@@ -475,6 +476,7 @@ depends on the later trades too, so beside a single trade it tells the future.
 ```text
 program  = declaration { declaration } ;                  at least one table
 declaration = input | table | pattern | made
+         | "use" name { "," name } "from" text nl
          | "let" name "=" value nl
          | "parameter" name ":" type [ "=" value ] nl
          | "function" name "(" name { "," name } ")" "=" value nl ;

@@ -164,14 +164,24 @@ class _RuntimeStats(TypedDict):
     imported_logical_bytes: int
     metadata_logical_bytes: int
 
+class _SanchoUse(TypedDict):
+    function: str
+    file: str | None
+    line: int
+    column: int
+    end_line: int
+    end_column: int
+
 class _SanchoMistake(TypedDict):
     kind: Literal["invalid", "type", "not_supported"]
+    file: str | None
     line: int
     column: int
     end_line: int
     end_column: int
     message: str
     hint: str
+    uses: list[_SanchoUse]
 
 class Runtime:
     def __init__(self, *, cpu_threads: int | None = None, io_threads: int | None = None,
@@ -212,9 +222,9 @@ class Session:
             tables: Mapping[str, object] | None = None,
             python_tables: bool = False) -> Query: ...
     def sancho(self, program: str, *, params: Mapping[str, _Scalar | Expr | None] | None = None,
-               tables: Mapping[str, object] | None = None) -> Query: ...
+               tables: Mapping[str, object] | None = None, files: Mapping[str, str] | None = None) -> Query: ...
     def check_sancho(self, program: str, *, params: Mapping[str, _Scalar | Expr | None] | None = None,
-                     tables: Mapping[str, object] | None = None) -> list[_SanchoMistake]: ...
+                     tables: Mapping[str, object] | None = None, files: Mapping[str, str] | None = None) -> list[_SanchoMistake]: ...
     def execute(self, statement: str, *, params: Sequence[_Scalar | Expr | None] | None = None,
                 tables: Mapping[str, object] | None = None,
                 memory_limit: _Bytes | None = None, max_contexts: int | None = None,

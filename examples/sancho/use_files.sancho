@@ -1,0 +1,15 @@
+use bars from "library/bars.sancho"
+use vwap from "library/prices.sancho"
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table minutes = bars(trades, 5 min)
+
+table result: each row of minutes
+  keep close, shares
+  day = vwap((trades of sym before start + 5 min).price,
+             (trades of sym before start + 5 min).size)

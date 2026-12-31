@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,6 +26,7 @@ struct FormatError : std::runtime_error {
 struct Record {
   bool query = false;    // Its rows are compared. Also for a program that has to work.
   bool program = false;  // `sql` is a program in Sancho.
+  std::shared_ptr<const std::map<std::string, std::string>> files{};  // Of a program: the texts of the files above it that it can use.
   std::size_t first = 0, line = 0, end = 0;  // Counted from 1: where its comment begins, its first word, and its last line.
   std::string sql{};
   std::string loop{};  // Such as "x = 3, y = a".

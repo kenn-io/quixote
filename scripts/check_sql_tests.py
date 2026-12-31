@@ -193,7 +193,8 @@ class SlowSancho(DuckDB):
             def __missing__(self, name):
                 return engine.query(f'SELECT * FROM "{name}"')
 
-        self.compare_roles(test["sql"], test["core"])
+        if not any(line.startswith("use ") for line in test["sql"].splitlines()):  # That reads one text. The random programs that are cut into files have the same core as in one text.
+            self.compare_roles(test["sql"], test["core"])
         return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):
@@ -219,7 +220,7 @@ class Quixote:
         return False
 
     def program(self, test):
-        return self.valid(self.session.sancho(test["sql"]))
+        return self.valid(self.session.sancho(test["sql"], files=test["files"]))
 
     def collect(self, session, sql):
         return self.valid(session.sql(sql))
@@ -266,7 +267,7 @@ class QuixoteCopies(Quixote):
         return self.collect(self.copy(), sql)
 
     def program(self, test):
-        return self.valid(self.copy().sancho(test["sql"]))
+        return self.valid(self.copy().sancho(test["sql"], files=test["files"]))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
