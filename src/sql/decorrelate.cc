@@ -5295,8 +5295,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // The keys of an empty map have the type of the one that is looked for.
         const bool open = HasNoType(PartOf(m.untyped_parts, "key"));
         auto key = BindCompared(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(m.type.key_field().type));
-        if (open && !key.is_untyped_null) m = CoerceTo(st, std::move(m), Type::Map(key.type, m.type.item_field().type), ast.args[0].pos);
-        BoundVal keys{m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, m.has_param};
+        if (open && !key.is_untyped_null) {
+          const auto type = Type::Map(key.type, m.type.item_field().type);
+          m = CoerceTo(st, std::move(m), type, ast.args[0].pos);
+        }
+        BoundVal keys{m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, m.has_param, UntypedPart("", PartOf(m.untyped_parts, "key"))};
         return {FindInList(st, std::move(keys), std::move(key), ast.args[1].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_entries") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

@@ -254,6 +254,13 @@ SELECT map_contains(MAP {}, DATE '2026-01-01') AS a, map_contains(MAP {}, [1]) A
 a boolean  b boolean  c boolean  d boolean  e boolean  f boolean  g boolean
 false      false      false      false      false      false      false
 
+# So does a part of a key that has no type.
+query
+SELECT map_contains(MAP {[NULL]: 1}, [NULL::DATE]) AS a, map_contains(MAP {[NULL]: 1}, [DATE '2026-01-01']) AS b, map_contains(MAP {[]: 1}, ['x']) AS c, map_contains(MAP {{'x': NULL, 'y': 1}: 1}, {'x': NULL::DATE, 'y': 1}) AS d, map_contains(MAP {[NULL]: 1}, [NULL]) AS e
+----
+a boolean  b boolean  c boolean  d boolean  e boolean
+true       false      false      true       true
+
 # The keys and values of a map without types take them from what they meet, too.
 query
 SELECT map_keys(MAP {})::DATE[] AS a, map_values(MAP {})::TEXT[] AS b, map_values(MAP {'a': NULL})::DATE[] AS c, coalesce(map_values(MAP {'a': NULL}), ['x']) AS d, map_keys(MAP {'a': NULL}) AS e, map_values(MAP {'a': NULL, 'b': 2})::DOUBLE[] AS f, list_contains(map_keys(MAP {}), 'x') AS g
