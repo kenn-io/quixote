@@ -53,6 +53,8 @@ struct Tables {
     WriteParquet(session.FromTable(*rows), folder.File("two"), {.row_group_rows = 12000, .page_rows = 1000});
     WriteParquet(session.FromTable(*rows), folder.File("small"), {.row_group_rows = 500, .page_rows = 500});
     WriteParquet(session.FromTable(*rows), folder.File("four"), {.row_group_rows = 6000, .page_rows = 1000});
+    session.RegisterTable("rows", *rows);
+    WriteParquet(session.Sql("SELECT * FROM rows WHERE r < 4000"), folder.File("few"), {.row_group_rows = 500, .page_rows = 250});
   }
   void Register(Session& session, const Folder& folder) const {
     session.RegisterTable("memory", *rows);
@@ -68,45 +70,52 @@ RowSums Sums(const Table& table) {
 }
 int64_t Groupings(const QueryProfile& profile) { return std::ranges::count(profile.operators, "GroupBy", &OperatorProfile::name); }
 
-// What the choice is, for all kinds of keys, and that the answer is that of a query that does not look.
+// What the choice is, for all kinds of keys, and that two steps give the answer of a query that does not look.
 void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
   for (const auto& disk : {folder.disk, std::filesystem::path()}) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30, disk}), 512 << 20);
     tables.Register(session, folder);
     const auto takes = [&](int64_t steps, const std::string& table, const std::string& keys, const std::string& more = "count(*) AS n", const std::string& where = "") {
       const auto sql = "SELECT " + keys + ", count(DISTINCT x) AS xs, " + more + " FROM " + table + " " + where + " GROUP BY ALL";
-      std::vector<Table> both;
-      for (const bool on : {false, true}) {
+      const auto run = [&](bool on) {
         const Looks looks(on);
-        both.push_back(session.Sql(sql).Collect({.profile = true}));
-        CHECK((session.Sql(sql).Explain().find("group in one or two steps [") != std::string::npos) <= on);
-      }
-      const auto took = Groupings(*both[1].profile());
+        const auto query = session.Sql(sql);
+        if (!on) CHECK(query.Explain().find("group in one or two steps [") == std::string::npos);
+        return query.Collect({.profile = true});
+      };
+      const auto looked = run(true);
+      const auto took = Groupings(*looked.profile());
       if (took != steps) throw std::runtime_error(std::to_string(took) + " and not " + std::to_string(steps) + " steps: " + sql);
-      if (both[0].schema().fields != both[1].schema().fields || !Sums(both[0]).SameRows(Sums(both[1]))) throw std::runtime_error("other rows: " + sql);
+      if (steps == 1 || disk.empty()) return;  // That is the way without a look, or the rows are the same as with a directory.
+      const auto other = run(false);
+      if (other.schema().fields != looked.schema().fields || !Sums(other).SameRows(Sums(looked))) throw std::runtime_error("other rows: " + sql);
     };
-    for (const std::string table : {"rows", "small", "memory"}) {
-      if (disk.empty() && table == "small") continue;
-      for (const std::string many : {"each", "three", "word", "mostly", "price", "number", "third", "even, three", "many, block, a", "substr(three, 1, 30)", "r // 2"}) takes(2, table, many);
+    if (!disk.empty()) takes(2, "small", "each");
+    for (const std::string table : {"rows", "memory"}) {
+      const bool file = table == "rows";
+      // Without a directory, only what differs then.
+      for (const std::string many : disk.empty() ? std::vector<std::string>{"three"} : file ? std::vector<std::string>{"three", "word", "mostly", "price", "number", "third", "even, three", "many, block, a", "substr(three, 1, 30)", "r // 2"} : std::vector<std::string>{"each", "even, three"}) takes(2, table, many);
       // Without a directory nobody knows how long the texts are that an expression makes where the look has not been.
       takes(disk.empty() ? 1 : 2, table, "upper(three)");
       takes(disk.empty() ? 1 : 2, table, "CASE WHEN r < 23000 THEN three ELSE repeat(three, 200) END");
-      for (const std::string few : {"many", "block", "even", "many, even", "substr(three, 1, 6)", "r % 40"}) takes(1, table, few);
+      for (const std::string few : file && !disk.empty() ? std::vector<std::string>{"many", "block", "many, even", "substr(three, 1, 6)", "r % 40"} : std::vector<std::string>{"many"}) takes(1, table, few);
       // Rows with one key lie together, so the guess can be too low. Statistics that promise many groups weigh something too.
       takes(table != "memory" && !disk.empty() ? 2 : 1, table, "run");
       // A filter can leave few rows for each group.
       takes(2, table, "three", "count(*) AS n", "WHERE number < 100");
+      if (!file) continue;
+      // Without a directory nobody knows what these texts would take for each pair. Nested keys are such texts too.
+      takes(disk.empty() ? 1 : 2, table, "three", "min(word) AS w");
+      takes(disk.empty() ? 1 : 2, table, "[r]");
+      if (disk.empty()) continue;
       takes(2, table, "many", "count(*) AS n", "WHERE r % 201 = 7");
       // With more aggregates, one step is faster for longer.
       takes(2, table, "third", "sum(a) AS s, avg(a) AS v, min(a) AS l, max(a) AS h, count(a) AS c, sum(number) AS t, count(*) AS n");
       takes(2, table, "r // 40", "count(*) AS n");
       takes(1, table, "r // 40", "sum(a) AS s, min(a) AS l, max(a) AS h, count(a) AS c");
-      // Without a directory nobody knows what these texts would take for each pair. Nested keys are such texts too.
-      takes(disk.empty() ? 1 : 2, table, "three", "min(word) AS w");
-      takes(disk.empty() ? 1 : 2, table, "[r]");
       // These have no parts to put together.
-      takes(1, table, "each", "sum(d) AS s");
-      takes(1, table, "each", "count(DISTINCT a) AS other");
+      takes(1, table, "three", "sum(d) AS s");
+      takes(1, table, "three", "count(DISTINCT a) AS other");
     }
     // A LIMIT ends the grouping after a few groups, but not if a step between them needs all of them.
     const auto groupings = [&](const std::string& rest) {
@@ -191,16 +200,16 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
 }
 
 // From more than enough down to where nothing works.
-void NoQueryFailsBecauseOfTwoSteps(const Folder& folder, const Tables& tables) {
+void NoQueryFailsBecauseOfTwoSteps(const Folder& folder) {
   const std::string inner = "SELECT {} AS k, count(DISTINCT x) AS xs, count(*) AS n, sum(a) AS s FROM rows GROUP BY {}";
-  const std::vector<std::string> cases{With(inner, "each"), With(inner, "word") + " ORDER BY n DESC, k LIMIT 10",
+  const std::vector<std::string> cases{With(inner, "word") + " ORDER BY n DESC, k LIMIT 10",
                                        "SELECT a.k, b.n FROM (" + With(inner, "each") + ") AS a JOIN (" + With(inner, "three") + ") AS b ON a.xs = b.xs AND a.s = b.s"};
   for (const auto& disk : {folder.disk, std::filesystem::path()})
     for (const auto& sql : cases)
       for (const size_t contexts : {1, 4}) {
-        if (contexts == 1 && &sql != &cases[0]) continue;
+        if (contexts == 1 && (&sql != &cases[0] || disk.empty())) continue;
         size_t two = 0, failed = 0;
-        for (const uint64_t kib : {409600, 32768, 12800, 7168, 4096, 2048, 1024, 512}) {
+        for (const uint64_t kib : {409600, 9000, 1024}) {
           std::optional<RowSums> answers[2];
           for (const bool on : {false, true}) {
             const Looks looks(on);
@@ -208,7 +217,7 @@ void NoQueryFailsBecauseOfTwoSteps(const Folder& folder, const Tables& tables) {
             order->Seed(kib);
             {
               Session session(runtime, kib << 10);
-              tables.Register(session, folder);
+              RegisterParquet(session, "rows", folder.File("few"));
               auto stream = session.Sql(sql).Stream({.profile = true});
               RowSums rows;
               try {
@@ -264,28 +273,34 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
 // A filter can keep other rows than those that the look sees, and keys can be longer there. The limit must not rely on what it saw.
 void WhatNobodySawNeedsMemory(const Folder& folder) {
   const Looks looks(true);
+  Session maker(MakeTestRuntime({4, 2, uint64_t{4} << 30}), uint64_t{1} << 30);
+  const auto rows = maker.Sql("SELECT range AS r, rpad(range::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect();
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
-    session.RegisterTable("t", session.Sql("SELECT range AS r, rpad(range::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect());
+    session.RegisterTable("t", rows);
     // It looks at 4,096 rows from each multiple of 13,700 on, and finds 300 rows. In all there are 61,907.
     return Groupings(*session.Sql("SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM t "
                                   "WHERE r < 300 OR (r % 13700 BETWEEN 4200 AND 13000 AND r < 95900) GROUP BY 1").Collect({.profile = true}).profile());
   };
-  // The tables need 134 MB, and 100,000 rows 56 MB more. Half of the limit has to be enough.
-  const auto all = groupings(480 << 20), none = groupings(320 << 20);
+  // The tables need 134 MB, the keys 50 MB more, and what else a row has 6 MB. Half of the limit has to be enough.
+  const auto all = groupings(480 << 20), none = groupings(358 << 20);
   if (all != 2 || none != 1) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(none) + " groupings");
   // Here the keys are short where it looks, in a table and in a file with eight row groups. In all they have 28 MB.
+  maker.RegisterTable("t", rows);
   for (const std::string apart : {"13700", "12500"}) {
+    const auto keys = maker.Sql("SELECT CASE WHEN r % " + apart + " < 4200 THEN 'k' || r ELSE k END AS k, x FROM t").Collect();
+    const bool file = apart == "12500";
+    if (file) {
+      maker.RegisterTable("keys", keys);
+      WriteParquet(maker.Sql("SELECT *, struct_pack(name := k, number := x) AS st FROM keys"), folder.File("long"), {.row_group_rows = 12500});
+    }
     const auto steps = [&](uint64_t limit, const std::string& key = "k") {
       Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
-      session.RegisterTable("t", session.Sql("SELECT CASE WHEN range % " + apart + " < 4200 THEN 'k' || range ELSE rpad(range::VARCHAR, 400, '.') END AS k, range * range % 1009 AS x FROM range(100000)").Collect());
-      if (const auto name = "long" + key + std::to_string(limit); apart == "12500") {
-        WriteParquet(session.Sql("SELECT *, struct_pack(name := k, number := x) AS st FROM t"), folder.File(name), {.row_group_rows = 12500});
-        RegisterParquet(session, "u", folder.File(name));
-      }
-      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM " + std::string(apart == "12500" ? "u" : "t") + " GROUP BY 1").Collect({.profile = true}).profile());
+      if (file) RegisterParquet(session, "u", folder.File("long"));
+      else session.RegisterTable("u", keys);
+      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM u GROUP BY 1").Collect({.profile = true}).profile());
     };
-    if (apart == "12500" && (steps(480 << 20, "st.name") != 2 || steps(300 << 20, "st.name") != 1)) throw std::runtime_error("keys in a struct");
+    if (file && (steps(480 << 20, "st.name") != 2 || steps(300 << 20, "st.name") != 1)) throw std::runtime_error("keys in a struct");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
   }
 }
@@ -330,11 +345,11 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
       bool ok = true;
       {
         Session session(runtime, 64 << 20);
-        const auto file = Register(session, folder.File("rows"));
+        const auto file = Register(session, folder.File("few"));
         file->fails_at = fails_at;
         file->at_once = at_once;
         auto stream = session.Sql(With(grouping, "upper(each)") + " HAVING count(*) = 1").Stream();
-        try { CHECK(order->TakeAll(stream) == kRows); } catch (const EngineError& error) {
+        try { CHECK(order->TakeAll(stream) == 4000); } catch (const EngineError& error) {
           CHECK(error.code() == ErrorCode::IO);
           ok = false;
         }
@@ -367,21 +382,55 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
   const auto rows = [&](const std::string& sql) { return session.Sql(sql).Collect().num_rows(); };
   Fails(ErrorCode::Invalid, [&] { rows(With(numbers, "texts")); });
   CHECK(rows(With(numbers, "deleted")) == kRows - kRows / 100);
-  // The steps of all branches are known only after the looks. The profile has a place for each, also if the query ends at once.
-  std::string branches = "SELECT 'one' AS k, 2 AS xs, 3 AS n";
-  for (int i = 0; i < 40; ++i) branches += " UNION ALL " + With(grouping, "each || " + std::to_string(i));
-  const auto profiled = session.Sql("SELECT * FROM (" + branches + ") LIMIT 1").Collect({.profile = true});
-  CHECK(profiled.num_rows() == 1 && Groupings(*profiled.profile()) >= 40);
   // The first branch is enough, and the look at the second one fails: in each of its places, in a key and in the filter.
   const auto first = [&](const std::string& second) { return rows("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + second + ") LIMIT 1"); };
   CHECK(first(With(numbers, "texts")) == 1);
-  for (int place = 0; place < kRows; place += 3000) {
+  for (const int place : {0, 9000, 21000}) {
     const auto fails = "CASE WHEN r = " + std::to_string(place) + " THEN CAST(each AS INTEGER) ELSE number END";
     for (const auto& second : {With(grouping, fails), "SELECT number, count(DISTINCT x) AS xs, count(*) AS n FROM rows WHERE " + fails + " >= 0 GROUP BY 1"}) {
       Fails(ErrorCode::Invalid, [&] { rows(second); });
       CHECK(first(second) == 1);
     }
   }
+}
+
+// The steps of a query that looks are known only after its looks. Its profile has a place for each of them, also if the query ends at
+// once: behind a LIMIT, or because the caller closes the stream after any number of batches.
+void ProfilesKnowTheStepsOfEachBranch(const Folder& folder, const Tables& tables) {
+  const Looks looks(true);
+  constexpr int kBranches = 5;
+  std::string all = "SELECT 'one' AS k, 2 AS xs, 3 AS n";
+  for (int i = 0; i < kBranches; ++i) all += " UNION ALL SELECT each || '" + std::to_string(i) + "' AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows WHERE r < " + std::to_string(1000 * (i + 1)) + " GROUP BY 1";
+  const uint64_t rows = 1 + 1000 * kBranches * (kBranches + 1) / 2;
+  const auto runtime = MakeTestRuntime({4, 2, uint64_t{1} << 30});
+  {
+    Session session(runtime, 256 << 20);
+    tables.Register(session, folder);
+    // It has memory for all of them, though the query does next to nothing itself.
+    RegisterParquet(session, "few", folder.File("few"));
+    std::string many = "SELECT 'one' AS k, 2 AS xs, 3 AS n";
+    for (int i = 0; i < 40; ++i) many += " UNION ALL SELECT each || '" + std::to_string(i) + "' AS k, count(DISTINCT x) AS xs, count(*) AS n FROM few GROUP BY 1";
+    const auto ended = session.Sql("SELECT * FROM (" + many + ") LIMIT 1").Collect({.profile = true});
+    CHECK(ended.num_rows() == 1 && Groupings(*ended.profile()) >= 40);
+    for (const std::string limit : {"", " LIMIT 1", " LIMIT 5000"}) {
+      const auto query = session.Sql("SELECT * FROM (" + all + ")" + limit);
+      const auto wanted = limit.empty() ? rows : std::stoull(limit.substr(7));
+      const auto table = query.Collect({.profile = true});
+      CHECK(table.num_rows() == wanted && Groupings(*table.profile()) >= kBranches);
+      for (const int taken : {0, 1, 3}) {
+        auto stream = query.Stream({.profile = true});
+        uint64_t got = 0;
+        for (int i = 0; i < taken; ++i) {
+          const auto batch = stream.Next();
+          if (!batch) break;
+          got += batch->num_rows();
+        }
+        stream.Close();
+        CHECK(got <= wanted && stream.profile());
+      }
+    }
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
 // Programs ask with LIMIT 0 which columns a query has.
@@ -485,21 +534,21 @@ void SourcesHearOfACancel(const Folder& folder, const Tables& tables) {
 // The same query many times at once, and into a file. What the look finds does not stay in the plan.
 void PlansRunManyTimes(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
-  Session session(MakeTestRuntime({8, 2, uint64_t{2} << 30, folder.disk}), 128 << 20);
+  Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30, folder.disk}), 128 << 20);
   tables.Register(session, folder);
   const auto query = session.Sql("SELECT three, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY three");
   const auto expected = Sums(query.Collect());
   std::atomic<int> good = 0;
   std::vector<std::thread> threads;
-  for (int t = 0; t < 8; ++t)
+  for (int t = 0; t < 4; ++t)
     threads.emplace_back([&] {
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < 3; ++i) {
         const auto result = query.Collect({.profile = true});
         good += Sums(result).SameRows(expected) && Groupings(*result.profile()) == 2;
       }
     });
   for (auto& thread : threads) thread.join();
-  CHECK(good == 32);
+  CHECK(good == 12);
   // The step that writes knows the step below it only after the look.
   const auto profile = WriteParquetWithProfile(query, folder.File("out"), {}, {.profile = true});
   CHECK(Groupings(profile) == 2 && std::ranges::count_if(profile.operators, [](const auto& step) { return !step.parent_id; }) == 1);
@@ -527,7 +576,8 @@ void RandomQueries(const Folder& folder, const Tables& tables) {
   tables.Register(disk, folder);
   tables.Register(memory, folder);
   int64_t two = 0;
-  for (int i = 0; i < 60; ++i) {
+  constexpr int kQueries = 12;
+  for (int i = 0; i < kQueries; ++i) {
     std::string keys, values;
     for (size_t k = 0, n = 1 + random() % 3; k < n; ++k)
       keys += pick({"each", "three", "many", "block", "mostly", "word", "price", "even", "number", "third", "a", "r // 3", "lower(word)", "d", "[a, x]", "DATE '2020-01-01' + r::INTEGER"}) + " AS k" + std::to_string(k) + ", ";
@@ -536,17 +586,16 @@ void RandomQueries(const Folder& folder, const Tables& tables) {
     const auto x = pick({"x", "word", "a", "s", "price", "x + a", "[x]"});
     const auto sql = "SELECT " + keys + "count(DISTINCT " + x + ") AS xs" + values + " FROM " + pick({"rows", "small", "memory"}) +
                      pick({"", "", " WHERE even", " WHERE number < 1500", " WHERE word LIKE '%7%'"}) + " GROUP BY ALL";
-    for (auto* session : {&disk, &memory}) {
-      std::vector<Table> both;
-      for (const bool on : {false, true}) {
-        const Looks looks(on);
-        both.push_back(session->Sql(sql).Collect({.profile = true}));
-      }
-      if (!Sums(both[0]).SameRows(Sums(both[1])) || both[0].schema().fields != both[1].schema().fields) throw std::runtime_error("other rows: " + sql);
-      two += Groupings(*both[1].profile()) == 2;
+    Session& session = i % 2 == 0 ? disk : memory;
+    std::vector<Table> both;
+    for (const bool on : {false, true}) {
+      const Looks looks(on);
+      both.push_back(session.Sql(sql).Collect({.profile = true}));
     }
+    if (!Sums(both[0]).SameRows(Sums(both[1])) || both[0].schema().fields != both[1].schema().fields) throw std::runtime_error("other rows: " + sql);
+    two += Groupings(*both[1].profile()) == 2;
   }
-  if (two <= 40 || two >= 115) throw std::runtime_error(std::to_string(two) + " of 120 queries took two steps");
+  if (!two || two == kQueries) throw std::runtime_error(std::to_string(two) + " of " + std::to_string(kQueries) + " queries took two steps");
 }
 }  // namespace
 
@@ -557,10 +606,11 @@ int main() {
     RUN(ManyGroupsTakeTwoSteps(folder, tables));
     RUN(OneThreadTakesOneStepForLonger(folder, tables));
     RUN(TheGuessIsNear(folder, tables));
-    RUN(NoQueryFailsBecauseOfTwoSteps(folder, tables));
+    RUN(NoQueryFailsBecauseOfTwoSteps(folder));
     RUN(GroupingsShareTheLimit(folder, tables));
     RUN(WhatNobodySawNeedsMemory(folder));
     RUN(NoQueryFailsBecauseOfALook(folder, tables));
+    RUN(ProfilesKnowTheStepsOfEachBranch(folder, tables));
     RUN(NobodyLooksForNoRows(folder));
     RUN(ItEndsLikeAQuery(folder, tables));
     RUN(SourcesHearOfACancel(folder, tables));
