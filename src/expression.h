@@ -337,6 +337,9 @@ inline bool CanFailOnARow(Op op) {
 }
 // The `value` of an Avg whose result is an Int64: the nearest integer to the exact average, and the even one of two that are as near.
 constexpr int64_t kWholeAverage = 1;
+// The `value` of a Divide of an exact sum by the number of its values: the average that an Avg over these values gives, which is
+// rounded once. `left` is a whole number or a decimal with the scale of the values.
+constexpr int64_t kAverageOfSum = 1;
 // The `value` of a FindText node.
 enum class TextPlace { Anywhere, Begin, End };
 // The `value` of a MathFunction node.
@@ -520,6 +523,7 @@ struct BoundExpr {
   // `length` says whether they read the place.
   std::vector<TreePtr<const BoundExpr>> part_casts;
   // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
+  // DistinctInTwoSteps makes some whose result, or whose operand, is such a total itself, as a DECIMAL(38, 0).
   bool exact_sum = false;
   // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
   bool can_overflow = false;

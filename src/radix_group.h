@@ -50,7 +50,7 @@ struct RadixGroupLayout {
     uint8_t bytes;
     bool input_wide128 = false;
     size_t offset = 0;
-    uint8_t exact = 0;  // Of SumInt: 1 for a checked sum of signed values, 2 for one of unsigned values.
+    uint8_t exact = 0;  // Of SumInt: 1 for a checked sum of signed values, 2 for one of unsigned values, 3 for one of 128 bits.
   };
   struct StrRef {
     uint32_t offset;
