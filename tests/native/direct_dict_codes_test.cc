@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -15,12 +16,18 @@
 
 #include "batch.h"
 #include "check.h"
+#include "expression.h"
 #include "interchange/table_scan.h"
+#include "memory.h"
+#include "pipeline.h"
 #include "profile.h"
+#include "query.h"
+#include "shared_subplan.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/runtime.h"
 #include "radix_group.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "string_ops_view.h"
 #include "test_platform.h"
@@ -33,6 +40,18 @@ namespace interop = quixote::detail::interop;
 struct MinEntriesGuard {
   explicit MinEntriesGuard(size_t v) : prev(detail::DirectDictMinEntries().exchange(v)) {}
   ~MinEntriesGuard() { detail::DirectDictMinEntries().store(prev); }
+  size_t prev;
+};
+
+struct CounterBiasGuard {
+  explicit CounterBiasGuard(uint32_t v) : prev(detail::DirectDictCounterBias().exchange(v)) {}
+  ~CounterBiasGuard() { detail::DirectDictCounterBias().store(prev); }
+  uint32_t prev;
+};
+
+struct SpillSliceGuard {
+  explicit SpillSliceGuard(size_t v) : prev(detail::DirectDictSpillSliceRows().exchange(v)) {}
+  ~SpillSliceGuard() { detail::DirectDictSpillSliceRows().store(prev); }
   size_t prev;
 };
 
@@ -590,16 +609,22 @@ void TestDirectCountTopKAndDistinct() {
   dict->Add(std::nullopt);
   for (int i = 2; i < 600; ++i) dict->Add("k_" + std::to_string(i % 400));
 
+  // 24,000 rows heavily hitting high codes (>=256) so concurrent DrainDirectPass and
+  // recycled-chunk reuse run across 4 threads, while some keys stay < 15 for HAVING < 15.
   std::vector<ChunkSpec> chunks(4);
   std::map<std::optional<std::string>, int64_t> expected;
   for (size_t b = 0; b < chunks.size(); ++b) {
     chunks[b].dict = dict;
-    chunks[b].code_valid.assign((1500 + 7) / 8, 0xff);
-    for (int r = 0; r < 1500; ++r) {
-      const int idx = static_cast<int>(b) * 1500 + r;
-      const bool row_null = (idx % 23 == 0);
-      // Create ties and skewed frequencies across both low and high codes.
-      const int code = row_null ? 0 : ((idx % 5 == 0) ? (idx % 10) : (idx % 600));
+    chunks[b].code_valid.assign((6000 + 7) / 8, 0xff);
+    for (int r = 0; r < 6000; ++r) {
+      const int idx = static_cast<int>(b) * 6000 + r;
+      const bool row_null = (idx % 97 == 0);
+      int code = 0;
+      if (!row_null) {
+        if (idx % 10 < 7) code = 256 + (idx % 140);      // Heavy high codes (>=256, hits DrainDirectPass).
+        else if (idx % 10 < 9) code = idx % 20;          // Skewed low codes (<256, hits L1 path).
+        else code = 200 + ((idx / 10) % 400);            // Broad tail with rare keys (<15 hits).
+      }
       chunks[b].codes.push_back(code);
       chunks[b].values.push_back(1);
       if (row_null) {
@@ -722,20 +747,24 @@ void TestDirectCountTopKAndDistinct() {
     CHECK(cnt == static_cast<int64_t>(expected.size() - 1));  // Excludes NULL.
   }
 
-  // 4. HAVING + ORDER BY + LIMIT must bypass in-place top-K pruning and return exact filtered top rows.
+  // 4. HAVING < 15 + ORDER BY DESC LIMIT 5: unfiltered top groups exceed 15, so
+  // premature top-K pruning before HAVING would discard all qualifying groups.
   {
+    int64_t max_count = 0;
     std::vector<std::pair<int64_t, std::optional<std::string>>> rows;
     for (const auto& [k, c] : expected) {
-      if (c > 15) rows.emplace_back(c, k);
+      max_count = std::max(max_count, c);
+      if (c < 15) rows.emplace_back(c, k);
     }
+    CHECK(max_count > 15 && rows.size() >= 5);
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
       if (a.first != b.first) return a.first > b.first;
       if (a.second.has_value() != b.second.has_value()) return a.second.has_value();
       return a.second < b.second;
     });
     const auto res = session.Sql(
-        "SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING COUNT(*) > 15 ORDER BY n DESC, k ASC NULLS LAST LIMIT 5").Collect();
-    CHECK(res.num_rows() == std::min<size_t>(5, rows.size()));
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING COUNT(*) < 15 ORDER BY n DESC, k ASC NULLS LAST LIMIT 5").Collect();
+    CHECK(res.num_rows() == 5);
     size_t idx = 0;
     for (const auto& batch : res.batches()) {
       const detail::StringColumnView ks(detail::Columns(batch)[0]);
@@ -745,13 +774,13 @@ void TestDirectCountTopKAndDistinct() {
         std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
         int64_t cnt = 0;
         std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
-        CHECK(cnt == rows[idx].first);
+        CHECK(cnt < 15 && cnt == rows[idx].first);
         CHECK(key == rows[idx].second);
       }
     }
   }
 
-  // 5. Forced finalize spill in both COUNT(*) and DISTINCT direct modes.
+  // 5. Forced multi-slice finalize spill in both COUNT(*) and DISTINCT direct modes.
   {
     const auto spill_dir = MakeTestDirectory("quixote-direct-dict-spill-");
     struct DirCleanup {
@@ -762,13 +791,18 @@ void TestDirectCountTopKAndDistinct() {
       CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(1, std::memory_order_relaxed); }
       ~CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(0, std::memory_order_relaxed); }
     } cap_guard;
+    // Cap each DrainSpillSlice to 32 groups so every populated partition emits multiple slices.
+    SpillSliceGuard slice_guard(32);
 
     const auto s_runtime = MakeTestRuntime(RuntimeOptions{
         .cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20, .spill_directory = spill_dir});
     Session s_session(s_runtime, 128ULL << 20);
     s_session.RegisterQuery("t", MakeTableQuery(s_session, chunks));
 
+    const uint64_t spilled_before_cnt = s_runtime->stats().total_spilled_bytes;
     const auto spilled_cnt = s_session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
+    const uint64_t spilled_after_cnt = s_runtime->stats().total_spilled_bytes;
+    CHECK(spilled_after_cnt > spilled_before_cnt);
     std::map<std::optional<std::string>, int64_t> got_cnt;
     for (const auto& batch : spilled_cnt.batches()) {
       const detail::StringColumnView ks(detail::Columns(batch)[0]);
@@ -785,6 +819,8 @@ void TestDirectCountTopKAndDistinct() {
     CHECK(got_cnt == expected);
 
     const auto spilled_dist = s_session.Sql("SELECT DISTINCT k FROM t").Collect();
+    const uint64_t spilled_after_dist = s_runtime->stats().total_spilled_bytes;
+    CHECK(spilled_after_dist > spilled_after_cnt);
     std::map<std::optional<std::string>, int64_t> got_dist;
     for (const auto& batch : spilled_dist.batches()) {
       const detail::StringColumnView ks(detail::Columns(batch)[0]);
@@ -802,6 +838,318 @@ void TestDirectCountTopKAndDistinct() {
 
   runtime->Close();
 }
+
+void TestDirectCount64Promotion() {
+  MinEntriesGuard min_guard(128);
+  // Start 32-bit counters 5 away from UINT32_MAX so keys with >5 hits promote to 64-bit
+  // mid-chunk while keys with 1..5 hits stay in 32-bit until promotion.
+  CounterBiasGuard bias_guard(UINT32_MAX - 5);
+
+  auto dict = std::make_shared<DictStrings>();
+  dict->Add(std::string_view(""));
+  dict->Add(std::nullopt);
+  for (int i = 2; i < 600; ++i) dict->Add("k_" + std::to_string(i % 450));
+
+  std::vector<ChunkSpec> chunks(4);
+  std::map<std::optional<std::string>, int64_t> expected;
+  for (size_t b = 0; b < chunks.size(); ++b) {
+    chunks[b].dict = dict;
+    chunks[b].code_valid.assign((4000 + 7) / 8, 0xff);
+    for (int r = 0; r < 4000; ++r) {
+      const int idx = static_cast<int>(b) * 4000 + r;
+      const bool row_null = (idx % 41 == 0);
+      // Heavy high codes (>=256) so partition 1 triggers 32->64-bit widening during DrainDirectPass.
+      const int code = row_null ? 0 : ((idx % 3 != 0) ? (256 + (idx % 344)) : (idx % 600));
+      chunks[b].codes.push_back(code);
+      chunks[b].values.push_back(1);
+      if (row_null) {
+        chunks[b].code_valid[static_cast<size_t>(r / 8)] &= static_cast<uint8_t>(~(1u << (r % 8)));
+        expected[std::nullopt] += 1;
+      } else if (code == 1) {
+        expected[std::nullopt] += 1;
+      } else if (code == 0) {
+        expected[std::string("")] += 1;
+      } else {
+        expected["k_" + std::to_string(code % 450)] += 1;
+      }
+    }
+  }
+
+  const auto read_counts = [](const Table& res) {
+    std::map<std::optional<std::string>, int64_t> got;
+    for (const auto& batch : res.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        const auto sv = ks.Get(r);
+        std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        const auto [it, inserted] = got.emplace(std::move(key), cnt);
+        CHECK(inserted);
+      }
+    }
+    return got;
+  };
+
+  const auto runtime = MakeTestRuntime(RuntimeOptions{.cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20});
+  Session session(runtime, 128ULL << 20);
+  session.RegisterQuery("t", MakeTableQuery(session, chunks));
+  CHECK(read_counts(session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect()) == expected);
+  runtime->Close();
+
+  // Also verify promoted 64-bit counters through forced finalize spill.
+  const auto spill_dir = MakeTestDirectory("quixote-direct-dict-u64-spill-");
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+  } cleanup{spill_dir};
+  struct CapGuard {
+    CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(1, std::memory_order_relaxed); }
+    ~CapGuard() { detail::NumericPartitionHooks().replay_budget_cap.store(0, std::memory_order_relaxed); }
+  } cap_guard;
+  const auto s_runtime = MakeTestRuntime(RuntimeOptions{
+      .cpu_threads = 4, .io_threads = 1, .memory_limit = 256ULL << 20, .spill_directory = spill_dir});
+  Session s_session(s_runtime, 128ULL << 20);
+  s_session.RegisterQuery("t", MakeTableQuery(s_session, chunks));
+  CHECK(read_counts(s_session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect()) == expected);
+  s_runtime->Close();
+}
+
+void TestDirectDictRefusals() {
+  MinEntriesGuard min_guard(128);
+  const auto spill_dir = MakeTestDirectory("quixote-direct-dict-refusals-");
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+  } cleanup{spill_dir};
+
+  auto dict = std::make_shared<DictStrings>();
+  dict->Add(std::string_view(""));
+  dict->Add(std::nullopt);
+  for (int i = 2; i < 600; ++i) dict->Add("k_" + std::to_string(i % 400));
+
+  // Enough high-code rows (>8192 per partition) to trigger mid-query FlushDirectChunk -> DrainDirectPass.
+  std::vector<ChunkSpec> chunks(4);
+  std::map<std::optional<std::string>, int64_t> expected;
+  for (size_t b = 0; b < chunks.size(); ++b) {
+    chunks[b].dict = dict;
+    chunks[b].code_valid.assign((6000 + 7) / 8, 0xff);
+    for (int r = 0; r < 6000; ++r) {
+      const int idx = static_cast<int>(b) * 6000 + r;
+      const bool row_null = (idx % 37 == 0);
+      const int code = row_null ? 0 : (256 + (idx % 344));
+      chunks[b].codes.push_back(code);
+      chunks[b].values.push_back(1);
+      if (row_null) {
+        chunks[b].code_valid[static_cast<size_t>(r / 8)] &= static_cast<uint8_t>(~(1u << (r % 8)));
+        expected[std::nullopt] += 1;
+      } else {
+        expected["k_" + std::to_string(code % 400)] += 1;
+      }
+    }
+  }
+
+  struct Refusing final : detail::BudgetState {
+    using detail::BudgetState::BudgetState;
+    std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
+      const size_t n = asked.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n >= first && n - first < times) {
+        if (optional) return {};
+        throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
+      }
+      return detail::BudgetState::Reserve(bytes, optional);
+    }
+    std::atomic<size_t> asked{0};
+    size_t first = SIZE_MAX;
+    size_t times = 0;
+  };
+
+  constexpr size_t kContexts = 4;
+  constexpr uint64_t kLimit = 64ULL << 20;
+  const auto runtime = MakeTestRuntime(RuntimeOptions{
+      .cpu_threads = kContexts, .io_threads = 1, .memory_limit = 256ULL << 20, .spill_directory = spill_dir});
+
+  const auto run_once = [&](bool distinct, uint32_t bias, size_t first, size_t times) -> std::pair<bool, size_t> {
+    CounterBiasGuard bias_guard(bias);
+    std::shared_ptr<Refusing> refusing;
+    bool failed = false;
+    std::map<std::optional<std::string>, int64_t> got;
+    std::mutex got_mu;
+    {
+      Session session(runtime, kLimit);
+      auto input = detail::QueryAccess::Data(MakeTableQuery(session, chunks)).input;
+      std::vector<Expr> aggs;
+      if (!distinct) aggs.push_back(CountRows());
+      const auto plan = std::make_shared<detail::BoundPlan>(
+          detail::BindGroupBy(detail::BindInput(input->schema), {Col("k")}, aggs));
+      auto output = std::make_shared<detail::OutputState>();
+      auto invoke = detail::MakePipeline(input, plan, output, /*collect=*/false, kContexts, kLimit).invoke;
+      std::once_flag installed;
+      auto consume = [&](const Batch& batch) {
+        std::lock_guard lock(got_mu);
+        const detail::StringColumnView ks(detail::Columns(batch)[0]);
+        for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+          const auto sv = ks.Get(r);
+          std::optional<std::string> key = sv ? std::optional<std::string>(*sv) : std::nullopt;
+          int64_t cnt = 1;
+          if (!distinct) {
+            const auto& ns = detail::Columns(batch)[1];
+            std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+          }
+          const auto [it, inserted] = got.emplace(std::move(key), cnt);
+          CHECK(inserted);
+        }
+      };
+      const auto query = detail::RuntimeAccess::Start(
+          session,
+          [&](detail::QueryState& q, std::size_t idx) {
+            std::call_once(installed, [&] {
+              const auto& b = q.budget();
+              refusing = std::make_shared<Refusing>(
+                  b->state()->ledger, kLimit, b->state()->reservation.load());
+              refusing->first = first;
+              refusing->times = times;
+              const_cast<std::shared_ptr<detail::BudgetState>&>(b->state()) = refusing;
+            });
+            const auto res = invoke(q, idx);
+            bool wake = false;
+            std::vector<Batch> ready;
+            {
+              std::lock_guard lock(output->mutex);
+              while (auto batch = output->TakeBatch(&wake)) ready.push_back(std::move(*batch));
+            }
+            for (const auto& batch : ready) consume(batch);
+            if (wake) q.Wake();
+            return res;
+          },
+          {}, {}, kContexts);
+      try {
+        query->Wait();
+        {
+          std::lock_guard lock(output->mutex);
+          while (auto batch = output->TakeBatch()) consume(*batch);
+        }
+        if (distinct) {
+          CHECK(got.size() == expected.size());
+          for (const auto& [k, _] : expected) CHECK(got.count(k) == 1);
+        } else {
+          CHECK(got == expected);
+        }
+      } catch (const EngineError& e) {
+        if (e.code() != ErrorCode::ResourceLimit) throw;
+        failed = true;
+      }
+    }
+    const auto stats = runtime->stats();
+    CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes);
+    CHECK(std::filesystem::is_empty(spill_dir));
+    return {failed, refusing ? refusing->asked.load() : 0};
+  };
+
+  for (const auto& [distinct, bias] : std::vector<std::pair<bool, uint32_t>>{
+           {false, 0}, {false, UINT32_MAX - 5}, {true, 0}}) {
+    const auto [base_failed, total_asked] = run_once(distinct, bias, SIZE_MAX, 0);
+    CHECK(!base_failed && total_asked > 0);
+    size_t ok_after_refusal = 0, refused_runs = 0;
+    const size_t step = std::max<size_t>(1, total_asked / 40);
+    for (const size_t times : {size_t{1}, size_t{3}}) {
+      for (size_t first = 1; first <= total_asked + 10; first += step) {
+        const auto [failed, asked] = run_once(distinct, bias, first, times);
+        if (failed) ++refused_runs;
+        else ++ok_after_refusal;
+        if (asked < first) break;
+      }
+    }
+    CHECK(ok_after_refusal > 0 && refused_runs > 0);
+  }
+  runtime->Close();
+}
+
+void TestSparseCountStaysInMemoryAndTightBudget() {
+  const auto spill_dir = MakeTestDirectory("quixote-direct-dict-sparse-");
+  struct DirCleanup {
+    std::filesystem::path path;
+    ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+  } cleanup{spill_dir};
+
+  // 1. Sparse low-code COUNT(*) over a 200K-entry dictionary with a 12 MiB query budget
+  // must stay in memory (no needless spill from over-estimating untouched partitions).
+  {
+    auto dict = std::make_shared<DictStrings>();
+    for (int i = 0; i < 200'000; ++i) dict->Add("s_" + std::to_string(i));
+    std::vector<ChunkSpec> chunks(4);
+    std::map<std::string, int64_t> expected;
+    for (size_t b = 0; b < chunks.size(); ++b) {
+      chunks[b].dict = dict;
+      for (int r = 0; r < 60'000; ++r) {
+        const int code = (static_cast<int>(b) * 60'000 + r) % 100;
+        chunks[b].codes.push_back(code);
+        chunks[b].values.push_back(1);
+        expected["s_" + std::to_string(code)] += 1;
+      }
+    }
+    const auto runtime = MakeTestRuntime(RuntimeOptions{
+        .cpu_threads = 4, .io_threads = 1, .memory_limit = 64ULL << 20, .spill_directory = spill_dir});
+    Session session(runtime, 12ULL << 20);
+    session.RegisterQuery("t", MakeTableQuery(session, chunks));
+    const auto res = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(res.num_rows() == 100);
+    std::map<std::string, int64_t> got;
+    for (const auto& batch : res.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        const auto [it, inserted] = got.emplace(std::string(*ks.Get(r)), cnt);
+        CHECK(inserted);
+      }
+    }
+    CHECK(got == expected);
+    runtime->Close();
+  }
+
+  // 2. Tight 5 MiB budget with 2 workers, 65,536 dictionary entries, and consecutive
+  // 8,192-row runs hitting 255 partitions must complete cleanly without OOM.
+  {
+    auto dict = std::make_shared<DictStrings>();
+    for (int i = 0; i < 65'536; ++i) dict->Add("b_" + std::to_string(i));
+    std::vector<ChunkSpec> chunks(4);
+    std::map<std::string, int64_t> expected;
+    for (size_t b = 0; b < chunks.size(); ++b) {
+      chunks[b].dict = dict;
+      for (int p = 1; p < 256; ++p) {
+        const int code = p * 256 + 1;
+        for (int rep = 0; rep < 128; ++rep) {
+          chunks[b].codes.push_back(code);
+          chunks[b].values.push_back(1);
+        }
+        expected["b_" + std::to_string(code)] += 128;
+      }
+    }
+    const auto runtime = MakeTestRuntime(RuntimeOptions{
+        .cpu_threads = 2, .io_threads = 1, .memory_limit = 32ULL << 20, .spill_directory = spill_dir});
+    Session session(runtime, 5ULL << 20);
+    session.RegisterQuery("t", MakeTableQuery(session, chunks));
+    const auto res = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
+    CHECK(res.num_rows() == 255);
+    std::map<std::string, int64_t> got;
+    for (const auto& batch : res.batches()) {
+      const detail::StringColumnView ks(detail::Columns(batch)[0]);
+      const auto& ns = detail::Columns(batch)[1];
+      for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+        int64_t cnt = 0;
+        std::memcpy(&cnt, ns.values.data() + (ns.offset + r) * sizeof(int64_t), sizeof(int64_t));
+        const auto [it, inserted] = got.emplace(std::string(*ks.Get(r)), cnt);
+        CHECK(inserted);
+      }
+    }
+    CHECK(got == expected);
+    runtime->Close();
+  }
+}
 }  // namespace
 
 int main() {
@@ -811,6 +1159,9 @@ int main() {
   TestSkippedWhenMultiDictOrTooFewRowsOrMalformed();
   TestSpillAndTightBudget();
   TestDirectCountTopKAndDistinct();
+  TestDirectCount64Promotion();
+  TestDirectDictRefusals();
+  TestSparseCountStaysInMemoryAndTightBudget();
   std::cout << "direct_dict_codes_test: all passed\n";
   return 0;
 }

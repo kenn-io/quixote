@@ -86,6 +86,16 @@ struct RadixGroupLayout {
 // grouping in RadixGroupState. Default 65,536; tests may lower it while no query runs.
 std::atomic<size_t>& DirectDictMinEntries();
 
+// Initial value for 32-bit direct dictionary counters (default 0). Tests may set
+// a value near UINT32_MAX to exercise 32->64-bit counter promotion on small inputs;
+// materialized counts subtract this bias so observed results remain exact.
+std::atomic<uint32_t>& DirectDictCounterBias();
+
+// Maximum rows emitted per DrainSpillSlice call in direct dictionary mode
+// (0 = use caller's max_rows). Tests may set a small value to force multiple
+// populated spill slices per partition.
+std::atomic<size_t>& DirectDictSpillSliceRows();
+
 // The number of groups in a context at which a grouping becomes partitioned,
 // in place of kActivateGroups and kTightActivateGroups. Zero, the default,
 // keeps those. Tests set a small count, so that an input of a few thousand
@@ -238,7 +248,7 @@ class RadixGroupState {
                                  std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries);
   static uint64_t DirectDictBytes(const BoundPlan& plan,
                                   std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
-                                  size_t contexts, size_t partitions);
+                                  size_t contexts, size_t partitions, size_t max_queued_bytes);
   // How many groups a context may hold in a table of its own before the partitions
   // start, if nobody knows how often groups repeat. The more contexts, the fewer,
   // because a group would be in the table of each.
@@ -289,7 +299,7 @@ class RadixGroupState {
   bool LongText() const { return long_text_.load(std::memory_order_relaxed); }
   // Whether a table could not grow. From then on no rows are grouped any more. They wait in their queues, and the groups
   // have to go to disk before more input comes.
-  bool Full() const { return asks_ && room_->Refused(); }
+  bool Full() const { return (asks_ && room_->Refused()) || direct_full_.load(std::memory_order_acquire); }
   // The rows for a context's own table cannot wait. So the context takes the room that this table can need with the next
   // batch before that comes, and keeps it until then. If there is none, the partitions are full.
   void KeepRoomForOwn(size_t worker, uint64_t bytes) {
@@ -447,7 +457,7 @@ class RadixGroupState {
   struct alignas(64) WorkerState {
     std::pmr::vector<StagedChunk> staging;
     std::pmr::vector<DirectChunk> direct_staging;
-    std::array<uint64_t, kDirectLowCodes> direct_low_counts{};
+    std::pmr::vector<uint64_t> direct_low_counts;
     uint64_t direct_null_count = 0;
     // The block of each partition that this context fills while rows are deferred.
     std::pmr::vector<StagedChunk> blocks;
@@ -484,7 +494,7 @@ class RadixGroupState {
     bool eof_flushed = false;
 
     explicit WorkerState(std::pmr::memory_resource* r)
-        : staging(r), direct_staging(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
+        : staging(r), direct_staging(r), direct_low_counts(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
           tile_part(r), tile_strs(r), tile_text_copy(r), tile_changed(r), run_starts(r), run_rows(r), own_part(r), own_rows(r),
           flush_buckets(r) {}
   };
@@ -537,13 +547,14 @@ class RadixGroupState {
   static size_t InitialPartitionCount(const BoundPlan& plan,
                                       std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
                                       size_t partitions, bool allow_direct_dict);
+  static size_t MaxDirectFreeChunks(size_t parts, size_t max_queued_bytes);
   void ScatterDirectDict(WorkerState& w, std::span<const Column> input, uint64_t begin,
                          uint64_t count, Selection selection);
   void FlushDirectChunk(WorkerState& w, size_t p);
   bool DrainDirectTry(WorkerState& w, size_t p);
   size_t DrainDirectPass(size_t p, size_t max_rows);
   void EnsureDirectAllocated(size_t p);
-  void IngestDirectCodes(size_t p, const uint32_t* codes, size_t n);
+  size_t IngestDirectCodes(size_t p, DirectChunk& ch, bool check_asks);
   void MaterializeDirectPartition(size_t p);
 
   bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
@@ -599,8 +610,11 @@ class RadixGroupState {
   unsigned code_shift_ = 0;
   uint32_t direct_bucket_span_ = 0;
   uint32_t direct_dict_len_ = 0;
+  uint32_t direct_counter_bias_ = 0;
+  size_t max_direct_free_ = 0;
+  std::atomic<bool> direct_full_{false};
   std::atomic<uint64_t> direct_null_count_{0};
-  std::array<std::atomic<uint64_t>, kDirectLowCodes> direct_low_counts_{};
+  std::pmr::vector<std::atomic<uint64_t>> direct_low_counts_;
   std::pmr::vector<std::atomic<uint64_t>> direct_global_bits_;
   RadixGroupLayout layout_;
   size_t num_partitions_;
