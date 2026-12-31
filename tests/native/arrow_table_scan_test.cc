@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Reads a table of the application that is in memory with several threads at once. The answers for tables of PyArrow and
 // Polars are in tests/python/test_arrow_scan.py.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "check.h"
+#include "group_look.h"
 #include "interchange/table_scan.h"
 #include "query.h"
 #include "query_work.h"
@@ -29,10 +31,11 @@ namespace interop = quixote::detail::interop;
 namespace {
 // Batches of these sizes with the number of the row, twice of it, and a text.
 struct Host {
-  Host(Session& session, std::vector<uint64_t> sizes) : sizes(std::move(sizes)) {
+  Host(Session& session, std::vector<uint64_t> sizes, uint64_t text_bytes = 0) : sizes(std::move(sizes)) {
+    const std::string text = text_bytes ? "rpad('text ' || range::VARCHAR, " + std::to_string(text_bytes) + ", '.')" : "'text ' || range::VARCHAR";
     uint64_t begin = 0;
     for (const auto size : this->sizes) {
-      auto part = session.Sql("SELECT range AS id, range * 2 AS twice, 'text ' || range::VARCHAR AS text FROM range(" + std::to_string(begin) + ", " +
+      auto part = session.Sql("SELECT range AS id, range * 2 AS twice, " + text + " AS text FROM range(" + std::to_string(begin) + ", " +
                               std::to_string(begin + size) + ")").Collect();
       schema = part.schema();
       parts.push_back(std::move(part));
@@ -231,6 +234,38 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
 }
+// A grouping looks at a few rows first (group_look.h). It asks the application for the columns of its filter, and only if that leaves
+// enough rows, also for those of its keys. It can do without.
+void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 400 << 20);  // Without a directory, two steps want to have enough in half of it.
+  Host short_host(session, {3000, 5000}), long_host(session, {3000, 5000}, 2000), longer_host(session, {3000, 5000}, 5000);
+  const auto before = detail::RowsForGroupLook().exchange(4000);
+  using Looks = std::vector<std::vector<size_t>>;
+  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings, Host* host = nullptr, const std::string& key = "text") {
+    auto table = std::make_shared<interop::TableInMemory>(*(host ? host : &short_host)->Table());
+    Looks looks;
+    table->look = [&, look = table->look](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t rows) {
+      looks.emplace_back(columns.begin(), columns.end());
+      return gives ? look(columns, begins, rows) : nullptr;
+    };
+    session.RegisterQuery("t", interop::ScanTable(session, table));
+    const auto result = session.Sql("SELECT " + key + " AS k, count(DISTINCT id) AS ids, count(*) AS n FROM t " + where + " GROUP BY 1").Collect({.profile = true});
+    CHECK(result.num_rows() == rows && std::ranges::count(result.profile()->operators, "GroupBy", &OperatorProfile::name) == groupings);
+    return looks;
+  };
+  CHECK((run("", true, 8000, 2) == Looks{{2}, {2}}));
+  CHECK((run("WHERE twice >= 0", true, 8000, 2) == Looks{{1}, {1, 2}, {1, 2}}));
+  CHECK((run("WHERE twice < 100", true, 50, 1) == Looks{{1}}));
+  CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}, {2}}));
+  CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
+  // Only the rows tell how long the texts are, and those that it has not seen can be longer. So it counts them twice: 40 MB fit into half of the limit
+  // beside 134 MB for the tables, and 100 MB do not.
+  CHECK((run("", true, 8000, 2, &long_host) == Looks{{2}, {2}}) && (run("", true, 8000, 1, &longer_host) == Looks{{2}, {2}}));
+  // A part of a text is no longer than all of it, but any other expression can be.
+  CHECK((run("", true, 8000, 2, nullptr, "substr(text, 1, 20)") == Looks{{2}, {2}}) && (run("", true, 8000, 1, nullptr, "text || ''") == Looks{{2}, {2}}));
+  detail::RowsForGroupLook() = before;
+}
+
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
 struct Damaged {
   static constexpr int32_t kRows = 1000, kBad = 700;
@@ -425,6 +460,7 @@ int main() {
     RUN(ManyThreads(runtime));
     RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(TextsCountAsWork(runtime));
+    RUN(AGroupingLooksAtItsKeys(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
     RUN(DamageAtTheEndOfAPart(runtime));

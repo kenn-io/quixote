@@ -601,7 +601,7 @@ void ACancelLeavesTheRestOfABatch() {
     const auto shared = std::make_shared<SharedResult>();
     const auto output = std::make_shared<OutputState>();
     const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(texts), {Col("t")}, {Col("x").Max()}));
-    const auto stage = MakePipeline(std::make_shared<Input>(texts, shared), plan, output, true, 1, 1 << 20, {}, true);
+    const auto stage = MakePipeline(std::make_shared<Input>(texts, shared), plan, output, true, 1, 1 << 20, {}, {.spill = true});
     std::weak_ptr<const StoredRows> rows;
     int steps = 0;
     const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {

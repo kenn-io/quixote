@@ -485,9 +485,7 @@ Query Query::Distinct() const {
   return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
-  return Query(detail::QueryData::Derive(data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
-    return detail::BindGroupBy(plan, keys, aggregates);
-  }));
+  return detail::QueryAccess::GroupBy(*this, std::move(keys), std::move(aggregates), std::nullopt);
 }
 namespace {
 std::shared_ptr<const detail::QueryData> Joined(const std::shared_ptr<const detail::QueryData>& left, const std::shared_ptr<const detail::QueryData>& right,
@@ -801,17 +799,25 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
     return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
-Query detail::QueryAccess::GroupByMany(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates) {
-  return Query(QueryData::Derive(query.data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
+Query detail::QueryAccess::GroupBy(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates, std::optional<bool> many) {
+  return Query(QueryData::Derive(query.data_, [rows = query.data_, keys = std::move(keys), aggregates = std::move(aggregates), many](const auto& plan) {
     auto out = BindGroupBy(plan, keys, aggregates);
-    if (out.aggregate || !out.upstream) {
-      out.many_groups = out.aggregate;
-      return out;
+    // A projection may compute the results from the groups.
+    const auto& groups = out.aggregate || !out.upstream ? out : *out.upstream;
+    if (many == false || !groups.aggregate || groups.values.size() < 2 ||
+        std::ranges::none_of(groups.values, [](const auto& value) { return value->op == Op::CountDistinct; })) return out;
+    const auto mark = [&](BoundPlan& stage) {
+      // Statistics can be wrong, and then two steps take more memory than one. So the query has to be able to write to disk.
+      stage.many_groups = many.value_or(false) && RuntimeAccess::Ledger(rows->binding)->spill;
+      stage.look = MakeGroupLook(rows, keys);
+    };
+    if (&groups == &out) {
+      mark(out);
+    } else {
+      auto copy = std::make_shared<BoundPlan>(groups);
+      mark(*copy);
+      out.upstream = std::move(copy);
     }
-    // A projection computes the results from the groups.
-    auto groups = std::make_shared<BoundPlan>(*out.upstream);
-    groups->many_groups = groups->aggregate;
-    out.upstream = std::move(groups);
     return out;
   }));
 }
@@ -970,8 +976,8 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
-    if (!detail::DistinctInTwoSteps(stage, *part.input).empty())
-      text_ += " -> group in two steps [";
+    if ((stage.look || stage.many_groups) && !detail::DistinctInTwoSteps(stage, *part.input).empty())
+      text_ += stage.look ? " -> group in one or two steps [" : " -> group in two steps [";
     else text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
@@ -1084,6 +1090,8 @@ void QueryAccess::End(ResultStream& stream) {
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
+const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
+Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
 SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
                                      SinkOverlap overlap) {
@@ -1114,7 +1122,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   ProfileSlot* writer = nullptr;
   if (execution->profiler) {
     writer = execution->profiler->Operator(overlap.profile_name, overlap.profile_detail);
-    output->op->Parent(writer);
+    if (output->op) output->op->Parent(writer);
+    else output->op_above = writer;
   }
   if (output->producer_bound) {
     auto& bound = *output->producer_bound;

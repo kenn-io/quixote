@@ -127,6 +127,33 @@ void RunsAndNulls() {
   }
 }
 
+// Rows that only count one number have a loop of their own. The numbers come in runs of every length, and again later.
+void CountsOfOneNumber() {
+  for (uint32_t seed = 0; seed < 300; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](int64_t low, int64_t high) { return std::uniform_int_distribution<int64_t>(low, high)(random); };
+    const size_t c = pick(0, 1), rows = pick(1, 6000), longest = std::array{1, 4, 700}[pick(0, 2)];
+    const int64_t least = c ? INT32_MIN : INT64_MIN, numbers = std::array{3, 200, 100'000}[pick(0, 2)], nulls = pick(0, 1) * 7;
+    std::vector<std::vector<Cell>> columns(4);
+    while (columns[c].size() < rows) {
+      const auto number = pick(0, numbers);
+      const Cell key = nulls && !pick(0, nulls) ? Cell{} : Cell{number % 2 ? least + number : number};
+      for (int64_t n = pick(1, longest); n && columns[c].size() < rows; --n) for (auto& column : columns) column.push_back(key ? *key : Cell{});
+    }
+    for (size_t other = 0; other < columns.size(); ++other) if (other != c) std::ranges::fill(columns[other], Cell{1});
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < rows; ++i) if (pick(0, 3)) some.push_back(i);
+    const auto selection = !some.empty() && pick(0, 1) ? Selection(some) : Selection{};
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t i = 0; i < (selection ? some.size() : rows); ++i)
+      ++*expected.try_emplace({columns[c][selection ? some[i] : i]}, std::vector<Cell>{0}).first->second[0];
+    const auto key = Col(kSchema.fields[c].name);
+    CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {CountRows()}), kSchema, columns, selection).groups == expected);
+    for (auto& [_, count] : expected) count.clear();
+    CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {}), kSchema, columns, selection).groups == expected);
+  }
+}
+
 // The values of a run can leave 64 bits although the total of the group fits, and the other way round.
 void SumsOfARunThatDoNotFit() {
   const int64_t all_bits = -1;  // The greatest value without a sign.
@@ -305,8 +332,8 @@ void EqualRanksKeepTheFirstOfARun() {
 
 // A context that finds the queue of a partition full groups the partition's rows itself. It must get every row of a
 // run back, with its place in the batch.
-void RowsOfARunAreHandedBack() {
-  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+void RowsOfARunAreHandedBack(const std::vector<Expr>& keys, const std::vector<Expr>& values) {
+  const auto plan = BindGroupBy(BindInput(kSchema), keys, values);
   Memory memory;
   KernelScratch scratch(&memory.resource);
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 16 << 10);
@@ -564,6 +591,44 @@ void EqualHashesOfDifferentKeys() {
   const auto plan = BindGroupBy(BindInput(table.schema()), {Col("t"), Col("u"), Col("m"), Col("n")}, {CountRows()});
   CHECK(Partition(plan, FirstBatch(table)).groups ==
         (std::map<std::vector<Cell>, std::vector<Cell>>{{{1, 2, 1, 5}, {100}}, {{1, 2, 2, n2}, {100}}, {{1, 3, 1, n3}, {100}}}));
+
+  // Two numbers whose hashes only differ in the 16 bits that nothing but the lookup of their partition would see.
+  const auto unmixed = [](uint64_t mixed) {  // Undoes MixRadixHash64.
+    const uint64_t factor = 0xff51afd7ed558ccdULL;
+    uint64_t inverse = 1;
+    for (int i = 0; i < 64; ++i) inverse *= 2 - factor * inverse;
+    const auto product = (mixed ^ mixed >> 33) * inverse;
+    return product ^ product >> 33;
+  };
+  const auto one = number(0, unmixed(0x123456789abcdef0)), two = number(0, unmixed(0x1234a9879abcdef0));
+  CHECK(one != two && (MixRadixHash64(step(0, one)) ^ MixRadixHash64(step(0, two))) == uint64_t{0xffff} << 32);
+  std::vector<std::vector<Cell>> columns(4);
+  for (int i = 0; i < 200; ++i) for (size_t c = 0; c < 4; ++c) columns[c].push_back(c ? 0 : i % 2 ? one : two);
+  CHECK(Partition(BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows()}), kSchema, columns).groups ==
+        (std::map<std::vector<Cell>, std::vector<Cell>>{{{one}, {100}}, {{two}, {100}}}));
+}
+
+// A context fills a buffer again that a partition is through with. The rows in it are of no use any more, even if one of them
+// has the key and the place of a row that comes next.
+void RowsOfAnEmptiedBufferAreGone(const std::vector<Expr>& keys) {
+  const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 1, kPartitions, kChunkRows, 4 << 10);
+  constexpr int64_t kRows = 4096, kRounds = 20;
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back(i);
+  const auto input = FixtureBatch(kSchema, columns);
+  for (int64_t round = 0; round < kRounds; ++round)
+    CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, kRows, {}, 4 * kRows).empty());
+  radix.FinishWorkerFlush(0);
+  for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  size_t groups = 0;
+  for (auto& target : radix.targets()) {
+    groups += target.state->size();
+    for (size_t id = 0; id < target.state->size(); ++id) CHECK(target.state->accumulators()[id].count == kRounds);
+  }
+  CHECK(groups == kRows);
 }
 
 // A staged decimal sum has 64 bits. Runs that need more are added row by row.
@@ -633,6 +698,7 @@ int main() {
     RUN(ARunIsOneStagedRow());
     RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
+    RUN(CountsOfOneNumber());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());
     RUN(EndsOfEveryIntegerType());
@@ -640,13 +706,16 @@ int main() {
     RUN(NaNIsTheGreatestOfARun());
     RUN(NarrowDecimalsWithoutNulls());
     RUN(EqualHashesOfDifferentKeys());
+    RUN(RowsOfAnEmptiedBufferAreGone({Col("k"), Col("m")}));
+    RUN(RowsOfAnEmptiedBufferAreGone({Col("k")}));
     RUN(DecimalRunsBeyond64Bits());
     RUN(RowsOfARunStillJoin());
     RUN(LongRunsAtTheStartOfEachBatch());
     RUN(RunsAreFoundAgain());
     RUN(QuantilesAcrossRuns());
     RUN(EqualRanksKeepTheFirstOfARun());
-    RUN(RowsOfARunAreHandedBack());
+    RUN(RowsOfARunAreHandedBack({Col("k"), Col("m")}, {CountRows(), Col("v").Max()}));
+    RUN(RowsOfARunAreHandedBack({Col("k")}, {CountRows()}));
     RUN(RowsWithoutRoomWait());
     RUN(ErrorsAreThoseOfSingleRows());
     RUN(ASearchTakesNoMemory());
