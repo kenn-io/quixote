@@ -235,6 +235,7 @@ void ADroppedErrorLooksForNoPlace() {
       ++asked;
       return std::to_string(at) + ": " + message;
     }
+    bool Describes(std::string_view message) const override { return message.starts_with("7: "); }
     void ReadAs(const std::string&) const override {}
     mutable int asked = 0;
   } text;

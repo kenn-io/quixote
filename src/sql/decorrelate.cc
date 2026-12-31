@@ -2206,6 +2206,7 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
     const auto type = detail::BindSelect(detail::BindInput({{{"l", l.type}, {"r", r.type}}, {}}), {apply(Col("l"), Col("r"))}).schema.fields.front().type;
     return {apply(l.expr, r.expr), type, false, nullptr, {}, l.has_param || r.has_param};
   } catch (const EngineError& error) {
+    if (NamesPlace(error)) throw;
     Fail(pos, error.what(), error.code());
   }
 }

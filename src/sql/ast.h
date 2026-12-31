@@ -33,6 +33,7 @@ class SqlText : public detail::SourceText {
   Position At(size_t line, size_t column) const;
   // The error, and below it the line with a mark at the place. Of a long line, only the part around it.
   std::string Describe(uint64_t at, const std::string& message) const override;
+  bool Describes(std::string_view message) const override;
   void ReadAs(const std::string& name) const override;
 
  private:

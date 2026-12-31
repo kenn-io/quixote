@@ -853,6 +853,17 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
 
 bool CanOverflow(const BoundExpr& e);
 
+// For two values that no operator `op` takes, or no comparison.
+[[noreturn]] void ThrowOperands(Op op, const Type& a, const Type& b) {
+  const bool turned = op == Op::Add || op == Op::Subtract;
+  const char* verb = "compared with";
+  if (op == Op::Add) verb = "added to";
+  if (op == Op::Subtract) verb = "subtracted from";
+  if (op == Op::Multiply) verb = "multiplied by";
+  if (op == Op::Divide || op == Op::IntDivide || op == Op::Modulo) verb = "divided by";
+  throw EngineError(ErrorCode::Type, "a value of type " + (turned ? b : a).ToString() + " cannot be " + verb + " one of type " + (turned ? a : b).ToString());
+}
+
 // The calculations with lengths of time, and with the points in time around them. Each is one with the numbers of ticks.
 class TimeArithmetic {
  public:
@@ -901,9 +912,7 @@ class TimeArithmetic {
       real.field.name = std::move(name);
       return real;
     }
-    constexpr auto verb = [](Op o) { return o == Op::Add ? "added to" : o == Op::Subtract ? "subtracted from" : o == Op::Multiply ? "multiplied by" : "divided by"; };
-    const bool turned = op == Op::Add || op == Op::Subtract;
-    throw EngineError(ErrorCode::Type, "a value of type " + (turned ? b : a).ToString() + " cannot be " + verb(op) + " one of type " + (turned ? a : b).ToString());
+    ThrowOperands(op, a, b);
   }
 
   static Binding Negated(const ExprNode& node, const Binding& length) {
@@ -1046,20 +1055,21 @@ Type ConditionalType(Binding& yes, Binding& no) {
   Promote(yes, no);
   auto a = yes.field.type, b = no.field.type;
   auto type = a;
+  const auto refused = [&] { return EngineError(ErrorCode::Type, "a condition cannot choose between a value of type " + a.ToString() + " and one of type " + b.ToString()); };
   if (a.is_nested()) return NestedCommonType(a,b);
   if (a != b) {
-    auto decimal_type = [](const Binding& arm) {
+    auto decimal_type = [&](const Binding& arm) {
       if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
       if (arm.field.type.integer_bits() && arm.expr->op == Op::Literal)
         return ParseDecimal(DecimalString(LiteralNumber(*arm.expr), 0)).type;
-      throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+      throw refused();
     };
     if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
       auto x = decimal_type(yes), y = decimal_type(no);
       int scale = std::max(x.scale(), y.scale());
       int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
       type = Type::Decimal128(std::min(38, precision), scale);
-    } else throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+    } else throw refused();
   }
   return type;
 }
@@ -1282,8 +1292,14 @@ bool SumAlwaysFits(const BoundExpr& e) {
   return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
 }
 
+Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract);
+
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
+  return WithPlace(node.place, [&] { return BindNode(node, input, reduction, extract); });
+}
+
+Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract) {
   CheckStack();
   ChargePlanWork();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
@@ -1732,7 +1748,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool same = left.field.type == low.field.type && left.field.type == high.field.type;
     if (!decimals && (!same || (!Numeric(left.field.type) && !left.field.type.has_byte_offsets() &&
         !left.field.type.is_date() && !left.field.type.has_unit() && left.field.type != Type::Boolean)))
-      throw EngineError(ErrorCode::Type, "between requires compatible comparable operand types");
+      ThrowOperands(node.op, left.field.type, (left.field.type != low.field.type ? low : high).field.type);
     result->left = left.expr;
     result->right = low.expr;
     result->otherwise = high.expr;
@@ -1761,7 +1777,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       const bool decimals = left.field.type.id() == TypeId::Decimal128 && item.field.type.id() == TypeId::Decimal128;
       bool ok = decimals || left.field.type == item.field.type;
       if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, item.field.type); ok = true; }
-      if (!ok) throw EngineError(ErrorCode::Type, "in expression operand types do not match");
+      if (!ok) ThrowOperands(node.op, left.field.type, item.field.type);
       result->fields.push_back(item.expr);
     }
     result->left = left.expr;
@@ -1801,7 +1817,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool ok = decimals || left.field.type == right.field.type;
     if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, right.field.type); ok = true; }
-    if (!ok) throw EngineError(ErrorCode::Type, "is_distinct_from operand types do not match");
+    if (!ok) ThrowOperands(node.op, left.field.type, right.field.type);
     result->left = left.expr;
     result->right = right.expr;
     result->value = node.value;
@@ -2413,7 +2429,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && !left.field.type.is_date() &&
          !left.field.type.has_unit() && left.field.type != Type::Boolean))) {
-      throw EngineError(ErrorCode::Type, "expression operand types do not match");
+      ThrowOperands(node.op, left.field.type, right.field.type);
     }
     result->left = left.expr;
     result->right = right.expr;

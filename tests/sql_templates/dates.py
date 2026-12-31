@@ -95,7 +95,7 @@ def casts(file):
     file.table("bad", {"s": "VARCHAR"}, [("2024-03-01",), ("no date",)])
     refuse(file, {("Invalid", "a value does not fit timestamp(ns)"): ["CAST(d AS TIMESTAMP(9)) FROM far"], ("Invalid", "a value does not fit timestamp(us)"): ["CAST(last AS TIMESTAMP) FROM far"],
                   ("Invalid", "a value does not fit date32"): ["CAST(s AS DATE) FROM far"], ("Type", "incompatible SQL types: date32 and utf8"): ["d > s_date FROM t", "COALESCE(d, s_date) FROM t"],
-                  ("Type", "expression operand types do not match"): ["d + ts FROM t"]})
+                  ("Type", "a value of type timestamp(us) cannot be added to one of type timestamp(us)"): ["d + ts FROM t"]})
     for text in ("2023-02-29", "no date", "", "2024-03-01 garbage", "2024-03-01 25:00:00", "0000-01-01 (BC)"):
         for kind, name in {"DATE": "date32", "TIMESTAMP": "timestamp(us)", "TIME": "time64(us)"}.items():
             file.refused("Invalid", f"invalid cast: a string cannot be converted to {name}", f"SELECT CAST(s AS {kind}) FROM (SELECT '{text}' || left(s, 0) AS s FROM bad) q")
