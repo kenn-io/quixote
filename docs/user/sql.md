@@ -984,8 +984,9 @@ links that go round in a circle:
   of a round are still joined to all of them, and a Parquet file without a filter
   is read again, so each round costs at least one pass over the tables it reads.
 - `UNION` keeps every distinct row in memory. This does not spill to disk.
-- A round takes up to a third of a millisecond on many cores, even for one row. Use
-  `range()` for a series of numbers, and not a recursion that counts one by one.
+- A round takes 10 to 25 microseconds, even for one row. On many cores it can be up to
+  a millisecond if the query computes a text from each row. Use `range()` for a series
+  of numbers, and not a recursion that counts one by one.
 - Anywhere but after the last `UNION`, the name means a table or an expression
   defined before, as in DuckDB.
 

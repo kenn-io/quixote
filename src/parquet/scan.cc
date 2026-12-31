@@ -46,6 +46,11 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <charconv>
+#include <cstdio>
+#include <sys/sysmacros.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -110,7 +115,7 @@ class LocalFile final : public VectoredFile {
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
   static constexpr bool kCanPrepare = false;
-  void Prepare(int64_t, int64_t) const noexcept {}
+  void Prepare(int64_t, int64_t) const noexcept override {}
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
@@ -201,7 +206,7 @@ class LocalFile final : public VectoredFile {
   // Asks the kernel to read these bytes, and does not wait for them. It may ignore that.
 #if defined(__linux__) || defined(__APPLE__)
   static constexpr bool kCanPrepare = true;
-  void Prepare(int64_t offset, int64_t bytes) const noexcept {
+  void Prepare(int64_t offset, int64_t bytes) const noexcept override {
     // One call on Linux reads no more than the read-ahead of the disk, which is often 128 KiB.
     constexpr int64_t step = 128 << 10;
     for (int64_t size; bytes > 0; offset += size, bytes -= size) {
@@ -216,7 +221,24 @@ class LocalFile final : public VectoredFile {
   }
 #else
   static constexpr bool kCanPrepare = false;
-  void Prepare(int64_t, int64_t) const noexcept {}
+  void Prepare(int64_t, int64_t) const noexcept override {}
+#endif
+#if defined(__linux__)
+  bool ReadsAhead(int64_t bytes) const noexcept override {
+    // The first is there for a whole disk and for NFS, the second for a partition.
+    for (const char* place : {"/sys/class/bdi/%u:%u/read_ahead_kb", "/sys/dev/block/%u:%u/../queue/read_ahead_kb"}) {
+      char path[64], text[24];
+      std::snprintf(path, sizeof(path), place, major(version_.device), minor(version_.device));
+      const int file = ::open(path, O_RDONLY | O_CLOEXEC);
+      if (file < 0) continue;
+      const auto length = ::read(file, text, sizeof(text));
+      ::close(file);
+      int64_t kilobytes = 0;
+      if (length > 0) (void)std::from_chars(text, text + length, kilobytes);
+      return kilobytes >= bytes >> 10;
+    }
+    return false;
+  }
 #endif
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
@@ -550,7 +572,7 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
+      : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   std::optional<HostFile> host;
@@ -567,6 +589,11 @@ struct Context {
     return error.code() == ErrorCode::ResourceLimit && !(host && host->failed());
   }
   const VectoredFile* vectored = nullptr;
+  std::optional<bool> system_reads_ahead;  // For `vectored`, once it matters.
+  bool SystemReadsAhead() {
+    if (!system_reads_ahead) system_reads_ahead = vectored->ReadsAhead(PageInput::kReadAhead);
+    return *system_reads_ahead;
+  }
   const FileLayout* layout = nullptr;
   GroupStats stats;
   void OpenForRead() {
@@ -576,11 +603,13 @@ struct Context {
     opened = std::make_unique<LocalFile>(partition->path, false);
     CheckFile(*opened, *partition->version, *partition->layout.columns);
     file = vectored = opened.get();
+    system_reads_ahead.reset();
   }
 
   ZstdDecoder decoder;
   std::pmr::vector<ColumnCursor> columns;
   std::pmr::vector<ColumnRange> chunks;  // Of the current row group, one for each of `columns`.
+  std::pmr::vector<uint8_t> needed_all;  // For each of `columns`, whether the last row group needed all of its pages.
   std::pmr::vector<int16_t> levels;
   std::pmr::vector<uint32_t> indices, position_matches;
   std::pmr::vector<uint64_t> mask;
@@ -684,6 +713,9 @@ class State final : public ScanState {
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
+  // The first rows can need many small reads, one after the other. Each would wait for all that other contexts have
+  // asked for, which maybe nobody needs.
+  void LimitMayStop() override { asks_ahead_ = false; }
   size_t Readers(const QueryState&) const;
   bool IsSurplus(const QueryState&, std::size_t index) const;
 #if defined(__APPLE__)
@@ -880,6 +912,7 @@ class State final : public ScanState {
   const RequestTimes* times_ = nullptr;  // Of the files of the application.
   std::atomic<size_t> allowed_{1};       // As Readers() said when a context last took a row group.
   bool caller_may_stop_ = false;
+  bool asks_ahead_ = true;
   std::atomic<bool> empty_checked_{false};
   std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
@@ -3031,6 +3064,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       op->owner.Span(context.split ? "ParquetScan.RowRange" : "ParquetScan.RowGroup", op->op.id,
                      context.profile_start, op->owner.Now(), 0, rows, 0);
     }
+    context.needed_all.clear();
+    for (const auto& column : context.columns) context.needed_all.push_back(column.input.NeededAll());
     context.columns.clear();
     if (context.windows) context.windows->Clear();
     if (!context.located) context.selection.reset();
@@ -3162,6 +3197,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.columns.clear();
     if (context.windows) context.windows->Clear();
     context.columns.reserve(selected_.size());
+    context.needed_all.reserve(selected_.size());
     context.chunks.clear();
     context.chunks.reserve(selected_.size());
     // Read small eager chunks in one pass when the grant has ample room.
@@ -3228,6 +3264,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       } else if (context.begin) {
         context.columns.back().reader.StartAt(context.begin);
         context.columns.back().input.PutOffDictionary();
+      } else if (context.columns.size() <= context.needed_all.size() && context.needed_all[context.columns.size() - 1]) {
+        context.columns.back().input.ExpectAll();
       }
       const auto slot = context.columns.size() - 1;
       // A filter that reads decoded text needs the dictionary's bytes. One the
@@ -4368,6 +4406,27 @@ void State::ReadPending(Context& context) {
   }
   if (chunk_limit)
     for (auto& column : context.columns) column.input.WidenProbe(chunk_limit);
+
+#if defined(__linux__)
+  // Linux guesses what comes next from the last reads, but does not know where a column ends or which pages no row needs.
+  // So the scan asks for just the bytes that it will need. All columns come first, for the disk can read them at once.
+  // But if somebody has set it to read far ahead, it goes on beyond the row group, and that can be worth more.
+  if (asks_ahead_ && context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
+    int64_t end_row = context.end;
+    if (const auto& pages = context.selection; pages && context.interval < pages->ranges.size()) end_row = pages->ranges[context.interval].second;
+    for (size_t slot = 0; slot < context.columns.size(); ++slot) {
+      if (context.io_query->IsTerminal()) return;
+      auto& [input, reader] = context.columns[slot];
+      if (!input.pending()) continue;
+      // A column that is read after the filter may need only a few pages, and one without an index does not tell where the
+      // rows are that the index of another one has ruled out.
+      const bool all = (slot < eager_columns_ || input.expects_all()) && reader.NeedsAllPages() &&
+          !(context.selection && input.locations().empty());
+      if (const auto [offset, bytes] = input.Expected(PageInput::kReadAhead, all, end_row); bytes)
+        context.vectored->Prepare(offset, bytes);
+    }
+  }
+#endif
 
   // Only the active phase has pending cursors. Under a tight grant retain
   // the existing adjacent filter-body pairs, which need no extra storage.
