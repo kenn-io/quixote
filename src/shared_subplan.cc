@@ -12,6 +12,7 @@
 #include "needed_parts.h"
 #include "sql/cardinality.h"
 #include "struct_fields.h"
+#include "some_rows.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -801,7 +802,8 @@ class PartSizes {
 };
 
 // What each evaluation of a part holds by itself: the build sides of all its joins, with an index as large as the rows. Nothing if it
-// does not hand its rows on otherwise, or reads a source of the host. That is opened only once, so all its rows would have to be held.
+// does not hand its rows on otherwise, or reads anything but tables and files whose number of rows is known. A source of the host is
+// opened only once, so all its rows would have to be held. What must not be evaluated twice does not get here, see EvaluatesOnce.
 // The parts can be nested, each reading the one before it twice, so this looks only once at each.
 class EvaluationSizes {
  public:
@@ -817,8 +819,8 @@ class EvaluationSizes {
 
  private:
   std::optional<double> Of(const Input& input) {
-    if (input.iterate || input.source || input.open || (input.set_op && input.set_op->kind != SetKind::UnionAll)) return {};
-    if (!input.join && !input.set_op) return 0;
+    if (!input.join && !input.set_op) return IsInMemory(input) || (input.scan && input.scan->EstimatedRows()) ? std::optional(0.0) : std::nullopt;
+    if (input.set_op && input.set_op->kind != SetKind::UnionAll) return {};
     const auto& left = input.join ? input.join->left : input.set_op->left;
     const auto& right = input.join ? input.join->right : input.set_op->right;
     const auto first = Of(*left.input, *left.plan), second = Of(*right.input, *right.plan);

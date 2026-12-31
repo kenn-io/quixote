@@ -161,6 +161,8 @@ void PartsThatDoNotFitAreComputedAgain() {
            {"a join in it holds as many rows", twice + four, 8, false, nullptr, 0, {}},
            {"a reader keeps the rows anyway", f + sorted, 8, false, nullptr, 0, {}},
            {"a source is read once, so all of its rows would be held", "WITH f AS (SELECT source.*, s.n FROM source JOIN s USING (k)) " + four, 8, false, "HashJoin", 2, {}},
+           {"a LIMIT can give other rows each time", "WITH f AS (SELECT t.*, s.n FROM t JOIN s USING (k) LIMIT 90000) " + four, 8, false, "TableScan", 2, {}},
+           {"also one below the part", "WITH g AS (SELECT * FROM t LIMIT 90000), f AS (SELECT g.*, s.n FROM g JOIN s USING (k)) " + four, 8, false, "TableScan", 3, {}},
            {"four readers", readers(4), 8, false, "HashJoin", 7, {4}},
            {"five readers", readers(5), 8, false, nullptr, 0, {}}}) {
     Session session(MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30, .spill_directory = disk ? directory.path : std::filesystem::path()}), mib << 20);
@@ -204,7 +206,31 @@ void PartsThatDoNotFitAreComputedAgain() {
     return plans::ShowRows(*session.Execute(statement + f + four, {}, options).table).front().find("computed 2 times") != std::string::npos;
   };
   for (const auto* statement : {"EXPLAIN ANALYZE ", "EXPLAIN "}) CHECK(says_so(statement, {}) && !says_so(statement, {.memory_limit = 64 << 20}));
-  // Each part reads the one before it twice. To look at a part again for each of its readers would take for ever.
+  // Each part reads the one before it twice, and the planner takes it for larger than that. To compute the last one again must not
+  // multiply all the others.
+  const auto unions = [&](int levels) {
+    auto sql = f.substr(0, f.size() - 1);
+    for (int i = 1; i <= levels; ++i) {
+      const auto before = i > 1 ? "f" + std::to_string(i - 1) : "f";
+      sql += ", f" + std::to_string(i) + " AS (SELECT * FROM " + before + " WHERE id < 0 UNION ALL SELECT * FROM " + before + ")";
+    }
+    const auto last = "f" + std::to_string(levels);
+    return sql + " SELECT sum(y + z) AS x FROM (SELECT k, max(id) AS y FROM " + last + " GROUP BY k) p JOIN (SELECT n, sum(id + k) AS z FROM " + last + " GROUP BY n) q ON p.k = q.n";
+  };
+  const auto at_most = [](const std::vector<PartNotHeld>& parts, size_t times) { return std::ranges::all_of(parts, [&](const auto& part) { return part.times <= times; }); };
+  const auto parts_of = [&](int levels) { return PartsNotHeld(QueryAccess::Data(session.Sql(unions(levels))), 8 << 20); };
+  CHECK(parts_of(4).size() == 1 && parts_of(12).size() == 1);
+  for (const int levels : {4, 12, 20}) CHECK(at_most(parts_of(levels), 4));
+  const auto scans = [&](const Session& in) {
+    const auto result = in.Sql(unions(4)).Collect({.profile = true});
+    CHECK(Values(result) == Values(rows.Sql(f + four).Collect()));
+    return std::ranges::count_if(result.profile()->operators, [](const auto& op) { return op.name.ends_with("Scan"); });
+  };
+  Session with_room(MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30}), 1 << 30);
+  with_room.RegisterTable("t", t);
+  with_room.RegisterTable("s", s);
+  CHECK(scans(session) > scans(with_room) && scans(session) <= 4 * scans(with_room));
+  // The same where each joins the one before it with itself. To look at a part again for each of its readers would take for ever.
   std::string nested = "WITH f0 AS (SELECT id, k FROM t WHERE id < 5)";
   constexpr int kLevels = 60;
   for (int i = 1; i <= kLevels; ++i) {
