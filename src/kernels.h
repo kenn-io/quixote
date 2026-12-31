@@ -82,8 +82,9 @@ class StringPool {
   }
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
-  // The bytes of its longest string.
+  // The bytes of its longest string, and of all of them.
   size_t longest() const { return longest_; }
+  size_t bytes() const { return bytes_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
@@ -118,7 +119,7 @@ class StringPool {
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::pmr::vector<Entry>> pages_;
   size_t size_ = 0;
-  size_t longest_ = 0;
+  size_t longest_ = 0, bytes_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };

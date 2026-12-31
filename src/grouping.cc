@@ -1307,6 +1307,20 @@ void GroupState::AppendCountedGroup(int64_t key, bool valid, uint64_t count) {
   accumulators_.resize(accumulators_.size() + aggregate_count_, {.count = count});
 }
 
+void GroupState::AppendGroup(const GroupState& other, size_t id) {
+  const size_t place = size();
+  partition_indexed_ = true;
+  for (size_t c = 0; c < key_count_; ++c) {
+    const auto key = other.Key(id)[c];
+    const bool valid = other.Valid(id)[c];
+    keys_.push_back(valid && InternedGroupKey(plan.keys[c]->type) ? strings.Intern(other.strings, static_cast<size_t>(key)) : key);
+    valid_.push_back(valid);
+  }
+  accumulators_.resize(accumulators_.size() + aggregate_count_);
+  decimal_sums_.resize(decimal_sums_.size() + decimal_count_);
+  MergeRow(place, other, id);
+}
+
 uint64_t GroupState::KeyHash(size_t id) const {
   const auto key = Key(id);
   const auto valid = Valid(id);
@@ -2680,6 +2694,22 @@ size_t GroupState::KeyTextBytes() const {
     for (size_t c = 0; c < key_count_; ++c)
       if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += KeyText(c, Key(id)[c]).size();
   return count ? bytes / count : 0;
+}
+
+size_t GroupState::AverageKeyText() const {
+  constexpr size_t kGroups = 1024;
+  const size_t groups = hashes_.size(), step = std::max<size_t>(1, groups / kGroups);
+  size_t bytes = 0, count = 0;
+  for (size_t id = 0; id < groups; id += step, ++count)
+    for (size_t c = 0; c < key_count_; ++c)
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += KeyText(c, Key(id)[c]).size();
+  return count ? (bytes + count - 1) / count : 0;
+}
+
+uint64_t GroupState::FilledBytes() const {
+  constexpr size_t kLookup = 8, kString = 24;  // A string has an entry in its pool, and a place in the lookup of that.
+  return size() * (kLookup + key_count_ * (sizeof(int64_t) + 1) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
+      strings.size() * kString + strings.bytes();
 }
 
 size_t GroupState::ReservedBytes() const {

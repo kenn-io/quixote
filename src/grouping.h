@@ -391,6 +391,10 @@ class GroupState {
   size_t ReservedBytes() const;
   // How many bytes the texts in the keys of a group have, as the average of the latest few.
   size_t KeyTextBytes() const;
+  // The average over groups from all parts of the table.
+  size_t AverageKeyText() const;
+  // What the groups take, without the room that is left in their arrays.
+  uint64_t FilledBytes() const;
   // Gives back the room of the groups that KeepTopK dropped.
   void ShrinkToFit();
   // When set for text key `c`, Key(id)[c] stores a canonical uint32_t code in key_dictionaries_[c] instead of a StringPool ID.
@@ -403,6 +407,8 @@ class GroupState {
   std::string_view KeyText(size_t c, int64_t lane) const;
   uint64_t KeyTextHash(size_t c, int64_t lane) const;
   void AppendCountedGroup(int64_t key, bool valid, uint64_t count);
+  // Adds a group of another state of the same plan. This one must not have it.
+  void AppendGroup(const GroupState& other, size_t id);
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
