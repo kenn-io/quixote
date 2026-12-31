@@ -548,14 +548,16 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         if (expr.op == Op::Count) {
           for (std::size_t r = 0; r < rows; ++r)
             state[std::size_t(ids[r]) * aggregates + c].count += valid(index(r));
-        } else if (expr.exact_sum) {
-          const bool is_unsigned = expr.left->type.is_unsigned_integer(), wide = expr.left->type.id() == TypeId::Decimal128;
+        } else if (expr.exact_sum && expr.left->type.id() == TypeId::Decimal128) {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
-            if (!valid(row)) continue;
-            auto& target = state[std::size_t(ids[r]) * aggregates + c];
-            if (wide) AddExact(target, static_cast<Int128>(get(row)), true);
-            else AddExactLane(target, static_cast<int64_t>(get(row)), is_unsigned);
+            if (valid(row)) AddExact(state[std::size_t(ids[r]) * aggregates + c], static_cast<Int128>(get(row)), true);
+          }
+        } else if (expr.exact_sum) {
+          const bool is_unsigned = expr.left->type == Type::UInt64;
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
           }
         } else if (expr.type.id() == TypeId::Decimal128) {
           bool failed = false;
