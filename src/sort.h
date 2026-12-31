@@ -42,6 +42,8 @@ struct SortStepRows {
   std::size_t spill_heap = 16384;
   // The bytes for each context that a sort leaves free while it takes in rows, if it can write to disk.
   std::size_t free = 16 << 20;
+  // The most bytes that a sort copies and writes to disk at once. That is a block of a run.
+  std::size_t piece = 256 << 10;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -108,6 +110,9 @@ class KeyWords {
   std::array<Key, most> keys_{};
   std::size_t count_ = 0;
 };
+// Where the values of a key are, and the word of one that is not null, as an ascending key orders it.
+KeyWords::Source SourceOf(const Type& type, const Column& column);
+uint64_t WordOf(const KeyWords::Source& source, uint64_t row);
 
 // The first of several rows, again and again, while the row that was first moves on. `before(a, b)` is a total order of
 // their numbers, and the least row costs one comparison for each doubling of their count.

@@ -230,8 +230,10 @@ bool ScaleTicks(int64_t ticks, Int128 factor, Int128 divisor, bool round, int64_
     UInt128 large;
     if (__builtin_mul_overflow(count, times / by, &large) || __builtin_add_overflow(whole, large, &whole)) return false;
   }
+  const auto most = static_cast<UInt128>(INT64_MAX) + negative;
+  if (whole > most) return false;  // Before it is rounded, because the next number of 128 bits can be 0.
   if (round && (rest > by - rest || (rest == by - rest && whole % 2))) ++whole;
-  if (whole > static_cast<UInt128>(INT64_MAX) + negative) return false;
+  if (whole > most) return false;
   output = static_cast<int64_t>(negative ? -whole : whole);
   return true;
 }
