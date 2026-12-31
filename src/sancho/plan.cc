@@ -1032,6 +1032,26 @@ class Planner {
     return out;
   }
 
+  // The same for any other cut, whose moments are columns by now.
+  std::optional<TimeRange> Between(const Lookup& lookup, const Other& other) const {
+    // The row that is valid at a start is one that is known by then. So these cuts would need an end for each, and a third one until which the last row holds.
+    if (lookup.known && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::TimeMean; }))) return {};
+    TimeRange out;
+    if (lookup.lower) out.start = Col(other.lower), out.include_start = lookup.from, out.valid_at_start = lookup.valid;
+    if (lookup.valid_for) out.valid_for = {*lookup.valid_for, "nanosecond"};
+    if (lookup.upper) out.end = Col(other.upper), out.include_end = lookup.through;
+    if (lookup.known) {
+      const auto known = LatestKnown(core_[lookup.table], Col(other.known));
+      out.end = lookup.upper ? BothEnds(core_[lookup.table], Col(other.upper), lookup.through, known) : known, out.include_end = true;
+    }
+    return out;
+  }
+  // The last time that both ends of a cut let through. The moment before a time is the last one that is less. If one of them is missing, so are both.
+  static Expr BothEnds(const TableCore& table, const Expr& upper, bool through, const Expr& known) {
+    const auto last = through ? upper : table.columns[*table.time].type.kind == Kind::Date ? upper.DateAddDays(Lit(int64_t{-1})) : Earlier(upper, 1);
+    return IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last));
+  }
+
   // Adds the aggregates over rows of another table.
   void JoinOther(Work& work, std::size_t step, Other& other) {
     const auto& lookup = std::get<Lookup>(work.table.steps[step]);
@@ -1064,16 +1084,18 @@ class Planner {
     const bool cut = lookup.lower || lookup.upper || lookup.known;
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
     const auto around = cut && alone && !other.decimals ? AroundOne(work, lookup) : std::nullopt;
+    const auto between = cut && alone && !other.decimals && !around ? Between(lookup, other) : std::nullopt;
     const auto join = [&](const Query& with, const Names& left, const Names& right) {
       const auto out = work.query.Join(with, left, right, JoinType::Left);
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
     };
-    if (around) {
+    if (around || between) {
       // The engine keeps rows of one time as they come, which matters for the first and the last one. The columns of the join are the same in all.
       std::erase_if(order, [&](const SortKey& key) { return key.name == other.found[*table.time] || std::ranges::find(other.right, key.name) != other.right.end(); });
       if (!order.empty() && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; }))) rows = rows.Sort(order);
-      const auto moment = PlainThere(work, *around->moment);
-      work.query = detail::QueryAccess::WindowJoin(work.query, rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range, around->held_until);
+      const auto moment = around ? PlainThere(work, *around->moment) : "";
+      work.query = detail::QueryAccess::WindowJoin(work.query, rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true),
+                                                   around ? around->range : *between, around ? around->held_until : std::nullopt);
     } else if (!cut && alone) {
       if (other.left.empty()) {
         // One result for all rows.
@@ -1229,11 +1251,8 @@ class Planner {
         through = true;
         return column(known);
       }
-      // Both bounds in one. The moment before a time is the last one that is less. If a bound is missing, so are both.
-      const auto bound = Compile(work, *lookup.upper);
-      const auto last = lookup.through ? bound : days ? bound.DateAddDays(Lit(int64_t{-1})) : Earlier(bound, 1);
       through = true;
-      return column(IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last)));
+      return column(BothEnds(other, Compile(work, *lookup.upper), lookup.through, known));
     }();
     Flush(work);
     detail::ChargePlanWork(4 * work.query.schema().fields.size());

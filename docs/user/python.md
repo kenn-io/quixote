@@ -245,6 +245,12 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+The range can also begin or end at a time that the row has itself, such as when an order was opened:
+
+```python
+--8<-- "examples/window_ends.py"
+```
+
 A quote or a level holds until the next one comes. `valid_at_start=True` also takes the one that was still valid when the range begins:
 
 ```python

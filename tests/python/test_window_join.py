@@ -172,6 +172,28 @@ def test_open_sides_and_explain(session):
     assert query.collect().to_arrow().to_pydict() == {"trades": [1, 0, 0]}
 
 
+def test_ends_that_are_times_of_the_row(session):
+    # The trades of A come at 5, 9, 10 and 15 minutes, and the one of B at 7.
+    news = NEWS.append_column("since", stamps([5, 8, 0])).append_column("until", pa.array([START + 9 * MINUTE, None, START], pa.timestamp("us", "UTC")))
+    left, right = session.from_arrow(news), session.from_arrow(TRADES)
+
+    def trades(start, end, count=qe.count_rows(), **names):
+        return left.window_join(right, count.alias("n"), by="sym", start=start, end=end, **names).collect().to_arrow()["n"].to_pylist()
+
+    since, until, ts = qe.col("since"), qe.col("until"), qe.col("ts")
+    assert trades(since, until, right_on="ts") == [2, 0, 0]  # B has no end.
+    assert trades(since, 0, on="ts") == [3, 0, 0]
+    assert trades(-5 * MINUTE, until, on="ts") == [2, 0, 0]
+    assert trades(since, None, right_on="ts") == [4, 0, 0]
+    assert trades(until, since, right_on="ts") == [0, 0, 0]  # It ends before it starts.
+    assert trades(ts.date_trunc("hour"), ts, right_on="ts") == trades(None, 0, on="ts") == [3, 1, 0]
+    assert trades(since, until, qe.col("price").first_value(), right_on="ts", closed="right") == [2.0, None, None]
+    # The trade at 5 is there from the start on, and the one of B at 7 was still valid at 8.
+    price = qe.col("price")
+    assert trades(since, 0, price.first_value(), on="ts", closed="right", valid_at_start=True) == [1.0, 5.0, None]
+    assert trades(since, 0, price.time_mean(), on="ts") == [pytest.approx((4 * 1 + 1 * 2) / 5), 5.0, None]
+
+
 def test_errors(session):
     news, trades = session.from_arrow(NEWS), session.from_arrow(TRADES)
     volume = qe.col("size").sum().alias("volume")
@@ -183,3 +205,7 @@ def test_errors(session):
         news.window_join(trades, volume, on="ts", by="sym", start=(-1, "month"), end=0)
     with pytest.raises(TypeError):
         news.window_join(trades, volume, on="ts", by="sym")
+    with pytest.raises(ValueError, match="needs the time of the left rows"):
+        news.window_join(trades, volume, right_on="ts", by="sym", start=qe.col("ts"), end=0)
+    with pytest.raises(TypeError, match="the start of the range has the type int64, and the time on the right has timestamp"):
+        news.window_join(trades, volume, on="ts", by="sym", start=qe.col("id"), end=0)

@@ -282,7 +282,7 @@ the current row. The same holds for an argument by itself, as in `arg_max(q.bid,
 Two patterns over another table scan many rows per row in this release:
 
 - **A lookup condition without `==`** (`orders as o where o.amount > amount`) compares every row with every row of the other table. On two large tables, keep SQL or join on an equality key.
-- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds.
+- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds, also between two different moments, as in `trades of sym from opened through closed`.
 
 <a id="look-along-the-rows"></a>
 ## Windows and rolling rows

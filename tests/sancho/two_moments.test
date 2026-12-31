@@ -1,0 +1,63 @@
+# A cut can begin and end at two moments that have nothing to do with each other: windows of any length, that lie inside of each other, end before they
+# start, or have no end.
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES
+  (1::BIGINT, 'A', TIMESTAMPTZ '2026-01-05 14:31:00+00', TIMESTAMPTZ '2026-01-05 14:39:00+00'),
+  (2, 'A', TIMESTAMPTZ '2026-01-05 14:33:00+00', TIMESTAMPTZ '2026-01-05 14:36:00+00'),
+  (3, 'A', TIMESTAMPTZ '2026-01-05 14:38:00+00', TIMESTAMPTZ '2026-01-05 14:32:00+00'),
+  (4, 'A', TIMESTAMPTZ '2026-01-05 14:30:00+00', NULL),
+  (5, 'B', TIMESTAMPTZ '2026-01-05 14:30:00+00', TIMESTAMPTZ '2026-01-05 14:40:00+00'),
+  (6, 'A', TIMESTAMPTZ '2026-01-05 14:34:00+00', TIMESTAMPTZ '2026-01-05 14:34:00+00')) AS t(id, sym, opened, closed)
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 1.0::DOUBLE, 100::BIGINT), ('A', TIMESTAMPTZ '2026-01-05 14:32:00+00', 2.0, 200),
+  ('A', TIMESTAMPTZ '2026-01-05 14:34:00+00', 3.0, 300), ('A', TIMESTAMPTZ '2026-01-05 14:34:00+00', 4.0, 400),
+  ('A', TIMESTAMPTZ '2026-01-05 14:38:00+00', 5.0, 500), ('B', TIMESTAMPTZ '2026-01-05 14:35:00+00', 9.0, 900)) AS t(sym, ts, price, size)
+
+program
+input orders
+  key id : int
+  sym : text
+  opened : instant?
+  closed : instant?
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of orders
+  let during = trades of sym from opened through closed
+  n      = count(during)
+  volume = sum(during.size)
+  high   = max(during.price)
+  close  = last(during.price)
+  before = count(trades of sym after opened before closed)
+  valid  = first((trades of sym valid from opened through closed).price)
+  mean   = time_mean(during.price)
+----
+
+# With a moment by which the rows are known, and with days. The day of the last order is the one before.
+program
+input orders
+  key id : int
+  sym : text
+  opened : instant?
+  closed : instant?
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  known ts + 2 min
+
+table days: each group of trades by sym, time day = date(ts, "UTC")
+  close = last(price)
+
+table result: each row of orders
+  known = sum((trades of sym from opened through closed known by instant(2026-01-05, 14:36, "UTC")).size)
+  past  = count(days of sym from date(opened, "UTC") - 1 d before date(closed, "UTC") + 1 d known by closed + 1 d)
+----
