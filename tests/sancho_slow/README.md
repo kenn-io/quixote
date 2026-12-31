@@ -83,6 +83,8 @@ a line there,** and runs it once, in several processes: `--part 0/8` is the firs
 $ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/sqltest build/every-place
 ```
 
+`valid_*.test` have cuts with the row that was still valid when they begin (`random_valid.py`). Many rows have the same time there or stand exactly at a beginning.
+
 `chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 
 ## What is where
@@ -123,7 +125,8 @@ through. With `"by": "key"` it is the row whose keys are the same, and none if t
 with one row needs no keys. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
 
 With `"many": true` it stands for all such rows, for aggregates: without `keys` those of all series, and with a `where` only those for which it is true. There
-`found` is a column of such a row.
+`found` is a column of such a row. With `valid`, the last row up to the beginning of the cut belongs to them, too, unless the cut ends before that. `valid` is `true`, or
+how many nanoseconds before the beginning it can be at most. The `where` chooses before that row is looked for.
 
 An expression has `op`, `type` and `optional`, and most have `parts`, which are expressions:
 

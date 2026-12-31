@@ -740,7 +740,7 @@ has the same name, so that you can tell how old the match is.
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
   A `timedelta` is a whole number of microseconds. For times in nanoseconds a pair such as
-  `(500, "nanosecond")` goes further.
+  `(500, "nanosecond")` goes further, and so does a `Timedelta` of pandas.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,
@@ -783,6 +783,24 @@ Keys, times and nulls follow the rules of `asof_join`, but the right input has t
 into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
 are divided into batches.
+
+**`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
+start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
+nothing arrives still has a price:
+
+```python
+trades.window_join(
+    quotes, qe.col("bid").min().alias("low"),
+    on="ts", by="sym", start=-timedelta(minutes=2), end=0, valid_at_start=True)
+```
+
+- Use it for a state, such as a quote, a level or a temperature. A trade from before the range did not
+  take place in it, and would count in a sum.
+- `valid_at_start=timedelta(hours=1)` takes that row only if it is at most one hour old at the start.
+- Of several rows with one time before the start the last one counts, as in `asof_join`. A null in it stays a null:
+  nothing looks further back.
+- To choose among the quotes, filter them before the join. Then the last one of those is valid.
+- `closed` changes nothing for a row exactly at the start: it was valid then, so it counts.
 
 The left rows can be in any order. If they are many, it is quicker to sort them by time
 first: `news.sort("ts").window_join(...)`. In any other order the join goes through the

@@ -407,6 +407,15 @@ struct PlannerState {
   // literal that is made without binding its parts. Such a value is not whole unless something says so.
   std::optional<bool> whole_parts;
   void CountPart(bool whole) { whole_parts = whole_parts.value_or(true) && whole; }
+  // The elements that the lambdas around the expression at hand read, the innermost last, by ExprAst::param_index of their call.
+  std::vector<std::pair<int64_t, BoundVal>> elements;
+  struct ElementScope {
+    ElementScope(PlannerState& st, int64_t number, BoundVal element) : st(st) { st.elements.emplace_back(number, std::move(element)); }
+    ~ElementScope() { st.elements.pop_back(); }
+    ElementScope(const ElementScope&) = delete;
+    ElementScope& operator=(const ElementScope&) = delete;
+    PlannerState& st;
+  };
   // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
   bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
@@ -561,7 +570,8 @@ bool ContainsSubquery(const ExprAst& ast);
 bool IsCurrentDateOrTimestamp(const ExprAst& ast);
 // Whether an expression has a value of its own, without columns, subqueries or aggregates. Where no
 // column can be in scope, `no_columns`, CURRENT_DATE and CURRENT_TIMESTAMP have one too.
-bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
+// `own_elements` is the lowest number of a function over a list inside of the whole expression, whose elements it can read.
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_elements = INT64_MAX);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
