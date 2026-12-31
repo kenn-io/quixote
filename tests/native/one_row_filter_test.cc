@@ -7,6 +7,7 @@
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
+#include "query.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
@@ -192,6 +193,25 @@ int FailsBeforeTheCutoff(Session& session) {
   return wrong;
 }
 
+// A key that two right rows have is an error in such a join, also if a condition above it would leave only one of them. So nobody may
+// take a right row away. The same join without that rule reads one row group.
+void ASecondPartnerIsSeen(Session& session, const std::string& path) {
+  WriteParquet(session.Sql("SELECT range AS id, range AS price FROM range(1000) UNION ALL SELECT 7, 990"), path, {.row_group_rows = 100, .page_rows = 100});
+  const auto twice = ScanParquet(session, path), big = session.Sql("SELECT n FROM big"), one = session.Sql("SELECT v FROM one");
+  for (const auto type : {JoinType::Left, JoinType::Inner}) {
+    const auto above = [&](const Query& join) {
+      return join.Join(one, {}, {}, JoinType::Inner, Col("price").GreaterEqual(Col("v"))).GroupBy({}, {CountRows().Alias("rows")});
+    };
+    const auto rows = big.Join(twice, {"n"}, {"id"}, type);
+    const auto read = Run(above(rows));
+    CHECK(read.answer == 153 && read.groups < 5);
+    std::string got = "no error";
+    try { (void)above(detail::QueryAccess::OnePartner(rows, "two partners")).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    CHECK(got.find("two partners") != std::string::npos);
+  }
+}
+
 // A table of the application that has one row.
 class OneRow final : public BatchSource {
  public:
@@ -287,6 +307,7 @@ int main() {
     Tables(session, (dir / ("f" + std::to_string(threads) + ".parquet")).string());
     wrong += Answers(session);
     wrong += FailsBeforeTheCutoff(session);
+    ASecondPartnerIsSeen(session, (dir / ("twice" + std::to_string(threads) + ".parquet")).string());
     EachRunHasItsValue(session);
     EndsWhileTheScanWaits(session);
   }

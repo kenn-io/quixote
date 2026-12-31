@@ -851,8 +851,9 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
 
 WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later) {
   WaitingConditions out{{}, later.values};
-  // An as-of join would take another right row in place of one that is missing.
-  if (later.empty() || join.asof) return out;
+  // In place of a right row that is missing, an as-of join would take another one. And a join that allows a left row one partner
+  // would not see that there are two.
+  if (later.empty() || join.asof || join.one_partner) return out;
   // Rows of one side come out of these with NULLs in place of the other one.
   const bool pads_right = join.type == JoinType::Left || join.type == JoinType::Full;
   const bool pads_left = join.type == JoinType::Right || join.type == JoinType::Full;
