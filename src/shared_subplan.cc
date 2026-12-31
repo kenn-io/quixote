@@ -605,7 +605,7 @@ class SharedPlanner {
         // At low concurrency the copy costs as much as the channel traffic
         // it saves. Keep streaming limits on their original batch boundaries.
         shared->coalesce = optional && contexts > 8;
-        if (use.share && !use.stays && !apart_.contains(node) && HandsRowsOn(*node->input, *node->plan)) to_save_time.push_back({node, producers.size(), use.times});
+        if (use.share && !use.stays && !apart_.contains(node)) to_save_time.push_back({node, producers.size(), use.times});
         producers.push_back({result.input, result.plan, shared});
         (use.share ? result : use.kept_result) = JoinChild{std::make_shared<Input>(plan.schema, shared),
                                                            std::make_shared<BoundPlan>(BindInput(plan.schema))};
@@ -668,19 +668,6 @@ class SharedPlanner {
     if (node.input->set_op && node.right && node.input->set_op->kind != SetKind::UnionAll) return true;
     if (node.plan->aggregate) return false;
     return !node.plan->order.empty() || node.plan->ExtendsRows() || node.plan->distinct != BoundPlan::Distinct::None;
-  }
-  // Whether this keeps no rows for its result, apart from the build sides of joins, and none have to be held if it is evaluated twice.
-  // They would be if it read a source of the host, which is opened only once.
-  static bool HandsRowsOn(const Input& input, const BoundPlan& plan) {
-    CheckStack();
-    for (const auto* stage = &plan; stage; stage = stage->upstream.get())
-      if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
-          stage->distinct != BoundPlan::Distinct::None) return false;
-    if (input.join) return HandsRowsOn(*input.join->left.input, *input.join->left.plan) && HandsRowsOn(*input.join->right.input, *input.join->right.plan);
-    if (input.set_op)
-      return input.set_op->kind == SetKind::UnionAll && HandsRowsOn(*input.set_op->left.input, *input.set_op->left.plan) &&
-             HandsRowsOn(*input.set_op->right.input, *input.set_op->right.plan);
-    return !input.iterate && !input.source && !input.open;
   }
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
   // starts after the right one, and not at all if that is empty.
@@ -808,17 +795,39 @@ class PartSizes {
     }
     return width;
   }
-  // The build sides of all joins in a part that hands its rows on, with an index as large as the rows.
-  double Builds(const Input& input, const NeededColumns& needed) {
-    CheckStack();
-    if (input.set_op) return Builds(*input.set_op->left.input, needed) + Builds(*input.set_op->right.input, needed);
-    if (!input.join) return 0;
-    const auto& [left, right] = std::pair<const JoinChild&, const JoinChild&>(input.join->left, input.join->right);
-    return 2 * Rows(*right.input, *right.plan) * Width(*right.plan, needed) + Builds(*left.input, needed) + Builds(*right.input, needed);
-  }
 
  private:
   sql::PartEstimates estimates_;
+};
+
+// What each evaluation of a part holds by itself: the build sides of all its joins, with an index as large as the rows. Nothing if it
+// does not hand its rows on otherwise, or reads a source of the host. That is opened only once, so all its rows would have to be held.
+// The parts can be nested, each reading the one before it twice, so this looks only once at each.
+class EvaluationSizes {
+ public:
+  EvaluationSizes(PartSizes& sizes, const NeededColumns& needed) : sizes_(sizes), needed_(needed) {}
+  std::optional<double> Of(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    for (const auto* stage = &plan; stage; stage = stage->upstream.get())
+      if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
+          stage->distinct != BoundPlan::Distinct::None) return {};
+    const auto known = known_.find(&input);
+    return known != known_.end() ? known->second : known_.emplace(&input, Of(input)).first->second;
+  }
+
+ private:
+  std::optional<double> Of(const Input& input) {
+    if (input.iterate || input.source || input.open || (input.set_op && input.set_op->kind != SetKind::UnionAll)) return {};
+    if (!input.join && !input.set_op) return 0;
+    const auto& left = input.join ? input.join->left : input.set_op->left;
+    const auto& right = input.join ? input.join->right : input.set_op->right;
+    const auto first = Of(*left.input, *left.plan), second = Of(*right.input, *right.plan);
+    if (!first || !second) return {};
+    return *first + *second + (input.join ? 2 * sizes_.Rows(*right.input, *right.plan) * PartSizes::Width(*right.plan, needed_) : 0);
+  }
+  PartSizes& sizes_;
+  const NeededColumns& needed_;
+  std::unordered_map<const Input*, std::optional<double>> known_;
 };
 
 // Without a spill directory, the rows of a shared node have to stay in memory. So the nodes that are shared only to save time get
@@ -830,10 +839,13 @@ bool HoldWhatFits(const SharedPlanner& planner, const JoinChild& root, uint64_t 
   if (planner.to_save_time.empty()) return false;
   constexpr double kToWorkWith = 1 << 20;
   const auto needed = NeededOf(root, planner.producers);
+  EvaluationSizes evaluations(sizes, needed);
   std::vector<std::pair<const QueryData*, PartNotHeld>> parts;
   for (const auto& [node, producer, times] : planner.to_save_time) {
+    const auto evaluation = evaluations.Of(*node->input, *node->plan);
+    if (!evaluation) continue;
     const auto rows = sizes.Rows(*node->input, *node->plan), bytes = rows * PartSizes::Width(*planner.producers[producer].plan, needed);
-    if (static_cast<double>(times) * (kToWorkWith + sizes.Builds(*node->input, needed)) < bytes) parts.push_back({node, {rows, bytes, 0}});
+    if (static_cast<double>(times) * (kToWorkWith + *evaluation) < bytes) parts.push_back({node, {rows, bytes, 0}});
   }
   std::ranges::sort(parts, {}, [](const auto& part) { return part.second.bytes; });
   double held = 0;

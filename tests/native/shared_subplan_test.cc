@@ -20,6 +20,7 @@
 #include "check.h"
 #include "failing_new.h"
 #include "pipeline.h"
+#include "plans.h"
 #include "query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -185,6 +186,23 @@ void PartsThatDoNotFitAreComputedAgain() {
     if (found != count) throw std::runtime_error(std::string(what) + ": " + step + " " + std::to_string(found) + " times");
     CHECK(Values(result) == Values(rows.Sql(sql).Collect()));
   }
+  Session session(MakeTestRuntime({.cpu_threads = 2}), 8 << 20);
+  session.RegisterTable("t", t);
+  session.RegisterTable("s", s);
+  // EXPLAIN ANALYZE says what its own run did, which can have another limit than the session.
+  const auto says_so = [&](const char* statement, ExecutionOptions options) {
+    return plans::ShowRows(*session.Execute(statement + f + four, {}, options).table).front().find("computed 2 times") != std::string::npos;
+  };
+  for (const auto* statement : {"EXPLAIN ANALYZE ", "EXPLAIN "}) CHECK(says_so(statement, {}) && !says_so(statement, {.memory_limit = 64 << 20}));
+  // Each part reads the one before it twice. To look at a part again for each of its readers would take for ever.
+  std::string nested = "WITH f0 AS (SELECT id, k FROM t WHERE id < 5)";
+  constexpr int kLevels = 60;
+  for (int i = 1; i <= kLevels; ++i) {
+    const auto before = std::to_string(i - 1);
+    nested += ", f" + std::to_string(i) + " AS (SELECT p.id, q.k FROM f" + before + " p JOIN f" + before + " q ON p.id = q.id)";
+  }
+  const auto last = "f" + std::to_string(kLevels);
+  CHECK(session.Sql(nested + " SELECT p.k FROM (SELECT k, max(id) AS a FROM " + last + " GROUP BY k) p JOIN (SELECT k, min(id) AS b FROM " + last + " GROUP BY k) q USING (k)").Collect().num_rows() == 5);
 }
 
 int main() {
