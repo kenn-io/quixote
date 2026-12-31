@@ -264,6 +264,9 @@ class WrittenOut {
 std::size_t MostLevels();
 // Sets the levels below a node whose parts are in place. Refuses it if there are more than so many.
 NodePtr WithDepth(Node node, std::size_t most_levels);
+// Ends the check with an internal error if a name in this body, of `name`, has not got its one meaning. It would get another one where the
+// body is used, and the program would give wrong numbers. Only the name of a row in a condition stays, in front of a dot.
+void NeedSettled(const Node& body, const std::string& name);
 // Whether this is a function of many rows, such as `max(price - last(quotes of sym through ts).bid)`, that goes over those of the table itself.
 bool OverItsRows(const Node& node);
 }  // namespace quixote::sancho

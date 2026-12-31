@@ -76,6 +76,30 @@ namespace {
 }
 }  // namespace
 
+void NeedSettled(const Node& body, const std::string& name) {
+  std::vector<const Node*> rows;  // Those around that have a name.
+  const auto walk = [&](const Node& node, const auto& self) -> void {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.kind == Node::Kind::Name) throw EngineError(ErrorCode::Internal, "'" + node.text + "' in `" + name + "` has no meaning of its own");
+    const auto& parts = node.parts;
+    const auto named = [&](const Node* r) { return r->alias == parts[0]->text && r->place.use == parts[0]->place.use; };
+    if (node.kind != Node::Kind::Column || parts[0]->kind != Node::Kind::Name || std::ranges::none_of(rows, named))
+      for (const auto& part : parts) self(*part, self);
+    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.over})
+      if (*bound) self(**bound, self);
+    if (node.along) {
+      if (node.along->size) self(*node.along->size, self);
+      for (const auto& peer : node.along->peers) self(*peer, self);
+    }
+    if (!node.condition) return;
+    if (!node.alias.empty()) rows.push_back(&node);
+    self(*node.condition, self);
+    if (!node.alias.empty()) rows.pop_back();
+  };
+  walk(body, walk);
+}
+
 bool OverItsRows(const Node& node) {
   if (node.kind != Node::Kind::Call || !words::Has(words::kFunctionsOfRows, node.text) || node.along) return false;
   // A function inside of the arguments, such as `last(quotes of sym through ts)`, has rows of its own.
@@ -1288,6 +1312,7 @@ Function ParseFunction(Parser& in, const std::string& name, Place place, Declare
   declared.parameters.clear();
   if (const auto unused = Body(name, out.parameters, declared).Resolve(*out.body))
     Refuse(place, "the function `" + name + "` does not use its parameter '" + out.parameters[*unused] + "'", "leave it out, or write it into the body");
+  NeedSettled(*out.body, name);
   return out;
 }
 }  // namespace

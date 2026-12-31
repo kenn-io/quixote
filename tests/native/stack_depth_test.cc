@@ -508,7 +508,7 @@ void SanchoTest() {
       {"definitions that build on one another", [&](size_t n) { return defined(n, "define", "x + 1", " + 1", "table r: each row of t\n  y = d"); }, 60},
       {"definitions that pass on a value", [&](size_t n) { return defined(n, "define", "x + 1", "", "table r: each row of t\n  y = d"); }, 5000},
       {"measures that build on one another", [&](size_t n) { return defined(n, "measure", "sum(x)", " + 1", "table r: each group of t by s\n  y = d"); }, 60},
-      {"measures with more and more conditions", [&](size_t n) { return defined(n, "measure", "sum(x)", "(where x > 0)", "table r: each row of t\n  let near = t of s through ts\n  y = near.d"); }, 60},
+      {"measures with more and more conditions", [&](size_t n) { return defined(n, "measure", "sum(x)", "(where x > 0)", "table r: each row of t\n  let near = t of s through ts\n  y = near.d"); }, 60, 200},
       {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},

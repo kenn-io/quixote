@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -1084,7 +1084,7 @@ def write_file(sqltest, path, seed, count, counts):
             print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
         wrong.update(found)
 
-    late, days, anywhere, chains, places = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places"))
+    late, days, anywhere, chains, places, definitions = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions"))
     many = 21 * count if anywhere or places else count
     if days or places:
         if days:
@@ -1096,11 +1096,18 @@ def write_file(sqltest, path, seed, count, counts):
             file.insert(table.name, zip(*table.values.values()))
     else:
         for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-            table, text = make_input(file, name, timed=late or anywhere)
+            table, text = make_input(file, name, timed=late or anywhere or definitions)
             inputs.append(table)
             lines += [*text, ""]
-        make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
-        programs = [make(random, inputs, lines) for _ in range(many)]
+        if definitions:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
+            pairs = [random_definitions.a_pair(random, inputs, lines) for _ in range(20 * count)]
+            report(the_same(sqltest, path, pairs, file.parts))
+            counts["pairs with names that meet"] += len(pairs)
+            programs = [program for program, _ in pairs if program not in wrong][:count]
+            count = len(programs)
+        else:
+            make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
+            programs = [make(random, inputs, lines) for _ in range(many)]
     if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
         report(faults(sqltest, path, programs, file.parts))
         programs = [program for program in programs if program not in wrong]
@@ -1170,7 +1177,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions"]  # Of the files.
 
 
 def main():

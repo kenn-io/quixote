@@ -391,6 +391,24 @@ A  2026-01-05 14:31:00+00  2  NULL  NULL
 A  2026-01-05 14:36:00+00  1  2  10.0
 A  2026-01-05 14:49:00+00  0  1  14.0
 
+# `ask` with a dot behind it is a row of the count, and by itself it is the column of the table that has the definition.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define lower = count(quotes as ask through ts where ask.bid < bid and ask > 12)
+
+table result: each row of quotes
+  ask = -1
+  y = lower
+----
+sym utf8  ts timestamp(ns, UTC)  ask int64  y int64
+A  2026-01-05 14:31:00+00  -1  0
+A  2026-01-05 14:36:00+00  -1  1
+A  2026-01-05 14:49:00+00  -1  2
+
 # Of a row that is not there a definition is missing, as a column is. What was accepted where it stands works also where a value is known to be there.
 statement ok
 CREATE TABLE costs AS SELECT * FROM (VALUES (1, 'A', 5.0::DOUBLE), (2, 'A', NULL), (3, 'B', NULL)) AS t(id, sym, fee)
@@ -1315,6 +1333,32 @@ table r: each row of quotes
 ----
 line 7, column 25: a lookup in a condition about other rows is not supported yet
     in `higher`, used in line 9, column 43
+
+# The name of a row says nothing without a dot, and a function finds no measure of the table that uses it.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define x = count(quotes as q through ts where q is present)
+table r: each row of quotes
+  y = x
+----
+line 5, column 49: there is no 'q' in 'quotes' above
+    quotes has sym, ts, bid
+
+program error Invalid
+function large(x) = best(where x > 1)
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  measure best = max(bid)
+table r: each group of quotes by sym
+  y = large(bid)
+----
+line 1, column 21: there is no function 'best'
+    in `large`, used in line 8, column 7
 
 # Only a measure takes a condition, and nothing else.
 program error Invalid

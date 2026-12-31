@@ -34,6 +34,10 @@ In about a third of the random programs, some calculations stand in functions: v
 some calculations stand in a `define` or a `measure` of the table that they read. The checker has to make the same core of the program with functions and
 definitions and of the one without. Some programs lack a pair of brackets, most often beside an `otherwise`.
 
+A name in a body has one meaning, whatever has the same name where the body is used. `definitions_*.test` try that (`random_definitions.py`). Columns, rows,
+values, definitions, functions and parameters get their names from one small pool there. Each program is written a second time without definitions and with
+names that cannot meet, and the checker has to make the same core of both. **Whoever adds something that has a name adds it there.**
+
 ## No program looks ahead
 
 The checker refuses a program unless it can prove that no row uses later data ([the rule and its proof](../../docs/design/sancho.md#what-a-row-may-know)).

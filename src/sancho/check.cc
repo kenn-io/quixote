@@ -895,7 +895,7 @@ class TableChecker {
   std::optional<std::size_t> Row(const Node& node) {
     if (node.kind == Node::Kind::Name) {
       if (const auto step = StepOf(rows_, node, "write the lookup itself here")) return step;
-      const auto* defined = DefinedIn(source_, node.text);
+      const auto* defined = node.place.use ? nullptr : DefinedIn(source_, node.text);
       return defined && defined->kind == Defined::Kind::Row ? std::optional(OfDefined(node, *defined, nullptr)) : std::nullopt;
     }
     if (node.kind == Node::Kind::Column) return RowOfRow(node);
@@ -1365,7 +1365,7 @@ class TableChecker {
     if (node.text == "exists") return Exists(node);
     const auto& aggregates = kAggregates();
     const auto aggregate = aggregates.find(node.text);
-    if (const auto* defined = aggregate == aggregates.end() ? DefinedIn(source_, node.text) : nullptr) {
+    if (const auto* defined = aggregate == aggregates.end() && !node.place.use ? DefinedIn(source_, node.text) : nullptr) {
       const auto quoted = "'" + node.text + "'";
       if (defined->kind != Defined::Kind::Measure) Refuse(node.place, quoted + " is defined in '" + source_.name + "' and no function", "write `" + node.text + "`");
       if (!node.parts.empty() || node.along || !node.condition)
@@ -1703,7 +1703,7 @@ class Meaning {
       }
     }
     // `vwap(where size > 1)`. A function with that name comes first, as in a table.
-    if (node.kind == Node::Kind::Call && node.condition && node.parts.empty() && !node.along && !TableChecker::IsFunction(node.text) && !IsAlias(node.text))
+    if (node.kind == Node::Kind::Call && node.condition && node.parts.empty() && !node.along && !TableChecker::IsFunction(node.text))
       if (const auto* defined = DefinedIn(table_, node.text); defined && defined->kind == Defined::Kind::Measure) return Name(at);
     const auto what = std::string(of_.measure ? "a measure is about its own rows" : "a definition is about one row");
     if (node.along || (node.kind == Node::Kind::Call && (node.text == "prior" || node.text == "next")))
@@ -1722,9 +1722,9 @@ class Meaning {
  private:
   bool IsAlias(const std::string& name) const { return std::ranges::find(aliases_, name) != aliases_.end(); }
 
+  // A name by itself is never that of a row in a condition. That one has a dot behind it.
   void Name(NodePtr& at) {
     auto& node = *at;
-    if (IsAlias(node.text)) return;
     const auto* defined = DefinedIn(table_, node.text);
     if (node.condition) {
       if (!defined || defined->kind != Defined::Kind::Measure) OnlyMeasures(node);
@@ -1781,6 +1781,7 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
         Refuse(place, "'" + name + "' is already defined " + (defined->place.line < table.place.line ? "in '" + core[table.source].name + "', and `keep all` hands it on" : "above"), "choose another name");
       const auto& known = constants.Above(place.line);
       Meaning(core, table, places, known, definition, uses).Settle(definition.body);
+      NeedSettled(*definition.body, name);
       const Table itself{.name = table.name, .place = table.place, .kind = measure ? Table::Kind::OneGroup : Table::Kind::Rows, .source = table.name};
       const auto kind = TableChecker(itself, core, places, known, uses).Try(*body, name, measure);
       core[of].definitions.emplace(name, Defined{kind, place, std::move(definition.body)});
