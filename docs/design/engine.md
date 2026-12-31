@@ -722,6 +722,11 @@ enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
 K is also at most a quarter of R and at most 8 GiB by default, however small R is.
+Each part of K belongs to a thread and notes the least that it had left over since it was
+last asked, twice a second. What was left over for ten seconds goes back while queries run.
+If nothing runs, all of K goes back after two seconds. Two seconds would be too short for
+the first case: a large query that comes every three seconds would fetch all of its pages
+from the system each time, which takes a fifth more CPU time.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory
