@@ -37,6 +37,13 @@ ExprPtr ColumnAt(const Field& field, size_t column) {
   return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column});
 }
 
+// All columns as they are. Without a look at their names: a scan can have several parts of one struct, and all have its name.
+std::shared_ptr<BoundPlan> AllOf(const Schema& schema) {
+  auto plan = std::make_shared<BoundPlan>(BoundPlan{schema});
+  for (size_t c = 0; c < schema.fields.size(); ++c) plan->values.push_back(ColumnAt(schema.fields[c], c));
+  return plan;
+}
+
 // The only column that the operand of an aggregate reads, if the operand rises or falls with it and has a value where the
 // column has one.
 std::optional<size_t> ColumnOf(const BoundExpr& operand) {
@@ -91,7 +98,7 @@ class Total {
     if (!Asks()) return {};
     std::vector<ExprPtr> columns;
     for (size_t c = 0; c < input_.schema.fields.size(); ++c) columns.push_back(ColumnAt(input_.schema.fields[c], c));
-    const auto all = std::make_shared<const BoundPlan>(BindInput(input_.schema));
+    const auto all = AllOf(input_.schema);
     if (input_.scan) {
       LookAt({source_, all}, columns);
       // The scan does it by itself.
@@ -243,12 +250,12 @@ class Total {
       auto right = Rest(part.input->set_op->right, own, wanted, schema, next);
       if (!left || !right) return left ? std::move(left) : std::move(right);
       return JoinChild{std::make_shared<Input>(schema, std::make_shared<const SetPlan>(std::move(*left), std::move(*right), SetKind::UnionAll)),
-                       std::make_shared<const BoundPlan>(BindInput(schema))};
+                       AllOf(schema)};
     }
     const auto& seen = parts_[next++];
     if (seen.gone) return {};
     const bool simple = OnlySelects(*part.plan);
-    auto plan = simple ? std::make_shared<BoundPlan>(*part.plan) : std::make_shared<BoundPlan>(BindInput(part.plan->schema));
+    auto plan = simple ? std::make_shared<BoundPlan>(*part.plan) : AllOf(part.plan->schema);
     if (!simple) plan->upstream = part.plan;
     const auto own = simple ? Through(*part.plan, columns) : columns;
     plan->schema = schema;
@@ -326,18 +333,22 @@ class Total {
       schema.fields.back().nullable |= can_be_null[c];
     }
     size_t next = 0;
-    auto rest = Rest({source_, std::make_shared<const BoundPlan>(BindInput(input_.schema))}, columns, wanted, schema, next);
-    if (!rest) rest = JoinChild{std::make_shared<Input>(Table::FromBatches(schema, {})), std::make_shared<const BoundPlan>(BindInput(schema))};
+    auto rest = Rest({source_, AllOf(input_.schema)}, columns, wanted, schema, next);
+    if (!rest) {
+      auto numbered = schema;  // A table must not have two columns with one name.
+      for (size_t c = 0; c < wanted.size(); ++c) numbered.fields[c].name = std::to_string(c);
+      rest = JoinChild{std::make_shared<Input>(Table::FromBatches(numbered, {})), AllOf(numbered)};
+    }
     auto above = std::make_shared<BoundPlan>(*narrowed);
-    // In one stage with the only file that is left, its scan can test the conditions, and answer for some of its row groups.
+    // In one stage with the only file that is left, its scan can test the conditions, and answer for some of its row groups. But
+    // it can leave out a row before another condition fails on it. So if there are some on both sides, none may fail.
     ExprCopies copies;
     bool together = OnlySelects(*rest->plan);
-    if (together) {
-      for (auto& predicate : above->predicates) {
-        predicate = ReplaceColumns(predicate, rest->plan->values, false, copies);
-        // One that can fail may only see the rows that the file's own conditions leave.
-        together = together && (rest->plan->predicates.empty() || !CanFailOnAnyRow(*predicate));
-      }
+    const auto can_fail = [](const auto& condition) { return CanFailOnAnyRow(*condition); };
+    if (together && !above->predicates.empty()) {
+      for (auto& predicate : above->predicates) predicate = ReplaceColumns(predicate, rest->plan->values, false, copies);
+      const auto& own = rest->plan->predicates;
+      together = own.empty() || (std::ranges::none_of(own, can_fail) && std::ranges::none_of(above->predicates, can_fail));
     }
     if (together) {
       above->predicates.insert(above->predicates.begin(), rest->plan->predicates.begin(), rest->plan->predicates.end());

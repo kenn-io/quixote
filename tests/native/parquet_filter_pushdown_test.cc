@@ -120,6 +120,13 @@ void TotalsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT max(day) FROM (SELECT day FROM year0 UNION ALL SELECT day FROM year1 WHERE shop = 1 UNION ALL SELECT -day FROM year2) t") == Expected(20, 197));
   CHECK(read("SELECT max(n) FROM (SELECT day AS n FROM year0 UNION ALL SELECT day * day FROM year1 UNION ALL SELECT 7 FROM year2) t") == Expected(10, 199 * 199));
   CHECK(read("SELECT count(day) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 LIMIT 5)) t") == Expected(10, 105));
+  // Of this one, the condition of the first file fails on day 50. The one above leaves that day out, but only after it.
+  const auto cannot = [&](const std::string& sql) {
+    try { (void)session.Sql(sql).Collect(); } catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(cannot("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day <> 50"));
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 WHERE shop = 1 UNION ALL SELECT day FROM year1) t WHERE 100 // (day - 50) < 5") == Expected(20, 120));
   // A bound of a DOUBLE says nothing about NaN, but how many values there are is known.
   CHECK(read("SELECT CAST(max(price) AS BIGINT)" + all) == Expected(30, 693));
   CHECK(read("SELECT count(price)" + all) == Expected(0, 300));
