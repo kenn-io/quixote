@@ -102,7 +102,9 @@ void OnlyKnownWorkIsEstimated() {
   for (int i = 0; i < 40; ++i) twice = "SELECT x + x AS x FROM (" + twice + ")";
   for (const std::string sql : {"SELECT count(*) FROM (" + twice + ") WHERE x > 1", "SELECT x, count(*) FROM (" + twice + ") GROUP BY x"})
     CHECK(seconds(sql).value_or(1) > 0);
-  // Nobody has counted these rows.
+  // Nobody has counted these rows, or the elements of these lists.
+  session.Execute("CREATE TABLE lists AS SELECT id, [id, id + 1] AS l FROM few");
+  CHECK(!seconds("SELECT count(*) FROM lists WHERE list_contains(l, 7)") && seconds("SELECT sum(id) FROM lists"));
   CHECK(!seconds("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT count(*) FROM r"));
 }
 }  // namespace

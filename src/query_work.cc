@@ -45,8 +45,11 @@ class Work {
     while (lowest->upstream) lowest = lowest->upstream.get();
     Part out;
     if (IsInMemory(input)) {
+      const auto read = ReadBy(input, *lowest, BestRowsOf(plan, *lowest));
+      // Nobody has counted the elements of lists, also not those in a struct.
+      for (size_t c = 0; c < read.size(); ++c) if (read[c] && input.schema.fields[c].type.is_nested()) return {};
       out.rows = static_cast<double>(RowsInMemory(input));
-      out.text = Texts(input, ReadBy(input, *lowest, BestRowsOf(plan, *lowest)));
+      out.text = Texts(input, read);
     } else if (input.scan) {
       const auto scan = Scan(input, *lowest, ReadBy(input, *lowest, BestRowsOf(plan, *lowest)));
       if (!scan) return {};
