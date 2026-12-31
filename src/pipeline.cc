@@ -7593,7 +7593,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
         !projection && !quota && limit / contexts >= ReadAheadSettings().query_bytes;
     // Nothing between the union and the result leaves out rows or makes others of them.
-    const bool rows_stay = collect && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
+    const bool rows_stay = (collect || output->rows_stay) && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
     std::vector<OpenBranches::Part> parts;

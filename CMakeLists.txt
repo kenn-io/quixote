@@ -491,7 +491,7 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_narrow_decimals COMMAND parquet_narrow_decimals_test)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
-    foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages read_ahead
+    foreach(name changed_files many_files strings find_pages layouts filters encodings levels extremes text_lengths unread_pages read_ahead
         row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
