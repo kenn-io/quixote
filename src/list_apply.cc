@@ -230,15 +230,24 @@ Vector ApplyToLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
   if (at_once && total > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "a function over lists has too many elements in one batch");
   // Without a condition, the values of a single piece can stay where they are computed.
   const bool in_place = !condition && total && total <= most;
+  // Room for so many elements. A condition can drop nearly all of a long list, so the room grows with those that stay.
   const auto elements_of = [&](uint64_t size) {
-    return Elements(item, size, nested_elements.rows.data(), scratch.slots[element_slot].validity.data(), scratch.slots[element_slot]);
+    auto& out = scratch.slots[element_slot];
+    const auto grow = [&](auto& values) {
+      if (size > values.capacity()) values.reserve(std::min(total, std::max<uint64_t>(size, 2 * values.capacity())));
+    };
+    if (item.is_nested()) {
+      grow(nested_elements.rows);
+      nested_elements.rows.resize(size);
+    } else if (item.has_byte_offsets()) grow(out.strings);
+    else if (item.id() == TypeId::Decimal128) grow(out.decimals);
+    else grow(out.values);
+    out.validity.resize((size + 7) / 8, 0xff);
+    return Elements(item, size, nested_elements.rows.data(), out.validity.data(), out);
   };
   if (!in_place) {
-    auto& out = scratch.slots[element_slot];
-    out.ResetBuilt();
-    out.validity.assign((total + 7) / 8, 0xff);
-    if (item.is_nested()) nested_elements.rows.resize(total);
-    nested.fields.front() = elements_of(total).vector();
+    scratch.slots[element_slot].ResetBuilt();
+    scratch.slots[element_slot].validity.clear();
   }
   const auto first_slot = scratch.next;
   uint64_t made = 0;
@@ -273,7 +282,7 @@ Vector ApplyToLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
     };
     const auto first = made;
     if (in_place) return each([](uint64_t, uint64_t, uint64_t) {});
-    auto elements = elements_of(total);
+    auto elements = elements_of(condition ? made + kept.size() : total);
     if (item.is_nested()) each([&](uint64_t to, uint64_t at, uint64_t size) { for (uint64_t i = 0; i < size; ++i) elements.Set(to + i, CellAt(item, values, at + i)); });
     else elements.Copy(values, each);
     nulls = nulls || elements.vector().validity;
@@ -284,6 +293,7 @@ Vector ApplyToLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
   };
   all_rows([&](uint64_t row) { if (nested.rows[row].packed_fields) pieces.Add(row, compute); });
   if (pieces.size()) compute();
+  if (!in_place) nested.fields.front() = elements_of(made).vector();
   if (nulls) nested.fields.front().validity = scratch.slots[element_slot].validity.data();
 
   auto& out = scratch.slots[slot];

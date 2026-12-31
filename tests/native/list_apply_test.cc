@@ -145,6 +145,13 @@ void OneLongList() {
     refused = error.code() == ErrorCode::ResourceLimit;
   }
   CHECK(refused && runtime->stats().working_live_bytes == 0);
+  // What a condition drops needs no memory: the list has 8 MB.
+  Maker maker(1);
+  Item list{false};
+  for (int64_t i = 0; i < 1'000'000; ++i) list.parts.push_back(Number(i));
+  const auto table = maker.Batches({{{"l", Type::List(Type::Int64)}}, {}}, {{list}}, {1});
+  const auto few = session.Sql("SELECT [x FOR x IN l IF x % 500000 = 7] AS v, len([x::VARCHAR || '!' FOR x IN l IF x < 2]) AS n FROM t", {{"t", session.FromTable(table)}});
+  CheckRows(few.Collect({.memory_limit = 7 << 20}), {"[7, 500007] | 2"}, "a condition that drops nearly all");
 }
 }  // namespace
 

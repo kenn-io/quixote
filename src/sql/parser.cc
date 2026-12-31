@@ -2297,7 +2297,11 @@ class Parser {
         else if (t.text == ")" || t.text == "]" || t.text == "}") {
           if (!open--) return std::nullopt;
         } else if (t.text == "," && !open) return std::nullopt;
-      } else if (!open && i > pos_ && t.kind == TokKind::Ident && t.folded == "for") return i - pos_;
+      } else if (!open && i > pos_ && t.kind == TokKind::Ident && t.folded == "for") {
+        // `for` can also be the name of a column.
+        const auto at = i - pos_, second = AtSym(",", at + 2) ? at + 3 : at + 1;
+        if (AtName(at + 1) && AtName(second) && Peek(second + 1).kind == TokKind::Ident && Peek(second + 1).folded == "in") return at;
+      }
     }
     return std::nullopt;
   }

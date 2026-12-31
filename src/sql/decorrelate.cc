@@ -4144,7 +4144,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (windows) {
             for (const auto& w : *windows) add_field(w.physical, w.result_type, true);
           }
+          // An element has a type only inside of the functions around it.
+          for (auto i = st.elements.size(); i-- > 0;)
+            v.expr = detail::ExprAccess::ListApply(LitNull(Type::List(st.elements[i].second.type)), static_cast<int64_t>(i), v.expr);
           v.type = detail::BindSelect(detail::BindInput(check_schema), {v.expr}).schema.fields.front().type;
+          for (size_t i = 0; i < st.elements.size(); ++i) v.type = Type(v.type.value_field().type);
         }
         auto sql_type_name = [](const auto& self, const Type& t) -> std::string {
           switch (t.id()) {
@@ -4769,12 +4773,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
         return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
-      if (fn == "__list_apply") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+      if (fn == "__list_apply" && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         auto list = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (list.is_untyped_null) list = CoerceTo(st, std::move(list), Type::List(Type::Int32), ast.args[0].pos);
         if (!list.type.is_list()) Fail(ast.args[0].pos, ast.extra + " requires a list, got " + list.type.ToString(), ErrorCode::Type);
         const auto id = static_cast<int64_t>(st.elements.size());
-        const PlannerState::ElementScope scope(st, ast.param_index, ElementOf(list, detail::ExprAccess::Element(id)));
+        auto element = ElementOf(list, detail::ExprAccess::Element(id));
+        element.whole = list.whole;
+        const PlannerState::ElementScope scope(st, ast.param_index, std::move(element));
         auto value = BindExpr(st, ast.args[1], cols, group_env, windows);
         if (value.is_untyped_null) value = DefaultUntypedNull(st, std::move(value), Type::Int32);
         bool has_param = list.has_param || value.has_param;
@@ -4784,6 +4790,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           has_param |= passes.has_param;
           condition = std::move(passes.expr);
         }
+        st.whole_parts = value.whole;  // The list and the condition are only read.
         return {detail::ExprAccess::ListApply(list.expr, id, value.expr, std::move(condition)),
                 list.type.offset_width() == 8 ? Type::LargeList(value.type) : Type::List(value.type), false, nullptr, {}, has_param};
       }();

@@ -905,8 +905,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
 // What the names of a ListApply stand for while its value and its condition are bound.
 struct ElementScope {
   explicit ElementScope(int64_t id, const Field& field)
-      : id(id), element(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable, 0})),
-        place(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, Type::Int64, false, 1})), field(field), outer(std::exchange(innermost, this)) {}
+      // The last number only tells those of one ListApply from those of another around it.
+      : id(id), element(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable, 0, id})),
+        place(std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, Type::Int64, false, 1, id})), field(field), outer(std::exchange(innermost, this)) {}
   ~ElementScope() { innermost = outer; }
   ElementScope(const ElementScope&) = delete;
   ElementScope& operator=(const ElementScope&) = delete;
