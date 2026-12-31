@@ -242,3 +242,53 @@ def test_flat_column_byte_lengths_under_tight_limit():
                 assert got_filt == [{"s": exp_filt}]
         finally:
             rt.close()
+
+
+def test_plain_long_text_beside_dict_and_byte_length_bounded():
+    # A plain 2,000-byte text column or nested list beside a dictionary column or OCTET_LENGTH(d)
+    # must not blow up memory: byte-length-only filters stay uncompacted (zero-copy plain text),
+    # and decoded-dictionary slices bound copied plain/nested bytes via ColumnRangeBytes.
+    rng = random.Random(2026)
+    n_rows = 40_000
+    d_vals = pa.array([f"short_{i}" for i in range(500)], type=pa.string())
+    d_col = pa.DictionaryArray.from_arrays(
+        pa.array([rng.randrange(500) for _ in range(n_rows)], type=pa.int32()), d_vals
+    )
+    plain_col = pa.array([f"p{i:06d}_" + ("a" * 2000) for i in range(n_rows)], type=pa.string())
+    list_col = pa.array([[f"el_{i % 30}_" + ("b" * 400), "tail"] for i in range(n_rows)], type=pa.list_(pa.string()))
+    t_dict = pa.table({
+        "i": pa.array(range(n_rows), type=pa.int64()),
+        "v": pa.array([i % 50 for i in range(n_rows)], type=pa.int64()),
+        "d": d_col,
+        "plain": plain_col,
+        "lst": list_col,
+    })
+    t_flat = t_dict.set_column(2, "d", d_col.cast(pa.string()))
+
+    queries = [
+        "SELECT MAX(OCTET_LENGTH(d)) AS o, MAX(plain) AS p FROM t WHERE v < 25",
+        "SELECT MAX(d) AS md, MAX(plain) AS mp, COUNT(*) AS n FROM t WHERE v < 25",
+        "SELECT MAX(d) AS md, MAX(plain) AS mp FROM t WHERE v >= 0",
+        "SELECT i, d, lst FROM t WHERE v < 25 ORDER BY i LIMIT 20",
+    ]
+
+    rt = qe.Runtime(cpu_threads=4, memory_limit=256 * 1024 * 1024)
+    try:
+        with qe.Session(rt, query_memory_limit=128 * 1024 * 1024) as ref:
+            ref.register("td", ref.from_arrow(t_dict))
+            ref.register("tf", ref.from_arrow(t_flat))
+            for sql in queries:
+                rd = ref.sql(sql.replace("FROM t", "FROM td")).collect(profile=True)
+                rf = ref.sql(sql.replace("FROM t", "FROM tf")).collect()
+                assert rd.to_arrow().to_pylist() == rf.to_arrow().to_pylist(), f"Mismatch: {sql}"
+                assert rd.profile.peak_working_bytes < 16 * 1024 * 1024, (
+                    f"Peak too high for {sql}: {rd.profile.peak_working_bytes}"
+                )
+
+        # Must also succeed under a tight 4 MiB limit with 4 threads (plain column is ~80 MiB total).
+        with qe.Session(rt, query_memory_limit=4 * 1024 * 1024) as tight:
+            tight.register("td", tight.from_arrow(t_dict))
+            for sql in queries:
+                tight.sql(sql.replace("FROM t", "FROM td")).collect()
+    finally:
+        rt.close()

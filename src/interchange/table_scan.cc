@@ -14,6 +14,7 @@
 
 #include "batch.h"
 #include "interchange/dictionary_keys.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "profile.h"
 #include "query.h"
@@ -599,6 +600,7 @@ class State final : public ScanState {
                                              *work.selection, work.filter_profile);
       if (!has_decode_selected_ || selected.empty()) {
         if (has_decode_selected_) DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
+        c.compact = false;
         c.row = c.begin;
         c.count = sel_rows;
         c.begin += sel_rows;
@@ -606,9 +608,25 @@ class State final : public ScanState {
         return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row, selected};
       }
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
-      const size_t take = FitDecodedSelection(c, c.begin, selected, byte_budget);
+      const bool compacting = selected.size() < sel_rows;
+      const auto sizer = MakeOutputSizer(c, compacting);
+      uint64_t compact_bytes = 0;
+      size_t take = FitDecodedSelection(c.begin, selected, sizer, byte_budget, compact_bytes);
+      bool use_compact = compacting;
+      uint64_t cut_rows = take < selected.size() ? selected[take] : sel_rows;
+      if (compacting && !sizer.wide_cols.empty()) {
+        const auto uncompact_sizer = MakeOutputSizer(c, false);
+        if (PreferUncompacted(c.begin, c.begin + cut_rows, compact_bytes, uncompact_sizer)) {
+          use_compact = false;
+          cut_rows = FitDecodedRange(c.begin, sel_rows, uncompact_sizer, byte_budget);
+          take = static_cast<size_t>(std::lower_bound(selected.begin(), selected.end(), static_cast<uint32_t>(cut_rows)) -
+                                     selected.begin());
+          if (take == 0) cut_rows = selected[0];
+        }
+      }
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
-      if (take == selected.size()) {
+      c.compact = use_compact;
+      if (take == selected.size() && cut_rows == sel_rows) {
         c.row = c.begin;
         c.count = sel_rows;
         c.begin += sel_rows;
@@ -621,16 +639,18 @@ class State final : public ScanState {
         c.pending_sel.push_back(static_cast<uint32_t>(c.begin + selected[k]));
       c.pending_pos = 0;
       c.pending_end = c.begin + sel_rows;
-      const uint64_t cut_rows = selected[take];
       c.row = c.begin;
       c.count = cut_rows;
       c.begin += cut_rows;
       return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row, selected.first(take)};
     }
     c.count = std::min(max_rows, c.rows - c.begin);
+    c.compact = false;
     if (filtering_ && has_decode_selected_) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
-      c.count = FitDecodedRange(c, c.begin, c.count, byte_budget);
+      const auto sizer = MakeOutputSizer(c, true);
+      c.count = FitDecodedRange(c.begin, c.count, sizer, byte_budget);
+      c.compact = true;
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
     }
     c.row = c.begin;
@@ -670,7 +690,7 @@ class State final : public ScanState {
       c.output.assign(outputs_.size(), Column{});
       return {c.output, true};
     }
-    if (!selection.empty() && (has_decode_selected_ || (byte_length_cols_ && selection.size() < rows))) {
+    if (!selection.empty() && has_decode_selected_ && c.compact) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
       c.output.clear();
       c.output.reserve(outputs_.size());
@@ -782,6 +802,7 @@ class State final : public ScanState {
     Part current{};
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
     uint64_t row = 0, count = 0;   // The rows that Next gave last.
+    bool compact = false;          // Whether Hydrate compacts outputs for the current slice.
     uint64_t pending_end = 0;      // End row offset in `current` covered by `pending_sel`.
     size_t pending_pos = 0;
     std::pmr::vector<uint32_t> pending_sel;
@@ -810,70 +831,92 @@ class State final : public ScanState {
     return cap;
   }
 
-  // Returns how many leading entries of `selected` (relative to `base`) fit within `byte_budget`
-  // when decoded in Hydrate (at least 1 when `selected` is non-empty). Assumes `c.later` is loaded.
-  size_t FitDecodedSelection(const Context& c, uint64_t base, std::span<const uint32_t> selected,
-                             uint64_t byte_budget) const {
-    if (selected.empty()) return 0;
+  struct OutputSizer {
     struct DecodeCol {
       StringColumnView view;
       uint8_t width;
     };
-    std::vector<DecodeCol> cols;
-    cols.reserve(outputs_.size());
+    struct WideCol {
+      const Type* type;
+      const Column* col;
+    };
+    std::vector<DecodeCol> decode_cols;
+    std::vector<WideCol> wide_cols;
     uint64_t fixed_per_row = 0;
-    for (const auto& out : outputs_) {
+
+    uint64_t RowBytes(size_t row) const {
+      uint64_t bytes = fixed_per_row;
+      for (const auto& dc : decode_cols) {
+        const auto v = dc.view.Get(row);
+        bytes += 1 + dc.width + (v ? v->size() : 0);
+      }
+      for (const auto& wc : wide_cols) {
+        bytes += ColumnRangeBytes(*wc.type, *wc.col, row, 1);
+      }
+      return bytes;
+    }
+  };
+
+  OutputSizer MakeOutputSizer(const Context& c, bool compacting) const {
+    OutputSizer sizer;
+    sizer.decode_cols.reserve(outputs_.size());
+    for (size_t i = 0; i < outputs_.size(); ++i) {
+      const auto& out = outputs_[i];
+      const Column& col = (out.early ? c.first : c.later)[out.at];
       if (out.decode_selected) {
-        const Column& col = (out.early ? c.first : c.later)[out.at];
         if (const auto* dict = detail::Dictionary(col)) {
-          cols.push_back({StringColumnView(col), dict->offset_width});
+          sizer.decode_cols.push_back({StringColumnView(col), dict->offset_width});
           continue;
         }
       }
-      fixed_per_row += 8;
-    }
-    uint64_t bytes = 0;
-    for (size_t k = 0; k < selected.size(); ++k) {
-      const size_t r = static_cast<size_t>(base + selected[k]);
-      uint64_t row_bytes = fixed_per_row;
-      for (const auto& dc : cols) {
-        const auto v = dc.view.Get(r);
-        row_bytes += 1 + dc.width + (v ? v->size() : 0);
+      if (out.is_length) {
+        sizer.fixed_per_row += 9;
+      } else if (!compacting) {
+        // Uncompacted non-decoded outputs are passed through zero-copy in Hydrate/Outputs.
+      } else if (detail::Dictionary(col)) {
+        sizer.fixed_per_row += 8;
+      } else {
+        const auto& type = table_->schema.fields[wanted_outputs_[i]].type;
+        if (type.has_byte_offsets() || type.is_nested()) {
+          sizer.wide_cols.push_back({&type, &col});
+        } else {
+          sizer.fixed_per_row += std::max<uint64_t>(8, 1 + (ValueBitWidth(type) + 7) / 8);
+        }
       }
-      if (k && bytes + row_bytes > byte_budget) return k;
-      bytes += row_bytes;
+    }
+    return sizer;
+  }
+
+  static bool PreferUncompacted(uint64_t begin, uint64_t end, uint64_t compact_bytes,
+                                const OutputSizer& uncompact_sizer) {
+    uint64_t uncompact_bytes = 0;
+    for (uint64_t r = begin; r < end; ++r) {
+      uncompact_bytes += uncompact_sizer.RowBytes(static_cast<size_t>(r));
+      if (uncompact_bytes >= compact_bytes) return false;
+    }
+    return true;
+  }
+
+  // Returns how many leading entries of `selected` (relative to `base`) fit within `byte_budget`
+  // when decoded in Hydrate (at least 1 when `selected` is non-empty).
+  static size_t FitDecodedSelection(uint64_t base, std::span<const uint32_t> selected,
+                                    const OutputSizer& sizer, uint64_t byte_budget, uint64_t& used_bytes) {
+    used_bytes = 0;
+    if (selected.empty()) return 0;
+    for (size_t k = 0; k < selected.size(); ++k) {
+      const uint64_t row_bytes = sizer.RowBytes(static_cast<size_t>(base + selected[k]));
+      if (k && used_bytes + row_bytes > byte_budget) return k;
+      used_bytes += row_bytes;
     }
     return selected.size();
   }
 
-  // Exact per-row decoded length bound for an unfiltered range [base, base + count). Assumes `c.later` is loaded.
-  uint64_t FitDecodedRange(const Context& c, uint64_t base, uint64_t count, uint64_t byte_budget) const {
+  // Exact per-row decoded length bound for a contiguous range [base, base + count).
+  static uint64_t FitDecodedRange(uint64_t base, uint64_t count, const OutputSizer& sizer, uint64_t byte_budget) {
     if (count <= 1) return count;
-    struct DecodeCol {
-      StringColumnView view;
-      uint8_t width;
-    };
-    std::vector<DecodeCol> cols;
-    cols.reserve(outputs_.size());
-    uint64_t fixed_per_row = 0;
-    for (const auto& out : outputs_) {
-      if (out.decode_selected) {
-        const Column& col = (out.early ? c.first : c.later)[out.at];
-        if (const auto* dict = detail::Dictionary(col)) {
-          cols.push_back({StringColumnView(col), dict->offset_width});
-          continue;
-        }
-      }
-      fixed_per_row += 8;
-    }
     uint64_t bytes = 0;
     for (uint64_t k = 0; k < count; ++k) {
-      const size_t r = static_cast<size_t>(base + k);
-      uint64_t row_bytes = fixed_per_row;
-      for (const auto& dc : cols) {
-        const auto v = dc.view.Get(r);
-        row_bytes += 1 + dc.width + (v ? v->size() : 0);
-      }
+      const uint64_t row_bytes = sizer.RowBytes(static_cast<size_t>(base + k));
       if (k && bytes + row_bytes > byte_budget) return k;
       bytes += row_bytes;
     }
@@ -885,35 +928,15 @@ class State final : public ScanState {
     const uint64_t span_rows = std::min(max_rows, c.pending_end - c.begin);
     uint64_t slice_end = c.begin + span_rows;
     selection.clear();
-    struct DecodeCol {
-      StringColumnView view;
-      uint8_t width;
-    };
-    std::vector<DecodeCol> cols;
-    uint64_t fixed_per_row = 0;
-    if (has_decode_selected_) {
-      cols.reserve(outputs_.size());
-      for (const auto& out : outputs_) {
-        if (out.decode_selected) {
-          const Column& col = (out.early ? c.first : c.later)[out.at];
-          if (const auto* dict = detail::Dictionary(col)) {
-            cols.push_back({StringColumnView(col), dict->offset_width});
-            continue;
-          }
-        }
-        fixed_per_row += 8;
-      }
-    }
+    const bool compacting = (c.pending_sel.size() - c.pending_pos) < (c.pending_end - c.begin);
+    const auto sizer = has_decode_selected_ ? MakeOutputSizer(c, compacting) : OutputSizer{};
     uint64_t bytes = 0;
+    const size_t start_pos = c.pending_pos;
     while (c.pending_pos < c.pending_sel.size()) {
       const uint32_t r = c.pending_sel[c.pending_pos];
       if (r >= slice_end) break;
       if (has_decode_selected_) {
-        uint64_t row_bytes = fixed_per_row;
-        for (const auto& dc : cols) {
-          const auto v = dc.view.Get(r);
-          row_bytes += 1 + dc.width + (v ? v->size() : 0);
-        }
+        const uint64_t row_bytes = sizer.RowBytes(r);
         if (!selection.empty() && bytes + row_bytes > byte_budget) {
           slice_end = r;
           break;
@@ -923,7 +946,26 @@ class State final : public ScanState {
       selection.push_back(static_cast<uint32_t>(r - c.begin));
       ++c.pending_pos;
     }
+    bool use_compact = has_decode_selected_ && compacting && !selection.empty();
+    if (use_compact && !sizer.wide_cols.empty()) {
+      const auto uncompact_sizer = MakeOutputSizer(c, false);
+      if (PreferUncompacted(c.begin, slice_end, bytes, uncompact_sizer)) {
+        use_compact = false;
+        const uint64_t uncompact_rows = FitDecodedRange(c.begin, span_rows, uncompact_sizer, byte_budget);
+        slice_end = c.begin + uncompact_rows;
+        selection.clear();
+        c.pending_pos = start_pos;
+        while (c.pending_pos < c.pending_sel.size() && c.pending_sel[c.pending_pos] < slice_end) {
+          selection.push_back(static_cast<uint32_t>(c.pending_sel[c.pending_pos] - c.begin));
+          ++c.pending_pos;
+        }
+        if (selection.empty() && c.pending_pos < c.pending_sel.size()) {
+          slice_end = std::min<uint64_t>(c.begin + span_rows, c.pending_sel[c.pending_pos]);
+        }
+      }
+    }
     if (has_decode_selected_) DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
+    c.compact = use_compact;
     c.row = c.begin;
     c.count = slice_end - c.begin;
     c.begin = slice_end;
