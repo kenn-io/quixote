@@ -225,7 +225,7 @@ FRAMES_REFUSED = {
     # DuckDB compares such keys in floating point, which is not exact.
     ("Type", "requires an integer or decimal RANGE frame offset"): ["ORDER BY id RANGE 1e0 PRECEDING", "ORDER BY m RANGE CAST(0.5 AS DOUBLE) PRECEDING"],
     ("Type", "does not fit an order key of type utf8"): ["ORDER BY s RANGE 1 PRECEDING"],
-    ("Type", "requires a date, timestamp or time order key"): ["ORDER BY v RANGE INTERVAL 1 DAY PRECEDING", "ORDER BY v RANGE INTERVAL 0 DAY PRECEDING"],
+    ("Type", "requires an order key of dates, timestamps, times or lengths of time"): ["ORDER BY v RANGE INTERVAL 1 DAY PRECEDING", "ORDER BY v RANGE INTERVAL 0 DAY PRECEDING"],
     ("Type", "must be a number or an interval"): ["ORDER BY id RANGE true PRECEDING"],
     ("NotImplemented", "window frame offsets must be constants"): ["ORDER BY id ROWS k PRECEDING"]}
 CALLS_REFUSED = {

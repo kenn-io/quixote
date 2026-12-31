@@ -78,6 +78,10 @@ std::pair<ipc::Type, fb::Offset<void>> ArrowType(fb::FlatBufferBuilder& b, Type 
     if (t.is_time()) return {ipc::Type_Time, ipc::CreateTime(b, unit, t.id() == TypeId::kTime32 ? 32 : 64).Union()};
     return {ipc::Type_Timestamp, ipc::CreateTimestamp(b, unit, t.timezone().empty() ? 0 : b.CreateString("UTC")).Union()};
   }
+  if (t.is_duration()) {
+    constexpr std::array units{ipc::TimeUnit_MICROSECOND, ipc::TimeUnit_MILLISECOND, ipc::TimeUnit_SECOND, ipc::TimeUnit_NANOSECOND};
+    return {ipc::Type_Duration, ipc::CreateDuration(b, units[static_cast<size_t>(t.unit())]).Union()};
+  }
   if (t.id() == TypeId::Decimal128) return {ipc::Type_Decimal, ipc::CreateDecimal(b, t.precision(), t.scale()).Union()};
   throw EngineError(ErrorCode::Type, "unsupported Arrow IPC field");
 }
@@ -134,6 +138,14 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded, size_t max_
         hint.kind = TypeId::kMap;
         hint.sorted = f.type_as_Map()->keysSorted();
         break;
+      case ipc::Type_Duration: {
+        if (!f.type_as_Duration()) Invalid();
+        const auto unit = f.type_as_Duration()->unit();
+        hint.kind = TypeId::kDuration;
+        hint.unit = unit == ipc::TimeUnit_SECOND ? TimeUnit::Second : unit == ipc::TimeUnit_MILLISECOND ? TimeUnit::Milli :
+                    unit == ipc::TimeUnit_NANOSECOND ? TimeUnit::Nano : TimeUnit::Micro;
+        break;
+      }
       default: break;
     }
     if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child));

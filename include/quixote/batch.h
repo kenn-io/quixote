@@ -16,8 +16,8 @@ namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
                               Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap,
-                              kTime32, kTime64 };
-// Resolution of Timestamp and time-of-day values. Microseconds is the default.
+                              kTime32, kTime64, kDuration };
+// Resolution of Timestamp, time-of-day and Duration values. Microseconds is the default.
 enum class TimeUnit : uint8_t { Micro = 0, Milli = 1, Second = 2, Nano = 3 };
 struct Field;
 namespace detail {
@@ -101,7 +101,12 @@ class QUIXOTE_EXPORT Type {
                 static_cast<uint8_t>(unit));
   }
   constexpr bool is_time() const { return id_ == TypeId::kTime32 || id_ == TypeId::kTime64; }
-  // Unit of a Timestamp or time-of-day type.
+  // A length of time, such as the difference of two Timestamps: a signed count of `unit`. A day of it always has 24 hours, and it has no
+  // months. SQL calls it INTERVAL.
+  static constexpr Type Duration(TimeUnit unit) { return Type(TypeId::kDuration, static_cast<uint8_t>(unit)); }
+  constexpr bool is_duration() const { return id_ == TypeId::kDuration; }
+  // Whether the values are counts of unit(): of a Timestamp, a time-of-day type or a Duration.
+  constexpr bool has_unit() const { return id_ == TypeId::Timestamp || is_time() || is_duration(); }
   constexpr TimeUnit unit() const { return static_cast<TimeUnit>(precision_); }
   // Timestamp zone: empty when naive.
   // It lives as long as this Type. Everything here that returns a view is like that, so it cannot be called on a temporary.
@@ -155,7 +160,7 @@ class QUIXOTE_EXPORT Type {
   constexpr Type(TypeId id, uint8_t precision = 0, int8_t scale = 0, bool utc = false)
       : id_(id), precision_(precision), scale_(scale), utc_(utc) {}
   TypeId id_ = TypeId::Int64;
-  uint8_t precision_ = 0;  // decimal precision, or the TimeUnit of temporal types
+  uint8_t precision_ = 0;  // decimal precision, or the TimeUnit of a type with a unit
   int8_t scale_ = 0;
   // A zoned Timestamp. Zones other than UTC keep their name in fields_.
   bool utc_ = false;

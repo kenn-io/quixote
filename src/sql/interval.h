@@ -24,4 +24,11 @@ bool IsInterval(const ExprAst& arg);
 struct IntervalValue { __int128 months = 0, days = 0, micros = 0; };
 IntervalValue ReadInterval(const ExprAst& ast, const std::string& what);
 
+// The microseconds of a constant interval as a value of its own, which is a length of time. One with months has none, but where
+// two lengths are compared a month counts 30 days, as in DuckDB and PostgreSQL.
+int64_t MicrosOfInterval(const ExprAst& ast, bool compared = false);
+
+// The nanoseconds of the length of time in a text, which has no unit yet. INTERVAL '...' has microseconds instead.
+__int128 NanosOfText(std::string_view text, Position pos, bool compared = false);
+
 }  // namespace quixote::sql

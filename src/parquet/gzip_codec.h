@@ -12,7 +12,7 @@ namespace quixote::detail::parquet_gzip {
 class Decoder {
  public:
   void Begin(std::span<const std::byte> input, std::span<std::byte> output);
-  // Writes about `quantum` bytes and takes them from it. The last copy can go on for up to 257 more.
+  // Writes about `quantum` bytes and takes them from it. It can write up to 259 more, two literals and the rest of a copy.
   bool Advance(size_t& quantum);
 
  private:

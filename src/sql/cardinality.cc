@@ -145,13 +145,13 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
       col_type.id() == TypeId::Int32 || col_type.id() == TypeId::Int64 ||
       col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
       col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-      col_type.id() == TypeId::kTime64;
+      col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (!is_dec_col && !is_int_like_col) return std::nullopt;
 
   // Temporal columns only compare directly with matching temporal units (not scaled decimals).
   const bool is_temporal = col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
                            col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-                           col_type.id() == TypeId::kTime64;
+                           col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (is_temporal && lit.type != col_type) return std::nullopt;
 
   const int target_scale = is_dec_col ? col_type.scale() : 0;
@@ -753,7 +753,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
         case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
         case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
         case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        case TypeId::Int64: case TypeId::Timestamp: case TypeId::kDuration: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
         default: break;
       }
     }
