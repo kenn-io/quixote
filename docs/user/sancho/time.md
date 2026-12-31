@@ -1,16 +1,16 @@
 ---
 type: Guide
-title: "Time and look-ahead"
-description: "How Sancho knows when a row was known, how to look back without using later data, and how to work with days and time zones."
+title: "Time series and windows"
+description: "Point-in-time lookups, bars, moving averages, rolling windows, look-ahead checks, late data, and time zones in Sancho."
 generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T13:00:00Z" }
 ---
 
-# Time and look-ahead
+# Time series and windows
 
 Whoever tests an idea on old data can fool themselves with a value that nobody had at that time.
 Sancho refuses such a program before it reads a row. This page introduces time series with trades,
-quotes, and bars, explains how Sancho decides when a row is known, and shows what to write in the
-usual cases.
+quotes, bars, and moving averages, explains how Sancho decides when a row is known, and shows what
+to write in the usual cases.
 
 ## Trades, quotes, and bars
 
@@ -82,6 +82,25 @@ in which a trade happened:
 
 `first` and `last` follow the time of the trades. A name from a line above can be used further
 down, as `volume` is for `vwap`. Five minutes without a trade have no bar.
+
+## Moving averages and rolling windows
+
+In a table with a `time`, rolling windows run along each series in time order. Use `prior` for the
+previous row (SQL `lag`), `mean(last n rows of x)` for a moving average, `history of` for a
+running total or running high, and `last 5 min of` for a time-based rolling window:
+
+```sancho
+--8<-- "examples/sancho/windows.sancho"
+```
+
+```text
+--8<-- "examples/sancho/windows.txt"
+```
+
+- `last 2 rows of price` returns `missing` on the first row so a short window never looks like a full
+  one; write `last up to 2 rows of price` to include partial windows.
+- `next(price)` (SQL `lead`), `next 5 rows of`, and `next 5 min of` look forward and need `hindsight`.
+- Full window rules and `within` partitions are in [Windows and rolling rows](reference.md#windows-and-rolling-rows); see [Where in four places](reference.md#where-in-four-places) for how `where` interacts with windows and lookups.
 
 ## When a row is known
 

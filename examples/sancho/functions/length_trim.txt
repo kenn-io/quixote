@@ -1,0 +1,5 @@
+sym   n    clean
+text  int  text
+AAPL  5    AAPL
+KO    9    KO
+MSFT  9    MSFT

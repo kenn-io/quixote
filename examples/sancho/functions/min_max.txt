@@ -1,0 +1,4 @@
+sym   low     high
+text  float   float
+AAPL  180.25  181.25
+MSFT  420.25  420.75

@@ -516,7 +516,7 @@ SQL does; `count()` would count it.
 
 ## FILTER
 
-`where` inside an aggregate function chooses which rows enter that aggregate.
+`where` inside an aggregate function chooses which rows enter that aggregate (see [Where in four places](reference.md#where-in-four-places) for how this differs from table and lookup `where`).
 `one group of orders` makes a single-row summary of the whole table. If no row
 is left, `sum` is `0` in Sancho and `NULL` in SQL.
 

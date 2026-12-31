@@ -297,7 +297,7 @@ tell you when you forget.
 ### 2. In Sancho, Quixote refuses it before reading a row
 
 Writing the same lookup in Sancho fails at check time with the exact repair.
-Calling `session.check_sancho(program)` returns the mistake as data with its
+Calling [`session.check_sancho(program)`](sancho/errors.md#check-a-program-as-data) returns the mistake as data with its
 line, columns, message, and hint, even against empty table schemas.
 
 <div class="qx-grid" markdown>
@@ -383,7 +383,8 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 
 - Filters, projections, grouping, `having`, sorting, `first n rows`, and distinct as a group
 - Lookups by key (a left join, or an inner join with `where c is present`), plus semi and anti joins with `exists`
-- Last row up to a time, bars, windows, and days across time zones
+- Last row up to a time, bars, rolling windows, and days across time zones
+- User-defined functions, table definitions and measures, and tables with parameters
 
 </div>
 
@@ -393,8 +394,7 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 
 - Unions, and sessions
 - Joins that return several matches for one row
-- `median`, quantiles, and distinct counts inside a function
-- User-defined functions
+- Full list of remaining gaps in [Not supported yet](sancho/reference.md#not-supported-yet)
 
 </div>
 
@@ -403,8 +403,10 @@ trades from `14:35` on see only the finished `14:30` bar (`182.45`).
 In a small check of 32 programs ([PR #1205](https://github.com/kenn-io/quixote/pull/1205)),
 three fresh agents running a small model received only the Sancho documentation
 and produced the right answer on the first try for 31 of them. Read the
-[Sancho introduction](sancho/index.md), [Sancho for SQL users](sancho/from-sql.md),
-[Time and look-ahead](sancho/time.md), and [Sancho reference](sancho/reference.md).
+[Sancho introduction](sancho/index.md), [Coming from SQL](sancho/from-sql.md),
+[Time series and windows](sancho/time.md), [Built-in functions](sancho/functions.md),
+[User-defined functions and templates](sancho/reuse.md), [Sancho reference](sancho/reference.md),
+and [Errors and diagnostics](sancho/errors.md).
 
 </section>
 

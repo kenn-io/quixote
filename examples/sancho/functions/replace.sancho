@@ -1,0 +1,6 @@
+input stocks
+  key sym : text
+  name : text
+
+table result: each row of stocks
+  plain = replace(name, "-", " ")

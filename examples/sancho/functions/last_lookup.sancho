@@ -1,0 +1,12 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+
+table result: each row of trades
+  bid = last(quotes of sym through ts).bid
