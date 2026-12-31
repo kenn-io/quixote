@@ -49,8 +49,9 @@ struct Files {
   // The file that has this line of the whole text.
   std::size_t Of(std::size_t line) const;
 };
-// Finds the files that a program uses, and those that they use. `given` has their texts under their names.
-Files Gather(std::string_view program, const std::map<std::string, std::string>& given);
+// Finds the files that a program uses, and those that they use. `given` has their texts under their names. `check` is called before each text is read, and
+// throws if nobody waits for this any more.
+Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check = {});
 
 // What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out, by Shown(). Two names that are
 // shown the same can be of two files, so what a name means is always asked of the text that has it, see Seen.

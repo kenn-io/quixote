@@ -1654,7 +1654,7 @@ bool MayTake(std::string_view text) {
 // Goes through the files from the program on. Each gets its place behind all that it uses.
 class Gathering {
  public:
-  explicit Gathering(const std::map<std::string, std::string>& given) : given_(given) {}
+  Gathering(const std::map<std::string, std::string>& given, const std::function<void()>& check) : given_(given), check_(check) {}
   Files Run(std::string_view program) {
     Visit({}, program);
     return std::move(out_);
@@ -1663,6 +1663,7 @@ class Gathering {
  private:
   void Visit(const std::string& path, std::string_view text) {
     detail::CheckStack();
+    if (check_) check_();
     NeedText(text, path);
     if (MayTake(text)) {
       around_.push_back(path);
@@ -1702,6 +1703,7 @@ class Gathering {
   }
 
   const std::map<std::string, std::string>& given_;
+  const std::function<void()>& check_;
   Files out_;
   std::size_t line_ = 1;
   std::vector<std::string> around_;  // The files that are being read, from the program on.
@@ -1838,7 +1840,7 @@ void ParseFile(const Files::File& file, Declared& declared, const std::vector<st
 }
 }  // namespace
 
-Files Gather(std::string_view program, const std::map<std::string, std::string>& given) { return Gathering(given).Run(program); }
+Files Gather(std::string_view program, const std::map<std::string, std::string>& given, const std::function<void()>& check) { return Gathering(given, check).Run(program); }
 
 Program Parse(const Files& files, Uses& uses) {
   Program program;

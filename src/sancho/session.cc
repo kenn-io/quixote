@@ -52,7 +52,7 @@ std::string sancho::ProgramText::Describe(uint64_t at, const std::string& messag
 namespace {
 Query PlanProgram(const Session& session, const detail::ActiveStatement& active, std::string_view program, const std::map<std::string, Value>& params, const std::map<std::string, Query>& tables,
                   const std::map<std::string, std::string>& files) {
-  const auto text = std::make_shared<sancho::ProgramText>(sancho::Gather(program, files));
+  const auto text = std::make_shared<sancho::ProgramText>(sancho::Gather(program, files, [&] { active.Check(); }));
   const sancho::UsesScope uses(text->uses(), text->files());
   sql::StatementState statement(active, text);
   const std::vector<sql::BoundParam> none;
