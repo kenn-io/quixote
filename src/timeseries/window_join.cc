@@ -3,6 +3,7 @@
 #include "../vendor/arrow/bit_util.h"
 #include "../window_frame.h"
 #include "series_probe.h"
+#include <map>
 
 namespace quixote::detail {
 namespace {
@@ -15,7 +16,10 @@ class WindowJoin final : public SeriesProbe {
         put_in_order_(steps.ordered), ordered_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()) {
     // The functions read only these columns.
     const auto& fields = plan.right.plan->schema.fields;
-    inputs_.fields.assign(fields.begin(), fields.begin() + static_cast<std::ptrdiff_t>(aggregates_.functions.size()));
+    auto read = aggregates_.functions.size();
+    for (const auto& function : aggregates_.functions)
+      if (HasSecondColumn(function.op)) read = std::max(read, function.by + 1);
+    inputs_.fields.assign(fields.begin(), fields.begin() + static_cast<std::ptrdiff_t>(read));
   }
 
  private:
@@ -220,13 +224,19 @@ Limit BindLimit(const FrameBound& bound, bool included, bool start, const Type& 
 }
 }  // namespace
 
+void NeedSecondColumns(const RangeAggregates& all, std::span<uint8_t> needed) {
+  for (const auto& function : all.functions)
+    if (needed[function.column] && HasSecondColumn(function.op)) needed[function.by] = 1;
+}
+
 std::shared_ptr<const RangeAggregates> KeepAggregates(const RangeAggregates& all, std::span<const size_t> columns) {
   auto kept = std::make_shared<RangeAggregates>(all);
   kept->functions.clear();
   for (const auto column : columns) {
     if (column >= all.functions.size()) break;
-    kept->functions.push_back(all.functions[column]);
-    kept->functions.back().column = kept->functions.size() - 1;
+    auto& function = kept->functions.emplace_back(all.functions[column]);
+    function.column = kept->functions.size() - 1;
+    if (HasSecondColumn(function.op)) function.by = static_cast<size_t>(std::ranges::find(columns, function.by) - columns.begin());
   }
   return kept;
 }
@@ -251,20 +261,20 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     // The others need the current row, and a left row is none of the right rows.
     if (!ReadsFrame(node.left->op))
       throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
-    // Each function has one column of the right input here.
-    if (HasSecondColumn(node.left->op))
-      throw EngineError(ErrorCode::NotImplemented, "a window join does not take arg_min, arg_max and the statistics of two numbers");
     output_names.push_back(node.name);
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;
     while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
     auto function = *node.left;
-    if (function.left && function.left->op != Op::Column) {
-      auto input = "input of " + name;
+    const auto as_column = [&](TreePtr<const ExprNode>& value, const char* which) {
+      if (!value || value->op == Op::Column) return;
+      auto input = which + name;
       while (std::ranges::find(taken, input, &Field::name) != taken.end()) input += '_';
-      columns.push_back(ExprAccess::Make(*function.left).Alias(input));
-      function.left = std::make_shared<const ExprNode>(ExprAccess::Get(Col(input)));
-    }
+      columns.push_back(ExprAccess::Make(*value).Alias(input));
+      value = std::make_shared<const ExprNode>(ExprAccess::Get(Col(input)));
+    };
+    as_column(function.left, "input of ");
+    if (HasSecondColumn(function.op)) as_column(function.op == Op::FirstKept && function.fields.size() == 1 ? function.fields[0].second : function.right, "second input of ");
     renamed.push_back(ExprAccess::Make(std::move(function)).Alias(std::move(name)));
   }
   const auto windowed = BindWindow(BindSelect(right, columns), keys, {{time}}, renamed, frame);
@@ -297,6 +307,13 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     add(function.op == Op::CountRows ? bound.keys.back().column : function.column, "value" + std::to_string(i));
     result.aggregates.functions.push_back(function);
     result.aggregates.functions.back().column = i;
+  }
+  std::map<size_t, size_t> seconds;  // Two functions can compare the same values.
+  for (auto& function : result.aggregates.functions) {
+    if (!HasSecondColumn(function.op)) continue;
+    const auto [at, added] = seconds.try_emplace(function.by, inputs.values.size());
+    if (added) add(function.by, "second" + std::to_string(at->second));
+    function.by = at->second;
   }
   for (size_t k = 0; k < bound.keys.size(); ++k) {
     result.keys.push_back("key" + std::to_string(k));

@@ -775,9 +775,10 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions) that read one column, and
+It takes the aggregates of [window functions](#window-functions), and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
+`qe.col("price").arg_max("size")` is the price of the largest trade in the range, and the first of them in time if several are equally large.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
@@ -980,7 +981,8 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
-Grouped aggregates go to disk only when their next step does not fit into the budget. Sorts, joins and `count(DISTINCT)` go there much earlier, and then
-take several times as long ([#1297](https://github.com/kenn-io/quixote/issues/1297)). So if your data fit into memory, do not set a directory.
+Sorts, grouped aggregates and `count(DISTINCT)` go to disk only when their next step does not fit into the budget. A hash join keeps the rows of one side until its end,
+so it leaves room for the rest of the query and goes to disk a little earlier. `count(DISTINCT)` over texts or with texts as group keys goes there from a quarter of the budget on. On disk
+a query takes several times as long ([#1297](https://github.com/kenn-io/quixote/issues/1297)). So if your data fit into memory with little to spare, it can be faster without a directory.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

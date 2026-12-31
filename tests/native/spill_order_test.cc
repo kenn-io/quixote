@@ -9,6 +9,7 @@
 
 #include "check.h"
 #include "chosen_order.h"
+#include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "show_row.h"
@@ -28,6 +29,7 @@ void NothingIsHeld(const std::string& select, uint64_t limit, uint64_t rows) {
       if (!begins) handed_over = used;
       else if (used != handed_over) throw std::runtime_error(select + ": " + std::to_string(handed_over - used) + " bytes were still held");
     };
+    const detail::JoinsGoToDisk always;
     auto stream = session.Sql("WITH t AS (SELECT i, i % 3000 AS k, 'text ' || i % 3000 AS s FROM range(9000) AS r(i)) " + select).Stream();
     CHECK(order->TakeAll(stream) == rows);
     CHECK(runtime->stats().total_spilled_bytes);
@@ -126,6 +128,7 @@ void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& lim
 // row that asks, also if both sides come from disk. A step passes thousands of pairs, so the number of steps shows it. With another
 // condition a join has to look at all pairs, but it computes nothing for those rows that have a partner already.
 void AKeyIsMarkedOnce() {
+  const detail::JoinsGoToDisk always;
   const auto path = MakeTestDirectory("quixote-marks");
   constexpr uint64_t rows = 12000;
   for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti})

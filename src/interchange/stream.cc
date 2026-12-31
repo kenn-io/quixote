@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
-#include "interchange/foreign.h"
+#include "interchange/dictionary_keys.h"
 #include "memory.h"
 #include "table_source.h"
 #include "utf8.h"
@@ -50,115 +50,11 @@ void TakeColumns(const ArrowSchema& schema, std::span<const std::size_t> columns
   whole.MoveTo(&state->whole.value);
   part.value.private_data = state.release();
 }
-template <class Offset>
-bool MonotonicOffsets(const std::byte* offsets, int64_t length) {
-  using Bits = std::make_unsigned_t<Offset>;
-  if (LoadOffset<Offset>(offsets, 0) < 0) return false;
-  Bits wrong = 0;
-  for (int64_t i = 0; i < length; ++i) {
-    const auto next = static_cast<Bits>(LoadOffset<Offset>(offsets, i + 1));
-    wrong |= next | (next - static_cast<Bits>(LoadOffset<Offset>(offsets, i)));
-  }
-  return static_cast<Offset>(wrong) >= 0;
-}
-
-// A grouping reads only the entries named by non-null rows. A producer can supply several numbers for the same
-// text, or different dictionaries from one batch to the next. The grouping interns the strings by value.
-Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
-               const std::shared_ptr<void>& owner, const std::shared_ptr<QueryBudget>& budget, SourceKey& key) {
-  const foreign::Source indices(&field, &column);
-  if (skip > column.length || rows > column.length - skip) foreign::Malformed("dictionary column too short");
-  const auto& entries = *column.dictionary;
-  const foreign::Source texts(field.dictionary, &entries);
-  const auto& ledger = budget->state()->ledger;
-  const auto borrow = [&](const void* data, size_t bytes) {
-    return bytes ? Buffer::Import(ledger, owner, {static_cast<const std::byte*>(data), bytes}) : Buffer{};
-  };
-  Column out;
-  const auto width = target.type.offset_width();
-  const auto* offsets = static_cast<const std::byte*>(entries.buffers[1]) + CheckedSize(entries.offset, width);
-  const auto end_offset = StringOffset(offsets, entries.length, width);
-  const auto* bytes = end_offset ? static_cast<const std::byte*>(entries.buffers[2]) : nullptr;
-  if (!key.dictionary) {
-    Column values;
-    values.offset_width = width;
-    values.offsets = borrow(offsets, CheckedSize(entries.length + 1, width));
-    if (bytes) values.values = borrow(bytes, end_offset);
-    key.dictionary = NestedColumns::MakeDictionary(budget, target.type, entries.length, std::move(values));
-    key.offsets_checked = width == 8 ? MonotonicOffsets<int64_t>(offsets, entries.length)
-                                     : MonotonicOffsets<int32_t>(offsets, entries.length);
-  }
-  out.children = key.dictionary;
-  const bool signed32 = indices.Type() == NANOARROW_TYPE_INT32;
-  const bool unsigned32 = indices.Type() == NANOARROW_TYPE_UINT32;
-  const bool direct = (signed32 || unsigned32) && !texts.has_validity();
-  const bool nullable = indices.has_validity() || texts.has_validity();
-  MutableBuffer numbers, validity;
-  if (direct) {
-    out.offset = column.offset + skip;
-    out.values = borrow(column.buffers[1], CheckedSize(out.offset + rows, sizeof(uint32_t)));
-    if (nullable) out.validity = borrow(column.buffers[0], (out.offset + rows + 7) / 8);
-    if (key.offsets_checked && !nullable) {
-      const auto* data = out.values.data() + CheckedSize(out.offset, sizeof(uint32_t));
-      const auto limit = static_cast<uint64_t>(entries.length);
-      uint32_t bad = 0;
-      if (signed32 && limit <= INT32_MAX) {
-        const auto cap = static_cast<uint32_t>(limit);
-        for (int64_t i = 0; i < rows; ++i) {
-          uint32_t v;
-          std::memcpy(&v, data + i * sizeof(uint32_t), sizeof(uint32_t));
-          bad |= v >= cap;
-        }
-      } else if (signed32) {
-        for (int64_t i = 0; i < rows; ++i) {
-          int32_t v;
-          std::memcpy(&v, data + i * sizeof(int32_t), sizeof(int32_t));
-          bad |= v < 0;
-        }
-      } else {
-        for (int64_t i = 0; i < rows; ++i) {
-          uint32_t v;
-          std::memcpy(&v, data + i * sizeof(uint32_t), sizeof(uint32_t));
-          bad |= uint64_t{v} >= limit;
-        }
-      }
-      if (bad) foreign::Malformed("dictionary index out of range");
-      return out;
-    }
-  } else {
-    numbers = MutableBuffer::Allocate(budget, CheckedSize(rows, sizeof(uint32_t)));
-    if (nullable) {
-      validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
-    }
-  }
-  for (int64_t i = 0; i < rows; ++i) {
-    const int64_t row = skip + i;
-    const bool missing = indices.IsNull(row);
-    const auto j = missing ? 0 : indices.Integer(row);
-    if (j < 0 || j >= entries.length) foreign::Malformed("dictionary index out of range");
-    const bool present = !missing && !texts.IsNull(j);
-    if (present && !key.offsets_checked) (void)texts.Bytes(j);  // Check unvalidated dictionary entries as conversion does.
-    if (!direct) {
-      reinterpret_cast<uint32_t*>(numbers.data())[i] = static_cast<uint32_t>(j);
-      if (nullable && present) validity.data()[i / 8] |= std::byte(1u << (i % 8));
-    }
-    if (!present && !target.nullable) foreign::Malformed("non-nullable field contains nulls");
-  }
-  if (!direct) {
-    out.values = std::move(numbers).Freeze();
-    out.validity = std::move(validity).Freeze();
-  }
-  return out;
-}
-
 // A dictionary that no batch uses any more. The application's release function for its batch must not run under a lock.
 using Dropped = std::vector<std::shared_ptr<const NestedColumns>>;
 
-// Whether the grouping should get the numbers of this batch and not its texts. A dictionary takes some work for each of its
-// entries: a look at the offsets, and a table in every context. Beside few rows that takes longer than their texts do.
+// Whether the grouping should get the numbers of this batch and not its texts.
 bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dropped& dropped) {
-  constexpr uint64_t kEntriesPerRow = 32;
   if (entries.length <= 0 || entries.length > UINT32_MAX) {
     if (key.dictionary) dropped.push_back(std::move(key.dictionary));
     key = {.column = key.column};
@@ -172,7 +68,7 @@ bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dro
   }
   if (key.dictionary) return true;
   key.rows += static_cast<uint64_t>(rows);
-  return static_cast<uint64_t>(entries.length) / kEntriesPerRow <= key.rows;
+  return WorthADictionary(entries.length, key.rows);
 }
 
 // Read the other columns in the usual way. Even if there are none, ReadArray checks the record batch itself
@@ -183,10 +79,7 @@ std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& wh
   if (all.length <= 0 || std::strcmp(schema.format, "+s") || all.n_children != schema.n_children || !all.children) return {};
   std::vector<SourceKey*> keys;
   for (auto& key : read.keys) {
-    const auto* dictionary = schema.children[key.column]->dictionary;
-    if (!dictionary) continue;
-    const std::string_view format = dictionary->format;
-    if (format != "u" && format != "U" && format != "z" && format != "Z") continue;
+    if (!HasTextEntries(*schema.children[key.column])) continue;
     const auto* column = all.children[key.column];
     if (!column || !column->dictionary || !UsesDictionary(key, *column->dictionary, all.length, dropped)) continue;
     if (keys.empty()) keys.resize(native.fields.size());
@@ -210,9 +103,17 @@ std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& wh
   std::pmr::vector<Column> columns(&scratch);
   columns.reserve(keys.size());
   for (size_t c = 0, j = 0; c < keys.size(); ++c) {
-    if (auto* key = keys[c])
-      columns.push_back(ReadKey(*schema.children[c], *all.children[c], native.fields[c], all.offset, all.length, owner, read.budget, *key));
-    else columns.push_back(Columns(imported)[j++]);
+    if (auto* key = keys[c]) {
+      const auto &field = *schema.children[c];
+      const auto &column = *all.children[c];
+      if (!key->dictionary) {
+        key->dictionary = DescribeDictionary(*field.dictionary, *column.dictionary, native.fields[c].type, {owner, read.budget});
+        key->offsets_checked = OffsetsAscend(*key->dictionary);
+      }
+      columns.push_back(ReadKey(field, column, native.fields[c], all.offset, all.length, {owner, read.budget}, key->dictionary, key->offsets_checked));
+    } else {
+      columns.push_back(Columns(imported)[j++]);
+    }
   }
   read.bound = true;
   return MakeUncheckedBatch(read.budget, native, all.length, columns);

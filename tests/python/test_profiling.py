@@ -58,8 +58,9 @@ def test_operator_counts_and_exports():
 
 @pytest.mark.parametrize(("workers", "n", "limit"), [(1, 131_072, "8 MiB"), (4, 655_360, "32 MiB")])
 def test_spilled_join_rebuilds_partitions_between_probes(tmp_path, workers, n, limit):
-    build = pa.table({"k": range(n)})
-    keys = list(range(0, n, 1024))
+    # Keys so far apart need a hash table, which does not fit.
+    build = pa.table({"k": range(0, 1000 * n, 1000)})
+    keys = list(range(0, 1000 * n, 1000 * 1024))
     with qe.Runtime(cpu_threads=workers, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         join = session.from_arrow(pa.table({"k": keys})).join(session.from_arrow(build), on="k")
         result = join.collect(memory_limit=limit, profile=True)

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "batch.h"
+#include "join.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -30,7 +31,8 @@ struct Case {
   std::string name, left, right;  // both sides in SQL
   std::vector<JoinType> types;
   std::vector<std::string> columns = {"u"};  // that the next step wants, if it has them
-  bool disk = false;                         // whether the join writes to it
+  bool disk = false;                         // whether the join writes to it,
+  bool always = false;                       // even if it has enough memory
   uint64_t limit = 32 << 20;
   std::vector<size_t> workers = {1, 4};
   Scan scan = Scan::Any;
@@ -45,11 +47,11 @@ struct Case {
 std::string Series(const std::string& columns, int64_t rows, int64_t first = 0) {
   return "SELECT " + columns + " FROM generate_series(" + std::to_string(first) + ", " + std::to_string(rows - 1) + ") AS g(i)";
 }
-// Every fourth number up to 1.6 million, in no order, and a number far outside in row `place`. An index for them does not fit
-// into 32 MiB. A bitmap over their range does.
-std::string Quarter(int64_t place) {
+// Every fifteenth number up to 6 million, in no order, and a number far outside in row `place`. An index for them does not fit
+// into 32 MiB, and an array over their range does not either. A bitmap does.
+std::string Fifteenth(int64_t place) {
   const auto row = std::to_string(place);
-  return Series("CASE WHEN i = " + row + " THEN 1000000000000 ELSE (i - CASE WHEN i > " + row + " THEN 1 ELSE 0 END) * 7919 % 400000 * 4 END AS k, i AS v", 400001);
+  return Series("CASE WHEN i = " + row + " THEN 1000000000000 ELSE (i - CASE WHEN i > " + row + " THEN 1 ELSE 0 END) * 7919 % 400000 * 15 END AS k, i AS v", 400001);
 }
 
 // The tables that a case can name, and the rows in each of their row groups. Those with none are in memory only.
@@ -57,14 +59,14 @@ const std::map<std::string, std::pair<std::string, uint32_t>> kTables{
     {"tenths", {Series("CASE WHEN i >= 0 THEN i * 10 END AS k, i AS u", 200000, -1), 50000}},
     {"tenths_low", {Series("CASE WHEN i >= 0 THEN i * 10 - 9223372036854775807 - 1 END AS k, i AS u", 200000, -1), 50000}},
     {"tenths_int", {Series("CASE WHEN i >= 0 THEN CAST(i * 10 - 1000000 AS INTEGER) END AS k, i AS u", 200000, -1), 50000}},
-    {"quarter", {Series("i * 7919 % 400000 * 4 AS k, i AS v", 400000), 50000}},
-    {"quarter_low", {Series("CASE WHEN i % 1000 <> 7 THEN i * 7919 % 400000 * 4 - 9223372036854775807 - 1 END AS k, i AS v", 400000), 50000}},
-    {"quarter_int", {Series("CASE WHEN i % 1000 <> 7 THEN CAST(i * 7919 % 400000 * 4 - 1000000 AS INTEGER) END AS k, i AS v", 400000), 50000}},
+    {"fifteenth", {Series("i * 7919 % 400000 * 15 AS k, i AS v", 400000), 50000}},
+    {"fifteenth_low", {Series("CASE WHEN i % 1000 <> 7 THEN i * 7919 % 400000 * 15 - 9223372036854775807 - 1 END AS k, i AS v", 400000), 50000}},
+    {"fifteenth_int", {Series("CASE WHEN i % 1000 <> 7 THEN CAST(i * 7919 % 400000 * 15 - 1000000 AS INTEGER) END AS k, i AS v", 400000), 50000}},
     // The last row repeats a key that has a partner.
-    {"repeated", {Series("CASE WHEN i < 400000 THEN i * 7919 % 400000 * 4 ELSE 40 END AS k, i AS v", 400001), 50000}},
-    {"far_first", {Quarter(0), 50000}},
-    {"far_middle", {Quarter(200000), 50000}},
-    {"far_last", {Quarter(400000), 50000}},
+    {"repeated", {Series("CASE WHEN i < 400000 THEN i * 7919 % 400000 * 15 ELSE 30 END AS k, i AS v", 400001), 50000}},
+    {"far_first", {Fifteenth(0), 50000}},
+    {"far_middle", {Fifteenth(200000), 50000}},
+    {"far_last", {Fifteenth(400000), 50000}},
     // The first and the last of 9,600,000 numbers are there, and 400,000 between them.
     {"scattered", {Series("CASE i WHEN 0 THEN 0 WHEN 1 THEN 9599999 ELSE i * 2654435761 % 9600000 END AS k, i AS v", 400000), 131072}},
     {"asked", {Series("i * 1234577 % 9600000 AS k, i AS u", 160000), 131072}},
@@ -152,6 +154,7 @@ void Check(const Files& files, const Case& test) {
       RuntimeOptions options{workers, 2, 1ull << 30};
       if (test.directory) options.spill_directory = files.spill;
       Result result;
+      const detail::JoinsGoToDisk always(test.always);
       try { result = Run(files, test, type, false, options, test.limit); }
       catch (const EngineError& error) { check(false, error.what()); }
       const auto& stats = result.stats;
@@ -171,23 +174,23 @@ void Check(const Files& files, const Case& test) {
 std::vector<Case> Cases() {
   const std::string all = "SELECT * FROM ", null = "CAST(NULL AS BIGINT)", nine = "SELECT 9 - i AS k, i AS u FROM generate_series(1, 9) AS g(i)";
   std::vector<Case> cases{
-      {.name = "a bitmap settles the join", .left = all + "tenths ", .right = all + "quarter ", .types = {Inner, Semi}},
-      {.name = "the same with the least integers", .left = all + "tenths_low ", .right = all + "quarter_low ", .types = {Inner, Semi}},
-      {.name = "the same with small integers", .left = all + "tenths_int ", .right = all + "quarter_int ", .types = {Inner, Semi}},
+      {.name = "a bitmap settles the join", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Inner, Semi}},
+      {.name = "the same with the least integers", .left = all + "tenths_low ", .right = all + "fifteenth_low ", .types = {Inner, Semi}},
+      {.name = "the same with small integers", .left = all + "tenths_int ", .right = all + "fifteenth_int ", .types = {Inner, Semi}},
       {.name = "a repeated key settles a semi join", .left = all + "tenths ", .right = all + "repeated ", .types = {Semi}},
       // An inner join returns the partner twice, which a bitmap cannot do.
       {.name = "a repeated key does not settle an inner join", .left = all + "tenths ", .right = all + "repeated ", .types = {Inner}, .disk = true},
-      // The bitmap is too large then. The join can learn that from its first rows, or after it has kept all others.
+      // The bitmap is too large then. The join can learn that from its first rows, or after it has kept all others for it.
       {.name = "a key far outside comes first", .left = all + "tenths ", .right = all + "far_first ", .types = {Inner, Semi}, .disk = true},
       {.name = "a key far outside", .left = all + "tenths ", .right = all + "far_middle ", .types = {Inner, Semi}, .disk = true},
       {.name = "a key far outside comes last", .left = all + "tenths ", .right = all + "far_last ", .types = {Inner, Semi}, .disk = true},
       // The scan goes on beside the steps after the join. With so little memory, a sort among them would not have enough.
-      {.name = "enough memory for each thread", .left = all + "tenths ", .right = all + "quarter ", .types = {Semi}, .workers = {8}},
-      {.name = "too little memory for each thread", .left = all + "tenths ", .right = all + "quarter ", .types = {Semi}, .disk = true, .workers = {9}},
-      {.name = "joins that need more than a bitmap", .left = all + "tenths ", .right = all + "quarter ", .types = {Left, Anti}, .disk = true, .workers = {4}},
-      {.name = "a column of the right side", .left = all + "tenths ", .right = all + "quarter ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {4}},
-      {.name = "a right side that belongs to the caller", .left = all + "tenths ", .right = all + "quarter ", .types = {Semi}, .disk = true, .workers = {4}, .files = false},
-      {.name = "keys that take an eighth of the limit", .left = all + "tenths ", .right = all + "quarter ", .types = {Semi}, .disk = true, .limit = 20 << 20, .workers = {4}},
+      {.name = "enough memory for each thread", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Semi}, .workers = {8}},
+      {.name = "too little memory for each thread", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Semi}, .disk = true, .workers = {9}},
+      {.name = "joins that need more than a bitmap", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Left, Anti}, .disk = true, .workers = {4}},
+      {.name = "a column of the right side", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {4}},
+      {.name = "a right side that belongs to the caller", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Semi}, .disk = true, .limit = 28 << 20, .workers = {4}, .files = false},
+      {.name = "keys that take an eighth of the limit", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Semi}, .disk = true, .limit = 20 << 20, .workers = {4}},
       // The filter has one bit for each number of the range, which takes 1.2 MB, if that is not more than 1/32 of the limit.
       {.name = "an exact filter", .left = all + "asked ", .right = all + "scattered ", .types = {Inner}, .limit = 40 << 20, .scan = Scan::Exact, .directory = false},
       {.name = "an exact filter and a column of the right side", .left = all + "asked ", .right = all + "scattered ", .types = {Inner}, .columns = {"u", "v"}, .limit = 40 << 20, .scan = Scan::Exact, .directory = false},
@@ -199,7 +202,7 @@ std::vector<Case> Cases() {
       {.name = "a small filter, and groups in no order", .left = all + "row WHERE g < 5", .right = all + "thirds WHERE v < 80000", .types = {Inner, Semi}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
       {.name = "NULLs among many keys, and groups in no order", .left = all + "row WHERE g < 5", .right = "SELECT CASE WHEN k <> 3000 AND k <> 120000 THEN k END AS k, v FROM thirds ", .types = {Inner}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
       {.name = "a join on disk filters its left side", .left = all + "row ", .right = all + "texts ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {1, 8}, .scan = Scan::Exact},
-      {.name = "a join on disk with 32 keys", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 12 << 20, .workers = {4}, .scan = Scan::Exact},
+      {.name = "a join on disk with 32 keys", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .always = true, .limit = 12 << 20, .workers = {4}, .scan = Scan::Exact},
       {.name = "a join on disk with 32 keys, and no room for the whole range", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 4 << 20, .workers = {4}, .scan = Scan::Some},
       // The keys on the right side are sorted and far apart. The join looks them up from the place of the last one on.
       {.name = "sorted keys", .left = all + "steps ", .right = Series("i * 1000 AS k, i AS v", 2500), .types = {Inner}, .columns = {"u", "v"}},

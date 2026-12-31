@@ -125,6 +125,13 @@ void ManyThreads(const std::shared_ptr<Runtime>& runtime) {
     const auto before = host.opened.load();
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM t").Collect()) == rows);
     CHECK(host.opened == before);  // It says how many rows it has.
+    // Neither do these need a column.
+    for (const bool passes : {true, false}) {
+      CHECK(Number(table.Filter(Lit(passes)).Select({CountRows().Alias("n")}).Collect()) == (passes ? rows : 0));
+      CHECK(Number(session.Sql(std::string("SELECT count(*) AS n FROM t WHERE ") + (passes ? "true" : "false")).Collect()) == (passes ? rows : 0));
+      CHECK(table.Filter(Lit(passes)).Select({Lit(int64_t{7}).Alias("x")}).Collect().num_rows() == (passes ? host.rows : 0));
+    }
+    CHECK(host.opened == before);
     const auto all = table.Collect();
     int64_t next = 0;
     for (const auto& batch : all.batches()) {

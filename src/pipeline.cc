@@ -793,11 +793,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       keys.outputs.resize(input_->schema.fields.size());
       std::iota(keys.outputs.begin(), keys.outputs.end(), size_t{0});
       ProjectCodedText(*plan, keys, true);
-      for (const auto& predicate : plan->predicates) {
-        if (TextComparison::Bind(*predicate)) continue;
-        if ((predicate->op == Op::IsNull || predicate->op == Op::IsNotNull) && predicate->left->op == Op::Column) continue;
-        VisitColumnRefs(*predicate, [&](size_t c) { std::erase(keys.coded_text, c); });
-      }
+      for (const auto& predicate : plan->predicates)
+        if (!WorksOnDictionary(*predicate)) VisitColumnRefs(*predicate, [&](size_t c) { std::erase(keys.coded_text, c); });
       for (const auto c : keys.coded_text) source_keys_.push_back({c});
     }
     has_distinct_ = DistinctState::HasDistinct(*plan);

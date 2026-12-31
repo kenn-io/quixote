@@ -48,5 +48,5 @@ def test_a_larger_limit_never_makes_a_join_fail(files, tmp_path, threads):
         session.register("b", pa.table({"k": pa.array(range(40_000), pa.int64()), "v": pa.array(range(40_000), pa.int64())}))
         query = "SELECT count(*) AS n, sum(b.v) AS s, sum(t.k) AS k FROM t LEFT JOIN b ON t.i = b.k"
         want = pa.table(session.sql(query).collect())
-        for kib in range(2_500, 9_000, 500):
+        for kib in range(1_500, 9_000, 500):
             assert pa.table(session.sql(query).collect(memory_limit=kib << 10)).equals(want), kib

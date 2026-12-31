@@ -16,6 +16,7 @@
 #endif
 
 #include "check.h"
+#include "join.h"
 #include "nested.h"
 #include "query.h"
 #include "quixote/error.h"
@@ -65,6 +66,7 @@ struct Outcome {
   uint64_t largest = 0;  // the bytes of the largest batch with several rows
 };
 std::optional<Outcome> Run(const Query& query, uint64_t limit, Runtime& runtime) {
+  const detail::JoinsGoToDisk always(limit < 256 << 20);
   Outcome outcome;
   const auto before = runtime.stats().total_spilled_bytes;
   try {
@@ -178,6 +180,7 @@ void TiedRowsGoByTheirPlace() {
         .GroupBy({Col("g")}, {Col("n").First(tie).Alias("first"), Col("n").Last(tie).Alias("last"), Col("n").Min().Alias("least"), Col("n").Max().Alias("greatest"), Col("b").Max().Alias("b")});
   };
   for (const uint64_t limit : {uint64_t{256} << 20, (setup->many ? 4000 : 432) * uint64_t{1024}}) {
+    const detail::JoinsGoToDisk always(limit < 256 << 20);
     const auto before = setup->runtime->stats().total_spilled_bytes;
     const auto groups = query(true).Filter(Col("first").Equal(Col("least")).And(Col("last").Equal(Col("greatest")))).Collect({.memory_limit = limit});
     CHECK(groups.num_rows() == 40 && (limit == uint64_t{256} << 20) == (setup->runtime->stats().total_spilled_bytes == before));
