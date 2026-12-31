@@ -594,8 +594,10 @@ struct GroupSpill {
 // DISTINCT(a, b, ...) followed by GROUP BY(a, ...) COUNT(*) or COUNT(b) can count
 // the tuples of a partition once they are distinct. The next stage then adds up
 // a few counts in place of every tuple. So one prefix can spread over several
-// partitions. Null is a key in both stages; two null suffixes still represent
-// just one distinct tuple, which COUNT(b) leaves out.
+// partitions. If none does, which is the usual case, the next stage has nothing
+// left to do: see OutputState::keys_once and RadixGroupState::DivideByPrefix.
+// Null is a key in both stages; two null suffixes still represent just one
+// distinct tuple, which COUNT(b) leaves out.
 bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
   if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit || distinct.single_row ||
       !count.aggregate || !count.predicates.empty() || count.keys.empty() ||
@@ -2028,8 +2030,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // Rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
           // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
           // which they go to disk. If any groups will do, only a few are made.
-          const bool all_fit = cfg && !Page() && RowsCanWait(cfg->first, g);
-          const bool rows_wait = all_fit || (mostly_new && !spillable && cfg && !Page());
+          // Tuples whose first keys are counted next are better divided by these if they are many. Such rows do not wait.
+          const bool divides = prefix_ && cfg && RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get());
+          const bool all_fit = cfg && !divides && !Page() && RowsCanWait(cfg->first, g);
+          const bool rows_wait = all_fit || (mostly_new && !spillable && cfg && !divides && !Page());
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
@@ -2057,6 +2061,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
+            if (divides) radix_->DivideByPrefix(prefix_->keys.size(), g, headroom);
             // Rows that wait are faster to group, and with so few bytes it does not matter if they take more than their groups.
             constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
             if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
@@ -3992,6 +3997,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (radix->MarkWorkerFlushedEof()) query.Wake();
       return InvokeResult::Ready;
     }
+    if (!radix->LookedUp()) {
+      if (claim == SIZE_MAX && (claim = radix->ClaimLookup()) == SIZE_MAX) return InvokeResult::Waiting;
+      ProfileScope lookup(output_->op, "GroupBy.RadixLookup", ProfilePhase::Build);
+      lock.unlock();
+      const auto [done, wake] = radix->RunLookup(claim, step_rows);
+      if (done) claim = SIZE_MAX;
+      if (wake) query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (claim == RadixGroupState::kJoinCounts) {
+      PublishPartitions(query, index, lock);
+      return InvokeResult::Ready;
+    }
     if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
     const size_t p = claim;
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
@@ -4017,26 +4035,38 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
-    if (radix->MarkFinalPartitionDone()) {
-      groups_.swap(radix->targets());
-      for (auto& local : locals_) {
-        local.scratch = KernelScratch(resource_.get());
-        std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
-      }
-      for (size_t i = groups_.size(); i-- > 0;) {
-        if (groups_[i].state && groups_[i].state->size())
-          group_slices_.push_back({i, 0, groups_[i].state->size()});
-      }
-      CountUnpublished();
-      radix_.reset();
-      radix_active_.store(false, std::memory_order_release);
-      merge_target_ = 0;
-      merged_ = true;
-      parallel_output_ = true;
-      lock.unlock();
-      query.Wake();
-    }
+    if (radix->MarkFinalPartitionDone()) PublishPartitions(query, index, lock);
     return InvokeResult::Ready;
+  }
+
+  // Hands the partitions to the output. On the context that has finished the last one, while all others wait.
+  void PublishPartitions(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    auto* const radix = radix_.get();
+    if (prefix_) {
+      lock.unlock();
+      const bool joined = radix->JoinCounts(*prefix_, 32768);
+      lock.lock();
+      radix->FinalClaim(index) = joined ? SIZE_MAX : RadixGroupState::kJoinCounts;
+      if (!joined) return;
+      if (radix->PrefixesAreCounted()) output_->keys_once.store(true, std::memory_order_relaxed);
+    }
+    groups_.swap(radix->targets());
+    for (auto& local : locals_) {
+      local.scratch = KernelScratch(resource_.get());
+      std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
+    }
+    for (size_t i = groups_.size(); i-- > 0;) {
+      if (groups_[i].state && groups_[i].state->size())
+        group_slices_.push_back({i, 0, groups_[i].state->size()});
+    }
+    CountUnpublished();
+    radix_.reset();
+    radix_active_.store(false, std::memory_order_release);
+    merge_target_ = 0;
+    merged_ = true;
+    parallel_output_ = true;
+    lock.unlock();
+    query.Wake();
   }
 
   // Adds one range of every context's dense counts to the merge target.
