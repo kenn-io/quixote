@@ -313,8 +313,14 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
   `DOUBLE`, which would make it 9007199254740992, a query that reads it fails.
 
 Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
-a signed integer, and lists, structs or maps with other types inside have no common type here. Read these files apart, and cast the column in one of
-them: `SELECT CAST(code AS VARCHAR) AS code FROM 'old/*.parquet' UNION ALL SELECT code FROM 'new/*.parquet'`.
+a signed integer, and lists, structs or maps with other types inside have no common type here.
+Read these files apart, and cast the column in one of them:
+
+```sql
+SELECT CAST(code AS VARCHAR) AS code FROM 'old/*.parquet'
+UNION ALL
+SELECT code FROM 'new/*.parquet';
+```
 
 `scan_parquet` without `union_by_name` needs `columns` if some of the columns differ, and fails
 without them.
