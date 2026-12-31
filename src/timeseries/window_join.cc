@@ -302,8 +302,8 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     // Nothing is valid in a range that ends before it starts.
     result.aggregates.valid_at_start = !end.distance || *end.distance >= *start.distance;
     result.aggregates.between_units = start.between_units;
-    // A range without any length that leaves out its end has no row of its own, also not the one at its start.
-    if (end.distance == start.distance && !end.included) result.aggregates.include_start = false;
+    // The end leaves out all rows at its time. If the range has no length, that is the time of its start, and the last row before that is valid.
+    if (end.distance == start.distance && !end.included) result.aggregates.include_start = result.aggregates.between_units = true;
     if (const auto age = BindLimit(range.valid_for, true, false, type).distance) {
       if (*age < 0) throw EngineError(ErrorCode::Invalid, "a row is valid for a length of time that is not negative");
       result.aggregates.oldest = *start.distance - *age;

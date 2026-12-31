@@ -290,10 +290,10 @@ unless a `sort by` says something else.
 - `trades of sym from ts - 5 min before ts` are all rows of a series in the cut. They are the rows
   from which `last(…)` takes one.
 - `quotes of sym valid from a through b` are the rows in the cut, and the last one up to `a`. So it adds at most
-  one row, and none if one stands exactly at `a`, or if `b` is before `a`. With `known by` it is the last one of those that are known
-  by then, and `for up to D` keeps it only if it is at most `D` older than `a`. A condition on the rows chooses before that. So it reads the other table alone, or
-  asks whether one of its columns equals a value of the current row. No row is later than those of the cut, so the
-  [rule](#the-rule) stays as it is.
+  one row, and none if one stands exactly at `a`, or if `b` is before `a`. **All other bounds hold for that row, too:** `before b` leaves
+  out one at `b` also if `a` is the same time, and with `known by` it is the last one of those that are known by then. So no program knows more than
+  without the word, and the [rule](#the-rule) stays as it is. `for up to D` keeps the row only if it is at most `D` older than `a`. A condition on the
+  rows chooses before that. So it reads the other table alone, or asks whether one of its columns equals a value of the current row.
 - `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names
   the row that is asked about. Everything else is the current row. The condition can be of any
   kind. Without an equality each row is compared with all rows of the other table, which takes

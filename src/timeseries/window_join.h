@@ -14,7 +14,7 @@ struct RangeAggregates {
   std::optional<Int128> start, end;
   bool include_start, include_end;
   bool valid_at_start = false;   // Whether the last row before the start counts too, if none lies exactly there.
-  bool between_units = false;    // Whether the start lies between two units of the time, so that no row can lie there.
+  bool between_units = false;    // Whether no row of the range can lie exactly at the start, as when that lies between two units of the time.
   std::optional<Int128> oldest;  // The distance of the earliest such row.
 };
 // Marks the columns that these aggregates read besides, where `needed` has the marks of their first ones.

@@ -161,7 +161,7 @@ struct TimeRange {
   // Whether rows exactly at the end points count.
   bool include_start = true, include_end = true;
   // Whether the row that was valid at the start counts too: the last one before it, unless one lies exactly at the start. That is for
-  // what holds until the next row comes, such as a quote, and needs a start.
+  // what holds until the next row comes, such as a quote, and needs a start. No row counts that the end leaves out.
   bool valid_at_start = false;
   // How old that row may be at the start. Without an offset it can have any age.
   FrameBound valid_for = {};

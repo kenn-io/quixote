@@ -1116,6 +1116,11 @@ class Planner {
   std::string ValidAt(Work& work, const Lookup& lookup, const Other& other, const Query& rows, const std::string& number) {
     const auto& table = core_[lookup.table];
     auto start = Col(other.lower);
+    if (lookup.upper && !lookup.through) {
+      // `before` leaves out the rows of its time, also where the cut begins at the same one.
+      const auto end = Col(other.upper), last = table.columns[*table.time].type.kind == Kind::Date ? end.DateAddDays(Lit(int64_t{-1})) : Earlier(end, 1);
+      start = IfElse(start.Equal(end), last, start);
+    }
     if (lookup.known) {
       const auto known = LatestKnown(table, Col(other.known));
       start = IfElse(known.Less(start), known, IfElse(known.IsNull(), known, start));

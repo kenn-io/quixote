@@ -110,12 +110,13 @@ void ValidAtStart() {
   TimeRange limited{-2, 0};
   limited.valid_for = 3;
   CHECK(of({8, 10, 17, 19, 20}, limited)[0] == (V{1, 3, 1, 1, 0}));
-  // A range without any length has the one row that is valid then, whichever ends count, and one that ends before it starts has none.
-  for (const bool from : {false, true})
-    for (const bool to : {false, true}) {
-      CHECK(of({4, 12, 13}, {0, 0, from, to}) == (Rows{{0, 1, 1}, {{}, 120, 120}, {{}, 120, 120}, {{}, 120, 120}}));
-      CHECK(of({13}, {0, -1, from, to})[0] == V{0});
-    }
+  // A range without any length has the one row that is valid then. If its end does not count, that is the last one before: at 12 the second quote of
+  // 9, which has no value. A range that ends before it starts has none.
+  for (const bool from : {false, true}) {
+    CHECK(of({4, 12, 13}, {0, 0, from, true}) == (Rows{{0, 1, 1}, {{}, 120, 120}, {{}, 120, 120}, {{}, 120, 120}}));
+    CHECK(of({4, 12, 13}, {0, 0, from, false}) == (Rows{{0, 1, 1}, {{}, {}, 120}, {{}, {}, 120}, {{}, {}, 120}}));
+    CHECK(of({13}, {0, -1, from, true})[0] == V{0} && of({13}, {0, -1, from, false})[0] == V{0});
+  }
   CHECK(of({13}, {0, {}})[0] == V{2} && of({20}, {0, {}})[0] == V{1});
   const Rows ends{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}};
   TimeRange first{0, 0}, before{-1, 0};
@@ -163,7 +164,7 @@ void AgreesWithAllPairs() {
       for (size_t j = 0; j < right[0].size(); ++j) {
         if (!left[0][i] || !left[1][i] || !right[1][j] || left[0][i] != right[0][j]) continue;
         const auto distance = *right[1][j] - *left[1][i];
-        if (from && distance <= *from) valid = std::max(valid.value_or(std::pair{*right[1][j], j}), std::pair{*right[1][j], j});
+        if (from && distance <= *from && !(to && !range.include_end && distance >= *to)) valid = std::max(valid.value_or(std::pair{*right[1][j], j}), std::pair{*right[1][j], j});
         if (from && (range.include_start ? distance < *from : distance <= *from)) continue;
         if (to && (range.include_end ? distance > *to : distance >= *to)) continue;
         rows.emplace_back(*right[1][j], j);

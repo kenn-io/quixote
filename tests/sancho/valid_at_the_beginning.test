@@ -157,6 +157,35 @@ id int64  sym utf8  ts timestamp(ns, UTC)   n int64  m int64  last int64  high i
 2         AB        2026-01-05 10:04:00+00  0        0        5           9           9
 3         AB        2026-01-05 10:07:00+00  0        0        5           9           9
 
+# `before` leaves out the rows of its time, also the valid one of a cut that begins there. For a day that is the one of the same day, which nobody knows yet.
+statement ok
+CREATE TABLE closes AS SELECT * FROM (VALUES ('AB', DATE '2026-01-02', 20.0::DOUBLE), ('AB', DATE '2026-01-05', 50.0)) AS t(sym, day, close)
+
+program
+input levels
+  series sym : text
+  time ts : instant
+  level : int
+
+input closes
+  series sym : text
+  time day : date in "UTC"
+  close : float
+
+table result: each row of levels where level == 3
+  let day = date(ts, "UTC")
+  let before_it = closes of sym valid from day before day
+  let earlier = levels of sym valid from ts before ts
+  let bar = levels of sym valid from floor(ts, 1 min) before ts
+  let now = levels of sym valid from ts through ts
+  close   = max(before_it.close)
+  n_earlier = count(earlier)
+  n_bar = count(bar)
+  n_now = count(now)
+----
+sym utf8  ts timestamp(ns, UTC)   close float64?  n_earlier int64  n_bar int64  n_now int64
+AB        2026-01-05 10:00:00+00  20.0            0                0            3
+
 # What `valid` cannot say.
 program error Invalid
 input quotes

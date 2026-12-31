@@ -125,7 +125,7 @@ struct Lookup {
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
-  // Of many: the last row up to `lower` belongs to them, too, unless the cut ends before that. `where` chooses first.
+  // Of many: the last row up to `lower` belongs to them, too, of those that the other bounds and `where` let through. None does if `upper` is before `lower`.
   bool valid = false;
   std::optional<int64_t> valid_for = {};  // How many nanoseconds before `lower` it can be at most.
   ValuePtr known = {};                  // The row has to be known by then.
