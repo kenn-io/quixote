@@ -422,7 +422,7 @@ Vector ZipLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, std:
     const auto part = [&](uint64_t row) { return ListRun{list.runs[row].first, std::min<uint64_t>(list.runs[row].size, nested.rows[row].size)}; };
     nested.fields[1 + i] = together ? list.elements : CopyElements(scratch, expr.fields[i]->type.value_field().type, list.elements, total,
       [&](const auto& copy) { list.ForRows([&](uint64_t row) { CopyRun(copy, nested.rows[row].row, part(row), stop); }); },
-      [&](const auto& fill) { list.ForRows([&](uint64_t row) { 
+      [&](const auto& fill) { list.ForRows([&](uint64_t row) {
         const auto there = part(row).size;
         ForElements(nested.rows[row].size - there, stop, [&](uint64_t e) { fill(nested.rows[row].row + there + e); });
       }); });
