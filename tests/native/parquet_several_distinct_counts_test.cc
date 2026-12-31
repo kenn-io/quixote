@@ -38,11 +38,13 @@ struct Looks {
   const uint64_t before = RowsForGroupLook();
 };
 
-// 6,000 rows. `k` has three rows each, `n` is that with NULL, `few` has 6. Some keys have only NULL in `v`. `c` is long.
+// 6,000 rows. `k` has three rows each, `n` is that with NULL, `few` has 6. Some keys have only NULL in `v`. `c` is long. `zero` has NULL
+// and 0, and `empty` has NULL and an empty text.
 const std::string kRows =
     "SELECT r, r * 7919 % 2000 AS k, CASE WHEN r * 7919 % 2000 % 9 > 0 THEN r * 7919 % 2000 END AS n, 'key ' || (r * 7919 % 2000) AS t, CASE WHEN r * 7919 % 2000 % 5 > 0 THEN 'key ' || (r * 7919 % 2000) END AS nt, "
     "r % 6 AS few, r * r % 17 AS x, r % 4 AS y, 'text ' || (r % 23) AS z, CASE WHEN r * 7919 % 2000 % 7 > 0 THEN r % 5 END AS v, r % 3 = 0 AS b, r::DOUBLE / 4 AS d, r * 1000000007 AS w, "
-    "(r % 90)::DECIMAL(9, 2) AS price, rpad((r * 7919 % 2000)::VARCHAR, 40, 'c') AS c, CASE WHEN r * 7919 % 2000 % 5 > 0 THEN 'key ' || (r * 7919 % 2000) END::BLOB AS blob, DATE '2020-01-01' + (r * 7919 % 2000)::INTEGER AS day FROM (SELECT range AS r FROM range(6000)) AS q";
+    "(r % 90)::DECIMAL(9, 2) AS price, rpad((r * 7919 % 2000)::VARCHAR, 40, 'c') AS c, CASE WHEN r * 7919 % 2000 % 5 > 0 THEN 'key ' || (r * 7919 % 2000) END::BLOB AS blob, "
+    "CASE WHEN r * 7919 % 2000 % 9 <> 1 THEN r * 7919 % 2000 END AS zero, CASE WHEN r * 7919 % 2000 % 9 <> 1 THEN ltrim((r * 7919 % 2000)::VARCHAR, '0') END AS empty, DATE '2020-01-01' + (r * 7919 % 2000)::INTEGER AS day FROM (SELECT range AS r FROM range(6000)) AS q";
 
 class Tables {
  public:
@@ -93,11 +95,16 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     };
     const std::string two = "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys";
     // Keys of all kinds, also with NULL, and several.
-    for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "CASE WHEN few > 0 THEN price + k END"})
+    for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "zero", "empty", "empty, zero", "CASE WHEN few > 0 THEN price + k END"})
       if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
     // Lists and structs are grouped by their bytes. Nobody knows how many these are, so without a directory there is one step.
     for (const std::string keys : {"[k, v] AS l", "CASE WHEN n IS NOT NULL THEN [n / 2.0, 0.0] END AS l", "struct_pack(a := nt, b := n) AS s"}) CHECK(joins(keys, two) == disk);
     CHECK(joins("k", "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(DISTINCT z) AS zs") == 2);
+    // Without a directory, half of the limit has to be enough for the tables of all groupings together.
+    if (!disk) {
+      const std::string sql = "SELECT k, " + two + ", count(DISTINCT z) AS zs FROM {} GROUP BY k";
+      CHECK(Tables(folder, disk, 600 << 20).Joins(sql) == 0 && Tables(folder, disk, 900 << 20).Joins(sql) == 2);
+    }
     // Everything else is computed once, and the columns stay in their order.
     CHECK(joins("n", "sum(w) AS sw, count(DISTINCT y) AS ys, count(*) AS n, count(DISTINCT z) AS zs, avg(w) AS aw, max(z) AS mz, min(r) AS lr, sum(price) AS sp") == 1);
     // A group has a row in each part, also if there is nothing to count in it.
