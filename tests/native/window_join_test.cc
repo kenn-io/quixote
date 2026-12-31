@@ -312,6 +312,16 @@ void OrdersWindows() {
     }
 }
 
+// An end that is a column of the left rows needs nothing else of them: not their time, and none of the columns that the program leaves out.
+void EndsThatAreColumns() {
+  const Rows left{{1, 1}, {{}, 100}, {5, {}}}, right{{1, 1, 1}, {4, 5, 6}, {1, 2, 3}};
+  const std::vector<Expr> count{CountRows().Alias("n")};
+  CHECK(Aggregates(left, right, {Col("v"), {}}, 2, 1, count) == (Rows{{2, 0}}) && Aggregates(left, right, {{}, Col("v")}, 2, 1, count) == (Rows{{2, 0}}));
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const auto alone = Source(session, left, 2).WindowJoin(Source(session, right, 2), {}, {}, "", "ts", count, {Col("v"), Col("v").Add(Lit(int64_t{1}))}).Select({Col("n")}).Collect();
+  CHECK(Values(alone, 0) == (V{2, 0}));
+}
+
 // Two ends that move apart make windows of any length, one inside of the other. A function adds the rows of each window and takes them away again, or goes
 // through them twice, and no more. A row that comes several times with the same ends costs nothing after the first time.
 void StepsOfWindows() {
@@ -552,6 +562,7 @@ int main() {
   ExtremeTimes();
   AgreesWithAllPairs();
   OrdersWindows();
+  EndsThatAreColumns();
   StepsOfWindows();
   ComposedValues();
   PrunedFunctions();

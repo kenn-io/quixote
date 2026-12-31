@@ -209,3 +209,9 @@ def test_errors(session):
         news.window_join(trades, volume, right_on="ts", by="sym", start=qe.col("ts"), end=0)
     with pytest.raises(TypeError, match="the start of the range has the type int64, and the time on the right has timestamp"):
         news.window_join(trades, volume, on="ts", by="sym", start=qe.col("id"), end=0)
+    # A column of lengths is no moment. The message says how to make one of it.
+    back = session.from_arrow(NEWS.append_column("back", pa.array([5 * MINUTE] * 3, pa.duration("us"))))
+    with pytest.raises(TypeError, match="has the type duration.*for a distance write for example ts - lookback"):
+        back.window_join(trades, volume, on="ts", by="sym", start=qe.col("back"), end=0)
+    since = back.window_join(trades, volume, on="ts", by="sym", start=qe.col("ts") - qe.col("back"), end=0).collect().to_arrow()
+    assert since["volume"].to_pylist() == [151, 7, None] and since.column_names == ["id", "sym", "ts", "back", "volume"]
