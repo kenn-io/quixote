@@ -79,6 +79,9 @@ void OnlyKnownWorkIsEstimated() {
              first = seconds("SELECT * FROM t ORDER BY id LIMIT 10"), all = seconds("SELECT * FROM t ORDER BY id");
   CHECK(total && groups && texts && join && part && first && all);
   CHECK(*total > 0 && *total < *groups && *groups < *texts && *groups < *join);
+  // The branches of a union share the threads.
+  const auto both = seconds("SELECT sum(id) FROM (SELECT id FROM t UNION ALL SELECT id FROM t)");
+  CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
   // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
   CHECK(*part < *groups / 5 && *first < *all / 5);
   // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
