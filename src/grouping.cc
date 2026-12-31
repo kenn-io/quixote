@@ -1669,6 +1669,8 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
         if (KeyDictionary(c) && KeyDictionary(c) == other.KeyDictionary(c)) {
           // Both states share canonical codes for the same dictionary.
+        } else if (KeyDictionary(c)) {
+          throw EngineError(ErrorCode::Internal, "cannot merge incompatible text key into dictionary-coded group state");
         } else if (other.KeyDictionary(c)) {
           key[c] = strings.Intern(other.KeyText(c, key[c]));
         } else {
@@ -1750,9 +1752,15 @@ void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> ro
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
-        key[c] = other.KeyDictionary(c)
-            ? strings.Intern(other.KeyText(c, key[c]))
-            : strings.Intern(other.strings, static_cast<size_t>(key[c]));
+        if (KeyDictionary(c) && KeyDictionary(c) == other.KeyDictionary(c)) {
+          // Both states share canonical codes for the same dictionary.
+        } else if (KeyDictionary(c)) {
+          throw EngineError(ErrorCode::Internal, "cannot map incompatible text key into dictionary-coded group state");
+        } else {
+          key[c] = other.KeyDictionary(c)
+              ? strings.Intern(other.KeyText(c, key[c]))
+              : strings.Intern(other.strings, static_cast<size_t>(key[c]));
+        }
       }
       hash = HashGroupKey(hash, key[c], valid[c]);
     }

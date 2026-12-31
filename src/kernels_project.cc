@@ -78,62 +78,52 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
     if (Dictionary(column)) {
       if (test->literal.empty() && column.children->dictionary_identity &&
           column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire)) {
-        const auto [empty_count, empty_code] = DictionaryEmptyInfo(*column.children);
-        const bool want_empty = predicate.op == Op::Equal;
-        const auto* validity = column.validity.size()
-            ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-        const auto base = column.offset + begin;
-        if (empty_count == 0) {
-          if (want_empty) return 0;
-          if (!validity) {
-            if (all) std::iota(rows, rows + active, uint32_t{0});
-            return active;
-          }
-          uint64_t selected = 0;
-          for (uint64_t j = 0; j < active; ++j) {
-            const auto row = all ? static_cast<uint32_t>(j) : rows[j];
-            rows[selected] = row;
-            selected += bits::GetBit(validity, base + row);
-          }
-          return selected;
-        }
-        const auto* numbers = column.values.data() + base * sizeof(uint32_t);
-        if (empty_count == 1) {
-          uint64_t selected = 0;
-          if (!validity) {
-            for (uint64_t j = 0; j < active; ++j) {
-              const auto row = all ? static_cast<uint32_t>(j) : rows[j];
-              uint32_t code;
-              std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
-              rows[selected] = row;
-              selected += (code == empty_code) == want_empty;
+        const uint64_t cached = column.children->dictionary_identity->empty_info.load(std::memory_order_acquire);
+        if (cached || active >= column.children->length) {
+          const auto [empty_count, empty_code] = DictionaryEmptyInfo(*column.children);
+          if (empty_count <= 1) {
+            const bool want_empty = predicate.op == Op::Equal;
+            const auto* validity = column.validity.size()
+                ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+            const auto base = column.offset + begin;
+            if (empty_count == 0) {
+              if (want_empty) return 0;
+              if (!validity) {
+                if (all) std::iota(rows, rows + active, uint32_t{0});
+                return active;
+              }
+              uint64_t selected = 0;
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                const bool keep = bits::GetBit(validity, base + row);
+                rows[selected] = row;
+                selected += keep;
+              }
+              return selected;
             }
-          } else {
-            for (uint64_t j = 0; j < active; ++j) {
-              const auto row = all ? static_cast<uint32_t>(j) : rows[j];
-              rows[selected] = row;
-              if (!bits::GetBit(validity, base + row)) continue;
-              uint32_t code;
-              std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
-              selected += (code == empty_code) == want_empty;
+            const auto* numbers = column.values.data() + base * sizeof(uint32_t);
+            uint64_t selected = 0;
+            if (!validity) {
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                uint32_t code;
+                std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+                rows[selected] = row;
+                selected += (code == empty_code) == want_empty;
+              }
+            } else {
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                if (!bits::GetBit(validity, base + row)) continue;
+                uint32_t code;
+                std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+                rows[selected] = row;
+                selected += (code == empty_code) == want_empty;
+              }
             }
+            return selected;
           }
-          return selected;
         }
-        const auto& dict_texts = *Dictionary(column);
-        const auto* offsets = dict_texts.offsets.data();
-        const auto width = dict_texts.offset_width;
-        uint64_t selected = 0;
-        for (uint64_t j = 0; j < active; ++j) {
-          const auto row = all ? static_cast<uint32_t>(j) : rows[j];
-          rows[selected] = row;
-          if (validity && !bits::GetBit(validity, base + row)) continue;
-          uint32_t code;
-          std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
-          const bool empty = StringOffset(offsets, code, width) == StringOffset(offsets, code + 1, width);
-          selected += empty == want_empty;
-        }
-        return selected;
       }
       const StringColumnView texts(column);
       uint64_t selected = 0;

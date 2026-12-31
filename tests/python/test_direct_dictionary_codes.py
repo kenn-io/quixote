@@ -8,6 +8,7 @@ from runtime_factory import make_runtime
 
 def _rows_dict(table: pa.Table):
     keys = table.column(0).to_pylist()
+    assert len(keys) == len(set(keys)), "duplicate group keys in output"
     counts = table.column(1).to_pylist()
     if table.num_columns == 3:
         sums = table.column(2).to_pylist()

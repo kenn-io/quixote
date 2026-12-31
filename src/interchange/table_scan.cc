@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -298,6 +299,55 @@ class State final : public ScanState {
     for (size_t i = 0; i < output_keys_.size(); ++i)
       if (output_keys_[i]) result[i] = output_keys_[i]->SharedDictionary(*batches_);
     return result;
+  }
+  std::optional<uint64_t> EstimatePassingRows(const BoundPlan& filter_plan, KernelScratch& scratch) override {
+    if (filter_plan.predicates.empty()) return table_->rows;
+    if (!filtering_ || !table_->rows || !ready_.load(std::memory_order_acquire)) return {};
+    constexpr uint64_t kPieces = 32, kPieceRows = 128;
+    const uint64_t all = table_->rows;
+    const uint64_t pieces = std::min<uint64_t>(kPieces, (all + kPieceRows - 1) / kPieceRows);
+    std::vector<uint64_t> begins(static_cast<size_t>(pieces), 0);
+    for (uint64_t p = 1; p < pieces; ++p)
+      begins[static_cast<size_t>(p)] = (all - std::min<uint64_t>(all, kPieceRows)) * p / (pieces - 1);
+    const auto length = [&](size_t p) {
+      return std::min<uint64_t>(kPieceRows, all - std::min<uint64_t>(begins[p], all));
+    };
+    std::pmr::monotonic_buffer_resource local_mem;
+    std::pmr::vector<uint32_t> selection(&local_mem);
+    std::vector<Column> first_cols, slice;
+    size_t current = 0;
+    uint64_t piece_rows = 0, piece_passed = 0;
+    double sum = 0.0, squares = 0.0;
+    const auto finish_piece = [&] {
+      if (!piece_rows) return;
+      const double share = static_cast<double>(piece_passed) / static_cast<double>(piece_rows);
+      sum += share;
+      squares += share * share;
+      piece_rows = piece_passed = 0;
+    };
+    try {
+      FindPieces(batches_->arrays.size(), begins, length,
+                 [&](size_t i) { return static_cast<uint64_t>(batches_->arrays[i].length); },
+                 [&](size_t piece, size_t batch, uint64_t row, uint64_t count) {
+        if (std::exchange(current, piece) != piece) finish_piece();
+        Read(*first_columns_, Part{batch, row, count, 0}, first_cols);
+        slice.clear();
+        for (const auto at : filters_) slice.push_back(first_cols[at]);
+        piece_passed += SelectRows(scratch, filter_plan, slice, 0, count, selection, nullptr).size();
+        piece_rows += count;
+      });
+    } catch (const EngineError& error) {
+      if (error.code() == ErrorCode::Cancelled) throw;
+      return {};
+    }
+    finish_piece();
+    if (!pieces) return {};
+    const double mean = sum / static_cast<double>(pieces);
+    const double variance = std::max(0.0, squares / static_cast<double>(pieces) - mean * mean);
+    const double spread = std::sqrt(variance / static_cast<double>(pieces));
+    const double conservative = mean - spread;
+    if (conservative <= 0.0) return 0;
+    return static_cast<uint64_t>(conservative * static_cast<double>(all));
   }
 
  private:

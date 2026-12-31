@@ -23,6 +23,7 @@
 #include "radix_group.h"
 #include "runtime_factory.h"
 #include "string_ops_view.h"
+#include "test_platform.h"
 
 namespace {
 using namespace quixote;
@@ -270,9 +271,8 @@ std::map<std::optional<std::string>, std::pair<int64_t, int64_t>> ReadKeyCountSu
       int64_t cnt = 0, sum = 0;
       std::memcpy(&cnt, counts.values.data() + (counts.offset + r) * sizeof(int64_t), sizeof(int64_t));
       std::memcpy(&sum, sums.values.data() + (sums.offset + r) * sizeof(int64_t), sizeof(int64_t));
-      auto& slot = out[key];
-      slot.first += cnt;
-      slot.second += sum;
+      const auto [it, inserted] = out.emplace(std::move(key), std::pair{cnt, sum});
+      CHECK(inserted);
     }
   }
   return out;
@@ -338,9 +338,15 @@ void TestSharedUniqueAndEmptyFilter() {
 
   // Text-requiring filter with coded-text output (hydrates coded key only for survivors).
   const auto lower_f = session.Sql("SELECT k, COUNT(*), SUM(v) FROM t WHERE lower(k) = 'key_42' GROUP BY k").Collect(prof);
+  CHECK(!HasProfilePhase(lower_f, "GroupBy.DictCanon"));
   const auto got_lower = ReadKeyCountSum(lower_f);
   CHECK(got_lower.size() == 1);
   CHECK(got_lower.at(std::string("key_42")) == expected.at(std::string("key_42")));
+
+  // Selective integer filter passing far fewer rows than dictionary entries skips canonicalization.
+  const auto selective = session.Sql("SELECT k, COUNT(*), SUM(v) FROM t WHERE v < 50 GROUP BY k").Collect(prof);
+  CHECK(!HasProfilePhase(selective, "GroupBy.DictCanon"));
+  CHECK(selective.num_rows() == 50);
   runtime->Close();
 }
 
@@ -557,8 +563,7 @@ void TestSpillAndTightBudget() {
     }
   }
 
-  const auto spill_dir = std::filesystem::temp_directory_path() / "quixote_direct_dict_spill_test";
-  std::filesystem::create_directories(spill_dir);
+  const auto spill_dir = MakeTestDirectory("quixote-direct-dict-spill");
   struct Cleanup {
     std::filesystem::path dir;
     ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }

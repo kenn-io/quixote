@@ -1293,8 +1293,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           ++active_;
           lock.unlock();
           std::vector<std::shared_ptr<const NestedColumns>> output_dicts;
+          std::optional<uint64_t> est_rows;
           try {
             output_dicts = scan_->SharedOutputDictionaries();
+            if (ShouldEstimateDictRows(output_dicts)) {
+              if (!runtime_filters_.empty() || !payload_filters_.empty()) {
+                est_rows = std::nullopt;
+              } else if (plan_->predicates.empty()) {
+                est_rows = input_rows_;
+              } else {
+                PrepareScratch(locals_[index].scratch, query);
+                est_rows = scan_->EstimatePassingRows(*plan_, locals_[index].scratch);
+              }
+            }
           } catch (...) {
             lock.lock();
             dict_radix_->probing = false;
@@ -1305,7 +1316,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           lock.lock();
           --active_;
           dict_radix_->probing = false;
-          if (!PrepareDictRadix<spillable>(std::move(output_dicts))) dict_radix_->done = true;
+          if (!PrepareDictRadix<spillable>(std::move(output_dicts), est_rows)) dict_radix_->done = true;
           wake_after_lock = true;
           remaining = 0;
           return InvokeResult::Ready;
@@ -3364,8 +3375,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded));
   }
 
+  bool ShouldEstimateDictRows(std::span<const std::shared_ptr<const NestedColumns>> output_dicts) const {
+    if (!input_rows_known_) return false;
+    uint64_t max_dict_len = 0;
+    for (const auto& expr : plan_->keys) {
+      if (expr->op != Op::Column || !expr->type.has_byte_offsets() || expr->column >= output_dicts.size()) continue;
+      const auto& d = output_dicts[expr->column];
+      if (!d || !d->dictionary_identity ||
+          !d->dictionary_identity->offsets_valid.load(std::memory_order_acquire) ||
+          !d->length || d->length >= UINT32_MAX) continue;
+      max_dict_len = std::max<uint64_t>(max_dict_len, d->length);
+    }
+    const size_t min_entries = DirectDictMinEntries().load(std::memory_order_relaxed);
+    return max_dict_len >= min_entries && input_rows_ >= max_dict_len;
+  }
+
   template<bool spillable>
-  bool PrepareDictRadix(std::vector<std::shared_ptr<const NestedColumns>> output_dicts) {
+  bool PrepareDictRadix(std::vector<std::shared_ptr<const NestedColumns>> output_dicts,
+                        std::optional<uint64_t> est_rows) {
     std::vector<std::shared_ptr<const NestedColumns>> dicts(plan_->keys.size());
     uint64_t max_dict_len = 0;
     bool all_checked = true;
@@ -3385,7 +3412,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     const size_t min_entries = DirectDictMinEntries().load(std::memory_order_relaxed);
-    if (max_dict_len < min_entries || !input_rows_known_ || input_rows_ < max_dict_len) return false;
+    if (max_dict_len < min_entries || !est_rows || *est_rows < max_dict_len) return false;
     const auto headroom = GroupHeadroom();
     if (!RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom, dicts) ||
         (!all_checked && headroom < canon_bytes * 2)) return false;
