@@ -1011,7 +1011,7 @@ bool GroupState::AccumulateNarrowSum(std::span<const Column> input, uint64_t beg
                                      bool filtered) {
   if (aggregate_count_ != 1 || key_count_ != 1) return false;
   const auto& sum = *plan.values.front();
-  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128 || sum.left->op != Op::Column) return false;
+  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128 || sum.exact_sum || sum.left->op != Op::Column) return false;
   const auto& col = input[sum.left->column];
   if ((col.value_width != 4 && col.value_width != 8) || col.validity.size()) return false;
   // Non-null sorted runs can keep the signed sum in the unused integer
@@ -2866,7 +2866,7 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     if (ExtendedAggregate(expr))
       return FinishExtended(expr, acc(i), WideAggregate(expr) ? &Decimal(i, column) : nullptr,
                             &aggregate_storage);
-    if (type.id() == TypeId::Decimal128) return std::bit_cast<Int128>(Decimal(i, column).low);
+    if (type.id() == TypeId::Decimal128) return expr.exact_sum ? ExactTotal(acc(i)) : std::bit_cast<Int128>(Decimal(i, column).low);
     if (type == Type::UInt64) return acc(i).sum;
     return std::bit_cast<int64_t>(acc(i).sum);
   };
@@ -2912,7 +2912,7 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
       if (e.exact_sum)
         for (size_t i = begin; i < end; ++i)
           if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
-      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
+      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128 || e.exact_sum) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
         if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");
@@ -3021,7 +3021,7 @@ std::optional<SumFilter> SumFilter::Bind(const BoundPlan& group, const BoundPlan
   if (!next || next->predicates.size() != 1 || group.keys.size() != 1 ||
       (group.keys[0]->type != Type::Int32 && group.keys[0]->type != Type::Int64) ||
       group.values.size() != 1 || group.values[0]->op != Op::Sum ||
-      group.values[0]->type.id() != TypeId::Decimal128) return {};
+      group.values[0]->type.id() != TypeId::Decimal128 || group.values[0]->exact_sum) return {};
   const auto& pred = *next->predicates[0];
   if (!pred.left || !pred.right) return {};
   const bool swapped = pred.left->op == Op::Literal;

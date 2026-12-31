@@ -6190,6 +6190,30 @@ struct Stage {
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
   std::shared_ptr<OpenBranches> parts;  // of a union whose branches run at the same time
+  // The unions with such branches whose rows this stage works on.
+  std::vector<std::shared_ptr<ReaderCounts>> uses = {};
+};
+// A step of a stage that works on rows of such unions.
+class UseOfRows {
+ public:
+  UseOfRows(QueryState& query, const Stage& stage) : query_(query), counts_(stage.uses) {
+    for (const auto& counts : counts_) counts->BeginStep();
+  }
+  UseOfRows(const UseOfRows&) = delete;
+  UseOfRows& operator=(const UseOfRows&) = delete;
+  ~UseOfRows() {
+    for (const auto& counts : counts_) {
+      counts->EndStep();
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (!counts->held_back.load(std::memory_order_seq_cst) || counts->InUse() || !counts->held_back.exchange(false)) continue;
+      counts->room.fetch_add(1, std::memory_order_seq_cst);
+      query_.Wake();
+    }
+  }
+
+ private:
+  QueryState& query_;
+  const std::vector<std::shared_ptr<ReaderCounts>>& counts_;
 };
 // Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
 void StopStages(std::span<Stage> stages) {
@@ -7138,22 +7162,30 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
                    key.descending, key.nulls_first, keep_ties, having};
 }
 
-// A limit that follows a grouping directly, or after a projection of its
+// A limit that follows a grouping directly, or after projections of its
 // groups, takes groups in no particular order. A second grouping can stand
 // between them, as in COUNT(DISTINCT). If its keys lead the keys of the first,
 // each of its groups needs only the first one's groups with the same leading keys.
 std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto end) {
   if (input.keys.empty() || next == end) return {};
   // A dropped row must not hide an error. A sum of wide decimals can pass 38
-  // digits, which 2^64 values of at most 18 digits cannot. A sum of integers can
-  // leave 64 bits, too. But nobody asks for the total of a group that is left out,
-  // and to read all rows for it would make these queries many times slower.
-  const auto can_skip = [](const BoundPlan& group) {
+  // digits, which 2^64 values of at most 18 digits cannot, nor a total of
+  // integers in 128 bits. A sum of integers can leave 64 bits, too. But nobody
+  // asks for the total of a group that is left out, and to read all rows for it
+  // would make these queries many times slower.
+  const auto short_decimals = [](const BoundExpr& value) { return value.left->type.id() != TypeId::Decimal128 || value.left->type.precision() <= 18; };
+  // A second grouping can add up the sums of the first.
+  const auto adds_short_decimals = [&](const BoundPlan& group, const BoundExpr& value) {
+    const auto& part = *value.left;
+    if (&group == &input || part.op != Op::Column || part.column < input.keys.size()) return false;
+    const auto& sum = *input.values[part.column - input.keys.size()];
+    return sum.op == Op::Sum && short_decimals(sum);
+  };
+  const auto can_skip = [&](const BoundPlan& group) {
     return std::ranges::all_of(group.keys, [](const auto& key) {
       return !key->type.is_nested() && GroupChoice::CanSkip(*key);
-    }) && std::ranges::all_of(group.values, [](const auto& value) {
-      return !value->left || (GroupChoice::CanSkip(*value->left) &&
-                              (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() <= 18));
+    }) && std::ranges::all_of(group.values, [&](const auto& value) {
+      return !value->left || (GroupChoice::CanSkip(*value->left) && (short_decimals(*value) || value->exact_sum || adds_short_decimals(group, *value)));
     });
   };
   auto keys = input.keys.size();
@@ -7171,7 +7203,7 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
     return !stage.aggregate && !stage.ExtendsRows() && !stage.single_row && stage.order.empty() && stage.predicates.empty() &&
            stage.distinct == BoundPlan::Distinct::None;
   };
-  if (streams(**next) && !(*next)->row_limit) {
+  while (streams(**next) && !(*next)->row_limit) {
     // Nor must a dropped group.
     if (!std::ranges::all_of((*next)->values, [](const auto& e) { return GroupChoice::CanSkip(*e); }) || ++next == end)
       return {};
@@ -7535,6 +7567,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         if (at_once && !alone) {
           stage.output->joined = joined;
           stage.output->reader_counts = counts;
+          counts->queues.push_back(&stage.output->has_batch);
+          if (j > first) stage.uses.push_back(counts);
         }
       }
       if (at_once) parts.push_back({branch, alone, seats, std::move(joined), first, stages.size()});
@@ -7550,6 +7584,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       branches.clear();
       for (auto& part : parts) part.branch.channel->consumer = stages.size();
       channel->ordered_output = false;
+      channel->reader_counts = counts;
+      counts->queues.push_back(&channel->has_batch);
       auto open = std::make_shared<OpenBranches>(std::move(parts), schema, channel, counts, contexts);
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
@@ -7843,6 +7879,11 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       }
     }
   }
+  for (size_t at = 0; at < stages->size(); ++at) {
+    if (!(*stages)[at].parts) continue;
+    // Also the union itself: it takes a batch out of the queue of a branch before it puts it into its own.
+    for (auto& user : std::span(*stages).subspan(at)) if (user.begin <= at) user.uses.push_back((*stages)[at].output->reader_counts);
+  }
   auto cancel = [graph = std::weak_ptr(stages)] {
     const auto stages = graph.lock();
     if (!stages) return;
@@ -7924,8 +7965,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
       if (stage.output->keeps_rows && !stage.output->kept_for.load(std::memory_order_relaxed))
         stage.output->kept_for = query.budget().get();
+      const auto begun = query.BegunIO(index);
       auto result = [&] {
         const Seated seated(index);
+        const UseOfRows use(query, stage);
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
       flush_deferred();
@@ -7955,6 +7998,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         i = stage.output->consumer + 1;
         continue;
       }
+      // It waits for a read that has ended by now. Another file must not come before that, because nobody else can go on here.
+      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return InvokeResult::Ready;
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;

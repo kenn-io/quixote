@@ -159,15 +159,16 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
       if (agg->type == Type::Float64 || in_type.is_floating()) {
         layout.aggs.push_back({AggKind::ExtendedScalar64, 8});
         layout.mergeable = false;
+      } else if (agg->exact_sum) {
+        const bool total = in_type.id() == TypeId::Decimal128;
+        layout.aggs.push_back({AggKind::SumInt, total ? uint8_t{sizeof(Int128)} : uint8_t{8}, total});
+        layout.aggs.back().exact = total ? 3 : in_type == Type::UInt64 ? 2 : 1;
+        layout.checked_sums = true;
       } else if (agg->type.id() == TypeId::Decimal128) {
         layout.aggs.push_back(wide ? AggSlot{AggKind::SumDecimal128, sizeof(Int128), true} : AggSlot{AggKind::SumDecimal64, 8});
         layout.checked_sums = true;
       } else {
-        layout.aggs.push_back({AggKind::SumInt, agg->exact_sum ? uint8_t{8} : SlotBytes(in_type, kSummedBits)});
-        if (agg->exact_sum) {
-          layout.aggs.back().exact = in_type == Type::UInt64 ? 2 : 1;
-          layout.checked_sums = true;
-        }
+        layout.aggs.push_back({AggKind::SumInt, SlotBytes(in_type, kSummedBits)});
       }
     } else if (agg->op == Op::Avg) {
       if (NarrowAverage(*agg)) {
@@ -219,7 +220,8 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
   for (size_t a = 0; a < A; ++a) {
     const auto& agg = *plan.values[a];
     switch (layout.aggs[a].kind) {
-      case AggKind::CountRows: case AggKind::Count: case AggKind::SumInt: case AggKind::AvgInt:
+      case AggKind::SumInt: layout.foldable &= !layout.aggs[a].input_wide128; break;
+      case AggKind::CountRows: case AggKind::Count: case AggKind::AvgInt:
       case AggKind::SumDecimal64: case AggKind::AvgDecimal64: case AggKind::KeptNumber: break;
       // The rows of a float sum stay single: added up in another order, they can have other last digits.
       case AggKind::ExtendedScalar64:
@@ -894,7 +896,9 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
       switch (agg.kind) {
         case RadixGroupLayout::AggKind::SumInt:
         case RadixGroupLayout::AggKind::AvgInt:
-          if (!commit) {
+          if (agg.exact == 3) {
+            if (!add.template operator()<Int128>(agg.offset, commit)) return false;
+          } else if (!commit) {
             if (agg.exact == 1 && !add.template operator()<int64_t>(agg.offset, false)) return false;
             if (agg.exact == 2 && !add.template operator()<uint64_t>(agg.offset, false)) return false;
           } else {
@@ -1826,6 +1830,13 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         });
         break;
       case RadixGroupLayout::AggKind::SumInt:
+        if (as.exact == 3) {
+          each_row(a, false, [&, offset = as.offset](size_t r) {
+            const std::byte* src = rows + r * stride;
+            if (GetValidBit(src, bit_idx)) AddExact(accs[static_cast<size_t>(gids[r]) * A + a], LoadSlot<Int128>(src + offset), true);
+          });
+          break;
+        }
         if (as.exact) {
           each_row(a, false, [&, offset = as.offset, is_unsigned = as.exact == 2](size_t r) {
             const std::byte* src = rows + r * stride;

@@ -30,6 +30,8 @@ ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos);
 int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset = true);
 // The unit of `type`, a timestamp or a time of day, or the next finer one that holds all digits of such a text.
 TimeUnit UnitOfText(std::string_view text, const Type& type, Position pos);
+// Whether such a timestamp is too far away for nanoseconds and has no digits that need them.
+bool OnlyMicrosReach(std::string_view text, Position pos, bool apply_offset);
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos);  // 'HH:MM:SS[.f]'
 double ParseSqlDouble(const std::string& text, Position pos);
 int64_t ParseSqlInt64(std::string_view text, Position pos);

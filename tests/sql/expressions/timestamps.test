@@ -106,9 +106,3 @@ SELECT t, t IN (DATE '9999-12-31', '1970-01-01') AS among, t BETWEEN '1970-01-01
 t timestamp(ns)      among boolean  after boolean
 1969-12-31 00:00:00  false          false
 1970-01-01 00:00:00  true           true
-
-# Alone it takes the unit of the column, which has to hold it.
-statement error Invalid
-SELECT TIMESTAMP_NS '1970-01-01' < '9999-12-31'
-----
-timestamp is out of range for timestamp(ns)

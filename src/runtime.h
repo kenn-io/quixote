@@ -49,6 +49,7 @@ struct ExecutionContext {
   ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
   bool io_pending = false, io_running = false;
+  uint32_t begun_io = 0;  // See QueryState::BegunIO(). Only the thread that runs the context looks at it.
   // Set by I/O completion while its CPU callback is still running.
   bool io_wake = false;
 };
@@ -119,6 +120,8 @@ class QueryState {
   }
   void BeginsPart() noexcept { begun_parts_.fetch_add(1, std::memory_order_seq_cst); }
   bool HasOutstandingIO(std::size_t context) const;
+  // How many reads and writes a context has begun so far. Only for a context that runs.
+  uint32_t BegunIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
   // The table of states for a regular expression, which all contexts of this query share. Only for a

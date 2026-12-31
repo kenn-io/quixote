@@ -340,7 +340,7 @@ unknown unit 'parsecs' in INTERVAL '5 parsecs'
 statement error Type
 SELECT a + b FROM t
 ----
-expression operand types do not match
+a value of type timestamp(us) cannot be added to one of type timestamp(us)
 
 statement error Invalid
 SELECT (b - a) % INTERVAL 0 DAY FROM t

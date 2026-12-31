@@ -584,6 +584,35 @@ Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std
     }, [&](std::vector<Expr> parts) {
       return WindowJoin(left, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range), std::move(held_until));
     });
+  // A start or an end that is a time of the left row is a column of it. If the program calculates it, it becomes one for this step.
+  std::optional<std::string> moments[2];
+  std::vector<Expr> calculated;
+  for (const size_t i : {0, 1}) {
+    auto& bound = i ? range.end : range.start;
+    if (!detail::IsMoment(bound)) continue;
+    const auto& node = detail::ExprAccess::Get(*bound.offset);
+    if (node.op == detail::Op::Column && !node.name.empty()) {
+      moments[i] = node.name;
+      continue;
+    }
+    std::string name = i ? "end of the range" : "start of the range";
+    const auto taken = [&] {
+      return std::ranges::find(left.schema().fields, name, &Field::name) != left.schema().fields.end() ||
+             std::ranges::any_of(aggregates, [&](const Expr& e) { return detail::ExprAccess::Get(e).name == name; });
+    };
+    while (taken()) name += '_';
+    calculated.push_back(std::exchange(bound.offset, Col(name))->Alias(name));
+  }
+  if (!calculated.empty()) {
+    std::vector<Expr> columns, outputs;
+    const auto own = left.schema().fields.size(), more = calculated.size();
+    for (size_t i = 0; i < own; ++i) columns.push_back(detail::ExprAccess::ColumnAt(i));
+    outputs = columns;
+    for (size_t i = 0; i < aggregates.size(); ++i) outputs.push_back(detail::ExprAccess::ColumnAt(own + more + i));
+    std::ranges::move(calculated, std::back_inserter(columns));
+    return WindowJoin(left.Select(std::move(columns)), right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time),
+                      std::move(aggregates), std::move(range), std::move(held_until)).Select(std::move(outputs));
+  }
   // A step of its own, because the planner may bind the right input again on rows that it shares.
   auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range, held_until);
   const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
@@ -593,7 +622,7 @@ Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std
   detail::NestedKeys nested(left.data_->plan->schema.fields.size());
   nested.insert(nested.end(), inputs.nested.begin(), inputs.nested.end());
   auto join = detail::BindWindowJoin({left.data_->input, left.data_->plan}, {read->input, read->plan}, std::move(left_keys),
-                                     left_time, std::move(inputs));
+                                     std::move(left_time), moments[0], moments[1], std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   if (std::ranges::any_of(nested, [](const auto& type) { return type.has_value(); })) *plan = detail::BindNestedValues(*plan, nested);

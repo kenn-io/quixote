@@ -116,14 +116,33 @@ def test_a_far_date_beside_nanoseconds(session, unit):
     """Each constant has a unit of its own, so that one with nine digits does not keep another one out that lies beyond the year 2262."""
     left = [time for time in TIMES if time % NANOS[unit] == 0]
     session.register("t", pa.table({"n": range(len(left)), "x": column("TIMESTAMP", unit, left)}))
-    if unit == "ns":
-        return  # That column cannot be compared with such a date at all.
     fine, far = "'1970-01-01 00:00:01.000000001'", "'9999-12-31'"
     after = [n for n, time in enumerate(left) if time > 10**9]
     for typed in ("", "TIMESTAMP "):
-        for condition, expected in ((f"x BETWEEN {typed}{fine} AND {far}", after), (f"x NOT BETWEEN {typed}{fine} AND {far}", [n for n in range(len(left)) if n not in after]), (f"x BETWEEN '0001-01-01' AND {typed}{fine}", [n for n in range(len(left)) if n not in after]),
-                                    (f"x IN ({typed}{fine}, {far}, '1970-01-01 00:00:02')", [left.index(2 * 10**9)]), (f"x >= {typed}{fine} AND x < {far}", after), (f"date_trunc('second', x) BETWEEN {typed}{fine} AND {far}", [n for n, time in enumerate(left) if time // 10**9 > 1])):
+        for condition, expected in ((f"x BETWEEN {typed}{fine} AND {far}", after), (f"x NOT BETWEEN {typed}{fine} AND {far}", [n for n in range(len(left)) if n not in after]), (f"x BETWEEN '0001-01-01' AND {typed}{fine}", [n for n, time in enumerate(left) if time <= 10**9 + 1]),
+                                    (f"x IN ({typed}{fine}, {far}, '1970-01-01 00:00:02')", [n for n, time in enumerate(left) if time in (10**9 + 1, 2 * 10**9)]), (f"x >= {typed}{fine} AND x < {far}", after), (f"date_trunc('second', x) BETWEEN {typed}{fine} AND {far}", [n for n, time in enumerate(left) if time // 10**9 > 1])):
             assert pa.table(session.sql(f"SELECT n FROM t WHERE {condition} ORDER BY n").collect())["n"].to_pylist() == expected, condition
+
+
+@pytest.mark.parametrize("kind", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_dates_that_nanoseconds_do_not_reach(session, tmp_path, kind):
+    """They begin in 1677 and end in 2262. A date beyond is before or after every value, as if TIMESTAMP stood in front of it."""
+    ends = [-(2**63), -1, 0, 2**63 - 1]
+    table = pa.table({"n": range(5), "x": column(kind, "ns", [*ends, None])})
+    pq.write_table(table, tmp_path / "t.parquet", row_group_size=1)
+    session.register("t", table)
+    zone = "+00" if kind == "TIMESTAMPTZ" else ""
+    for source in ("t", f"'{tmp_path}/t.parquet'"):
+        for early, late in (("0001-01-01", "9999-12-31"), ("1677-09-21 00:12:43.145224", "2262-04-11 23:47:16.854776"), ("1600-06-01 12:00:00.123456", "2262-04-12")):
+            early, late = f"'{early}{zone if ':' in early else ''}'", f"'{late}{zone if ':' in late else ''}'"
+            for condition, expected in ((f"x < {late}", [0, 1, 2, 3]), (f"x > {late}", []), (f"{late} >= x", [0, 1, 2, 3]), (f"x = {late}", []), (f"x <> {early}", [0, 1, 2, 3]), (f"x > {early}", [0, 1, 2, 3]), (f"x BETWEEN {early} AND {late}", [0, 1, 2, 3]), (f"x NOT BETWEEN {early} AND {late}", []),
+                                        (f"x BETWEEN '1970-01-01' AND {late}", [2, 3]), (f"x BETWEEN SYMMETRIC {late} AND '1970-01-01'", [2, 3]), (f"x IN ({early}, '1970-01-01', {late})", [2]), (f"x NOT IN ({early}, {late})", [0, 1, 2, 3]), (f"date_trunc('day', x) < {late}", [1, 2, 3])):
+                found = pa.table(session.sql(f"SELECT n FROM {source} WHERE {condition}{' AND n > 0' if 'trunc' in condition else ''} ORDER BY n").collect())["n"].to_pylist()
+                assert found == expected, (condition, source)
+    # A result has to hold the values of the column too, and nothing holds nine digits so far away.
+    for sql in ("SELECT coalesce(x, '9999-12-31') FROM t", "SELECT x < '9999-12-31 00:00:00.000000001' FROM t"):
+        with pytest.raises(ValueError, match="out of range"):
+            session.sql(sql).collect()
 
 
 @pytest.mark.parametrize(("kind", "unit"), CASES)

@@ -200,7 +200,7 @@ inline bool NarrowAverage(const BoundExpr& e) {
   return bits && bits <= 32;
 }
 inline bool WideAggregate(const BoundExpr& e) {
-  return e.type.id() == TypeId::Decimal128 || e.op == Op::KeepNumber ||
+  return (e.type.id() == TypeId::Decimal128 && !e.exact_sum) || e.op == Op::KeepNumber ||
          (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
 }
 
@@ -227,6 +227,7 @@ inline void AddExactLane(Accumulator& a, int64_t lane, bool is_unsigned) {
   AddExact(a, static_cast<uint64_t>(lane), is_unsigned ? 0 : static_cast<uint64_t>(lane >> 63));
 }
 inline bool FitsResult(const Accumulator& a, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return true;  // 2^46 rows of 64 bits have at most 34 digits.
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
