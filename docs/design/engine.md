@@ -347,8 +347,9 @@ one whose rows it has not taken yet. No query may fail on account of this choice
 reads rows that the query may never get to, so an error in it only means that nothing is
 known. Without a directory for the disk, half of the memory limit has to be enough for two
 steps even if no two rows are alike and the filter keeps all rows that the statistics leave.
-The lengths of the keys come from the metadata of the file or the table, because the texts
-that the look does not see can be longer.
+The lengths of the keys, and of texts in `x`, `min()` and `max()`, come from the metadata of
+the file or the table, because the texts that the look does not see can be longer. If an
+expression makes such a text, nobody knows its length, and the query takes one step.
 
 Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
 the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
