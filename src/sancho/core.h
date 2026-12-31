@@ -142,6 +142,13 @@ struct Column {
   bool from_all = false;   // Whether that was said about all columns together.
 };
 
+// What `define` or `measure` gives a name. In the body each column of the table is a Field, and no other name can change its meaning.
+struct Defined {
+  enum class Kind : uint8_t { Value, Row, Measure } kind;
+  Place place;
+  std::shared_ptr<const Node> body;
+};
+
 struct TableCore {
   enum class Kind : uint8_t { Input, Rows, Groups, OneGroup };
   Kind kind;
@@ -182,6 +189,8 @@ struct TableCore {
   std::optional<int64_t> first = {};   // Only so many rows are left, or so many with the same values in the columns
   std::vector<std::size_t> for_each = {};  // in these places.
   Place first_place = {};
+  // Names besides the columns, for whoever reads this table. They are written out where they are used, and stand nowhere else in the core.
+  std::map<std::string, Defined, std::less<>> definitions = {};
 
   void Add(Column column);  // Its name is new here.
   std::optional<std::size_t> Find(std::string_view name) const;
@@ -196,6 +205,6 @@ std::string List(const std::vector<std::string>& names);
 // The nearest number of a literal, whatever the locale. Infinite if there is none.
 double NearestFloat(const std::string& text);
 
-// Finds names and types, and refuses what has no meaning or looks into the future.
-Core Check(const Program& program, const std::map<std::string, quixote::Value>& params = {});
+// Finds names and types, and refuses what has no meaning or looks into the future. `uses` gets those of definitions.
+Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Value>& params = {});
 }  // namespace quixote::sancho

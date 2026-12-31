@@ -26,9 +26,9 @@ inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"use
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});
 inline constexpr auto kRolesLater = std::to_array<std::string_view>({"order"});
-inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where", "known", "hindsight", "having", "sort", "first"});
+inline constexpr auto kLines = std::to_array<std::string_view>({"let", "keep", "where", "known", "hindsight", "having", "sort", "first", "define", "measure"});
 inline constexpr auto kLinesLater = std::to_array<std::string_view>({
-    "expect", "define", "measure"});
+    "expect"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
 inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to", "for", "down", "only"});
@@ -40,6 +40,8 @@ inline constexpr auto kFunctions = std::to_array<std::string_view>({
     "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least", "greatest", "float", "int", "decimal", "text",
     "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains",
     "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
+// Those of many rows.
+inline constexpr auto kAggregates = std::to_array<std::string_view>({"count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
     "median", "quantile", "single", "std", "corr", "any", "every", "rank", "place", "decayed_mean"});
 

@@ -8,7 +8,8 @@ sancho::Core sancho::Read(ProgramText& program, const std::map<std::string, quix
       "Sancho error: the program is too large to plan: its tables pass on too many columns. Write `keep` with the "
       "columns that are needed instead of `keep all`, or use fewer lines and functions that build on one another";
   const UsesScope scope(program.uses());
-  return Check(Parse(program.sql(), program.uses()), params);
+  auto parsed = Parse(program.sql(), program.uses());
+  return Check(std::move(parsed), program.uses(), params);
 }
 
 std::string sancho::ProgramText::Describe(uint64_t at, const std::string& message) const {

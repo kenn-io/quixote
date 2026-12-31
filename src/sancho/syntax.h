@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,12 +19,12 @@ namespace quixote::sancho {
 // Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
 struct Place {
   std::size_t line = 1, column = 1, length = 0;
-  // A function of the program is written out where it is used. This says at which use, as its number among the Uses, or 0.
+  // Functions, definitions and measures are written out where they are used. This says at which use, as its number among the Uses, or 0.
   std::uint32_t use = 0;
 };
 
-// A use of a function. Number 0 is none. A place in the body may have its own use already, by a function that is written out there.
-// That is `inside`, so each function around it adds one use, however many there are inside.
+// A use of a function, or of a definition or a measure of a table. Number 0 is none. A place in the body may have its own use already,
+// by a function that is written out there. That is `inside`, so each function around it adds one use, however many there are inside.
 struct Use {
   std::shared_ptr<const std::string> function;
   Place place;
@@ -98,6 +99,7 @@ struct Node {
     Name,        // `text`
     Constant,    // `text` is a value for the whole program, also where a column has the same name.
     Parameter,   // `text`, only in the body of a function
+    Field,       // `text` is a column of the rows that a definition is about: those of the table that has it, or that the table here goes along.
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
     Arithmetic,  // `text` is the operator between parts[0] and parts[1].
@@ -160,6 +162,14 @@ struct ColumnRole {
   Place place;
 };
 
+// Such as `define paid = price * size`, or `measure volume = sum(size)`: a name that a table hands on and that is none of its columns.
+struct Definition {
+  std::string name;
+  Place place;
+  bool measure;  // Whether it is a value of many rows.
+  NodePtr body;
+};
+
 struct Input {
   std::string name;
   Place place;
@@ -167,6 +177,7 @@ struct Input {
   Places places = {};  // Of the columns.
   NodePtr known = {};  // When a row is known, such as `ts + 2 h`.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
+  std::vector<Definition> definitions = {};
 };
 
 struct Line {
@@ -201,6 +212,7 @@ struct Table {
   NodePtr where = {};  // At the end of the header.
   bool hindsight = false;
   std::vector<Line> lines = {};
+  std::vector<Definition> definitions = {};
 };
 
 // A name for a value in the whole program below it: a `let` in the first column, or a parameter, which has a type.
@@ -219,4 +231,35 @@ struct Program {
 
 // `uses` gets the uses of functions.
 Program Parse(std::string_view text, Uses& uses);
+
+// Writes a body out where it is used: a copy, in which `at` gives what stands for each Parameter or Field.
+class WrittenOut {
+ public:
+  using At = std::function<NodePtr(const Node&, WrittenOut&)>;
+  WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at);
+  // `also` is one more condition for each aggregate over the rows that the body is about, or null.
+  NodePtr Body(const Node& body, const Node* also = nullptr);
+  // A copy of what the caller has written. That keeps its place.
+  NodePtr Given(const Node& node);
+  // A place in the body, as one of this use.
+  Place Moved(Place place);
+
+ private:
+  NodePtr Copy(const Node& node, bool given);
+
+  Uses& uses_;
+  const std::uint32_t use_;
+  const std::size_t most_levels_;
+  const At at_;
+  const Node* also_ = nullptr;
+  std::size_t written_ = 0;
+  std::unordered_map<std::uint32_t, std::uint32_t> moved_;
+  std::unordered_map<const Node*, const Node*> copies_;
+};
+// How deep a tree can be on this thread.
+std::size_t MostLevels();
+// Sets the levels below a node whose parts are in place. Refuses it if there are more than so many.
+NodePtr WithDepth(Node node, std::size_t most_levels);
+// Whether something in it is about another table.
+bool LooksElsewhere(const Node& node);
 }  // namespace quixote::sancho

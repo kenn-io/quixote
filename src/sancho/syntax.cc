@@ -67,8 +67,91 @@ void NotYet(Place place, const std::string& what, const std::string& hint) {
   Refuse(place, what + " is not supported yet", hint, ErrorCode::NotImplemented);
 }
 
-namespace {
 constexpr std::size_t kMostLevels = 1000, kMostNested = 500;
+std::size_t MostLevels() { return detail::DepthLimit(kMostLevels); }
+
+namespace {
+[[noreturn]] void TooDeep(Place place, std::size_t most) {
+  Refuse(place, "an expression is more than " + std::to_string(most) + " levels deep", "give a part of it a name with `let`");
+}
+}  // namespace
+
+bool LooksElsewhere(const Node& node) {
+  detail::CheckStack();
+  return node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey || std::ranges::any_of(node.parts, [](const auto& part) { return LooksElsewhere(*part); });
+}
+
+NodePtr WithDepth(Node node, std::size_t most_levels) {
+  for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
+  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition})
+    if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
+  if (node.along)
+    for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
+  if (node.depth > most_levels) TooDeep(node.place, most_levels);
+  return std::make_unique<Node>(std::move(node));
+}
+
+WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at)
+    : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), at_(std::move(at)), moved_{{0, use_}} {
+  uses_.push_back(std::move(use));
+}
+NodePtr WrittenOut::Body(const Node& body, const Node* also) {
+  also_ = also;
+  return Copy(body, false);
+}
+NodePtr WrittenOut::Given(const Node& node) { return Copy(node, true); }
+
+NodePtr WrittenOut::Copy(const Node& node, bool given) {
+  constexpr std::size_t kMostWritten = 100'000;
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  if (++written_ > kMostWritten)
+    Refuse(uses_[use_].place, "`" + *uses_[use_].function + "` has more than " + std::to_string(kMostWritten) + " parts when it is written out",
+           "a function that uses another one twice is twice as long: give a part a name with `let` in a table");
+  if (!given && (node.kind == Node::Kind::Parameter || node.kind == Node::Kind::Field)) {
+    auto value = at_(node, *this);
+    copies_[&node] = value.get();
+    return value;
+  }
+  const auto copy = [&](const NodePtr& part) { return part ? Copy(*part, given) : nullptr; };
+  const auto place = [&](Place at) { return given ? at : Moved(at); };
+  Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
+            .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
+            .upper_word = node.upper_word, .condition = copy(node.condition), .alias = node.alias, .first = node.first, .sign = node.sign,
+            .bracketed = node.bracketed};
+  for (const auto& part : node.parts) made.parts.push_back(copy(part));
+  if (const auto& along = node.along) {
+    made.along = std::make_unique<Along>(Along{along->way, place(along->place), copy(along->size), along->rows, {}});
+    for (const auto& peer : along->peers) made.along->peers.push_back(copy(peer));
+  }
+  made.readings = node.readings;
+  for (auto& reading : made.readings)
+    for (auto& part : reading.parts) part = copies_.at(part);
+  if (also_ && !given && node.kind == Node::Kind::Call && words::Has(words::kAggregates, node.text) && !node.along && !LooksElsewhere(node)) {
+    auto more = Given(*also_);
+    if (made.condition) {
+      const auto at = more->place;
+      Node both{.kind = Node::Kind::And, .place = at};
+      both.parts.push_back(std::move(made.condition));
+      both.parts.push_back(std::move(more));
+      more = WithDepth(std::move(both), most_levels_);
+    }
+    made.condition = std::move(more);
+  }
+  auto out = WithDepth(std::move(made), most_levels_);
+  copies_[&node] = out.get();
+  return out;
+}
+
+// If a function that is written out in the body has brought this place, then so did this use.
+Place WrittenOut::Moved(Place place) {
+  const auto [known, added] = moved_.try_emplace(place.use, static_cast<std::uint32_t>(uses_.size()));
+  if (added) uses_.push_back({uses_[use_].function, uses_[use_].place, place.use});
+  place.use = known->second;
+  return place;
+}
+
+namespace {
 constexpr const char* kOtherTables = "a row looks into other tables by itself: `quotes[id]` by a key, or `last(quotes of sym through ts)` by a time";
 
 struct Token {
@@ -228,6 +311,7 @@ struct Declared {
   std::set<std::string, std::less<>> tables, constants;
   std::map<std::string, Function, std::less<>> functions;
   std::map<std::string, std::size_t, std::less<>> all_functions;  // Also those further down, with their lines.
+  std::set<std::string, std::less<>> measures;  // Of all tables.
   std::string defining;  // The function whose body is being read, or empty, and
   std::vector<std::string> parameters;  // its own.
   Uses& uses;
@@ -363,10 +447,6 @@ class Parser {
    private:
     Parser& parser_;
   };
-  [[noreturn]] static void TooDeep(Place place, std::size_t most) {
-    Refuse(place, "an expression is more than " + std::to_string(most) + " levels deep", "give a part of it a name with `let`");
-  }
-
   Node Make(Node::Kind kind, Place place, std::string_view text = {}) const { return Node{.kind = kind, .place = place, .text = std::string(text), .first = at_, .sign = at_}; }
   // The same with what stands on its left, up to the token of this place.
   Node Behind(NodePtr left, Node::Kind kind, std::string_view text = {}) const {
@@ -387,15 +467,7 @@ class Parser {
     return before.line < after.line ? " " : std::string(after.column - before.column - before.length, ' ');
   }
 
-  NodePtr Finish(Node node) const {
-    for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
-    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition})
-      if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
-    if (node.along)
-      for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
-    if (node.depth > most_levels_) TooDeep(node.place, most_levels_);
-    return std::make_unique<Node>(std::move(node));
-  }
+  NodePtr Finish(Node node) const { return WithDepth(std::move(node), most_levels_); }
 
   QUIXOTE_OWN_FRAME NodePtr Operator(NodePtr left, NodePtr (Parser::*right)(), Node::Kind kind = Node::Kind::Arithmetic) {
     auto node = Behind(std::move(left), kind, kind == Node::Kind::Arithmetic ? token().text : "");
@@ -640,7 +712,7 @@ class Parser {
     if (SeesName()) {
       if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
-      if (Sees("(", 1) && declared_.all_functions.contains(t.text)) return OwnCall();
+      if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !(Sees("where", 2) && declared_.measures.contains(t.text))) return OwnCall();
       if (Sees("(", 1)) return Call();
       if ((Sees("[", 1) || Sees("of", 1)) && std::ranges::find(declared_.parameters, t.text) != declared_.parameters.end())
         Refuse(t.place, "'" + word + "' is a parameter, and a function takes values and no tables", "look into the table where the function is used, as in `" + declared_.defining + "(last(quotes of sym through ts).price)`");
@@ -842,67 +914,6 @@ class Parser {
     return std::make_unique<Along>(Along{way, start, std::move(size), rows, {}});
   }
 
-  // Writes a function out where it is used: a copy of its body, with the arguments in the places of the parameters as if in brackets.
-  class WrittenOut {
-   public:
-    WrittenOut(const Parser& parser, const Function& function, const std::vector<NodePtr>& arguments, Use use)
-        : parser_(parser), function_(function), arguments_(arguments), uses_(parser.declared_.uses), use_(static_cast<std::uint32_t>(uses_.size())), moved_{{0, use_}} {
-      uses_.push_back(std::move(use));
-    }
-    NodePtr Body() { return Copy(*function_.body, false); }
-
-   private:
-    // `given` for what the caller has written. That keeps its place.
-    NodePtr Copy(const Node& node, bool given) {
-      detail::CheckStack();
-      detail::ChargePlanWork();
-      if (++written_ > kMostWritten)
-        Refuse(uses_[use_].place, "`" + *uses_[use_].function + "` has more than " + std::to_string(kMostWritten) + " parts when it is written out",
-               "a function that uses another one twice is twice as long: give a part a name with `let` in a table");
-      if (node.kind == Node::Kind::Parameter && !given) {
-        const auto place = std::ranges::find(function_.parameters, node.text) - function_.parameters.begin();
-        auto argument = Copy(*arguments_[static_cast<std::size_t>(place)], true);
-        argument->bracketed = true;
-        copies_[&node] = argument.get();
-        return argument;
-      }
-      const auto copy = [&](const NodePtr& part) { return part ? Copy(*part, given) : nullptr; };
-      const auto place = [&](Place at) { return given ? at : Moved(at); };
-      Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
-                .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
-                .upper_word = node.upper_word, .condition = copy(node.condition), .alias = node.alias, .first = node.first, .sign = node.sign,
-                .bracketed = node.bracketed};
-      for (const auto& part : node.parts) made.parts.push_back(copy(part));
-      if (const auto& along = node.along) {
-        made.along = std::make_unique<Along>(Along{along->way, place(along->place), copy(along->size), along->rows, {}});
-        for (const auto& peer : along->peers) made.along->peers.push_back(copy(peer));
-      }
-      made.readings = node.readings;
-      for (auto& reading : made.readings)
-        for (auto& part : reading.parts) part = copies_.at(part);
-      auto out = parser_.Finish(std::move(made));
-      copies_[&node] = out.get();
-      return out;
-    }
-    // A place in the body. If a function that is written out there has brought it, then so did this one.
-    Place Moved(Place place) {
-      const auto [known, added] = moved_.try_emplace(place.use, static_cast<std::uint32_t>(uses_.size()));
-      if (added) uses_.push_back({uses_[use_].function, uses_[use_].place, place.use});
-      place.use = known->second;
-      return place;
-    }
-
-    static constexpr std::size_t kMostWritten = 100'000;
-    const Parser& parser_;
-    const Function& function_;
-    const std::vector<NodePtr>& arguments_;
-    Uses& uses_;
-    const std::uint32_t use_;
-    std::size_t written_ = 0;
-    std::unordered_map<std::uint32_t, std::uint32_t> moved_;
-    std::unordered_map<const Node*, const Node*> copies_;
-  };
-
   // A use of a function of the program.
   QUIXOTE_OWN_FRAME NodePtr OwnCall() {
     const auto first = at_;
@@ -929,7 +940,13 @@ class Parser {
     if (arguments.size() != function.parameters.size())
       Refuse(at, shown + " takes " + Count(function.parameters.size()) + ", and this gives " + (arguments.empty() ? "none" : std::to_string(arguments.size())),
              "line " + std::to_string(function.place.line) + " defines " + Written(function));
-    auto node = WrittenOut(*this, function, arguments, {std::make_shared<const std::string>(name), at}).Body();
+    const auto argument = [&](const Node& parameter, WrittenOut& out) {
+      const auto place = std::ranges::find(function.parameters, parameter.text) - function.parameters.begin();
+      auto value = out.Given(*arguments[static_cast<std::size_t>(place)]);
+      value->bracketed = true;
+      return value;
+    };
+    auto node = WrittenOut(declared_.uses, {std::make_shared<const std::string>(name), at}, most_levels_, argument).Body(*function.body);
     node->first = node->sign = first;
     node->bracketed = true;
     return node;
@@ -1028,8 +1045,23 @@ struct RoleWord {
 };
 constexpr std::array<RoleWord, 3> kRoleWords{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
 
-void ParseInputLine(Parser& in, Input& input) {
+// Such as `define paid = price * size` or `measure volume = sum(size)`, at the end of an input or a table.
+void ParseDefinition(Parser& in, std::vector<Definition>& definitions, std::set<std::string, std::less<>>& measures) {
+  const bool measure = in.Sees("measure");
+  in.Skip();
+  auto [name, place] = in.Name(measure ? "a measure" : "a definition");
+  const std::string example = measure ? "write for example `measure volume = sum(size)`" : "write for example `define paid = price * size`";
+  if (in.Sees("(")) Refuse(in.place(), std::string("a ") + (measure ? "measure" : "definition") + " has no parameters", "a calculation with parameters is a `function` in the first column");
+  in.Need("=", example);
+  auto body = in.Expression();
+  if (measure) measures.insert(name);
+  definitions.push_back({std::move(name), place, measure, std::move(body)});
+}
+
+void ParseInputLine(Parser& in, Input& input, Declared& declared) {
   const auto start = in.place();
+  if (!in.Sees(":", 1) && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, input.definitions, declared.measures);
+  if (!input.definitions.empty()) Refuse(start, "this line comes too late", "an input has its columns first, and then `define` and `measure`");
   const auto sees = [&](const RoleWord& r) { return in.Sees(r.word); };
   const auto role = std::ranges::find_if(kRoleWords, sees);
   // A word of the language is a name here if a colon follows.
@@ -1055,7 +1087,7 @@ void ParseInputLine(Parser& in, Input& input) {
     if (input.known) Refuse(start, "an input says once when its rows are known");
     input.known = in.Expression();
     return;
-  } else if (!in.Sees(":", 1) && (in.Sees("order") || in.Sees("define") || in.Sees("measure"))) {
+  } else if (!in.Sees(":", 1) && in.Sees("order")) {
     NotYet(start, "`" + std::string(in.token().text) + "` in an input");
   }
   auto [name, place] = in.Name("a column");
@@ -1066,14 +1098,16 @@ void ParseInputLine(Parser& in, Input& input) {
   if (in.Sees("down")) NotYet(in.place(), "`down`");
 }
 
-void ParseTableLine(Parser& in, Table& table) {
+void ParseTableLine(Parser& in, Table& table, Declared& declared) {
   const auto start = in.place();
   Line line{.kind = Line::Kind::Equation, .place = start};
   if (!in.Sees("=", 1) && !in.Sees(":", 1) && in.Take("hindsight")) {
     line.hindsight = true;
-    if (in.Sees("let") && !in.Sees("=", 1)) Refuse(start, "a `let` is not in the result, so it needs no mark", "mark the columns that use it");
+    if ((in.Sees("let") || in.Sees("define") || in.Sees("measure")) && !in.Sees("=", 1)) Refuse(start, "a `" + std::string(in.token().text) + "` is not in the result, so it needs no mark", "mark the columns that use it");
   }
   const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
+  if (plain && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, table.definitions, declared.measures);
+  if (!table.definitions.empty()) Refuse(start, "this line comes too late", "`define` and `measure` stand at the end of a table");
   if (plain && in.Sees("known")) NotYet(start, "`known` in a table");
   if (in.Take("where")) {
     line.kind = Line::Kind::Where;
@@ -1248,8 +1282,8 @@ Program Parse(std::string_view text, Uses& uses) {
   Program program;
   uses.assign(1, {});
   Declared declared{.uses = uses};
-  auto& [tables, constants, functions, all_functions, defining, parameters, all_uses] = declared;
-  const auto most_levels = detail::DepthLimit(kMostLevels);
+  auto& [tables, constants, functions, all_functions, measures, defining, parameters, all_uses] = declared;
+  const auto most_levels = MostLevels();
   enum class In : uint8_t { Nothing, Input, Table } inside = In::Nothing;
   auto lines = SplitLines(text);
   for (const auto& [belongs, tokens] : lines)
@@ -1261,8 +1295,8 @@ Program Parse(std::string_view text, Uses& uses) {
     const auto start = in.place();
     if (belongs) {
       if (inside == In::Nothing) Refuse(start, "this line belongs to no table", "the first line of a declaration is not indented");
-      if (inside == In::Input) ParseInputLine(in, program.inputs.back());
-      else ParseTableLine(in, program.tables.back());
+      if (inside == In::Input) ParseInputLine(in, program.inputs.back(), declared);
+      else ParseTableLine(in, program.tables.back(), declared);
     } else {
       if (words::Has(words::kDeclarationsLater, in.token().text)) NotYet(start, "`" + std::string(in.token().text) + "` at the beginning of a line");
       const bool hindsight = in.Take("hindsight");
