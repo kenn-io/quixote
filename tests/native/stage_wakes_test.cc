@@ -483,6 +483,55 @@ void NobodyWakesForASingleRow() {
     }
 }
 
+// A context that hands over a write to disk says that it is ready, but it comes back only when the write has ended. If it has spared
+// the others a wake for the rows that it carried to the sort, they must hear of that before.
+void AWriteTellsTheOthers() {
+  const SpillDirectory directory;
+  constexpr uint64_t kLimit = 1 << 20;
+  constexpr size_t kRows = 500;
+  Fixture f(kContexts, directory.path, kLimit);
+  const auto channel = std::make_shared<OutputState>();
+  channel->internal_sink = true;
+  channel->max_buffered = 4;
+  const auto sums = BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))});
+  const auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), std::make_shared<BoundPlan>(BindSort(sums, {{"a", true}})), output, false, kContexts,
+                             kLimit, {}, {.spill = true}).invoke;
+  bool alone = false;
+  size_t asleep = 0, came = 0, writes = 0, silent = 0;
+  const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+    if (alone) {
+      if (index) { ++asleep; return InvokeResult::Waiting; }
+      if (asleep + 1 < kContexts) return InvokeResult::Ready;  // Not before all others sleep.
+      alone = false;
+    } else if (index) {
+      ++came;
+    }
+    return invoke(state, index);
+  }, {}, [output] { output->Fail(); }, kContexts);
+  BudgetResource memory(query->budget());
+  f.order->HoldIo();
+  f.order->RunAll();  // Nobody finds anything.
+  for (int64_t batch = 0; batch < 100; ++batch) {
+    std::vector<Cells> columns(2);
+    for (size_t i = 0; i < kRows; ++i) columns[0].push_back(int64_t(i * 7919 % 1000)), columns[1].push_back(batch);
+    {
+      std::lock_guard lock(channel->mutex);
+      channel->PushBatch(OwnSharedBuffers(query->budget(), &memory, FixtureBatch(kPairs, columns), true));
+      channel->Notify();
+    }
+    came = asleep = 0;
+    alone = true;
+    query->Wake();
+    f.order->RunAll();
+    if (f.order->LetIoGo()) ++writes, silent += !came;
+    while (f.order->RunAll(), f.order->LetIoGo()) {}
+  }
+  query->Cancel();
+  f.order->RunAll();
+  if (!writes || silent) throw std::runtime_error("the others did not hear of " + std::to_string(silent) + " of " + std::to_string(writes) + " writes");
+}
+
 // Between its steps a thread keeps the memory that it works with. A long text of another one may need that. The query must
 // not fail because the steps come in an unlucky order: whoever has too little waits until the others give theirs back.
 // Only that wakes it here. The test wakes nobody while a context waits, so the query stands still if the engine does not.
@@ -583,7 +632,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
-      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
+      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"AWriteTellsTheOthers", AWriteTellsTheOthers}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }
