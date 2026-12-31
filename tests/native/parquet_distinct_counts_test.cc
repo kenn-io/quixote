@@ -6,6 +6,7 @@
 #include "filter_pushdown.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
+#include "radix_group.h"
 
 using namespace quixote;
 using namespace quixote::test;
@@ -103,7 +104,12 @@ void LargeNumbersAddUp(const Folder& folder) {
   const std::string rows = "SELECT r // 8 AS k, r % 4 AS x, CASE WHEN r // 8 % 11 <> 5 THEN (CASE WHEN r % 4 < 2 THEN 1 ELSE -1 END) * (9223372036854775807 - r * r % 5) END AS v, "
                            "(18446744073709551615 - r * r % 1000)::UBIGINT AS u, 4503599627370496 + r * r % 3 AS near, CASE WHEN r // 8 % 3 = 0 THEN r END AS some, "
                            "((r * 7919 % 100003) || '.125')::DECIMAL(18, 3) AS d FROM (SELECT range AS r FROM range(2400)) AS q";
-  for (const size_t threads : {1, 4}) {
+  struct Partitions {  // From how many groups on the rows are divided first, which has loops of its own.
+    explicit Partitions(size_t groups) { detail::PartitionedGroupingActivationGroups() = groups; }
+    ~Partitions() { detail::PartitionedGroupingActivationGroups() = 0; }
+  };
+  for (const auto [threads, groups] : {std::pair<size_t, size_t>{1, 0}, {4, 0}, {4, 1}}) {
+    const Partitions partitions(groups);
     Tables tables(folder, true, "large", rows, threads);
     const auto two_steps = [&](const std::string& values, const std::string& rest = "GROUP BY k") {
       return tables.TwoSteps("SELECT k, count(DISTINCT x) AS xs, " + values + " FROM {} " + rest + " ORDER BY k");
