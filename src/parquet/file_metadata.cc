@@ -692,6 +692,21 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
   return std::pair{low, high};
 }
 
+std::optional<std::pair<Int128, Int128>> ExtremeFloats(const ColumnRange& stats, ValueEncoding encoding, Type type, const FloatEntries* entries) {
+  if (!stats.extremes || !(stats.nan_count == 0 || (entries && !entries->nan))) return {};
+  const auto bits = [&]<class Float, class Bits>(Float, Bits) -> std::optional<std::pair<Int128, Int128>> {
+    // A column of the file can have another type than that of the table.
+    if (encoding.stored || encoding.integers || encoding.bytes != sizeof(Float) || stats.lower->size() != sizeof(Float) || stats.upper->size() != sizeof(Float)) return {};
+    const auto low = std::bit_cast<Float>(static_cast<Bits>(DecodeBound(*stats.lower, false)));
+    const auto high = std::bit_cast<Float>(static_cast<Bits>(DecodeBound(*stats.upper, false)));
+    if (!(low <= high)) return {};  // Also if one of them is NaN.
+    if ((!low || !high) && (!entries || entries->zero == entries->minus_zero)) return {};
+    const auto zero = entries && entries->minus_zero ? -Float{} : Float{};
+    return std::pair{Int128{std::bit_cast<Bits>(low ? low : zero)}, Int128{std::bit_cast<Bits>(high ? high : zero)}};
+  };
+  return type == Type::Float32 ? bits(float{}, int32_t{}) : bits(double{}, int64_t{});
+}
+
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange& stats, Type type) {
   if (!stats.extremes || *stats.lower > *stats.upper) return {};
   // The reader reports text that is not UTF-8.
@@ -1465,6 +1480,7 @@ struct Chunk {
   std::optional<int64_t> string_bytes;
   std::optional<ChunkStatistics> statistics;
   int64_t data_pages = 0;  // Zero if the writer does not say.
+  int64_t coded_pages = 0;  // Those of them with the numbers of dictionary entries.
 };
 // What the first pass needs from every chunk, selected or not.
 struct ChunkCheck {
@@ -1605,15 +1621,17 @@ class GroupDecoder {
   static void ReadPageCounts(In& in, Chunk& chunk) {
     const auto elements = in.Sequence();
     for (uint32_t i = 0; i < elements.count; ++i) {
-      int32_t page_type = -1, count = 0;
+      int32_t page_type = -1, encoding = -1, count = 0;
       int16_t id = 0;
       for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
         if (type == In::I32 && id == 1) page_type = in.Int32();
+        else if (type == In::I32 && id == 2) encoding = in.Int32();
         else if (type == In::I32 && id == 3) count = in.Int32();
         else in.SkipField(type);
       }
-      if (count > 0 && (page_type == format::PageType::DATA_PAGE || page_type == format::PageType::DATA_PAGE_V2))
-        chunk.data_pages += count;
+      if (count <= 0 || (page_type != format::PageType::DATA_PAGE && page_type != format::PageType::DATA_PAGE_V2)) continue;
+      chunk.data_pages += count;
+      if (encoding == format::Encoding::RLE_DICTIONARY || encoding == format::Encoding::PLAIN_DICTIONARY) chunk.coded_pages += count;
     }
   }
 
@@ -2193,7 +2211,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
-      source.leaves.push_back({plan->slots[leaf], type_order});
+      source.leaves.push_back({plan->slots[leaf], type_order, encodings[l].fixed_length()});
     }
   }
   if (!left_out.empty()) {
@@ -2223,6 +2241,7 @@ ColumnRange MakeRange(const Chunk& chunk) {
   // Nobody has checked these numbers yet.
   if (const auto from = chunk.dictionary_page_offset.value_or(-1); from >= 0 && chunk.data_page_offset > from)
     range.dictionary_bytes = std::max<int64_t>(std::min(chunk.data_page_offset - from, chunk.compressed_bytes), 0);
+  range.all_coded = range.dictionary_bytes && chunk.dictionary_page_offset == offset && chunk.data_pages && chunk.coded_pages == chunk.data_pages;
   return range;
 }
 
@@ -2248,6 +2267,7 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool no_sign, b
   // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
   const bool legacy = !no_sign &&
       (chunk.type == format::Type::BOOLEAN || chunk.type == format::Type::INT32 || chunk.type == format::Type::INT64);
+  const bool floating = chunk.type == format::Type::FLOAT || chunk.type == format::Type::DOUBLE;
   if (type.is_floating() && stats.nan_count &&
       *stats.nan_count >= 0 && *stats.nan_count <= rows - std::max<int64_t>(range.null_count, 0))
     range.nan_count = *stats.nan_count;
@@ -2258,7 +2278,7 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool no_sign, b
         stats.min_exact.value_or(false) && stats.max_exact.value_or(false);
     // Without a mark, a bound can lie outside the data. The old fields name the extremes of signed numbers.
     const auto extreme = [&](const auto& exact, const auto& old, const auto& bound) {
-      return bound && (exact ? *exact : legacy && old == bound);
+      return bound && (exact ? *exact : (legacy || floating) && old == bound);
     };
     range.extremes = extreme(stats.min_exact, stats.min, stats.min_value) && extreme(stats.max_exact, stats.max, stats.max_value);
   } else if (legacy) {
@@ -2682,19 +2702,20 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
     extent.plain += plain;
     // The encoded size says little about the decoded one: a dictionary has each value once.
     const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
-    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
+    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY || leaf.fixed_length : type.has_byte_offsets();
     double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
     double most = 0, text_bytes = plain;
     if (!text) {
       decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
-    } else if (const auto each = (*sources_)[c].encoding.fixed_length()) {
-      text_bytes = values * each;
+    } else if (leaf.fixed_length) {
+      text_bytes = values * leaf.fixed_length;
     } else if (chunk.string_bytes) {
       text_bytes = static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
     } else if (!chunk.literal_strings) {
       // A guess, and what is certain: a text is at most as long as all that is encoded.
       decoded += std::max(0.0, values * 32 - plain);
       most = values * plain;
+      extent.text_certain = false;
     }
     if (text) decoded += text_bytes, extent.text += text_bytes;
     extent.decoded += decoded;

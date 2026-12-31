@@ -182,10 +182,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
       }
     } else {
       const bool extreme = agg->op == Op::Min || agg->op == Op::Max;
-      if (in_type.has_byte_offsets() && extreme)
+      if (in_type.has_byte_offsets() && extreme) {
         layout.extreme_texts.push_back({texts, K + layout.aggs.size(), agg->op == Op::Max});
-      else
+      } else if (!(extreme && !StagesRowState(*agg))) {
         layout.mergeable = false;
+      }
       if (agg->op == Op::KeepNumber) {
         const bool decimal = agg->type.id() == TypeId::Decimal128;
         layout.aggs.push_back({AggKind::KeptNumber, uint8_t(sizeof(UInt128) + (decimal ? sizeof(Int128) : 8)), decimal});
@@ -208,10 +209,24 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
     for (auto& key : layout.keys) if ((key.bytes == 4) == narrow) key.offset = std::exchange(off, off + key.bytes);
   layout.key_words = (off - keys_begin) / 8;
   layout.key_half = (off - keys_begin) % 8 != 0;
-  const size_t keys_end = off;
   for (const bool narrow : {true, false})
     for (auto& agg : layout.aggs) if ((agg.bytes == 4) == narrow) agg.offset = std::exchange(off, off + agg.bytes);
-  layout.has_sums = off > keys_end;
+  layout.has_sums = false;
+  for (size_t a = 0; a < A; ++a) {
+    const auto& slot = layout.aggs[a];
+    const auto& agg = *plan.values[a];
+    if (slot.kind == AggKind::SumInt || slot.kind == AggKind::AvgInt ||
+        slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64 ||
+        slot.kind == AggKind::SumDecimal128 || slot.kind == AggKind::AvgDecimal128) {
+      layout.has_sums = true;
+    } else if ((agg.op == Op::Min || agg.op == Op::Max) &&
+               (slot.kind == AggKind::ExtendedScalar64 || slot.kind == AggKind::ExtendedDecimal128)) {
+      const Type in_type = agg.left->type;
+      layout.extreme_numbers.push_back({slot.offset, K + a, slot.bytes, agg.op == Op::Max,
+                                        slot.kind == AggKind::ExtendedDecimal128, in_type.is_floating(),
+                                        in_type == Type::Float32});
+    }
+  }
   layout.row_stride = off;
   for (const auto& key : layout.keys) if (key.kind == KeyKind::Text) layout.text_offsets.push_back(key.offset);
   for (const auto& agg : layout.aggs)
@@ -657,8 +672,9 @@ size_t RadixGroupState::LongestQueue() const {
   return rows;
 }
 
-void RadixGroupState::Defer() {
+void RadixGroupState::Defer(std::optional<uint64_t> input_rows) {
   if (!layout_.text_offsets.empty()) return;
+  expected_rows_ = input_rows;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
   const size_t block_bytes = std::min<size_t>(kBlockBytes + chunk_bytes - 1,
                                               FreeBytes() / 8 / (workers_.size() * num_partitions_));
@@ -675,7 +691,9 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
   auto& st = w.staging[p];
   auto& block = w.blocks[p];
   if (!block.count) block.rows.reserve(block_bytes_);
-  block.rows.insert(block.rows.end(), st.rows.begin(), st.rows.begin() + st.count * layout_.row_stride);
+  const size_t before = block.rows.size(), bytes = st.count * layout_.row_stride;
+  block.rows.resize_uninitialized(before + bytes);
+  std::memcpy(block.rows.data() + before, st.rows.data(), bytes);
   block.count += st.count;
   st.count = 0;
   if (block.rows.size() < block_bytes_) return;
@@ -751,7 +769,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
     QueueBlock(w.blocks[p], p);
   }
   StagedChunk full(table_resource_);
-  full.rows.swap(st.rows);
+  std::swap(full.rows, st.rows);
   full.text.swap(st.text);
   full.count = st.count;
   st.count = 0;
@@ -847,6 +865,25 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
     if (*first < *second) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
+  for (const auto& extreme : layout_.extreme_numbers) {
+    if (!GetValidBit(row, extreme.bit)) [[unlikely]] continue;
+    if (extreme.wide128) {
+      Int128 staged, next;
+      std::memcpy(&staged, row + extreme.offset, sizeof(staged));
+      std::memcpy(&next, src + extreme.offset, sizeof(next));
+      if (extreme.largest ? (next > staged) : (next < staged))
+        std::memcpy(row + extreme.offset, &next, sizeof(next));
+    } else {
+      const int64_t staged = FetchLane(row + extreme.offset, extreme.bytes);
+      const int64_t next = FetchLane(src + extreme.offset, extreme.bytes);
+      const bool better = extreme.floating
+          ? (FloatCompare(extreme.float32 ? static_cast<double>(Float32Value(next)) : std::bit_cast<double>(next),
+                          extreme.float32 ? static_cast<double>(Float32Value(staged)) : std::bit_cast<double>(staged)) ==
+             (extreme.largest ? 1 : -1))
+          : (extreme.largest ? (next > staged) : (next < staged));
+      if (better) StoreLane(row + extreme.offset, next, extreme.bytes);
+    }
+  }
   row[kRepeatOffset] = static_cast<std::byte>(repeats);
   return true;
 }
@@ -1119,6 +1156,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
                                                         uint64_t count, Selection selection,
                                                         size_t drain_rows) {
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
+  if (deferring_.load(std::memory_order_relaxed)) input_rows_.fetch_add(count, std::memory_order_relaxed);
   if (!total_rows) return {};
 
   auto& w = workers_[worker];
@@ -1533,7 +1571,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
       else if (entry) *entry = tag(r) | st.count;
     }
-    if (look && !layout_.extreme_texts.empty()) {
+    if (look && (!layout_.extreme_texts.empty() || !layout_.extreme_numbers.empty())) {
       w.look_backoff = joined >= n / 4 ? 0 : std::clamp<uint32_t>(2 * w.look_backoff, 1, 64);
       w.tiles_without_look = w.look_backoff;
     }
@@ -1592,7 +1630,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
     auto& st = w.staging[p];
     if (st.count) {
       StagedChunk rem(table_resource_);
-      rem.rows.swap(st.rows);
+      std::swap(rem.rows, st.rows);
       rem.text.swap(st.text);
       rem.count = st.count;
       st.count = 0;
@@ -1603,7 +1641,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       part.queue.push_back(std::move(rem));
       part.queued_rows.fetch_add(rem.count, std::memory_order_relaxed);
     } else {
-      std::pmr::vector<std::byte>(table_resource_).swap(st.rows);
+      st.rows.Release();
       std::pmr::string(table_resource_).swap(st.text);
     }
   }
@@ -2134,9 +2172,16 @@ void RadixGroupState::SampleGroups(size_t rows) {
   sampled_rows_ += rows;
   if (sampled_rows_ < kSampleRows) return;
   const size_t groups = targets_[kSampledPartition].state->size();
-  if (!MostlyNew(groups - sampled_groups_, sampled_rows_)) deferring_.store(false, std::memory_order_relaxed);
-  sampled_rows_ = 0;
-  sampled_groups_ = groups;
+  groups_per_row_.store(double(groups) / double(sampled_rows_), std::memory_order_relaxed);
+  const auto rows_so_far = input_rows_.load(std::memory_order_relaxed);
+  const bool decided = expected_rows_ && rows_so_far > *expected_rows_ / 4 && rows_so_far <= *expected_rows_;
+  if (groups < sampled_rows_ / 2 && !decided) deferring_.store(false, std::memory_order_relaxed);
+}
+
+// An eighth more than the sample has, because the partitions differ. A table that is too small still grows.
+size_t RadixGroupState::NewGroups(size_t rows) const {
+  const double share = groups_per_row_.load(std::memory_order_relaxed) * 9 / 8;
+  return share < 1 ? static_cast<size_t>(double(rows) * share) : rows;
 }
 
 bool RadixGroupState::DrainPartitionTry(WorkerState& w, size_t p) {
@@ -2245,13 +2290,15 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     }
     EnsurePartitionInitialized(p);
     const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
-    // Almost every row that still waits starts a group, so the arrays and the lookup need not grow step by step.
+    // All rows of the partition are here, so the arrays and the lookup need not grow step by step.
     if (deferring_.load(std::memory_order_relaxed)) {
-      const size_t groups = targets_[p].state->size() + queued;
-      targets_[p].state->Reserve(groups);
-      if (part.swiss) {
-        part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
-        part.swiss->reserve(groups);
+      if (!std::exchange(part.sized, true)) {
+        const size_t groups = targets_[p].state->size() + NewGroups(queued);
+        targets_[p].state->Reserve(groups);
+        if (part.swiss) {
+          part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
+          part.swiss->reserve(groups);
+        }
       }
     } else {
       [[maybe_unused]] const auto room = MakeRoom(p, added, 0);

@@ -84,8 +84,9 @@ bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
   return !plan.upstream && plan.values.front()->op == Op::Column && rows.input->scan->HasFewValues(plan.values.front()->column);
 }
 
-// The columns of the input that the keys need, and those that the filters need.
-std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters = true) {
+}  // namespace
+
+std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters) {
   JoinChild part{std::make_shared<Input>(input), std::make_shared<const BoundPlan>(keys)};
   std::vector<SharedProducer> none;
   PruneColumns(part, none);
@@ -99,6 +100,7 @@ std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool fil
   return wanted;
 }
 
+namespace {
 // The same plan with a stage below it that hands on the rows of the input. A scan of chosen rows takes no filters.
 std::shared_ptr<const BoundPlan> AfterReading(const BoundPlan& plan, const Schema& schema) {
   CheckStack();
@@ -233,44 +235,56 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
 }
 
 namespace {
-// Whether a key is a stored text, a field of a struct or a part of one of these. Any other expression can make long texts, also of
+// Whether an expression is a stored text, a field of a struct or a part of one of these. Any other expression can make long texts, also of
 // numbers, and in places where the look has not been.
-bool IsStored(const BoundExpr& key) {
-  const auto* text = &key;
+bool IsStored(const BoundExpr& expr) {
+  const auto* text = &expr;
   while (TakesPart(text->op) || text->op == Op::StructField) text = text->left.get();
   return text->op == Op::Column;
 }
 
-// How many bytes the texts of the keys take at most in all rows that the statistics leave. That is `certain` if the metadata say it. Nothing
-// if nobody can know.
-struct KeyTexts { double bytes = 0; bool certain = true; };
-std::optional<KeyTexts> KeyTextBytes(const GroupLook& look) {
-  const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
-  const auto* bottom = &plan;
-  while (bottom->upstream) bottom = bottom->upstream.get();
-  KeyTexts out;
-  // Each key by itself: several can be pieces of the same text, and each of them can be nearly all of it.
-  for (const auto& key : look.keys) {
-    const auto alone = BindSelect(plan, {key});
-    if (!alone.values.front()->type.has_byte_offsets()) continue;
-    if (alone.upstream || !IsStored(*alone.values.front())) return {};
-    const auto wanted = ColumnsFor(input, alone, false);
+// How many bytes texts take at most in all rows of the input that the statistics leave. That is `certain` if the metadata say it.
+constexpr double kTextRoom = 1.25;  // The memory for texts grows in steps.
+class TextSizes {
+ public:
+  // The conditions on the rows of the input are those of the lowest stage of `plan`.
+  TextSizes(const Input& input, const BoundPlan& plan) : input_(input), bottom_(&plan) {
+    while (bottom_->upstream) bottom_ = bottom_->upstream.get();
+  }
+  // Adds the only value of this plan, if that is a text. Returns false if nobody can know. Each one counts by itself: several can be
+  // pieces of the same text, and each of them can be nearly all of it.
+  bool Add(const BoundPlan& alone) {
+    if (!alone.values.front()->type.has_byte_offsets()) return true;
+    // Rows that two parts of the query share come from another part, and there is nothing yet that could tell.
+    if (alone.upstream || !IsStored(*alone.values.front()) || (!input_.scan && !input_.table)) return false;
+    const auto wanted = ColumnsFor(input_, alone, false);
     for (size_t c = 0; c < wanted.size(); ++c) {
-      const auto type = input.schema.fields[c].type;
+      const auto type = input_.schema.fields[c].type;
       if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
-      if (input.scan) {
-        const auto all = input.scan->TextBytes(c, bottom->predicates);
-        out.certain &= all.has_value();
-        out.bytes += all.value_or(0);
+      if (input_.scan) {
+        const auto all = input_.scan->TextBytes(c, bottom_->predicates);
+        certain &= all.certain;
+        bytes += all.bytes;
         continue;
       }
-      for (const auto& batch : input.table->batches()) {
+      for (const auto& batch : input_.table->batches()) {
         const auto& column = Columns(batch)[c];
-        if (column.children) out.certain = false;  // A dictionary, or a struct with texts.
-        else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
+        if (column.children) certain = false;  // A dictionary, or a struct with texts.
+        else if (batch.num_rows()) bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
       }
     }
+    return true;
   }
+  double bytes = 0;
+  bool certain = true;
+
+ private:
+  const Input& input_;
+  const BoundPlan* bottom_;
+};
+std::optional<TextSizes> KeyTextBytes(const GroupLook& look) {
+  TextSizes out(*look.rows->input, *look.rows->plan);
+  for (const auto& key : look.keys) if (!out.Add(BindSelect(*look.rows->plan, {key}))) return {};
   return out;
 }
 
@@ -409,13 +423,13 @@ class Looks {
     // A guess is often too low if rows with one key lie together. So statistics that say otherwise weigh something too.
     if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8.0 : 1.0) / (at.many ? 4.0 : 1.0)) return false;
     if (!spill_) {
-      if (alone || !at.costs.row_bytes) return false;
+      if (alone || !at.costs.row_bytes || !at.texts) return false;
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
       const auto rows = static_cast<double>(at.look->all_rows), seen = rows * guess.key_bytes;
       const auto texts = KeyTextBytes(*at.look);
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
-      const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
+      const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }
@@ -443,6 +457,21 @@ class Looks {
   bool cancelled_ = false;
 };
 }  // namespace
+
+std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input) {
+  double all = 0;
+  bool counted = false;
+  for (const auto& value : grouping.values) {
+    const bool pair = value->op == Op::CountDistinct;
+    if ((!pair && value->op != Op::Min && value->op != Op::Max) || (pair && std::exchange(counted, true))) continue;
+    BoundPlan alone{{{{"text", value->left->type, true, {}}}, {}}, {value->left}};
+    alone.upstream = grouping.upstream;
+    TextSizes sizes(input, grouping);
+    if (!sizes.Add(alone) || !sizes.certain) return {};
+    all += (pair ? kTextRoom : 2) * sizes.bytes;  // By measurement. Both steps have the texts of a min().
+  }
+  return all;
+}
 
 PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
                            std::function<PreparedPipeline(const StageChoices&)> prepare) {

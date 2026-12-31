@@ -72,10 +72,10 @@ def test_inputs_can_be_files(session, tmp_path):
 @pytest.mark.parametrize("statistics", [True, False])
 def test_the_metadata_of_a_file_can_tell_that_nothing_is_missing(session, tmp_path, statistics):
     import pyarrow.parquet as pq
-    program = "input t\n  sym : text\n  price : float\n\ntable result: one group of t where sym == \"b\"\n  most = max(price)\n"
+    program = "input t\n  sym : text\n  price : float\n\ntable result: one group of t where sym == \"b\"\n  total = sum(price)\n"
     pq.write_table(pa.table({"sym": ["a", "b", "c"], "price": [1.0, 2.0, 3.0]}), tmp_path / "whole.parquet", row_group_size=1, write_statistics=statistics)
     result = session.sancho(program, tables={"t": session.scan_parquet(tmp_path / "whole.parquet")}).collect(profile=True)
-    assert pa.table(result).to_pydict() == {"most": [2.0]}
+    assert pa.table(result).to_pydict() == {"total": [2.0]}
     # Then there is nothing to check, and the condition alone decides what is read.
     scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
     assert scan["row_groups_pruned"] == (2 if statistics else 0)

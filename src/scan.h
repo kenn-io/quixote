@@ -315,9 +315,10 @@ class ScanPlan {
   virtual CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // The first position from this one on whose row is not hidden. It can be behind the last one.
   virtual uint64_t NextVisible(uint64_t position) const { return position; }
-  // How many bytes the texts of a column, or in a nested one, take in the rows that the metadata do not rule out for these conditions. If a file does
-  // not say so, it is what the column takes there without compression. That is less only if texts repeat. Nothing without metadata.
-  virtual std::optional<double> TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
+  // How many bytes the texts of a column, or in a nested one, take at most in the rows that the metadata do not rule out for these conditions.
+  // It can be more, and is not `certain`, if a file has a text that repeats only once and does not say so, or does not have the column.
+  struct TextSize { double bytes = 0; bool certain = false; };
+  virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.

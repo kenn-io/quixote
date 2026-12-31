@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "column_range.h"
 #include "composed_reductions.h"
 #include "expression.h"
 #include "plan_work.h"
@@ -1812,7 +1813,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->value = node.value;
     result->type = Type::Boolean;
     result->nullable = nullable;
-    return {result, inside};
+    return {OnColumn(std::move(result)), inside};
   }
   if (node.op == Op::InExprs) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.fields.empty()) {
@@ -2308,7 +2309,8 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     // Whole numbers have no digits behind the point.
     if (type.integer_bits() && (node.op == Op::Floor || node.op == Op::Ceil || (TakesDigits(node.op) && node.value >= 0)))
       return {left.expr, {name + "(" + arguments + ")", type, left.field.nullable}};
-    return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
+    Field field{name + "(" + arguments + ")", result->type, result->nullable};
+    return {node.op == Op::IsIn ? OnColumn(std::move(result)) : std::move(result), std::move(field)};
   }();
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
@@ -2506,6 +2508,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
                          node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
     binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
     result->can_overflow = CanOverflow(*result);
+    if (!arithmetic) binding.expr = OnColumn(std::move(result));
     return binding;
   }();
 }

@@ -2018,9 +2018,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const auto groups = static_cast<double>(input_rows_) * static_cast<double>(g.size()) / static_cast<double>(std::max<uint64_t>(seen, g.size()));
           if (cfg && input_rows_known_ && RadixGroupState::TablesNeedLess(*plan_, g, groups_.size(), *cfg, static_cast<uint64_t>(groups),
                                                                          GroupRowBytes(), headroom)) cfg.reset();
-          // Rows that start a group wait for the end if the query keeps few of them. With a spill directory that is so
-          // only if there is memory for all of them. Else they wait in the form in which they go to disk.
-          const bool rows_wait = mostly_new && GroupLimit() && cfg && (!spillable || RowsCanWait(cfg->first));
+          // Rows wait for the end if the query keeps few groups and there is memory for all rows. If almost every row
+          // starts a group, they take less than their groups, so without a spill directory they wait in any case. With
+          // one they wait in the form in which they go to disk.
+          const bool all_fit = GroupLimit() && cfg && RowsCanWait(cfg->first);
+          const bool rows_wait = all_fit || (mostly_new && !spillable && GroupLimit() && cfg);
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
@@ -2048,7 +2050,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
-            if (rows_wait) radix_->Defer();
+            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt);
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,6 +42,9 @@ class PageHeap {
   static constexpr std::size_t kShared = 1 << 20;
   // The heap gives everything back once this many ticks in a row saw no request since the tick before.
   static constexpr unsigned kQuietTicks = 4;
+  // While there are requests, it gives back what was left over all the time during this many ticks. That is longer, because a large
+  // query that comes every few seconds would otherwise get all of its pages from the system again, and need a fifth more CPU time.
+  static constexpr unsigned kSpareTicks = 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -108,6 +112,7 @@ class PageHeap {
   struct Extents {
     std::map<uintptr_t, std::size_t> by_address;
     std::set<std::pair<std::size_t, uintptr_t>> by_size;
+    uint64_t total = 0, least = 0;  // The bytes in all of them now, and the least since the last tick.
     void Add(uintptr_t at, std::size_t bytes);
     uintptr_t Take(std::size_t bytes) noexcept;  // The best fit, or zero.
     std::pair<uintptr_t, std::size_t> TakeUpTo(std::size_t most) noexcept;
@@ -125,6 +130,8 @@ class PageHeap {
     uintptr_t next = 0, end = 0;  // Space that was never used.
     Extents kept, empty;          // With and without pages.
     std::atomic<uint64_t> uses{0};
+    // What was left over all the time between two ticks, for the last few. Only Tick uses it.
+    std::array<uint64_t, kSpareTicks> spare{};
     // The largest kept extent, so that a search in other parts passes this one by.
     alignas(64) std::atomic<std::size_t> largest{0};
   };
@@ -149,6 +156,8 @@ class PageHeap {
   std::size_t Home() const noexcept;
   Shard& ShardOf(uintptr_t at) noexcept { return shards_[(at - begin_) / shard_bytes_]; }
   uint64_t Uses() const noexcept;
+  // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns whether there was one.
+  bool ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
   // Stops early if the heap is used again after `uses`.
   void Shrink(uint64_t most, uint64_t uses = kAnyUse) noexcept;
   void Watch() noexcept;
@@ -166,8 +175,8 @@ class PageHeap {
   alignas(64) std::atomic<uint64_t> leaving_{0};
   std::atomic<uint64_t> returned_{0};
   alignas(64) std::atomic<bool> closed_{false};
-  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these two.
-  unsigned quiet_ = 0;
+  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these three.
+  unsigned quiet_ = 0, ticks_ = 0;
   std::unique_ptr<Watcher> watch_;
 };
 
