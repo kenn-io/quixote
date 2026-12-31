@@ -66,9 +66,9 @@ jobs:
       - name: Build and run native tests
         run: |
           uv run --no-sync python scripts/workspace.py check
-          tbb=$(mise where github:uxlfoundation/oneTBB)
+          # CMake finds the oneTBB of mise.toml, because mise puts its folder on PATH.
           cmake --preset parquet \
-            -DQUIXOTE_BUILD_TBB=ON -DTBB_DIR="$tbb/lib/cmake/tbb" \
+            -DQUIXOTE_BUILD_TBB=ON \
             -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG" \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
           cmake --build --preset parquet

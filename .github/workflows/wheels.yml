@@ -133,6 +133,7 @@ jobs:
           echo "MallocDebugReport=crash" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun clang++ --version
+      # Only these tools: the SDKs for Linux and macOS are built with the CMake of the runner.
       - uses: jdx/mise-action@v5.6.2
         with:
           version: 2026.12.16

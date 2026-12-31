@@ -24,7 +24,7 @@ The wheel workflow selects Xcode 26.3 explicitly for SDK and wheel qualification
 The macOS 15 runner's default Xcode 16.4 lacks `std::jthread`, which the native
 tests use. The compiler version and macOS deployment target are separate settings.
 
-CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
+CMake uses ccache when it is on `PATH`.
 The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
 Use the same launcher for research configurations; do not create a cache per
 experiment. Check actual hits with `ccache --show-stats` after a rebuild.
@@ -47,7 +47,7 @@ eval "$(mise env)"
 The compiler cache is a development tool, not a library or wheel dependency.
 Linux development presets use mold with GCC/Clang.
 
-CMake finds `ld.mold` on `PATH` or in `prefix/mold/bin` and passes its directory
+CMake finds `ld.mold` on `PATH` and passes its directory
 to the compiler driver at link time. Verify the actual linker with
 `readelf -p .comment build/dev/error_test`. An explicit `CMAKE_LINKER_TYPE`
 overrides this development default. macOS keeps its native linker, and normal

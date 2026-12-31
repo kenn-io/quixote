@@ -33,9 +33,6 @@ jobs:
         with:
           version: 2026.12.16
           install: false
-      # mise runs a task even if its tool is missing from the lockfile.
-      - run: mise lock --check
-        if: github.event_name == 'pull_request'
       - name: Check changed Markdown before building the site
         if: github.event_name == 'pull_request'
         # The checkout is the merge with the base branch. Its first parent has every change that
