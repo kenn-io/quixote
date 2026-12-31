@@ -184,7 +184,7 @@ void NoQueryFailsBecauseOfTheJoin(const Folder& folder) {
 
 // The file is read once for each argument, and somebody can replace it in between. All parts see the rows of the old one, or the query
 // fails like any other whose file has changed.
-void AFileIsReplacedBetweenItsReads(const Folder& folder) {
+[[maybe_unused]] void AFileIsReplacedBetweenItsReads(const Folder& folder) {
   const Looks looks(true);
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
   const auto path = folder.File("replaced"), other = folder.File("other");
@@ -193,6 +193,7 @@ void AFileIsReplacedBetweenItsReads(const Folder& folder) {
   std::optional<RowSums> expected;
   bool ended = false;
   for (size_t steps = 0; !ended; steps += 1 + steps / 4) {
+    for (const auto& old : {path, other}) std::filesystem::remove(old);
     WriteParquet(maker.Sql(kRows), path, {.row_group_rows = 500, .page_rows = 250});
     WriteParquet(maker.Sql("SELECT r, k, few AS x, r AS y FROM (" + kRows + ") AS q"), other, {.row_group_rows = 500, .page_rows = 250});
     const auto [runtime, order] = ChosenOrder::Make({3, 1, uint64_t{1} << 30});
@@ -251,7 +252,9 @@ int main() try {
   RUN(EachArgumentHasAGrouping(folder));
   RUN(OthersStayInOneStep(folder));
   RUN(NoQueryFailsBecauseOfTheJoin(folder));
+#ifndef _WIN32  // There nobody can replace a file that is open.
   RUN(AFileIsReplacedBetweenItsReads(folder));
+#endif
   RUN(RandomQueries(folder));
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());

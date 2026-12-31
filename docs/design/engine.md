@@ -358,6 +358,16 @@ second one checks the whole, with the same error as in one step. An average divi
 exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
 numbers depend on the order of the rows and stay in one step.
 
+With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
+in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
+other aggregates are in the first grouping. Every grouping has every group, because none
+of them leaves out rows, so each row of the join has one partner. A NULL key gets a value
+that stands for it, and a second join key that says so. This is the last change of a plan,
+after the look, so nothing that reasons about joins sees one that nobody has written. The
+input is read once for each argument. So it has to be a file or a table, and the keys and
+the columns of the filters may have 16 bytes for each row in a file. Under a `LIMIT`
+without an order there is one step, because it ends after a few groups.
+
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
