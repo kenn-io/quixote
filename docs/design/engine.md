@@ -340,7 +340,8 @@ values for each group, or in two: by the keys and `x` first, and then by the key
 they take longer. Only for whole numbers can the statistics of a file tell that there are
 few. Otherwise the query reads a few thousand rows from four to eight places when it
 starts, compares the number of groups in half of them with that in all, and prepares its
-pipelines after that (`group_look.h`). This is not a part of planning. A look takes
+pipelines after that (`group_look.h`). If there is a filter, it counts what that leaves
+first, because with few rows neither way takes long. This is not a part of planning. A look takes
 threads and memory, and while the application plans a query, these can belong to another
 one whose rows it has not taken yet. Without a directory for the disk, half of the memory
 limit has to be enough for two steps even if no two rows are alike, because no query may

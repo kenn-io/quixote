@@ -103,6 +103,12 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
       takes(1, table, "each", "sum(d) AS s");
       takes(1, table, "each", "count(DISTINCT a) AS other");
     }
+    // A LIMIT ends the grouping after a few groups, but not if a step between them needs all of them.
+    const auto groupings = [&](const std::string& rest) {
+      const Looks looks(true);
+      return Groupings(*session.Sql("SELECT each AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY each" + rest).Collect({.profile = true}).profile());
+    };
+    CHECK(groupings(" LIMIT 3") == 1 && groupings(" ORDER BY n DESC, k LIMIT 3") == 2 && groupings("") == 2);
     // Two row groups say too little about all others.
     takes(1, "two", "each");
     // Statistics can say that there are few groups, but not that there are many.

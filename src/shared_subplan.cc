@@ -732,9 +732,12 @@ class LookFinder {
   explicit LookFinder(uint64_t limit) : limit_(limit) {}
   void Visit(const Input& input, const BoundPlan& plan) {
     CheckStack();
+    bool limited = false;  // Whether a LIMIT above ends the grouping as soon as it has a few groups.
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
-      if (!stage->look || !seen_.insert(stage->look.get()).second || !HasMemoryFor(*stage->look, limit_) || DistinctInTwoSteps(*stage, input).empty()) continue;
-      looks.push_back({stage->look, CostsOfTwoSteps(*stage), stage->many_groups});
+      if (stage->row_limit) limited = true;
+      if (stage->look && !limited && seen_.insert(stage->look.get()).second && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty())
+        looks.push_back({stage->look, CostsOfTwoSteps(*stage), stage->many_groups});
+      limited &= !stage->aggregate && !stage->ExtendsRows() && !stage->single_row && stage->order.empty() && !stage->host_groups && stage->distinct == BoundPlan::Distinct::None;
     }
     if (!seen_.insert(&input).second) return;
     if (const auto& join = input.join) {

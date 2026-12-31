@@ -213,24 +213,30 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
   // A LIMIT ends the query while other threads still read.
   for (int run = 0; run < 20; ++run) CHECK(interop::ScanTable(session, host.Table()).Limit(3).Collect().num_rows() == 3);
 }
-// A grouping looks at a few rows first (group_look.h). It asks the application only for the columns of its keys, and can do without.
+// A grouping looks at a few rows first (group_look.h). It asks the application for the columns of its filter, and only if that leaves
+// enough rows, also for those of its keys. It can do without.
 void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 400 << 20);  // Without a directory, two steps want to have enough in half of it.
   Host host(session, {3000, 5000});
-  const auto before = detail::RowsForGroupLook().exchange(1);
-  for (const bool gives : {true, false}) {
+  const auto before = detail::RowsForGroupLook().exchange(4000);
+  using Looks = std::vector<std::vector<size_t>>;
+  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings) {
     auto table = std::make_shared<interop::TableInMemory>(*host.Table());
-    std::vector<std::vector<size_t>> looks;
+    Looks looks;
     table->look = [&, look = table->look](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t rows) {
       looks.emplace_back(columns.begin(), columns.end());
       return gives ? look(columns, begins, rows) : nullptr;
     };
     session.RegisterQuery("t", interop::ScanTable(session, table));
-    const auto result = session.Sql("SELECT text, count(DISTINCT id) AS ids, count(*) AS n FROM t WHERE twice >= 0 GROUP BY text").Collect({.profile = true});
-    CHECK(result.num_rows() == 8000);
-    CHECK((looks == std::vector<std::vector<size_t>>{{1, 2}, {1, 2}}));
-    CHECK(std::ranges::count(result.profile()->operators, "GroupBy", &OperatorProfile::name) == (gives ? 2 : 1));
-  }
+    const auto result = session.Sql("SELECT text, count(DISTINCT id) AS ids, count(*) AS n FROM t " + where + " GROUP BY text").Collect({.profile = true});
+    CHECK(result.num_rows() == rows && std::ranges::count(result.profile()->operators, "GroupBy", &OperatorProfile::name) == groupings);
+    return looks;
+  };
+  CHECK((run("", true, 8000, 2) == Looks{{2}, {2}}));
+  CHECK((run("WHERE twice >= 0", true, 8000, 2) == Looks{{1}, {1, 2}, {1, 2}}));
+  CHECK((run("WHERE twice < 100", true, 50, 1) == Looks{{1}}));
+  CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}}));
+  CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
   detail::RowsForGroupLook() = before;
 }
 
