@@ -263,9 +263,9 @@ void CancelEach(const Sort& sort, uint64_t memory, const std::filesystem::path& 
 }
 
 // With plenty of memory, a sort can do without any single large piece of it. It works in another way then, or goes to disk. If it
-// gets the next pieces neither, it goes to disk in parts.
+// gets the next pieces neither, it goes to disk in parts. The object of the sort itself takes 4 KB, and it cannot do without that.
 void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk, bool sample) {
-  constexpr uint64_t memory = 8 << 20, large = 4 << 10;
+  constexpr uint64_t memory = 8 << 20, large = 5 << 10;
   for (const size_t times : sample ? std::vector<size_t>{1, 3} : std::vector<size_t>{1, 2, 3, 4}) {
     for (size_t first = 1;; ++first) try {
       const auto got = sort.Run(memory, disk, {first, times, large});

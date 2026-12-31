@@ -316,6 +316,12 @@ std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optio
 }
 }  // namespace
 
+bool ConvertsColumn(const BoundExpr& value) {
+  if (value.op == Op::Column || value.op == Op::Literal) return false;
+  const auto found = Conversion::Of(value);
+  return found && found->converts();
+}
+
 ExprPtr OnColumn(ExprPtr condition) {
   const auto& e = *condition;
   const auto constant = [](const auto& operand, const auto& value) { return operand && operand->op == Op::Literal && operand->type == value->type; };

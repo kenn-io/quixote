@@ -49,8 +49,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each part takes every second program of the recipe, so a new one belongs to a part without another line here.
-        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && '[{"recipe":"standalone","part":"1/2"},{"recipe":"standalone","part":"2/2"}]' || '[{"recipe":"sanitize-inputs","part":"1/1"}]') }}
+        # Each part takes every third program of the recipe, so a new one belongs to a part without another line here.
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-sanitizers')) && '[{"recipe":"standalone","part":"1/3"},{"recipe":"standalone","part":"2/3"},{"recipe":"standalone","part":"3/3"}]' || '[{"recipe":"sanitize-inputs","part":"1/1"}]') }}
     runs-on: ubuntu-24.04
     # The steps have limits of their own that end before this one, so that the compiler cache is saved in any case.
     timeout-minutes: 70
