@@ -566,6 +566,51 @@ void UnderAFilter() {
       for (const size_t threads : {1, 4}) CHECK(Exact(session.Sql(With(query, file)).Collect({.max_contexts = threads})) == Exact(session.Sql(With(query, memory)).Collect()));
 }
 
+// The footer knows the extremes of some columns, and nothing proves those of `ratio`. So only this one is read, with one page for each
+// of the 12 row groups. If all row groups know a column, its extremes are constants of the plan. So a file without statistics comes
+// along, of which all columns are read, or there is a filter.
+void OnlyOpenColumnsAreRead() {
+  const auto rows = FilteredRows();
+  const auto known = PagesOf(rows, {.statistics = true});
+  auto session = MakeSession();
+  session.RegisterTable("memory", rows);
+  session.Execute("CREATE TABLE memory_twice AS SELECT * FROM memory UNION ALL SELECT * FROM memory");
+  const auto file = MakeFile(known, {.group_rows = kTwenty, .exact = true});
+  SetFiles(session, "file", {file});
+  SetFiles(session, "both", {file, MakeFile(PagesOf(rows), {.group_rows = kTwenty})});
+  const auto check = [&](const std::string& name, const std::string& memory, const std::string& query, uint64_t pages) {
+    for (const size_t threads : {1, 4}) {
+      const auto asked = Ask(session, With("SELECT " + query, name), threads);
+      const bool same = Exact(asked.table) == Exact(session.Sql(With("SELECT " + query, memory)).Collect());
+      if (same && asked.pages - asked.pages_skipped == pages) continue;
+      std::fprintf(stderr, "%s, %zu threads: %s rows, with %llu pages\n", query.c_str(), threads, same ? "the same" : "other", static_cast<unsigned long long>(asked.pages - asked.pages_skipped));
+      CHECK(false);
+    }
+  };
+  check("both", "memory_twice", "min(id) AS a, min(ts) AS b, min(price) AS c, max(price) AS d, max(ratio) AS e, count(*) AS f, max(ts) AS g FROM {}", 4 * 12 + 12);
+  check("both", "memory_twice", "max(ratio) AS a, min(ratio) AS b, max(id) AS c, count(id) AS d, count(ratio) AS e FROM {}", 2 * 12 + 12);
+  // `holes` is only NULL in one row group. There is nothing to tell then.
+  check("both", "memory_twice", "max(holes) AS a, max(ratio) AS b FROM {}", 2 * 12 + 13);
+  // It has NULLs in two row groups, and nobody else counts them.
+  check("both", "memory_twice", "min(holes) AS a, count(holes) AS b, max(ratio) AS c FROM {}", 2 * 12 + 14);
+  // No reader delivers a text that it has not read.
+  check("both", "memory_twice", "max(text) AS a, max(ts) AS b, max(ratio) AS c FROM {}", 3 * 12 + 24);
+  // The filter cuts two row groups. In the eight between them it holds for every row.
+  check("file", "memory", "max(ts) AS a, max(ratio) AS b, count(*) AS c FROM {} WHERE " + kRange, 8 + 2 * 3);
+  check("file", "memory", "min(id) AS a, max(ratio) AS b FROM {} WHERE " + kRange, 8 + 2 * 2);
+  check("file", "memory", "max(id) AS a, min(ratio) AS b FROM {} WHERE ratio > 0.25", 24);
+  // Threads share one row group, and each of them reads its own rows.
+  for (const uint32_t part_rows : {1, 7, 100}) {
+    auto shared = MakeSession(8);
+    const ScannedInParts scanned(shared, {MakeFile(known, {.page_rows = 10, .exact = true}), MakeFile(PagesOf(rows), {.page_rows = 10})}, part_rows);
+    shared.RegisterQuery("file", scanned.query());
+    shared.RegisterTable("half", rows);
+    shared.Execute("CREATE TABLE memory AS SELECT * FROM half UNION ALL SELECT * FROM half");
+    const std::string query = "SELECT min(id) AS a, max(id) AS b, count(id) AS c, max(ts) AS d, max(holes) AS e, count(holes) AS f, max(ratio) AS g, count(*) AS h FROM ";
+    CHECK(Exact(Ask(shared, query + "file", 8).table) == Exact(shared.Sql(query + "memory").Collect()));
+  }
+}
+
 // `id >= 2` cuts through the first of three row groups and holds in the others.
 void StatisticsThatSayTooLittle() {
   auto session = MakeSession();
@@ -633,6 +678,7 @@ int main() {
   RUN(LongTextsThatOurWriterCuts());
   RUN(StatisticsLeaveTheMemoryToThePages());
   RUN(UnderAFilter());
+  RUN(OnlyOpenColumnsAreRead());
   RUN(StatisticsThatSayTooLittle());
   RUN(NoRows());
 }
