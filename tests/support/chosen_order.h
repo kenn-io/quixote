@@ -143,7 +143,7 @@ class ChosenOrder : public quixote::detail::Executor {
     using namespace quixote::detail;
     const auto output = std::make_shared<OutputState>();
     auto plan = PrepareQuery(QueryAccess::Data(query), output, false, contexts_, limit);
-    const auto state = RuntimeAccess::Start(session, std::move(plan.invoke), {}, [output] { output->Fail(); }, contexts_);
+    const auto state = RuntimeAccess::Start(session, std::move(plan.invoke), limit, [output] { output->Fail(); }, contexts_);
     uint64_t rows = 0;
     try {
       for (bool ended = false; !ended;) {
@@ -156,7 +156,6 @@ class ChosenOrder : public quixote::detail::Executor {
           if (batch) rows += batch->num_rows();
           ended = !batch;
         }
-        if (ended && !output->finished) throw std::runtime_error("all threads sleep before the end");
         if (!ended) state->Wake();
       }
     } catch (...) {
@@ -164,7 +163,7 @@ class ChosenOrder : public quixote::detail::Executor {
       RunAll();
       throw;
     }
-    RunToEnd(*state, threads);
+    RunToEnd(*state, threads);  // Throws if there are no more rows because the query has failed, or because all sleep before the end.
     return rows;
   }
 
