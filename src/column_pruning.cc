@@ -672,6 +672,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
 
     auto new_join = std::make_shared<JoinPlan>(std::move(pl.child), std::move(pr.child), join.type);
     new_join->keeps_order = join.keeps_order;
+    new_join->one_partner = join.one_partner;
     new_join->left_keys.reserve(join.left_keys.size());
     for (auto k : join.left_keys) new_join->left_keys.push_back(lmap.slots[k]);
     new_join->right_keys.reserve(join.right_keys.size());

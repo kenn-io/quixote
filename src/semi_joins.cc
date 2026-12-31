@@ -98,7 +98,7 @@ class Rewriter {
     auto type = join.type;
     auto output = join.output_columns;
     // A semi-join does not test its condition on all pairs, so one that can fail has to stay.
-    if (once && type == JoinType::Inner && !join.asof && !join.left_keys.empty() && !output.empty() &&
+    if (once && type == JoinType::Inner && !join.asof && !join.one_partner && !join.left_keys.empty() && !output.empty() &&
         (!join.filter || std::ranges::all_of(join.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); }))) {
       if (std::ranges::all_of(output, [&](size_t c) { return c < left_columns; })) {
         // With one partner for each row, an inner join gives the same, and only its hash table is built on several
@@ -112,7 +112,7 @@ class Rewriter {
     }
     const bool asks_right = type == JoinType::LeftSemi || type == JoinType::LeftAnti;
     const bool asks_left = type == JoinType::RightSemi || type == JoinType::RightAnti;
-    auto left = Visit(join.left, !join.asof && (once || asks_left)), right = Visit(join.right, !join.asof && (once || asks_right));
+    auto left = Visit(join.left, !join.asof && (once || asks_left)), right = Visit(join.right, !join.asof && !join.one_partner && (once || asks_right));
     if (type == join.type && left.input == join.left.input && right.input == join.right.input) return input;
     auto plan = std::make_shared<JoinPlan>(join);
     plan->type = type;

@@ -776,7 +776,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
-        output_(std::move(output)), collect_(collect), pruning_(group_output.pruning),
+        output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
         prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
@@ -974,13 +974,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan_columns_ = projection.filtering ? projection.filters.size() : projection.outputs.size();
       auto parts = projection;
       const bool host = input_->scan->ReadsHostFiles();
-      // The application would have to read the dictionaries again for each part.
-      if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
-      parts.keeps_rows = collect_;
+      // The application would have to read the dictionaries again for each part. And nobody knows how far a limit behind a
+      // filter has to read, so more readers would only read more for nothing.
+      const bool stops_early = filtered_ && (output_->may_stop & OutputState::kLimit);
+      if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      parts.keeps_rows = rows_stay_;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
+      if (((output_->may_stop & OutputState::kLimit) || (plan_->row_limit && plan_->order.empty())) && !plan_->aggregate && !plan_->single_row)
+        scan_->LimitMayStop();
       if (host) scan_->SetOwner(*this);
       if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -3252,11 +3256,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
     const auto& state = budget_->state();
-    return state->Available() >= state->limit / (collect_ ? 8 : 2);
+    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
   }
 
-  // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. A collected
-  // result keeps all rows anyway, so contexts need not wait for each other.
+  // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
+  // keeps all rows anyway, contexts need not wait for each other.
   size_t SlotAhead(size_t index, std::optional<uint64_t> next) {
     if (next == ScanState::no_more_rows) {
       // It only has to find out that it has finished, which takes no slot unless it holds rows back.
@@ -3264,11 +3268,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ordered_waiting_ = true;
       return SIZE_MAX;
     }
-    if (next && !collect_ && *next >= ordered_.next() + ahead_->rows) {
+    if (next && !rows_stay_ && *next >= ordered_.next() + ahead_->rows) {
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const bool fits = HasRoom() && (collect_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    const bool fits = HasRoom() && (rows_stay_ || ordered_.waiting_bytes() < ahead_->max_bytes);
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;
@@ -3285,7 +3289,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // none left, while contexts wait because they are too far ahead. A consumer that is slower than the
   // scan, or stops early, never gets there.
   uint64_t FollowConsumer(uint64_t ordinal, const Batch& batch) {
-    if (collect_) return 0;
+    if (rows_stay_) return 0;
     auto& ahead = *ahead_;
     const auto columns = Columns(batch);
     uint64_t bytes = columns.size() * sizeof(Column);
@@ -5675,7 +5679,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
-  bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
+  bool has_decimal_sums_ = false, has_distinct_ = false, collect_, rows_stay_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   // The guess for arrays over the range of the keys. If it is too low, a grouping of a large stream loses much more time
   // without them than arrays of the size that so many rows allow can cost.
@@ -6374,7 +6378,7 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
     column = e->column;
     if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column, widened}};
     const auto& nested = probe->input->join;
-    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter || nested->one_partner)
       return {};
     if (!nested->output_columns.empty()) column = nested->output_columns[column];
     if (column >= nested->left.plan->schema.fields.size()) return {};
@@ -7592,6 +7596,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // for each context needs all of it to get by.
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
         !projection && !quota && limit / contexts >= ReadAheadSettings().query_bytes;
+    // Nothing between the union and the result leaves out rows or makes others of them.
+    const bool rows_stay = collect && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
     std::vector<OpenBranches::Part> parts;
@@ -7602,6 +7608,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
       child->may_stop = stops | (quota ? OutputState::kLimit : 0);
+      child->rows_stay = rows_stay;
       if (at_once) {
         child->ordered_output = false;
         child->accepts_gathered = plans.back()->aggregate || plans.back()->host_groups;
@@ -7964,7 +7971,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     size_t seat;
     bool begins, blocked;
   };
-  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}, owes = false](QueryState& query, std::size_t index) mutable {
+  // One turn of a context. `owes` tells whether the others have been spared a wake, and `passes` whether it leaves out stages below,
+  // which can have work.
+  auto turn = [stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}](
+                  QueryState& query, std::size_t index, bool& owes, bool& passes) mutable {
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
     auto release = [&] {
@@ -7974,19 +7984,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
-    bool passes = false;  // Whether it leaves out stages below, which can have work.
-    // Every way out. A context that is ready comes back at once, unless its own read or write is under way. If it does not come back,
-    // others can do what it has left out, and whoever has been spared a wake has to hear of that now.
-    const auto leave = [&](InvokeResult result) {
-      const bool back = result == InvokeResult::Ready && !query.HasOutstandingIO(index);
-      // A round of a recursion runs within a step. Only the loop around it knows if the context comes back.
-      if (owes && (!back || RunsAStep())) {
-        owes = false;
-        if (back) owes_wake = true;
-        else if (passes || result == InvokeResult::Ready) query.Wake();
-      }
-      return result;
-    };
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
     bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
@@ -8025,7 +8022,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) { pass(); continue; }
       if (stage.output->stopped) { pass(); continue; }
       if (stage.output->finished.load(std::memory_order_acquire)) {
-        if (last) { flush_deferred(); return leave(InvokeResult::Finished); }
+        if (last) { flush_deferred(); return InvokeResult::Finished; }
         i = stage.begin;
         continue;
       }
@@ -8062,7 +8059,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
         passes = true;
-        return leave(InvokeResult::Waiting);
+        return InvokeResult::Waiting;
       }
       release();
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
@@ -8077,10 +8074,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         continue;
       }
       // It waits for a read that has ended by now. Another file must not come before that, because nobody else can go on here.
-      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return leave(InvokeResult::Ready);
-      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return leave(result);
-      if (last && result == InvokeResult::Finished) return leave(result);
-      if (query.IsTerminal()) return leave(InvokeResult::Cancelled);
+      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return InvokeResult::Ready;
+      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
+      if (last && result == InvokeResult::Finished) return result;
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
       const bool blocked = result == InvokeResult::OutputBlocked;
       if (blocked && !visits.empty()) visits.back().blocked = true;
       if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
@@ -8118,12 +8115,26 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       // channel wait can fall through, but a context with a pending read must yield.
       if (result == InvokeResult::Waiting && query.HasOutstandingIO(index)) {
         passes = true;
-        return leave(result);
+        return result;
       }
       if (stage.parts && result == InvokeResult::Waiting) visits.push_back({&stage, i, i, index, true, false});
     }
     flush_deferred();
-    return leave(InvokeResult::Waiting);
+    return InvokeResult::Waiting;
+  };
+  return {[turn = std::move(turn), owes = false](QueryState& query, std::size_t index) mutable {
+    bool passes = false;
+    const auto result = turn(query, index, owes, passes);
+    // A context that is ready comes back at once, unless its own read or write is under way. If it does not come back, others can do
+    // what it has left out, and whoever has been spared a wake has to hear of that now.
+    const bool back = result == InvokeResult::Ready && !query.HasOutstandingIO(index);
+    // A round of a recursion runs within a step. Only the loop around it knows if the context comes back.
+    if (owes && (!back || RunsAStep())) {
+      owes = false;
+      if (back) owes_wake = true;
+      else if (passes || result == InvokeResult::Ready) query.Wake();
+    }
+    return result;
   }, limit, false, std::move(cancel)};
 }
 }  // namespace quixote::detail

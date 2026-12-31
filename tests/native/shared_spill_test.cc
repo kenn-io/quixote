@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "chosen_order.h"
 #include "query.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -435,6 +436,54 @@ void AMissedContextIsMadeUpFor() {
   CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
 }
 
+// While a thread keeps rows, the others can fill all places in front of that step. Whoever has one more batch then sleeps, and only that
+// step knows when there are places again. In a whole query threads rarely meet like that, so here are the two alone.
+void AProducerWithoutAPlaceHearsOfThem() {
+  constexpr size_t kPlaces = 4, kBatches = 5;
+  const Schema numbers{{{"x", Type::Int64, false}}};
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    order->Seed(seed);
+    const auto rows = std::make_shared<OutputState>();
+    const auto part = std::make_shared<SharedResult>();
+    rows->keeps_rows = true;
+    rows->max_buffered = kPlaces;
+    const auto store = StoreRows(rows, part, numbers, 2);
+    size_t made = 0;
+    bool full = false, stored = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (stored) return InvokeResult::Finished;
+      if (index) {
+        if (!full) return InvokeResult::Ready;  // Busy with other rows until then.
+        const auto result = store(state, index);
+        stored = result == InvokeResult::Finished;
+        if (stored) state.Wake();
+        return result;
+      }
+      {
+        std::lock_guard lock(rows->mutex);
+        if (rows->Full()) {
+          full = true;
+          return rows->BlockProducer();
+        }
+        if (made < kBatches) {
+          // Of the query's own memory. Everybody wakes when memory of the application is given back.
+          BudgetResource resource(state.budget());
+          rows->PushBatch(OwnSharedBuffers(state.budget(), &resource, FixtureBatch(numbers, {{static_cast<int64_t>(made++)}}), true));
+          return InvokeResult::Ready;
+        }
+        if (rows->finished) return InvokeResult::Waiting;
+        rows->finished = true;
+      }
+      state.Wake();
+      return InvokeResult::Waiting;
+    }, {}, {}, 2);
+    order->RunToEnd(*query);  // Throws if the query stands still.
+    CHECK(full && made == kBatches && part->output->table && part->output->table->num_rows() == kBatches);
+  }
+}
+
 // If the first thread has no memory to set the store up, the query fails. But another thread can come to the store before
 // that is known, and must find it as if nobody had been there.
 void AnotherContextComesAfterAFailedStart() {
@@ -654,6 +703,7 @@ int main() {
   RUN(RowsOfTheApplicationDoNotPileUp());
   RUN(ACopyThatDoesNotFitIsMadeInParts());
   RUN(AMissedContextIsMadeUpFor());
+  RUN(AProducerWithoutAPlaceHearsOfThem());
   RUN(AnotherContextComesAfterAFailedStart());
   RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
