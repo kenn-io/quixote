@@ -263,6 +263,7 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
       else need_right[i - nleft] = 1;
     }
   }
+  if (join.asof && join.asof->aggregates) NeedSecondColumns(*join.asof->aggregates, need_right);
 }
 
 struct SharedRemap {

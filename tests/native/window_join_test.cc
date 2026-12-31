@@ -54,6 +54,12 @@ std::vector<Expr> Prepared() {
           Col("v").FirstValue(true).Alias("first value"), Col("v").LastValue(true).Alias("last value"),
           Col("v").QuantileDisc(0.5).Alias("middle")};
 }
+// These read two columns. Several rows can have the least or the largest value, and then the first of them counts.
+std::vector<Expr> OfTwo() {
+  const auto v = Col("v"), ts = Col("ts"), square = v.Multiply(v);
+  return {v.ArgMax(ts).Alias("latest"), ts.ArgMax(v).Alias("time of largest"), ts.ArgMin(v).Alias("time of least"), v.ArgMax(square).Alias("farthest"),
+          v.Add(ts).ArgMin(square).Alias("nearest and its time"), v.Max().Alias("max")};
+}
 // The aggregates of every left row, one column after the other.
 Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4,
                 const std::vector<Expr>& aggregates = Everything()) {
@@ -115,7 +121,7 @@ void AgreesWithAllPairs() {
     if (from) range.start = *from;
     if (to) range.end = *to;
     range.include_start = pick(0, 1), range.include_end = pick(0, 1);
-    Rows expected(7), prepared(5);
+    Rows expected(7), prepared(5), of_two(6);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
       for (size_t j = 0; j < right[0].size(); ++j) {
@@ -146,6 +152,19 @@ void AgreesWithAllPairs() {
       prepared[1].push_back(kinds.empty() ? Cell{} : Cell{std::accumulate(kinds.begin(), kinds.end(), int64_t{0})});
       prepared[2].push_back(values.empty() ? Cell{} : Cell{values.front()});
       prepared[3].push_back(values.empty() ? Cell{} : Cell{values.back()});
+      std::array<std::pair<Cell, int64_t>, 5> chosen;  // Each result with what it is compared by.
+      for (const auto& [time, j] : rows) {
+        if (!right[2][j]) continue;
+        const auto value = *right[2][j];
+        const auto choose = [&](size_t c, int64_t result, int64_t by, bool largest) {
+          auto& [best, best_by] = chosen[c];
+          if (!best || (largest ? by > best_by : by < best_by)) best = result, best_by = by;
+        };
+        choose(0, value, time, true), choose(1, time, value, true), choose(2, time, value, false);
+        choose(3, value, value * value, true), choose(4, value + time, value * value, false);
+      }
+      for (size_t c = 0; c < chosen.size(); ++c) of_two[c].push_back(chosen[c].first);
+      of_two[5].push_back(high);
       std::ranges::sort(values);
       prepared[4].push_back(values.empty() ? Cell{} : Cell{values[(values.size() - 1) / 2]});
     }
@@ -153,6 +172,7 @@ void AgreesWithAllPairs() {
     const SmallSteps steps(many ? 50 : size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
     CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4))) == expected);
     CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared()) == prepared);
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OfTwo()) == of_two);
   }
 }
 
@@ -210,6 +230,21 @@ void PrunedFunctions() {
   CHECK(Values(joined().Select({Col("b")}).Collect({.max_contexts = 2})) == (V{2, 1}));
   CHECK(Values(joined().Select({Col("v")}).Collect({.max_contexts = 2})) == (V{5, 6}));
   CHECK(Values(joined().Filter(Col("c").Greater(Lit(int64_t{50}))).Select({Col("v")}).Collect({.max_contexts = 2})) == (V{6}));
+
+  // Some read a second column, and two of them the same one.
+  const Rows trades{{1, 1, 1, 2}, {8, 9, 10, 10}, {5, 7, 4, 8}};
+  const auto v = Col("v"), ts = Col("ts");
+  const auto of_two = [&](std::vector<Expr> columns) {
+    const auto result = Source(session, left, 1).WindowJoin(Source(session, trades, 2), {"sym"}, {"sym"}, "ts", "ts",
+        {v.ArgMax(ts).Alias("a"), v.Sum().Alias("b"), ts.ArgMin(v.Multiply(Lit(int64_t{-1}))).Alias("c"), ts.ArgMin(v).Alias("d"), v.ArgMin(ts).Alias("e")}, {-5, 0})
+        .Select(columns).Collect({.max_contexts = 2});
+    Rows values;
+    for (size_t c = 0; c < columns.size(); ++c) values.push_back(Values(result, c));
+    return values;
+  };
+  CHECK(of_two({Col("a"), Col("b"), Col("c"), Col("d"), Col("e")}) == (Rows{{4, 8}, {16, 8}, {9, 10}, {10, 10}, {5, 8}}));
+  CHECK(of_two({Col("e"), Col("c")}) == (Rows{{5, 8}, {9, 10}}) && of_two({Col("d")}) == (Rows{{10, 10}}));
+  CHECK(of_two({Col("c"), Col("b")}) == (Rows{{9, 10}, {16, 8}}) && of_two({Col("b")}) == (Rows{{16, 8}}));
 }
 
 // A distinct count looks at right rows before the first range. It must not look at a whole series for each
@@ -338,8 +373,9 @@ void Rejects() {
   CHECK(code({Col("v").AnyValue().Alias("x"), Col("v").NthValue(2).Alias("y")}, {-1, 0}) == std::nullopt);
   for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").EwmMean(0.5), Col("v").Add(Col("v")), Col("v")})
     CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
-  for (const auto& other : {Col("v").ArgMin(Col("ts")), Col("v").Corr(Col("ts")), Col("v").ListAgg()})
-    CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
+  CHECK(code({Col("v").ArgMin(Col("ts")).Alias("x"), Col("v").Corr(Col("ts")).Alias("y")}, {-1, 0}) == std::nullopt);
+  CHECK(code({Col("v").ArgMin(Col("nope")).Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").ListAgg().Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
 }
 }  // namespace

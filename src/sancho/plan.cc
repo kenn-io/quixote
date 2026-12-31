@@ -1047,8 +1047,7 @@ class Planner {
     };
     const bool cut = lookup.lower || lookup.upper || lookup.known;
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
-    const bool pairs = std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::ArgMin || value->op == Op::ArgMax; });
-    const auto around = cut && alone && !pairs && !other.decimals ? AroundOne(work, lookup) : std::nullopt;
+    const auto around = cut && alone && !other.decimals ? AroundOne(work, lookup) : std::nullopt;
     const auto join = [&](const Query& with, const Names& left, const Names& right) {
       const auto out = work.query.Join(with, left, right, JoinType::Left);
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;

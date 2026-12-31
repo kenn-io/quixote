@@ -5,19 +5,21 @@
 
 namespace quixote::detail {
 // Aggregates over the right rows of a series whose time lies in a range around that of a left row. The
-// right input of the join has one column for each function, which that function reads. Its keys and its
-// time come after these.
+// right input of the join has one column for each function, which that function reads. After these come
+// the columns that some functions read besides, such as what an arg_max compares, and then its keys and its
+// time.
 struct RangeAggregates {
   std::vector<WindowFunction> functions;
   // Distances from the time of the left row, negative before it.
   std::optional<Int128> start, end;
   bool include_start, include_end;
 };
+// Marks the columns that these aggregates read besides, where `needed` has the marks of their first ones.
+void NeedSecondColumns(const RangeAggregates& all, std::span<uint8_t> needed);
 // The aggregates that read these right columns, in the order that is left when no others remain.
 std::shared_ptr<const RangeAggregates> KeepAggregates(const RangeAggregates& all, std::span<const size_t> columns);
 
-// The right input of a window join, made from any right rows: the columns that the functions read, then the
-// keys and the time.
+// The right input of a window join, made from any right rows, with its columns in the order of RangeAggregates.
 struct RangeInputs {
   BoundPlan plan;
   RangeAggregates aggregates;

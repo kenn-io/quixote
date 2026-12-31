@@ -47,6 +47,21 @@ def test_end_points(session):
         assert first == {"trades": trades, "volume": volume}, closed
 
 
+def test_functions_of_two_columns(session):
+    size, price, venue = qe.col("size"), qe.col("price"), qe.col("venue")
+    query = session.from_arrow(NEWS).window_join(
+        session.from_arrow(TRADES), price.arg_max("size").alias("of the largest"), venue.arg_min(size).alias("smallest at"),
+        price.corr("size").alias("corr"), size.covar_pop(price * 2).alias("covar"), size.regr_slope("price").alias("slope"),
+        (price.arg_max("size") - price.min()).alias("above the lowest"), on="ts", by="sym", start=-5 * MINUTE, end=5 * MINUTE)
+    # The trade of size 1 has no venue, so it is not the smallest one that counts. B has a single trade, and C none.
+    first, *others = query.select("sym", *query.schema.names[3:]).collect().to_arrow().to_pylist()
+    assert first == {"sym": "A", "of the largest": 9.0, "smallest at": "z", "above the lowest": 8.0,
+                     "corr": pytest.approx(0.9510751505814554), "covar": pytest.approx(2443.375), "slope": pytest.approx(126.10967741935484)}
+    assert others == [{"sym": "B", "of the largest": 5.0, "smallest at": "y", "corr": pytest.approx(float("nan"), nan_ok=True), "covar": 0.0,
+                       "slope": pytest.approx(float("nan"), nan_ok=True), "above the lowest": 0.0},
+                      {"sym": "C", "of the largest": None, "smallest at": None, "corr": None, "covar": None, "slope": None, "above the lowest": None}]
+
+
 def test_names_differ(session):
     trades = session.from_arrow(TRADES.rename_columns(["ticker", "at", "size", "price", "venue"]))
     query = session.from_arrow(NEWS).window_join(trades, qe.col("size").sum().alias("volume"), left_on="ts", right_on="at", left_by="sym", right_by="ticker", start=(-5, "minute"), end=0)
