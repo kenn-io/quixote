@@ -184,7 +184,7 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
   std::vector<RowRange> hidden;
   for (uint64_t row = 0; row < kRows; row += 8) hidden.push_back({row + 1, row + 8});
   session.RegisterQuery("seen", ScanParquet(session, std::vector<ParquetFile>{{.path = folder.File("rows"), .hidden = hidden}}));
-  CHECK(about(guess("seen", "each").rows, kRows / 8, 1.01));
+  CHECK(guess("seen", "each").rows == kRows / 8 && guess("seen", "'rest ' || r % 8").groups == 1);
 }
 
 // From more than enough down to where nothing works.
@@ -247,8 +247,8 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
   if (all != 5 || some != 4) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(some) + " groupings");
 }
 
-// A filter can keep other rows than those that the look sees. Then it says that they are few, and the limit must not rely on that.
-void RowsThatNobodySawNeedMemory() {
+// A filter can keep other rows than those that the look sees, and keys can be longer there. The limit must not rely on what it saw.
+void WhatNobodySawNeedsMemory(const Folder& folder) {
   const Looks looks(true);
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
@@ -260,14 +260,32 @@ void RowsThatNobodySawNeedMemory() {
   // The tables need 134 MB, and 100,000 rows 56 MB more. Half of the limit has to be enough.
   const auto all = groupings(480 << 20), none = groupings(320 << 20);
   if (all != 2 || none != 1) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(none) + " groupings");
+  // Here the keys are short where it looks, in a table and in a file with eight row groups. In all they have 28 MB.
+  for (const std::string apart : {"13700", "12500"}) {
+    const auto steps = [&](uint64_t limit) {
+      Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
+      session.RegisterTable("t", session.Sql("SELECT CASE WHEN range % " + apart + " < 4200 THEN 'k' || range ELSE rpad(range::VARCHAR, 400, '.') END AS k, range * range % 1009 AS x FROM range(100000)").Collect());
+      if (const auto name = "long" + std::to_string(limit); apart == "12500") {
+        WriteParquet(session.Sql("SELECT * FROM t"), folder.File(name), {.row_group_rows = 12500});
+        RegisterParquet(session, "u", folder.File(name));
+      }
+      return Groupings(*session.Sql("SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM " + std::string(apart == "12500" ? "u" : "t") + " GROUP BY k").Collect({.profile = true}).profile());
+    };
+    if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
+  }
 }
 
 // Counts the reads, and fails at one that the test chooses.
 struct WatchedFile final : parquet_scan::File {
   explicit WatchedFile(const std::string& path) : file(parquet_scan::OpenFile(path)) {}
   int64_t size() const override { return file->size(); }
-  bool CanReadAvailable() const noexcept override { return false; }
-  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  // As if the system had all of it in memory. Then a step reads by itself, and does not hand that over.
+  bool CanReadAvailable() const noexcept override { return at_once; }
+  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> out) const override {
+    if (!at_once) return 0;
+    Read(offset, out);
+    return out.size();
+  }
   void Read(int64_t offset, std::span<std::byte> out) const override {
     if (reads++ == fails_at) throw EngineError(ErrorCode::IO, "the read fails");
     file->Read(offset, out);
@@ -275,6 +293,7 @@ struct WatchedFile final : parquet_scan::File {
   const std::shared_ptr<parquet_scan::File> file;
   mutable std::atomic<int> reads{0};
   int fails_at = -1;
+  bool at_once = false;
 };
 std::shared_ptr<WatchedFile> Register(Session& session, const std::string& path) {
   const auto file = std::make_shared<WatchedFile>(path);
@@ -287,30 +306,33 @@ std::shared_ptr<WatchedFile> Register(Session& session, const std::string& path)
 void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
   const std::string grouping = "SELECT {} AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
-  // The first reads are those of the look, and then come those of the query.
-  int forgiven = 0, failed = 0;
-  for (int fails_at = 0;; ++fails_at) {
-    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
-    order->Seed(fails_at);
-    bool ends = false, ok = true;
-    {
-      Session session(runtime, 64 << 20);
-      const auto file = Register(session, folder.File("rows"));
-      file->fails_at = fails_at;
-      auto stream = session.Sql(With(grouping, "upper(each)") + " HAVING count(*) = 1").Stream();
-      try { CHECK(order->TakeAll(stream) == kRows); } catch (const EngineError& error) {
-        CHECK(error.code() == ErrorCode::IO);
-        ok = false;
+  for (const bool at_once : {false, true}) {
+    // The first reads are those of the look, and then come those of the query.
+    int forgiven = 0, failed = 0;
+    for (int fails_at = 0;; ++fails_at) {
+      const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
+      order->Seed(fails_at);
+      bool ends = false, ok = true;
+      {
+        Session session(runtime, 64 << 20);
+        const auto file = Register(session, folder.File("rows"));
+        file->fails_at = fails_at;
+        file->at_once = at_once;
+        auto stream = session.Sql(With(grouping, "upper(each)") + " HAVING count(*) = 1").Stream();
+        try { CHECK(order->TakeAll(stream) == kRows); } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::IO);
+          ok = false;
+        }
+        order->RunAll();
+        ends = file->reads <= fails_at;
       }
-      order->RunAll();
-      ends = file->reads <= fails_at;
+      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+      if (ends) break;
+      CHECK(!ok || !failed);
+      ++(ok ? forgiven : failed);
     }
-    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-    if (ends) break;
-    CHECK(!ok || !failed);
-    ++(ok ? forgiven : failed);
+    if (forgiven < 8 || failed < 8) throw std::runtime_error(std::to_string(forgiven) + " reads of the look, and " + std::to_string(failed) + " others");
   }
-  if (forgiven < 8 || failed < 8) throw std::runtime_error(std::to_string(forgiven) + " reads of the look, and " + std::to_string(failed) + " others");
 
   // Some keys are no numbers.
   Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 256 << 20);
@@ -324,7 +346,16 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
   const auto rows = [&](const std::string& sql) { return session.Sql(sql).Collect().num_rows(); };
   Fails(ErrorCode::Invalid, [&] { rows(With(numbers, "texts")); });
   CHECK(rows(With(numbers, "deleted")) == kRows - kRows / 100);
-  CHECK(rows("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + With(numbers, "texts") + ") LIMIT 1") == 1);
+  // The first branch is enough, and the look at the second one fails: in each of its places, in a key and in the filter.
+  const auto first = [&](const std::string& second) { return rows("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + second + ") LIMIT 1"); };
+  CHECK(first(With(numbers, "texts")) == 1);
+  for (int place = 0; place < kRows; place += 3000) {
+    const auto fails = "CASE WHEN r = " + std::to_string(place) + " THEN CAST(each AS INTEGER) ELSE number END";
+    for (const auto& second : {With(grouping, fails), "SELECT number, count(DISTINCT x) AS xs, count(*) AS n FROM rows WHERE " + fails + " >= 0 GROUP BY 1"}) {
+      Fails(ErrorCode::Invalid, [&] { rows(second); });
+      CHECK(first(second) == 1);
+    }
+  }
 }
 
 // Programs ask with LIMIT 0 which columns a query has.
@@ -498,7 +529,7 @@ int main() {
     RUN(TheGuessIsNear(folder, tables));
     RUN(NoQueryFailsBecauseOfTwoSteps(folder, tables));
     RUN(GroupingsShareTheLimit(folder, tables));
-    RUN(RowsThatNobodySawNeedMemory());
+    RUN(WhatNobodySawNeedsMemory(folder));
     RUN(NoQueryFailsBecauseOfALook(folder, tables));
     RUN(NobodyLooksForNoRows(folder));
     RUN(ItEndsLikeAQuery(folder, tables));

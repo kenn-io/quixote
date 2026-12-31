@@ -220,7 +220,7 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   Host host(session, {3000, 5000});
   const auto before = detail::RowsForGroupLook().exchange(4000);
   using Looks = std::vector<std::vector<size_t>>;
-  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings) {
+  const auto run = [&](const std::string& where, bool gives, uint64_t rows, int64_t groupings, const std::string& key = "text") {
     auto table = std::make_shared<interop::TableInMemory>(*host.Table());
     Looks looks;
     table->look = [&, look = table->look](std::span<const size_t> columns, std::span<const uint64_t> begins, uint64_t rows) {
@@ -228,7 +228,7 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
       return gives ? look(columns, begins, rows) : nullptr;
     };
     session.RegisterQuery("t", interop::ScanTable(session, table));
-    const auto result = session.Sql("SELECT text, count(DISTINCT id) AS ids, count(*) AS n FROM t " + where + " GROUP BY text").Collect({.profile = true});
+    const auto result = session.Sql("SELECT " + key + " AS k, count(DISTINCT id) AS ids, count(*) AS n FROM t " + where + " GROUP BY 1").Collect({.profile = true});
     CHECK(result.num_rows() == rows && std::ranges::count(result.profile()->operators, "GroupBy", &OperatorProfile::name) == groupings);
     return looks;
   };
@@ -237,6 +237,9 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   CHECK((run("WHERE twice < 100", true, 50, 1) == Looks{{1}}));
   CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}, {2}}));
   CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
+  // Only the rows tell how long the texts are, and those that it has not seen can be longer. So it counts them twice: 40 MB fit into half of the limit
+  // beside 134 MB for the tables, and 100 MB do not.
+  CHECK((run("", true, 8000, 2, "rpad(text, 2000, '.')") == Looks{{2}, {2}}) && (run("", true, 8000, 1, "rpad(text, 5000, '.')") == Looks{{2}, {2}}));
   detail::RowsForGroupLook() = before;
 }
 

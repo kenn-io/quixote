@@ -1425,6 +1425,18 @@ class Plan final : public ScanPlan {
     }
     return out;
   }
+  uint64_t NextVisible(uint64_t position) const override {
+    if (!hidden) return position;
+    auto at = hidden->From(position);
+    return hidden->NextVisible(at, position);
+  }
+  std::optional<double> TextBytes(size_t column, std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+    double bytes = 0;
+    const auto survives = Survivors(predicates);
+    for (size_t g = 0; g < metadata.groups.size(); ++g)
+      if (survives[g]) bytes += metadata.groups[g].footer->ExtentOf(column, metadata.groups[g].index).text;
+    return bytes;
+  }
   // Which row groups can have a row for the predicates, and have any at all.
   std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates) const {
     std::vector<size_t> identity(metadata.schema.fields.size());
