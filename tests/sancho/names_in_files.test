@@ -235,3 +235,49 @@ table result: each row of larger
 ----
 Sancho error in rows.sancho at line 5, column 13: 't' already means something here
     choose another name for the row
+
+# A table with one row, by itself, is the one of the file, and so is the table that a message names.
+file only_rows.sancho
+input t
+  x : int
+
+table totals: one group of t
+  n = count()
+
+table larger(T): each row of T
+  let whole = totals
+  y = whole.n
+
+table wrong(T): each row of T
+  y = totals
+----
+
+program
+use larger from "only_rows.sancho"
+
+input s
+  x : int
+
+table totals: one group of s
+  n = max(x)
+
+table result = larger(s)
+----
+y int64
+2
+2
+
+program error Invalid
+use wrong from "only_rows.sancho"
+
+input s
+  x : int
+
+table totals: each row of s
+  y = x
+
+table result = wrong(totals)
+----
+Sancho error in only_rows.sancho at line 12, column 7: 'totals' is a row, and one value is needed
+    in `wrong`, used in line 9, column 16 of the program
+    write one of its columns, such as `totals.n`

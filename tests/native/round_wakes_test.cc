@@ -150,27 +150,12 @@ void RoundsThatGrowAndShrink() {
       const size_t threads = seed % 2 ? 3 : 1;
       f.order->Seed(seed);
       f.order->LetSomeWait(seed % 3 ? 8 : 1);
-      const auto output = std::make_shared<OutputState>();
-      auto plan = PrepareQuery(QueryAccess::Data(f.session.Sql(sql)), output, false, kContexts, kMemory);
-      const auto query = RuntimeAccess::Start(f.session, std::move(plan.invoke), {}, [output] { output->Fail(); }, kContexts);
       uint64_t rows = 0;
-      for (bool ended = false; !ended;) {
-        f.order->RunAll(threads);
-        const auto steps = f.order->steps();
-        query->Wake();
-        f.order->RunAll();
-        if (f.order->steps() - steps > kContexts) throw std::runtime_error("seed " + std::to_string(seed) + ", somebody slept beside work: " + sql);
-        // Nobody goes on before the output has been full.
-        for (bool blocked = false; !blocked && !ended;) {
-          std::lock_guard lock(output->mutex);
-          const auto taken = output->TakeBatch(&blocked);
-          if (taken) rows += taken->num_rows();
-          ended = !taken;
-        }
-        if (ended && !output->finished) throw std::runtime_error("seed " + std::to_string(seed) + ", all sleep before the end: " + sql);
-        if (!ended) query->Wake();
+      try {
+        rows = f.order->RunForASlowCaller(f.session, f.session.Sql(sql), kMemory, threads);
+      } catch (const std::exception& error) {
+        throw std::runtime_error("seed " + std::to_string(seed) + ", " + error.what() + ": " + sql);
       }
-      f.order->RunToEnd(*query, threads);
       if (rows != expected) throw std::runtime_error(std::to_string(rows) + " rows: " + sql);
     }
 }

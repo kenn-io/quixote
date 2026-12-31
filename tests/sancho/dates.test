@@ -302,7 +302,7 @@ input days
 table result: each row of days
   keep id
   begin = midnight(day, "Europe/Berlin") == midnight(date(day), "EUROPE/BERLIN")
-  same  = date(ts, "utc") == date(ts, "UTC")
+  same  = date(ts, "utc") == date(ts + 0 s, "UTC")
   keep only id, begin, same
 ----
 id int64  begin boolean?  same boolean?

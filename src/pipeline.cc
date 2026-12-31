@@ -750,6 +750,9 @@ struct GroupOutput {
   std::shared_ptr<const BoundPlan> prefix;
   GroupPruning pruning;
 };
+// Set by a step that did not wake the others, because nothing that they can wait for has changed. The loop over the stages takes
+// it, see MakePipeline.
+thread_local bool owes_wake = false;
 
 class Pipeline final : public std::enable_shared_from_this<Pipeline>, public ScanOwner {
  public:
@@ -974,6 +977,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool host = input_->scan->ReadsHostFiles();
       // The application would have to read the dictionaries again for each part.
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      parts.keeps_rows = collect_;
       parts.end_row = RowsEnd();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
@@ -2061,14 +2065,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         const auto bytes = ahead_ && result ? FollowConsumer(slice_ordinal, *result) : 0;
         ordered_.Publish(slot, std::move(result), bytes);
-        if (scan_ && !plan_->row_limit && TakeWaiting(DrainOrdered())) wake_all = true;
+        // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
+        // work, all others would be woken for them.
+        if ((input_->channel || (scan_ && !plan_->row_limit)) && TakeWaiting(DrainOrdered())) wake_all = true;
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
       --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if (!scan_ || (eof_ && !active_)) wake_all = true;
+      if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
+      else if (!scan_) owes_wake = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
           active_ == 0 && current_ && table_index_ == input_->table->batches().size() &&
@@ -3295,6 +3302,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                ahead.seen_rows, static_cast<double>(ahead.max_rows));
     ahead.rows = std::max(ahead.rows, std::min(2 * ahead.rows, static_cast<uint64_t>(fits)));
     return bytes;
+  }
+
+  // Whether another context can wait for something that a step over a batch of the stage before has changed. Such batches
+  // can have a single row each, and to wake all contexts for each of them takes far longer than the step. Holds mutex_.
+  // A context that finds nothing to do in any stage sleeps until the next wake. From this step it can wait for
+  //  - the rest of the batch, of which each step takes a part: everybody who comes here,
+  //  - the next batch, which can be there without a wake of its own: the same,
+  //  - its turn to hand on rows: who has them, or has no place for more, and has set `ordered_waiting_`,
+  //  - memory that the batch has given back: a join or a sort in a stage before that has left the work to others,
+  //  - the end of the input: who merges, writes to disk or finishes. The caller looks at that, and at a flush to disk.
+  // Room for the stage before is no news of the step. Whoever takes a batch tells that at once. The stage after this one gets
+  // news with the rows. The stages before can have more to do, but this context comes to them itself. If it does not, because
+  // it has to wait first, it makes up for the wake, see `owes_wake`. Everything else wakes as if it were waited for: other
+  // kinds of input, and stages that share more than this between contexts, such as partitions, sets and long texts.
+  bool OthersMayWait() const {
+    if (!input_->channel || replay_ || radix_ || distinct_ || texts_ || spill_ || Page()) return true;
+    const bool rest = current_ && position_ < current_->num_rows();
+    return rest || input_->channel->has_batch.load(std::memory_order_acquire) || ordered_waiting_ || !HasRoom();
   }
 
   // Whether contexts that wait for their turn can go on, now that the scan has got further. `drained` says
@@ -7931,7 +7956,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     size_t seat;
     bool begins, blocked;
   };
-  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}](QueryState& query, std::size_t index) mutable {
+  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}, owes = false](QueryState& query, std::size_t index) mutable {
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
     auto release = [&] {
@@ -7941,6 +7966,19 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
+    bool passes = false;  // Whether it leaves out stages below, which can have work.
+    // Every way out. A context that is ready comes back at once, unless its own read or write is under way. If it does not come back,
+    // others can do what it has left out, and whoever has been spared a wake has to hear of that now.
+    const auto leave = [&](InvokeResult result) {
+      const bool back = result == InvokeResult::Ready && !query.HasOutstandingIO(index);
+      // A round of a recursion runs within a step. Only the loop around it knows if the context comes back.
+      if (owes && (!back || RunsAStep())) {
+        owes = false;
+        if (back) owes_wake = true;
+        else if (passes || result == InvokeResult::Ready) query.Wake();
+      }
+      return result;
+    };
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
     bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
@@ -7979,7 +8017,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) { pass(); continue; }
       if (stage.output->stopped) { pass(); continue; }
       if (stage.output->finished.load(std::memory_order_acquire)) {
-        if (last) { flush_deferred(); return InvokeResult::Finished; }
+        if (last) { flush_deferred(); return leave(InvokeResult::Finished); }
         i = stage.begin;
         continue;
       }
@@ -8002,6 +8040,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
       flush_deferred();
+      owes |= std::exchange(owes_wake, false);
       if (stage.producer) result = stage.producer->Publish(query, result);
       if (stage.output->limit_reached.exchange(false)) {
         StopStages(std::span(*stages).subspan(stage.begin, i - stage.begin));
@@ -8014,7 +8053,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
-        return InvokeResult::Waiting;
+        passes = true;
+        return leave(InvokeResult::Waiting);
       }
       release();
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
@@ -8029,10 +8069,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         continue;
       }
       // It waits for a read that has ended by now. Another file must not come before that, because nobody else can go on here.
-      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return InvokeResult::Ready;
-      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
-      if (last && result == InvokeResult::Finished) return result;
-      if (query.IsTerminal()) return InvokeResult::Cancelled;
+      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return leave(InvokeResult::Ready);
+      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return leave(result);
+      if (last && result == InvokeResult::Finished) return leave(result);
+      if (query.IsTerminal()) return leave(InvokeResult::Cancelled);
       const bool blocked = result == InvokeResult::OutputBlocked;
       if (blocked && !visits.empty()) visits.back().blocked = true;
       if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
@@ -8062,16 +8102,20 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       // A context waiting to publish must remain available when the output
       // slot opens or the preceding range finishes. Skip its input stages.
       if (blocked) {
+        passes |= stage.begin < i;
         i = stage.begin;
         continue;
       }
       // The next stage can read a file of its own: that of a sibling, or that of a part a recursion keeps. A
       // channel wait can fall through, but a context with a pending read must yield.
-      if (result == InvokeResult::Waiting && query.HasOutstandingIO(index)) return InvokeResult::Waiting;
+      if (result == InvokeResult::Waiting && query.HasOutstandingIO(index)) {
+        passes = true;
+        return leave(result);
+      }
       if (stage.parts && result == InvokeResult::Waiting) visits.push_back({&stage, i, i, index, true, false});
     }
     flush_deferred();
-    return InvokeResult::Waiting;
+    return leave(InvokeResult::Waiting);
   }, limit, false, std::move(cancel)};
 }
 }  // namespace quixote::detail

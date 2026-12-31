@@ -255,6 +255,27 @@ struct Lookup {
   std::array<uint8_t, kLookup> slots, valid;
   std::array<uint8_t, kLookup / 8> matches;
   std::array<uint16_t, kLookup> absent;
+  std::array<uint64_t, kLookup / 64> partners;  // a bit for each row that has one
+
+  // Sets `partners` from `groups`.
+  void SetPartners(uint32_t count) {
+    const RangeColumn none{reinterpret_cast<const std::byte*>(groups.data()), nullptr, 0, 4, -1, -1};  // `missing`
+    for (uint32_t i = 0; i < count; i += 64) {
+      const auto n = std::min(64u, count - i);
+      partners[i / 64] = ~RangeMask(none, i, n) & ~uint64_t{0} >> (64 - n);
+    }
+  }
+  // The first of the rows from `lane` to `end` that has a partner, or `end`.
+  uint32_t NextPartner(uint32_t lane, uint32_t end) const {
+    if (lane >= end) return end;
+    auto i = lane / 64;
+    auto word = partners[i] & ~uint64_t{0} << (lane % 64);
+    while (!word) {
+      if (++i * 64 >= end) return end;
+      word = partners[i];
+    }
+    return i * 64 + static_cast<uint32_t>(std::countr_zero(word));
+  }
 };
 
 struct Row { uint32_t batch, offset; };
@@ -998,45 +1019,36 @@ class IntegerIndex {
     }
   }
 
-  void Probe(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start,
+  // Whether Probe sets `partners` as well.
+  bool SetsPartners() const { return consecutive_ && !paired_; }
+  // Returns false if no row has a partner. Then it leaves out `groups`.
+  bool Probe(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start,
              uint32_t count, Lookup& s) const {
+    if (consecutive_) return ProbeSequence(batch, columns, start, count, s);
+    if (!slots_.empty() && !paired_) return ProbeSlots(batch, columns.front(), start, count, s);
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     Load(batch, columns, start, count, lanes, s);
-    if (consecutive_) {
-      for (uint32_t i = 0; i < count; ++i) {
-        const auto pos = uint64_t(lanes.first[i]) - uint64_t(range_.low);
-        const bool match = s.valid[i] && pos < KeyCount() &&
-            (!paired_ || second_[pos] == lanes.second[i]);
-        s.groups[i] = match ? (membership_ ? 0 : Payload(pos)) : missing;
-      }
-      return;
-    }
     if (!slots_.empty()) {
-      const auto slots = std::span(slots_).first(slots_.size() - size_t(paired_));
-      LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data());
-      if (paired_) {
-        if (second_.size() >= kPrefetchRows) {
-          for (const auto row : std::span(s.groups).first(count)) {
-            if (row == missing) continue;
-            __builtin_prefetch(second_.data() + row, 0, 1);
-          }
+      const auto slots = std::span(slots_).first(slots_.size() - 1);
+      if (!LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data())) return false;
+      if (second_.size() >= kPrefetchRows) {
+        for (const auto row : std::span(s.groups).first(count)) {
+          if (row == missing) continue;
+          __builtin_prefetch(second_.data() + row, 0, 1);
         }
-        for (uint32_t i = 0; i < count; ++i) {
-          const auto start = s.groups[i];
-          if (!s.valid[i] || start == missing) {
-            s.groups[i] = missing;
-            continue;
-          }
-          const auto slot = uint64_t(lanes.first[i]) - uint64_t(range_.low);
-          const auto row = FindPair(start, slots_[slot + 1], lanes.second[i]);
-          s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
-        }
-        return;
       }
-      if (Columns(batch)[columns.front()].validity.size())
-        for (uint32_t i = 0; i < count; ++i) if (!s.valid[i]) s.groups[i] = missing;
-      return;
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto start = s.groups[i];
+        if (!s.valid[i] || start == missing) {
+          s.groups[i] = missing;
+          continue;
+        }
+        const auto slot = uint64_t(lanes.first[i]) - uint64_t(range_.low);
+        const auto row = FindPair(start, slots_[slot + 1], lanes.second[i]);
+        s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
+      }
+      return true;
     }
     if (ordered_) {
       auto it = first_.begin();
@@ -1056,7 +1068,7 @@ class IntegerIndex {
             membership_ ? 0 : Payload(it - first_.begin());
         previous = key;
       }
-      return;
+      return true;
     }
     std::fill_n(lanes.result.begin(), count, missing);
     for (const auto& part : parts_) {
@@ -1072,9 +1084,76 @@ class IntegerIndex {
       });
     }
     std::copy_n(lanes.result.begin(), count, s.groups.begin());
+    return true;
   }
 
  private:
+  // With no gaps between the keys, whoever is in their range has a partner. A single row is the most common case. Of two keys,
+  // that goes for the first one.
+  bool ProbeSequence(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start, uint32_t count, Lookup& s) const {
+    const auto& col = Columns(batch)[columns.front()];
+    const bool wide = batch.schema().fields[columns.front()].type == Type::Int64;
+    const auto low = wide ? range_.low : std::max<int64_t>(range_.low, INT32_MIN);
+    const auto high = wide ? range_.high : std::min<int64_t>(range_.high, INT32_MAX);
+    if (low > high) return false;
+    const unsigned width = wide ? 8 : 4;
+    const RangeColumn keys{col.values.data() + col.offset * width,
+                           col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, col.offset, width, low, high};
+    uint64_t any = 0;
+    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, start + i, std::min(64u, count - i));
+    if (!any) return false;
+    const auto fill = [&]<class T>() {
+      for (uint32_t i = 0; i < count; i += 64) {
+        const auto n = std::min(64u, count - i);
+        auto* const groups = s.groups.data() + i;
+        const auto mask = s.partners[i / 64];
+        if (!mask) {
+          std::fill_n(groups, n, missing);
+          continue;
+        }
+        const auto* const values = keys.data + size_t(start + i) * sizeof(T);
+        for (uint32_t j = 0; j < n; ++j) {
+          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + j * sizeof(T)))) - uint64_t(range_.low);
+          groups[j] = mask >> j & 1 ? static_cast<uint32_t>(place) : missing;
+        }
+      }
+    };
+    if (wide) fill.template operator()<int64_t>();
+    else fill.template operator()<int32_t>();
+    if (paired_) {
+      swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+      auto& lanes = *storage.mutable_data();
+      Load(batch, columns, start, count, lanes, s);
+      for (uint32_t i = 0; i < count; ++i)
+        if (s.groups[i] != missing && (!s.valid[i] || second_[s.groups[i]] != lanes.second[i])) s.groups[i] = missing;
+    }
+    if (membership_ || !payload_.empty())
+      for (auto& group : std::span(s.groups).first(count)) if (group != missing) group = membership_ ? 0 : payload_[group];
+    return true;
+  }
+
+  bool ProbeSlots(const Batch& batch, std::size_t column, uint32_t start, uint32_t count, Lookup& s) const {
+    const auto& col = Columns(batch)[column];
+    const auto type = batch.schema().fields[column].type;
+    const auto find = [&](const int64_t* keys) { return LookupJoinSlots(slots_, range_.low, std::span(keys, count), s.groups.data()); };
+    // Most columns can be read where they are.
+    const auto* values = col.values.data() + (col.offset + start) * 8;
+    bool any;
+    if (type == Type::Int64 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
+      any = find(reinterpret_cast<const int64_t*>(values));
+    } else {
+      swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+      auto* const keys = storage.mutable_data()->first.data();
+      LoadKey(col, type, start, count, keys);
+      any = find(keys);
+    }
+    if (any && col.validity.size()) {
+      const auto* bits = reinterpret_cast<const uint8_t*>(col.validity.data());
+      for (uint32_t i = 0; i < count; ++i) if (!bits::GetBit(bits, col.offset + start + i)) s.groups[i] = missing;
+    }
+    return any;
+  }
+
   uint32_t FindPair(size_t start, size_t end, int64_t second) const {
     for (size_t i = start; i < end; ++i)
       if (second_[i] == second) return static_cast<uint32_t>(i);
@@ -1335,20 +1414,29 @@ class BuildStore {
     }
   }
 
+  // Puts the first partner of each row into `groups`.
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
+    if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
+  }
+  // Sets `partners` as well. If there are none, it returns false and leaves out both.
+  bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
+    if (!ProbeAny(batch, start, count, scratch)) return false;
+    if (!integer_.SetsPartners()) scratch.SetPartners(count);
+    return true;
+  }
+  // Returns false if no row has a partner. Then it leaves out `groups`.
+  bool ProbeAny(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (keyless_) {
       std::fill_n(scratch.groups.begin(), count, rows_.size() == 0 ? missing : 0u);
-      return;
+      return true;
     }
-    if (integer_.enabled) {
-      integer_.Probe(batch, plan_.left_keys, start, count, scratch);
-      return;
-    }
+    if (integer_.enabled) return integer_.Probe(batch, plan_.left_keys, start, count, scratch);
     KeyBatch keys{*this, Columns(batch), plan_.left_keys.data(), start};
     Find(keys, count, scratch);
     for (uint32_t i = 0; i < count; ++i)
       scratch.groups[i] = scratch.valid[i] && swiss_util::GetBit(scratch.matches.data(), i)
           ? chains_[scratch.groups[i]].first : missing;
+    return true;
   }
 
   // All scan filters of a join together stay within a share of the working
@@ -1943,10 +2031,13 @@ class BuildStore {
     const auto nleft = plan_.left.plan->schema.fields.size();  // `left` can have a number too, see GraceJoin.
     columns.reserve(schema.fields.size());
     std::pmr::vector<uint32_t> offsets(&resource);
-    offsets.reserve(pairs.size());
-    for (auto pair : pairs) offsets.push_back(pair.left);
-    const bool consecutive = std::adjacent_find(offsets.begin(), offsets.end(),
-        [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
+    offsets.resize(pairs.size());
+    uint32_t apart = 0;  // a bit wherever the rows are no run
+    for (uint32_t i = 0; i < pairs.size(); ++i) {
+      offsets[i] = pairs[i].left;
+      apart |= offsets[i] - pairs.front().left - i;
+    }
+    const bool consecutive = !apart;
     const bool use_map = !tested && !plan_.output_columns.empty();
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
@@ -2051,6 +2142,46 @@ class BuildStore {
     return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), sizeof(Offset)};
   }
 
+  // The same if most rows have no partner. Those that have one are `partners`.
+  template <class Offset>
+  Column GatherFewTexts(const std::shared_ptr<QueryBudget>& budget, std::span<const Pair> pairs, std::span<const uint32_t> partners,
+                        size_t nright, size_t c, uint64_t room) const {
+    constexpr uint64_t most = std::numeric_limits<Offset>::max();
+    auto offsets = MutableBuffer::Allocate(budget, (pairs.size() + 1) * sizeof(Offset));
+    auto* const ends = reinterpret_cast<Offset*>(offsets.data());
+    auto validity = MutableBuffer::Allocate(budget, (pairs.size() + 7) / 8);
+    auto* const valid = reinterpret_cast<uint8_t*>(validity.data());
+    std::memset(valid, 0, validity.size());
+    // Calls `each` with the row, the text and its size, for all rows with a text.
+    const auto visit = [&](const auto& each) {
+      for (const auto i : partners) {
+        const auto ref = rows_[pairs[i].right];
+        const auto& view = views_[size_t(ref.batch) * nright + c];
+        const auto row = view.offset + ref.offset;
+        if (view.valid && !bits::GetBit(view.valid, row)) continue;
+        Offset bounds[2];
+        std::memcpy(bounds, view.offsets + row * sizeof(Offset), sizeof(bounds));
+        each(i, view.data + bounds[0], static_cast<size_t>(bounds[1] - bounds[0]));
+      }
+    };
+    uint64_t end = 0;
+    size_t filled = 0;  // the rows before this one have their first byte
+    visit([&](uint32_t i, const std::byte*, size_t size) {
+      std::fill(ends + filled, ends + i + 1, static_cast<Offset>(end));
+      filled = i + 1;
+      end += size;
+      bits::SetBitTo(valid, i, true);
+    });
+    if (end > std::min(room, most)) {
+      if (room <= most) return {};
+      throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 32-bit offsets");
+    }
+    std::fill(ends + filled, ends + pairs.size() + 1, static_cast<Offset>(end));
+    auto values = MutableBuffer::Allocate(budget, end);
+    visit([&](uint32_t i, const std::byte* text, size_t size) { if (size) std::memcpy(values.data() + ends[i], text, size); });
+    return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), sizeof(Offset)};
+  }
+
   // Appends output columns schema.fields[out...], which all read the build
   // side: `build_column(out)` is the build column of output column `out`.
   // `offsets` is scratch with one entry for each pair. Returns false if the
@@ -2085,6 +2216,14 @@ class BuildStore {
       }
       return true;
     }
+    // If most rows have no partner, a column begins as all null, and only the others are written.
+    size_t present = 0;
+    for (uint32_t i = 0; i < pairs.size(); ++i) {
+      offsets[present] = i;
+      present += pairs[i].right != missing;
+    }
+    const bool few = present < pairs.size() / 2;
+    const auto partners = std::span<const uint32_t>(offsets).first(present);
     const auto nright = plan_.right.plan->schema.fields.size();
     for (; out < schema.fields.size(); ++out) {
       if (tested && !tested_[out]) {
@@ -2113,8 +2252,10 @@ class BuildStore {
         continue;
       }
       if (field.type.has_byte_offsets()) {
-        columns.push_back(field.type.offset_width() == 8 ? GatherBuildTexts<int64_t>(budget, pairs, nright, c, room)
-                                                         : GatherBuildTexts<int32_t>(budget, pairs, nright, c, room));
+        const auto gather = [&]<class Offset>() {
+          return few ? GatherFewTexts<Offset>(budget, pairs, partners, nright, c, room) : GatherBuildTexts<Offset>(budget, pairs, nright, c, room);
+        };
+        columns.push_back(field.type.offset_width() == 8 ? gather.template operator()<int64_t>() : gather.template operator()<int32_t>());
         if (!TakeRoom(field.type, columns.back(), room)) return false;
         continue;
       }
@@ -2123,20 +2264,24 @@ class BuildStore {
       const auto width = narrow ? narrow : ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);
       auto* data = values.data();
-      if (!width) std::memset(data, 0, bitmap);
+      if (few || !width) std::memset(data, 0, width ? width * pairs.size() : bitmap);
       MutableBuffer validity;
+      uint8_t* valid = nullptr;
+      const auto begin_validity = [&](int bits) {
+        validity = MutableBuffer::Allocate(budget, bitmap);
+        valid = reinterpret_cast<uint8_t*>(validity.data());
+        std::memset(valid, bits, bitmap);
+      };
+      if (few && field.nullable) begin_validity(0);
       auto copy = [&]<size_t Width>() {
         auto mark_null = [&](size_t i) {
           if constexpr (Width) std::memset(data + i * Width, 0, Width);
           if (!field.nullable) return;
-          if (!validity.size()) {
-            validity = MutableBuffer::Allocate(budget, bitmap);
-            std::memset(validity.data(), 0xff, bitmap);
-          }
-          swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
+          if (!valid) begin_validity(0xff);
+          swiss_util::ClearBit(valid, i);
         };
         if constexpr (Width == 4 || Width == 8) {
-          if (rows_.size() >= kPrefetchRows) {
+          if (rows_.size() >= kPrefetchRows && !few) {
             std::array<const std::byte*, 32> addresses;
             for (size_t start = 0; start < pairs.size(); start += addresses.size()) {
               const auto n = std::min(addresses.size(), pairs.size() - start);
@@ -2155,8 +2300,8 @@ class BuildStore {
             return;
           }
         }
-        for (size_t i = 0; i < pairs.size(); ++i) {
-          const bool present = visit(i, [&](const PayloadView& col, uint64_t row) {
+        const auto copy_one = [&](size_t i) {
+          return visit(i, [&](const PayloadView& col, uint64_t row) {
             if constexpr (Width == 0) {
               if (bits::GetBit(reinterpret_cast<const uint8_t*>(col.data), row))
                 data[i / 8] |= std::byte(1u << (i % 8));
@@ -2172,7 +2317,11 @@ class BuildStore {
               std::memcpy(data + i * Width, col.data + row * Width, Width);
             }
           });
-          if (!present) mark_null(i);
+        };
+        if (few) {
+          for (const auto i : partners) if (copy_one(i) && valid) bits::SetBitTo(valid, i, true);
+        } else {
+          for (size_t i = 0; i < pairs.size(); ++i) if (!copy_one(i)) mark_null(i);
         }
       };
       VisitPayloadWidth(width, copy);
@@ -2620,32 +2769,37 @@ void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
   while (p.lane < p.count && visited < kPairs) {
     if (p.lane == p.probed) {
       const auto n = std::min(kLookup, p.count - p.lane);
-      store.Probe(*p.left, p.begin + p.lane, n, p.lookup);
       p.probed += n;
+      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) {
+        p.lane = p.probed;
+        continue;
+      }
       p.next = p.lookup.groups[0];
     }
-    if (p.next != missing) {
-      const uint32_t head = p.lookup.groups[p.lane % kLookup];
-      if (p.next == head && matched.Test(head, std::memory_order_acquire)) {
-        p.next = missing;
-      } else {
-        // Mark tail links before the chain head so another context only skips
-        // the chain once every duplicate build row in it has been marked.
-        uint32_t cur = p.next == head ? store.Next(head) : p.next;
-        while (cur != missing && visited < kPairs) {
-          matched.Set(cur, std::memory_order_relaxed);
-          cur = store.Next(cur);
-          ++visited;
-        }
-        if (cur != missing) {
-          p.next = cur;
-          return;
-        }
-        matched.Set(head, std::memory_order_release);
-        ++visited;
-        p.next = missing;
-      }
+    if (p.next == missing) {
+      const auto at = p.lane % kLookup, end = at + (p.probed - p.lane), found = p.lookup.NextPartner(at, end);
+      p.lane += found - at;
+      if (found == end) continue;
+      p.next = p.lookup.groups[found];
     }
+    const uint32_t head = p.lookup.groups[p.lane % kLookup];
+    if (p.next != head || !matched.Test(head, std::memory_order_acquire)) {
+      // Mark tail links before the chain head so another context only skips
+      // the chain once every duplicate build row in it has been marked.
+      uint32_t cur = p.next == head ? store.Next(head) : p.next;
+      while (cur != missing && visited < kPairs) {
+        matched.Set(cur, std::memory_order_relaxed);
+        cur = store.Next(cur);
+        ++visited;
+      }
+      if (cur != missing) {
+        p.next = cur;
+        return;
+      }
+      matched.Set(head, std::memory_order_release);
+      ++visited;
+    }
+    p.next = missing;
     ++p.lane;
     if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
   }
@@ -4273,6 +4427,7 @@ class JoinState {
     }
     if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
+      local.lookup.SetPartners(local.count);
       local.next = local.lookup.groups[0];
       if (local.range) {
         local.range->bound.reset();
@@ -4442,12 +4597,17 @@ class JoinState {
       while (p.lane < p.count) {
         const auto n = std::min(kLookup, p.count - p.lane);
         const auto begin = p.begin + p.lane;
-        store_->Probe(*p.left, begin, n, p.lookup);
+        p.lane += n;
+        if (!store_->ProbeAny(*p.left, begin, n, p.lookup)) {
+          if (semi) continue;
+          std::iota(p.selection.begin() + staying, p.selection.begin() + staying + n, begin);
+          staying += n;
+          continue;
+        }
         for (uint32_t i = 0; i < n; ++i) {
           p.selection[staying] = begin + i;
           staying += (p.lookup.groups[i] != missing) == semi;
         }
-        p.lane += n;
       }
       p.staying = static_cast<uint32_t>(staying);
       p.taken = 0;
@@ -4484,26 +4644,65 @@ class JoinState {
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
-    const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    if (KeepUnmatchedLeft(plan_.type)) ExpandPairs<true>(p);
+    else ExpandPairs<false>(p);
+    Emit(p, query);
+  }
+
+  // Of a join without other conditions that keeps the left rows without a partner or drops them. In `next` is the next partner of the
+  // row `lane` if it had one already, or else nothing.
+  template <bool keep_left>
+  void ExpandPairs(ProbeContext& p) {
     while (p.lane < p.count && p.result.size() < p.most) {
+      if (p.next != missing) {
+        p.result.push_back({p.begin + p.lane, p.next});
+        p.next = store_->Next(p.next);
+        p.lane += p.next == missing;
+        continue;
+      }
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
-        store_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
         p.probed += n;
-        p.next = p.lookup.groups[0];
+        if (!store_->ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) {
+          if (keep_left) p.lookup.partners.fill(0);
+          else p.lane = p.probed;
+        }
+        if (p.lane == p.probed) continue;
       }
-      const auto left = p.begin + p.lane;
-      if (p.next != missing) {
-        p.result.push_back({left, p.next});
-        p.next = store_->Next(p.next);
-        if (p.next != missing) continue;
-      } else if (keep_left) {
-        p.result.push_back({left, missing});
+      // The rows of one word. Whether a single one has a partner is hard to foresee, so the loops without `keep_left` do not depend on it.
+      const auto at = p.lane % kLookup, end = std::min(at / 64 * 64 + 64, at + p.probed - p.lane), first = p.begin + p.lane - at;
+      auto word = p.lookup.partners[at / 64] & ~uint64_t{0} << (at % 64);
+      std::array<Pair, 64> pairs;
+      const auto room = p.most - p.result.size();
+      size_t n = 0;
+      auto next = missing;
+      auto lane = at;
+      if constexpr (keep_left) {
+        const auto stop = static_cast<uint32_t>(std::min<size_t>(end, at + room));
+        if (!word) {
+          for (; lane < stop; ++lane) pairs[n++] = {first + lane, missing};
+        } else {
+          while (lane < stop) {
+            const auto right = p.lookup.groups[lane];
+            pairs[n++] = {first + lane, right};
+            if (right != missing && (next = store_->Next(right)) != missing) break;
+            ++lane;
+          }
+        }
+        p.lane += lane - at;
+      } else {
+        while (word && n < room && next == missing) {
+          lane = at / 64 * 64 + static_cast<uint32_t>(std::countr_zero(word));
+          word &= word - 1;
+          const auto right = p.lookup.groups[lane];
+          pairs[n++] = {first + lane, right};
+          next = store_->Next(right);
+        }
+        p.lane += (next != missing ? lane : word ? lane + 1 : end) - at;
       }
-      ++p.lane;
-      if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+      p.result.insert(p.result.end(), pairs.begin(), pairs.begin() + n);
+      p.next = next;
     }
-    Emit(p, query);
   }
 
   // Makes a batch of the first rows in `result`, at most of so many. The others wait for the next call.
@@ -4644,7 +4843,7 @@ class JoinState {
             candidates.push_back({begin + lane, next});
           next = store_->Next(next);
         }
-        if (next == missing && ++lane < count) next = p.lookup.groups[lane];
+        if (next == missing && (lane = p.lookup.NextPartner(lane + 1, count)) < count) next = p.lookup.groups[lane];
       }
       p.lane = lane;
       p.next = next;
@@ -4674,6 +4873,11 @@ class JoinState {
       return;
     }
     const bool keep_left = KeepUnmatchedLeft(plan_.type), left_only = LeftOnly(plan_.type);
+    if (!keep_left && !left_only) {
+      for (const auto i : selected) p.result.push_back(pairs[i]);
+      p.matched = false;
+      return Emit(p, query);
+    }
     const bool semi = plan_.type == JoinType::LeftSemi, keep_unmatched = keep_left || plan_.type == JoinType::LeftAnti;
     std::size_t i = 0, selected_at = 0;
     bool matched = p.matched;

@@ -433,6 +433,10 @@ files are unsupported.
 - `SELECT min(column), max(column)` without a filter reads no data of row groups whose
   statistics have the two values. That is also so for something that only rises or only falls with
   the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`.
+- For a `REAL` or `DOUBLE` the two values are not enough, because statistics leave out NaN, which
+  is the largest value here. They count if the file says that it has no NaN, as DuckDB writes, or
+  if the dictionary of the column shows it, as in most files of Arrow and pandas. The scan then
+  reads only the dictionary. Otherwise it reads the column.
 - If a query needs a column only for `count(column)`, the scan does not read it in
   row groups without a NULL there, as the statistics tell. Damaged data in it stays
   unnoticed too. So use another function, such as `max(length(name))`, to check that a

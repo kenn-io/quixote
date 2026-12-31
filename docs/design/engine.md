@@ -925,6 +925,20 @@ and close. Define cancellation and partial-file cleanup before exposing the
 Python sink. Cross-read output with official readers; do not validate it only
 with our own reader. Keep writer throughput as a separate measurement from scans.
 
+The writer has many row groups at once, so that each thread has a column to encode.
+One thread at a time fills the next group from the input. Any thread takes a column
+of any full group, the oldest first, and leaves the result with the group. All
+columns that are ready go to the file together, in its order. So the order of the
+rows, the size of the groups and the bytes do not depend on the threads.
+
+Rows cannot be given back once the writer has them. So a further group begins only
+if there is room for what all of them can need, and the stages below can still take
+twice what they once had. If an encoder is refused memory, it drops its column,
+later groups drop those that they have finished, and the writer goes on with one
+group at a time. The query fails only if a single encoder does not get what it needs.
+With one full group no more encoders than columns take turns, because each keeps
+its buffers.
+
 ## Python interface
 
 **Semantic difference from Polars:** empty or all-null sums return null here;
