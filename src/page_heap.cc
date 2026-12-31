@@ -103,8 +103,10 @@ void PageHeap::Extents::Add(uintptr_t at, std::size_t bytes) {
     const auto entry = by_size.emplace(size, begin).first;
     try { by_address.emplace_hint(after, at, bytes); }
     catch (...) { by_size.erase(entry); throw; }
+    total += bytes;
     return;
   }
+  total += bytes;
   // The nodes of a neighbour serve the joined space, so nothing is allocated under the lock.
   const auto& neighbour = joins_before ? *before : *after;
   auto by_size_node = by_size.extract(std::pair{neighbour.second, neighbour.first});
@@ -125,6 +127,8 @@ void PageHeap::Extents::Add(uintptr_t at, std::size_t bytes) {
 uintptr_t PageHeap::Extents::Take(std::size_t bytes) noexcept {
   const auto fit = by_size.lower_bound({bytes, 0});
   if (fit == by_size.end()) return 0;
+  total -= bytes;
+  least = std::min(least, total);
   const auto [size, at] = *fit;
   if (size == bytes) {
     by_address.erase(at);
@@ -322,29 +326,31 @@ void PageHeap::MakeRoomSlow(uint64_t others) noexcept {
   }
 }
 
+bool PageHeap::ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept {
+  std::pair<uintptr_t, std::size_t> piece;
+  {
+    std::lock_guard lock(shard.mutex);
+    const auto bytes = std::min({uint64_t{kPiece}, most, shard.kept.total - std::min(shard.kept.total, keep)});
+    piece = shard.kept.TakeUpTo(static_cast<std::size_t>((bytes + kPage - 1) & ~uint64_t{kPage - 1}));
+    if (!piece.second) return false;
+    NoteLargest(shard);
+    leaving_.fetch_add(piece.second, std::memory_order_seq_cst);
+    stored_.fetch_sub(piece.second, std::memory_order_seq_cst);
+  }
+  Return(piece.first, piece.second);
+  std::lock_guard lock(shard.mutex);
+  // Without memory to note them, the addresses stay unused.
+  try { shard.empty.Add(piece.first, piece.second); } catch (...) {}
+  return true;
+}
+
 void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
   const auto home = Home();
   for (std::size_t i = 0; i < shard_count_;) {
     const auto stored = stored_.load(std::memory_order_seq_cst);
     if (stored <= most || (uses != kAnyUse && Uses() != uses)) return;
     auto& shard = shards_[(home + i) % shard_count_];
-    if (!shard.largest.load(std::memory_order_relaxed)) { ++i; continue; }
-    const auto excess = (stored - most + kPage - 1) & ~uint64_t{kPage - 1};
-    std::pair<uintptr_t, std::size_t> piece;
-    {
-      std::lock_guard lock(shard.mutex);
-      piece = shard.kept.TakeUpTo(static_cast<std::size_t>(std::min<uint64_t>(kPiece, excess)));
-      if (piece.second) {
-        NoteLargest(shard);
-        leaving_.fetch_add(piece.second, std::memory_order_seq_cst);
-        stored_.fetch_sub(piece.second, std::memory_order_seq_cst);
-      }
-    }
-    if (!piece.second) { ++i; continue; }
-    Return(piece.first, piece.second);
-    std::lock_guard lock(shard.mutex);
-    // Without memory to note them, the addresses stay unused.
-    try { shard.empty.Add(piece.first, piece.second); } catch (...) {}
+    if (!shard.largest.load(std::memory_order_relaxed) || !ShrinkPart(shard, 0, stored - most)) ++i;
   }
 }
 
@@ -358,6 +364,21 @@ bool PageHeap::Tick() noexcept {
   const auto uses = Uses();
   if (uses != std::exchange(seen_uses_, uses)) quiet_ = 0;
   else if (++quiet_ >= kQuietTicks) Shrink(0, uses);
+  const auto now = ticks_++ % kSpareTicks;
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    auto& shard = shards_[i];
+    uint64_t keep;
+    {
+      std::lock_guard lock(shard.mutex);
+      shard.spare[now] = std::exchange(shard.kept.least, shard.kept.total);
+      const auto spare = *std::ranges::min_element(shard.spare);
+      if (!spare) continue;
+      for (auto& before : shard.spare) before -= spare;
+      keep = shard.kept.total - spare;  // What was left over all the time is still there.
+    }
+    // Ends early if somebody takes the memory now.
+    while (ShrinkPart(shard, keep, kPiece)) {}
+  }
   return !kept();
 }
 
