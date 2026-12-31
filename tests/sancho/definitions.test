@@ -453,6 +453,55 @@ table result: each row of costs where fee is present
 id int64  paid float64  a float64
 1  5.0  5.0
 
+# The same of the only row of a table that can be empty.
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+
+table whole: one group of costs
+  n = count()
+  fee = max(fee)
+
+table few: each row of whole where n >= 10
+  keep n
+  define rows_ = float(n)
+  define words = "many" if n > 2 else "few"
+
+table result: each row of costs
+  a = few.rows_
+  b = few.words
+----
+id int64  a float64?  b utf8?
+1  NULL  NULL
+2  NULL  NULL
+3  NULL  NULL
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+
+table whole: one group of costs
+  n = count()
+  fee = max(fee)
+
+table few: each row of whole where n >= 3
+  keep n
+  define rows_ = float(n)
+  define words = "many" if n > 2 else "few"
+
+table result: each row of costs
+  a = few.rows_
+  b = few.words
+----
+id int64  a float64?  b utf8?
+1  3.0  many
+2  3.0  many
+3  3.0  many
+
 # The condition is for the rows of the table, also if each of them looks into another one.
 statement ok
 CREATE TABLE limits AS SELECT * FROM (VALUES ('A', 10.0::DOUBLE), ('B', 4.0)) AS t(sym, most)
