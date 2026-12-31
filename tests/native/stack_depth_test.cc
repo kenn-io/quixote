@@ -286,10 +286,10 @@ void RunFailing(const char* api, const std::function<std::string(const std::stri
 }
 
 // Runs every form at every size through `run`, which returns the error or an empty string.
-void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
+void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run, std::span<const size_t> sizes = kSizes) {
   for (const auto& form : forms) {
     std::fprintf(stderr, "%s, %s\n", api, form.name);
-    for (size_t size : kSizes) {
+    for (size_t size : sizes) {
       if (size > form.most) break;
       const auto error = run(form.sql(size));
       if (!error.empty() && !IsDepthError(error)) {
@@ -464,7 +464,7 @@ void LongChainTest() {
 }
 
 // Programs in Sancho have a parser and a checker of their own.
-void SanchoTest() {
+void SanchoTest(std::span<const size_t> sizes = kSizes) {
   Session session(Runtime::Make({.cpu_threads = 1}));
   (void)session.Execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x");
   (void)session.Execute("CREATE TABLE c AS SELECT 'a' AS s, 'a' AS x");
@@ -522,7 +522,7 @@ void SanchoTest() {
       {"many other rows", [&](size_t n) { return row("0" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = count(t as o through ts where o.s == s and o.x > " + std::to_string(i) + ")"; })); }, 40, 200},
       {"keys in keys", [&](size_t n) { return "input c\n  key s : text\n  x : text\n\ntable r: each row of c\n  y = " + Repeat("c[", n) + "s" + Repeat("].x", n) + "\n"; }, 40, 200},
       {"times that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "ts") + " - 1 s"; }) + "\n  z = last(t of s through a" + std::to_string(n - 1) + ").x"); }, 300, 700},
-  }, run);
+  }, run, sizes);
   // These are refused at every size, and only a stack that is too small for them would end the program.
   const auto refused = [&](const char* name, const std::function<std::string(size_t)>& program) {
     std::fprintf(stderr, "sancho, refused %s\n", name);
@@ -741,7 +741,10 @@ int main() {
   OnSmallStack(NestedExpressionTest);
   OnSmallStack(LongUnionTest);
   OnSmallStack(LongChainTest);
-  OnSmallStack(SanchoTest);
+  OnSmallStack([] { SanchoTest(); });
+  // A thread can get a larger stack than it has asked for. There the limits for depth and for work come first.
+  constexpr size_t kBelowTheLimit[] = {990};
+  if (!kLargeFrames) OnSmallStack([&] { SanchoTest(kBelowTheLimit); }, 4 * kSmallStack);
   OnSmallStack(AdbcTest);
   return 0;
 }

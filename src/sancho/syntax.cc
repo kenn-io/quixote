@@ -79,8 +79,7 @@ namespace {
 void NeedSettled(const Node& body, const std::string& name) {
   std::vector<const Node*> rows;  // Those around that have a name.
   const auto walk = [&](const Node& node, const auto& self) -> void {
-    detail::CheckStack();
-    detail::ChargePlanWork();
+    detail::CheckStack();  // Whoever has made the body has counted its nodes as work.
     if (node.kind == Node::Kind::Name) throw EngineError(ErrorCode::Internal, "'" + node.text + "' in `" + name + "` has no meaning of its own");
     const auto& parts = node.parts;
     const auto named = [&](const Node* r) { return r->alias == parts[0]->text && r->place.use == parts[0]->place.use; };
