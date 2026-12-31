@@ -290,7 +290,8 @@ A data set that grows over years often has other columns in its later files: a n
 matters for a query that reads such a column. `SELECT count(*) FROM 'trips/*.parquet'` always
 works. `sum(riders)` fails if `riders` has two types, and the error names both files and both
 types. Names that differ in upper and lower case only are one column, with the name that it
-has in the first file.
+has in the first file. But if any of the files has two such names, each of them is a column of
+its own.
 
 With `union_by_name` the columns of all files are read together:
 

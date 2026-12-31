@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "batch.h"
 #include "sql/catalog.h"
@@ -44,30 +48,26 @@ std::vector<Part> PartsOf(const FileMetadata& file, size_t number) {
   return parts;
 }
 
-// The columns of all files, in the order in which they appear.
+// The columns of all files, in the order in which they appear. Names in other letters are one column, unless any file has two of them.
+// Then each spelling is a column of its own in all files, whatever their order is.
 std::vector<Column> MatchByName(std::span<const FileMetadata> files) {
-  std::vector<Column> columns;
-  std::unordered_map<std::string_view, size_t> exact;
-  std::unordered_map<std::string, size_t> folded;  // The first one with these letters.
+  std::vector<std::vector<Part>> parts;
+  std::unordered_set<std::string> apart;  // Names in small letters.
   for (size_t f = 0; f < files.size(); ++f) {
-    auto parts = PartsOf(files[f], f);
-    const auto taken = [&](size_t c) { return !columns[c].parts.empty() && columns[c].parts.back().file == f; };
-    // First those with the very name, which another one must not take.
-    std::vector<const Part*> others;
-    for (const auto& part : parts) {
-      if (const auto at = exact.find(part.name); at != exact.end()) columns[at->second].parts.push_back(part);
-      else others.push_back(&part);
-    }
-    for (const auto* part : others) {
-      const auto [at, fresh] = folded.try_emplace(FoldAscii(part->name), columns.size());
-      if (!fresh && !taken(at->second)) {
-        columns[at->second].parts.push_back(*part);
-        continue;
-      }
-      exact.emplace(part->name, columns.size());
-      columns.push_back({part->name, {*part}});
-    }
+    std::unordered_map<std::string, std::string_view> spelled;
+    for (const auto& part : parts.emplace_back(PartsOf(files[f], f)))
+      if (const auto [at, fresh] = spelled.try_emplace(FoldAscii(part.name), part.name); !fresh && at->second != part.name) apart.insert(at->first);
   }
+  std::vector<Column> columns;
+  std::unordered_map<std::string, size_t> known;
+  for (const auto& file : parts)
+    for (const auto& part : file) {
+      auto name = FoldAscii(part.name);
+      if (apart.contains(name)) name = part.name;
+      const auto [at, fresh] = known.try_emplace(std::move(name), columns.size());
+      if (fresh) columns.push_back({part.name, {}});
+      columns[at->second].parts.push_back(part);
+    }
   return columns;
 }
 

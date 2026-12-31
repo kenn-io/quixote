@@ -283,9 +283,9 @@ def test_names_that_differ_in_letter_case(session, tmp_path):
         session.scan_parquet(both, columns=["X"])
     kinds = write(tmp_path, h={"x": pa.array([1.5], pa.float32())}, i={"X": [7], "x": pa.array([2.5], pa.float32())})
     assert rows(session.scan_parquet(kinds, columns=["X"], union_by_name=True)).to_pydict() == {"X": [None, 7]}
-    # One column is never two of them.
+    # So a third spelling is a third column.
     apart = write(tmp_path, f={"Ab": [1], "aB": [10]}, g={"AB": [2]})
-    assert rows(session.scan_parquet(apart, union_by_name=True)).to_pylist() == [{"Ab": 1, "aB": 10}, {"Ab": 2, "aB": None}]
+    assert rows(session.scan_parquet(apart, union_by_name=True)).to_pylist() == [{"Ab": 1, "aB": 10, "AB": None}, {"Ab": None, "aB": None, "AB": 2}]
 
 
 @pytest.mark.parametrize("kinds", [(pa.float32(), pa.float32(), pa.int64(), pa.float32()), (pa.float32(), pa.float32(), pa.float32(), pa.float64()),
@@ -307,6 +307,31 @@ def test_every_pair_of_files_with_such_names(session, tmp_path, kinds):
             if not apart:
                 sql = f"SELECT {name.swapcase()} AS v FROM {read(paths, union_by_name='true')} ORDER BY k"
                 assert rows(session.sql(sql))["v"].to_pylist() == values, (names, name)
+
+
+def test_every_three_files_with_such_names(session, tmp_path):
+    """One file with both names decides for all, also for those before it."""
+    kinds = {"a": pa.int64(), "A": pa.float32()}
+    sets = [(), ("a",), ("A",), ("a", "A"), ("A", "a")]
+    written = {(file, own): write(tmp_path, **{f"{file}_{number}": {"k": [file], **{name: pa.array([10 * file + (name == "A")], kinds[name]) for name in own}}})[0]
+               for file in range(3) for number, own in enumerate(sets)}
+    for names in itertools.product(sets, repeat=3):
+        paths = [written[file, own] for file, own in enumerate(names)]
+        apart = any(len(own) == 2 for own in names)
+        found = [*dict.fromkeys(name for own in names for name in own)][:2 if apart else 1]
+        cells = {name: [10 * file + (own[0] if own and not apart else name).isupper() if (name in own if apart else own) else None for file, own in enumerate(names)] for name in found}
+        result = rows(session.scan_parquet(paths, union_by_name=True).sort("k"))
+        assert result.schema.names == ["k", *found] and result.to_pydict() == {"k": [0, 1, 2], **cells}, names
+        for name in found:
+            assert rows(session.scan_parquet(paths, columns=["k", name], union_by_name=True).sort("k")).to_pydict() == {"k": [0, 1, 2], name: cells[name]}, (names, name)
+        # The same files in another order give the same columns and rows. Only one column for both names is called as in the first file.
+        spelled = str if apart else str.lower
+        for order in itertools.permutations(paths):
+            again = rows(session.scan_parquet(list(order), union_by_name=True).sort("k")).to_pydict()
+            assert {spelled(name): column for name, column in again.items() if name != "k"} == {spelled(name): column for name, column in cells.items()} and again["k"] == [0, 1, 2], (names, order)
+        # Without the option, a query can read what all files have.
+        if apart and all(name in own for own in names for name in found[:1]):
+            assert rows(session.scan_parquet(paths, columns=["k", found[0]]).sort("k")).to_pydict() == {"k": [0, 1, 2], found[0]: cells[found[0]]}, names
 
 
 @pytest.mark.parametrize("form", ["dictionary", "plain", "delta"])
