@@ -1,11 +1,15 @@
-import numpy as np
+# SPDX-License-Identifier: MIT
+"""Dictionary-entry string predicates, byte lengths, and selective hydration on Arrow tables."""
+
+import random
+
 import pyarrow as pa
 import pytest
 import quixote as qe
 
 
 def _make_shared_dict_table(idx_type, val_type, rows=12_000, n_dict=6_000, chunks=3, slice_dict=False):
-    rng = np.random.default_rng(17)
+    rng = random.Random(17)
     if idx_type == pa.int8():
         n_dict = min(n_dict, 100)
     raw_entries = []
@@ -29,13 +33,12 @@ def _make_shared_dict_table(idx_type, val_type, rows=12_000, n_dict=6_000, chunk
     id_chunks = []
     chunk_rows = rows // chunks
     for c in range(chunks):
-        codes = rng.integers(0, dlen, size=chunk_rows)
-        mask = rng.random(chunk_rows) < 0.07
-        idx = pa.array(codes, type=idx_type, mask=mask)
+        codes = [None if rng.random() < 0.07 else rng.randrange(dlen) for _ in range(chunk_rows)]
+        idx = pa.array(codes, type=idx_type)
         da = pa.DictionaryArray.from_arrays(idx, dict_arr)
         dict_chunks.append(da)
         flat_chunks.append(da.cast(val_type))
-        id_chunks.append(pa.array(np.arange(c * chunk_rows, (c + 1) * chunk_rows, dtype=np.int64)))
+        id_chunks.append(pa.array(range(c * chunk_rows, (c + 1) * chunk_rows), type=pa.int64()))
     return (
         pa.table({"id": pa.chunked_array(id_chunks), "k": pa.chunked_array(dict_chunks)}),
         pa.table({"id": pa.chunked_array(id_chunks), "k": pa.chunked_array(flat_chunks)}),
@@ -75,12 +78,12 @@ def test_shared_dictionary_predicates_and_hydration(idx_type, val_type):
 
 
 def test_multi_dict_and_oversized_dict_fallback():
-    rng = np.random.default_rng(99)
+    rng = random.Random(99)
     # Multi-dict (non-unified) chunks.
     chunks, flats = [], []
     for c in range(4):
         d = pa.array([f"c{c}_google_{i}" if i % 5 == 0 else f"c{c}_other_{i}" for i in range(1000)], type=pa.string())
-        da = pa.DictionaryArray.from_arrays(pa.array(rng.integers(0, 1000, 2000), type=pa.int32()), d)
+        da = pa.DictionaryArray.from_arrays(pa.array([rng.randrange(1000) for _ in range(2000)], type=pa.int32()), d)
         chunks.append(da)
         flats.append(da.cast(pa.string()))
     t_multi = pa.table({"k": pa.chunked_array(chunks)})
@@ -88,7 +91,7 @@ def test_multi_dict_and_oversized_dict_fallback():
 
     # Oversized dictionary (dict_rows < entries).
     big_d = pa.array([f"rare_google_{i}" if i % 7 == 0 else f"rare_{i}" for i in range(10_000)], type=pa.string())
-    da_over = pa.DictionaryArray.from_arrays(pa.array(rng.integers(0, 10_000, 500), type=pa.int32()), big_d)
+    da_over = pa.DictionaryArray.from_arrays(pa.array([rng.randrange(10_000) for _ in range(500)], type=pa.int32()), big_d)
     t_over = pa.table({"k": da_over})
     t_over_flat = pa.table({"k": da_over.cast(pa.string())})
 
@@ -133,11 +136,10 @@ def test_shared_dictionary_avoids_32bit_offset_overflow():
     big_b = "b" * 16380 + "needle" + "b" * 16382
     d = pa.array([big_a, big_b], type=pa.string())
     n = 70_000
-    codes = np.zeros(n, dtype=np.int32)
-    codes[::7000] = 1  # 10 rows match
+    codes = [1 if i % 7000 == 0 else 0 for i in range(n)]  # 10 rows match
     t = pa.table({
-        "id": pa.array(np.arange(n, dtype=np.int64)),
-        "k": pa.DictionaryArray.from_arrays(pa.array(codes), d),
+        "id": pa.array(range(n), type=pa.int64()),
+        "k": pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), d),
     })
     rt = qe.Runtime(cpu_threads=4, memory_limit=256 * 1024 * 1024)
     try:

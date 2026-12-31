@@ -430,7 +430,17 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     session.RegisterQuery("huge", interop::ScanTable(session, fix.Table()));
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM huge WHERE k LIKE '%needle%'").Collect()) == 10);
     CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM huge").Collect()) == int64_t{70000} * 32768);
-    CHECK(Number(session.Sql("SELECT sum(id)::BIGINT AS s FROM (SELECT id, k FROM huge WHERE id = 5) x").Collect()) == 5);
+    // Collect the filtered row directly so the planner does not prune k; verifies late selective hydration.
+    const auto one = session.Sql("SELECT id, k FROM huge WHERE id = 5").Collect();
+    CHECK(one.num_rows() == 1);
+    CHECK(Number(one, 0) == 5);
+    {
+      const auto& col = detail::Columns(one.batches().front())[1];
+      const auto* offsets = reinterpret_cast<const int32_t*>(col.offsets.data());
+      const std::string_view got(reinterpret_cast<const char*>(col.values.data()) + offsets[col.offset],
+                                   static_cast<size_t>(offsets[col.offset + 1] - offsets[col.offset]));
+      CHECK(got == big_a);
+    }
     CHECK(session.Sql("SELECT id, k FROM huge WHERE k LIKE '%needle%'").Collect().num_rows() == 10);
   }
 
@@ -438,21 +448,32 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
   {
     DictTableFixture fix;
     fix.SetDictionary({"10", "20", "30", "not_a_number"});
-    std::vector<int64_t> ids(100);
-    std::vector<int32_t> codes(100);
-    for (int i = 0; i < 100; ++i) {
-      ids[i] = i;
-      codes[i] = i % 3;  // Entry 3 ("not_a_number") is never referenced.
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(50);
+      std::vector<int32_t> codes(50);
+      for (int i = 0; i < 50; ++i) {
+        const int row = c * 50 + i;
+        ids[i] = row;
+        codes[i] = row % 3;  // Entry 3 ("not_a_number") is never referenced.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
     }
-    fix.AddChunk(ids, codes);
     session.RegisterQuery("cast_unused", interop::ScanTable(session, fix.Table()));
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_unused WHERE CAST(k AS BIGINT) > 15").Collect()) == 66);
 
     // Reference entry 3 only on id = 0.
     DictTableFixture fix_bad;
     fix_bad.SetDictionary({"10", "20", "30", "not_a_number"});
-    codes[0] = 3;
-    fix_bad.AddChunk(ids, codes);
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(50);
+      std::vector<int32_t> codes(50);
+      for (int i = 0; i < 50; ++i) {
+        const int row = c * 50 + i;
+        ids[i] = row;
+        codes[i] = row == 0 ? 3 : row % 3;
+      }
+      fix_bad.AddChunk(std::move(ids), std::move(codes));
+    }
     session.RegisterQuery("cast_defer", interop::ScanTable(session, fix_bad.Table()));
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE CAST(k AS BIGINT) > 15 AND id > 0").Collect()) == 66);
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE id > 0 AND CAST(k AS BIGINT) > 15").Collect()) == 66);
@@ -465,18 +486,22 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     CHECK(failed);
   }
 
-  // 4. Falling offset in an unreferenced dictionary entry: DictFilterCache falls back to lazy evaluation safely.
+  // 4. Falling offset in an unreferenced dictionary entry: two chunks share the dictionary so DictFilterCache is
+  // populated and its !Ascends() guard falls back to lazy evaluation safely.
   {
     DictTableFixture fix;
     fix.SetDictionary({"good_one", "other", "good_two", "unused_bad", "tail"});
     fix.dict_offsets[4] = fix.dict_offsets[3] - 1;  // Falling offset on unreferenced entry 3; end offset stays valid.
-    std::vector<int64_t> ids(200);
-    std::vector<int32_t> codes(200);
-    for (int i = 0; i < 200; ++i) {
-      ids[i] = i;
-      codes[i] = i % 3;  // Never references entry 3 or 4.
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(100);
+      std::vector<int32_t> codes(100);
+      for (int i = 0; i < 100; ++i) {
+        const int row = c * 100 + i;
+        ids[i] = row;
+        codes[i] = row % 3;  // Never references entry 3 or 4.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
     }
-    fix.AddChunk(std::move(ids), std::move(codes));
     session.RegisterQuery("bad_unused", interop::ScanTable(session, fix.Table()));
     CHECK(Number(session.Sql("SELECT count(*) AS n FROM bad_unused WHERE k LIKE '%good%'").Collect()) == 133);
   }
