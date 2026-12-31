@@ -305,8 +305,6 @@ class RadixGroupState {
   uint64_t LargestPartition(size_t group_bytes) const;
   // How much more the groups of all waiting rows take than these do now, going by the sample.
   uint64_t GroupsToCome(size_t group_bytes) const;
-  // After a limit has dropped groups of a partition: gives back the memory that they had.
-  void ReleaseDropped(size_t p);
 
   // From now on a table grows only if so many bytes stay free, so that everything can still go to disk. That needs copies of
   // the longest text, so LongText says whether a row had more than `longest_text` bytes of it. Call it before any worker
@@ -627,8 +625,6 @@ class RadixGroupState {
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
-  // Makes an empty state for groups of a partition.
-  void InitGroups(GroupContext& context) const;
   // Returns nothing if there is no room. Else the bytes are taken as long as the caller keeps what it gets.
   using Room = std::optional<GrowthRoom::Taken>;
   Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }

@@ -58,8 +58,8 @@ Outcome Group(const std::function<std::string(size_t row)>& text, size_t expecte
   for (size_t p = 0; p < kPartitions; ++p) {
     while (!radix.DrainPartitionFinal(p, 1000)) {}
     while (!radix.targets()[p].state->KeepTopK(kMost)) {}
-    radix.ReleaseDropped(p);
-    const auto& state = *radix.targets()[p].state;
+    auto& state = *radix.targets()[p].state;
+    state.ShrinkToFit();
     for (size_t id = 0; id < state.size(); ++id) {
       kept.push_back(state.accumulators()[id].count);
       CHECK(expected.at({std::string(state.KeyText(0, state.Key(id)[0])), state.Key(id)[1]}) == kept.back());
@@ -133,9 +133,9 @@ void ManyGroupsShareALongText() {
   CHECK(Group([&](size_t) { return shared; }, 4 * kRows, 6 << 20, [](size_t row) { return int64_t(row); }).waiting < 0.1);
 }
 
-// What a partition keeps must not lose anything when it moves: texts and wide numbers, NULL, and what an aggregate needs until
-// the end, some of which lies outside of the group.
-void MovedGroupsStayTheSame() {
+// The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
+// until the end, some of which lies outside of the group.
+void MovedTextsStayTheSame() {
   const Schema schema{{{"k", Type::Utf8, true, {}}, {"d", Type::Decimal128(30, 2), true, {}}, {"n", Type::Int64, true, {}}, {"x", Type::Float64, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("d")},
       {CountRows(), Col("n").Sum(), Col("n").Avg(), Col("k").Min(), Col("k").Max(), Col("d").Sum(), Col("d").Avg(), Col("x").Min(), Col("x").Sum()});
@@ -165,11 +165,56 @@ void MovedGroupsStayTheSame() {
     const auto rows = [&] { return plans::ShowRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, *target.state, 0, target.state->size())})); };
     const auto before = rows();
     const auto texts = target.state->strings.size();
-    radix.ReleaseDropped(p);
+    target.state->ShrinkToFit();
     CHECK(rows() == before);
     moved += target.state->strings.size() < texts;
   }
   CHECK(moved == kPartitions);
+}
+
+// Three texts for each group, all of them new. With ties a limit keeps all groups with the most rows.
+void TextsMoveOnlyIfThatHelps() {
+  const Schema schema{{{"a", Type::Utf8, false, {}}, {"b", Type::Utf8, false, {}}, {"c", Type::Utf8, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("a"), Col("b"), Col("c")}, {CountRows()});
+  constexpr size_t kGroups = 1000;
+  // `frequent` groups have two rows, so these are left. A partition may move one group less than it has if `too_many`.
+  const auto check = [&](size_t frequent, bool too_many, bool memory, bool moves) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    std::vector<std::string> names[3];
+    for (size_t c = 0; c < 3; ++c)
+      for (size_t row = 0; row < kGroups + frequent; ++row) names[c].push_back(Padded(3 * (row % kGroups) + c, 40));
+    const auto column = [&](size_t c) { return MakeStrings(budget, names[c].size(), 4, [&, c](size_t row) -> StringValue { return names[c][row]; }); };
+    const std::array columns{column(0), column(1), column(2)};
+    CHECK(radix.ScatterBatch(0, scratch, columns, 0, kGroups + frequent, {}, 4 * kGroups).empty());
+    radix.FinishWorkerFlush(0);
+    size_t left = 0;
+    for (size_t p = 0; p < kPartitions; ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      auto& state = *radix.targets()[p].state;
+      const auto groups = state.size();
+      while (!state.KeepTopK({.column = 3, .rows = 10, .descending = true, .nulls_first = false, .keep_ties = true})) {}
+      left += state.size();
+      CHECK(state.strings.size() == 3 * groups);
+      const auto rows = [&] { return plans::ShowRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, state, 0, state.size())})); };
+      const auto before = rows();
+      const auto* place = state.KeyText(0, state.Key(0)[0]).data();
+      std::pmr::vector<std::byte> others(&resource);
+      if (!memory) others.resize(budget->state()->Available());
+      state.ShrinkToFit(state.size() - too_many);
+      std::pmr::vector<std::byte>(&resource).swap(others);
+      CHECK((state.KeyText(0, state.Key(0)[0]).data() != place) == moves);
+      CHECK(state.strings.size() == 3 * (moves ? state.size() : groups));
+      CHECK(rows() == before);
+    }
+    CHECK(left == frequent);
+  };
+  check(100, false, true, true);
+  check(100, true, true, false);       // It would take too long.
+  check(100, false, false, false);     // There is no memory for a copy.
+  check(kGroups, false, true, false);  // No group was dropped.
 }
 }  // namespace
 
@@ -180,7 +225,8 @@ int main() try {
   RUN(KeysThatComeOftenStopWaiting());
   RUN(RowsWithFewBytesWaitInAnyCase());
   RUN(ManyGroupsShareALongText());
-  RUN(MovedGroupsStayTheSame());
+  RUN(MovedTextsStayTheSame());
+  RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

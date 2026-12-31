@@ -1307,24 +1307,6 @@ void GroupState::AppendCountedGroup(int64_t key, bool valid, uint64_t count) {
   accumulators_.resize(accumulators_.size() + aggregate_count_, {.count = count});
 }
 
-void GroupState::AppendGroup(const GroupState& other, size_t id) {
-  const size_t place = size();
-  partition_indexed_ = true;
-  for (size_t c = 0; c < key_count_; ++c) {
-    auto key = other.Key(id)[c];
-    const bool valid = other.Valid(id)[c];
-    if (valid && InternedGroupKey(plan.keys[c]->type)) {
-      if (!other.KeyDictionary(c)) key = strings.Intern(other.strings, static_cast<size_t>(key));
-      else if (KeyDictionary(c) != other.KeyDictionary(c)) throw EngineError(ErrorCode::Internal, "a group moved to a state with another dictionary");
-    }
-    keys_.push_back(key);
-    valid_.push_back(valid);
-  }
-  accumulators_.resize(accumulators_.size() + aggregate_count_);
-  decimal_sums_.resize(decimal_sums_.size() + decimal_count_);
-  MergeRow(place, other, id);
-}
-
 uint64_t GroupState::KeyHash(size_t id) const {
   const auto key = Key(id);
   const auto valid = Valid(id);
@@ -2721,7 +2703,28 @@ size_t GroupState::ReservedBytes() const {
       decimal_sums_.capacity() * sizeof(DecimalSum);
 }
 
-void GroupState::ShrinkToFit() {
+void GroupState::ReleaseTexts(size_t most_groups) {
+  const auto pooled = [&](size_t c) { return InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c); };
+  size_t texts = 0;
+  for (size_t c = 0; c < key_count_; ++c) texts += size() * pooled(c);
+  if (size() > most_groups || strings.size() / 2 <= texts) return;
+  try {
+    auto kept = strings.Empty();
+    std::pmr::vector<int64_t> keys(keys_, resource_);
+    for (size_t c = 0; c < key_count_; ++c)
+      if (pooled(c))
+        for (size_t id = 0; id < size(); ++id)
+          if (Valid(id)[c]) keys[id * key_count_ + c] = kept.Intern(strings, static_cast<size_t>(Key(id)[c]));
+    strings = std::move(kept);
+    keys_ = std::move(keys);
+  } catch (const EngineError& error) {
+    // Without memory for a copy the texts stay as they are.
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+void GroupState::ShrinkToFit(size_t most_groups) {
+  ReleaseTexts(most_groups);
   auto shrink = [](auto& data) {
     if (data.capacity() / 2 > data.size()) data.shrink_to_fit();
   };

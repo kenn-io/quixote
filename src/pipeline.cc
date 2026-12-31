@@ -4013,7 +4013,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     // The partitions still to come need the memory of the groups that the limit dropped.
-    if (target && GroupLimit()) radix->ReleaseDropped(p);
+    if (target && GroupLimit()) target->ShrinkToFit();
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
