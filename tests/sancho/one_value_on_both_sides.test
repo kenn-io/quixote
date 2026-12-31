@@ -1,4 +1,4 @@
-# A comparison of a value with itself says the same for every row. Whoever wrote it meant two rows, so it is refused.
+# A comparison of a value with itself says nothing, and whoever wrote it meant two rows. So it is refused if both sides are a name of the same value.
 statement ok
 CREATE TABLE trades AS SELECT * FROM (VALUES (1::BIGINT, 'a', TIMESTAMPTZ '2026-01-05 14:30:00+00', 5::BIGINT, 'N'), (2, 'a', TIMESTAMPTZ '2026-01-05 14:30:01+00', 9, 'Q'), (3, 'a', TIMESTAMPTZ '2026-01-05 14:30:02+00', 7, 'N')) AS t(id, sym, ts, size, venue)
 
@@ -109,7 +109,7 @@ table r: each row of trades
 line 9, column 44: both sides are the same value
     a name by itself is that of the current row, as in `near.venue != venue`
 
-# Written in two ways, or calculated.
+# Written in two ways, or defined in the input.
 program error Invalid
 input trades
   key id : int
@@ -123,19 +123,6 @@ table r: each row of trades where trades.size == size
 ----
 line 8, column 47: both sides are the same value
     so this is always true
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-
-table r: each row of trades
-  y = 1 if size + 1 <= size + 1 else 2
-----
-line 9, column 21: both sides are the same value
 
 program error Invalid
 input trades
@@ -172,34 +159,6 @@ input trades
   size : int
   venue : text
 
-table r: each row of trades
-  y = 1 if mean(last 2 rows of size) > mean(last 2 rows of size) else 2
-----
-line 9, column 38: both sides are the same value
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-  define twice  = 2 * size
-  define larger = twice > twice
-
-table r: each row of trades
-  y = larger
-----
-line 8, column 25: both sides are the same value
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-
 table p(T): each row of T
   y = 1 if T.size > size else 2
 
@@ -208,36 +167,6 @@ table r = p(trades)
 line 9, column 19: both sides are the same value
     in `p`, used in line 11, column 11
     so this is never true
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-
-table r: each row of trades
-  y = 1 if count(history of this) > count(history of this) else 2
-----
-line 9, column 35: both sides are the same value
-    so this is never true
-
-program error Invalid
-input trades
-  key id : int
-  series sym : text
-  time ts : instant
-  size : int
-  venue : text
-
-table r: each row of trades
-  let twice = size * 2
-  y = 1 if twice from size before 2 * size else 2
-  z = 1 if twice >= size * 2 else 2
-----
-line 11, column 18: both sides are the same value
-    so this is always true
 
 program error Invalid
 input trades
@@ -309,13 +238,17 @@ input trades
   size : int
   venue : text
 
+let low = 5
+let high = 5
+
 function larger(a, b) = a if a > b else b
 function further(a, b, c) = 1 if a + 1 > b + 1 or abs(a) < abs(b) or a after c or a in (b, c) else 2
 
 table p(T, a, b): each row of T
   let one = a
   let two = b + 1
-  v = 1 if one < two and one + 1 >= two else 2
+  let three = b
+  v = 1 if one < two and one >= three and low == high else 2
   x = larger(a, a)
   u = further(a, a, a)
   y = 1 if a * 2 >= b * 2 else 2

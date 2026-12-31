@@ -399,7 +399,7 @@ class TableChecker {
       const auto value = Finished(Bind(*line.value), line.value->place);
       Define(line);
       equations_[line.name] = out_.steps.size();
-      if (!StandsIn(table_.use, *line.value)) given_.insert(out_.steps.size());
+      if (IsName(*line.value, table_.use)) renames_.insert(out_.steps.size());
       if (line.kind == Line::Kind::Equation) out_.Add({line.name, value->type, line.place, Own(out_.steps.size(), value->type), line.hindsight});
       out_.steps.emplace_back(value);
     }
@@ -1332,41 +1332,23 @@ class TableChecker {
   }
   // A text that is the same for values that are the same. In a branch behind `x is present`, `x` is another value than outside of it: there
   // a key that is missing plays no part, and here it finds the rows without one.
-  static void Describe(const Value& value, std::string& out) {
+  static void Describe(const Value& value, std::string& out, bool can_be_missing = true) {
     detail::CheckStack();
-    DescribeOne(value, out);
-    for (const auto& part : value.parts) Describe(*part, out);
-    out += ')';
-  }
-  static void DescribeOne(const Value& value, std::string& out, bool can_be_missing = true) {
     const auto& window = value.window;
     for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, std::size_t{can_be_missing && value.type.optional}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
                          value.text.size(), std::size_t{static_cast<uint8_t>(window.kind)}, static_cast<std::size_t>(window.length), std::size_t{window.full}, window.peers, std::size_t{value.filtered}})
       out += std::to_string(n) + ',';
     out += value.type.zone + ',' + value.text + '(';
+    for (const auto& part : value.parts) Describe(*part, out, can_be_missing);
+    out += ')';
   }
 
-  // Whether all of this stands in the text that is written out with the number `use`, and nothing in it was given to that.
-  bool StandsIn(std::uint32_t use, const Node& node) const {
-    detail::CheckStack();
-    auto at = node.place.use;
-    while (at && at != use) at = uses_[at].place.use;
-    const auto in = [&](const NodePtr& part) { return !part || StandsIn(use, *part); };
-    return at == use && std::ranges::all_of(node.parts, in) && in(node.lower) && in(node.upper) && in(node.known) && in(node.condition) && (!node.along || (in(node.along->size) && std::ranges::all_of(node.along->peers, in)));
-  }
-  // The same text for what is the same value of a row, also if a line above has given it another name. `reads` is set if it is about a row at all, and
-  // `most` nodes are looked at. Returns false if there are more.
-  bool Identify(const Value& value, std::string& out, bool& reads, std::size_t& most) const {
-    detail::CheckStack();
-    if (!most--) return false;
-    if (value.op == Op::Own && !given_.contains(value.step))
-      if (const auto* line = std::get_if<ValuePtr>(&out_.steps[value.step])) return Identify(**line, out, reads, most);
-    reads = reads || value.op == Op::Source || value.op == Op::Key || value.op == Op::Own || value.op == Op::Found || Aggregates(value) || LooksAlong(value);
-    DescribeOne(value, out, false);  // What the program has asked about a value does not make it another one.
-    for (const auto& part : value.parts)
-      if (!Identify(*part, out, reads, most)) return false;
-    out += ')';
-    return true;
+  // Whether this is a name in the text with the number `use`, such as `size` or `near.size`. What a function or a table with parameters gets is none there.
+  static bool IsName(const Node& node, std::uint32_t use) {
+    if (node.place.use != use) return false;
+    if (node.kind != Node::Kind::Column) return node.kind == Node::Kind::Name || node.kind == Node::Kind::Field;
+    const auto& of = *node.parts[0];
+    return !node.condition && of.place.use == use && (of.kind == Node::Kind::Name || of.kind == Node::Kind::Source || of.kind == Node::Kind::Table);
   }
   // For a message: rows of this table that have a name, and are those of the window if there is a way to write them.
   std::string NamedRows(const Window& window) const {
@@ -1383,16 +1365,20 @@ class TableChecker {
     if (window.kind == Rows::NextTime) return of + " after " + time.name + until + " + " + length;
     return window.kind == Rows::History ? rows : of + " after " + time.name + " - " + length + until;
   }
-  // Refuses a comparison of a value of a row with itself, by `sign`. It says at most whether the value is there, and whoever wrote it meant two rows.
+  // Refuses a comparison by `sign` of two names for the same value of a row. It says at most whether the value is there, and whoever wrote it meant two rows.
   void NeedTwoValues(const Node& node, const Node& a, const Node& b, const Value& left, const Value& right, std::string_view sign) const {
-    std::string one, other;
-    bool reads = false;
-    std::size_t most = 100, more = 100;  // Nobody writes a longer one twice.
-    if (!Identify(left, one, reads, most) || !reads || !Identify(right, other, reads, more) || one != other) return;
-    // What a function or a table with parameters gets can well be the same twice.
-    if (!StandsIn(node.place.use, a) || !StandsIn(node.place.use, b)) return;
-    const auto named = [](const Node& side) { return side.kind == Node::Kind::Name || side.kind == Node::Kind::Column; };
-    const auto name = named(a) ? a.text : named(b) ? b.text : "x";
+    constexpr std::size_t kMostNodes = 100;  // As in LookUp().
+    if (!IsName(a, node.place.use) || !IsName(b, node.place.use) || left.nodes > kMostNodes || right.nodes > kMostNodes) return;
+    // A line above can give a column another name. What the program has asked about it does not make it another value.
+    const auto described = [&](const Value* value) {
+      while (value->op == Op::Own && renames_.contains(value->step)) value = std::get<ValuePtr>(out_.steps[value->step]).get();
+      std::string out;
+      if (Reads(*value, std::string::npos).second) Describe(*value, out, false);
+      return out;
+    };
+    const auto one = described(&left);
+    if (one.empty() || one != described(&right)) return;
+    const auto& name = a.text;
     const auto example = "`near." + name + " " + std::string(sign) + " " + name + "`";
     std::string hint;
     if (window_) {
@@ -1403,7 +1389,7 @@ class TableChecker {
         hint += exact ? ". To compare that row with the current one, write " : ". Only rows around a time have a name, so that they can be compared with the current one: ";
         hint += "`let near = " + NamedRows(*window_) + "` above, and " + example + (window_->kind == Rows::NextTime ? ". That has no other rows of the same time" : ". That also has later rows of the same time");
       }
-    } else if (a.kind == Node::Kind::Column && a.parts[0]->kind == Node::Kind::Name && one.starts_with(std::to_string(static_cast<int>(Op::Found)) + ',')) {
+    } else if (a.kind == Node::Kind::Column && one.starts_with(std::to_string(static_cast<int>(Op::Found)) + ',')) {
       hint = "a name by itself is that of the current row, as in " + example;
     } else {
       const bool equal = sign == "==" || sign == "<=" || sign == ">=" || sign == "from" || sign == "through";
@@ -2037,7 +2023,7 @@ class TableChecker {
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
   const Window* window_ = nullptr;                       // The window of this table that one goes along.
-  std::set<std::size_t> given_;                          // The lines with something that was given to this table.
+  std::set<std::size_t> renames_;                        // The lines that only give a value another name.
   std::optional<Alias> alias_;                          // The row that a condition is about.
   std::optional<std::pair<std::size_t, std::size_t>> held_;  // In a mean over time: the step of its rows, and that of the same rows with the valid one.
   const ChosenRows* chosen_ = nullptr;                  // The rows of the function or the condition around, and
