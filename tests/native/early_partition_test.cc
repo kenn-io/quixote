@@ -403,6 +403,37 @@ void RowsOfManyReadersDoNotWait() {
   CHECK(LeftForTheEnd(64, 16, 32, 0).first > 32 * LastReaders::kSliceRows / 2);
   CHECK(LeftForTheEnd(68, 17, 34, 0).first < 34 * LastReaders::kSliceRows / 8);
 }
+
+// A context joins neighbors with the same key before their row reaches a partition. So with two rows for each group, one
+// after the other, each row that arrives there starts a group, and all of them wait until the input ends. The batches are
+// small: a context makes the partitions after two or three of them, whatever the others do.
+void RowsWaitIfFewOfThemShareAGroup() {
+  constexpr int64_t kRows = 40'000, kBatchRows = 500;
+  auto& hooks = PartitionHooks();
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows;) {
+    std::vector<Cell> keys;
+    for (const auto end = row + kBatchRows; row < end; ++row) keys.push_back(row / 2 * 7919 % 1'000'003 * 1'000'003);
+    batches.push_back(FixtureBatch(schema, {std::move(keys)}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  PartitionedGroupingActivationGroups() = 256;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    hooks.rows_at_end = 0;
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+    Session session(runtime, 384 << 20);
+    order->Seed(seed);
+    auto stream = session.FromTable(table).GroupBy({Col("k")}, {CountRows().Alias("n")}).Sort({{"n", true}}).Limit(5)
+        .Stream({.max_contexts = 2});
+    CHECK(order->TakeAll(stream) == 5);
+    CHECK(hooks.rows_at_end > kRows / 2 / 4 * 3);
+  }
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
 }  // namespace
 
 int main() try {
@@ -419,6 +450,7 @@ int main() try {
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();
+  RowsWaitIfFewOfThemShareAGroup();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;

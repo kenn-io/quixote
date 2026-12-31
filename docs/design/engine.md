@@ -358,6 +358,16 @@ second one checks the whole, with the same error as in one step. An average divi
 exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
 numbers depend on the order of the rows and stay in one step.
 
+With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
+in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All
+other aggregates are in the first grouping. Every grouping has every group, because none
+of them leaves out rows, so each row of the join has one partner. A NULL key gets a value
+that stands for it, and a second join key that says so. This is the last change of a plan,
+after the look, so nothing that reasons about joins sees one that nobody has written. The
+input is read once for each argument. So it has to be a file or a table, and the keys and
+the columns of the filters may have 16 bytes for each row in a file. Under a `LIMIT`
+without an order there is one step, because it ends after a few groups.
+
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
@@ -712,6 +722,11 @@ enough of K goes back to the system that used, held and kept memory fit into R
 together. Used and held memory can exceed R on their own while a result streams,
 and then nothing stays kept.
 K is also at most a quarter of R and at most 8 GiB by default, however small R is.
+Each part of K belongs to a thread and notes the least that it had left over since it was
+last asked, twice a second. What was left over for ten seconds goes back while queries run.
+If nothing runs, all of K goes back after two seconds. Two seconds would be too short for
+the first case: a large query that comes every three seconds would fetch all of its pages
+from the system each time, which takes a fifth more CPU time.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory

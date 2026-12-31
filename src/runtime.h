@@ -52,6 +52,8 @@ struct ExecutionContext {
   uint32_t begun_io = 0;  // See QueryState::BegunIO(). Only the thread that runs the context looks at it.
   // Set by I/O completion while its CPU callback is still running.
   bool io_wake = false;
+  // How many wakes were for the first few contexts alone, and this one is among them. See QueryState::Team.
+  uint64_t news = 0;
 };
 
 class QueryState {
@@ -72,6 +74,23 @@ class QueryState {
   // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
   // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
+  // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
+  // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
+  // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
+  // the end of the part, does so after this. One inside another changes nothing.
+  class Team {
+   public:
+    Team(QueryState& query, std::size_t size) noexcept;
+    ~Team();
+    Team(const Team&) = delete;
+    Team& operator=(const Team&) = delete;
+
+   private:
+    friend class QueryState;
+    QueryState* const query_;
+    const std::size_t size_;
+    const Team* const before_;
+  };
   void StartIO(std::size_t context, std::function<void()> body);
   // For a part of the query that it can do without. From now on, an exception of a read sets `failed` and does not end the
   // query. The context goes on as after any read. Null ends that. Only while no context reads or is about to.
@@ -146,6 +165,7 @@ class QueryState {
   uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
+  void WakeTeam(std::size_t size) noexcept;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
@@ -181,6 +201,8 @@ class QueryState {
   std::atomic<bool> works_{false};
   // Low bit records parked contexts. Each broadcast advances the generation by two.
   std::atomic<uint64_t> wake_state_{0};
+  // No context before this one is parked. It can be too low after a read, and never too high. Changes under the lock.
+  std::atomic<std::size_t> first_parked_{SIZE_MAX};
   // Keep frequently updated context I/O bits off the scheduler bookkeeping line.
   alignas(64) std::atomic<uint64_t> first_io_word_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> extra_io_words_;

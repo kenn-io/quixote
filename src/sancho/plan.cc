@@ -1116,8 +1116,12 @@ class Planner {
         join(rows.GroupBy(std::move(keys), aggregates(false, true)), other.left, names);
       }
     } else {
-      const auto number_of_row = lookup.valid ? Fresh() : std::string();
-      if (lookup.valid) rows = rows.Sort(order).Window({}, {}, {RowNumber().Alias(number_of_row)});
+      // The join gives the matches of a row in the order of the values that it looks up, so whoever asks for the first one needs the places from before.
+      const bool by_place = std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; });
+      const auto number_of_row = lookup.valid || by_place ? Fresh() : std::string();
+      if (lookup.valid) rows = rows.Sort(order);
+      if (!number_of_row.empty()) rows = rows.Window({}, {}, {RowNumber().Alias(number_of_row)});
+      if (by_place) order.push_back({number_of_row});
       if (other.left.empty()) {
         // Each row with all rows of the other table.
         other.left.push_back(OnlyKey(work.query));
@@ -1127,23 +1131,29 @@ class Planner {
       std::vector<Expr> conditions;
       if (cut) {
         const auto time = Col(There(work, other.found, *table.time));
-        if (lookup.lower) conditions.push_back(lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)));
         if (lookup.upper) conditions.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
         if (lookup.known) conditions.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
+        const auto begins = [&] { return lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)); };
+        if (lookup.lower && !lookup.valid) conditions.push_back(begins());
         if (lookup.valid) {
-          auto valid = Col(number_of_row).Equal(Col(ValidAt(work, lookup, other, rows, number_of_row)));
+          const auto [number, since] = ValidAt(work, lookup, other, rows, number_of_row);
+          // None is earlier than the valid one. The condition behind that says which of them count, and the join cannot look up an `or`.
+          conditions.push_back(time.GreaterEqual(Coalesce({Col(since), Col(other.lower)})));
+          auto valid = Col(number_of_row).Equal(Col(number));
           if (lookup.upper) valid = valid.And(Col(other.lower).LessEqual(Col(other.upper)));
           if (lookup.valid_for) {
             // A beginning that has no earlier time so far away lets in all rows before it.
             const auto least = LitTicks(std::numeric_limits<int64_t>::min() + *lookup.valid_for, quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
             valid = valid.And(time.GreaterEqual(Earlier(Greatest({Col(other.lower), least}), *lookup.valid_for)));
           }
-          conditions = {sql::FoldBalanced(std::move(conditions), &Expr::And).Or(std::move(valid))};
+          conditions.push_back(begins().Or(std::move(valid)));
         }
       }
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
-      auto both = work.query.Join(rows, other.left, other.right, JoinType::Inner);
-      if (!conditions.empty()) both = both.Filter(sql::FoldBalanced(std::move(conditions), &Expr::And));
+      // The join looks up a range among its conditions, and compares only those rows of the other table. It would not see one in a filter above it.
+      std::optional<Expr> chosen;
+      if (!conditions.empty()) chosen = sql::FoldBalanced(std::move(conditions), &Expr::And);
+      auto both = work.query.Join(rows, other.left, other.right, JoinType::Inner, std::move(chosen));
       if (auto values = aggregates(false); !values.empty()) {
         const auto number = Fresh();
         join(both.GroupBy({Col(work.row).Alias(number)}, std::move(values)), {work.row}, {number});
@@ -1193,8 +1203,8 @@ class Planner {
     work.query = work.query.WindowJoin(rows.Sort(std::move(in_order)), {work.row}, {row}, other.upper, time, std::move(means), std::move(range));
   }
 
-  // Adds a column with the number of the row that is valid where a cut begins: the last one up to then that is known. `rows` are in their order.
-  std::string ValidAt(Work& work, const Lookup& lookup, const Other& other, const Query& rows, const std::string& number) {
+  // Adds two columns, with the number and the time of the row that is valid where a cut begins: the last one up to then that is known. `rows` are in their order.
+  std::pair<std::string, std::string> ValidAt(Work& work, const Lookup& lookup, const Other& other, const Query& rows, const std::string& number) {
     const auto& table = core_[lookup.table];
     auto start = Col(other.lower);
     if (lookup.upper && !lookup.through) {
@@ -1212,7 +1222,7 @@ class Planner {
     for (const auto& key : other.right) columns.push_back(Col(key).Alias(keys.emplace_back(Fresh())));
     const auto until = Add(work.query, std::move(start));
     work.query = work.query.AsofJoin(rows.Select(std::move(columns)), other.left, std::move(keys), until, time);
-    return valid;
+    return {valid, time};
   }
 
   // Adds a column, and gives its name.

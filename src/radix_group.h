@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "raw_array.h"
 #include "growth_room.h"
 #include "swiss_table.h"
 #include <algorithm>
@@ -184,14 +185,18 @@ double ExpectedGroups(double groups, double seen, double rows);
 // such context.
 //
 // To group rows early saves memory only if many of them share a group: a
-// group in its table takes more than a queued row. So where almost every row
-// starts a group and the pipeline keeps few groups of each partition, Defer
-// leaves the rows in their queues until the input ends. Then each context
-// groups one partition at a time, and only those tables take memory. One
-// partition drains all the same, as a sample. If many of its latest rows
-// repeat groups, the others drain from then on too. A partition that gets far
-// more rows than the sampled one is looked at itself: if its latest rows
-// repeat groups, it drains alone.
+// group in its table takes more than a queued row. It also takes more time. A
+// table that gets all its rows at once has its size from the beginning, and is
+// in the cache until its groups are handed on. So where the pipeline keeps few
+// groups of each partition, Defer leaves the rows in their queues until the
+// input ends. Then each context groups one partition at a time, and only those
+// tables take memory. One partition drains all the same, as a sample. If its
+// rows are more than twice as many as its groups, the others drain from then on
+// too. If there is memory for all rows, only the first quarter of the input
+// decides that: whoever gives up later has used most of that memory and gains
+// nothing. Rows beyond those that were expected decide again, since nobody knows
+// how many follow. A partition that gets far more rows than the sampled one is
+// looked at itself: if its latest rows repeat groups, it drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -217,7 +222,7 @@ class RadixGroupState {
   static constexpr size_t kBlockBytes = 64 << 10;
 
   struct StagedChunk {
-    std::pmr::vector<std::byte> rows;
+    RawArray<std::byte> rows;  // A vector with a memory resource would copy them byte by byte.
     std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;
@@ -280,8 +285,9 @@ class RadixGroupState {
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. Rows with text drain as usual: their text is in memory twice while a
   // partition is grouped, and the limit does not free the text of the groups
-  // it drops.
-  void Defer();
+  // it drops. `input_rows` is how many are expected at most, if there is memory
+  // for all of them.
+  void Defer(std::optional<uint64_t> input_rows = {});
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   static std::optional<uint64_t> DeferredBytes(const BoundPlan& plan, uint64_t rows);
@@ -524,6 +530,8 @@ class RadixGroupState {
     // The rows that were queued when CheckPartition last found mostly new groups.
     std::atomic<size_t> checked_rows{0};
     std::atomic<bool> draining{false};
+    // Whether its table has got its size for the rows that waited until the input ended.
+    bool sized = false;
     uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
     std::optional<swiss_util::TempVectorStack> temp;
@@ -579,6 +587,8 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows);
+  // About how many groups so many rows start in a partition whose rows waited, going by the sample.
+  size_t NewGroups(size_t rows) const;
   // Neighboring rows of a tile with the same keys. If they are long enough, adds the values of each run to one staged
   // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
   size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
@@ -639,9 +649,14 @@ class RadixGroupState {
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
-  // The rows of the current sample, and the groups before it. Only the context
-  // that drains the sampled partition uses them.
-  size_t sampled_rows_ = 0, sampled_groups_ = 0;
+  // All rows that the sampled partition has grouped. Only the context that drains it uses this.
+  size_t sampled_rows_ = 0;
+  // How many groups it has for each of them.
+  std::atomic<double> groups_per_row_{1};
+  // See Defer. Changes only before rows wait.
+  std::optional<uint64_t> expected_rows_;
+  // How much of the input has come since rows wait.
+  std::atomic<uint64_t> input_rows_{0};
   std::pmr::vector<GroupContext> targets_;
   std::pmr::deque<Partition> partitions_;
   std::pmr::deque<WorkerState> workers_;
