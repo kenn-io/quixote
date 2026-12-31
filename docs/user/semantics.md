@@ -829,6 +829,8 @@ orders.window_join(
 It takes the aggregates of [window functions](#window-functions), and
 also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
 types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
+An aggregate reads the rows of the right side, and the left row can stand outside of it: `qe.col("bid").avg() - qe.col("price")`. For a value of
+both inside of one, [join the pairs and group them](python.md#match-rows-by-time).
 `qe.col("price").arg_max("size")` is the price of the largest trade in the range, and the first of them in time if several are equally large.
 Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
 into memory. The last digits of a

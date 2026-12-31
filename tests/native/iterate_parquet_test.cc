@@ -172,8 +172,8 @@ void TestGroupedFileIsKept(const Files& files, std::size_t workers) {
 }
 
 // Parts of the step that keep all rows of the same WITH, with the same columns, read its file once. If one of them, or the query around
-// the recursion, keeps only a few of these rows, each reads the file for itself. So nobody has to hold all of them, to wait for the last
-// one, or to compute a column that it does not need.
+// the recursion, keeps only a few of these rows, that one reads the file for itself. So nobody has to hold all of them, to wait for the
+// last one, or to compute a column that it does not need.
 void TestAWithThatPartsOfTheStepRead(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
   Session session(runtime, 32 << 20);
@@ -192,7 +192,11 @@ void TestAWithThatPartsOfTheStepRead(const Files& files, std::size_t workers) {
               " JOIN f z ON z.a = y.b WHERE d < 4) SELECT n FROM u") == 1);
   CHECK(scans(walk("r", 0) + walk("u", 1) + " SELECT r.n FROM r JOIN u ON r.d = u.d") == 1);
   CHECK(scans(walk("r", 0) + " SELECT count(*) FROM r JOIN f ON a = n") == 1);  // A join shares it in any case.
-  CHECK(scans(walk("r", 0) + " SELECT a FROM f UNION ALL SELECT n FROM r LIMIT 3") == 3);
+  // Beside other readers, the parts of the step share it among themselves: here the first part, a LIMIT, and both.
+  const std::string first = ", r(n, d) AS (SELECT a, 0 FROM f WHERE a = 7 UNION SELECT y.b, d + 1 FROM r" + step;
+  CHECK(scans(first + " SELECT n FROM r") == 2);
+  CHECK(scans(walk("r", 0) + " SELECT a FROM f UNION ALL SELECT n FROM r LIMIT 3") == 2);
+  CHECK(scans(first + " SELECT a FROM f UNION ALL SELECT n FROM r LIMIT 3") == 3);
   CHECK(scans(", r(n, d) AS (SELECT 0::BIGINT, 0 UNION SELECT y.a, d + 1 FROM r JOIN f x ON x.a = n JOIN (SELECT a, a % 100 AS b FROM f) y ON y.b = x.b"
               " WHERE d < 4) SELECT n FROM r") == 2);
   for (const std::string part : {"(SELECT a, max(b) AS b FROM f GROUP BY a)", "(SELECT DISTINCT b AS a, b FROM f)", "(SELECT * FROM f WHERE b > 9)",

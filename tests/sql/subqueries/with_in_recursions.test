@@ -1,5 +1,5 @@
-# The step of a recursion can use a WITH several times. If all uses keep all of its rows and need the same columns, it is computed
-# once for them. Each still gets its own rows.
+# The step of a recursion can use a WITH several times. The uses that keep all of its rows compute it once, if they need the same
+# columns. Each still gets its own rows, and so does every other use.
 statement ok
 CREATE TABLE works AS SELECT i AS person, i // 4 AS team, i % 5 AS day FROM range(40) AS r(i) UNION ALL SELECT i * 4 + 3, i + 1, 9 FROM range(9) AS r(i)
 
@@ -14,6 +14,28 @@ d int64  n int64  last int64
 1        4        3
 2        8        7
 3        12       11
+
+# The first part reads it too, and takes only the rows to begin with.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT person, 0 FROM f WHERE day = 9 AND team = 5 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 2)
+SELECT d, count(*) AS n, min(person) AS first, max(person) AS last FROM s GROUP BY d ORDER BY d
+----
+d int64  n int64  first int64  last int64
+0        1        19           19
+1        9        15           23
+2        17       11           27
+
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT max(person), 0 FROM f UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 2)
+SELECT s.person, d, (SELECT count(*) FROM f WHERE f.team = s.person // 4) AS team FROM s ORDER BY ALL LIMIT 4
+----
+person int64  d int64  team int64
+31            2        5
+32            2        5
+33            2        5
+34            2        5
 
 # Three uses, each with a condition of its own: from the head of a team to the next team, and to its member who is a head too.
 query

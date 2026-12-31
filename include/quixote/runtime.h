@@ -51,7 +51,8 @@ struct RuntimeOptions {
   // The most memory to keep between queries, instead of giving it back to the
   // system at once. Zero keeps none. By default a quarter of memory_limit and
   // at most 8 GiB. It goes back when a query or its result needs the room, and
-  // after about two seconds without use.
+  // after about two seconds without use. While queries go on, what none of them
+  // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
   // Linux with 4 KiB pages only so far. Elsewhere nothing is kept.
   std::optional<uint64_t> kept_memory_limit{};

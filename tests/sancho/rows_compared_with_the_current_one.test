@@ -1,0 +1,329 @@
+# Aggregates over a time around each row that also read that row. The join looks these times up as soon as it has compared as many rows as the other table has,
+# and does not compare the others. So here are enough rows for that, and the answers are summed up.
+statement ok
+CREATE TABLE quotes AS SELECT CASE i % 4 WHEN 0 THEN 'b' ELSE 'a' END AS sym, TIMESTAMPTZ '2026-01-05 14:00:00+00' + i * INTERVAL '1' SECOND AS ts, (i * 7919 % 100)::BIGINT AS bid, i % 3 AS size FROM range(300) AS r(i)
+
+statement ok
+CREATE TABLE trades AS SELECT i::BIGINT AS id, CASE i % 5 WHEN 0 THEN 'b' ELSE 'a' END AS sym, TIMESTAMPTZ '2026-01-05 14:00:00+00' + (i * 2) * INTERVAL '1' SECOND AS ts, (i * 104729 % 100)::BIGINT AS price, i % 3 AS size,
+  CASE WHEN i % 7 > 0 THEN TIMESTAMPTZ '2026-01-05 14:00:00+00' + (i * 2 - i % 50) * INTERVAL '1' SECOND END AS since FROM range(150) AS r(i)
+
+# Two hours earlier there is a number of which the double does not fit.
+statement ok
+CREATE TABLE with_a_large_one AS SELECT * FROM quotes UNION ALL SELECT 'a', TIMESTAMPTZ '2026-01-05 12:00:00+00', 9223372036854775807, 1
+
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = quotes of sym from ts - 1 min through ts
+  n    = count(near)
+  low  = count(near where near.bid < price)
+  d    = sum(near.bid - price)
+  most = max(near.bid - price) otherwise 0
+  best = arg_min(near.bid, abs(near.bid - price)) otherwise 0
+
+table result: one group of each_trade
+  n = sum(n)
+  low = sum(low)
+  d = sum(d)
+  most = sum(most)
+  best = sum(best)
+----
+n int64  low int64  d int64  most int64  best int64
+5328     2647       -1172    6960        7401
+
+# Without a beginning, without an end, with neither end, and with a beginning that some rows do not have.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  n = count(quotes of sym as q before ts where q.bid < price)
+  hindsight later = count(quotes of sym as q after ts where q.bid < price)
+  hindsight all_ = count(quotes of sym as q where q.bid < price)
+  let near = quotes of sym after since before ts
+  since = sum(near.bid - price)
+
+table result: one group of each_trade
+  n = sum(n)
+  later = sum(later)
+  all_ = sum(all_)
+  since = sum(since)
+----
+n int64  later int64  all_ int64  since int64
+7228     7161         14430       -7541
+
+# The row that is valid at the beginning belongs to them. It can be of any age, or not too old. Nothing does where the beginning is behind the end.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = quotes of sym valid from ts - 1.5 s before ts
+  n = count(near where near.bid < price)
+  d = sum(near.bid - price)
+  let fresh = quotes of sym valid from ts - 500 ms through ts for up to 700 ms
+  m = count(fresh where fresh.bid < price)
+  let old = quotes of sym valid after since through ts
+  k = sum(old.bid - price)
+  let odd = quotes of sym valid from since through ts - 17 s
+  j = sum(odd.bid - price)
+
+table result: one group of each_trade
+  n = sum(n)
+  d = sum(d)
+  m = sum(m)
+  k = sum(k)
+  j = sum(j)
+----
+n int64  d int64  m int64  k int64  j int64
+134      109      100      -8802    -4630
+
+# Rows that become known later than their time.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+  known ts + 3 s
+
+table each_trade: each row of trades
+  let near = quotes of sym valid from ts - 10 s known by ts
+  n = count(near where near.bid < price)
+  d = sum(near.bid - price)
+  let known = quotes of sym from ts - 10 s through ts known by ts
+  m = sum(known.bid - price)
+
+table result: one group of each_trade
+  n = sum(n)
+  d = sum(d)
+  m = sum(m)
+----
+n int64  d int64  m int64
+411      -435     -435
+
+# A range that is written as conditions, of a time and of a number.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input quotes
+  sym : text
+  ts : instant
+  bid : int
+
+table each_trade: each row of trades
+  n = count(quotes as q where q.sym == sym and q.ts <= ts and q.ts > ts - 1 min and q.bid < price)
+  higher = count(quotes as q where q.bid > price and q.bid < price + 10)
+
+table result: one group of each_trade
+  n = sum(n)
+  higher = sum(higher)
+----
+n int64  higher int64
+2616     3855
+
+# The first of several rows goes by the time, and then by its place in the table. Here the numbers that the join looks up run against the places.
+statement ok
+CREATE TABLE downward AS SELECT i::BIGINT AS place, 'a' AS sym, TIMESTAMPTZ '2026-01-05 14:00:00+00' + (i // 10) * INTERVAL '1' SECOND AS ts, (200 - i)::BIGINT AS bid, i % 7 AS size FROM range(200) AS r(i)
+
+program
+input trades
+  key id : int
+  price : int
+
+input downward
+  place : int
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = downward as o where o.bid > price
+  f = first(near.place) otherwise -1
+  l = last(near.place) otherwise -1
+  most = arg_max(near.place, near.size) otherwise -1
+  least = arg_min(near.place, near.size) otherwise -1
+
+table result: one group of each_trade
+  n = count()
+  f = max(f)
+  l = sum(l)
+  most = max(most)
+  least = max(least)
+----
+n int64  f int64?  l int64  most int64?  least int64?
+150      0         22475    6            0
+
+program
+input trades
+  key id : int
+  time ts : instant
+  price : int
+
+input downward
+  time ts : instant
+  place : int
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = downward as o through ts where o.bid > price and o.bid < price + 150
+  f = first(near.place) otherwise -1
+  l = last(near.place) otherwise -1
+  most = arg_max(near.place, near.size) otherwise -1
+  let all_ = downward as o from ts - 1 h through ts
+  m = time_mean(all_.place * 1000 - price) otherwise 0.0
+
+table result: one group of each_trade
+  f = sum(f)
+  l = sum(l)
+  most = sum(most)
+  m = sum(decimal(round(m, 3), 18, 3))
+----
+f int64  l int64  most int64  m decimal128(38, 3)
+1975     21813    2643        25729856.616
+
+# What fails for the large number does no harm as long as that row does not count: because of its time, or because another condition leaves it out.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input with_a_large_one
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = with_a_large_one of sym from ts - 1 min through ts
+  n = count(near where near.bid * 2 > price)
+  d = sum(near.bid * 2 - price)
+  let all_ = with_a_large_one of sym through ts
+  m = count(all_ where all_.bid < 1000 and all_.bid * 2 > price)
+  k = count(with_a_large_one of sym as q through ts where q.bid < 1000 and q.bid * 2 > price)
+  s = sum(all_.bid * 2 - price where all_.bid < 1000)
+
+table result: one group of each_trade
+  n = sum(n)
+  d = sum(d)
+  m = sum(m)
+  k = sum(k)
+  s = sum(s)
+----
+n int64  d int64  m int64  k int64  s int64
+3981     264816   10927    10927    729330
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input with_a_large_one
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = with_a_large_one of sym through ts
+  n = count(near where near.bid * 2 > price)
+----
+Sancho error at line 17, column 33: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input with_a_large_one
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  let near = with_a_large_one of sym through ts
+  n = max(near.bid * 2 - price where near.bid > price)
+----
+Sancho error at line 17, column 20: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : int
+  size : int
+  since : instant?
+
+input with_a_large_one
+  series sym : text
+  time ts : instant
+  bid : int
+  size : int
+
+table each_trade: each row of trades
+  n = count(with_a_large_one of sym as q from ts - 3 h through ts where q.bid * 2 > price and q.size >= size)
+----
+Sancho error at line 16, column 79: integer overflow: a result of * does not fit into an int

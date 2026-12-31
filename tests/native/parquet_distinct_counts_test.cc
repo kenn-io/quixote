@@ -149,7 +149,7 @@ void AllElseTakesOne(const Folder& folder) {
                                 "SELECT k + 1 AS k1, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k + 1 ORDER BY k1",
                                 "SELECT k, one, count(DISTINCT x) AS xs, count(*) AS n FROM {} GROUP BY k, one ORDER BY k",
                                 "SELECT count(DISTINCT x) AS xs, count(*) AS n FROM {}",
-                                "SELECT k, count(DISTINCT x) AS xs, count(DISTINCT a) AS different FROM {} GROUP BY k ORDER BY k",
+                                "SELECT k, count(DISTINCT x) AS xs, count(DISTINCT a) AS different, sum(d) AS v FROM {} GROUP BY k ORDER BY k",
                                 "SELECT k, count(DISTINCT x) AS xs, bit_xor(a) AS v FROM {} GROUP BY k ORDER BY k",
                                 "SELECT k, count(DISTINCT x) AS xs, sum(d) AS v FROM {} GROUP BY k ORDER BY k",
                                 "SELECT k, count(DISTINCT x) AS xs, avg(d) AS v FROM {} GROUP BY k ORDER BY k",

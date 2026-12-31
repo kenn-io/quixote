@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "distinct_join.h"
 #include "filter_pushdown.h"
 #include "known_totals.h"
 #include "late_overflow.h"
@@ -472,7 +473,8 @@ class SharedPlanner {
   // not so simple for groups: there can be many to hold, and a reader with a filter on the keys may do without some
   // that are large, or fail. A recursion holds all rows of the parts of its step that it keeps. If all readers are such
   // parts and need the same columns, sharing holds these once and not for each reader. Any other reader may hold only a few
-  // rows, or need a value that fails and never run, and a query must not end in an error because it saves time.
+  // rows, or need a value that fails and never run, and a query must not end in an error because it saves time. So if there
+  // are others too, such as the first part of the recursion, the kept parts share it among themselves alone.
   // `whole` is whether the caller takes all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
@@ -488,9 +490,10 @@ class SharedPlanner {
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) || use.kept ||
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) || (use.kept && !use.others) ||
                          (use.repeated >= kRepeated && use.sure == Sure::Values) ||
                          (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
+      use.share_kept = !use.share && use.kept && use.others && use.kept_readers > 1 && !use.probe && HasSharedWork(node);
       const bool in_full = use.share || use.sure != Sure::Nothing;
       const size_t scope = use.runs ? use.scope : NewScope(use.scope);
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
@@ -522,10 +525,12 @@ class SharedPlanner {
           kept.emplace();
           for (size_t c = 0; c < part->second.size(); ++c)
             if (part->second[c]) kept->push_back(c);
-        } else if (use.kept) {
+        } else if (use.kept && !use.others) {
           kept = ChosenColumns(node, *use.kept);
+          use.only_keeps = kept.has_value();
         }
-        if (upstream.reads == 1) upstream.kept = std::move(kept);
+        if (!kept) upstream.others = true;
+        else if (!upstream.kept_readers++) upstream.kept = std::move(kept);
         else if (upstream.kept != kept) upstream.kept.reset();
         upstream.leaves_rows |= may_not_run || stops || (leaves_rows && !ReadsAll(node, place));
         ++place;
@@ -559,9 +564,9 @@ class SharedPlanner {
         Kept kept;
         for (const auto& part : recursion->kept) {
           const auto& part_use = uses_.at(part.get());
-          const auto& input = part_use.result;
+          const auto& input = part_use.share_kept ? part_use.kept_result : part_use.result;
           std::shared_ptr<SharedResult> rows;
-          if (part_use.share || kept_.contains(part.get())) {
+          if (part_use.share || part_use.share_kept || kept_.contains(part.get())) {
             // Another part of the query, or the recursion around this one, has these rows already.
             rows = input.input->shared;
             rows->in_memory = true;
@@ -576,21 +581,22 @@ class SharedPlanner {
         recursion->round = BuildPlan(*recursion->step, false, contexts, kept);
         result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
       } else if (node->left) {
-        const auto& parent = uses_.at(node->left.get()).result;
+        const auto& from = uses_.at(node->left.get());
+        const auto& parent = use.only_keeps && from.share_kept ? from.kept_result : from.result;
         result.input = parent.input;
         if (parent.plan != node->left->plan)
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
       }
       const auto& plan = *node->plan;
-      if (use.share) {
+      if (use.share || use.share_kept) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
         // At low concurrency the copy costs as much as the channel traffic
         // it saves. Keep streaming limits on their original batch boundaries.
         shared->coalesce = optional && contexts > 8;
         producers.push_back({result.input, result.plan, shared});
-        result = {std::make_shared<Input>(plan.schema, shared),
-                  std::make_shared<BoundPlan>(BindInput(plan.schema))};
+        (use.share ? result : use.kept_result) = JoinChild{std::make_shared<Input>(plan.schema, shared),
+                                                           std::make_shared<BoundPlan>(BindInput(plan.schema))};
       }
       use.result = std::move(result);
     }
@@ -621,9 +627,16 @@ class SharedPlanner {
     Sure sure = Sure::Nothing;
     // Whether some reader may not run, may leave rows, or may leave values.
     bool may_not_run = false, leaves_rows = false, leaves_values = false;
-    // The columns that each reader needs, if all are parts of a step whose rows a recursion keeps as they are here.
+    // How many readers are parts of a step whose rows a recursion keeps as they are here, the columns that they need if these
+    // are the same, and whether there are other readers.
+    size_t kept_readers = 0;
     std::optional<std::vector<size_t>> kept;
-    JoinChild result;
+    bool others = false;
+    // Whether the node itself is such a reader, and does no more than choose columns of its input.
+    bool only_keeps = false;
+    // Whether only those readers share it. The others then take `result`, and compute it for themselves.
+    bool share_kept = false;
+    JoinChild result, kept_result;
   };
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
   // starts after the right one, and not at all if that is empty.
@@ -772,7 +785,10 @@ class LookFinder {
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
-      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
+      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_)) {
+        if (!DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
+        else for (const auto& grouping : GroupingsByArgument(*stage, input)) Add(grouping, input);
+      }
       limited &= !stage->aggregate && !stage->ExtendsRows() && !stage->single_row && stage->order.empty() && !stage->host_groups && stage->distinct == BoundPlan::Distinct::None;
     }
     if (!seen_.insert(&input).second) return;
@@ -828,7 +844,8 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   TakeKnownTotals(root, producers);
   UseSemiJoins(root, producers);
   auto looks = LooksOf(root, producers, limit);
-  auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) {
+  auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) mutable {
+    JoinDistinctCounts(root, producers, choices);
     return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, output, collect, contexts, limit, producers, choices);
   };
   if (looks.empty()) return prepare({spill_enabled});

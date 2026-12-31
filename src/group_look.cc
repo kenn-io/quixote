@@ -84,8 +84,9 @@ bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
   return !plan.upstream && plan.values.front()->op == Op::Column && rows.input->scan->HasFewValues(plan.values.front()->column);
 }
 
-// The columns of the input that the keys need, and those that the filters need.
-std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters = true) {
+}  // namespace
+
+std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters) {
   JoinChild part{std::make_shared<Input>(input), std::make_shared<const BoundPlan>(keys)};
   std::vector<SharedProducer> none;
   PruneColumns(part, none);
@@ -99,6 +100,7 @@ std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool fil
   return wanted;
 }
 
+namespace {
 // The same plan with a stage below it that hands on the rows of the input. A scan of chosen rows takes no filters.
 std::shared_ptr<const BoundPlan> AfterReading(const BoundPlan& plan, const Schema& schema) {
   CheckStack();
