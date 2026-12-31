@@ -104,9 +104,17 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
       // A filter can leave few rows for each group.
       takes(2, table, "three", "count(*) AS n", "WHERE number < 100");
       if (!file) continue;
-      // Without a directory nobody knows what these texts would take for each pair. Nested keys are such texts too.
-      takes(disk.empty() ? 1 : 2, table, "three", "min(word) AS w");
+      // Stored texts have a length that the file knows, also beside the keys. Without a directory nobody knows what the others
+      // would take for each pair. Nested keys are such texts too.
+      takes(2, table, "three", "min(word) AS w, max(substr(many, 1, 9)) AS m, count(*) AS n");
+      takes(disk.empty() ? 1 : 2, table, "three", "min(upper(word)) AS w");
       takes(disk.empty() ? 1 : 2, table, "[r]");
+      for (const std::string x : {"word", "left(word, 5)", "upper(word)"})
+        for (const bool on : {true, false}) {
+          const Looks looks(on);
+          const auto profile = *session.Sql("SELECT three, count(DISTINCT " + x + ") AS xs, count(*) AS n FROM " + table + " GROUP BY three").Collect({.profile = true}).profile();
+          CHECK(Groupings(profile) == (on && (!disk.empty() || x != "upper(word)") ? 2 : 1));
+        }
       if (disk.empty()) continue;
       takes(2, table, "many", "count(*) AS n", "WHERE r % 201 = 7");
       // With more aggregates, one step is faster for longer.
@@ -263,7 +271,7 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
   const auto twice = [&](const std::string& first, const std::string& second, uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
     tables.Register(session, folder);
-    return Groupings(*session.Sql("WITH g AS (SELECT three AS k, count(DISTINCT x) AS xs, count(*) AS n, min(word) AS w FROM rows GROUP BY three) "
+    return Groupings(*session.Sql("WITH g AS (SELECT three AS k, count(DISTINCT x) AS xs, count(*) AS n, min(upper(word)) AS w FROM rows GROUP BY three) "
                                   "SELECT k, " + first + " AS v FROM g UNION ALL SELECT k, " + second + " AS v FROM g").Collect({.profile = true}).profile());
   };
   const auto steps = std::array{twice("(n + xs)::VARCHAR", "w || xs", 900 << 20), twice("w || xs", "(n + xs)::VARCHAR", 900 << 20), twice("n + xs", "n * xs", 900 << 20), twice("n + xs", "n * xs", 400 << 20)};
@@ -294,15 +302,16 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
       maker.RegisterTable("keys", keys);
       WriteParquet(maker.Sql("SELECT *, struct_pack(name := k, number := x) AS st FROM keys"), folder.File("long"), {.row_group_rows = 12500});
     }
-    const auto steps = [&](uint64_t limit, const std::string& key = "k") {
+    const auto steps = [&](uint64_t limit, const std::string& key = "k", const std::string& x = "x") {
       Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
       if (file) RegisterParquet(session, "u", folder.File("long"));
       else session.RegisterTable("u", keys);
-      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM u GROUP BY ALL").Collect({.profile = true}).profile());
+      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT " + x + ") AS xs, count(*) AS n FROM u GROUP BY ALL").Collect({.profile = true}).profile());
     };
     if (file && (steps(480 << 20, "st.name") != 2 || steps(300 << 20, "st.name") != 1)) throw std::runtime_error("keys in a struct");
     // Two pieces of one text take twice as much, if each is nearly all of it.
     if (steps(480 << 20, "substr(k, 2) AS other, k") != 2 || steps(380 << 20, "substr(k, 2) AS other, k") != 1 || steps(380 << 20) != 2) throw std::runtime_error("two pieces of a key, every " + apart + " rows");
+    if (steps(480 << 20, "k", "substr(k, 2)") != 2 || steps(380 << 20, "k", "substr(k, 2)") != 1) throw std::runtime_error("texts that are counted, every " + apart + " rows");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
   }
 }

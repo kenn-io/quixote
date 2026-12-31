@@ -127,7 +127,7 @@ std::atomic<uint64_t>& RowsForGroupLook() {
   return rows;
 }
 
-std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys, const BoundPlan* grouping) {
+std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys) {
   const auto& input = *rows->input;
   auto count = RowsOf(input);
   const auto least = RowsForGroupLook().load(std::memory_order_relaxed);
@@ -155,10 +155,6 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
   look->filtered = filtered;
-  if (grouping)
-    for (const auto& value : grouping->values)
-      if ((value->op == Op::CountDistinct || value->op == Op::Min || value->op == Op::Max) && value->left->type.has_byte_offsets())
-        look->texts.push_back({{{{"text", value->left->type, true, {}}}, {}}, {value->left}}), look->texts.back().upstream = grouping->upstream;
   return look;
 }
 
@@ -245,39 +241,46 @@ bool IsStored(const BoundExpr& expr) {
   return text->op == Op::Column;
 }
 
-// How many bytes the texts of the keys, and those beside them, take at most in all rows that the statistics leave. That is `certain`
-// if the metadata say it. Nothing if nobody can know. The look sees only those of the keys.
-struct TextSizes { double bytes = 0; bool certain = true; };
-std::optional<TextSizes> TextBytes(const GroupLook& look) {
-  const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
-  const auto* bottom = &plan;
-  while (bottom->upstream) bottom = bottom->upstream.get();
-  TextSizes out;
-  // Each one by itself: several can be pieces of the same text, and each of them can be nearly all of it.
-  const auto add = [&](const BoundPlan& alone) {
+// How many bytes texts take at most in all rows of the input that the statistics leave. That is `certain` if the metadata say it.
+class TextSizes {
+ public:
+  // The conditions on the rows of the input are those of the lowest stage of `plan`.
+  TextSizes(const Input& input, const BoundPlan& plan) : input_(input), bottom_(&plan) {
+    while (bottom_->upstream) bottom_ = bottom_->upstream.get();
+  }
+  // Adds the only value of this plan, if that is a text. Returns false if nobody can know. Each one counts by itself: several can be
+  // pieces of the same text, and each of them can be nearly all of it.
+  bool Add(const BoundPlan& alone) {
     if (!alone.values.front()->type.has_byte_offsets()) return true;
     if (alone.upstream || !IsStored(*alone.values.front())) return false;
-    const auto wanted = ColumnsFor(input, alone, false);
+    const auto wanted = ColumnsFor(input_, alone, false);
     for (size_t c = 0; c < wanted.size(); ++c) {
-      const auto type = input.schema.fields[c].type;
+      const auto type = input_.schema.fields[c].type;
       if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
-      if (input.scan) {
-        const auto all = input.scan->TextBytes(c, bottom->predicates);
-        out.certain &= all.has_value();
-        out.bytes += all.value_or(0);
+      if (input_.scan) {
+        const auto all = input_.scan->TextBytes(c, bottom_->predicates);
+        certain &= all.has_value();
+        bytes += all.value_or(0);
         continue;
       }
-      for (const auto& batch : input.table->batches()) {
+      for (const auto& batch : input_.table->batches()) {
         const auto& column = Columns(batch)[c];
-        if (column.children) out.certain = false;  // A dictionary, or a struct with texts.
-        else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
+        if (column.children) certain = false;  // A dictionary, or a struct with texts.
+        else if (batch.num_rows()) bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
       }
     }
     return true;
-  };
-  for (const auto& key : look.keys) if (!add(BindSelect(plan, {key}))) return {};
-  for (const auto& text : look.texts) if (!add(text)) return {};
-  if (!out.certain && !look.texts.empty()) return {};
+  }
+  double bytes = 0;
+  bool certain = true;
+
+ private:
+  const Input& input_;
+  const BoundPlan* bottom_;
+};
+std::optional<TextSizes> KeyTextBytes(const GroupLook& look) {
+  TextSizes out(*look.rows->input, *look.rows->plan);
+  for (const auto& key : look.keys) if (!out.Add(BindSelect(*look.rows->plan, {key}))) return {};
   return out;
 }
 
@@ -416,13 +419,13 @@ class Looks {
     // A guess is often too low if rows with one key lie together. So statistics that say otherwise weigh something too.
     if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8.0 : 1.0) / (at.many ? 4.0 : 1.0)) return false;
     if (!spill_) {
-      if (alone || !at.costs.row_bytes) return false;
+      if (alone || !at.costs.row_bytes || !at.texts) return false;
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
       const auto rows = static_cast<double>(at.look->all_rows), seen = rows * guess.key_bytes;
-      const auto texts = TextBytes(*at.look);
+      const auto texts = KeyTextBytes(*at.look);
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
-      const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
+      const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + 1.25 * *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }
@@ -450,6 +453,17 @@ class Looks {
   bool cancelled_ = false;
 };
 }  // namespace
+
+std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input) {
+  TextSizes out(input, grouping);
+  for (const auto& value : grouping.values) {
+    if (value->op != Op::CountDistinct && value->op != Op::Min && value->op != Op::Max) continue;
+    BoundPlan alone{{{{"text", value->left->type, true, {}}}, {}}, {value->left}};
+    alone.upstream = grouping.upstream;
+    if (!out.Add(alone)) return {};
+  }
+  return out.certain ? std::optional(out.bytes) : std::nullopt;
+}
 
 PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
                            std::function<PreparedPipeline(const StageChoices&)> prepare) {
