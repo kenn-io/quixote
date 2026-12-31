@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "distinct_join.h"
 #include "filter_pushdown.h"
 #include "known_totals.h"
 #include "late_overflow.h"
@@ -772,7 +773,10 @@ class LookFinder {
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
-      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
+      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_)) {
+        if (!DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
+        else for (const auto& grouping : GroupingsByArgument(*stage, input)) Add(grouping, input);
+      }
       limited &= !stage->aggregate && !stage->ExtendsRows() && !stage->single_row && stage->order.empty() && !stage->host_groups && stage->distinct == BoundPlan::Distinct::None;
     }
     if (!seen_.insert(&input).second) return;
@@ -828,7 +832,8 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   TakeKnownTotals(root, producers);
   UseSemiJoins(root, producers);
   auto looks = LooksOf(root, producers, limit);
-  auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) {
+  auto prepare = [=, root = std::move(root), producers = std::move(producers)](const StageChoices& choices) mutable {
+    JoinDistinctCounts(root, producers, choices);
     return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, output, collect, contexts, limit, producers, choices);
   };
   if (looks.empty()) return prepare({spill_enabled});

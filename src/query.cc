@@ -3,6 +3,7 @@
 #include "composed_reductions.h"
 #include "iterate.h"
 #include "kernels_ext.h"
+#include "distinct_join.h"
 #include "distinct_steps.h"
 #include "host_function.h"
 #include "list_unnest.h"
@@ -1002,7 +1003,8 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
-    if ((stage.look || stage.many_groups) && !detail::DistinctInTwoSteps(stage, *part.input).empty())
+    if ((stage.look || stage.many_groups) &&
+        (!detail::DistinctInTwoSteps(stage, *part.input).empty() || !detail::GroupingsByArgument(stage, *part.input).empty()))
       text_ += stage.look ? " -> group in one or two steps [" : " -> group in two steps [";
     else text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
