@@ -52,10 +52,9 @@ struct Files {
 // Finds the files that a program uses, and those that they use. `given` has their texts under their names.
 Files Gather(std::string_view program, const std::map<std::string, std::string>& given);
 
-// What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out.
+// What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out, by Shown(). Two names that are
+// shown the same can be of two files, so what a name means is always asked of the text that has it, see Seen.
 std::string NameIn(std::size_t file, const std::string& name);
-// Whether the text of a file calls this so.
-bool IsNamed(std::string_view inside, std::string_view name);
 std::string Shown(std::string text);
 
 // While this lives, messages of this thread about a place find its uses and its file here.

@@ -185,8 +185,14 @@ struct Sight {
   }
   // Whoever reads the text then does not know the columns of its source, nor how that is called where the text is used.
   bool SourceIsGiven() const { return pattern && pattern->Find(pattern->body.source); }
-  // Whether the text can call the table that it is about by the name which that has here.
-  bool KnowsItsTable() const { return defining ? !pattern : !SourceIsGiven(); }
+  // How the text calls the table that it is about. Nothing if it cannot: another file can have a table of its own with this name.
+  std::string NameOf(const TableCore& source) const {
+    if (pattern && defining) return Shown(pattern->name);
+    if (SourceIsGiven()) return pattern->body.source;
+    auto name = Shown(source.name);
+    const auto* const table = TableOf(name);
+    return table && *table == source.name ? name : "";
+  }
 
   // What a name means that is no row of a condition around it and that the text does not make itself. All who ask that ask here. If the name stands
   // `before_dot`, it is a row, and values play no part.
@@ -194,28 +200,31 @@ struct Sight {
   Is Of(const std::string& name, Place place, const TableCore& source, bool before_dot, const std::map<std::string, ValuePtr>& constants, const std::map<std::string, std::size_t>& tables) const {
     const auto* defined = DefinedIn(source, name);
     const bool row = defined && defined->kind == Defined::Kind::Row;
-    if (before_dot && KnowsItsTable() && IsNamed(source.name, name)) {
+    if (before_dot && name == NameOf(source)) {
       if (row) Refuse(place, "'" + name + "' is the table itself and also a row that is defined in it", "choose another name for the row");
       return Is::Source;
     }
     if (row || (!before_dot && (defined || source.Find(name)))) {
-      NeedOneMeaning(name, place, source, row);
+      NeedOneMeaning(name, place, source, row, constants, tables);
       return Is::OfSource;
     }
-    if (const auto* value = before_dot ? nullptr : ValueOf(name); value && constants.contains(*value)) return Is::Value;
-    const auto* table = TableOf(name);
-    return table && tables.contains(*table) ? Is::Table : Is::Nothing;
+    if (!before_dot && Has(constants, ValueOf(name))) return Is::Value;
+    return Has(tables, TableOf(name)) ? Is::Table : Is::Nothing;
   }
 
  private:
-  // Whoever reads the text would take the name for what stands above it, and not for something of a table that is given.
-  void NeedOneMeaning(const std::string& name, Place place, const TableCore& source, bool row) const {
-    if (!SourceIsGiven() || (defining && pattern->columns.contains(name))) return;
-    const bool value = pattern->constants.contains(name);
-    if (!value && !pattern->tables.contains(name)) return;
-    Refuse(place, "'" + name + "' is a " + (value ? "value" : "table") + " above and also " + (row ? "defined in" : "a column of") + " '" + source.name + "'",
-           row ? "choose another name for the " + std::string(value ? "value" : "table") + ", or give the row a name with `let`"
-               : (!defining ? "write `" + pattern->body.source + "." + name + "` for the column, or " : "") + "choose another name for the " + (value ? "value" : "table"));
+  template <class Above>
+  static bool Has(const Above& above, const std::string* inside) { return inside && above.contains(*inside); }
+
+  // Whoever reads the text would take the name for what stands above it, and not for something of a table that is given or that only another file has.
+  void NeedOneMeaning(const std::string& name, Place place, const TableCore& source, bool row, const std::map<std::string, ValuePtr>& constants, const std::map<std::string, std::size_t>& tables) const {
+    if (pattern ? !SourceIsGiven() || (defining && pattern->columns.contains(name)) : !NameOf(source).empty()) return;
+    const bool value = Has(constants, ValueOf(name));
+    if (!value && !Has(tables, TableOf(name))) return;
+    const std::string what = value ? "value" : "table";
+    Refuse(place, "'" + name + "' is a " + what + " above and also " + (row ? "defined in" : "a column of") + " '" + source.name + "'" + (pattern ? "" : " in " + LineOf(source.place, place)),
+           pattern && row ? "choose another name for the " + what + ", or give the row a name with `let`"
+                          : (pattern && !defining ? "write `" + pattern->body.source + "." + name + "` for the column, or " : "") + "choose another name for the " + what);
   }
 };
 
@@ -234,7 +243,7 @@ struct ChosenRows {
   static Meant Here(Sight::Is is, const Sight& sight, const TableCore& source, const std::string& name) {
     if (is == Sight::Is::Value) return {"a value of the program", "give that value another name"};
     if (is != Sight::Is::OfSource) return {};
-    const auto own = sight.KnowsItsTable() ? source.name : sight.pattern ? sight.pattern->body.source : "";
+    const auto own = sight.NameOf(source);
     return {"that of the current row", own.empty() ? "" : "`" + own + "." + name + "` for the current row"};
   }
   bool Have(const std::string& column) const { return table.Find(column) || DefinedIn(table, column); }
@@ -1122,7 +1131,7 @@ class TableChecker {
     written_[&node] = step;
     if (!node.condition) return step;
     out_.steps.emplace_back(std::move(out));
-    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || (node.alias == source_.name && sight_.KnowsItsTable()))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
+    if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == sight_.NameOf(source_))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
     const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step, &node});
     const ChosenRows chosen{above_[place], node, true};
     const auto* const around = std::exchange(chosen_, &chosen);
@@ -1677,6 +1686,7 @@ class TableChecker {
           {"row_number", "count(history of this)"}, {"cumsum", "sum(history of x)"}, {"cummax", "max(history of x)"}, {"cummin", "min(history of x)"}};
       if (const auto other = others.find(node.text); other != others.end()) Refuse(node.place, "there is no function '" + node.text + "'", "write `" + other->second + "`");
       if (words::Has(words::kFunctionsLater, node.text) ) NotYet(node.place, "the function `" + node.text + "`");
+      if (node.condition && node.parts.empty() && !node.along && node.place.use == table_.use) Refuse(node.place, "'" + source_.name + "' has no measure '" + node.text + "'", "a function of the program takes values, and has a `where` in its body");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
     return by_itself([&] { return Aggregate(node, aggregate->second); });
@@ -2142,11 +2152,11 @@ class Meaning {
         else node.kind = Node::Kind::Constant, node.text = *sight_.ValueOf(node.text);
         node.bare = std::move(bare);
         return;
-      case Sight::Is::Table: if (IsNamed(table_.name, node.text)) break; return OnlyRow(node);
+      case Sight::Is::Table: if (node.text == sight_.NameOf(table_)) break; return OnlyRow(node);
       case Sight::Is::Source: case Sight::Is::Nothing: break;
     }
     if (node.text == name_ && kind_ != Of::Argument) Refuse(node.place, "'" + node.text + "' uses itself", "a definition can only use those above it");
-    if (IsNamed(sight_.defining && sight_.pattern ? sight_.pattern->name : table_.name, node.text))
+    if (node.text == sight_.NameOf(table_))
       Refuse(node.place, "'" + node.text + "' is the table itself, and one value is needed", "write one of its columns, such as `" + table_.columns.front().name + "`");
     const auto other = kind_ == Of::Argument && sight_.pattern ? ". This is a default, so write for example `" + name_ + ": …` where `" + sight_.pattern->name + "` is used" : std::string();
     Refuse(node.place, "there is no '" + node.text + "' in '" + table_.name + "' above", table_.name + " has " + ListOf(table_) + other);

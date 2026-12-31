@@ -45,6 +45,10 @@ file `tables_*.test`. A program is made of things without names first. Then all 
 file has the rules of the reference by itself: what a name means to whoever reads the text, and when nobody can know that. **Whoever adds something that has a name
 adds it there,** puts a mistake into the checker that mixes it up with something else, and sees that it is found.
 
+More than half of these programs are in two files. The one with the table of parameters has values, functions and tables that the other does not take, and those get names of
+the other's on purpose: of the table that is being made, of what is given to it, of a row or a column. `random_files.py` cuts the other random programs into files that use
+each other, and does the same with what a file keeps to itself. In both, the second text is one file in which no two things have one name.
+
 **A condition about rows of another table needs their name** if both tables have the column. `random_rows.py` has this rule a second time, over the trees of its programs.
 It nests conditions in all forms of the language, takes the name of the rows away from one column, and the checker has to say the same as that rule about both texts. The
 same command runs it. **Whoever adds a form that can hold a condition adds it there.**

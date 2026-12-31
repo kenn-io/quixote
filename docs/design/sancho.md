@@ -228,6 +228,8 @@ same as in one text, and nothing here needs a rule but for names.
   text that uses it.
 - A name can be taken from the file that declares it, unless it begins with `_`. What `F` has taken
   itself is not among its names.
+- A table with parameters of `F` can be about a table that the text which uses it has not taken. A name in an argument is a column of that table,
+  as always. If a value or a table above the use has it, too, the program is refused, because whoever reads it cannot see the column.
 - `F` cannot use itself, also not through others, and it has no `parameter`. Several files can use the same
   one, which is then there once.
 - The names of files are only names. Who runs the program gives their texts.

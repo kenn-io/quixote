@@ -1101,10 +1101,11 @@ def in_files(sqltest, path, random, programs, counts):
     for (_, made), a, b in zip(cuts, tests[::2], tests[1::2], strict=True):
         counts["cut into files"] += 1
         counts["cut into files, and refused"] += "refused" in b
-        first = a["core"] if "core" in a else random_files.in_the_whole(made, a["refused"])
-        if first != b.get("core", b.get("refused")):
+        counts["cut into files, and with names that meet"] += bool(made.renamed)
+        first, second = random_files.of_both(made, a, b)
+        if first != second:
             shown = "".join(f"--- {name}\n{content}\n" for name, content in made.files.items())
-            found[f"{shown}--- the program\n{made.program}"] = f"another program than without files:\n  {first}\n  {b.get('core', b.get('refused'))}"
+            found[f"{shown}--- the program\n{made.program}"] = f"another program than without files, where these have other names: {made.renamed}\n  {first}\n  {second}"
     return found
 
 
@@ -1119,10 +1120,14 @@ def not_refused(sqltest, path, programs, head):
 def names_that_meet(sqltest, path, random, count):
     """The programs of random_names.py in which a name means something else than whoever reads them thinks, with what the checker says."""
     programs = [made for _ in range(count) if (made := random_names.a_program(random))]
-    path.write_text(as_tests([], [text for first, second, _ in programs for text in (first, second)]), encoding="utf-8")
+    text = [MARK, ""]
+    for first, second, _ in programs:
+        text += [f"file {random_names.LIBRARY}", first.library, "----", ""] if first.library else []
+        text += ["program", *first.splitlines(), "----", "x", "", "program", second, "----", "x", ""]
+    path.write_text("\n".join(text), encoding="utf-8")
     listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
     tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
-    found = {first: random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
+    found = {str(first): random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
     refused = sum("refused" in test for test in tests[1::2])
     if refused > count / 10:
         found["any program"] = f"{refused} of {count} programs are refused although their names cannot meet, so this tests little"

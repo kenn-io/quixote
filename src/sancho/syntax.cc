@@ -40,9 +40,6 @@ namespace {
 // No program has this sign in a name.
 constexpr char kOfFile = '\x1f';
 }  // namespace
-bool IsNamed(std::string_view inside, std::string_view name) {
-  return inside.starts_with(name) && (inside.size() == name.size() || inside[name.size()] == kOfFile);
-}
 std::string NameIn(std::size_t file, const std::string& name) { return file ? name + kOfFile + std::to_string(file) : name; }
 std::string Shown(std::string text) {
   for (auto at = text.find(kOfFile); at != text.npos; at = text.find(kOfFile, at)) {
@@ -445,7 +442,6 @@ struct Declared {
   Seen tables, constants;
   std::map<std::string, std::shared_ptr<const Function>, std::less<>> functions;
   std::map<std::string, Place, std::less<>> all_functions;  // Also those further down.
-  std::set<std::string, std::less<>> measures;  // Of all tables.
   std::map<std::string, std::shared_ptr<const Pattern>, std::less<>> patterns;  // The tables with parameters.
   std::string defining;  // The function whose body is being read, or empty, and
   std::vector<std::string> parameters;  // its own.
@@ -866,7 +862,8 @@ class Parser {
     if (SeesName()) {
       if (SeesWindow()) NotYet(t.place, "a window that does not stand at the beginning of a function", "write it there, as in `mean(last 20 rows of price)`");
       if (tables_.contains(t.text) && (Sees("of", 1) || Sees("as", 1) || Sees("[", 1))) return RowsOf();
-      if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !(Sees("where", 2) && declared_.measures.contains(t.text))) return OwnCall();
+      // `volume(where size > 1)` can only be a measure, also of a table that this text does not know.
+      if (Sees("(", 1) && declared_.all_functions.contains(t.text) && !Sees("where", 2)) return OwnCall();
       if (declared_.patterns.contains(t.text) && ((Sees("(", 1) && !Sees("where", 2)) || Sees("[", 1) || Sees("of", 1) || Sees("as", 1))) NeedsName(word, t.place);
       if (Sees("(", 1)) return Call();
       if ((Sees("[", 1) || Sees("of", 1)) && std::ranges::find(declared_.parameters, t.text) != declared_.parameters.end())
@@ -1221,7 +1218,7 @@ struct RoleWord {
 constexpr std::array<RoleWord, 3> kRoleWords{{{"key", Role::Key}, {"series", Role::Series}, {"time", Role::Time}}};
 
 // Such as `define paid = price * size` or `measure volume = sum(size)`, at the end of an input or a table.
-void ParseDefinition(Parser& in, std::vector<Definition>& definitions, std::set<std::string, std::less<>>& measures) {
+void ParseDefinition(Parser& in, std::vector<Definition>& definitions) {
   const bool measure = in.Sees("measure");
   in.Skip();
   auto [name, place] = in.Name(measure ? "a measure" : "a definition");
@@ -1229,13 +1226,12 @@ void ParseDefinition(Parser& in, std::vector<Definition>& definitions, std::set<
   if (in.Sees("(")) Refuse(in.place(), std::string("a ") + (measure ? "measure" : "definition") + " has no parameters", "a calculation with parameters is a `function` in the first column");
   in.Need("=", example);
   auto body = in.Expression();
-  if (measure) measures.insert(name);
   definitions.push_back({std::move(name), place, measure, std::move(body)});
 }
 
 void ParseInputLine(Parser& in, Input& input, Declared& declared) {
   const auto start = in.place();
-  if (!in.Sees(":", 1) && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, input.definitions, declared.measures);
+  if (!in.Sees(":", 1) && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, input.definitions);
   if (!input.definitions.empty()) Refuse(start, "this line comes too late", "an input has its columns first, and then `define` and `measure`");
   const auto sees = [&](const RoleWord& r) { return in.Sees(r.word); };
   const auto role = std::ranges::find_if(kRoleWords, sees);
@@ -1281,7 +1277,7 @@ void ParseTableLine(Parser& in, Table& table, Declared& declared) {
     if ((in.Sees("let") || in.Sees("define") || in.Sees("measure")) && !in.Sees("=", 1)) Refuse(start, "a `" + std::string(in.token().text) + "` is not in the result, so it needs no mark", "mark the columns that use it");
   }
   const bool plain = !in.Sees("=", 1) && !in.Sees(":", 1);
-  if (plain && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, table.definitions, declared.measures);
+  if (plain && (in.Sees("define") || in.Sees("measure"))) return ParseDefinition(in, table.definitions);
   if (!table.definitions.empty()) Refuse(start, "this line comes too late", "`define` and `measure` stand at the end of a table");
   if (plain && in.Sees("known")) NotYet(start, "`known` in a table");
   if (in.Take("where")) {
@@ -1714,7 +1710,7 @@ class Gathering {
 
 // What a file declares goes to `program`, and its names to `declared`. `others` has those of the files before it.
 void ParseFile(const Files::File& file, Declared& declared, const std::vector<std::unique_ptr<Declared>>& others, const Files& files, Program& program) {
-  auto& [tables, constants, functions, all_functions, measures, patterns, defining, parameters, all_uses, number, own, taken] = declared;
+  auto& [tables, constants, functions, all_functions, patterns, defining, parameters, all_uses, number, own, taken] = declared;
   const auto most_levels = MostLevels();
   enum class In : uint8_t { Nothing, Input, Table, Pattern, Made } inside = In::Nothing;
   std::optional<Pattern> pattern;  // The one whose lines are being read. Its names are those of tables as long as that lasts.
@@ -1753,7 +1749,6 @@ void ParseFile(const Files::File& file, Declared& declared, const std::vector<st
       if (const auto found = other.patterns.find(name); found != other.patterns.end()) patterns.insert(*found);
       taken.emplace(name, line.path);
     }
-    measures.insert(other.measures.begin(), other.measures.end());
   };
   auto lines = SplitLines(files.Text(file), file.first_line);
   for (const auto& [belongs, tokens] : lines)
