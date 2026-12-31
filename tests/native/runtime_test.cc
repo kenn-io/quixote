@@ -1795,7 +1795,7 @@ void CompletedQueryReleasesMetadataBeforeWaitReturns() {
     // Profiled queries release the runtime's profiler reference before Wait returns.
     auto binding = RuntimeAccess::Bind(session);
     {
-      auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+      auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
       auto profiled = RuntimeAccess::Start(binding, [](QueryState&, std::size_t) {
         return InvokeResult::Finished;
       }, {}, {}, 1, {}, false, profiler);

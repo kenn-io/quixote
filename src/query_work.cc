@@ -26,7 +26,7 @@ constexpr double kTextValueByte = 0.2;
 constexpr double kGroupedRow = 40;  // to find the group of a row, and half as much for each further key
 constexpr double kText = 80;        // more for a text in a key, to hash it and to compare it, and for each of its bytes:
 constexpr double kTextByte = 1;
-constexpr double kBuiltRow = 50, kProbedRow = 20, kSortedRow = 60, kWindowRow = 150;
+constexpr double kBuiltRow = 50, kProbedRow = 20, kPair = 10, kSortedRow = 60, kWindowRow = 150;
 // A filter keeps so much of the rows if nobody knows better.
 constexpr double kKept = 0.3;
 
@@ -44,13 +44,11 @@ class Work {
     auto lowest = &plan;
     while (lowest->upstream) lowest = lowest->upstream.get();
     Part out;
-    if (input.table) {
-      out.rows = static_cast<double>(input.table->num_rows());
-      out.text = Texts(*input.table);
-    } else if (input.scan && input.scan->IsInMemory()) {
+    if (IsInMemory(input)) {
       out.rows = static_cast<double>(RowsInMemory(input));
+      out.text = Texts(input, ReadBy(input, *lowest, BestRowsOf(plan, *lowest)));
     } else if (input.scan) {
-      const auto scan = Scan(input, *lowest, BestRowsOf(plan, *lowest));
+      const auto scan = Scan(input, *lowest, ReadBy(input, *lowest, BestRowsOf(plan, *lowest)));
       if (!scan) return {};
       out = *scan;
     } else if (input.join) {
@@ -59,11 +57,22 @@ class Work {
       if (!left) return {};
       const auto right = Of(*join.right.input, *join.right.plan);
       if (!right) return {};
-      const auto few = std::min(left->rows, right->rows);
-      // Without keys each row meets all others. That is only known well if one side is a value or a few of them.
-      if (join.left_keys.empty() && few > 100) return {};
-      out.rows = join.left_keys.empty() ? left->rows * right->rows : std::max(left->rows, right->rows);
+      // Each row meets all others with the same key. If nobody knows how many keys there are, those are all.
+      double keys = 1, each = kPair;
+      for (size_t i = 0; i < join.left_keys.size(); ++i) {
+        const auto a = Values(*join.left.input, join.left.plan.get(), join.left_keys[i]), b = Values(*join.right.input, join.right.plan.get(), join.right_keys[i]);
+        if (a || b) keys *= std::min(a.value_or(*b), b.value_or(*a));
+      }
+      if (join.filter) for (const auto& e : join.filter->predicates) each += Cost(*e, {});
+      const auto most = std::max(left->rows, right->rows), pairs = left->rows * right->rows / keys;
       out.seconds = left->seconds + right->seconds + (left->rows * kProbedRow + right->rows * kBuiltRow) / 1e9;
+      switch (join.type) {
+        case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left->rows; break;
+        case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right->rows; break;
+        default:
+          out.rows = join.asof ? left->rows : join.left_keys.empty() ? pairs : std::max(most, pairs);
+          out.seconds += std::min(pairs, out.rows) * each / 1e9;
+      }
     } else if (input.set_op) {
       const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
       if (!left) return {};
@@ -79,7 +88,7 @@ class Work {
     while (!stages.empty()) {
       const auto* stage = stages.back();
       stages.pop_back();
-      if (!Step(*stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
+      if (!Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
     }
     return out;
   }
@@ -100,9 +109,9 @@ class Work {
     return nullptr;
   }
 
-  std::optional<Part> Scan(const Input& input, const BoundPlan& plan, const BoundPlan* best) {
-    const auto width = input.schema.fields.size();
-    std::vector<bool> read(width, false);
+  // The columns that the lowest step reads of all rows, or of all but the best ones.
+  std::vector<bool> ReadBy(const Input& input, const BoundPlan& plan, const BoundPlan* best) {
+    std::vector<bool> read(input.schema.fields.size(), false);
     const auto mark = [&](const BoundExpr& e) { Each(e, [&](const BoundExpr& op) { if (op.op == Op::Column) read[op.column] = true; }); };
     for (const auto& e : plan.predicates) mark(*e);
     if (best) {
@@ -110,6 +119,11 @@ class Work {
     } else {
       for (const auto* list : {&plan.keys, &plan.values}) for (const auto& e : *list) mark(*e);
     }
+    return read;
+  }
+
+  std::optional<Part> Scan(const Input& input, const BoundPlan& plan, const std::vector<bool>& read) {
+    const auto width = read.size();
     std::vector<size_t> columns;
     for (size_t c = 0; c < width; ++c) if (read[c]) columns.push_back(c);
     const auto costs = input.scan->CostsOf(columns);
@@ -118,7 +132,7 @@ class Work {
     if (!plan.predicates.empty())
       if (const auto known = input.scan->EstimateScan(plan.predicates, std::vector<bool>(width, false)); known && known->total_rows)
         left = static_cast<double>(known->surviving_rows) / static_cast<double>(known->total_rows);
-    Part out{costs->rows * left, 0, std::vector<double>(width, 0)};
+    Part out{.rows = costs->rows * left, .text = std::vector<double>(width, 0)};
     for (size_t i = 0; i < columns.size(); ++i) {
       out.seconds += costs->columns[i].bytes * left * kByte / 1e9;
       if (input.schema.fields[columns[i]].type.has_byte_offsets() && costs->rows) out.text[columns[i]] = costs->columns[i].plain / costs->rows;
@@ -126,25 +140,78 @@ class Work {
     return out;
   }
 
-  // By the offsets of some batches.
-  static std::vector<double> Texts(const Table& table) {
-    const auto& fields = table.schema().fields;
-    const auto& batches = table.batches();
+  // Calls see(columns, row, count) for a few rows from all over a table in memory.
+  template <typename See>
+  static bool SeeSome(const Input& input, const std::vector<bool>& wanted, const See& see) {
+    constexpr uint64_t kPieces = 32, kPieceRows = 16;
+    const auto all = RowsInMemory(input), pieces = std::min(kPieces, all / kPieceRows + 1);
+    std::vector<uint64_t> begins;
+    for (uint64_t piece = 0; piece < pieces; ++piece) begins.push_back(all / pieces * piece);
+    return VisitSomeRows(input, wanted, begins, kPieceRows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) { see(columns, row, count); });
+  }
+
+  static std::vector<double> Texts(const Input& input, std::vector<bool> wanted) {
+    const auto& fields = input.schema.fields;
     std::vector<double> text(fields.size(), 0);
-    const auto step = std::max<size_t>(1, batches.size() / 4);
-    for (size_t c = 0; c < fields.size(); ++c) {
-      if (!fields[c].type.has_byte_offsets()) continue;
-      double bytes = 0, rows = 0;
-      for (size_t b = 0; b < batches.size(); b += step) {
-        const auto count = batches[b].num_rows();
-        if (!count) continue;
-        const auto& column = Columns(batches[b])[c];
-        bytes += static_cast<double>(StringOffset(column, column.offset + count) - StringOffset(column, column.offset));
-        rows += static_cast<double>(count);
-      }
-      if (rows) text[c] = bytes / rows;
-    }
+    for (size_t c = 0; c < fields.size(); ++c) wanted[c] = wanted[c] && fields[c].type.has_byte_offsets();
+    if (std::ranges::find(wanted, true) == wanted.end()) return text;
+    double rows = 0;
+    SeeSome(input, wanted, [&](std::span<const Column> columns, uint64_t row, uint64_t count) {
+      rows += static_cast<double>(count);
+      for (size_t c = 0; c < fields.size(); ++c)
+        if (wanted[c]) text[c] += static_cast<double>(StringOffset(columns[c], columns[c].offset + row + count) - StringOffset(columns[c], columns[c].offset + row));
+    });
+    if (rows) for (auto& bytes : text) bytes /= rows;
     return text;
+  }
+
+  // At most how many values a column can have that a step gives, or the input itself if there is none. For whole numbers
+  // and dates the least and the greatest one tell. Nothing if nobody knows.
+  std::optional<double> Values(const Input& input, const BoundPlan* step, size_t column) {
+    CheckStack();
+    if (!parts_left_) return {};
+    --parts_left_;
+    if (step) {
+      const auto* below = step->upstream.get();
+      if (step->host_groups || step->unnest) return {};
+      if (step->AddsColumns()) return column < (below ? below->schema : input.schema).fields.size() ? Values(input, below, column) : std::nullopt;
+      const auto& from = step->aggregate ? step->keys : step->values;
+      return column < from.size() ? Values(input, below, *from[column]) : std::nullopt;
+    }
+    if (input.join) {
+      const auto& join = *input.join;
+      const auto left = join.left.plan->schema.fields.size();
+      const bool only_right = join.type == JoinType::RightSemi || join.type == JoinType::RightAnti;
+      const auto c = !join.output_columns.empty() ? join.output_columns[column] : only_right ? left + column : column;
+      return c < left ? Values(*join.left.input, join.left.plan.get(), c) : Values(*join.right.input, join.right.plan.get(), c - left);
+    }
+    if (input.set_op) {
+      const auto a = Values(*input.set_op->left.input, input.set_op->left.plan.get(), column), b = Values(*input.set_op->right.input, input.set_op->right.plan.get(), column);
+      return a && b ? std::optional(*a + *b) : std::nullopt;
+    }
+    if (!input.scan && !input.table) return {};
+    std::vector<bool> wanted(input.schema.fields.size(), false);
+    wanted[column] = true;
+    ScanColumnStats found;
+    if (IsInMemory(input)) {
+      SeeSome(input, wanted, [&](std::span<const Column> columns, uint64_t row, uint64_t count) { AddIntBounds(columns[column], input.schema.fields[column].type, row, count, found); });
+    } else if (const auto known = input.scan->EstimateScan({}, wanted); known && column < known->columns.size()) {
+      found = known->columns[column];
+    }
+    return found.has_int_bounds ? std::optional(static_cast<double>(found.max_int) - static_cast<double>(found.min_int) + 1) : std::nullopt;
+  }
+  // The same for what an expression gives for the rows of a step.
+  std::optional<double> Values(const Input& input, const BoundPlan* step, const BoundExpr& e) {
+    std::vector<size_t> columns;
+    bool known = true;
+    Each(e, [&](const BoundExpr& op) {
+      if (op.op == Op::Column && std::ranges::find(columns, op.column) == columns.end()) columns.push_back(op.column);
+      known = known && !IsReduction(op.op);
+    });
+    std::optional<double> out;
+    if (known) out = 1;
+    for (const auto c : columns) if (const auto of = out ? Values(input, step, c) : std::nullopt) *out *= *of; else return {};
+    return out;
   }
 
   // Calls `look` for an expression and all its parts, as long as there are not too many.
@@ -173,7 +240,7 @@ class Work {
     return each;
   }
 
-  bool Step(const BoundPlan& stage, bool only_first, Part& part) {
+  bool Step(const Input& input, const BoundPlan& stage, bool only_first, Part& part) {
     if (stage.call || stage.host_groups || stage.unnest) return false;
     double each = 0, kept = 1;
     for (const auto& e : stage.predicates) {
@@ -204,6 +271,11 @@ class Work {
     if (stage.window) each += kWindowRow;
     part.seconds += part.rows * each / 1e9;
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
+    if (stage.aggregate && !stage.keys.empty()) {
+      std::optional<double> groups = 1;
+      for (const auto& e : stage.keys) if (const auto of = Values(input, stage.upstream.get(), *e)) *groups *= *of; else { groups.reset(); break; }
+      if (groups) part.rows = std::min(part.rows, *groups);
+    }
     if (stage.row_limit) part.rows = std::min(part.rows, static_cast<double>(*stage.row_limit));
     part.text.clear();
     return exprs_left_ > 0;
