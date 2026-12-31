@@ -193,7 +193,8 @@ double ExpectedGroups(double groups, double seen, double rows);
 // rows are more than twice as many as its groups, the others drain from then on
 // too. If there is memory for all rows, only the first quarter of the input
 // decides that: whoever gives up later has used most of that memory and gains
-// nothing. A partition that gets far more rows than the sampled one is
+// nothing. Rows beyond those that were expected decide again, since nobody knows
+// how many follow. A partition that gets far more rows than the sampled one is
 // looked at itself: if its latest rows repeat groups, it drains alone.
 class RadixGroupState {
  public:
@@ -283,7 +284,7 @@ class RadixGroupState {
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. Rows with text drain as usual: their text is in memory twice while a
   // partition is grouped, and the limit does not free the text of the groups
-  // it drops. `input_rows` is how many the input has at most, if there is memory
+  // it drops. `input_rows` is how many are expected at most, if there is memory
   // for all of them.
   void Defer(std::optional<uint64_t> input_rows = {});
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
@@ -651,8 +652,10 @@ class RadixGroupState {
   size_t sampled_rows_ = 0;
   // How many groups it has for each of them.
   std::atomic<double> groups_per_row_{1};
-  // How much of the input can still show that the rows should not wait.
-  std::atomic<int64_t> undecided_rows_{0};
+  // See Defer. Changes only before rows wait.
+  std::optional<uint64_t> expected_rows_;
+  // How much of the input has come since rows wait.
+  std::atomic<uint64_t> input_rows_{0};
   std::pmr::vector<GroupContext> targets_;
   std::pmr::deque<Partition> partitions_;
   std::pmr::deque<WorkerState> workers_;

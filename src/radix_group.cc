@@ -659,8 +659,7 @@ size_t RadixGroupState::LongestQueue() const {
 
 void RadixGroupState::Defer(std::optional<uint64_t> input_rows) {
   if (!layout_.text_offsets.empty()) return;
-  undecided_rows_.store(static_cast<int64_t>(std::min<uint64_t>(input_rows.value_or(INT64_MAX), INT64_MAX) / 4),
-                        std::memory_order_relaxed);
+  expected_rows_ = input_rows;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
   const size_t block_bytes = std::min<size_t>(kBlockBytes + chunk_bytes - 1,
                                               FreeBytes() / 8 / (workers_.size() * num_partitions_));
@@ -1121,8 +1120,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
                                                         uint64_t count, Selection selection,
                                                         size_t drain_rows) {
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
-  if (undecided_rows_.load(std::memory_order_relaxed) > 0)
-    undecided_rows_.fetch_sub(static_cast<int64_t>(count), std::memory_order_relaxed);
+  if (deferring_.load(std::memory_order_relaxed)) input_rows_.fetch_add(count, std::memory_order_relaxed);
   if (!total_rows) return {};
 
   auto& w = workers_[worker];
@@ -2139,8 +2137,9 @@ void RadixGroupState::SampleGroups(size_t rows) {
   if (sampled_rows_ < kSampleRows) return;
   const size_t groups = targets_[kSampledPartition].state->size();
   groups_per_row_.store(double(groups) / double(sampled_rows_), std::memory_order_relaxed);
-  if (groups < sampled_rows_ / 2 && undecided_rows_.load(std::memory_order_relaxed) > 0)
-    deferring_.store(false, std::memory_order_relaxed);
+  const auto rows_so_far = input_rows_.load(std::memory_order_relaxed);
+  const bool decided = expected_rows_ && rows_so_far > *expected_rows_ / 4 && rows_so_far <= *expected_rows_;
+  if (groups < sampled_rows_ / 2 && !decided) deferring_.store(false, std::memory_order_relaxed);
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.

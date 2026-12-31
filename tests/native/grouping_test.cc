@@ -3127,8 +3127,10 @@ void TheBeginningDecidesWhetherRowsWait() {
   CHECK(waiting(rows, rows) > 0.8);
   CHECK(waiting(rows / 4, rows) > 0.8);   // The first quarter has a new key in each row.
   CHECK(waiting(rows / 16, rows) < 0.2);  // It has each key four times.
-  // Nobody knows how far the input goes on, so its rows wait only as long as they need no more than their groups.
+  // If nobody knows how far the input goes on, its rows wait only as long as they need no more than their groups.
   CHECK(waiting(rows / 4, {}) < 0.2);
+  // So it is if more rows come than were expected.
+  CHECK(waiting(rows / 8, rows / 2) < 0.2);
 }
 
 // A pass over few rows finds little of a large table in the cache. So the rows of a partition wait until there are
