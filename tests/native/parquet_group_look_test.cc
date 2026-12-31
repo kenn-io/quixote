@@ -153,16 +153,16 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
     CHECK(look);
     return Guess(*look, QueryAccess::Of(LookQuery(*look)).Collect());
   };
-  const auto near = [](double value, double truth, double factor) { return value <= truth * factor && value >= truth / factor; };
+  const auto about = [](double value, double truth, double factor) { return value <= truth * factor && value >= truth / factor; };
   // The look sees one row of twelve here, and has to say what the others are like.
   session.RegisterTable("large", session.Sql("SELECT 'page ' || r AS each, 'page ' || (r * 7919 % 400000 // 4) AS four, 'word ' || (r * 7919 % 4000) AS word, 'block ' || (r // 1000) AS block, "
                                              "CASE WHEN r % 10 = 3 THEN 'page ' || r END AS mostly, r AS x FROM (SELECT range AS r FROM range(400000)) AS q").Collect());
   WriteParquet(session.Sql("SELECT * FROM large"), folder.File("large"), {.row_group_rows = 32000, .page_rows = 4000});
   RegisterParquet(session, "large_file", folder.File("large"));
   for (const std::string table : {"large", "large_file"}) {
-    CHECK(near(guess(table, "each").groups, 400'000, 1.02) && near(guess(table, "each").rows, 400'000, 1.02));
-    CHECK(near(guess(table, "four").groups, 100'000, 4) && near(guess(table, "mostly").groups, 40'000, 1.1));
-    CHECK(near(guess(table, "substr(word, 1, 40)").groups, 4000, 1.3) && near(guess(table, "substr(block, 1, 40)").groups, 400, 1.5));
+    CHECK(about(guess(table, "each").groups, 400'000, 1.02) && about(guess(table, "each").rows, 400'000, 1.02));
+    CHECK(about(guess(table, "four").groups, 100'000, 4) && about(guess(table, "mostly").groups, 40'000, 1.1));
+    CHECK(about(guess(table, "substr(word, 1, 40)").groups, 4000, 1.3) && about(guess(table, "substr(block, 1, 40)").groups, 400, 1.5));
   }
   // The rows are in order, and the last five of 13 row groups can have these. All places lie in those five.
   const auto late = MakeGroupLook(QueryAccess::Share(session.Sql("SELECT each AS k FROM large_file WHERE x >= 256000")), std::vector{Col("k")});
@@ -171,20 +171,20 @@ void TheGuessIsNear(const Folder& folder, const Tables& tables) {
   CHECK(guess("large_file", "each", "WHERE x >= 256000").rows == 144'000);
   for (const std::string table : {"small", "memory"}) {
     const auto each = guess(table, "each"), three = guess(table, "three"), many = guess(table, "substr(many, 1, 40)"), filtered = guess(table, "each", "WHERE even");
-    CHECK(each.rows == kRows && each.groups == kRows && near(each.key_bytes, 9.8, 1.05));
-    CHECK(three.rows == kRows && near(three.groups, kRows / 3, 2) && near(three.key_bytes, 13.4, 1.05));
+    CHECK(each.rows == kRows && each.groups == kRows && about(each.key_bytes, 9.8, 1.05));
+    CHECK(three.rows == kRows && about(three.groups, kRows / 3, 2) && about(three.key_bytes, 13.4, 1.05));
     CHECK(many.groups == 24);
-    CHECK(near(filtered.rows, kRows / 2, 1.05) && near(filtered.groups, kRows / 2, 1.05));
+    CHECK(about(filtered.rows, kRows / 2, 1.05) && about(filtered.groups, kRows / 2, 1.05));
     // Rows with one key lie together. So each place has other keys, but not more than one for each thousand rows.
-    CHECK(near(guess(table, "block || ''").groups, 24, 2));
-    CHECK(near(guess(table, "mostly").groups, kRows / 10, 1.5));
+    CHECK(about(guess(table, "block || ''").groups, 24, 2));
+    CHECK(about(guess(table, "mostly").groups, kRows / 10, 1.5));
     CHECK(guess(table, "each", "WHERE r % 2 = 5").rows == 0);
   }
   // Seven of eight rows are hidden: positions go on to the end of the file, far beyond the number of rows that are left.
   std::vector<RowRange> hidden;
   for (uint64_t row = 0; row < kRows; row += 8) hidden.push_back({row + 1, row + 8});
   session.RegisterQuery("seen", ScanParquet(session, std::vector<ParquetFile>{{.path = folder.File("rows"), .hidden = hidden}}));
-  CHECK(near(guess("seen", "each").rows, kRows / 8, 1.01));
+  CHECK(about(guess("seen", "each").rows, kRows / 8, 1.01));
 }
 
 // From more than enough down to where nothing works.
