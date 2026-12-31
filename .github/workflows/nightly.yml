@@ -108,7 +108,8 @@ jobs:
           cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build build/tsan --target sqltest query_test sort_test window_frame_test window_join_test topk_cutoff_test \
+          cmake --build build/tsan --target sqltest query_test sort_test sort_memory_test sort_refusals_test sort_many_batches_test \
+            window_frame_test window_join_test topk_cutoff_test \
             grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test join_range_test \
             arrow_dictionary_keys_test
           # The limits of the tests are for a build that is many times faster.
