@@ -338,6 +338,15 @@ def test_a_set_can_lack_an_engine_that_only_a_text_names(data: Path):
     assert "chDB" not in publish.render(f"threads {WARM}", summary)
     with pytest.raises(ValueError, match="there is no result for chdb"):
         publish.render(f"time {WARM}/v1 64 chdb", summary)
+    # An engine of the last release counts by itself: one round of it is not enough, also if main has none.
+    (data / "published.toml").write_text('not_in_tables = ["chdb", "quixote"]\n' + toml)
+    for path in (data / "set").rglob("suite.json"):
+        if path.parent.name != "release-round-1":
+            change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "quixote"]))
+            for result in path.parent.glob("quixote-[0-9]*.json"):
+                result.unlink()
+    with pytest.raises(ValueError, match=r"quixote \(release\) at 64 threads has 1 of 3 rounds"):
+        publish.collect(data)
 
 
 def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
@@ -426,7 +435,8 @@ def test_a_machine_can_keep_its_results_of_the_set_before_and_everything_says_so
 
 def test_the_first_runs_of_a_machine_can_be_older_than_its_warm_sessions(data: Path):
     before, first = "c" * 40, WARM.replace(WARM_SESSION, FIRST_RUN)
-    for release in (data / "set").glob("*/*/release-round-*"):
+    # The new part compares two versions. The older one was the set of a single release.
+    for release in (data / "set" / FIRST_RUN).glob("*/release-round-*"):
         shutil.rmtree(release)
     for path in (data / "set" / FIRST_RUN).rglob("suite.json"):
         change(path.parent, lambda suite: suite["source"].update(commit=before))
@@ -435,12 +445,13 @@ def test_the_first_runs_of_a_machine_can_be_older_than_its_warm_sessions(data: P
         change(path.parent, lambda suite: suite.update(runs=[run for run in suite["runs"] if run["engine"] != "chdb"]))
         for result in path.parent.glob("chdb-*.json"):
             result.unlink()
-    toml = 'not_in_tables = ["chdb"]\n' + (data / "published.toml").read_text().replace('release = "0.5.1"\n', 'version = "0.7.0"\n')
+    toml = 'not_in_tables = ["chdb"]\n' + (data / "published.toml").read_text() + 'version = "0.7.0"\n'
     earlier = f'[[earlier]]\nmachine = "epyc-7763"\nmain = "{before}"\nversion = "0.6.0"\n'
     (data / "published.toml").write_text(toml + earlier + f'condition = "{FIRST_RUN}"\n')
     summary = publish.collect(data)
     old, new = (publish.render(f"threads {place}", summary) for place in (first, WARM))
-    assert "with Quixote 0.6.0." in old and "| Quixote SQL 0.6.0 | v1 |" in old and "0.6.0" not in new and "| Quixote SQL 0.7.0 | v1 |" in new
+    assert "with Quixote 0.6.0." in old and "| Quixote SQL 0.6.0 | v1 |" in old and "0.5.1" not in old
+    assert "| Quixote SQL 0.7.0 | v1 |" in new and "| Quixote SQL 0.5.1 | v1 |" in new and "0.6.0" not in new
     assert f"/commit/{before}) for first runs on AMD EPYC 7763" in publish.render("commit", summary)
     # The older part has to be complete too.
     shutil.rmtree(round_of(data, FIRST_RUN, number=3))

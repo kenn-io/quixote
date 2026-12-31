@@ -138,7 +138,8 @@ def _edition(spec: dict, table: str) -> dict:
     found = [entry for entry in spec.get("earlier", []) if _covers(entry, table)]
     if len(found) > 1:
         raise ValueError(f"published.toml has more than one [[earlier]] for {table}")
-    return {**spec, "also": [], **found[0]} if found else spec
+    # It compares with a release only if its own entry names one.
+    return {**spec, "also": [], "release": None, **found[0]} if found else spec
 
 
 def _runs(runs: list[dict]) -> str:
@@ -268,18 +269,20 @@ def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
 
 def _missing(tables: dict, clients: dict, spec: dict, machines: list[Machine]) -> list[str]:
     """What the set lacks to be complete, on any of these machines. It may leave out an engine that is only in a text, but no round of it."""
-    found, release = [], spec.get("release")
+    found = []
     for machine in machines:
         for cell in cells(machine):
+            here = f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}"
+            edition = _edition(spec, here)
+            release = edition.get("release")
             if cell.part == RELEASE and not release or any(machine.name == entry["machine"] and cell.threads in entry["threads"] for entry in spec.get("later", [])):
                 continue
-            here = f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}"
             engines = tables.get(here, {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
             result = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {})
             # The set before can have it where this one does not.
-            if cell.engine in spec.get("not_in_tables", []) and not any(cell.engine in t["engines"] for place, t in tables.items() if place.split("/")[:2] == [cell.data, machine.name]
-                                                                       and _edition(spec, place)["main"] == _edition(spec, here)["main"]):
+            if cell.engine in spec.get("not_in_tables", []) and not any(name in t["engines"] for place, t in tables.items() if place.split("/")[:2] == [cell.data, machine.name]
+                                                                       and _edition(spec, place)["main"] == edition["main"]):
                 continue
             if "fails" in result:
                 if result["rounds"] < cell.rounds:
@@ -429,7 +432,7 @@ def collect(data: Path) -> dict:
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []),
             "later": [{"machine": e["machine"], "threads": e["threads"]} for e in spec.get("later", [])],
-            "earlier": [{"machine": e["machine"], "data": e.get("data", []), "condition": e.get("condition"), "main": e["main"], "also": e.get("also", []), "version": e["version"]} for e in spec.get("earlier", [])],
+            "earlier": [{"machine": e["machine"], "data": e.get("data", []), "condition": e.get("condition"), "main": e["main"], "also": e.get("also", []), "release": e.get("release"), "version": e["version"]} for e in spec.get("earlier", [])],
             "not_in_tables": spec.get("not_in_tables", []),
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
@@ -510,7 +513,7 @@ class Pages:
         unless the caller asks for `both`.
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
-        rows, release = [], self.summary["release"]
+        rows, release = [], (self._edition(place) or self.summary)["release"]
         for shown in self._shown(SHOWN):
             for engine in (shown, f"{shown}@{release}") if shown in QUIXOTE and release else (shown,):
                 if shown in TPCH_ONLY and place.startswith("clickbench"):
