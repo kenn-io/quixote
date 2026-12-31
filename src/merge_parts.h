@@ -122,7 +122,7 @@ uint64_t MergeRows(std::span<MergeHead> heads, const KeyWords& words, uint64_t m
 // refused, they give theirs back and begin again later, and fewer contexts go on.
 class MergeParts {
  public:
-  static constexpr std::size_t most_runs = 128;
+  static constexpr std::size_t most_runs = 64;  // Each is an open file.
   struct Run { const SpillFile* file; const RunIndex* index; };  // The oldest first.
   enum class Given : uint8_t { Yes, Full, Failed };
   struct Sort {
@@ -145,9 +145,13 @@ class MergeParts {
   MergeParts(std::pmr::memory_resource* resource, Sort sort);
   // Divides the runs. False if fewer than two contexts can work with so many bytes. `largest` is that of the largest block.
   bool Plan(std::span<const Run> runs, std::size_t contexts, uint64_t bytes, uint64_t largest);
+  // How many runs two contexts can merge with so much memory.
+  static uint64_t MostRuns(uint64_t bytes, uint64_t largest, uint64_t piece) { return bytes / 2 > 2 * piece ? (bytes / 2 - 2 * piece) / (2 * largest) : 0; }
   // What it takes at most, from Plan() on.
   uint64_t bytes() const { return workers_.size() * each_ + most_waiting_; }
   std::size_t contexts() const { return workers_.size(); }
+  // How many merges have been divided so far, for tests.
+  static std::atomic<uint64_t>& Divided();
 
   enum class State : uint8_t { Working, Done, NoMemory };
   // Done once all rows are out and all contexts have let go of their memory. NoMemory if there is none for a single context

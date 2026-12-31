@@ -1969,10 +1969,11 @@ class SortState {
     return spill_ordinals_ ? std::exchange(next_row_ordinal_, next_row_ordinal_ + rows) : next_batch_number_++;
   }
 
-  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows) const {
+  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows) const { return SliceBatch(batch, start, rows, plan_->schema); }
+  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows, const Schema& schema) const {
     std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
     for (auto& column : columns) column.offset += start;
-    return MakeSinkBatch(budget_, plan_->schema, rows, columns);
+    return MakeSinkBatch(budget_, schema, rows, columns);
   }
 
   // Whether the rest of the rows goes through a heap, after those that the sort has. That can take many times as long as to
@@ -2342,22 +2343,50 @@ class SortState {
     return std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
   }
 
+  // A merge has a block of each run in memory, for each of its contexts. So with little memory, blocks are shorter than the
+  // pieces that the sort copies at once.
+  uint64_t BlockBytes() const {
+    return std::min(FrameBudget(), std::max<uint64_t>(8 * 1024, budget_->state()->limit / 256));
+  }
+
+  // How many rows from `start` on make a block. Not cut within a byte of a bitmap, which would have to be shifted.
+  uint64_t RowsOfBlock(const Batch& batch, uint64_t start) const {
+    const auto size = external_->sizes(batch);
+    const auto rows = batch.num_rows() - start, most = BlockBytes();
+    uint64_t count = 0;
+    if (external_->sizes.same()) count = most / size(0);
+    else for (uint64_t bytes = 0; count < rows && (bytes += size(start + count)) <= most;) ++count;
+    if (count >= rows) return rows;
+    return count > 8 ? count / 8 * 8 : std::max<uint64_t>(count, 1);
+  }
+
   InvokeResult WriteFrame(QueryState& query, Batch batch) {
     query.StartIO(0, [this, batch = std::move(batch)] {
       if (!external_->destination) {
         external_->destination.emplace(resource_->ledger());
-        external_->index.emplace(resource_.get());
+        if (contexts_ > 1) external_->index.emplace(resource_.get());
       }
       auto& file = *external_->destination;
-      const auto start = file.size();
-      SpillWriter::Write(file, batch, budget_);
-      external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
-      if (contexts_ < 2 || !external_->index) return;
-      const auto columns = Columns(batch);
-      KeyBytes::Made key;
-      external_->keys.Make(columns, 0, key);
-      const auto place = spill_ordinals_ ? Load<uint64_t>(columns.back(), 0) : 0;
-      if (!GetsMemory([&] { external_->index->Add(start, batch.num_rows(), key, place); })) external_->index.reset();
+      // Without memory to cut the piece, it is one block.
+      std::pmr::vector<Batch> blocks(resource_.get());
+      if (external_->index && !GetsMemory([&] {
+            for (uint64_t row = 0, rows; row < batch.num_rows(); row += rows) {
+              rows = RowsOfBlock(batch, row);
+              if (rows == batch.num_rows()) break;
+              blocks.push_back(SliceBatch(batch, row, rows, external_->spill_schema));
+            }
+          })) blocks.clear();
+      for (const auto& block : blocks.empty() ? std::span(&batch, 1) : std::span<const Batch>(blocks)) {
+        const auto start = file.size();
+        SpillWriter::Write(file, block, budget_);
+        external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
+        if (!external_->index) continue;
+        const auto columns = Columns(block);
+        KeyBytes::Made key;
+        external_->keys.Make(columns, 0, key);
+        const auto place = spill_ordinals_ ? Load<uint64_t>(columns.back(), 0) : 0;
+        if (!GetsMemory([&] { external_->index->Add(start, block.num_rows(), key, place); })) external_->index.reset();
+      }
     });
     return InvokeResult::Ready;
   }
@@ -2442,17 +2471,29 @@ class SortState {
     ext.index.reset();
   }
 
-  // Lets several contexts do the last merge, if there are enough blocks and memory for them.
+  // How much memory the merges of this sort may take. All sorts of the query share half of the limit for that.
+  uint64_t MergeBytes() const {
+    const auto& state = *budget_->state();
+    return state.limit / 2 / std::max<uint64_t>(1, state.sorts_on_disk.load());
+  }
+
+  // How many runs one merge can take if several contexts do it, or none if they cannot. It takes memory for two of them.
+  size_t RunsForParts() const {
+    const auto& ext = *external_;
+    if (contexts_ < 2 || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
+    return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(MergeBytes(), ext.largest_frame, FrameBudget()));
+  }
+
+  // Lets several contexts do the last merge, if there are enough blocks and memory for them. It is tried once.
   void DivideMerge() {
     auto& ext = *external_;
-    if (contexts_ < 2 || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return;
     const auto fits = GetsMemory([&] {
       std::vector<MergeParts::Run> runs;
       for (const auto& run : ext.runs) runs.push_back({&run.file, &*run.index});
       const auto& state = *budget_->state();
       // As much as all sorts of the query may take for their merges, but of what is free, and without the reserve. The others
       // hear of it before this one looks.
-      const auto most = state.limit / 2 / std::max<uint64_t>(1, state.sorts_on_disk.load());
+      const auto most = MergeBytes();
       claims_.Needs(most);
       const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
       parts_ = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
@@ -2495,6 +2536,8 @@ class SortState {
       external_->runs.clear();
       claims_.OnDisk(false);
       sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
+    } else {
+      ScheduleMerge();  // By one context, and of fewer runs at once.
     }
     merges_in_parts_.store(false, std::memory_order_release);
     query.Wake();
@@ -2507,9 +2550,16 @@ class SortState {
     // output and upstream work and reduce merge width for these runs. At the end of the input the steps below have given
     // their memory back. Other sorts of the query can merge at the same time, and they share this half of the memory.
     claims_.OnDisk(true);
-    const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / std::max<uint64_t>(1, budget_->state()->sorts_on_disk.load()) / ext.largest_frame,
-                                            2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     const auto n = ext.runs.size();
+    // Several contexts take more runs at once, so that no row is written twice.
+    if (const auto most = RunsForParts(); n <= most && ext.fan_in == ExternalSort::max_fan_in) {
+      if (!input_finished_) return;
+      ext.merge_count = n;
+      ext.final_merge = true;
+      DivideMerge();
+      if (merges_in_parts_.load(std::memory_order_relaxed)) return;
+    }
+    const auto fan_in = std::clamp<size_t>(MergeBytes() / ext.largest_frame, 2, input_finished_ ? ExternalSort::max_fan_in : ext.fan_in);
     if (!input_finished_) {
       // All of one level, or a run that is already merged would be written again with every few new ones.
       const auto newest = std::span(ext.runs).last(std::min(n, fan_in));
@@ -2518,7 +2568,6 @@ class SortState {
     // At the end only so many that the last merge can take the rest. The newest runs are the shortest.
     ext.merge_count = input_finished_ && n > fan_in ? std::min(fan_in, n - fan_in + 1) : std::min(n, fan_in);
     ext.final_merge = input_finished_ && n <= fan_in;
-    if (ext.final_merge) DivideMerge();
   }
 
   // A merge got no more memory while it held rows of `have` runs. A join below the sort can hold that now and give it back

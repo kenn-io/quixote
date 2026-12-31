@@ -159,7 +159,13 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   ahead_ = std::min(parts(), 2 * contexts);
   window_.reserve(ahead_);
   for (std::size_t i = 0; i < ahead_; ++i) window_.emplace_back(resource_);
+  Divided().fetch_add(1, std::memory_order_relaxed);
   return true;
+}
+
+std::atomic<uint64_t>& MergeParts::Divided() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
 }
 
 void MergeParts::Begin(Worker& worker) const {
