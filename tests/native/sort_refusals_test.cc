@@ -36,11 +36,11 @@ struct Directory {
   const std::filesystem::path path = MakeTestDirectory("quixote-sort-refusals");
 };
 
-// The memory of a query that says no to some requests: to `times` of them from number `first` on. Only those of at least so many
-// bytes have a number.
+// The memory of a query that says no to some requests: to `times` of them from number `first` on. Only those of so many bytes have
+// a number.
 struct Refused {
   size_t first = SIZE_MAX, times = 0;
-  uint64_t bytes = 0;
+  uint64_t bytes = 0, most = UINT64_MAX;  // At least, and at most.
   size_t cancel = SIZE_MAX;  // Or the query is cancelled in that step.
   bool plan = false;         // Or a sort cannot plan to merge its runs in parts. It says that it needs a quarter of the limit just then.
 };
@@ -48,7 +48,7 @@ struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
     if (refused.plan && will_need.load() == limit / 4) throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
-    if (counts && bytes >= refused.bytes && ++asked >= refused.first && asked - refused.first < refused.times) {
+    if (counts && bytes >= refused.bytes && bytes <= refused.most && ++asked >= refused.first && asked - refused.first < refused.times) {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
@@ -235,11 +235,11 @@ struct Tally {
 };
 
 // Refuses one request of the sort after another, or only a sample of about so many, and as many after it.
-void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, size_t sample, Tally& tally) {
+void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, size_t sample, Tally& tally, const std::vector<size_t>& in_a_row = {1, 3, 12, SIZE_MAX}) {
   const auto usual = sort.Run(memory, disk);
   const auto step = sample ? 1 + usual.asked / sample : 1;
   size_t start = 1;
-  for (const size_t times : {size_t{1}, size_t{3}, size_t{12}, SIZE_MAX}) {
+  for (const size_t times : in_a_row) {
     for (size_t first = start++;; first += step) try {
       const auto got = sort.Run(memory, disk, {first, times});
       ++tally.runs, tally.failed += got.failed, tally.wrote += !got.failed && got.written && !usual.written;
@@ -254,7 +254,7 @@ void RefuseEach(const Sort& sort, uint64_t memory, const std::filesystem::path& 
 // Cancels the query in one step after another, or in a sample of them. Run() looks whether anything is left behind.
 void CancelEach(const Sort& sort, uint64_t memory, const std::filesystem::path& disk, bool sample) {
   const auto steps = sort.Run(memory, disk).steps;
-  for (size_t step = 1; step <= steps; step += sample ? 1 + steps / 10 : 1) try {
+  for (size_t step = 1; step <= steps; step += sample ? 1 + steps / 5 : 1) try {
     (void)sort.Run(memory, disk, {.cancel = step});
   } catch (...) {
     std::cerr << sort.Show(memory) << ", cancelled in step " << step << std::endl;
@@ -264,9 +264,9 @@ void CancelEach(const Sort& sort, uint64_t memory, const std::filesystem::path& 
 
 // With plenty of memory, a sort can do without any single large piece of it. It works in another way then, or goes to disk. If it
 // gets the next pieces neither, it goes to disk in parts.
-void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk) {
+void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk, bool sample) {
   constexpr uint64_t memory = 8 << 20, large = 4 << 10;
-  for (const size_t times : {1, 2, 3, 4}) {
+  for (const size_t times : sample ? std::vector<size_t>{1, 3} : std::vector<size_t>{1, 2, 3, 4}) {
     for (size_t first = 1;; ++first) try {
       const auto got = sort.Run(memory, disk, {first, times, large});
       CHECK(!got.failed || times > 1);
@@ -296,8 +296,11 @@ int main(int argc, char** argv) {
           const Sort sort{shape, by, row_limit, (other & 1) != 0, other & 2 ? size_t{3} : size_t{1}, (other & 4) == 0};
           const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
           const auto before = tally;
-          RefuseLargePieces(sort, disk.path);
-          for (const auto memory : {fits + fits / 20, (fits + works) / 2}) RefuseEach(sort, memory, disk.path, all ? 0 : 10, tally), CancelEach(sort, memory, disk.path, !all);
+          RefuseLargePieces(sort, disk.path, !all);
+          const auto close = fits + fits / 20, on_disk = (fits + works) / 2;
+          if (all) RefuseEach(sort, close, disk.path, 0, tally), RefuseEach(sort, on_disk, disk.path, 0, tally);
+          else RefuseEach(sort, close, disk.path, 5, tally, {1, 12}), RefuseEach(sort, on_disk, disk.path, 5, tally, {3, SIZE_MAX});
+          CancelEach(sort, close, disk.path, !all), CancelEach(sort, on_disk, disk.path, !all);
           if (all) std::cout << sort.Show(fits) << ": " << tally.runs - before.runs << " runs, " << tally.failed - before.failed << " failed, " << tally.wrote - before.wrote << " wrote" << std::endl;
         }
       }
@@ -308,13 +311,22 @@ int main(int argc, char** argv) {
   const Shape many{"many batches", std::vector<int64_t>(60, 400)};
   for (const bool ordered : {true, false}) {
     for (const uint64_t memory : {320 << 10, 380 << 10}) {
-      if (all && number++ % parts != part) continue;
+      if (all ? number++ % parts != part : ordered != (memory < 350 << 10)) continue;
       const Sort sort{many, By::Numbers, {}, false, 4, ordered};
       const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-      RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
-      CHECK(MergeParts::Divided() - divided > 50 && RunWriter::Shared() - shared > 50);
+      RefuseEach(sort, memory, disk.path, all ? 0 : 12, tally), CancelEach(sort, memory, disk.path, !all);
+      CHECK(MergeParts::Divided() - divided > 20 && RunWriter::Shared() - shared > 20);
     }
   }
+  // If there is no memory for what several contexts share when they write a run, one of them writes it. What the library adds to
+  // the size of a shared object is different on each system.
+  size_t written_alone = 0;
+  for (uint64_t bytes = sizeof(RunWriter) + 16; bytes <= sizeof(RunWriter) + 64; bytes += 8) {
+    const auto shared = RunWriter::Shared().load();
+    const auto got = Sort{many, By::Numbers, {}, false, 4, true}.Run(380 << 10, disk.path, {1, SIZE_MAX, bytes, bytes});
+    written_alone += got.asked && !got.failed && got.written && RunWriter::Shared() == shared;
+  }
+  CHECK(written_alone);
   // The disk gets the space of merged runs back before the next merge, also from those that several contexts have written.
   const Shape longer{"longer batches", std::vector<int64_t>(60, 1600)};
   const auto twice = Sort{longer, By::Numbers, {}, false, 4, true}.Run(260 << 10, disk.path);

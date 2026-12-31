@@ -2473,12 +2473,8 @@ class SortState {
     if (ext.writer->working()) return ext.writer->Step(query, index);
     if (index) return InvokeResult::Waiting;
     claims_.Needs(0);
-    ForgetOrder();  // So that there is room for the list of blocks.
-    auto [blocks, largest] = ext.writer->End(resource_.get());
-    ext.index.emplace(std::move(blocks));
-    ext.largest_frame = std::max(ext.largest_frame, largest);
     writes_run_.store(false, std::memory_order_release);
-    return FinishRun();
+    return FinishRun(true);
   }
 
   InvokeResult WriteRun(QueryState& query) {
@@ -2486,16 +2482,21 @@ class SortState {
     auto& ext = *external_;
     const auto end = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
     if (ext.run_position < end) {
-      if (ext.run_writers > 1) {
-        if (!ext.writer) {
-          ext.writer = std::allocate_shared<RunWriter>(ResourceAllocator<RunWriter>(resource_), resource_.get(), RunWriter::Sort{
-              budget_, ext.keys, spill_ordinals_, output_->op, [this](uint64_t row, uint64_t most) { return RowsOfBlock(row, most); },
-              [this](uint64_t row, uint64_t rows) { return CopyForRun(row, rows); }, [this](uint64_t row) { return BorrowForRun(row); }}, contexts_);
+      if (const auto writers = std::exchange(ext.run_writers, 0); writers > 1) {
+        const auto shared = GetsMemory([&] {
+          if (!ext.writer) {
+            ext.writer = std::allocate_shared<RunWriter>(ResourceAllocator<RunWriter>(resource_), resource_.get(), RunWriter::Sort{
+                budget_, ext.keys, spill_ordinals_, output_->op, [this](uint64_t row, uint64_t most) { return RowsOfBlock(row, most); },
+                [this](uint64_t row, uint64_t rows) { return CopyForRun(row, rows); }, [this](uint64_t row) { return BorrowForRun(row); }}, contexts_);
+          }
+          ext.writer->Begin(ext.destination, ext.run_position, end, RowsOfStretch(), writers);
+        });
+        if (shared) {
+          writes_run_.store(true, std::memory_order_release);
+          query.Wake();
+          return InvokeResult::Ready;
         }
-        ext.writer->Begin(ext.destination, ext.run_position, end, RowsOfStretch(), std::exchange(ext.run_writers, 0));
-        writes_run_.store(true, std::memory_order_release);
-        query.Wake();
-        return InvokeResult::Ready;
+        claims_.Needs(0);  // Others have taken it since. Then this context writes the run alone.
       }
       if (!ext.destination) {
         if (const auto writers = RunWriters(end - ext.run_position); writers > 1) {
@@ -2518,17 +2519,27 @@ class SortState {
     return FinishRun();
   }
 
-  InvokeResult FinishRun() {
+  // `shared` says that several contexts have written the run.
+  InvokeResult FinishRun(bool shared = false) {
     auto& ext = *external_;
-    AddRun(0);
     ext.flush = false;
     ForgetOrder();
     ext.run_position = 0;
+    // Nobody can read the blocks of several contexts without the list of them. So the rows go first, to make room for it.
+    const auto add = [&] {
+      if (shared) {
+        auto [blocks, largest] = ext.writer->End(resource_.get());
+        ext.index.emplace(std::move(blocks));
+        ext.largest_frame = std::max(ext.largest_frame, largest);
+      }
+      AddRun(0);
+    };
     if (run_batches_ && run_batches_ < batches_.size()) {
       cut_.rows -= RowsOf(std::span(batches_).first(run_batches_));
       batches_.erase(batches_.begin(), batches_.begin() + run_batches_);
       batch_numbers_.erase(batch_numbers_.begin(), batch_numbers_.begin() + run_batches_);
       claims_.Has(OwnBytes(batches_));
+      add();
       BeginRun();
       return InvokeResult::Ready;
     }
@@ -2539,6 +2550,7 @@ class SortState {
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
     cut_.rows = cut_.next = 0;
+    add();
     ScheduleMerge();
     return InvokeResult::Ready;
   }
