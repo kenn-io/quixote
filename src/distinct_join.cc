@@ -28,8 +28,8 @@ bool IsKey(const BoundPlan& stage, const BoundExpr& count) {
 
 // Whether equal keys are the same, and NULL can have a value that stands for it.
 bool CanJoinBy(const Type& type) {
-  return type.integer_bits() || type == Type::Boolean || type == Type::Utf8 || type == Type::LargeUtf8() || type == Type::Date32 ||
-         type.id() == TypeId::Timestamp || type.id() == TypeId::Decimal128;
+  return type.integer_bits() || type == Type::Boolean || type.has_byte_offsets() || type == Type::Date32 || type.id() == TypeId::Timestamp ||
+         type.id() == TypeId::Decimal128;
 }
 Expr KeyWithoutNull(Expr key, const Type& type) {
   const auto none = type.has_byte_offsets() ? LitUtf8("").Cast(type) : type == Type::Boolean ? Lit(false) : Lit(int64_t{0}).Cast(type);

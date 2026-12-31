@@ -42,7 +42,7 @@ struct Looks {
 const std::string kRows =
     "SELECT r, r * 7919 % 2000 AS k, CASE WHEN r * 7919 % 2000 % 9 > 0 THEN r * 7919 % 2000 END AS n, 'key ' || (r * 7919 % 2000) AS t, CASE WHEN r * 7919 % 2000 % 5 > 0 THEN 'key ' || (r * 7919 % 2000) END AS nt, "
     "r % 6 AS few, r * r % 17 AS x, r % 4 AS y, 'text ' || (r % 23) AS z, CASE WHEN r * 7919 % 2000 % 7 > 0 THEN r % 5 END AS v, r % 3 = 0 AS b, r::DOUBLE / 4 AS d, r * 1000000007 AS w, "
-    "(r % 90)::DECIMAL(9, 2) AS price, rpad((r * 7919 % 2000)::VARCHAR, 40, 'c') AS c, DATE '2020-01-01' + (r * 7919 % 2000)::INTEGER AS day FROM (SELECT range AS r FROM range(6000)) AS q";
+    "(r % 90)::DECIMAL(9, 2) AS price, rpad((r * 7919 % 2000)::VARCHAR, 40, 'c') AS c, CASE WHEN r * 7919 % 2000 % 5 > 0 THEN 'key ' || (r * 7919 % 2000) END::BLOB AS blob, DATE '2020-01-01' + (r * 7919 % 2000)::INTEGER AS day FROM (SELECT range AS r FROM range(6000)) AS q";
 
 class Tables {
  public:
@@ -93,7 +93,8 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     };
     const std::string two = "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys";
     // Keys of all kinds, also with NULL, and several.
-    for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k"}) CHECK(joins(keys, two) == 1);
+    for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "CASE WHEN few > 0 THEN price + k END"})
+      if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
     CHECK(joins("k", "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(DISTINCT z) AS zs") == 2);
     // Everything else is computed once, and the columns stay in their order.
     CHECK(joins("n", "sum(w) AS sw, count(DISTINCT y) AS ys, count(*) AS n, count(DISTINCT z) AS zs, avg(w) AS aw, max(z) AS mz, min(r) AS lr, sum(price) AS sp") == 1);
