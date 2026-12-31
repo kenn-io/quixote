@@ -119,7 +119,8 @@ bool RadixGroupLayout::Supports(const BoundPlan& plan) {
   return true;
 }
 
-RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
+RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
+                                         std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries) {
   RadixGroupLayout layout;
   const size_t K = plan.keys.size();
   const size_t A = plan.values.size();
@@ -128,8 +129,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   // First what each slot holds, then where it lies.
   size_t texts = 0;
   layout.keys.reserve(K);
-  for (const auto& key : plan.keys) {
-    if (key->type.has_byte_offsets()) {
+  for (size_t c = 0; c < K; ++c) {
+    const auto& key = plan.keys[c];
+    if (c < key_dictionaries.size() && key_dictionaries[c]) {
+      layout.keys.push_back({KeyKind::DictCode, 4});
+    } else if (key->type.has_byte_offsets()) {
       if (!texts++ && 4 + layout.valid_bytes <= kTextOffset) layout.hashed_text_key = layout.keys.size();
       layout.keys.push_back({KeyKind::Text, sizeof(StrRef)});
     } else if (key->type.id() == TypeId::Decimal128 && key->type.precision() > 18) {
@@ -238,6 +242,11 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups() {
   return groups;
 }
 
+std::atomic<size_t>& DirectDictMinEntries() {
+  static std::atomic<size_t> entries{65536};
+  return entries;
+}
+
 double ExpectedGroups(double groups, double seen, double rows) {
   if (groups >= seen) return rows;  // No key came twice, so there could be any number of them.
   double low = groups, high = seen * seen;
@@ -295,8 +304,9 @@ size_t RadixGroupState::TableLimit(const BoundPlan& plan, size_t contexts, size_
 }
 
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
-    const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes) {
-  const auto layout = RadixGroupLayout::Build(plan);
+    const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes,
+    std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries) {
+  const auto layout = RadixGroupLayout::Build(plan, key_dictionaries);
   const size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts * 8), 16, 128);
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
@@ -333,11 +343,13 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
                                  size_t partitions,
                                  size_t chunk_rows,
                                  size_t max_queued_bytes,
-                                 size_t group_bytes)
+                                 size_t group_bytes,
+                                 std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
-      layout_(RadixGroupLayout::Build(plan)),
+      key_dictionaries_(std::move(key_dictionaries)),
+      layout_(RadixGroupLayout::Build(plan, key_dictionaries_)),
       num_partitions_(partitions),
       part_shift_(64 - static_cast<unsigned>(std::countr_zero(partitions))),
       chunk_rows_(chunk_rows),
@@ -354,6 +366,18 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       partitions_(table_resource),
       workers_(table_resource) {
   assert(chunk_rows <= UINT16_MAX);  // The place of a row takes 16 bits in WorkerState::recent.
+  if (!key_dictionaries_.empty()) {
+    key_canonical_.resize(key_dictionaries_.size(), nullptr);
+    for (size_t c = 0; c < key_dictionaries_.size(); ++c) {
+      if (const auto& d = key_dictionaries_[c]) {
+        has_dict_codes_ = true;
+        if (d->dictionary_identity && !d->dictionary_identity->unique &&
+            !d->dictionary_identity->canonical.empty()) {
+          key_canonical_[c] = d->dictionary_identity->canonical.data();
+        }
+      }
+    }
+  }
   for (size_t p = 0; p < partitions; ++p) {
     auto& part = partitions_.emplace_back(table_resource);
     part.queue.reserve(max_recycled_chunks_);
@@ -365,6 +389,7 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
     w.staging.reserve(partitions);
     for (size_t p = 0; p < partitions; ++p) w.staging.emplace_back(table_resource);
     w.own_part.assign(partitions, 0);
+    if (has_dict_codes_) w.local_flushed = true;
   }
 }
 
@@ -613,7 +638,7 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
 // without bound. From here this context groups the partition's rows itself,
 // as it did before the partitions existed.
 void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit) {
-  if (!DrainPartitionTry(w, p) && past_limit && !Full()) w.own_part[p] = 1;
+  if (!DrainPartitionTry(w, p) && past_limit && !Full() && !has_dict_codes_) w.own_part[p] = 1;
 }
 
 inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedChunk& chunk, size_t place) const {
@@ -936,7 +961,39 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     for (size_t c = 0; c < K; ++c) {
       const auto& expr = *plan_.keys[c];
       const auto& slot = layout_.keys[c];
-      if (slot.kind == RadixGroupLayout::KeyKind::Text) {
+      if (slot.kind == RadixGroupLayout::KeyKind::DictCode) {
+        const auto& col = input[expr.column];
+        const auto* numbers = col.values.data() + (col.offset + eval_begin) * sizeof(uint32_t);
+        const auto* validity = col.validity.size()
+            ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+        const uint32_t* canon = key_canonical_[c];
+        const auto col_base = col.offset + eval_begin;
+        const auto read_code = [&](uint64_t ri) {
+          uint32_t code;
+          std::memcpy(&code, numbers + ri * sizeof(uint32_t), sizeof(uint32_t));
+          return code;
+        };
+        const auto add = [&](size_t r, uint32_t code) {
+          if (canon) code = canon[code];
+          std::byte* dst = rows_base + r * stride;
+          SetValidBit(dst, c);
+          std::memcpy(dst + slot.offset, &code, sizeof(uint32_t));
+          h64[r] = RadixStepHash(h64[r], RadixNumericLaneHash(static_cast<int64_t>(code), true));
+        };
+        if (!validity) {
+          if (!tile_sel) {
+            for (size_t r = 0; r < n; ++r) add(r, read_code(r));
+          } else {
+            for (size_t r = 0; r < n; ++r) add(r, read_code((*tile_sel)[r]));
+          }
+        } else {
+          for (size_t r = 0; r < n; ++r) {
+            const uint64_t ri = row_at(r);
+            if (bits::GetBit(validity, col_base + ri)) add(r, read_code(ri));
+            else h64[r] = RadixStepHash(h64[r], 0x9e3779b97f4a7c15ULL);
+          }
+        }
+      } else if (slot.kind == RadixGroupLayout::KeyKind::Text) {
         const size_t ts = text_slot_idx++;
         const auto empty_hash = HashText({});
         if (expr.op == Op::Column) {
@@ -1334,7 +1391,10 @@ uint32_t GroupState::MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid
 
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
-  if (!targets_[p].state) targets_[p].Init(table_resource_, plan_);
+  if (!targets_[p].state) {
+    targets_[p].Init(table_resource_, plan_);
+    if (has_dict_codes_) targets_[p].state->SetKeyDictionaries(key_dictionaries_);
+  }
   if (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text) return;
   if (!part.swiss) {
     part.swiss.emplace(table_resource_);
@@ -1405,7 +1465,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
         kbuf[r * K + c] = present ? read(r, src + offset) : 0;
       }
     };
-    if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
+    if (ks.kind == RadixGroupLayout::KeyKind::DictCode) {
+      each([](size_t, const std::byte* from) { return static_cast<int64_t>(LoadSlot<uint32_t>(from)); });
+    } else if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
       WithSlotType(ks.bytes, [&](auto lane) {
         each([](size_t, const std::byte* from) { return static_cast<int64_t>(LoadSlot<decltype(lane)>(from)); });
       });
@@ -1908,6 +1970,11 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   if (worthwhile) {
     // Both states use the partition's arena, so the intern IDs stay good.
     part.counts->strings = std::move(tuples.strings);
+    if (tuples.HasKeyDictionaries()) {
+      auto dicts = tuples.KeyDictionaries();
+      dicts.resize(std::min<size_t>(dicts.size(), count.keys.size()));
+      part.counts->SetKeyDictionaries(std::move(dicts));
+    }
     target.state.emplace(std::move(*part.counts));
     target.state->DropLookup();
   }

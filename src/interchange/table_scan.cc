@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -50,7 +51,12 @@ struct Dictionary {
   // The threads that need it at the same time each look, instead of waiting for one of them.
   bool Ascends() const {
     auto known = offsets.load(std::memory_order_relaxed);
-    if (known == kUnknown) offsets.store(known = OffsetsAscend(*entries) ? kAscend : kBroken, std::memory_order_relaxed);
+    if (known == kUnknown) {
+      const bool ok = OffsetsAscend(*entries);
+      if (ok && entries->dictionary_identity)
+        entries->dictionary_identity->offsets_valid.store(true, std::memory_order_release);
+      offsets.store(known = ok ? kAscend : kBroken, std::memory_order_relaxed);
+    }
     return known == kAscend;
   }
 };
@@ -124,6 +130,12 @@ struct KeyColumn {
     const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
     return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
                    {owner, budget, true}, std::move(entries), ascends);
+  }
+  std::shared_ptr<const NestedColumns> SharedDictionary(const ForeignBatches& batches) const {
+    if (!use || dictionaries.size() != 1 || !dictionaries[0]) return nullptr;
+    for (size_t i = 0; i < of_batch.size(); ++i)
+      if (batches.arrays[i].length > 0 && of_batch[i] != 0) return nullptr;
+    return dictionaries[0]->Ascends() ? dictionaries[0]->entries : nullptr;
   }
   Field field;
   Selected texts;
@@ -280,6 +292,63 @@ class State final : public ScanState {
     Outputs(c);
     return {c.output, selection.size() == rows};
   }
+  std::vector<std::shared_ptr<const NestedColumns>> SharedOutputDictionaries() override {
+    if (columns_.empty()) return {};
+    if (!ready_.load(std::memory_order_acquire)) OpenOnce();
+    std::vector<std::shared_ptr<const NestedColumns>> result(output_keys_.size());
+    for (size_t i = 0; i < output_keys_.size(); ++i)
+      if (output_keys_[i]) result[i] = output_keys_[i]->SharedDictionary(*batches_);
+    return result;
+  }
+  std::optional<uint64_t> EstimatePassingRows(const BoundPlan& filter_plan, KernelScratch& scratch) override {
+    if (filter_plan.predicates.empty()) return table_->rows;
+    if (!filtering_ || !table_->rows || !ready_.load(std::memory_order_acquire)) return {};
+    constexpr uint64_t kPieces = 32, kPieceRows = 128;
+    const uint64_t all = table_->rows;
+    const uint64_t pieces = std::min<uint64_t>(kPieces, (all + kPieceRows - 1) / kPieceRows);
+    std::vector<uint64_t> begins(static_cast<size_t>(pieces), 0);
+    for (uint64_t p = 1; p < pieces; ++p)
+      begins[static_cast<size_t>(p)] = (all - std::min<uint64_t>(all, kPieceRows)) * p / (pieces - 1);
+    const auto length = [&](size_t p) {
+      return std::min<uint64_t>(kPieceRows, all - std::min<uint64_t>(begins[p], all));
+    };
+    std::pmr::monotonic_buffer_resource local_mem;
+    std::pmr::vector<uint32_t> selection(&local_mem);
+    std::vector<Column> first_cols, slice;
+    size_t current = 0;
+    uint64_t piece_rows = 0, piece_passed = 0;
+    double sum = 0.0, squares = 0.0;
+    const auto finish_piece = [&] {
+      if (!piece_rows) return;
+      const double share = static_cast<double>(piece_passed) / static_cast<double>(piece_rows);
+      sum += share;
+      squares += share * share;
+      piece_rows = piece_passed = 0;
+    };
+    try {
+      FindPieces(batches_->arrays.size(), begins, length,
+                 [&](size_t i) { return static_cast<uint64_t>(batches_->arrays[i].length); },
+                 [&](size_t piece, size_t batch, uint64_t row, uint64_t count) {
+        if (std::exchange(current, piece) != piece) finish_piece();
+        Read(*first_columns_, Part{batch, row, count, 0}, first_cols);
+        slice.clear();
+        for (const auto at : filters_) slice.push_back(first_cols[at]);
+        piece_passed += SelectRows(scratch, filter_plan, slice, 0, count, selection, nullptr).size();
+        piece_rows += count;
+      });
+    } catch (const EngineError& error) {
+      if (error.code() == ErrorCode::Cancelled) throw;
+      return {};
+    }
+    finish_piece();
+    if (!pieces) return {};
+    const double mean = sum / static_cast<double>(pieces);
+    const double variance = std::max(0.0, squares / static_cast<double>(pieces) - mean * mean);
+    const double spread = std::sqrt(variance / static_cast<double>(pieces));
+    const double conservative = mean - spread;
+    if (conservative <= 0.0) return 0;
+    return static_cast<uint64_t>(conservative * static_cast<double>(all));
+  }
 
  private:
   struct Part {
@@ -380,6 +449,7 @@ class State final : public ScanState {
       const auto output = wanted(column, coded_text_);
       const bool early = !filtering_ || find(first, output) != first.cend();
       outputs_.push_back({early, add(early ? first : later, output)});
+      output_keys_.push_back(output.key);
     }
     first_columns_.emplace(*batches_, columns_, first);
     later_columns_.emplace(*batches_, columns_, later);
@@ -425,6 +495,7 @@ class State final : public ScanState {
   std::optional<ColumnSet> first_columns_, later_columns_;  // Those that are read at once, and those that wait for a row to pass.
   std::vector<size_t> filters_;                             // Where they are among the first.
   std::vector<Output> outputs_;
+  std::vector<const KeyColumn*> output_keys_;
   std::vector<Part> parts_;
   std::vector<size_t> claims_;  // The first part of each, and the end.
   std::atomic<size_t> next_{0};

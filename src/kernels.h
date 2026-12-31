@@ -285,7 +285,8 @@ void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
 // for each tuple.
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,
-                   const GroupState& tuples, size_t begin, size_t count);
+                   const GroupState& tuples, size_t begin, size_t count, uint64_t coded_text_mask = 0);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
-    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr);
+    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr,
+    uint64_t coded_text_mask = 0);
 }  // namespace quixote::detail

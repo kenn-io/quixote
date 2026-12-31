@@ -581,15 +581,46 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
 
 namespace {
 std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
+                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count,
+                                    uint64_t coded_text_mask = 0) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
     if (plan.keys[c]->type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
-        if (!groups.Valid(begin+r)[c]) return {};
-        return groups.strings.Get(groups.Key(begin+r)[c]);
-      }));
+      if (const auto* dict = groups.KeyDictionary(c)) {
+        if (c < 64 && (coded_text_mask & (uint64_t{1} << c))) {
+          auto values = MutableBuffer::Allocate(budget, CheckedSize(count, sizeof(uint32_t)));
+          auto* out = reinterpret_cast<uint32_t*>(values.data());
+          bool any_null = false;
+          for (size_t r = 0; r < count; ++r) {
+            if (groups.Valid(begin + r)[c]) out[r] = static_cast<uint32_t>(groups.Key(begin + r)[c]);
+            else { out[r] = 0; any_null = true; }
+          }
+          Buffer validity;
+          if (any_null) {
+            const size_t bitmap_bytes = (count + 7) / 8;
+            auto bits_buf = MutableBuffer::Allocate(budget, bitmap_bytes);
+            std::memset(bits_buf.data(), 0, bitmap_bytes);
+            for (size_t r = 0; r < count; ++r)
+              if (groups.Valid(begin + r)[c]) bits_buf.data()[r / 8] |= std::byte(1u << (r % 8));
+            validity = std::move(bits_buf).Freeze();
+          }
+          Column col(std::move(values).Freeze(), std::move(validity));
+          col.children = groups.KeyDictionaries()[c];
+          columns.push_back(std::move(col));
+          continue;
+        }
+        const StringColumnView texts(*dict);
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
+          if (!groups.Valid(begin + r)[c]) return {};
+          return texts.Get(static_cast<uint32_t>(groups.Key(begin + r)[c]));
+        }));
+      } else {
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
+          if (!groups.Valid(begin+r)[c]) return {};
+          return groups.strings.Get(groups.Key(begin+r)[c]);
+        }));
+      }
       continue;
     }
     OutputColumn output(budget, plan.schema.fields[c], count);
@@ -715,20 +746,23 @@ Batch GroupNumberMerge::Output(const std::shared_ptr<QueryBudget>& budget, Budge
 }
 
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
-  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
+                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count,
+                   uint64_t coded_text_mask) {
+  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count, coded_text_mask);
   const auto counted = CountedKey(count_plan);
   OutputColumn output(budget, count_plan.schema.fields.back(), count);
   Write(output, Type::Int64, count, [](auto r) { return r; },
         [&](auto r) { return int64_t{counted == SIZE_MAX || tuples.Valid(begin + r)[counted]}; },
         [](auto) { return true; });
   columns.push_back(output.Finish());
-  return MakeBatch(budget, count_plan.schema, count, columns);
+  return coded_text_mask ? MakeUncheckedBatch(budget, count_plan.schema, count, columns)
+                         : MakeBatch(budget, count_plan.schema, count, columns);
 }
 
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query) {
-  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query,
+    uint64_t coded_text_mask) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count, coded_text_mask);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];
@@ -781,6 +815,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     columns.push_back(output.Finish());
   }
-  return MakeBatch(budget, plan.schema, count, columns);
+  return coded_text_mask ? MakeUncheckedBatch(budget, plan.schema, count, columns)
+                         : MakeBatch(budget, plan.schema, count, columns);
 }
 }  // namespace quixote::detail

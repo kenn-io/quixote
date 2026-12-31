@@ -68,6 +68,7 @@ struct Driver {
   uint64_t claimed_after = 0;   // and once the index was there
   uint64_t peak = 0;            // of the whole query
   uint64_t left = 0;            // the least memory that is free from then on
+  uint64_t between = 0;         // the most that is taken between two batches of probe rows
   int64_t given_then = 0;       // batches when the first bytes were on disk
 
   int64_t batches() const { return (rows + kBatchRows - 1) / kBatchRows; }
@@ -134,6 +135,7 @@ struct Driver {
             for (size_t turn = 0; turn < turns; ++turn) one.invoke(query, context);
             if (const auto out = one.output->TakeBatch()) one.got += out->num_rows();
             if (*one.built) left = std::min(left, limit - budget->state()->Used());
+            if (one.probed > int64_t(contexts)) between = std::max(between, budget->state()->Used());
           }
           if (one.right->finished && !*one.built && &one == &all[0]) claimed = std::max<uint64_t>(claimed, budget->state()->will_need.load());
           finished &= one.output->finished && !one.output->batch;
@@ -247,6 +249,16 @@ void ManyThreadsLeaveHalf(const std::filesystem::path& disk) {
     }
 }
 
+// With very little memory, not even one thread keeps its own between two batches. A step above the join, such as a sort, can need it
+// by then.
+void NobodyKeepsTheLastMemory(const std::filesystem::path& disk) {
+  for (const uint64_t kib : {256, 288, 320, 352}) {
+    Driver driver{.disk = disk, .limit = kib << 10, .rows = 100, .contexts = 4, .probes = 64, .turns = 3};
+    CHECK(!driver.Run());
+    if (driver.between > (64 << 10)) throw std::runtime_error("of " + std::to_string(kib) + " KiB " + std::to_string(driver.between) + " bytes stay taken");
+  }
+}
+
 // The index of single integers never takes more than the join says before.
 void TheIndexTakesWhatWasSaid(const std::filesystem::path& disk) {
   for (const auto type : {JoinType::Inner, JoinType::LeftSemi, JoinType::Full})
@@ -333,6 +345,7 @@ int main() {
     RUN(WhatOthersNeedIsNotFree(disk));
     RUN(SomeDecideAtTheSameMoment(disk));
     RUN(ManyThreadsLeaveHalf(disk));
+    RUN(NobodyKeepsTheLastMemory(disk));
     RUN(TheIndexTakesWhatWasSaid(disk));
     RUN(MoreMemoryNeverFails(disk));
   } catch (const std::exception& error) {
