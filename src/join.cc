@@ -45,12 +45,14 @@ bool KeepUnmatchedLeft(JoinType type) {
 bool KeepUnmatchedRight(JoinType type) {
   return type == JoinType::Right || type == JoinType::Full;
 }
-bool TrackMatchedLeft(JoinType type) {
-  return KeepUnmatchedLeft(type) || LeftOnly(type);
+bool TrackMatchedLeft(const JoinPlan& plan) {
+  return KeepUnmatchedLeft(plan.type) || LeftOnly(plan.type) || plan.one_partner;
 }
 bool TrackMatchedRight(JoinType type) {
   return KeepUnmatchedRight(type) || RightOnly(type);
 }
+
+[[noreturn]] void FailOnSecond(const OnePartner& one) { ThrowAt(one.place, ErrorCode::Invalid, one.message); }
 
 // PMR-charged bitset for tracking matched build rows across concurrent probe contexts.
 class MatchedBits {
@@ -1418,7 +1420,8 @@ class BuildStore {
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (!ProbeAny(batch, start, count, scratch)) std::fill_n(scratch.groups.begin(), count, missing);
   }
-  // Sets `partners` as well. If there are none, it returns false and leaves out both.
+  // Sets `partners` as well. If there are none, it returns false and leaves out both. Whoever calls this may read `groups` only for the
+  // 64 rows of a word in `partners` that has a bit: a row there without a partner has `missing`. The other words may not be filled in.
   bool ProbePartners(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (!ProbeAny(batch, start, count, scratch)) return false;
     if (!integer_.SetsPartners()) scratch.SetPartners(count);
@@ -2770,38 +2773,33 @@ void MarkPartners(BuildStore& store, MatchedBits& matched, ProbeContext& p) {
     if (p.lane == p.probed) {
       const auto n = std::min(kLookup, p.count - p.lane);
       p.probed += n;
-      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) {
-        p.lane = p.probed;
-        continue;
-      }
-      p.next = p.lookup.groups[0];
+      if (!store.ProbePartners(*p.left, p.begin + p.lane, n, p.lookup)) p.lane = p.probed;
+      if (p.lane == p.probed) continue;
     }
-    if (p.next == missing) {
-      const auto at = p.lane % kLookup, end = at + (p.probed - p.lane), found = p.lookup.NextPartner(at, end);
-      p.lane += found - at;
-      if (found == end) continue;
-      p.next = p.lookup.groups[found];
-    }
-    const uint32_t head = p.lookup.groups[p.lane % kLookup];
-    if (p.next != head || !matched.Test(head, std::memory_order_acquire)) {
+    // The rows of one word. If the row `lane` has marked a part of its chain before, `next` is where to go on.
+    const auto at = p.lane % kLookup, start = at / 64 * 64, first = p.lane - at, end = std::min(start + 64, at + p.probed - p.lane);
+    auto word = p.lookup.partners[at / 64] & ~uint64_t{0} << (at % 64);
+    for (; word && visited < kPairs; word &= word - 1) {
+      const auto lane = start + static_cast<uint32_t>(std::countr_zero(word));
+      const auto head = p.lookup.groups[lane];
+      if (p.next == missing && matched.Test(head, std::memory_order_acquire)) continue;
       // Mark tail links before the chain head so another context only skips
       // the chain once every duplicate build row in it has been marked.
-      uint32_t cur = p.next == head ? store.Next(head) : p.next;
+      auto cur = p.next == missing ? store.Next(head) : p.next;
       while (cur != missing && visited < kPairs) {
         matched.Set(cur, std::memory_order_relaxed);
         cur = store.Next(cur);
         ++visited;
       }
+      p.next = cur;
       if (cur != missing) {
-        p.next = cur;
+        p.lane = first + lane;
         return;
       }
       matched.Set(head, std::memory_order_release);
       ++visited;
     }
-    p.next = missing;
-    ++p.lane;
-    if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+    p.lane = first + (word ? start + static_cast<uint32_t>(std::countr_zero(word)) : end);
   }
 }
 
@@ -3039,7 +3037,7 @@ class GraceJoin {
     if (probe_frame_) {
       // Publish outer and membership rows only after all matches for this
       // frame, and only once all build chunks have contributed their hits.
-      if (!part.build_rows && TrackMatchedLeft(plan_.type)) {
+      if (!part.build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type))) {
         if (!unmatched_) SizePairs(others_);
         p.result.clear();
         auto next = unmatched_;
@@ -3598,7 +3596,7 @@ class GraceJoin {
     if (q.IsTerminal()) return InvokeResult::Cancelled;
     if (building_) q.Wake();
     if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
-    if (part.build_rows && TrackMatchedLeft(plan_.type))
+    if (part.build_rows && TrackMatchedLeft(plan_))
       next_hits_.emplace(r_->ledger());
     chunk_rows_ = probed_rows_ = probed_pairs_ = 0;
     chunk_ready_ = true;
@@ -3623,7 +3621,7 @@ class GraceJoin {
       // The numbers in a file grow, so a limit can have enough by now.
       if (read_frame_ && order_ && Read<int64_t>(Columns(*read_frame_).back(), 0) > order_->last_number()) read_frame_.reset();
       if (!read_frame_) { probe_done_ = true; return; }
-      if (!TrackMatchedLeft(plan_.type)) return;
+      if (!TrackMatchedLeft(plan_)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
       if (previous_hits_) previous_hits_->Read(hit_offset_, read_hits_);
       hit_offset_ += read_hits_.size();
@@ -3704,6 +3702,8 @@ class GraceJoin {
         ++visited;
         if (!skip_matched || !right_hits_.Test(p.next)) p.candidates.push_back({row, p.next});
         p.next = chunk_->Next(p.next);
+        // The first partner can be in a chunk before this one.
+        if (plan_.one_partner && (p.next != missing || left_hits_[row] != std::byte{})) FailOnSecond(*plan_.one_partner);
       }
       if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
@@ -3870,7 +3870,7 @@ bool CannotFail(const JoinChild& child) {
     if (stage->aggregate || stage->single_row || stage->ExtendsRows() || !safe(stage->predicates) || !safe(stage->values)) return false;
   const auto& input = *child.input;
   if (const auto& join = input.join)
-    return !join->asof && (!join->filter || safe(join->filter->predicates)) && CannotFail(join->left) && CannotFail(join->right);
+    return !join->asof && !join->one_partner && (!join->filter || safe(join->filter->predicates)) && CannotFail(join->left) && CannotFail(join->right);
   if (const auto& set = input.set_op) return CannotFail(set->left) && CannotFail(set->right);
   // Nothing here tells what the rows of another part of the query took.
   return !input.shared && !input.iterate && !input.channel;
@@ -4644,14 +4644,15 @@ class JoinState {
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
-    if (KeepUnmatchedLeft(plan_.type)) ExpandPairs<true>(p);
-    else ExpandPairs<false>(p);
+    const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    if (plan_.one_partner) keep_left ? ExpandPairs<true, true>(p) : ExpandPairs<false, true>(p);
+    else keep_left ? ExpandPairs<true, false>(p) : ExpandPairs<false, false>(p);
     Emit(p, query);
   }
 
   // Of a join without other conditions that keeps the left rows without a partner or drops them. In `next` is the next partner of the
-  // row `lane` if it had one already, or else nothing.
-  template <bool keep_left>
+  // row `lane` if it had one already, or else nothing. With `one_partner` it is an error if there is a next one.
+  template <bool keep_left, bool one_partner>
   void ExpandPairs(ProbeContext& p) {
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.next != missing) {
@@ -4700,6 +4701,8 @@ class JoinState {
         }
         p.lane += (next != missing ? lane : word ? lane + 1 : end) - at;
       }
+      if constexpr (one_partner)
+        if (next != missing) FailOnSecond(*plan_.one_partner);
       p.result.insert(p.result.end(), pairs.begin(), pairs.begin() + n);
       p.next = next;
     }

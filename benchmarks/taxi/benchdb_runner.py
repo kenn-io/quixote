@@ -5,9 +5,10 @@
   run     Run each query of queries.py, compare its answer with answers.json, and write time, CPU
           time, memory and bytes on disk to --results-dir/taxi.json.
 
-Each query gets a runtime of its own and runs several times in a row, first without a clock. So a
-query pays neither for reading files that another one has pushed out of the page cache, nor for
-memory that another one has kept. A wrong answer ends the run without results.
+Each query gets a runtime of its own and runs several times in a row, most of them first without a
+clock. So a query pays neither for reading files that another one has pushed out of the page cache,
+nor for memory that another one has kept. The fastest run counts, here as in BenchDB. A wrong answer
+ends the run without results.
 
 Linux only, because the peak of the memory comes from /proc.
 """
@@ -17,7 +18,6 @@ import argparse
 import gc
 import json
 import os
-import statistics
 import sys
 import tempfile
 import time
@@ -127,7 +127,7 @@ def _run_query(qe, query: Query, corpus: Path, scratch: Path, threads: int, want
         session.register("zones", pa.csv.read_csv(corpus / prepare.ZONES))
         session.execute(trips_view(corpus))
         out = Path(directory) / "out.parquet"
-        for _ in range(1 + query.timed_runs):
+        for _ in range(query.warm_runs + query.timed_runs):
             if query.writes:
                 run, _ = _measure(runtime, lambda: session.execute(query.sql.format(out=quoted(out))))
                 got = _read_back(out, query.sorted_by)
@@ -139,7 +139,7 @@ def _run_query(qe, query: Query, corpus: Path, scratch: Path, threads: int, want
             if wrong := answers.difference(got, want):
                 raise RuntimeError(f"wrong answer to {query.name}: {wrong}")
             runs.append(run)
-    return runs[1:]
+    return runs[query.warm_runs :]
 
 
 def _record(name: str, unit: str, data: list) -> dict:
@@ -147,7 +147,7 @@ def _record(name: str, unit: str, data: list) -> dict:
 
 
 def records(runs: dict[str, list[Run]]) -> list[dict]:
-    """The results for BenchDB. A total is the sum of the medians, and only for all queries together."""
+    """The results for BenchDB. A total is the sum of the least values, and only for all queries together."""
     result, by_name = [], {query.name: query for query in QUERIES}
     for name, measured in runs.items():
         result.append(_record(f"time-{name}", "s", [run.time for run in measured]))
@@ -157,7 +157,7 @@ def records(runs: dict[str, list[Run]]) -> list[dict]:
             result.append(_record(f"disk-{name}", "B", [run.disk for run in measured]))
     if runs.keys() == by_name.keys():
         for kind, unit in (("time", "s"), ("cpu", "s"), ("disk", "B")):
-            total = sum(statistics.median(getattr(run, kind) for run in measured) for measured in runs.values())
+            total = sum(min(getattr(run, kind) for run in measured) for measured in runs.values())
             result.append(_record(f"{kind}-total", unit, [total]))
     return result
 
@@ -183,13 +183,13 @@ def cmd_run(args: argparse.Namespace) -> None:
     right = json.loads(answers.ANSWERS.read_text(encoding="utf-8"))
     scratch.mkdir(parents=True, exist_ok=True)
     runs = {}
-    print(f"{threads} threads, {QUERY_MEMORY_LIMIT} for a query. Medians after one run without a clock")
+    print(f"{threads} threads, {QUERY_MEMORY_LIMIT} for a query. The least of all runs with a clock")
     for query in (query for query in QUERIES if query.name in names):
         runs[query.name] = measured = _run_query(qe, query, corpus, scratch, threads, right[query.name])
-        middle = Run(*(statistics.median(getattr(run, kind) for run in measured) for kind in Run.__annotations__))
+        least = Run(*(min(getattr(run, kind) for run in measured) for kind in Run.__annotations__))
         print(
-            f"{query.name:16s} {middle.time:7.2f} s {middle.cpu:7.1f} s CPU"
-            f" {middle.memory / 1e9:5.1f} GB of memory {middle.disk / 1e9:5.1f} GB on disk",
+            f"{query.name:16s} {least.time:7.2f} s {least.cpu:7.1f} s CPU"
+            f" {least.memory / 1e9:5.1f} GB of memory {least.disk / 1e9:5.1f} GB on disk",
             flush=True,
         )
     results.mkdir(parents=True, exist_ok=True)
