@@ -20,6 +20,7 @@ class Part:
     what: str
     reads: set[str]
     file: int = 0
+    words: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -44,7 +45,8 @@ def parts_of(program: str) -> list[Part]:
     for part in parts:
         part.text = part.text.rstrip("\n")
         # More than it reads, because a column can have the name of a value. Then the file sees both, as the whole program does.
-        part.reads = {word for word in WORD.findall(part.text) if word[0] not in '"-'} - {part.name}
+        part.words = {word for word in WORD.findall(part.text) if word[0] not in '"-'}
+        part.reads = part.words - {part.name}
     return parts
 
 
@@ -57,7 +59,8 @@ def cut(random, program: str) -> Cut | None:
     where: dict[str, int] = {}
     for at, part in enumerate(parts):
         part.reads &= where.keys()
-        least = max((where[name] for name in part.reads), default=0)
+        # A part above this one can have its name for something else, such as a column or a parameter. In one text that is right only as long as it stands above.
+        least = max([where[name] for name in part.reads] + [other.file for other in parts[:at] if part.name in other.words], default=0)
         # The last table is the result, and only the program has parameters.
         part.file = many if part.what == "parameter" or at == len(parts) - 1 else random.randint(least, many)
         where[part.name] = part.file
@@ -73,13 +76,19 @@ def cut(random, program: str) -> Cut | None:
         for name in sorted(set().union(*(part.reads for part in own))):
             if where[name] != number:
                 taken.setdefault(where[name], []).append(name)
+        used = set().union(*(part.words for part in own))
+        if number == many:
+            # A file is a part of the program if something uses it, and they stand in the order in which they are used. So this one takes from each.
+            for other in {part.file for part in parts} - {many, *taken}:
+                if not (others := [part.name for part in parts if part.file == other and part.name not in used]):
+                    return None
+                taken[other] = [random.choice(others)]
         lines = []
-        for other, reads in sorted(taken.items(), key=lambda _: random.random()):
+        for other, reads in sorted(taken.items(), key=lambda one: one[0] if number == many else random.random()):
             for names_there in ([reads] if random.random() < 0.7 else [[name] for name in reads]):
                 lines.append(f'use {", ".join(names_there)} from "{names[other]}"')
         # Names of other files that this one has not taken. Whoever reads it sees only these.
         free = [part for part in parts if part.file != number and part.name not in set().union(*taken.values(), {part.name for part in own})]
-        used = set().union(*(part.reads for part in own), *(set(WORD.findall(part.text)) for part in own))
         for part in random.sample(free, min(len(free), random.choice([0, 1, 2]))):
             if part.name not in used:
                 lines.append(random.choice([f"let {part.name} = -77", f"let {part.name} = true"]))

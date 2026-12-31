@@ -11,7 +11,7 @@ function vwap(p, s) = sum(p * s) / sum(s)
 function in_cents(p) = p * _cents
 ----
 
-# Both files have a `helper` and a `width`, and neither is that of the other one or of the program. This one takes a function from the file above.
+# Each file has a `helper`, and it is not that of the others or of the program. This one takes a function from the file above.
 file library/bars.sancho
 use vwap from "library/prices.sancho"
 
@@ -25,16 +25,18 @@ table bars(T, value): each group of T by sym, start = floor(ts, width)
 ----
 
 file library/inputs.sancho
+let helper = 10
+
 input trades
   series sym : text
   time ts : instant
   price : float
   size : int
 
-  measure helper = sum(size)
+  measure volume = sum(size)
   define paid = price * size
 
-table large: each row of trades where size >= 10
+table large: each row of trades where size >= helper
   keep price, size
 ----
 
@@ -54,10 +56,10 @@ table result: each row of minutes
   big    = sum((large of sym from start before start + 1 min).size)
   parts  = sum((trades of sym from start before start + 1 min).paid)
 ----
-sym utf8  start timestamp(ns, UTC)  high float64  price float64  n int64  cents float64  big int64  parts float64
-A         2026-01-05 14:30:00+00    12.0          11.5           1002     1208.0         15         230.0
-A         2026-01-05 14:31:00+00    13.0          13.0           1001     1308.0         20         260.0
-B         2026-01-05 14:30:00+00    7.0           7.0            1001     708.0          10         70.0
+sym utf8  start timestamp(ns, UTC)  high float64  price float64?  n int64  cents float64  big int64  parts float64
+A         2026-01-05 14:30:00+00    12.0          11.5            1002     1208.0         15         230.0
+A         2026-01-05 14:31:00+00    13.0          13.0            1001     1308.0         20         260.0
+B         2026-01-05 14:30:00+00    7.0           7.0             1001     708.0          10         70.0
 
 # What a file declares and the program does not take stays there, and so does what the file takes from others.
 program error Invalid
@@ -67,7 +69,7 @@ table result: each row of trades
   y = 1
 ----
 Sancho error at line 1, column 11: there is no 'wide' in library/bars.sancho
-    it has 'bars', 'helper', 'width'
+    it has bars, helper, width
 
 program error Invalid
 use vwap from "library/bars.sancho"
@@ -94,7 +96,7 @@ table result: each row of trades
   y = price * _cents
 ----
 Sancho error at line 4, column 15: there is no '_cents' here
-    trades has sym, ts, price, size, and defined: helper, paid
+    trades has sym, ts, price, size, and defined: paid, volume
 
 # A name means one thing in a file.
 file library/other.sancho
@@ -157,7 +159,8 @@ use vwap
 table result: each row of trades
   y = 1
 ----
-Sancho error at line 1, column 1: 
+Sancho error at line 1, column 9: expected 'from', found the end of the line
+    write for example `use bars, vwap from "library/bars.sancho"`
 
 file a.sancho
 use b from "b.sancho"
@@ -216,7 +219,7 @@ table result = twice(trades)
 ----
 Sancho error in wrong.sancho at line 4, column 14: there is no 'nothing' here
     in `twice`, used in line 4, column 16 of the program
-    trades has sym, ts, price, size, and defined: helper, paid
+    trades has sym, ts, price, size, and defined: paid, volume
 
 program error Invalid
 use vwap from "library/prices.sancho"
@@ -225,7 +228,8 @@ use trades from "library/inputs.sancho"
 table result: each group of trades by sym
   y = vwap(sym, size)
 ----
-Sancho error at line 5, column 12: `*` is for numbers, and one side is text
+Sancho error in library/prices.sancho at line 3, column 29: `*` is for numbers, and one side is text
+    in `vwap`, used in line 5, column 7 of the program
 
 # An error that only the data show has the line of the file.
 file large.sancho
@@ -240,7 +244,7 @@ use trades from "library/inputs.sancho"
 table result: each row of trades
   y = huge(size)
 ----
-Sancho error in large.sancho at line 2, column 44: integer overflow: a result of * does not fit into an int
+Sancho error in large.sancho at line 2, column 22: integer overflow: a result of * does not fit into an int
     in `huge`, used in line 5, column 7 of the program
 
 # The result is a table of the program.

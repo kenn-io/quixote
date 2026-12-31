@@ -193,7 +193,8 @@ class SlowSancho(DuckDB):
             def __missing__(self, name):
                 return engine.query(f'SELECT * FROM "{name}"')
 
-        self.compare_roles(test["sql"], test["core"])
+        if not test["sql"].startswith("use "):  # That reads one text. The random programs that are cut into files have the same core as in one text.
+            self.compare_roles(test["sql"], test["core"])
         return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):

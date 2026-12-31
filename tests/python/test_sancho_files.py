@@ -35,10 +35,10 @@ def test_a_file_that_is_not_there(session, tmp_path, monkeypatch):
     # Not even if the folder has one: a program that somebody else wrote reads nothing from the disk.
     (tmp_path / "bars.sancho").write_text(FILES["bars.sancho"])
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match=r"line 1, column 18: there is no file 'bars.sancho'\n.*as `files`"):
+    with pytest.raises(ValueError, match=r"line 1, column 15: there is no file 'bars.sancho'\n.*as `files`"):
         session.sancho(PROGRAM)
     # The mistake can be in a file, too.
-    with pytest.raises(ValueError, match=r"^Sancho error in bars.sancho at line 1, column 22: there is no file 'my library/prices.sancho'"):
+    with pytest.raises(ValueError, match=r"^Sancho error in bars.sancho at line 1, column 19: there is no file 'my library/prices.sancho'"):
         session.sancho(PROGRAM, files={"bars.sancho": FILES["bars.sancho"]})
 
 
