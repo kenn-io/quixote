@@ -120,7 +120,7 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   const auto overhead = Overhead(sort_.spill_schema);
   const uint64_t heads = runs.size() * (largest + overhead), piece = sort_.piece + overhead;
   each_ = heads + 2 * piece;
-  contexts = std::min<uint64_t>(contexts, bytes / (each_ + heads));
+  contexts = std::min<uint64_t>(contexts, bytes / (each_ + std::max(heads, piece)));
   if (contexts < 2) return false;
   const auto part_bytes = std::min(2 * heads, bytes / contexts - each_);
   // With few blocks, rather read some twice than let contexts wait.
@@ -334,7 +334,9 @@ InvokeResult MergeParts::Step(QueryState& query, std::size_t context) {
       worker.part = kNone;
       wake = true;
     };
-    if (worker.refused) {
+    if (worker.refused && ended_) {
+      worker.refused = nullptr;  // All rows that anybody wants are out.
+    } else if (worker.refused) {
       HoldLocked(worker, false);
       const bool others = active_ || waiting_ || ahead_ > 1 || full;
       if (others) {
@@ -353,21 +355,20 @@ InvokeResult MergeParts::Step(QueryState& query, std::size_t context) {
     ended = ended_;
     if (!ended && !failed && !error && state() == State::Working) {
       if (worker.part != kNone && worker.part >= first_ + ahead_) give_back();
-      if (worker.part == kNone) {
-        for (auto part = first_; part < std::min(first_ + ahead_, parts()); ++part) {
-          if (At(part).phase != Part::Phase::Free) continue;
-          At(part).phase = Part::Phase::Taken;
-          worker.part = part;
-          begins = true;
-          break;
-        }
+      // The first part goes on in any case, but once there is little memory, only after the others have given back theirs.
+      const auto may_work = [&](std::size_t part) {
+        return part == first_ ? !full && (worker.holds || ahead_ > 1 || !active_) : waiting_ + sort_.piece <= most_waiting_;
+      };
+      for (auto part = first_; worker.part == kNone && part < std::min(first_ + ahead_, parts()); ++part) {
+        if (At(part).phase != Part::Phase::Free) continue;
+        if (!may_work(part)) break;
+        At(part).phase = Part::Phase::Taken;
+        worker.part = part;
+        begins = true;
       }
-      if (worker.part != kNone) {
-        const bool first = worker.part == first_;
-        // Only the first part goes on in any case. Once there is little memory, it waits until the others have given back theirs.
-        works = first ? !full && (worker.holds || ahead_ > 1 || !active_) : waiting_ + sort_.piece <= most_waiting_;
-        if (works) HoldLocked(worker, true);
-      }
+      works = worker.part != kNone && (begins || may_work(worker.part));
+      // From here on nobody frees the runs until this context has let go.
+      if (works) HoldLocked(worker, true);
     }
   }
   if (wake) query.Wake();

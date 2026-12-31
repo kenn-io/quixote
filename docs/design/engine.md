@@ -431,7 +431,8 @@ Several contexts do the last merge (`MergeParts`). When a sort writes a run, it
 notes the place of each block and the keys of its first row. Some of these rows
 are borders, which divide all runs into parts. The order of the rows is total: rows
 with equal keys follow their place in the input. So a part has a bounded number of
-blocks whatever the values are. A block in which a border lies is read twice. The
+blocks whatever the values are, except for texts with the same first 256 bytes. A
+block in which a border lies is read twice. The
 parts go out in their order, and those that are ready too early wait in memory, up
 to a limit. All of this takes at most Q/4, because the stages above need room for
 the rows as well. If memory is refused, the later parts give theirs back and fewer

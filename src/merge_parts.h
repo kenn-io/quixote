@@ -20,7 +20,7 @@
 namespace quixote::detail {
 
 // The keys of a row as bytes, which order like the rows themselves. Of long keys it has only the beginning. Then rows with
-// the same beginning cannot be told apart.
+// the same beginning cannot be told apart, and all of them are in one part.
 class KeyBytes {
  public:
   static constexpr std::size_t most = 256;
