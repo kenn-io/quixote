@@ -276,6 +276,20 @@ would then see others of the same moment that come after it. Pass
 --8<-- "examples/trailing_price.py"
 ```
 
+## Give a calculation a name
+
+An expression can put several aggregates together, such as `(price * size).sum() / size.sum()`.
+A Python function that returns it gives the calculation a name. It then works in `agg()`, in `select()`
+without keys, in `window()` and in `window_join()`:
+
+```python
+--8<-- "examples/named_calculation.py"
+```
+
+Outside of the aggregates you can use constants. `agg()` also takes the keys of the grouping there,
+`window()` the columns of the row, and `window_join()` those of the left row.
+See [Aggregates in one expression](semantics.md#aggregates-in-one-expression).
+
 ## Disk spilling
 
 Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.

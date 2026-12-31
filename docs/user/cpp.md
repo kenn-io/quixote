@@ -39,7 +39,8 @@ the query uses them.
   `Session::FromSource` or `ScanParquet`. To read data that your application
   supplies, see [Read your own data source](#read-your-own-data-source). Use
   `Filter` to keep rows, `Select`
-  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
+  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, also with several
+  aggregates [in one expression](semantics.md#aggregates-in-one-expression), and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
