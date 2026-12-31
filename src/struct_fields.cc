@@ -485,9 +485,14 @@ class FieldMover {
     stage.schema.fields.push_back(NewField(*value));
     stage.values.push_back(std::move(value));
   }
-  // A column that the stage only hands on. It keeps its name, so that a stage without any other work is seen as such.
-  static void AddColumn(BoundPlan& stage, const Schema& input, size_t column) {
-    stage.schema.fields.push_back(input.fields[column]);
+  // A column that a stage only hands on. It keeps its name, so that a stage without any other work is seen as such. But if the
+  // query has the struct under two names, the stage hands on its field twice.
+  void AddField(std::vector<Field>& fields, Field field) {
+    if (std::ranges::find(fields, field.name, &Field::name) != fields.end()) field.name = NewName();
+    fields.push_back(std::move(field));
+  }
+  void AddColumn(BoundPlan& stage, const Schema& input, size_t column) {
+    AddField(stage.schema.fields, input.fields[column]);
     stage.values.push_back(ColumnAt(input, column));
   }
 
@@ -596,7 +601,7 @@ class FieldMover {
           call->pass_through.push_back(column);
           auto value = std::make_shared<BoundExpr>(*ColumnAt(input, column));
           value->column = out.size();
-          out.push_back(input.fields[column]);
+          AddField(out, input.fields[column]);
           stage.values.push_back(std::move(value));
         }
         stage.call = std::move(call);
@@ -621,7 +626,7 @@ class FieldMover {
         out.resize(passed);
         for (const auto& field : above) {
           unnest->outputs.push_back({from(field), false});
-          out.push_back(input.fields[from(field)]);
+          AddField(out, input.fields[from(field)]);
         }
         stage.unnest = std::move(unnest);
         result = {Numbers(0, passed), Numbers(passed, above.size())};
