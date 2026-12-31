@@ -353,7 +353,11 @@ void KeptMemoryYieldsToTheSystem() {
   auto heap = PageHeap::Make(Manual(256 * MiB));
   Machine machine(*heap, 512 * MiB);
   std::vector<std::byte*> blocks;
-  for (int i = 0; i < 6; ++i) blocks.push_back(Take(*heap, large, true));
+  for (int i = 0; i < 6; ++i) {
+    const auto block = heap->Allocate(large);  // Nobody writes to it, so the system gives no memory for it.
+    CHECK(block.data && block.fresh);
+    blocks.push_back(static_cast<std::byte*>(block.data));
+  }
   for (int i = 0; i < 4; ++i) heap->Free(blocks[i], large);
   CHECK(heap->kept() >= 4 * large && !heap->Tick() && heap->kept() >= 4 * large);  // As much is free as is kept, and more.
   machine.memory = 100 * MiB;

@@ -288,7 +288,7 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
   // Then its pages go back at once, and its addresses stay unused.
   if (!stored) return Return(at, size);
   if (stored_.load(std::memory_order_seq_cst) > cap_) Shrink(WithSlack(cap_));
-  if (freed_.fetch_add(size, std::memory_order_relaxed) % kAskEvery + size >= kAskEvery) Yield();
+  if (freed_.fetch_add(size, std::memory_order_relaxed) % kAskEvery + size >= kAskEvery) YieldToOthers();
   Watch();
 }
 
@@ -356,7 +356,7 @@ void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
   }
 }
 
-void PageHeap::Yield() noexcept {
+void PageHeap::YieldToOthers() noexcept {
   const auto stored = stored_.load(std::memory_order_seq_cst);
   if (!stored) return;
   const int saved = errno;
@@ -372,7 +372,7 @@ uint64_t PageHeap::Uses() const noexcept {
 }
 
 bool PageHeap::Tick() noexcept {
-  Yield();
+  YieldToOthers();
   const auto uses = Uses();
   if (uses != std::exchange(seen_uses_, uses)) quiet_ = 0;
   else if (++quiet_ >= kQuietTicks) Shrink(0, uses);

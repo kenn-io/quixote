@@ -163,7 +163,7 @@ class PageHeap {
   // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns how many bytes it had.
   uint64_t ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
   // If more is kept than the system has free, gives back half of the difference. Several processes that do so share what is left.
-  void Yield() noexcept;
+  void YieldToOthers() noexcept;
   // Stops early if the heap is used again after `uses`.
   void Shrink(uint64_t most, uint64_t uses = kAnyUse) noexcept;
   void Watch() noexcept;
