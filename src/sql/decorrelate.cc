@@ -1847,6 +1847,17 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       const auto value = detail::ExprAccess::ListZip(std::move(lists), node.value != 0);
       return known == type ? value : cast(value);
     }
+    case detail::Op::MapKeys: case detail::Op::MapValues: {
+      // Of a map that is written out. It has its keys and values as two lists.
+      if (node.left->op != detail::Op::MapPack) return cast(expr);
+      const auto known = ResolveUntyped(from, untyped, type);
+      auto map = *node.left;
+      auto& side = node.op == detail::Op::MapKeys ? map.left : map.right;
+      side = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*side), from, untyped, known, try_cast));
+      const auto typed = detail::ExprAccess::Make(std::move(map));
+      const auto value = node.op == detail::Op::MapKeys ? typed.MapKeys() : typed.MapValues();
+      return known == type ? value : cast(value);
+    }
     case detail::Op::MapEntries: {
       const auto known = ResolveUntyped(from, untyped, type);
       const auto map_of = [](const Type& entries) { return Type::Map(entries.value_field().type.fields()[0].type, entries.value_field().type.fields()[1].type); };
@@ -5275,7 +5286,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
-        return {m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr};
+        return {m.expr.MapKeys(), ListOfSide(m.type.key_field()), false, nullptr, {}, false, UntypedPart("", PartOf(m.untyped_parts, "key"))};
       }();
       if (fn == "map_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, "MAP_CONTAINS requires 2 arguments");
@@ -5314,7 +5325,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_VALUES requires 1 argument");
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
-        return {m.expr.MapValues(), ListOfSide(m.type.item_field()), false, nullptr};
+        return {m.expr.MapValues(), ListOfSide(m.type.item_field()), false, nullptr, {}, false, UntypedPart("", PartOf(m.untyped_parts, "value"))};
       }();
       if (fn == "map_extract" || fn == "element_at") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

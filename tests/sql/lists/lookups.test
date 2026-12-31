@@ -254,6 +254,13 @@ SELECT map_contains(MAP {}, DATE '2026-01-01') AS a, map_contains(MAP {}, [1]) A
 a boolean  b boolean  c boolean  d boolean  e boolean  f boolean  g boolean
 false      false      false      false      false      false      false
 
+# The keys and values of a map without types take them from what they meet, too.
+query
+SELECT map_keys(MAP {})::DATE[] AS a, map_values(MAP {})::TEXT[] AS b, map_values(MAP {'a': NULL})::DATE[] AS c, coalesce(map_values(MAP {'a': NULL}), ['x']) AS d, map_keys(MAP {'a': NULL}) AS e, map_values(MAP {'a': NULL, 'b': 2})::DOUBLE[] AS f, list_contains(map_keys(MAP {}), 'x') AS g
+----
+a list<item: date32>  b list<item: utf8>  c list<item: date32>  d list<item: utf8>  e list<item: utf8>  f list<item: float64>  g boolean
+[]                    []                  [NULL]                [NULL]              ["a"]               [NULL, 2.0]            false
+
 statement error Type
 SELECT map_contains([1], 1)
 ----
