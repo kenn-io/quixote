@@ -66,7 +66,7 @@ class Work {
       double keys = 1, each = kPair;
       for (size_t i = 0; i < join.left_keys.size(); ++i) {
         const auto a = Values(*join.left.input, join.left.plan.get(), join.left_keys[i], true), b = Values(*join.right.input, join.right.plan.get(), join.right_keys[i], true);
-        if (a || b) keys *= std::min(a.value_or(*b), b.value_or(*a));
+        if (const auto fewest = a && b ? std::min(a, b) : a ? a : b) keys *= *fewest;
       }
       if (join.filter) for (const auto& e : join.filter->predicates) each += Cost(*e, {});
       const auto most = std::max(left->rows, right->rows), pairs = left->rows * right->rows / keys;
