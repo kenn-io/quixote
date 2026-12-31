@@ -873,7 +873,7 @@ void Bind(nb::module_& module) {
     .def("from_polars", FromPolars, "df"_a,
          "Import a Polars DataFrame or Series via the Arrow PyCapsule interface without requiring Polars.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
-                           std::optional<std::vector<std::string>> columns, bool binary_as_string) -> std::unique_ptr<PyQuery> {
+                           std::optional<std::vector<std::string>> columns, bool binary_as_string, bool union_by_name) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_PARQUET
       std::vector<std::string> paths;
       if (PyUnicode_Check(path.ptr()) || PyBytes_Check(path.ptr()) || PyByteArray_Check(path.ptr()) ||
@@ -884,13 +884,14 @@ void Bind(nb::module_& module) {
       }
       WithoutGil unlock;
       return std::make_unique<PyQuery>(
-          detail::parquet_scan::ScanParquetPaths(*self.value, paths, std::move(columns), binary_as_string), self.value);
+          detail::parquet_scan::ScanParquetPaths(*self.value, paths, std::move(columns), {.binary_as_string = binary_as_string, .union_by_name = union_by_name}), self.value);
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
-    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "binary_as_string"_a = false,
+    }, "path"_a, nb::kw_only(), "columns"_a = nb::none(), "binary_as_string"_a = false, "union_by_name"_a = false,
        "Scan a local path, directory, glob pattern, or iterable of them in order. columns limits input fields.\n"
-       "With binary_as_string, bytes are text where a file does not say what they are.\nMetadata is read during planning; data reads and decode run on execution.")
+       "With binary_as_string, bytes are text where a file does not say what they are.\n"
+       "With union_by_name, a column is NULL where a file does not have it, and has a common type.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("scan_vortex", [](PySession& self, nb::handle path,
                           std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_VORTEX

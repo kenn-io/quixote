@@ -289,7 +289,7 @@ jobs:
           powershell -Command "Start-Service docker; (Get-Service docker).WaitForStatus('Running', '00:02:00')"
           for _ in $(seq 30); do docker info > /dev/null 2>&1 && break; sleep 2; done
           docker info --format 'Docker {{.ServerVersion}} runs {{.OSType}} containers'
-          image=mcr.microsoft.com/windows/servercore:ltsc2025
+          image=mcr.microsoft.com/windows/servercore:ltsc2025@sha256:ff9b3cd907a8ad1f2634cb194f9687eee3f78698a08c39abb66e9752876f3a95
           docker pull --quiet "$image"
           MSYS_NO_PATHCONV=1 docker run --rm --env 'PYTHONPATH=C:\bare\packages' \
             --volume "$(cygpath -w "$PWD/$bare"):C:\bare" "$image" \

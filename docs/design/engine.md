@@ -334,6 +334,22 @@ small part of the memory. A grouping looks at the order too if it takes the firs
 last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
+A grouping with `count(DISTINCT x)` and other aggregates runs in one step, with a set of
+values for each group, or in two: by the keys and `x` first, and then by the keys
+(`distinct_steps.h`). With many groups two steps take a fraction of the time, and with few
+they take longer. Only for whole numbers can the statistics of a file tell that there are
+few. Otherwise the query reads a few thousand rows from four to eight places when it
+starts, compares the number of groups in half of them with that in all, and prepares its
+pipelines after that (`group_look.h`). If there is a filter, it counts what that leaves
+first, because with few rows neither way takes long. This is not a part of planning. A look takes
+threads and memory, and while the application plans a query, these can belong to another
+one whose rows it has not taken yet. No query may fail on account of this choice. A look
+reads rows that the query may never get to, so an error in it only means that nothing is
+known. Without a directory for the disk, half of the memory limit has to be enough for two
+steps even if no two rows are alike and the filter keeps all rows that the statistics leave.
+The lengths of the keys come from the metadata of the file or the table, because the texts
+that the look does not see can be longer.
+
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
@@ -426,6 +442,23 @@ A merge compares rows by a 64-bit word for each of their first four keys
 (`KeyWords`), whose order is that of the keys. It makes the words only for the row
 that is next in each run, so they need no memory. If two words are equal and can
 stand for different keys, as with long texts, it compares the values.
+
+Several contexts do the last merge (`MergeParts`). When a sort writes a run, it
+notes the place of each block and the keys of its first row. Some of these rows
+are borders, which divide all runs into parts. The order of the rows is total: rows
+with equal keys follow their place in the input. So a part has a bounded number of
+blocks whatever the values are, except for texts with the same first 256 bytes. A
+block in which a border lies is read twice. The
+parts go out in their order, and those that are ready too early wait in memory, up
+to a limit. All of this takes at most Q/4, because the stages above need room for
+the rows as well. If memory is refused, the later parts give theirs back and fewer
+contexts go on. One context merges at most 16 runs at once, several up to 64.
+With less than 8 MiB a block has to be shorter than 256 KiB, and every kilobyte
+counts. There one context merges and no blocks are noted.
+
+16 runs of a level share a file, because a process may have only a few hundred
+files open. A merge takes that many of them at once, so the disk gets the space
+back when it ends.
 
 A hash join with a spill directory decides once it has all rows of its build side.
 Until then these can go to disk at any time, so it only looks whether the answer

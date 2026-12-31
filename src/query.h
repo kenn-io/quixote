@@ -70,8 +70,8 @@ struct QueryAccess {
   // The same as Filter() with each of the predicates in turn. That would copy the plan with all predicates before it for each
   // one, and keep all copies.
   static Query Filter(const Query& query, std::vector<Expr> predicates);
-  // The same as GroupBy(), and says that there are very many groups, see BoundPlan::many_groups.
-  static Query GroupByMany(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates);
+  // The same as GroupBy(), for who knows whether there are very many groups, see BoundPlan::many_groups.
+  static Query GroupBy(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates, std::optional<bool> many);
   // Window functions with frames of their own over the same partitions and order, and so one sort.
   static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                       std::vector<FramedExpressions> calls);
@@ -110,6 +110,8 @@ struct QueryAccess {
   // False if a look at the rows would have to tell.
   static bool HasNoNulls(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
+  static const std::shared_ptr<const struct QueryData>& Share(const Query&);
+  static Query Of(std::shared_ptr<const struct QueryData>);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
                                  SinkOverlap overlap = {});
 };
