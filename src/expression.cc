@@ -2393,15 +2393,18 @@ namespace {
 struct SpecialAggregates {
   bool collected = false, distinct = false;
   bool extreme = false;  // MIN or MAX, which is only special for lists, structs and maps
+  bool sum = false;  // or an average, which is only special for lengths of time
   bool any = false;
   bool composed = false;  // An aggregate stands inside of an expression that is none itself, as in sum(a) / sum(b).
 };
+bool AddsUp(Op op) { return op == Op::Sum || op == Op::Avg || op == Op::SumDistinct || op == Op::AvgDistinct; }
 void FindSpecial(const ExprNode& node, SpecialAggregates& found) {
   CheckStack();
   ChargePlanWork();
   found.collected |= ReadsCollected(node.op);
   found.distinct |= IsDistinctAggregate(node.op);
   found.extreme |= KeepsKey(node.op);
+  found.sum |= AddsUp(node.op);
   found.any |= IsReduction(node.op);
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
     if (child) FindSpecial(*child, found);
@@ -2850,8 +2853,9 @@ void ThrowUnknown(std::string message, std::span<const Field> fields, const std:
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   const PlanWorkAllowance allowance(expressions.size());
-  if (const auto sums = AddUpTicks(input, expressions)) return BindSelect(input, *sums);
   const auto special = FindSpecial(expressions);
+  if (special.sum)
+    if (const auto sums = AddUpTicks(input, expressions)) return BindSelect(input, *sums);
   if (special.composed) return BindComposedReductions(input, nullptr, expressions);
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
   if (special.collected) return BindCollected(input, {}, expressions);
@@ -3135,8 +3139,6 @@ std::shared_ptr<const BoundExpr> LengthFromTicks(std::shared_ptr<const BoundExpr
 }
 
 namespace {
-bool AddsUp(Op op) { return op == Op::Sum || op == Op::Avg || op == Op::SumDistinct || op == Op::AvgDistinct; }
-
 // Finds each sum and average of lengths of time. Only those that read something with a unit are bound for their type.
 void FindSumsOfLengths(const ExprNode& node, const BoundPlan& input, std::vector<const ExprNode*>& found, std::vector<Field>& fields) {
   CheckStack();
@@ -3438,8 +3440,9 @@ static std::optional<BoundPlan> GroupByFields(const BoundPlan& input, const std:
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   const PlanWorkAllowance allowance(keys.size() + aggregates.size());
-  if (const auto sums = AddUpTicks(input, aggregates)) return BindGroupBy(input, keys, *sums);
   const auto special = FindSpecial(aggregates);
+  if (special.sum)
+    if (const auto sums = AddUpTicks(input, aggregates)) return BindGroupBy(input, keys, *sums);
   if (special.composed) return BindComposedReductions(input, &keys, aggregates);
   if (std::ranges::any_of(aggregates, CallsHost)) return BindHostGroups(input, keys, aggregates);
   if (special.collected) return BindCollected(input, keys, aggregates);
