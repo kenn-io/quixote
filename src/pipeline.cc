@@ -78,7 +78,7 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
     const auto id = begin + r;
     for (auto& [c, bytes] : keys) {
       if (!groups.Valid(id)[c]) continue;
-      const auto length = groups.strings.Get(groups.Key(id)[c]).size();
+      const auto length = groups.KeyText(c, groups.Key(id)[c]).size();
       if (length > remaining || length > std::numeric_limits<int32_t>::max() - bytes)
         return std::max<size_t>(1, r);
       remaining -= length;
@@ -961,6 +961,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             (value.op == Op::Column && value.type.id() == TypeId::Decimal128 && value.type.precision() <= 18 &&
              scan_->EnableKeyOrderCheck(key));
       }
+      if (input_->scan->IsInMemory() && !groups_.empty() && !has_distinct_ && !Page() && !SumPredicate() &&
+          RadixGroupState::Eligible(*plan_, groups_.size(), false, false) &&
+          std::ranges::any_of(plan_->keys, [](const auto& k) {
+            return k->op == Op::Column && k->type.has_byte_offsets();
+          })) {
+        dict_radix_ = std::make_unique<DictRadixInit>();
+      }
     }
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
@@ -1278,6 +1285,79 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               spill_->phase == GroupSpill::Phase::ParallelPublish) query.Wake();
           return result;
         }
+      }
+      if (!finished_ && !eof_ && dict_radix_ && !dict_radix_->done) {
+        if (dict_radix_->probing) return InvokeResult::Waiting;
+        if (!dict_radix_->canonicalizer) {
+          dict_radix_->probing = true;
+          ++active_;
+          lock.unlock();
+          std::vector<std::shared_ptr<const NestedColumns>> output_dicts;
+          try {
+            output_dicts = scan_->SharedOutputDictionaries();
+          } catch (...) {
+            lock.lock();
+            dict_radix_->probing = false;
+            dict_radix_->done = true;
+            --active_;
+            throw;
+          }
+          lock.lock();
+          --active_;
+          dict_radix_->probing = false;
+          if (!PrepareDictRadix<spillable>(std::move(output_dicts))) dict_radix_->done = true;
+          wake_after_lock = true;
+          remaining = 0;
+          return InvokeResult::Ready;
+        }
+        auto canon = dict_radix_->canonicalizer;
+        if (canon->Aborted() || canon->Done()) {
+          if (active_) return InvokeResult::Waiting;
+          FinishDictRadix<spillable>(*canon);
+          wake_after_lock = true;
+          remaining = 0;
+          return InvokeResult::Ready;
+        }
+        ++active_;
+        lock.unlock();
+        DictCanonicalizer::StepResult step = DictCanonicalizer::StepResult::Done;
+        bool oom = false;
+        try {
+          ProfileScope phase(output_->op, "GroupBy.DictCanon", ProfilePhase::Build);
+          step = canon->Step(index);
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) {
+            lock.lock();
+            --active_;
+            throw;
+          }
+          oom = true;
+        } catch (...) {
+          lock.lock();
+          --active_;
+          throw;
+        }
+        if (oom) canon->Abort();
+        lock.lock();
+        --active_;
+        if ((canon->Aborted() || canon->Done()) && !active_ &&
+            dict_radix_ && dict_radix_->canonicalizer == canon) {
+          FinishDictRadix<spillable>(*canon);
+          wake_after_lock = true;
+          remaining = 0;
+          return InvokeResult::Ready;
+        }
+        if (step == DictCanonicalizer::StepResult::WakeAndContinue ||
+            canon->Done() || canon->Aborted()) {
+          wake_after_lock = true;
+          remaining = 0;
+          return InvokeResult::Ready;
+        }
+        if (step == DictCanonicalizer::StepResult::Worked) {
+          remaining = 0;
+          return InvokeResult::Ready;
+        }
+        return InvokeResult::Waiting;
       }
       if (!finished_ && eof_ && !active_ && distinct_) {
         const auto result = DistinctFinalizeStep(query, index, lock);
@@ -3278,9 +3358,89 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Finishes `count` groups. Returns nothing if the next stage needs none.
   std::optional<Batch> FinishRows(const QueryState& query, const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
     if (SumPredicate()) return SumPredicate()->Reduce(budget_, resource_.get(), groups, begin, count);
+    const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     if (CountsPrefixes(groups.plan))
-      return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count));
-    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query));
+      return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count, coded));
+    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded));
+  }
+
+  template<bool spillable>
+  bool PrepareDictRadix(std::vector<std::shared_ptr<const NestedColumns>> output_dicts) {
+    std::vector<std::shared_ptr<const NestedColumns>> dicts(plan_->keys.size());
+    uint64_t max_dict_len = 0;
+    bool all_checked = true;
+    uint64_t canon_bytes = 0;
+    for (size_t c = 0; c < plan_->keys.size(); ++c) {
+      const auto& expr = *plan_->keys[c];
+      if (expr.op != Op::Column || !expr.type.has_byte_offsets() || expr.column >= output_dicts.size()) continue;
+      const auto& d = output_dicts[expr.column];
+      if (!d || !d->dictionary_identity ||
+          !d->dictionary_identity->offsets_valid.load(std::memory_order_acquire) ||
+          !d->length || d->length >= UINT32_MAX) continue;
+      dicts[c] = d;
+      max_dict_len = std::max<uint64_t>(max_dict_len, d->length);
+      if (!d->dictionary_identity->identity_checked.load(std::memory_order_acquire)) {
+        all_checked = false;
+        canon_bytes += d->length * 16;
+      }
+    }
+    const size_t min_entries = DirectDictMinEntries().load(std::memory_order_relaxed);
+    if (max_dict_len < min_entries || !input_rows_known_ || input_rows_ < max_dict_len) return false;
+    const auto headroom = GroupHeadroom();
+    if (!RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom, dicts) ||
+        (!all_checked && headroom < canon_bytes * 2)) return false;
+    dict_radix_->pending_keys = std::move(dicts);
+    if (all_checked) {
+      ActivateDictRadix<spillable>();
+      return false;
+    }
+    try {
+      dict_radix_->canonicalizer = std::make_shared<DictCanonicalizer>(
+          resource_.get(), dict_radix_->pending_keys, groups_.size());
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      dict_radix_->pending_keys.clear();
+      return false;
+    }
+    if (dict_radix_->canonicalizer->Done()) {
+      dict_radix_->canonicalizer.reset();
+      ActivateDictRadix<spillable>();
+      return false;
+    }
+    return true;
+  }
+
+  template<bool spillable>
+  void FinishDictRadix(const DictCanonicalizer& canon) {
+    dict_radix_->canonicalizer.reset();
+    dict_radix_->done = true;
+    if (canon.Aborted()) dict_radix_->pending_keys.clear();
+    else ActivateDictRadix<spillable>();
+  }
+
+  template<bool spillable>
+  void ActivateDictRadix() {
+    auto dicts = std::move(dict_radix_->pending_keys);
+    const auto headroom = GroupHeadroom();
+    const auto cfg = RadixGroupState::ChooseConfig(*plan_, groups_.size(), headroom, dicts);
+    if (!cfg) return;
+    try {
+      std::pmr::memory_resource* table_mem = spillable
+          ? static_cast<std::pmr::memory_resource*>(&spill_->memory)
+          : static_cast<std::pmr::memory_resource*>(resource_.get());
+      const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+      const size_t test_q = PartitionHooks().queue_bytes, test_rows = PartitionHooks().chunk_rows;
+      radix_ = std::allocate_shared<RadixGroupState>(
+          ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
+          groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q,
+          2 * GroupRowBytes(), std::move(dicts));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return;
+    }
+    if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
+    if (FewStillRead()) radix_->InputEnds();
+    radix_active_.store(true, std::memory_order_release);
   }
 
   // Group IDs are dense in insertion order. A morsel whose integer prefix
@@ -4337,7 +4497,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const bool counts = CountsPrefixes(groups.plan);
     const auto key_count = counts ? prefix_->keys.size() : groups.plan.keys.size();
     const auto value_count = counts ? 0 : groups.plan.values.size();
+    const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     for (size_t c = 0; c < key_count + value_count; ++c) {
+      if (c < key_count && c < 64 && (coded & (uint64_t{1} << c)) && groups.KeyDictionary(c)) continue;
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
       // Also for 64-bit offsets: a list that becomes a key of such bytes can hold a column with 32-bit ones.
@@ -4346,7 +4508,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (keys.empty() && values.empty()) return count;
     // Mostly even the longest key would fit in every row.
-    if (values.empty() && groups.strings.longest() <= std::min<uint64_t>(byte_target, INT32_MAX) / keys.size() / count)
+    if (values.empty() && !groups.HasKeyDictionaries() &&
+        groups.strings.longest() <= std::min<uint64_t>(byte_target, INT32_MAX) / keys.size() / count)
       return count;
     uint64_t total = 0;
     for (size_t r = 0; r < count; ++r) {
@@ -4358,7 +4521,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         total += bytes;
       };
       for (auto& key : keys)
-        if (groups.Valid(id)[key.column]) add(key, groups.strings.Get(groups.Key(id)[key.column]).size());
+        if (groups.Valid(id)[key.column]) add(key, groups.KeyText(key.column, groups.Key(id)[key.column]).size());
       for (auto& value : values) {
         const auto& state = groups.accumulators()[id * value_count + value.column];
         if (state.count) add(value, groups.aggregate_storage.strings[state.sum].size());
@@ -5492,6 +5655,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
   std::shared_ptr<RadixGroupState> radix_;
+  struct DictRadixInit {
+    std::shared_ptr<DictCanonicalizer> canonicalizer;
+    std::vector<std::shared_ptr<const NestedColumns>> pending_keys;
+    bool probing = false;
+    bool done = false;
+  };
+  std::unique_ptr<DictRadixInit> dict_radix_;
   // dense_merge_: contexts are adding ranges of dense counts to the merge
   // target. dense_merging_ counts those still adding a claimed range. They sit
   // here, in existing padding, because a sink must still fit an 8 KiB grant.
@@ -7277,6 +7447,30 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       const bool by_place = destination->ordered_output && next != plans.rend() && KeepsRowByPlace(**next);
       destination->accepts_gathered = !by_place && next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
+      if (next != plans.rend() && !prefix) {
+        const auto& consumer = **next;
+        const bool safe_consumer = consumer.aggregate && consumer.predicates.empty() && consumer.order.empty() &&
+            !consumer.host_groups && !DistinctState::HasDistinct(consumer) &&
+            std::ranges::none_of(consumer.values, [](const auto& v) { return v->op == Op::Collect; });
+        if (safe_consumer) {
+          const size_t key_cols = std::min<size_t>(64, stage->keys.size());
+          uint64_t mask = 0;
+          for (size_t c = 0; c < key_cols; ++c)
+            if (stage->schema.fields[c].type.has_byte_offsets()) mask |= uint64_t{1} << c;
+          if (mask) {
+            uint64_t unsafe = 0;
+            auto mark_all = [&](const BoundExpr& e) {
+              VisitColumnRefs(e, [&](size_t col) { if (col < 64) unsafe |= uint64_t{1} << col; });
+            };
+            for (const auto& k : consumer.keys) if (k->op != Op::Column) mark_all(*k);
+            for (const auto& v : consumer.values) {
+              if (v->op == Op::Count && v->left && v->left->op == Op::Column) continue;
+              mark_all(*v);
+            }
+            destination->accepts_coded_text = mask & ~unsafe;
+          }
+        }
+      }
       // The batches of a scan carry their places, and need not wait for each other.
       if (by_place && input->scan && !stage->row_limit) {
         destination->has_places = true;

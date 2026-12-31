@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: MIT
+"""Direct canonical dictionary-code grouping on in-memory Arrow tables and pandas frames."""
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+def _rows_dict(table: pa.Table):
+    keys = table.column(0).to_pylist()
+    counts = table.column(1).to_pylist()
+    if table.num_columns == 3:
+        sums = table.column(2).to_pylist()
+        return {k: (c, s) for k, c, s in zip(keys, counts, sums)}
+    return dict(zip(keys, counts))
+
+
+def _has_phase(result, name: str) -> bool:
+    prof = result.profile
+    return prof is not None and any(s["name"] == name for s in prof.spans)
+
+
+def test_unified_table_large_dictionary_grouping_and_distinct():
+    # Exceeds the 65,536-entry production threshold with shared chunks.
+    n_dict = 70_000
+    dict_vals = pa.array([""] + [f"val_{i}" for i in range(1, n_dict)], type=pa.string())
+    chunks_k = []
+    chunks_v = []
+    expected = {}
+    for c in range(4):
+        idx = [(c * 40_000 + r) % n_dict for r in range(40_000)]
+        vals = [1 + (r % 5) for r in range(40_000)]
+        chunks_k.append(pa.DictionaryArray.from_arrays(pa.array(idx, type=pa.int32()), dict_vals))
+        chunks_v.append(pa.array(vals, type=pa.int64()))
+        for code, v in zip(idx, vals):
+            k = "" if code == 0 else f"val_{code}"
+            prev = expected.get(k)
+            expected[k] = (1, v) if prev is None else (prev[0] + 1, prev[1] + v)
+
+    table = pa.table({"k": pa.chunked_array(chunks_k), "v": pa.chunked_array(chunks_v)})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        res = session.sql("SELECT k, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY k", tables={"t": table}).collect(profile=True)
+        assert _has_phase(res, "GroupBy.DictCanon")
+        assert _rows_dict(res.to_arrow()) == expected
+
+        nonempty = session.sql(
+            "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM t WHERE k <> '' GROUP BY k", tables={"t": table}
+        ).collect(profile=True)
+        assert _has_phase(nonempty, "GroupBy.DictCanon")
+        assert _rows_dict(nonempty.to_arrow()) == {k: v for k, v in expected.items() if k != ""}
+
+        cd = session.sql("SELECT COUNT(DISTINCT k) FROM t", tables={"t": table}).to_arrow()
+        assert cd.column(0).to_pylist() == [n_dict]
+
+        # Always-false and always-true filters.
+        empty = session.sql("SELECT k, COUNT(*) FROM t WHERE 1 = 0 GROUP BY k", tables={"t": table}).to_arrow()
+        assert empty.num_rows == 0
+        always = session.sql("SELECT k, COUNT(*) AS n, SUM(v) AS s FROM t WHERE 1 = 1 GROUP BY k", tables={"t": table}).to_arrow()
+        assert _rows_dict(always) == expected
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_duplicate_dictionary_and_nulls():
+    n_dict = 66_000
+    dict_vals = pa.array([None if i == 1 else f"d_{i % 1000}" for i in range(n_dict)], type=pa.string())
+    chunks_k = []
+    chunks_v = []
+    expected = {}
+    for c in range(2):
+        idx = [None if r % 19 == 0 else (c * 50_000 + r) % n_dict for r in range(50_000)]
+        vals = [1] * 50_000
+        chunks_k.append(pa.DictionaryArray.from_arrays(pa.array(idx, type=pa.int32()), dict_vals))
+        chunks_v.append(pa.array(vals, type=pa.int64()))
+        for code in idx:
+            k = None if (code is None or code == 1) else f"d_{code % 1000}"
+            expected[k] = expected.get(k, 0) + 1
+
+    table = pa.table({"k": pa.chunked_array(chunks_k), "v": pa.chunked_array(chunks_v)})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        res = session.sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k", tables={"t": table}).collect(profile=True)
+        assert _has_phase(res, "GroupBy.DictCanon")
+        assert _rows_dict(res.to_arrow()) == expected
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_multi_dictionary_and_oversized_dictionary_tables():
+    n_dict = 66_000
+    d1 = pa.array([f"k_{i}" for i in range(n_dict)], type=pa.string())
+    d2 = pa.array([f"k_{n_dict - 1 - i}" for i in range(n_dict)], type=pa.string())
+    idx = pa.array([i % 500 for i in range(40_000)], type=pa.int32())
+    t_multi = pa.table({
+        "k": pa.chunked_array([
+            pa.DictionaryArray.from_arrays(idx, d1),
+            pa.DictionaryArray.from_arrays(idx, d2),
+        ])
+    })
+
+    big_dict = pa.array([f"u_{i}" for i in range(70_000)], type=pa.string())
+    small_idx = pa.array([i % 10 for i in range(200)], type=pa.int32())
+    t_small = pa.table({"k": pa.DictionaryArray.from_arrays(small_idx, big_dict)})
+
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        res_multi = session.sql("SELECT k, COUNT(*) FROM t GROUP BY k", tables={"t": t_multi}).collect(profile=True)
+        assert not _has_phase(res_multi, "GroupBy.DictCanon")
+        got_multi = _rows_dict(res_multi.to_arrow())
+        assert len(got_multi) == 1000
+        assert sum(got_multi.values()) == 80_000
+
+        res_small = session.sql("SELECT k, COUNT(*) FROM t GROUP BY k", tables={"t": t_small}).collect(profile=True)
+        assert not _has_phase(res_small, "GroupBy.DictCanon")
+        assert _rows_dict(res_small.to_arrow()) == {f"u_{i}": 20 for i in range(10)}
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_pandas_categorical_dataframe():
+    pd = pytest.importorskip("pandas")
+    n_cats = 70_000
+    cats = [f"cat_{i}" for i in range(n_cats)]
+    codes = [(i * 37) % n_cats for i in range(140_000)]
+    df = pd.DataFrame({
+        "k": pd.Categorical.from_codes(codes, categories=cats),
+        "v": [1] * len(codes),
+    })
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        res = session.sql("SELECT k, COUNT(*) AS n, SUM(v) AS s FROM df GROUP BY k", tables={"df": df}).collect(profile=True)
+        assert _has_phase(res, "GroupBy.DictCanon")
+        out = res.to_arrow()
+        assert out.num_rows == n_cats
+        assert sum(out.column("n").to_pylist()) == len(codes)
+        assert sum(out.column("s").to_pylist()) == len(codes)
+    assert runtime.stats()["working_live_bytes"] == 0

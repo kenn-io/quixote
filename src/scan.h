@@ -135,6 +135,10 @@ class ScanState {
   // Additional charged storage after Open, including growth and lease overlap.
   // cap means no certificate. Consumers must not retain the input batches.
   virtual uint64_t ReductionWorkingBytes(uint64_t cap) const { return cap; }
+  // For an in-memory scan whose output slots each share a single validated
+  // dictionary across all batches, returns that dictionary per output slot (or
+  // nullptr for slots that do not). May open the scan; call without locks held.
+  virtual std::vector<std::shared_ptr<const NestedColumns>> SharedOutputDictionaries() { return {}; }
 #if defined(__APPLE__)
   // Called before publication only when the complete reduction bound fits.
   virtual void EnableAdaptiveIO() {}

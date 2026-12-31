@@ -50,7 +50,12 @@ struct Dictionary {
   // The threads that need it at the same time each look, instead of waiting for one of them.
   bool Ascends() const {
     auto known = offsets.load(std::memory_order_relaxed);
-    if (known == kUnknown) offsets.store(known = OffsetsAscend(*entries) ? kAscend : kBroken, std::memory_order_relaxed);
+    if (known == kUnknown) {
+      const bool ok = OffsetsAscend(*entries);
+      if (ok && entries->dictionary_identity)
+        entries->dictionary_identity->offsets_valid.store(true, std::memory_order_release);
+      offsets.store(known = ok ? kAscend : kBroken, std::memory_order_relaxed);
+    }
     return known == kAscend;
   }
 };
@@ -124,6 +129,12 @@ struct KeyColumn {
     const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
     return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
                    {owner, budget, true}, std::move(entries), ascends);
+  }
+  std::shared_ptr<const NestedColumns> SharedDictionary(const ForeignBatches& batches) const {
+    if (!use || dictionaries.size() != 1 || !dictionaries[0]) return nullptr;
+    for (size_t i = 0; i < of_batch.size(); ++i)
+      if (batches.arrays[i].length > 0 && of_batch[i] != 0) return nullptr;
+    return dictionaries[0]->Ascends() ? dictionaries[0]->entries : nullptr;
   }
   Field field;
   Selected texts;
@@ -280,6 +291,14 @@ class State final : public ScanState {
     Outputs(c);
     return {c.output, selection.size() == rows};
   }
+  std::vector<std::shared_ptr<const NestedColumns>> SharedOutputDictionaries() override {
+    if (columns_.empty()) return {};
+    if (!ready_.load(std::memory_order_acquire)) OpenOnce();
+    std::vector<std::shared_ptr<const NestedColumns>> result(output_keys_.size());
+    for (size_t i = 0; i < output_keys_.size(); ++i)
+      if (output_keys_[i]) result[i] = output_keys_[i]->SharedDictionary(*batches_);
+    return result;
+  }
 
  private:
   struct Part {
@@ -380,6 +399,7 @@ class State final : public ScanState {
       const auto output = wanted(column, coded_text_);
       const bool early = !filtering_ || find(first, output) != first.cend();
       outputs_.push_back({early, add(early ? first : later, output)});
+      output_keys_.push_back(output.key);
     }
     first_columns_.emplace(*batches_, columns_, first);
     later_columns_.emplace(*batches_, columns_, later);
@@ -425,6 +445,7 @@ class State final : public ScanState {
   std::optional<ColumnSet> first_columns_, later_columns_;  // Those that are read at once, and those that wait for a row to pass.
   std::vector<size_t> filters_;                             // Where they are among the first.
   std::vector<Output> outputs_;
+  std::vector<const KeyColumn*> output_keys_;
   std::vector<Part> parts_;
   std::vector<size_t> claims_;  // The first part of each, and the end.
   std::atomic<size_t> next_{0};

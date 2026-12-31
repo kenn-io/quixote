@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
 #include "stack_guard.h"
+#include "string_ops_view.h"
 #include "table_input.h"
+#include "text_hash.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <unordered_set>
@@ -390,7 +394,178 @@ std::shared_ptr<const NestedColumns> NestedColumns::MakeDictionary(const std::sh
     const Type& text, uint64_t entries, Column texts) {
   auto dictionary = AllocateChildren(budget, text, entries);
   dictionary->columns.push_back(std::move(texts));
+  dictionary->dictionary_identity = std::make_unique<DictionaryIdentity>(dictionary->resource.get());
   return dictionary;
+}
+
+std::pair<uint32_t, uint32_t> DictionaryEmptyInfo(const NestedColumns& dict) {
+  auto* id = dict.dictionary_identity.get();
+  if (!id || !id->offsets_valid.load(std::memory_order_acquire)) return {2, 0};
+  const uint64_t cached = id->empty_info.load(std::memory_order_acquire);
+  if (cached) return {static_cast<uint32_t>((cached >> 32) & 3u), static_cast<uint32_t>(cached)};
+  const auto& texts = dict.columns.front();
+  const auto* offsets = texts.offsets.data();
+  const auto width = texts.offset_width;
+  const auto* validity = texts.validity.size()
+      ? reinterpret_cast<const uint8_t*>(texts.validity.data()) : nullptr;
+  const auto base = texts.offset;
+  uint32_t count = 0, code = 0;
+  auto scan = [&]<class Offset>() {
+    Offset prev = LoadOffset<Offset>(offsets, base);
+    for (uint64_t i = 0; i < dict.length; ++i) {
+      const Offset next = LoadOffset<Offset>(offsets, base + i + 1);
+      if (prev == next && (!validity || bits::GetBit(validity, base + i))) {
+        if (count == 0) code = static_cast<uint32_t>(i);
+        if (++count >= 2) break;
+      }
+      prev = next;
+    }
+  };
+  if (width == 8) scan.template operator()<int64_t>();
+  else scan.template operator()<int32_t>();
+  const uint32_t clamped = std::min<uint32_t>(count, 2);
+  const uint64_t packed = (uint64_t{1} << 34) | (uint64_t{clamped} << 32) | code;
+  id->empty_info.store(packed, std::memory_order_release);
+  return {clamped, code};
+}
+
+DictCanonicalizer::DictCanonicalizer(std::pmr::memory_resource* resource,
+                                     std::vector<std::shared_ptr<const NestedColumns>> dicts, size_t contexts)
+    : resource_(resource), dicts_(std::move(dicts)), workers_(std::max<size_t>(1, contexts)) {
+  for (const auto& dict : dicts_) {
+    if (!dict || !dict->dictionary_identity ||
+        !dict->dictionary_identity->offsets_valid.load(std::memory_order_acquire) ||
+        dict->length >= UINT32_MAX ||
+        dict->dictionary_identity->identity_checked.load(std::memory_order_acquire)) continue;
+    bool duplicate = false;
+    for (const auto& j : jobs_) {
+      if (j->dict.get() == dict.get()) { duplicate = true; break; }
+    }
+    if (duplicate) continue;
+    auto job = std::make_unique<Job>(resource_);
+    job->dict = dict;
+    job->total_slices = (dict->length + kSliceEntries - 1) / kSliceEntries;
+    job->buckets.reserve(workers_);
+    for (size_t w = 0; w < workers_; ++w) {
+      auto& wb = job->buckets.emplace_back();
+      wb.resize(kPartitions);
+    }
+    job->worker_reserved.assign(workers_, 0);
+    job->dups.resize(kPartitions);
+    jobs_.push_back(std::move(job));
+  }
+  if (jobs_.empty()) done_.store(true, std::memory_order_release);
+}
+
+DictCanonicalizer::StepResult DictCanonicalizer::Step(size_t context) {
+  if (done_.load(std::memory_order_acquire) || aborted_.load(std::memory_order_acquire)) return StepResult::Done;
+  for (auto& job : jobs_) {
+    if (aborted_.load(std::memory_order_acquire)) return StepResult::Done;
+    if (job->finished.load(std::memory_order_acquire)) continue;
+    const auto& dict = *job->dict;
+    const StringColumnView texts(dict.columns.front());
+    // Phase 1: cooperatively hash dictionary slices into 256 buckets and track empty entries.
+    const uint64_t slice = job->next_slice.fetch_add(1, std::memory_order_relaxed);
+    if (slice < job->total_slices) {
+      const uint64_t begin = slice * kSliceEntries;
+      const uint64_t end = std::min<uint64_t>(dict.length, begin + kSliceEntries);
+      const size_t wi = context % job->buckets.size();
+      auto& wb = job->buckets[wi];
+      if (!job->worker_reserved[wi]) {
+        job->worker_reserved[wi] = 1;
+        const size_t est = static_cast<size_t>((dict.length / job->buckets.size() / kPartitions) * 5 / 4 + 16);
+        for (size_t p = 0; p < kPartitions; ++p) wb[p].reserve(est);
+      }
+      uint32_t local_empty = 0, local_empty_code = 0;
+      for (uint64_t i = begin; i < end; ++i) {
+        if (const auto sv = texts.Get(i)) {
+          if (sv->empty()) {
+            if (local_empty == 0) local_empty_code = static_cast<uint32_t>(i);
+            ++local_empty;
+          }
+          const uint64_t h = HashText64(*sv);
+          wb[static_cast<size_t>(h >> 56)].push_back({static_cast<uint32_t>(h), static_cast<uint32_t>(i)});
+        }
+      }
+      if (local_empty) {
+        if (job->empty_count.fetch_add(local_empty, std::memory_order_relaxed) == 0 && local_empty == 1)
+          job->empty_code.store(local_empty_code, std::memory_order_relaxed);
+      }
+      if (job->slices_done.fetch_add(1, std::memory_order_acq_rel) + 1 == job->total_slices)
+        return StepResult::WakeAndContinue;
+      return StepResult::Worked;
+    }
+    if (job->slices_done.load(std::memory_order_acquire) < job->total_slices) continue;
+    // Phase 2: cooperatively probe each partition zero-copy against `texts`.
+    const size_t p = job->next_part.fetch_add(1, std::memory_order_relaxed);
+    if (p < kPartitions) {
+      size_t total = 0;
+      for (const auto& wb : job->buckets) total += wb[p].size();
+      if (total > 1) {
+        const size_t cap = std::bit_ceil(std::max<size_t>(16, total * 2));
+        const size_t mask = cap - 1;
+        std::pmr::vector<Entry> table(cap, Entry{0, UINT32_MAX}, resource_);
+        uint64_t local_dups = 0;
+        auto& dup_out = job->dups[p];
+        for (const auto& wb : job->buckets) {
+          for (const auto& e : wb[p]) {
+            size_t slot = e.h32 & mask;
+            while (true) {
+              auto& cur = table[slot];
+              if (cur.code == UINT32_MAX) {
+                cur = e;
+                break;
+              }
+              if (cur.h32 == e.h32 && *texts.Get(cur.code) == *texts.Get(e.code)) {
+                dup_out.emplace_back(e.code, cur.code);
+                ++local_dups;
+                break;
+              }
+              slot = (slot + 1) & mask;
+            }
+          }
+        }
+        if (local_dups) job->dup_count.fetch_add(local_dups, std::memory_order_relaxed);
+      }
+      for (auto& wb : job->buckets) {
+        std::pmr::vector<Entry>(resource_).swap(wb[p]);
+      }
+      if (job->parts_done.fetch_add(1, std::memory_order_acq_rel) + 1 == kPartitions) {
+        auto& id = *dict.dictionary_identity;
+        const uint32_t ec = std::min<uint32_t>(job->empty_count.load(std::memory_order_relaxed), 2);
+        const uint32_t ecode = ec == 1 ? job->empty_code.load(std::memory_order_relaxed) : 0;
+        id.empty_info.store((uint64_t{1} << 34) | (uint64_t{ec} << 32) | ecode, std::memory_order_release);
+        std::lock_guard lock(id.mutex);
+        if (!id.identity_checked.load(std::memory_order_relaxed)) {
+          if (job->dup_count.load(std::memory_order_relaxed) == 0) {
+            id.unique = true;
+          } else {
+            id.unique = false;
+            try {
+              id.canonical.resize(static_cast<size_t>(dict.length));
+            } catch (...) {
+              id.canonical.clear();
+              throw;
+            }
+            std::iota(id.canonical.begin(), id.canonical.end(), uint32_t{0});
+            for (const auto& part_dups : job->dups)
+              for (const auto& [dup, rep] : part_dups) id.canonical[dup] = rep;
+          }
+          id.identity_checked.store(true, std::memory_order_release);
+        }
+        std::pmr::vector<std::pmr::vector<std::pair<uint32_t, uint32_t>>>(resource_).swap(job->dups);
+        job->finished.store(true, std::memory_order_release);
+        if (jobs_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == jobs_.size()) {
+          done_.store(true, std::memory_order_release);
+          return StepResult::Done;
+        }
+        return StepResult::WakeAndContinue;
+      }
+      return StepResult::Worked;
+    }
+  }
+  return (done_.load(std::memory_order_acquire) || aborted_.load(std::memory_order_acquire))
+      ? StepResult::Done : StepResult::Waiting;
 }
 
 struct BatchData {
