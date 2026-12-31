@@ -79,6 +79,22 @@ table r: each row of trades
 line 9, column 50: both sides are the same value
     both are of the same row in the window. Only rows around a time have a name, so that they can be compared with the current one: `let near = trades of sym after ts - 5 min through ts` above, and `near.size == size`. That also has later rows of the same time
 
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+  define mine = size
+
+table r: each row of trades where venue == "N"
+  keep mine
+  larger = count(last 30 s of size where size > mine)
+----
+line 11, column 47: both sides are the same value
+    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym after ts - 30 s through ts` above, and `near.size > size`. That also has later rows of the same time, and those that `where` leaves out
+
 # Of the rows of another table, in a function and in a lookup.
 program error Invalid
 input trades

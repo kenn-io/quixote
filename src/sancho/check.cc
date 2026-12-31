@@ -780,6 +780,7 @@ class TableChecker {
     if (equations_.contains(name)) Refuse(place, "'" + name + "' is already a column of this table");
     const auto value = Finished(Use(name, *DefinedIn(source_, name), place), place);
     equations_[name] = out_.steps.size();
+    if (value->parts.empty()) renames_.insert(out_.steps.size());
     out_.Add({name, value->type, place, Own(out_.steps.size(), value->type)});
     out_.steps.emplace_back(value);
   }
@@ -1387,7 +1388,8 @@ class TableChecker {
         using Rows = Window::Kind;
         const bool exact = window_->kind == Rows::LastTime || window_->kind == Rows::NextTime || window_->kind == Rows::History;
         hint += exact ? ". To compare that row with the current one, write " : ". Only rows around a time have a name, so that they can be compared with the current one: ";
-        hint += "`let near = " + NamedRows(*window_) + "` above, and " + example + (window_->kind == Rows::NextTime ? ". That has no other rows of the same time" : ". That also has later rows of the same time");
+        hint += "`let near = " + NamedRows(*window_) + "` above, and " + example + (window_->kind == Rows::NextTime ? ". That has no other rows of the same time" : ". That also has later rows of the same time") +
+                (out_.where.empty() ? "" : ", and those that `where` leaves out");
       }
     } else if (a.kind == Node::Kind::Column && one.starts_with(std::to_string(static_cast<int>(Op::Found)) + ',')) {
       hint = "a name by itself is that of the current row, as in " + example;
