@@ -246,31 +246,29 @@ bool IsStored(const BoundExpr& key) {
 struct KeyTexts { double bytes = 0; bool certain = true; };
 std::optional<KeyTexts> KeyTextBytes(const GroupLook& look) {
   const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
+  const auto* bottom = &plan;
+  while (bottom->upstream) bottom = bottom->upstream.get();
   KeyTexts out;
-  std::vector<Expr> texts;
+  // Each key by itself: several can be pieces of the same text, and each of them can be nearly all of it.
   for (const auto& key : look.keys) {
     const auto alone = BindSelect(plan, {key});
     if (!alone.values.front()->type.has_byte_offsets()) continue;
     if (alone.upstream || !IsStored(*alone.values.front())) return {};
-    texts.push_back(key);
-  }
-  if (texts.empty()) return out;
-  const auto* bottom = &plan;
-  while (bottom->upstream) bottom = bottom->upstream.get();
-  const auto wanted = ColumnsFor(input, BindSelect(plan, texts), false);
-  for (size_t c = 0; c < wanted.size(); ++c) {
-    const auto type = input.schema.fields[c].type;
-    if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
-    if (input.scan) {
-      const auto all = input.scan->TextBytes(c, bottom->predicates);
-      out.certain &= all.has_value();
-      out.bytes += all.value_or(0);
-      continue;
-    }
-    for (const auto& batch : input.table->batches()) {
-      const auto& column = Columns(batch)[c];
-      if (column.children) out.certain = false;  // A dictionary, or a struct with texts.
-      else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
+    const auto wanted = ColumnsFor(input, alone, false);
+    for (size_t c = 0; c < wanted.size(); ++c) {
+      const auto type = input.schema.fields[c].type;
+      if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
+      if (input.scan) {
+        const auto all = input.scan->TextBytes(c, bottom->predicates);
+        out.certain &= all.has_value();
+        out.bytes += all.value_or(0);
+        continue;
+      }
+      for (const auto& batch : input.table->batches()) {
+        const auto& column = Columns(batch)[c];
+        if (column.children) out.certain = false;  // A dictionary, or a struct with texts.
+        else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
+      }
     }
   }
   return out;

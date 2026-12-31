@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -45,6 +46,42 @@ inline std::string Show(const Type& type, const Item& item) {
   if (type == Type::Boolean) return item.number ? "true" : "false";
   const auto low = static_cast<int64_t>(item.number);
   return item.number == low ? std::to_string(low) : std::to_string(static_cast<int64_t>(item.number >> 64)) + ":" + std::to_string(static_cast<uint64_t>(item.number));
+}
+
+// An item has the bits of an unsigned number as those of a signed one.
+inline Int128 ValueOf(const Type& type, const Item& item) {
+  return type.is_unsigned_integer() ? item.number & ((Int128{1} << type.integer_bits()) - 1) : item.number;
+}
+// The order of the values of a type, with NULL last inside of a list or struct.
+inline int Order(const Type& type, const Item& a, const Item& b) {
+  if (a.null || b.null) return static_cast<int>(a.null) - static_cast<int>(b.null);
+  if (type.has_byte_offsets()) return a.text.compare(b.text);
+  if (type.is_floating()) {
+    const auto value = [&](const Item& item) { return type == Type::Float32 ? double{std::bit_cast<float>(static_cast<int32_t>(item.number))} : std::bit_cast<double>(static_cast<int64_t>(item.number)); };
+    return (value(a) > value(b)) - (value(a) < value(b));
+  }
+  if (!type.is_nested()) return (ValueOf(type, a) > ValueOf(type, b)) - (ValueOf(type, a) < ValueOf(type, b));
+  for (size_t i = 0; i < std::min(a.parts.size(), b.parts.size()); ++i)
+    if (const int order = Order(type.fields()[type.has_list_offsets() ? 0 : i].type, a.parts[i], b.parts[i])) return order;
+  return (a.parts.size() > b.parts.size()) - (a.parts.size() < b.parts.size());
+}
+// The elements of a list that are not NULL.
+inline Items Valid(const Item& list) {
+  Items out;
+  if (!list.null) std::ranges::copy_if(list.parts, std::back_inserter(out), [](const Item& e) { return !e.null; });
+  return out;
+}
+// The elements of a list from one place up to another.
+inline Item Part(const Item& list, size_t from, size_t to) {
+  Item out{list.null};
+  if (!list.null) for (size_t i = from; i < std::min(to, list.parts.size()); ++i) out.parts.push_back(list.parts[i]);
+  return out;
+}
+// A list or struct of these.
+inline Item Of(Items parts) {
+  Item out{false};
+  out.parts = std::move(parts);
+  return out;
 }
 
 // A value of the type, where `nulls` of ten values are NULL if they may be.

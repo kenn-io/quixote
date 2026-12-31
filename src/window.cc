@@ -633,8 +633,7 @@ uint64_t LongestText(const Column& column, size_t rows) {
 
 // The working memory that the query has left.
 uint64_t MemoryLeft(const QueryBudget& budget) {
-  const auto& state = *budget.state();
-  return state.limit - std::min(state.limit, state.Used());
+  return budget.state()->Room();
 }
 
 class WindowState {
@@ -2374,7 +2373,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       ProfileScope init(output->op);
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
-      const auto limit = budget->state()->limit;
+      const uint64_t limit = budget->state()->limit;
       const auto rows = needs ? RowWindows::RangeRows(needs->reach, chunk) : chunk;
       const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, rows) : 0;
       if (eligible && needs)

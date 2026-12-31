@@ -7,6 +7,7 @@
 #include "iterate.h"
 #include "scan_predicate.h"
 #include "semi_joins.h"
+#include "needed_parts.h"
 #include "struct_fields.h"
 #include "sort.h"
 #include <algorithm>
@@ -785,6 +786,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  ReadNeededParts(root, producers);
   MoveFiltersIntoUnions(root, producers);
   UseSemiJoins(root, producers);
   auto looks = LooksOf(root, producers, limit);
@@ -868,6 +870,22 @@ size_t HostReads(const QueryData& query, size_t most) {
     if (node->IsRecursion()) left.emplace_back(node->input->iterate->step.get(), nullptr);
   }
   return reads;
+}
+
+bool CallsApplication(const QueryData& query) {
+  std::unordered_set<const QueryData*> seen;
+  std::vector<const QueryData*> left{&query};
+  while (!left.empty()) {
+    const auto* node = left.back();
+    left.pop_back();
+    if (!seen.insert(node).second) continue;
+    const auto& input = *node->input;
+    if (input.source || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
+    for (const auto* step = node->plan.get(); step; step = step->upstream.get()) if (step->call) return true;
+    ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
+    if (node->IsRecursion()) left.push_back(input.iterate->step.get());
+  }
+  return false;
 }
 
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,

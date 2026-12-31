@@ -20,6 +20,7 @@ class WriteFile {
   virtual void WriteMany(std::span<const ByteBuffer>);
   virtual void Finish() = 0;
   virtual void RequestCancel() noexcept = 0;
+  virtual bool CallsApplication() const noexcept { return false; }
 };
 // Data chunks are published in order. Spool their compact indexes so only
 // one column's page statistics need to fit in the writer's working grant.

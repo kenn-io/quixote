@@ -224,6 +224,17 @@ struct FieldPath {
   auto operator<=>(const FieldPath&) const = default;
 };
 
+// What a query reads of a nested value: all of it, or only some fields of the structs in it. Of a list it always knows the number of
+// elements, and of each value whether it is NULL.
+struct Parts {
+  bool all = true;
+  std::vector<size_t> places;  // Of the fields of a struct, in their order, or 0 for the elements of a list.
+  std::vector<Parts> parts;    // What is read of each.
+  bool operator==(const Parts&) const = default;
+};
+// The type of a value of which only these parts are read.
+Type Narrowed(const Type& type, const Parts& parts);
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -333,6 +344,9 @@ class ScanPlan {
   // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
   // in it. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
+  // The same scan with fewer fields in its nested columns, which have the types from Narrowed(). `parts` has one entry for each
+  // column. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> /*parts*/) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

@@ -962,7 +962,11 @@ memory of the host, or of the container's cgroup if that is less (`R`). In a
 container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
 does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
-headroom for a nested `collect()` while a `stream()` is open. In C++,
+headroom for a nested `collect()` while a `stream()` is open. A query with this
+default can get more, up to `R // 2`, when it would otherwise go to disk or fail:
+if it ends by itself (not a stream), runs no code of the application, no query
+waits, `R // 4` stays unreserved, and the system says that the memory is there.
+A limit that is set, for a session or for one execution, never changes. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
 MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
 `DefaultQueryMemoryLimit()` compute the same host-sized defaults on request. A

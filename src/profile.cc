@@ -165,6 +165,7 @@ void QueryProfiler::Admit(const std::shared_ptr<QueryBudget>& budget) {
   const auto blocks = (limit + block_size - 1) / block_size;
   // The shared control block and object also survive EOF. Charge their exact
   // allocation now so publishing a full or memory-limited snapshot cannot fail.
+  result_.memory_limit = state->limit;
   snapshot_resource_ = std::make_shared<BudgetResource>(budget);
   snapshot_ = std::allocate_shared<QueryProfile>(ResourceAllocator<QueryProfile>(snapshot_resource_));
   lease.working_ = state;

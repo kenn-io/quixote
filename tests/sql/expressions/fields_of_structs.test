@@ -325,6 +325,42 @@ id int64  before int64  s int64
 7         42            47
 7         40            80
 
+# Whether a struct in a struct in a struct is there, with and without a value of the others.
+statement ok
+CREATE TABLE deep AS
+SELECT * FROM (VALUES
+  (1, {'a': 4, 'w': {'b': 'x', 'w': {'x': 1.5, 'l': [1], 'z': 'p'}}}),
+  (2, {'a': 5, 'w': {'b': 'y', 'w': NULL}}),
+  (3, {'a': NULL, 'w': NULL}),
+  (4, NULL),
+  (5, {'a': 2, 'w': {'b': NULL, 'w': {'x': NULL, 'l': NULL, 'z': NULL}}})) AS v(id, s)
+
+query
+SELECT count(*) AS n FROM deep WHERE s.w.w IS NOT NULL
+----
+n int64
+2
+
+query
+SELECT id, s.w.b AS b, s.w.w IS NULL AS none FROM deep WHERE s.w.w IS NOT NULL OR s.a > 3 ORDER BY id
+----
+id int64  b utf8  none boolean
+1         x       false
+2         y       true
+5         NULL    false
+
+query
+SELECT count(s.w.w.x) AS x, count(s.w.w) AS w, count(*) AS n FROM deep WHERE s.w.w IS NOT NULL AND s.a > 3
+----
+x int64  w int64  n int64
+1        1        1
+
+query
+SELECT count(*) AS n, count(q.w.w) AS w FROM (SELECT s AS q, id FROM deep ORDER BY id LIMIT 4) v WHERE q.w IS NOT NULL
+----
+n int64  w int64
+2        1
+
 # Aggregates with a condition or an order of their own, quantiles, and the first row of each group.
 query
 SELECT shop.note AS note, max(shop.size) FILTER (WHERE shop.at.x > 0) AS m, string_agg(shop.size::VARCHAR, '-' ORDER BY shop.at.x DESC NULLS LAST, id) AS sizes, first(shop.at.x ORDER BY id DESC) AS last_x, arg_max(shop.size, id) AS newest, median(shop.size) AS middle, quantile_disc(shop.at.x, 0.5) AS x

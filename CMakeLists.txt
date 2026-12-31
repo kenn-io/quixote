@@ -86,12 +86,12 @@ endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
-  src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
+  src/time_format.cc src/needed_parts.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_apply.cc src/list_join.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc src/sql/lateral_conditions.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
@@ -274,6 +274,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(write_file_test PRIVATE Quixote::parquet)
     add_test(NAME write_file COMMAND write_file_test)
     set_tests_properties(write_file PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(needed_parts_test tests/native/needed_parts_test.cc)
+    target_include_directories(needed_parts_test PRIVATE src tests/support)
+    target_link_libraries(needed_parts_test PRIVATE Quixote::parquet)
+    add_test(NAME needed_parts COMMAND needed_parts_test)
+    set_tests_properties(needed_parts PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_output_file_test tests/native/parquet_output_file_test.cc)
     target_include_directories(parquet_output_file_test PRIVATE src tests/support)
     target_link_libraries(parquet_output_file_test PRIVATE Quixote::parquet)
@@ -1269,6 +1274,11 @@ if(BUILD_TESTING)
   target_link_libraries(sort_refusals_test PRIVATE Quixote::core)
   add_test(NAME sort_refusals COMMAND sort_refusals_test)
   set_tests_properties(sort_refusals PROPERTIES LABELS core TIMEOUT 120)
+  add_executable(query_alone_test tests/native/query_alone_test.cc)
+  target_include_directories(query_alone_test PRIVATE src tests/support)
+  target_link_libraries(query_alone_test PRIVATE Quixote::core)
+  add_test(NAME query_alone COMMAND query_alone_test)
+  set_tests_properties(query_alone PROPERTIES LABELS core TIMEOUT 120)
   add_executable(growing_groups_test tests/native/growing_groups_test.cc)
   target_include_directories(growing_groups_test PRIVATE src tests/support)
   target_link_libraries(growing_groups_test PRIVATE Quixote::core)
@@ -1481,6 +1491,11 @@ if(BUILD_TESTING)
   target_link_libraries(nested_copy_test PRIVATE Quixote::core)
   add_test(NAME nested_copy COMMAND nested_copy_test)
   set_tests_properties(nested_copy PROPERTIES LABELS core TIMEOUT 15)
+  add_executable(list_order_test tests/native/list_order_test.cc)
+  target_include_directories(list_order_test PRIVATE src tests/support)
+  target_link_libraries(list_order_test PRIVATE Quixote::core)
+  add_test(NAME list_order COMMAND list_order_test)
+  set_tests_properties(list_order PROPERTIES LABELS core TIMEOUT 60)
   add_executable(list_reduce_test tests/native/list_reduce_test.cc)
   target_include_directories(list_reduce_test PRIVATE src tests/support)
   target_link_libraries(list_reduce_test PRIVATE Quixote::core)

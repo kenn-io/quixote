@@ -631,10 +631,26 @@ implicit retry or opt-in wait policy in the first version.
 An admitted query reserves input, scratch and output within its own budget.
 If irreversible state growth (for example a hash table or `collect()` output)
 would exceed that budget, fail **the requesting query** with `ResourceLimit`.
-Do not wait for another query, silently raise its limit or select a victim.
+Do not wait for another query, raise a limit that somebody has set or select a victim.
 Transient waits for an in-flight read or the next consumer pull are allowed only
 when progress needs no additional unavailable working capacity. Reserve a context's
 minimum progress capacity before starting it; otherwise fail the request.
+
+If nobody has set the limit of a query, its budget is the usual quarter of R, and that can
+rise (`BudgetState::AskForMore`). The query asks where a stage would go to disk, and before
+an allocation would fail. It gets R/16 at a time, up to a half (`kMostSixteenths`), if no
+query waits for admission, if R/4 stays unreserved after that, and if the system says that
+beside all that this runtime has promised, the memory is there for this step and for three
+times R/4. So a second and a third query begin as if the first had not grown.
+
+The three quarters are for other processes, which do not know of each other: what one was
+promised shows only when it uses it. By default four queries together have 80 % of the
+machine, in one process or in four. So a query gets more only if it can be alone on the
+machine, and less than a half if other programs use much memory. Memory is never taken back,
+because a stage that has decided to stay in memory cannot always go to disk later. That is
+why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
+application can start another query and wait for it. Whatever is chosen when the pipeline is
+prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.

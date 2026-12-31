@@ -197,9 +197,7 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 
 bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
   if (!scratch.query) return true;
-  const auto& memory = *scratch.query->budget()->state();
-  const auto left = memory.limit - std::min<uint64_t>(memory.limit, memory.Used());
-  return numbers * sizeof(uint32_t) <= left / 64;
+  return numbers * sizeof(uint32_t) <= scratch.query->budget()->state()->Room() / 64;
 }
 
 bool MapSmallKeys(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,

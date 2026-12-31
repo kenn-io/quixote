@@ -27,6 +27,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "keeps_memory.h"
 #include "large_pages.h"
 #include "memory.h"
@@ -477,6 +478,28 @@ void KeptMemoryMakesRoomForResults() {
   CHECK(runtime->stats().held_bytes == 0);
 }
 
+// A query that wants more than its quarter asks how much memory the machine has left. If that is less than what queries here are
+// still promised, what is only kept for later ones goes back.
+void KeptMemoryMakesRoomForOtherProcesses() {
+  constexpr uint64_t limit = 256 * MiB, quarter = limit / 4;
+  static std::atomic<uint64_t> left;
+  const auto runtime = MakeKeepingRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = limit, .kept_memory_limit = 32 * MiB});
+  const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(Session(runtime, quarter)));
+  struct Machine {
+    Machine() { AvailableMemoryForTests() = []() noexcept { return std::optional(left.load()); }; }
+    ~Machine() { AvailableMemoryForTests() = nullptr; }
+  } const machine;
+  const auto kept = [&](uint64_t bytes) {
+    const auto budget = std::make_shared<QueryBudget>(ledger, quarter, std::nullopt, nullptr, limit / 2);
+    { const auto used = MutableBuffer::Allocate(budget, 20 * MiB); }
+    CHECK(runtime->stats().kept_bytes >= 20 * MiB);
+    left = bytes;
+    CHECK(!budget->state()->AskForMore(quarter, true));
+    return runtime->stats().kept_bytes;
+  };
+  CHECK(kept(quarter) >= 20 * MiB && kept(quarter - MiB) == 0);
+}
+
 // Kept pages never take the sum above the limit when blocks are freed either: whole pages are more
 // than the bytes asked for, and results that a caller holds may fill the limit or exceed it.
 void FreedMemoryStaysWithinTheLimit() {
@@ -749,6 +772,7 @@ int main() {
     RUN(KeptMemoryMakesRoomForAQuery());
     RUN(KeptPiecesMakeRoomForNewPages());
     RUN(KeptMemoryMakesRoomForResults());
+    RUN(KeptMemoryMakesRoomForOtherProcesses());
     RUN(FreedMemoryStaysWithinTheLimit());
     RUN(ConcurrentRequestsStayWithinTheLimit());
     RUN(ConcurrentQueriesGetTheirWholeBudgets());
