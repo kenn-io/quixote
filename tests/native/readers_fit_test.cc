@@ -106,6 +106,49 @@ void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
   CHECK(reader.rows == rows);
 }
 
+// A thread can stand still between two stages, when it has rows and the next stage has not taken anything for them. Here all
+// that may read do so at the same time. Then each of them goes on, and the next stage takes as much for its rows as they
+// have. That has to fit, however large the limit is.
+void RowsFitWhenAllGoOn(const std::filesystem::path& dir) {
+  constexpr size_t kReaders = 16;
+  constexpr uint64_t kRows = 8'192, kBatch = 2 * kRows * sizeof(int64_t);
+  const auto path = (dir / "small_groups.parquet").string();
+  Session writer(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20);
+  WriteParquet(writer.Sql("SELECT i, i * 7919 % 1000 AS k FROM range(" + std::to_string(kReaders * kRows) + ") t(i)"), path, {.row_group_rows = kRows});
+  for (uint64_t limit = 800 << 10; limit <= 6 << 20; limit += 100 << 10) {
+    Session session(MakeTestRuntime({1, 1, 2 * limit}), limit);
+    const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
+    std::unique_ptr<ScanState> scan;
+    std::set<size_t> standing;
+    bool done = false;
+    size_t finished = 0;
+    RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState& query, size_t index) {
+      if (!scan) scan = plan->Open(query.budget(), {.outputs = {0, 1}}, kReaders, {});
+      if (done) {
+        if (++finished == kReaders) scan.reset();
+        return InvokeResult::Finished;
+      }
+      if (!standing.contains(index) && !scan->HasToRest(query, index)) {
+        ScanWork work;
+        const auto result = scan->Next(query, index, kRows, work);
+        if (result.status == ScanStatus::Yield) return InvokeResult::Ready;
+        if (result.status == ScanStatus::Ready) {
+          CHECK(result.rows == kRows);
+          standing.insert(index);
+          query.Wake();  // Perhaps another one may begin now.
+        }
+      }
+      for (size_t i = 0; i < kReaders; ++i) if (!standing.contains(i) && !scan->HasToRest(query, i)) return InvokeResult::Waiting;
+      std::vector<Buffer> next;
+      for (size_t i = 0; i < standing.size(); ++i) next.push_back(MutableBuffer::Allocate(query.budget(), kBatch).Freeze());
+      done = true;
+      query.Wake();
+      return InvokeResult::Ready;
+    }, limit, {}, kReaders, {}, false, {}, kReaders)->Wait();
+    CHECK(!standing.empty() && (limit < 5 << 20 || standing.size() > 4));
+  }
+}
+
 // Memory that something else in the query gives back counts at the next batch, and not only at the next part.
 void RoomCountsAtTheNextBatch(const std::string& path) {
   bool freed = false, went_on = false;
@@ -343,6 +386,7 @@ int main() {
   }
   OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows);
   OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
+  RowsFitWhenAllGoOn(dir);
   RoomCountsAtTheNextBatch(path);
   OneThatIsTooManyGivesWay(path);
   // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
