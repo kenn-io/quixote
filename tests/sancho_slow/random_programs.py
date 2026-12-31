@@ -1065,6 +1065,13 @@ def an_answer(file, core):
     return None if zero else result
 
 
+def adds_floats(core):
+    """Whether something in a program adds up floats. The last digit of that depends on the order in which the threads come."""
+    if isinstance(core, list):
+        return any(map(adds_floats, core))
+    return isinstance(core, dict) and (core.get("op") in ("sum", "mean") and core["parts"][0]["type"] == "float" or any(map(adds_floats, core.values())))
+
+
 def write_answers(file, programs, answers):
     for program, result in zip(programs, answers, strict=True):
         if result is None:
@@ -1141,7 +1148,8 @@ def write_file(sqltest, path, seed, count, counts):
         found = []
         for program, core in zip(programs, listed, strict=True):
             try:
-                found.append(an_answer(file, core) if asked(core) else None)
+                # The other kinds only add floats of which every order gives the same.
+                found.append(an_answer(file, core) if asked(core) and not (definitions and adds_floats(core)) else None)
             except NeverMissing as error:
                 report({program: str(error)})
                 found.append(None)
