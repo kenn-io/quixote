@@ -516,21 +516,23 @@ struct SortMemory {
   // `rows` is how many the sort has an index for. It also needs room to sort that.
   bool Short(uint64_t rows = 0) const {
     const auto& state = *budget.state();
-    const auto used = state.Used();
-    if (used < state.limit / 3 && rows < state.limit / (8 * sizeof(SortRow))) return false;
-    const auto held = std::min(input->Held(), used), rest = state.limit - std::min(state.limit, held);
+    const uint64_t used = state.Used(), limit = state.limit;
+    if (used < limit / 3 && rows < limit / (8 * sizeof(SortRow))) return false;
+    const auto held = std::min(input->Held(), used), rest = limit - std::min(limit, held);
     return used - held >= rest / 3 || rows >= rest / (8 * sizeof(SortRow));
   }
+  // The same after the query has asked for more. Only this decides that rows go to disk.
+  bool StaysShort(uint64_t rows = 0) const { return budget.state()->StaysShort([&] { return Short(rows); }); }
   // What is free now, without the bytes that others have said they will need.
   uint64_t Free(uint64_t others = 0) const {
-    const auto& state = *budget.state();
-    const auto used = state.Used();
-    return state.limit - std::min(state.limit, used + std::min(others, state.limit));
+    const auto free = budget.state()->Room();
+    return free - std::min(free, others);
   }
   // All but what the stages below hold.
   uint64_t Rest() const {
     const auto& state = *budget.state();
-    return state.limit - std::min({state.limit, input->Held(), state.Used()});
+    const uint64_t used = state.Used(), limit = state.limit;
+    return limit - std::min({limit, input->Held(), used});
   }
   const QueryBudget& budget;
   const OutputState* input;
@@ -1122,9 +1124,7 @@ class SortState {
       return EmitMode::Serial;
     }
     const std::size_t chunks = (remaining + chunk - 1) / chunk;
-    const auto& st = *budget_->state();
-    const uint64_t used = st.Used();
-    const uint64_t headroom = st.limit > used ? st.limit - used : 0;
+    const uint64_t headroom = budget_->state()->Room();
     const bool has_strings = std::ranges::any_of(plan_->schema.fields, [](const Field& f) {
       return f.type.has_byte_offsets();
     });
@@ -1252,7 +1252,9 @@ class SortState {
   // the first row were one list. If there is no stage above and the rows make a table, that needs room for the others of them.
   // A sort that has a third of the memory or less never gives way.
   bool GivesWay() const {
-    if (!beyond_third_) return false;
+    return beyond_third_ && budget_->state()->StaysShort([&] { return LeavesTooLittle(); });
+  }
+  bool LeavesTooLittle() const {
     const SortMemory memory{*budget_, input_->channel.get()};
     const auto used = budget_->state()->Used(), kept = std::min(kept_free_, memory.Rest() / 8);
     const auto taken = used > used_before_output_ ? used - used_before_output_ : 0;
@@ -1976,7 +1978,8 @@ class SortState {
     if (cut_.rows <= limit || cut_.rows - limit <= limit) return false;
     const auto& state = *budget_->state();
     if (external_) {
-      if (limit > spill_heap_ || !GoesToDisk(batches_.back().num_rows() * (sizeof(SortRow) + (ranks_ ? sizeof(uint64_t) : 0)))) return false;
+      const auto more = batches_.back().num_rows() * (sizeof(SortRow) + (ranks_ ? sizeof(uint64_t) : 0));
+      if (limit > spill_heap_ || !budget_->state()->StaysShort([&] { return GoesToDisk(more); })) return false;
     } else {
       // The codes of the keys and the index take up to 96 bytes for a row while they grow and at the end. Without them the
       // sort needs no more than the batches until it has all rows.
@@ -2328,7 +2331,8 @@ class SortState {
 
   void MaybeFlush() {
     if (!external_ || !Collected()) return;
-    if (heap_ ? SortMemory{*budget_, input_->channel.get()}.Short(order_.rows.size()) : GoesToDisk()) BeginRun();
+    if (heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
+              : budget_->state()->StaysShort([&] { return GoesToDisk(); })) BeginRun();
   }
 
   uint64_t FrameBudget() const {
@@ -2792,9 +2796,7 @@ struct LocalTopKHeap {
     //    Compact only sparse charged batches (and coalesce many tiny dense
     //    charged batches only when their combined copy fits in headroom).
     auto headroom = [&]() -> uint64_t {
-      const auto& st = *budget->state();
-      const auto used = st.Used();
-      return st.limit > used ? st.limit - used : 0;
+      return budget->state()->Room();
     };
     const bool pressure = memory->Short();
 
@@ -3030,7 +3032,7 @@ class ParallelTopKState {
           std::lock_guard state_lock(state_mutex_);
           phase = phase_.load(std::memory_order_relaxed);
           if (phase == Phase::Accumulate) {
-            if (!folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1) && memory_.Short()) {
+            if (!folding_ && (spill_enabled_ || active_workers_.load(std::memory_order_relaxed) > 1) && memory_.StaysShort()) {
               folding_ = true;
               if (in_flight_ == 0) {
                 const auto next = spill_enabled_ ? Phase::Spill : Phase::Fold;
@@ -3103,7 +3105,7 @@ class ParallelTopKState {
           return InvokeResult::Ready;
         }
         bool wake_merge = false, paused = false;
-        const bool pressure = memory_.Short();
+        const bool pressure = memory_.StaysShort();
         {
           std::lock_guard state_lock(state_mutex_);
           guard.active = false;
@@ -3185,13 +3187,13 @@ class ParallelTopKState {
       if (StepMerge(locals_.size())) {
         merge_src_bids_.clear();
         std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
-        if (spill_enabled_ && memory_.Short()) {
+        if (spill_enabled_ && memory_.StaysShort()) {
           phase_.store(Phase::Spill, std::memory_order_release);
           return InvokeResult::Ready;
         }
         heap_size_ = merge_target_ < locals_.size() ? locals_[merge_target_].heap.size() : 0;
         phase_.store(Phase::Order, std::memory_order_release);
-      } else if (merge_pos_ == 0 && spill_enabled_ && memory_.Short()) {
+      } else if (merge_pos_ == 0 && spill_enabled_ && memory_.StaysShort()) {
         merge_src_bids_.clear();
         std::pmr::vector<uint32_t>(resource_.get()).swap(merge_src_bids_);
         phase_.store(Phase::Spill, std::memory_order_release);
@@ -4956,7 +4958,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     std::call_once(lazy->init, [&] {
       ProfileScope init(output->op);
       auto resource = std::make_shared<BudgetResource>(query.budget());
-      const auto limit_bytes = query.budget()->state()->limit;
+      const uint64_t limit_bytes = query.budget()->state()->limit;
       const bool spill_enabled = resource->ledger()->spill != nullptr;
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&

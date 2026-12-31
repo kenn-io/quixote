@@ -54,7 +54,7 @@ class FilteredCollect {
     if (masked_ && each > kRowsPerInvocation) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
-      const auto available = state.Used() < state.limit ? state.limit - state.Used() : 0;
+      const auto available = state.Room();
       WorkingBound chunks(available);
       chunks.Add(input_.table().num_rows() / kOutputRows);
       chunks.Add(contexts);
@@ -67,7 +67,7 @@ class FilteredCollect {
   }
 
   uint64_t WorkingBytes() const {
-    const auto limit = budget_->state()->limit;
+    const uint64_t limit = budget_->state()->limit;
     if (!masked_) return limit;
     const auto rows = input_.table().num_rows();
     WorkingBound batches(limit);

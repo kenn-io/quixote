@@ -842,6 +842,7 @@ void Bind(nb::module_& module) {
       auto session = std::shared_ptr<Session>(new Session(runtime_ref, limit), [](Session* session) {
         WithoutGil unlock; delete session;
       });
+      if (memory.is_none() && env_query_limit.is_none()) detail::RuntimeAccess::LetQueriesGrow(*session);
 #ifdef QUIXOTE_WITH_PARQUET
       EnableParquetSql(*session);
 #endif

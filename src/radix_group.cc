@@ -637,8 +637,7 @@ void RadixGroupState::DrainPartials(size_t worker, size_t max_bytes) {
 }
 
 uint64_t RadixGroupState::FreeBytes() const {
-  const auto& state = *budget_->state();
-  return state.limit - std::min<uint64_t>(state.limit, state.Used());
+  return budget_->state()->Room();
 }
 
 std::optional<uint64_t> RadixGroupState::DeferredBytes(const BoundPlan& plan, uint64_t rows) {

@@ -130,7 +130,7 @@ class RowStore {
   // with a small part of the limit. But it needs one or two megabytes in any case, and each thread holds some batches.
   // Rows on disk take many times as long to read. So as long as there is more, they stay in memory.
   bool Short(BudgetState& memory) const {
-    return memory.Available() < std::max(memory.limit / 8, (contexts_ + 4) * kReaderBytes);
+    return memory.StaysShort([&] { return memory.Available() < std::max(memory.limit / 8, (contexts_ + 4) * kReaderBytes); });
   }
 
   // The next rows of `source_`, in memory that this query is charged for. A stream, a function or a table of the

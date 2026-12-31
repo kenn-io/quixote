@@ -37,6 +37,7 @@ struct SessionState {
         catalog(std::make_shared<SessionCatalog>(std::move(shared_db), ledger)) {}
   uint64_t id;
   uint64_t limit;
+  bool default_limit = false;  // Nobody has set it. See BudgetState::most.
   bool closed = false;
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
@@ -311,7 +312,12 @@ struct RuntimeState : MemoryObserver {
     else --query.cpu_ready_;
   }
 
+  void WaitsNoMore(QueryState& query) noexcept {
+    if (std::exchange(query.waits_, false)) ledger->waiting.fetch_sub(1, std::memory_order_relaxed);
+  }
+
   void StopLocked(QueryState& query) noexcept {
+    WaitsNoMore(query);
     if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
     query.phase_ = QueryState::Phase::Stopping;
     query.terminal_.store(true, std::memory_order_release);
@@ -361,11 +367,14 @@ struct RuntimeState : MemoryObserver {
               std::to_string(options.memory_limit) + "; release results and retry");
         }
         const auto free = reserved >= held_free ? 0 : held_free - reserved;
-        if (query->reservation_ > free) continue;
+        if (query->reservation_ > free) {
+          if (!std::exchange(query->waits_, true)) ledger->waiting.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
-        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get());
+        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_);
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
@@ -383,6 +392,7 @@ struct RuntimeState : MemoryObserver {
         if (query->serial_start_ && query->context_count_ > 1)
           query->wake_state_.fetch_or(1);
         query->phase_ = QueryState::Phase::Active;
+        WaitsNoMore(*query);
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
         RefreshCpu(*query);
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_admit, query.get());
@@ -1487,7 +1497,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts, const std::atomic<bool>* complete) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1498,6 +1508,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
+  query->SetMostMemory(most);
   query->SetComplete(complete);
   {
     if (runtime->IsForkedChild()) {
@@ -1632,6 +1643,7 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->memory_limit = options.memory_limit;
   state->ledger->pages = detail::PageHeap::Make({
       .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
                       options.memory_limit),
@@ -1849,6 +1861,12 @@ bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return sess
 void RuntimeAccess::CheckOpen(const Session& session) {
   if (session.runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   if (session.state_->closed) throw EngineError(ErrorCode::Invalid, "session is closed");
+}
+void RuntimeAccess::LetQueriesGrow(const Session& session) noexcept { session.state_->default_limit = true; }
+uint64_t RuntimeAccess::MostMemory(const SessionBinding& binding, std::optional<uint64_t> override) {
+  // Half: with more, a second and a third query would find less than the quarter that each begins with, and the system would
+  // have less memory to keep files in.
+  return !override && binding.session->default_limit ? binding.runtime->memory_limit() / 2 : 0;
 }
 std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
   return session.state_->catalog;

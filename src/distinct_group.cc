@@ -754,7 +754,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   {
     const auto& bstate = *budget_->state();
     std::lock_guard bguard(bstate.ledger->mutex);
-    headroom = bstate.limit > bstate.Used() ? bstate.limit - bstate.Used() : 0;
+    headroom = bstate.Room();
   }
   const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
   // The more partitions, the more likely the table of each fits into a cache. Texts gain nothing by that, and groups
@@ -826,8 +826,7 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
   }
   // With little memory left, rows wait no longer than they have to.
   const auto scarce = [&] {
-    const auto& state = *budget_->state();
-    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.Used())) / 64;
+    return total_q >= budget_->state()->Room() / 64;
   };
   if (allow_drain && (p_rows >= part.pass_rows.load(std::memory_order_relaxed) || total_q >= op.max_queued_bytes ||
                       (p_rows >= kFewestPassRows && scarce()))) {

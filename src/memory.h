@@ -78,6 +78,10 @@ struct MemoryLedger {
   // Changes under the mutex.
   alignas(64) std::atomic<uint64_t> held{0};
   std::weak_ptr<MemoryObserver> observer;
+  // What all queries and results together may have, or zero if nobody has said. Set before the first query.
+  uint64_t memory_limit = 0;
+  // Queries that wait until there is memory for them.
+  std::atomic<uint32_t> waiting{0};
 
  private:
   mutable std::mutex budgets_mutex_;
@@ -125,11 +129,34 @@ struct BudgetState {
   uint64_t Available() noexcept;
   // The working memory of the query. While a claim fails, it can read too high for an instant, but never too low.
   uint64_t Used() const noexcept;
+  // What the limit leaves beside that.
+  uint64_t Room() const noexcept {
+    const auto used = Used();
+    const uint64_t all = limit.load(std::memory_order_acquire);  // After `used`, since it only rises.
+    return all - std::min(all, used);
+  }
   // Returns the same without these bytes.
   uint64_t ReleaseWorking(uint64_t bytes) noexcept;
-  BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
+  BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation, uint64_t most = 0);
   std::shared_ptr<MemoryLedger> ledger;
-  const uint64_t limit;
+  // It can rise while the query runs, but never falls, so whoever has found that something fits can rely on that.
+  std::atomic<uint64_t> limit;
+  // How far. A query of which nobody has set the limit begins with a quarter of the runtime's memory, and can get more once it
+  // would have to go to disk or to fail. See AskForMore.
+  const uint64_t most;
+  // Raises the limit by a step if nobody else needs the memory, and says whether it is higher than `seen` now. The steps are
+  // small, because other processes can ask the system at the same moment: what they take shows only when they use it.
+  // A quarter of the runtime's memory always stays for the next query. After a refusal it looks again only now and then, unless
+  // the query would fail. Not under the mutex of the ledger.
+  bool AskForMore(uint64_t seen, bool or_fail = false) noexcept;
+  // Whether `is_short()` still holds when the query has got all that it can. For the decision to go to disk.
+  template <class Short> bool StaysShort(Short&& is_short) {
+    for (;;) {
+      const uint64_t seen = limit.load(std::memory_order_acquire);
+      if (!is_short()) return false;
+      if (!AskForMore(seen)) return true;
+    }
+  }
   // Every allocation and every free of all threads changes this number. With many threads its cache line is what they
   // wait for, so they share nothing else: what the query uses follows from it, and the ledger hears only of large
   // changes. Grant changes and allocations compete for the same remaining bytes. A claim subtracts first and puts the
@@ -175,6 +202,9 @@ struct BudgetState {
   // How much more than it uses a query announces at once. Small queries take small steps.
   static uint64_t Step(uint64_t used) noexcept { return std::clamp<uint64_t>(used / 8, 64 << 10, 16 << 20); }
   static constexpr uint64_t kSpareSteps = 2;
+  bool TakeStep(uint64_t seen) noexcept;
+  virtual void Grew() noexcept {}  // For the profile. Under the mutex of the ledger.
+  std::atomic<uint32_t> refused_{0};  // How often AskForMore got nothing since the last look.
   bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
   void Announce() noexcept;
@@ -199,7 +229,7 @@ struct BudgetState {
 class QueryBudget {
  public:
   QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-              std::optional<uint64_t> reservation = {}, QueryProfiler* profiler = nullptr);
+              std::optional<uint64_t> reservation = {}, QueryProfiler* profiler = nullptr, uint64_t most = 0);
   ~QueryBudget();
   QueryBudget(const QueryBudget&) = delete;
   QueryBudget& operator=(const QueryBudget&) = delete;

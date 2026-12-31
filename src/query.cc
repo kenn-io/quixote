@@ -406,6 +406,14 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
   return {usual, std::max(usual, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)))};
 }
 
+// How much memory a query may ask for once its limit is not enough. Only one that comes to its end by itself: others can wait for
+// the memory that it takes, and it must not wait for them. So neither a stream, whose caller may never take the last rows, nor one
+// that runs code of the application, which can start another query.
+uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
+  const auto most = RuntimeAccess::MostMemory(data.binding, options.memory_limit);
+  return most && !CallsApplication(data) ? most : 0;
+}
+
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
                                            bool collect, std::function<void()> on_stop = {}) {
   const auto& data = *source;
@@ -430,7 +438,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0);
   execution->cancel->query = execution->query;
   return execution;
 }

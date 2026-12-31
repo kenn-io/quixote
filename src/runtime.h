@@ -90,6 +90,7 @@ class QueryState {
   bool IsLastTask() const noexcept;
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
+  void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
@@ -143,7 +144,7 @@ class QueryState {
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
   uint64_t session_id_;
-  uint64_t limit_, reservation_;
+  uint64_t limit_, reservation_, most_ = 0;  // See BudgetState::most.
   MetadataCharge metadata_;
   Invocation prepared_;
   std::function<void()> cancel_hook_;
@@ -185,6 +186,7 @@ class QueryState {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
+  bool waits_ = false;  // In MemoryLedger::waiting.
 };
 
 struct SessionBinding {
@@ -215,6 +217,10 @@ struct RuntimeAccess {
   // How many queries the runtime has now, those that wait for memory included.
   static std::size_t Queries(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
+  // The limit of this session is the usual one, and nobody has asked for it.
+  static void LetQueriesGrow(const Session& session) noexcept;
+  // How much a query may ask for beyond that, or zero if somebody has set its limit.
+  static uint64_t MostMemory(const SessionBinding&, std::optional<uint64_t> override);
   static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1);
@@ -222,7 +228,7 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for
