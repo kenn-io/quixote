@@ -1,0 +1,66 @@
+# A lookup by a key that two rows have is an error, whatever the program does with the row that it finds.
+statement ok
+CREATE TABLE customers AS SELECT * FROM (VALUES (1::BIGINT, 'north', 5::BIGINT), (2, 'south', 6), (2, 'north', 7), (3, 'south', 8), (4, 'east', 9), (4, 'west', 9)) AS t(id, region, score)
+
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT, 10::BIGINT), (2, 2, 99), (3, 3, 10), (4, 5, 10), (5, NULL, 20)) AS t(id, cust, item)
+
+statement ok
+CREATE TABLE items AS SELECT * FROM (VALUES (10::BIGINT, 'cup'), (20, 'pot')) AS t(id, name)
+
+# Only one of the two is in the north.
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+input customers
+  key id : int
+  region : text
+table r: each row of orders where customers[cust].region == "north"
+----
+line 7, column 35: 'customers' has several rows with this key
+
+# The order for this customer has an item that is not there.
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+  item : int
+input customers
+  key id : int
+  score : int
+input items
+  key id : int
+  name : text
+table r: each row of orders where customers[cust].score > 0 and items[item].name != "pot"
+----
+line 11, column 35: 'customers' has several rows with this key
+
+# Nobody reads what is looked up, but the condition asks whether it is there.
+program error Invalid
+input orders
+  key id : int
+  cust : int?
+input customers
+  key id : int
+  region : text
+table r: one group of orders where customers[cust].region is present
+  n = count()
+----
+line 7, column 36: 'customers' has several rows with this key
+
+# Nobody asks for customer 4, who is there twice, too.
+program
+input orders
+  key id : int
+  cust : int?
+input customers
+  key id : int
+  region : text
+table r: each row of orders where cust != 2
+  region = customers[cust].region
+----
+id int64  region utf8?
+1         north
+3         south
+4         NULL

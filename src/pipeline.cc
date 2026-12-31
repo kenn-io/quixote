@@ -6338,7 +6338,7 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
     column = e->column;
     if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column, widened}};
     const auto& nested = probe->input->join;
-    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter || nested->one_partner)
       return {};
     if (!nested->output_columns.empty()) column = nested->output_columns[column];
     if (column >= nested->left.plan->schema.fields.size()) return {};
