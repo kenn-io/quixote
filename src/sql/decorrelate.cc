@@ -1895,6 +1895,12 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
                       RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target));
       }
       return LitNull(target);
+    case detail::Op::ListReduce: {
+      auto typed = node;
+      typed.left = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
+                                                        Type::List(target), false));
+      return detail::ExprAccess::Make(std::move(typed));
+    }
     case detail::Op::ListElement:
       return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
                          Type::List(target), false).ListElement(node.value);

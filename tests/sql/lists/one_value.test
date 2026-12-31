@@ -215,6 +215,12 @@ SELECT coalesce(list_max([]), DATE '2026-01-01') AS a, coalesce(list_first([NULL
 a date32    b utf8  c decimal128(2, 1)
 2026-01-01  x       2.5
 
+# Such a list can still fail.
+statement error Invalid
+SELECT coalesce(list_max([NULL, NULL][1 // (id - 1):]), 'a') FROM posts
+----
+division by zero
+
 query
 SELECT max(x) AS a, list_max(list(x)) AS b FROM (SELECT list_max(l) AS x FROM posts) v
 ----

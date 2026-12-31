@@ -15,6 +15,8 @@
 
 namespace quixote::detail {
 namespace {
+// How many elements are done between two looks at whether the query is cancelled. One list can have billions of them.
+constexpr uint64_t kBlock = 1 << 16;
 // The elements of a list: `size` from `first` on, in the vector that all lists of a batch share.
 struct Run {
   uint64_t first = 0, size = 0;
@@ -116,8 +118,10 @@ class FlatLists {
       }
     } else ForLists([&](uint64_t row) {
       const auto run = runs[row];
-      stop.Add(run.size * sizeof(int64_t));
-      for (uint64_t i = 0; i < run.size; ++i) all.Set(run.first + i, ChildAt(type_, lists_.nested_rows[row], i));
+      for (uint64_t i = 0; i < run.size; ++i) {
+        if (i % kBlock == 0) stop.Add(std::min(kBlock, run.size - i) * sizeof(int64_t));
+        all.Set(run.first + i, ChildAt(type_, lists_.nested_rows[row], i));
+      }
     });
     elements = all.vector();
   }
@@ -184,7 +188,6 @@ class ListReduction {
   // Calls fn(i, valid) for the elements of a list, from the first to the last.
   template <class Fn>
   void ForElements(Run run, const Fn& fn) {
-    constexpr uint64_t kBlock = 1 << 16;  // One list can have billions of elements.
     const auto each = [&](const auto& valid) {
       for (auto i = run.first; run.size;) {
         const auto end = i + std::min(kBlock, run.size);
@@ -196,9 +199,10 @@ class ListReduction {
     if (!elements_.validity) return each([](uint64_t) { return std::true_type{}; });
     each([bits = elements_.validity, offset = elements_.offset](uint64_t i) { return bits::GetBit(bits, offset + i); });
   }
-  uint64_t CountValid(Run run) const {
+  uint64_t CountValid(Run run) {
     const auto* const bits = elements_.validity;
     if (!bits) return run.size;
+    stop_.Add(run.size / 8);  // A billion of them take some milliseconds.
     uint64_t valid = 0, i = elements_.offset + run.first;
     const auto end = i + run.size;
     for (; i < end && i % 8; ++i) valid += bits::GetBit(bits, i);
@@ -211,8 +215,11 @@ class ListReduction {
     return valid;
   }
   static constexpr uint64_t kNone = UINT64_MAX;
-  uint64_t FirstValid(Run run) const {
-    for (uint64_t i = run.first; i < run.first + run.size; ++i) if (IsValid(elements_, i)) return i;
+  uint64_t FirstValid(Run run) {
+    for (uint64_t i = 0; i < run.size; ++i) {
+      if (i % kBlock == 0) stop_.Add(std::min(kBlock, run.size - i));
+      if (IsValid(elements_, run.first + i)) return run.first + i;
+    }
     return kNone;
   }
 
