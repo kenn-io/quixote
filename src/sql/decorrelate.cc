@@ -1585,9 +1585,11 @@ class TickComparison {
     if (type_.is_date()) return Lit(std::chrono::sys_days{std::chrono::days{static_cast<int>(tick)}});
     return LitTicks(static_cast<int64_t>(tick), type_);
   }
-  // NULL for a NULL, as every comparison. Not `value < least`: a step of date_trunc() can begin before the first tick.
-  Expr Never() const { return detail::ExprAccess::Between(value_, Tick(most_), Tick(least_)); }
-  Expr Always() const { return Never().Not(); }
+  // Whether the value can be before the first tick or after the last one: a step of date_trunc(), or a day that no DATE has.
+  bool LeavesType() const { return type_.is_date() || detail::ExprAccess::Get(value_).op == detail::Op::DateTrunc; }
+  // NULL for a NULL, as every comparison.
+  Expr Never() const { return LeavesType() ? detail::ExprAccess::Between(value_, Tick(most_), Tick(least_)) : value_.Less(Tick(least_)); }
+  Expr Always() const { return LeavesType() ? Never().Not() : value_.GreaterEqual(Tick(least_)); }
 
   Expr value_;
   Type type_;
