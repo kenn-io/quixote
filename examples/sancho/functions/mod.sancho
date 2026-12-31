@@ -1,0 +1,9 @@
+input trades
+  series sym : text
+  time   ts : instant
+  size : int
+
+table result: each row of trades where sym == "MSFT"
+  keep size
+  rem = mod(size, 60)
+  neg = mod(-7, 3)

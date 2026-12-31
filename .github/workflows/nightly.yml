@@ -86,6 +86,18 @@ jobs:
           repeat --stress 20 || failed=1
           repeat --little-memory 10 || failed=1
           exit $failed
+      - name: Read damaged Gzip pages with a new seed
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          # AddressSanitizer sees a single byte beside a page. A pull request tries 60,000 pages that are always the same.
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude -Isrc -Itests/support \
+            tests/native/gzip_random_test.cc src/parquet/gzip_codec.cc src/error.cc -o build/gzip_random_test
+          failed=0 pids=()
+          for part in 0 1 2 3; do
+            timeout --kill-after=5 1200 build/gzip_random_test $((GITHUB_RUN_ID * 4 + part)) 400000 & pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit $failed
       - name: Try the order of joins on disk with every limit
         if: always() && steps.build.outcome == 'success'
         run: build/parquet/join_order_test all

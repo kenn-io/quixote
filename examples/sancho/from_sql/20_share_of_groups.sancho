@@ -1,0 +1,11 @@
+input orders
+  id : int
+  status : text
+  amount : float
+
+table by_status: each group of orders by status
+  total = sum(amount)
+
+table result: each row of by_status
+  keep total
+  share = round(total / sum(total within all), 3)

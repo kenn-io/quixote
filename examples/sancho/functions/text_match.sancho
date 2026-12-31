@@ -1,0 +1,8 @@
+input stocks
+  key sym : text
+  name : text
+
+table result: each row of stocks
+  starts = starts_with(name, "C")
+  ends   = ends_with(name, "soft")
+  has_o  = contains(name, "o")
