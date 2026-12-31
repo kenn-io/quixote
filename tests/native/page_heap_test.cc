@@ -295,6 +295,47 @@ void IdleMemoryGoesBack() {
   Take(*heap, kBlock, true);
 }
 
+// A large query leaves 64 blocks, and small ones after it need one or two at a time. What they never need goes back while they run.
+void WhatNobodyNeedsGoesBack() {
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  const auto use = [&](std::size_t blocks) {
+    std::vector<std::byte*> taken;
+    for (std::size_t i = 0; i < blocks; ++i) taken.push_back(static_cast<std::byte*>(heap->Allocate(kBlock).data));
+    for (auto* block : taken) heap->Free(block, kBlock);
+  };
+  constexpr unsigned ticks = PageHeap::kSpareTicks;
+  use(64);
+  for (unsigned i = 0; i < ticks; ++i) {
+    CHECK(!heap->Tick() && heap->kept() == 64 * kStride);
+    use(1);
+  }
+  // Two were needed at some time during the last ticks, and later only one.
+  use(2);
+  CHECK(!heap->Tick() && heap->kept() == 2 * kStride);
+  for (unsigned i = 0; i < 3 * ticks; ++i) {
+    use(1);
+    CHECK(!heap->Tick() && heap->kept() == (i < ticks - 1 ? 2 : 1) * kStride);
+  }
+  // If nothing runs after a large query, everything goes back sooner.
+  use(32);
+  for (int i = 0; i < 4; ++i) CHECK(!heap->Tick() && heap->kept() == 32 * kStride);
+  CHECK(heap->Tick() && heap->kept() == 0);
+}
+
+// What a thread needs stays in its own part, also if another part has far more that nobody needs.
+void EachPartKeepsWhatItsThreadNeeds() {
+  auto heap = PageHeap::Make(Manual(64 * MiB, 1 << 30, 128));
+  heap->Free(Take(*heap, Span(100), true), Span(100));
+  std::jthread([&] {
+    heap->Free(Take(*heap, Span(3), true), Span(3));
+    for (unsigned i = 0; i <= PageHeap::kSpareTicks; ++i) {
+      heap->Free(Take(*heap, Span(2), false), Span(2));
+      CHECK(!heap->Tick());
+    }
+  }).join();
+  CHECK(heap->kept() == 2 * kStride);
+}
+
 // The heap's own thread does the same without a call.
 void IdleThreadGivesMemoryBack() {
   auto options = Manual(64 * MiB);
@@ -766,6 +807,8 @@ int main() {
     RUN(TouchedMemoryIsSeen());
 #endif
     RUN(IdleMemoryGoesBack());
+    RUN(WhatNobodyNeedsGoesBack());
+    RUN(EachPartKeepsWhatItsThreadNeeds());
     RUN(IdleThreadGivesMemoryBack());
     RUN(SanitizerSeesFreedAndForeignBytes());
     RUN(ConcurrentBlocksDoNotOverlap());

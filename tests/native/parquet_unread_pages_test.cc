@@ -342,7 +342,7 @@ void BytesThatAreRead() {
   CHECK(first == (Lines{"0", "32767"}) && second == first && with.pages_skipped == kRows / 256 - 2);
   CHECK(8 * (with.bytes - keys_bytes) < without.bytes - keys_bytes);
   // Nothing of v is read if no row is left.
-  const auto [none, only] = ask("k = 1 AND k + 1 = 7", false);
+  const auto [none, only] = ask("k = 1 AND k % 5 = 3", false);
   CHECK(none.empty() && only.bytes == keys_bytes);
   std::filesystem::remove_all(folder);
 }
