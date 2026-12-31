@@ -45,6 +45,10 @@ file `tables_*.test`. A program is made of things without names first. Then all 
 file has the rules of the reference by itself: what a name means to whoever reads the text, and when nobody can know that. **Whoever adds something that has a name
 adds it there,** puts a mistake into the checker that mixes it up with something else, and sees that it is found.
 
+`std` and `corr` are rounded in the random programs, because the engine rounds on its way and the interpreter does not. What has to be exact is asked by itself:
+where a number does not change, `std` is 0 and `corr` is missing, whatever stood in the window before. `steady_*.test` have numbers that stay the
+same for up to a hundred rows, in groups, windows, and around a time (`random_statistics.py`).
+
 ## No program looks ahead
 
 The checker refuses a program unless it can prove that no row uses later data ([the rule and its proof](../../docs/design/sancho.md#what-a-row-may-know)).
@@ -142,6 +146,8 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
 | `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `quantile` | `q`, `parts` | also a `median`, with 0.5. Between two values in proportion. This one and the next two take floats |
+| `std`, `corr` | `parts` | the deviation of a sample, and the correlation of two parts. Both are missing for one row, and `corr` also if a part never changes |
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |
 | `arg_min`, `arg_max` | `parts` | the first part, of the member where the second is least or greatest, the first such member in the order of the source. Members without the second play no part |
 | `prior`, `next` | `distance`, `parts` | the part, for the row that stands so many places before or behind this one in its series |

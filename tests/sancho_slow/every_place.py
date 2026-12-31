@@ -75,12 +75,15 @@ PLACES = [
     Place("exists({Q} as p{n} through {t} where p{n}.sym == {h})", "text", "bool"), Place("exists({Q} as p{n} known by {h} where p{n}.flag)", "instant", "bool"),
     Place("max(m{n}.{c} where {h})", "bool", above=MANY + "{Q} of {s} through {t}"), Place("max(greatest(m{n}.{c}, {h}))", above=MANY + "{Q} as p{n} through {t}"),
     Place("arg_min(m{n}.{c}, {h})", "int", above=MANY + "{Q} of {s} through {t}"), Place("max(m{n}.{c} within ({h}))", "text", above=MANY + "{Q} of {s} through {t}"),
+    Place("(median(m{n}.size where {h}) > 1)", "bool", "bool", MANY + "{Q} of {s} through {t}"), Place("(corr(m{n}.size, {h}) is missing)", "int", "bool", MANY + "{Q} as p{n} through {t}"),
     # The members of a group, or rows of this table.
     Place("max({h})"), Place("first({h})"), Place("count({h})", "int", "int"), Place("max({c} where {h})", "bool"), Place("arg_max({c}, {h})", "int"), Place("arg_max({h}, size)"),
+    Place("(median({h}) > 1)", "int", "bool"), Place("(quantile(size, {h}) > 1)", "int", "bool"), Place("(std({h}) == 0)", "int", "bool"), Place("(corr({h}, size) is missing)", "int", "bool"),
     Place("max(last 2 rows of {h})"), Place("last(last up to 3 rows of {h})"), Place("max(history of {h})"), Place("min(last 2 s of {h})"), Place("max(next 2 rows of {h})"), Place("max(next 2 s of {h})"),
     Place("max(last 2 rows of {c} where {h})", "bool"), Place("arg_max(history of {c}, {h})", "int"), Place("max({c} within ({h}))", "text"), Place("max({c} within (sym, {h}))", "instant"),
     Place("max({h} within ({s}, {t}))"), Place("max({c} within ({s}, {t}) where {h})", "bool"), Place("prior({h})"), Place("prior({h}, 2)"), Place("next({h})"),
     Place("prior({c}, {h})", "int"), Place("max(last {h} rows of {c})", "int"),
+    Place("(quantile(last 2 rows of {h}, 0.25) > 1)", "int", "bool"), Place("(corr(history of size, {h}) is missing)", "int", "bool"),
     # Operations.
     Place("({own} if {h} else {own})", "bool"), Place("({h} if {flag} else {own})"), Place("({h} otherwise {own})"), Place("({h} is present)", "int", "bool"), Place("({h} == {s})", "text", "bool"),
     Place("({h} in (1, 3))", "int", "bool"), Place("({flag} and {h})", "bool", "bool"), Place("({flag} or {h})", "bool", "bool"), Place("greatest({h}, {own})"), Place("length({h})", "text", "int"),

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+from .random_statistics import statistic
+
 LITERALS = {"int": ["1", "-3", "0"], "float": ["1.5e0", "0.0e0"], "decimal": ["0.25", "-2.5"], "text": ['"A"', '""'], "bool": ["true", "false"], "duration": ["1 s", "2 min", "1 ns"]}
 KINDS = ["int", "float", "decimal", "text", "bool", "instant", "duration"]
 COMMON = ["int", "float", "text", "bool", "instant"]
@@ -35,6 +37,7 @@ class Anywhere:
         # The last digit of a sum of floats depends on the order in which they are added. So only columns of floats with an exact sum are added up, and inside
         # of any other sum there are no floats.
         self.exact = {id(table.columns): [name for name in table.exact if bare(table.columns[name]) == "float"] for table in tables}
+        self.numbers = {id(table.columns): (table.small, table.exact) for table in tables}
         self.adding = False
 
     def pick(self, among):
@@ -116,9 +119,15 @@ class Anywhere:
             others = name
         columns = self.every[others] if others else self.source.columns
         with self.among({others or "": columns}):
+            after = ")"
             exact = self.exact[id(columns)] if kind == "float" else []
             name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["count", "sum", "sum", "sum"] if kind in ("int", "decimal", "duration") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
-            if exact and name in ("sum", "mean"):
+            if kind in ("bool", "float") and self.one_in(4):
+                before, self.adding = self.adding, False
+                small, some = ([f"{others}.{column}" if others else column for column in numbers] for numbers in self.numbers[id(columns)])
+                name, argument, after, _ = statistic(self.random, kind, small, some, self.value(self.pick(["int", "float", "decimal"])), self.value("bool"))
+                name, arguments, self.adding = name.removesuffix("("), [argument], before
+            elif exact and name in ("sum", "mean"):
                 arguments = [f"{others}.{self.pick(exact)}" if others else self.pick(exact)]
             else:
                 before, self.adding = self.adding, self.adding or name == "sum"
@@ -127,7 +136,7 @@ class Anywhere:
             window = self.pick(WINDOWS) if self.keys is None and not others or self.one_in(8) else ""
             within = f" within {in_brackets([self.value(self.pick(['text', 'text', 'int', 'instant'])) for _ in range(self.pick([1, 1, 2]))]) if not self.one_in(6) else 'all'}" if self.one_in(5 if not others else 12) else ""
             where = f" where {self.value('bool')}" if self.one_in(4) else ""
-        return f"{name}({window}{', '.join(arguments)}{within}{where})"
+        return f"{name}({window}{', '.join(arguments)}{within}{where}{after}"
 
     def columns_of(self, many: str, kind: str | None = None):
         """Of what `many` has written, all columns or those of a type."""

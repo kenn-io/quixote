@@ -1000,7 +1000,7 @@ class PairsInFrame : public FrameFunction {
     };
     ForEachRow(input, [&](RowRange rows) { fold_.Restart(rows.begin); }, [&](size_t i) {
       const auto moments = fold_.At(input, i, load);
-      const auto value = moments.count ? Statistic(context_.function.op, moments) : std::nullopt;
+      const auto value = moments.count ? Statistic(*context_.function.aggregate, moments) : std::nullopt;
       if (value) output.Set(i, *value);
       else output.SetNull(i);
     });

@@ -733,6 +733,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
+  MoveFiltersIntoUnions(root, producers);
   UseSemiJoins(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);

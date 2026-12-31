@@ -60,7 +60,7 @@ void Walk(const Value& value, const F& visit) {
 }
 
 // Whether an aggregate along rows of the table itself is the same for any order of them.
-bool AnyOrder(const Value& value) { return value.window.kind == Window::Kind::Within && value.op <= Op::Max; }
+bool AnyOrder(const Value& value) { return value.window.kind == Window::Kind::Within && value.op < Op::First; }
 
 // The columns that put the rows of a table in order. Rows that are the same in them, or all if there are none, come in the
 // order of the source.
@@ -666,6 +666,9 @@ class Planner {
       case Op::Mean: return of.Avg();
       case Op::Min: return of.Min();
       case Op::Max: return of.Max();
+      case Op::Quantile: return of.QuantileCont(NearestFloat(value.text));
+      case Op::Std: return of.StddevSamp();
+      case Op::Corr: return detail::ExprAccess::CorrIfVaried(of, Argument(work, value, 1));
       case Op::First: return of.FirstValue(true);
       case Op::Last: return of.LastValue(true);
       default: return detail::ExprAccess::ArgExtreme(of, Argument(work, value, 1), value.op == Op::ArgMax, {}, {});
@@ -775,7 +778,8 @@ class Planner {
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
-      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax:
+      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax:
       case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
         return {};
@@ -1297,7 +1301,8 @@ class Planner {
         for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
-      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax: {
+      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::First: case Op::Last: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
         if (OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) out = out.Cast(quixote::Type::Int64);
         if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
