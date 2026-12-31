@@ -83,6 +83,8 @@ struct JoinPartLimits {
   std::atomic<uint64_t> bytes_per_row{64};
   // For tests: the task with this number, counted from one, runs out of memory at its end. Zero if none does.
   std::atomic<uint32_t> failing_task{0};
+  std::atomic<uint64_t> dict_caches_allocated{0};
+  std::atomic<uint64_t> dict_caches_dropped{0};
 };
 JoinPartLimits& PartLimits();
 // The first keys of `right` have the names in `right_key_names` in the result, if there are any.

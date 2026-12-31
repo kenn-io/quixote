@@ -135,7 +135,14 @@ def test_dict_probe_sliced_and_varying_chunk_dictionaries():
 
 
 def test_dict_probe_empty_build_and_large_dict_cache_bitset():
-    # Exercises bitset + heads path (>= 65536 dictionary entries) AND empty build table path.
+    # Small fixture for empty build table parity across join types.
+    small_dict = pa.array([f"e_{i}" for i in range(64)], type=pa.string())
+    small_arr = pa.DictionaryArray.from_arrays(pa.array([i % 64 for i in range(1000)], type=pa.int32()), small_dict)
+    small_left_d = pa.table({"k": _make_shared_chunks(small_arr, 250), "v": pa.array(range(1000), type=pa.int64())})
+    small_left_f = pa.table({"k": small_arr.cast(pa.string()), "v": pa.array(range(1000), type=pa.int64())})
+    right_empty = pa.table({"k": pa.array([], type=pa.string()), "w": pa.array([], type=pa.int64())})
+
+    # Exercises bitset + heads path (>= 65536 dictionary entries).
     rng = random.Random(42)
     num_entries = 70_000
     dict_vals = pa.array([f"entry_{i:06d}" for i in range(num_entries)], type=pa.string())
@@ -148,16 +155,17 @@ def test_dict_probe_empty_build_and_large_dict_cache_bitset():
         "k": pa.array([f"entry_{i:06d}" for i in range(0, num_entries, 500)], type=pa.string()),
         "w": pa.array(range(num_entries // 500), type=pa.int64()),
     })
-    right_empty = pa.table({"k": pa.array([], type=pa.string()), "w": pa.array([], type=pa.int64())})
 
     rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=512 << 20)
     sess = qx.Session(rt, query_memory_limit=256 << 20)
+    sess.register("sd", sess.from_arrow(small_left_d))
+    sess.register("sf", sess.from_arrow(small_left_f))
     sess.register("ld", sess.from_arrow(left_dict))
     sess.register("lf", sess.from_arrow(left_flat))
     sess.register("r_some", sess.from_arrow(right_some))
     sess.register("r_empty", sess.from_arrow(right_empty))
 
-    for rname in ("r_some", "r_empty"):
+    for ld_name, lf_name, rname in (("sd", "sf", "r_empty"), ("ld", "lf", "r_some")):
         for sql in [
             f"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {{L}} l JOIN {rname} r ON l.k = r.k",
             f"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {{L}} l LEFT JOIN {rname} r ON l.k = r.k",
@@ -165,11 +173,12 @@ def test_dict_probe_empty_build_and_large_dict_cache_bitset():
             f"SELECT COUNT(*), SUM(l.v) FROM {{L}} l WHERE NOT EXISTS (SELECT 1 FROM {rname} r WHERE r.k = l.k)",
             f"SELECT l.k, r.w FROM {{L}} l JOIN {rname} r ON l.k = r.k ORDER BY r.w, l.v LIMIT 10",
         ]:
-            assert _run_sorted(sess, sql.format(L="ld")) == _run_sorted(sess, sql.format(L="lf"))
+            assert _run_sorted(sess, sql.format(L=ld_name)) == _run_sorted(sess, sql.format(L=lf_name))
 
 
 def test_dict_probe_spill_to_disk(tmp_path):
-    # Force GraceJoin spill with a tiny query memory limit so MaterializeDictBatch is exercised.
+    # Force GraceJoin spill with the dictionary column explicitly on the probe (left) side via Query.join,
+    # so probe dictionary strings are materialized and written to disk under a tight 2 MiB limit.
     rng = random.Random(123)
     num_keys = 16_000
     keys = [f"spill_key_{i:05d}_" + ("x" * 200) for i in range(num_keys)]
@@ -186,22 +195,17 @@ def test_dict_probe_spill_to_disk(tmp_path):
 
     rt_ref = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
     sess_ref = qx.Session(rt_ref, query_memory_limit=128 << 20)
-    sess_ref.register("lf", sess_ref.from_arrow(left_flat))
-    sess_ref.register("r", sess_ref.from_arrow(right))
+    exp_tbl = sess_ref.from_arrow(left_flat).join(sess_ref.from_arrow(right), on="k", how="left").collect().to_arrow()
+    exp = (len(exp_tbl), sum(exp_tbl["v"].to_pylist()), sum(x for x in exp_tbl["w"].to_pylist() if x is not None))
 
     spill_dir = (tmp_path / "spill").resolve()
     spill_dir.mkdir()
     rt_spill = qx.Runtime(cpu_threads=2, io_threads=2, memory_limit=64 << 20,
                           spill_directory=str(spill_dir), max_spill_bytes=256 << 20)
     sess_spill = qx.Session(rt_spill, query_memory_limit=2 << 20)
-    sess_spill.register("ld", sess_spill.from_arrow(left_dict))
-    sess_spill.register("r", sess_spill.from_arrow(right))
-
-    sql = "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l LEFT JOIN r ON l.k = r.k"
-    st = sess_spill.sql(sql.format(L="ld")).stream(profile=True)
-    got_batches = [pa.record_batch(b) for b in st]
-    got = pa.Table.from_batches(got_batches).to_pylist()
-    exp = sess_ref.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+    st = sess_spill.from_arrow(left_dict).join(sess_spill.from_arrow(right), on="k", how="left").stream(profile=True)
+    got_tbl = pa.Table.from_batches([pa.record_batch(b) for b in st])
+    got = (len(got_tbl), sum(got_tbl["v"].to_pylist()), sum(x for x in got_tbl["w"].to_pylist() if x is not None))
     assert got == exp
     assert any(op["spill_bytes_written"] > 0 for op in st.profile.operators if op["name"] == "HashJoin")
 
@@ -315,7 +319,8 @@ def test_dict_probe_spill_and_semi_slice_long_strings(tmp_path):
         assert all(len(s) == 16_384 for s in rb.column("k").to_pylist())
     assert rows == n
 
-    # 2. Spilling join (GraceJoin::WriteInput) must slice before expanding the dictionary batch.
+    # 2. Spilling join (GraceJoin::WriteInput) with dictionary explicitly on the probe (left) side via Query.join,
+    # so GraceJoin must slice before expanding the repeated 16 KiB dictionary strings to disk.
     spill_dir = (tmp_path / "spill_long").resolve()
     spill_dir.mkdir()
     r_keys = [big] + [f"pad_{i:05d}_" + ("p" * 200) for i in range(12_000)]
@@ -323,11 +328,16 @@ def test_dict_probe_spill_and_semi_slice_long_strings(tmp_path):
     rt_spill = qx.Runtime(cpu_threads=2, io_threads=2, memory_limit=64 << 20,
                           spill_directory=str(spill_dir), max_spill_bytes=256 << 20)
     sess_spill = qx.Session(rt_spill, query_memory_limit=2 << 20)
-    sess_spill.register("ld", sess_spill.from_arrow(left_dict))
-    sess_spill.register("rb", sess_spill.from_arrow(right_big))
-    st_spill = sess_spill.sql("SELECT COUNT(*) AS n, SUM(l.v) AS sv FROM ld l JOIN rb r ON l.k = r.k").stream(profile=True)
-    got = pa.Table.from_batches([pa.record_batch(b) for b in st_spill]).to_pylist()
-    assert got == [{"n": n, "sv": sum(range(n))}]
+    st_spill = sess_spill.from_arrow(left_dict).join(sess_spill.from_arrow(right_big), on="k", how="inner").stream(profile=True)
+    got_rows = 0
+    got_sv = 0
+    for batch in st_spill:
+        rb = pa.record_batch(batch)
+        got_rows += rb.num_rows
+        got_sv += sum(rb.column("v").to_pylist())
+        assert all(len(s) == 16_384 for s in rb.column("k").to_pylist())
+    assert got_rows == n
+    assert got_sv == sum(range(n))
     assert any(op["spill_bytes_written"] > 0 for op in st_spill.profile.operators if op["name"] == "HashJoin")
 
 
@@ -414,7 +424,9 @@ def test_dict_probe_large_dict_cache_respects_tight_limit_with_downstream_group_
     })
 
     rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=128 << 20)
-    sess_tight = qx.Session(rt, query_memory_limit=4 << 20)
+    # 8 MiB limit gives free/16 ≈ 450 KiB >= 289 KiB cache so DictProbeCache activates while
+    # the downstream GROUP BY still finishes cleanly under the budget.
+    sess_tight = qx.Session(rt, query_memory_limit=8 << 20)
     sess_ref = qx.Session(rt, query_memory_limit=64 << 20)
     sess_tight.register("ld", sess_tight.from_arrow(left_dict))
     sess_tight.register("r", sess_tight.from_arrow(right))

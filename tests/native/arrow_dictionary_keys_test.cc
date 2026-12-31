@@ -20,6 +20,7 @@
 #include "check.h"
 #include "interchange/internal.h"
 #include "interchange/table_scan.h"
+#include "join.h"
 #include "pipeline.h"
 #include "quixote/error.h"
 #include "quixote/interchange.h"
@@ -364,6 +365,113 @@ void JoinMalformedUnusedDictionaryEntry(const std::shared_ptr<Runtime>& runtime)
   CHECK(reinterpret_cast<const int64_t*>(cols[0].values.data())[cols[0].offset] == kChunk);
   CHECK(reinterpret_cast<const int64_t*>(cols[1].values.data())[cols[1].offset] == kChunk * 7);
 }
+void JoinDictCacheDroppedByAddSpare(const std::shared_ptr<Runtime>& runtime) {
+  // Build a shared 16,384-entry dictionary (~66 KiB DictProbeCache, threshold = 16,384 rows).
+  // Chunks 0..7 contain only non-matching keys (48,000 rows >> 16,384), so DictProbeCache always
+  // allocates before any row reaches the downstream ORDER BY. Chunks 8..15 emit 24,000 matched rows
+  // padded with 400 bytes each (~10 MiB > 4 MiB limit), so a worker thread's allocation inside the
+  // sort exhausts the query budget and fires BudgetState::AddSpare -> BuildStore::DropDictCaches()
+  // concurrently with probing.
+  constexpr int kDict = 16384;
+  constexpr int64_t kChunks = 16, kChunkRows = 6000;
+  constexpr int64_t kTotal = kChunks * kChunkRows;
+  std::string dict_bytes;
+  std::vector<int32_t> dict_offsets{0};
+  for (int i = 0; i < kDict; ++i) {
+    dict_bytes.append("k_" + std::to_string(i));
+    dict_offsets.push_back(static_cast<int32_t>(dict_bytes.size()));
+  }
+  struct ChunkData {
+    std::vector<int64_t> ids;
+    std::vector<int32_t> codes;
+    const void* id_bufs[2];
+    const void* code_bufs[2];
+    const void* root_bufs[1];
+    ArrowArray dict_arr{}, id_arr{}, code_arr{}, root_arr{};
+    ArrowArray* children[2];
+  };
+  auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+  auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+  const void* dbufs[3] = {nullptr, dict_offsets.data(), dict_bytes.data()};
+  std::vector<std::unique_ptr<ChunkData>> chunks;
+  chunks.reserve(kChunks);
+  for (int64_t c = 0; c < kChunks; ++c) {
+    auto ch = std::make_unique<ChunkData>();
+    ch->ids.resize(kChunkRows);
+    ch->codes.resize(kChunkRows);
+    for (int64_t i = 0; i < kChunkRows; ++i) {
+      const int64_t row = c * kChunkRows + i;
+      ch->ids[i] = row;
+      if (c < 8 || (i & 1) != 0) {
+        ch->codes[i] = 2048 + static_cast<int32_t>(row % (kDict - 2048));
+      } else {
+        ch->codes[i] = static_cast<int32_t>((row / 2) % 2048);
+      }
+    }
+    ch->id_bufs[0] = nullptr;
+    ch->id_bufs[1] = ch->ids.data();
+    ch->code_bufs[0] = nullptr;
+    ch->code_bufs[1] = ch->codes.data();
+    ch->root_bufs[0] = nullptr;
+    ch->dict_arr = {kDict, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+    ch->id_arr = {kChunkRows, 0, 0, 2, 0, ch->id_bufs, nullptr, nullptr, drop_a, nullptr};
+    ch->code_arr = {kChunkRows, 0, 0, 2, 0, ch->code_bufs, nullptr, &ch->dict_arr, drop_a, nullptr};
+    ch->children[0] = &ch->id_arr;
+    ch->children[1] = &ch->code_arr;
+    ch->root_arr = {kChunkRows, 0, 0, 1, 2, ch->root_bufs, ch->children, nullptr, drop_a, nullptr};
+    chunks.push_back(std::move(ch));
+  }
+  ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+  ArrowSchema ids_s{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+  ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+  ArrowSchema* fps[2] = {&ids_s, &ks};
+  ArrowSchema rs{"+s", "", nullptr, 0, 2, fps, nullptr, drop_s, nullptr};
+
+  auto left_table = std::make_shared<interop::TableInMemory>();
+  left_table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"k", Type::Utf8, true, {}}}, {}};
+  left_table->rows = static_cast<uint64_t>(kTotal);
+  left_table->open = [&](std::span<const size_t> cols) {
+    auto out = std::make_shared<interop::ForeignBatches>();
+    out->places = {cols.begin(), cols.end()};
+    out->schema.value = rs;
+    for (const auto& ch : chunks) out->arrays.push_back(ch->root_arr);
+    return out;
+  };
+  left_table->look = [open = left_table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+
+  // 2,048 build keys: build side takes < 256 KiB, leaving > 3.7 MiB free under a 4 MiB limit
+  // so free/16 (~230 KiB) comfortably allows the ~66 KiB DictProbeCache to allocate on chunks 0..7.
+  const std::string right_sql = "SELECT 'k_' || CAST(x AS VARCHAR) AS k, x AS w FROM generate_series(0, 2047) AS t(x)";
+
+  // 1. Reference answer with plenty of memory: confirms cache allocates and counts exact matches.
+  PartLimits().dict_caches_allocated.store(0, std::memory_order_relaxed);
+  PartLimits().dict_caches_dropped.store(0, std::memory_order_relaxed);
+  Session ref_sess(runtime, 64 << 20);
+  ref_sess.RegisterQuery("l", interop::ScanTable(ref_sess, left_table));
+  ref_sess.RegisterQuery("r", ref_sess.Sql(right_sql));
+  const auto ref_join = ref_sess.Sql("SELECT count(*) AS n FROM l JOIN r ON l.k = r.k").Collect();
+  const int64_t expected_matches = reinterpret_cast<const int64_t*>(Columns(ref_join.batches().front())[0].values.data())[0];
+  CHECK(expected_matches == 24000);
+  CHECK(PartLimits().dict_caches_allocated.load(std::memory_order_relaxed) > 0);
+  CHECK(PartLimits().dict_caches_dropped.load(std::memory_order_relaxed) == 0);
+
+  // 2. Tight 4 MiB limit with downstream ORDER BY on 24,000 rows x ~400 B (~10 MiB):
+  // DictProbeCache allocates during chunks 0..7, then the downstream sort exhausts the budget on
+  // a worker thread during chunks 8..15 and triggers BudgetState::AddSpare -> BuildStore::DropDictCaches().
+  PartLimits().dict_caches_allocated.store(0, std::memory_order_relaxed);
+  PartLimits().dict_caches_dropped.store(0, std::memory_order_relaxed);
+  Session tight(runtime, 4 << 20);
+  tight.RegisterQuery("l", interop::ScanTable(tight, left_table));
+  tight.RegisterQuery("r", tight.Sql(right_sql));
+  try {
+    auto res = tight.Sql("SELECT l.id, r.w, l.k || repeat('x', 400) AS pad FROM l JOIN r ON l.k = r.k ORDER BY l.id").Collect();
+    CHECK(res.num_rows() == static_cast<uint64_t>(expected_matches));
+  } catch (const EngineError& e) {
+    CHECK(e.code() == ErrorCode::ResourceLimit);
+  }
+  CHECK(PartLimits().dict_caches_allocated.load(std::memory_order_relaxed) > 0);
+  CHECK(PartLimits().dict_caches_dropped.load(std::memory_order_relaxed) > 0);
+}
 }  // namespace
 
 int main(int count, char** arguments) try {
@@ -372,6 +480,7 @@ int main(int count, char** arguments) try {
   {
     const auto runtime = MakeTestRuntime({4, 1, 256 << 20});
     JoinMalformedUnusedDictionaryEntry(runtime);
+    JoinDictCacheDroppedByAddSpare(runtime);
     runtime->Close();
   }
   for (uint64_t turn = seed; turn < seed + turns; ++turn) {

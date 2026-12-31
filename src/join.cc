@@ -295,6 +295,7 @@ class DictProbeCache {
 
   bool Expired() const noexcept { return owner_.expired(); }
   State state() const noexcept { return state_.load(std::memory_order_acquire); }
+  uint64_t charged_bytes() const noexcept { return charged_bytes_; }
   bool keys_only() const noexcept { return keys_only_; }
   uint64_t entries() const noexcept { return entries_; }
   const uint32_t* heads() const noexcept { return heads_; }
@@ -407,6 +408,7 @@ class DictProbeCache {
       return kDisabled;
     }
     state_.store(kBuilding, std::memory_order_release);
+    PartLimits().dict_caches_allocated.fetch_add(1, std::memory_order_relaxed);
     return kBuilding;
   }
 
@@ -2748,6 +2750,11 @@ class BuildStore {
       std::lock_guard lock(dict_cache_mu_);
       doomed.swap(dict_caches_);
     }
+    uint64_t dropped = 0;
+    for (const auto& [_, cache] : doomed) {
+      if (cache && cache->charged_bytes() > 0) ++dropped;
+    }
+    if (dropped) PartLimits().dict_caches_dropped.fetch_add(dropped, std::memory_order_relaxed);
   }
 
   std::shared_ptr<DictProbeCache> GetDictCache(const std::shared_ptr<const NestedColumns>& dict,
