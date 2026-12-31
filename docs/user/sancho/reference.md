@@ -236,6 +236,8 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 ```
 
 - **`trades of sym from ts - 5 min before ts`** are the rows of a series in a cut.
+- **`quotes of sym valid from ts - 5 min through ts`** are those, and the one that was [still valid](time.md#what-was-still-valid) when the five minutes
+  begin.
 - **`trades as t where t.sym == sym`** are the rows for which a condition is true. `t.sym` is a column of `trades`, and
   `sym` one of the current row. A cut stands before the `where`: `trades as t before ts where t.price > price`. A time that
   is compared in the condition does not count as a cut.
@@ -714,9 +716,9 @@ size     = int | length | name ;
 
 row      = "last" "(" rows ")"
          | name "[" value { "," value } "]" [ cut ] ;
-rows     = name "of" ( value | "(" value { "," value } ")" ) [ cut ]
-         | name "as" name [ cut ] [ "where" value ] ;
-cut      = [ ( "from" | "after" ) sum ] [ ( "before" | "through" ) sum ] [ "known" "by" sum ]
+rows     = name "of" ( value | "(" value { "," value } ")" ) [ "as" name ] [ [ "valid" ] cut ] [ "where" value ]
+         | name "as" name [ [ "valid" ] cut ] [ "where" value ] ;            "where" only with a name for the row
+cut      = [ ( "from" | "after" ) sum ] [ ( "before" | "through" ) sum ] [ "for" "up" "to" size ] [ "known" "by" sum ]
          | "at" sum [ "known" "by" sum ] ;
 
 name     = letter { letter | digit | "_" } ;

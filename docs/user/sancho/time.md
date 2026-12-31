@@ -109,9 +109,56 @@ The cut stands at the end of a lookup and says which rows count:
 | `at ts` | with exactly this time |
 | `from ts - 5 min before ts` | in the five minutes before. `after` in place of `from` leaves the beginning out. |
 | `from ts - 1 h known by ts` | both conditions together |
+| `valid from ts - 5 min through ts` | those of the five minutes, and the one that was [still valid](#what-was-still-valid) when these began. Only for many rows. |
 
 A bound can be calculated: `through ts - 1 min` asks what was known a minute ago. For a table whose rows
 are known at their time, `known by ts` and `through ts` are the same.
+
+### What was still valid
+
+A quote holds until the next one comes. In the 30 seconds before a trade there may come one quote, or none, but there was a price all the
+time. `valid` in front of `from` adds the row that was valid when the time begins:
+
+```sancho
+--8<-- "examples/sancho/valid.sancho"
+```
+
+```text
+--8<-- "examples/sancho/valid.txt"
+```
+
+In the 30 seconds before 14:36:10 no quote came, so `low_came` is missing. For the trade at 14:35:20 the time begins at 14:34:50. One quote came after that, at
+14:35:15, and the one of 14:31:35 was still valid at the beginning:
+
+| | `from ts - 30 s` | `valid from ts - 30 s` |
+| --- | --- | --- |
+| `count(near)` | 1 | 2 |
+| `first(near.bid)`, `last(near.bid)` | 180.75, 180.75 | 180.25, 180.75 |
+| `min(near.bid)`, `max(near.bid)` | 180.75, 180.75 | 180.25, 180.75 |
+| `mean(near.bid)` | 180.75 | 180.5 |
+
+- **Take it for a state, and not for events.** A quote, a level or a temperature holds until the next one. A trade does not, and with `valid`
+  a `sum(near.size)` counts one that took place before.
+- It adds at most one row for each lookup: the last one before the beginning. If a row stands exactly at the beginning, that is the valid one, and none is
+  added. If there is no row before, nothing is.
+- **`for up to 1 h` says how old it may be:** `quotes of sym valid from ts - 2 min through ts for up to 1 h`. In the morning the last quote is
+  from yesterday.
+- `mean` counts each value once, however long it was valid.
+
+**What stands behind the rows says which rows there are,** and the valid one is the last of those. These quotes come from two venues:
+
+```sancho
+--8<-- "examples/sancho/venues.sancho"
+```
+
+```text
+--8<-- "examples/sancho/venues.txt"
+```
+
+A `where` inside of a function chooses afterwards, among the rows that are there. The two minutes begin at 14:33:20, and the last quote before that is from Q. So
+`too_late` does not find the one of N that was valid, and `low_of_n` does.
+
+The condition can read the other table, or compare one of its columns with a value of this row by `==`, as in `where o.venue == venue`.
 
 ### Let the caller set how far to look back
 
