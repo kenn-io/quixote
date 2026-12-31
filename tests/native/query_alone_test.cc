@@ -175,21 +175,37 @@ void OthersComeAtAnyTime() {
       RuntimeAccess::LetQueriesGrow(session);
       session.RegisterTable("t", table);
       std::vector<Collection> queries;
+      // If a check fails, nobody else would run what is left of them.
+      struct Drain {
+        std::vector<Collection>& queries;
+        ChosenOrder& order;
+        ~Drain() {
+          for (auto& query : queries) query.Cancel();
+          order.RunAll();
+        }
+      } drain{queries, *order};
       queries.push_back(QueryAccess::StartCollect(session.Sql(kGroups)));
       ended = order->RunSteps(steps) < steps;
       const auto first = runtime->stats().active_reserved_bytes;
       for (const auto& sql : {kGroups, small, small}) queries.push_back(QueryAccess::StartCollect(session.Sql(sql)));
+      const auto all = runtime->stats().active_reserved_bytes;
       if (!ended) {
         // Nobody has less than a quarter, and together they have no more than there is.
-        CHECK(first >= quarter && first <= limit / 2);
-        CHECK(runtime->stats().active_reserved_bytes == first + (first > quarter ? 2 : 3) * quarter);
+        if (first < quarter || first > limit / 2 || all != first + (first > quarter ? 2 : 3) * quarter)
+          throw std::runtime_error("after " + std::to_string(steps) + " steps one query has " + std::to_string(first / kMiB) + " MiB, and with the others it is " + std::to_string(all / kMiB));
         ++(first > quarter ? grown : not_yet);
       }
-      order->RunAll();
-      for (size_t i = 0; i < queries.size(); ++i) {
-        CHECK(queries[i].WaitFor(std::chrono::milliseconds(0)));  // Else it waits for something that never comes.
-        CHECK(Sums(queries[i].Finish()).SameRows(i < 2 ? large_rows : small_rows));
+      // A query has its memory until somebody takes its result, as a thread does that waits in Collect().
+      std::vector<bool> taken(queries.size());
+      for (bool more = true; std::exchange(more, false);) {
+        order->RunAll();
+        for (size_t i = 0; i < queries.size(); ++i) {
+          if (taken[i] || !queries[i].WaitFor(std::chrono::milliseconds(0))) continue;
+          CHECK(Sums(queries[i].Finish()).SameRows(i < 2 ? large_rows : small_rows));
+          taken[i] = more = true;
+        }
       }
+      if (!std::ranges::all_of(taken, std::identity())) throw std::runtime_error("a query waits for ever, after " + std::to_string(steps) + " steps of the first");
     }
     CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().spilled_bytes == 0);
   }
