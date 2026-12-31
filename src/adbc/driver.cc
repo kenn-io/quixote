@@ -1069,7 +1069,7 @@ void CheckSancho(StatementState& st) {
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
   }};
   const detail::PlanWorkScope scope(work);
-  sancho::ProgramText text(program);
+  sancho::ProgramText text(sancho::Gather(program, {}));
   (void)sancho::Read(text, {}, work);
 }
 

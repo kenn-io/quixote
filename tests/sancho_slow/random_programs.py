@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_names, random_tables, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
 from sancho_slow.random_valid import valid_programs  # noqa: E402
@@ -1085,6 +1085,29 @@ def the_same(sqltest, path, pairs, head):
     return found
 
 
+def in_files(sqltest, path, random, programs, counts):
+    """The programs that mean something else when they are cut into files, with what the checker says of both. A message has to name the same place."""
+    cuts = [(program, made) for program in programs if (made := random_files.cut(random, program))]
+    if not cuts:
+        return {}
+    text = [MARK, ""]
+    for _, made in cuts:
+        for name, content in made.files.items():
+            text += [f"file {name}", content, "----", ""]
+        text += ["program", made.program, "----", "x", "", "program", made.whole, "----", "x", ""]
+    path.write_text("\n".join(text), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests, found = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test], {}
+    for (_, made), a, b in zip(cuts, tests[::2], tests[1::2], strict=True):
+        counts["cut into files"] += 1
+        counts["cut into files, and refused"] += "refused" in b
+        first = a["core"] if "core" in a else random_files.in_the_whole(made, a["refused"])
+        if first != b.get("core", b.get("refused")):
+            shown = "".join(f"--- {name}\n{content}\n" for name, content in made.files.items())
+            found[f"{shown}--- the program\n{made.program}"] = f"another program than without files:\n  {first}\n  {b.get('core', b.get('refused'))}"
+    return found
+
+
 def not_refused(sqltest, path, programs, head):
     """Those of the programs that are not refused with the words beside them, with what the checker says."""
     path.write_text(as_tests(head, [program for program, _ in programs]), encoding="utf-8")
@@ -1142,7 +1165,7 @@ def write_answers(file, programs, answers):
 def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
     random = file.random
-    inputs, lines, wrong = [], [], {}
+    inputs, lines, pairs, wrong = [], [], [], {}
 
     def report(found):  # At once, so that nothing which happens later can lose it.
         for program, difference in found.items():
@@ -1194,6 +1217,7 @@ def write_file(sqltest, path, seed, count, counts):
     changed = [pair for pair in zip(programs, plain, strict=True) if pair[0] != pair[1]]
     report(the_same(sqltest, path, changed, file.parts))
     counts["with and without definitions"] += len(changed)
+    report(in_files(sqltest, path, random, [*programs, *(program for pair in pairs for program in pair)], counts))
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()

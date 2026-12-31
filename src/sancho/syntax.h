@@ -19,7 +19,8 @@
 #include "stack_guard.h"
 
 namespace quixote::sancho {
-// Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
+// Counted from 1, the column in characters. `length` of them, on one line, are what a message is about. The lines are those of all files of a program
+// together, see Files, so what stands above something has a smaller number, whichever file it is in.
 struct Place {
   std::size_t line = 1, column = 1, length = 0;
   // Functions, definitions and measures are written out where they are used. This says at which use, as its number among the Uses, or 0.
@@ -35,21 +36,52 @@ struct Use {
 };
 using Uses = std::vector<Use>;
 
-// While this lives, messages of this thread about a place find its uses here.
+// A program with the files that it uses, `use bars from "library/bars.sancho"`. They are one text here, in which each file stands above those that use it,
+// and the program itself last.
+struct Files {
+  struct File {
+    std::string path;  // As the program names it. The program itself has none.
+    std::size_t first_line = 1, begin = 0, size = 0;  // Where it stands in the whole text.
+  };
+  std::vector<File> files;
+  std::string whole;
+  std::string_view Text(const File& file) const { return std::string_view(whole).substr(file.begin, file.size); }
+  // The file that has this line of the whole text.
+  std::size_t Of(std::size_t line) const;
+};
+// Finds the files that a program uses, and those that they use. `given` has their texts under their names.
+Files Gather(std::string_view program, const std::map<std::string, std::string>& given);
+
+// What a file declares has a name of its own among all files. Nobody sees what is added to it: messages leave it out.
+std::string NameIn(std::size_t file, const std::string& name);
+// Whether the text of a file calls this so.
+bool IsNamed(std::string_view inside, std::string_view name);
+std::string Shown(std::string text);
+
+// While this lives, messages of this thread about a place find its uses and its file here.
 class UsesScope {
  public:
-  explicit UsesScope(const Uses& uses);
+  UsesScope(const Uses& uses, const Files& files);
   ~UsesScope();
   UsesScope(const UsesScope&) = delete;
   UsesScope& operator=(const UsesScope&) = delete;
 
  private:
   const Uses* const previous_;
+  const Files* const files_;
 };
+// A line as its file counts it, and the name of the file if it is not the program itself.
+struct InFile {
+  std::size_t line;
+  std::optional<std::string> file = {};
+};
+InFile FileOf(std::size_t line);
+// For a message, such as "line 7 of library/bars.sancho" for a place in another file than `from`.
+std::string LineOf(Place place, Place from);
 // Where the function is used that `use` belongs to, and so on, from the inside to a table.
 std::vector<SanchoMistake::Use> UsesOf(const Uses& uses, std::uint32_t use);
-// For a message, such as "\n    in `vwap`, used in line 6, column 11". Nothing for no uses.
-std::string InFunctions(const std::vector<SanchoMistake::Use>& uses);
+// For a message, such as "\n    in `vwap`, used in line 6, column 11". Nothing for no uses. `file` has the words that they are about.
+std::string InFunctions(const std::vector<SanchoMistake::Use>& uses, const std::optional<std::string>& file);
 
 // What Refuse() throws.
 class Mistake final : public EngineError {
@@ -67,6 +99,9 @@ std::string Message(Place place, const std::string& message, const std::string& 
                          ErrorCode code = ErrorCode::Invalid);
 // For what the language has and this implementation does not.
 [[noreturn]] void NotYet(Place place, const std::string& what, const std::string& hint = {});
+
+// What the names in a text stand for: the tables and the values above it. A name of another file, or in one, has another one inside, see NameIn().
+using Seen = std::map<std::string, std::string, std::less<>>;
 
 // The places of the names of a list.
 using Places = std::map<std::string, std::size_t, std::less<>>;
@@ -189,6 +224,7 @@ struct Input {
   NodePtr known = {};  // When a row is known, such as `ts + 2 h`.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
   std::vector<Definition> definitions = {};
+  std::size_t file = 0;  // As in Pattern.
 };
 
 struct Line {
@@ -231,6 +267,7 @@ struct Table {
   Place pattern_place = {};
   std::vector<NodePtr> given = {};
   std::uint32_t use = 0;
+  std::size_t file = 0;  // As in Pattern.
 };
 
 // A table with parameters, such as `table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)`.
@@ -243,10 +280,11 @@ struct Pattern {
   };
   std::string name;
   Place place;
-  std::vector<Parameter> parameters;
-  Table body;
+  std::size_t file = 0;  // The number of the file that has it, or 0 for the program itself.
+  std::vector<Parameter> parameters = {};
+  Table body = {};
   // What stood above it. The body knows no other tables and values of the program.
-  std::set<std::string, std::less<>> tables, constants;
+  Seen tables, constants;
   std::set<std::string, std::less<>> columns = {};  // Its columns and definitions that whoever reads the body sees in it.
   const Parameter* Find(std::string_view parameter) const {
     const auto at = std::ranges::find(parameters, parameter, &Parameter::name);
@@ -260,16 +298,19 @@ struct Constant {
   Place place;
   std::optional<TypeName> type = {};
   NodePtr value = {};  // Of a parameter its default, or none.
+  std::size_t file = 0;  // As in Pattern.
 };
 
 struct Program {
   std::vector<Constant> constants;
   std::vector<Input> inputs;
   std::vector<Table> tables;
+  Place start = {};        // Of the program itself, behind the files that it uses.
+  std::vector<Seen> seen;  // For each file the tables and values that it declares or takes from others.
 };
 
 // `uses` gets the uses of functions.
-Program Parse(std::string_view text, Uses& uses);
+Program Parse(const Files& files, Uses& uses);
 
 // Writes a body out where it is used: a copy, in which `at` gives what stands for each Parameter or Field.
 class WrittenOut {

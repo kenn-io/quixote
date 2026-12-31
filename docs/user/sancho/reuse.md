@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "User-defined functions, measures, and templates"
-description: "Reuse values, calculations, measures, and table patterns in a Sancho program with let, parameter, function, define, measure, and parameterized tables."
+description: "Reuse values, calculations, measures, and table patterns in a Sancho program with let, parameter, function, define, measure, and parameterized tables, and share them between files with use."
 generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:45:00Z" }
 ---
 
@@ -13,6 +13,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:45:00Z" }
 - Use **`function`** to define a function that works on any table's columns.
 - Use **`define`** and **`measure`** for row values and aggregates that belong to one specific table.
 - Use a **table with parameters** when several tables share the same rows and lines.
+- Use **`use`** to [share all of these between files](#files).
 
 ## Program values and parameters
 
@@ -116,3 +117,45 @@ A calculation can also belong to one table. `define` names a value of each row, 
 - Any [definitions and measures](#definitions-and-measures) at the end belong to each instantiated table. They cannot use a parameter that was given columns.
 
 **Which one to pick:** use a function for a single value, and a table with parameters when several tables share the same grain and columns.
+
+## Files
+
+`use` takes names from another file, so that several programs can share them. Two files of a library:
+
+```sancho
+--8<-- "examples/sancho/library/prices.sancho"
+```
+
+```sancho
+--8<-- "examples/sancho/library/bars.sancho"
+```
+
+A program that uses both:
+
+```sancho
+--8<-- "examples/sancho/use_files.sancho"
+```
+
+```text
+--8<-- "examples/sancho/use_files.txt"
+```
+
+**Quixote opens no file.** Give it the texts, under the names that the programs use:
+
+```python
+from pathlib import Path
+
+folder = Path("examples/sancho")
+files = {path.relative_to(folder).as_posix(): path.read_text() for path in folder.glob("library/*.sancho")}
+session.sancho(program, files=files)
+```
+
+The names are only names. They are compared letter by letter, also in a file that itself uses another one. `check_sancho` takes the same `files`, and those that no program uses do no harm.
+
+- **What can be taken:** functions, tables, tables with parameters, inputs, and values from `let`. A table brings its [definitions and measures](#definitions-and-measures) with it.
+- **What stays inside:** a name that begins with `_`, and all that the program does not take. So two files can each have a `helper`. What a file takes from others it does not hand on: take it from where it is declared.
+- **In one file a name means one thing.** Taking `vwap` from two files is refused.
+- **A file that others use has no `parameter`,** because only the program that runs gets values. Make it a parameter of the function or the table that needs it.
+- **A file cannot use itself,** also not through another one. Put what both need into a third file.
+- A mistake names its file: `Sancho error in library/bars.sancho at line 3, column 5`. In [`check_sancho`](errors.md#check-a-program-as-data) it is the field `file`.
+- ADBC cannot pass files yet.

@@ -20,8 +20,7 @@ inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "
 inline constexpr auto kTypesLater = std::to_array<std::string_view>({"period"});
 
 // At the beginning of a program's lines.
-inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "function", "hindsight"});
-inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"use"});
+inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "function", "hindsight", "use"});
 
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});
@@ -51,7 +50,7 @@ constexpr bool Has(const Words& words, std::string_view word) {
   return std::ranges::find(words, word) != words.end();
 }
 constexpr bool Listed(std::string_view word) {
-  return Has(kReserved, word) || Has(kDeclarations, word) || Has(kDeclarationsLater, word) || Has(kRoles, word) || Has(kRolesLater, word) ||
+  return Has(kReserved, word) || Has(kDeclarations, word) || Has(kRoles, word) || Has(kRolesLater, word) ||
          Has(kLines, word) || Has(kLinesLater, word) || Has(kInPlace, word) || Has(kInPlaceLater, word);
 }
 

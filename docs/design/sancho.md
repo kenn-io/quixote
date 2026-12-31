@@ -216,6 +216,22 @@ condition around it, then a row or rows that a line above has found, then the so
 a row that the source defines, then a table of the program with one row. A row that a table
 defines under the name of the table itself is refused where somebody reads it.
 
+### Files
+
+`use a, b from "F"` gives the text the names `a` and `b` of the file `F`. The files are one program,
+in which `F` stands above every file that uses it, and the program itself last. So "above" means the
+same as in one text, and nothing here needs a rule but for names.
+
+- What `F` declares is another thing than what any other file declares, also under the same name. A text sees
+  what it declares above and what it has taken. Everything else in `F` keeps the meaning that it has in
+  `F`: the body of a function, a definition, or a table with parameters never meets a name of the
+  text that uses it.
+- A name can be taken from the file that declares it, unless it begins with `_`. What `F` has taken
+  itself is not among its names.
+- `F` cannot use itself, also not through others, and it has no `parameter`. Several files can use the same
+  one, which is then there once.
+- The names of files are only names. Who runs the program gives their texts.
+
 ### Functions of a program
 
 `function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the

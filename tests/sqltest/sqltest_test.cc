@@ -165,6 +165,11 @@ void TestPrograms() {
   Passes("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 22: there is no table 's' above\n");
   Fails("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 2:\n", 1, "the error message does not contain");
   Fails(table + "program error Invalid\ninput t\n  s : text\n\ntable r: each row of t\n  keep s\n----\nline\n", 4, "this has to fail, and it did not");
+  const std::string uses = "program\nuse twice from \"a/b.sancho\"\ninput t\n  x : float?\ntable r: each row of t\n  y = twice(x)\n----\ny float64?\n";
+  Passes(table + "file a/b.sancho\nfunction twice(x) = 2 * x\n\nlet unused = 3\n----\n\n" + uses + "5.0\n3.0\n");
+  Fails(table + uses + "5.0\n3.0\n", 4, "there is no file 'a/b.sancho'");
+  Fails("file a/b.sancho\nlet x = 1\n", 1, "a line ---- is missing behind the file");
+  Fails("file\nlet x = 1\n----\n", 1, "write it like this");
   Fails("program rowsort\ninput t\n----\n", 1, "`program` stands alone");
   Fails("program error\ninput t\n----\nx\n", 1, "`program error` needs one kind of error");
   Fails("program\ninput t\n  x : float\n\nquery\nSELECT 1\n", 1, "a line ---- is missing");
@@ -178,7 +183,7 @@ void TestMistakes() {
   Passes(good);
   for (const std::string word : {"spils", "spills", "tolerance", "sort", "Rowsort"}) Fails(good + "query " + word + sql, 7, "`query` can have one more word");
   Fails(good + "query rowsort nosort" + sql, 7, "`query` can have one more word");
-  Fails(good + "querry" + sql, 7, "a test begins with `statement`, `query` or `program`, and not with `querry`");
+  Fails(good + "querry" + sql, 7, "a test begins with `statement`, `query`, `program` or `file`, and not with `querry`");
   Fails(good + "query\nSELECT 1::BIGINT AS x\n\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\nSELECT\n\n  1::BIGINT AS x\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\n", 7, "the SQL is missing");
@@ -191,7 +196,7 @@ void TestMistakes() {
     Fails(good + "statement count" + count + "\nCREATE TABLE t (x BIGINT)\n", 7, count == "" || count == " 1 2" ? "`statement` needs one of these" : "needs the number of rows");
   for (const std::string kind : {"", " invalid", " Internal", " Cancelled", " Invalid Type"})
     Fails(good + "statement error" + kind + "\nSELECT 1\n----\nx\n", 7, "`statement error` needs one kind of error: Invalid, Type, NotImplemented, ResourceLimit, IO");
-  Fails(good + "set threads 1\n", 7, "a test begins with `statement`, `query` or `program`");
+  Fails(good + "set threads 1\n", 7, "a test begins with `statement`, `query`, `program` or `file`");
   Fails("# Only a comment.\n", 1, "the file has no tests");
   Fails("", 1, "the file has no tests");
 
