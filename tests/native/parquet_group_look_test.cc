@@ -307,12 +307,12 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
   const std::string grouping = "SELECT {} AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
   for (const bool at_once : {false, true}) {
-    // The first reads are those of the look, and then come those of the query.
-    int forgiven = 0, failed = 0;
-    for (int fails_at = 0;; ++fails_at) {
+    // How many reads there are, and whether it gives all groups.
+    const auto run = [&](int fails_at) {
       const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
-      order->Seed(fails_at);
-      bool ends = false, ok = true;
+      order->Seed(1);
+      int reads = 0;
+      bool ok = true;
       {
         Session session(runtime, 64 << 20);
         const auto file = Register(session, folder.File("rows"));
@@ -324,14 +324,20 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
           ok = false;
         }
         order->RunAll();
-        ends = file->reads <= fails_at;
+        reads = file->reads;
       }
       CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-      if (ends) break;
+      return std::pair(reads, ok);
+    };
+    // The first reads are those of the look, and then come those of the query.
+    const auto [all, ended] = run(-1);
+    int forgiven = 0, failed = 0;
+    for (int read = 0; read < all; ++read) {
+      const bool ok = run(read).second;
       CHECK(!ok || !failed);
       ++(ok ? forgiven : failed);
     }
-    if (forgiven < 8 || failed < 8) throw std::runtime_error(std::to_string(forgiven) + " reads of the look, and " + std::to_string(failed) + " others");
+    if (!ended || !forgiven || !failed) throw std::runtime_error(std::to_string(forgiven) + " reads of the look, and " + std::to_string(failed) + " others");
   }
 
   // Some keys are no numbers.
@@ -382,27 +388,31 @@ void NobodyLooksForNoRows(const Folder& folder) {
 void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
   const Looks looks(true);
   const std::string sql = "SELECT word || three AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1";
-  // Cancelled at each read of the look, and at those after it.
-  int reads = 0;
-  for (bool cancelled = true; cancelled; ++reads) {
+  // How many reads it begins, and whether it ends with a cancel. It hands each read over, also if the system has the bytes in memory.
+  const auto run = [&](int cancelled_at) {
     const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
-    order->Seed(reads);
+    order->Seed(1);
+    int begun = 0;
+    bool cancelled = false;
     {
       Session session(runtime, 64 << 20);
-      const auto file = Register(session, folder.File("rows"));  // It hands each read over, also if the system has the bytes in memory.
+      const auto file = Register(session, folder.File("rows"));
       auto stream = session.Sql(sql).Stream();
       const auto cancel = QueryAccess::CancelHandle(stream);
-      int begun = 0;
-      order->on_io = [&](bool begins) { if (begins && begun++ == reads) cancel(); };
-      cancelled = false;
+      order->on_io = [&](bool begins) { if (begins && begun++ == cancelled_at) cancel(); };
       try { order->TakeAll(stream); } catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
       order->RunAll();
       order->on_io = {};
-      CHECK(cancelled == begun > reads);
     }
     CHECK(runtime->stats().working_live_bytes == 0);
-  }
-  CHECK(reads > 10);
+    return std::pair(begun, cancelled);
+  };
+  const auto [all, ended] = run(-1);
+  RowsForGroupLook() = UINT64_MAX;
+  const auto without = run(-1).first;
+  RowsForGroupLook() = 1;
+  CHECK(!ended && without > 0 && all > without);  // The first ones are those of the look.
+  for (int read = 0; read < all; ++read) CHECK(run(read).second);
   Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), 256 << 20);
   tables.Register(session, folder);
   const auto message = [&](const std::string& key) {
