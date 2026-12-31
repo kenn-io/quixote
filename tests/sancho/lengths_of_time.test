@@ -33,13 +33,14 @@ input trips
 
 table result: each group of trips by zone
   typical = mean(took)
+  later   = mean(took) + 1 s
   longest = max(took)
   total   = sum(took)
   n       = count(took)
 ----
-zone utf8  typical duration(ns)?  longest duration(ns)?  total duration(ns)  n int64
-N          00:15:00.0000005       00:20:00.000001        00:30:00.000001     2
-S          00:00:30               00:00:30               00:00:30            1
+zone utf8  typical duration(ns)?  later duration(ns)?  longest duration(ns)?  total duration(ns)  n int64
+N          00:15:00.0000005       00:15:01.0000005     00:20:00.000001        00:30:00.000001     2
+S          00:00:30               00:00:31             00:00:30               00:00:30            1
 
 # Along the rows, beside those of another table, and through a table in between.
 program
@@ -57,13 +58,14 @@ table result: each row of gaps
   keep gap
   rolling = mean(history of gap)
   joined  = mean(past.gap)
+  above   = gap > mean(history of gap) - 1 s
   of_n    = mean((gaps of "N" through pickup).took)
 ----
-zone utf8  pickup timestamp(ns, UTC)  gap duration(ns)?  rolling duration(ns)?  joined duration(ns)?  of_n duration(ns)?
-N          2026-01-05 08:00:00+00     NULL               NULL                   NULL                  00:10:00
-N          2026-01-05 08:05:00+00     00:05:00           00:05:00               00:05:00              00:15:00.0000005
-S          2026-01-05 09:00:00+00     NULL               NULL                   NULL                  00:15:00.0000005
-S          2026-01-05 09:01:00+00     00:01:00           00:01:00               00:01:00              00:15:00.0000005
+zone utf8  pickup timestamp(ns, UTC)  gap duration(ns)?  rolling duration(ns)?  joined duration(ns)?  above boolean?  of_n duration(ns)?
+N          2026-01-05 08:00:00+00     NULL               NULL                   NULL                  NULL            00:10:00
+N          2026-01-05 08:05:00+00     00:05:00           00:05:00               00:05:00              true            00:15:00.0000005
+S          2026-01-05 09:00:00+00     NULL               NULL                   NULL                  NULL            00:15:00.0000005
+S          2026-01-05 09:01:00+00     00:01:00           00:01:00               00:01:00              true            00:15:00.0000005
 
 # A half goes to the even one.
 program

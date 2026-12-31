@@ -776,6 +776,7 @@ class Planner {
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
     if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
+    if (value.op == Op::Mean && value.type.kind == Kind::Duration) return {};  // It is no number of nanoseconds yet.
     switch (value.op) {
       case Op::Source: return There(work, work.source, value.index);
       case Op::Key: return There(work, work.keys, value.index);
