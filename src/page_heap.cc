@@ -360,7 +360,7 @@ void PageHeap::YieldToOthers() noexcept {
   const auto stored = stored_.load(std::memory_order_seq_cst);
   if (!stored) return;
   const int saved = errno;
-  const auto available = AvailableMemory();
+  const auto available = AvailableMemory(FilePages::All);
   errno = saved;
   if (available && *available < stored) Shrink(*available + (stored - *available) / 2);
 }

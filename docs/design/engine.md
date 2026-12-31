@@ -731,7 +731,8 @@ from the system each time, which takes a fifth more CPU time.
 K also yields to other processes. Twice a second, and after every 64 MiB that queries free,
 a runtime asks how much memory the system has left. If that is less than K, half of the
 difference goes back. Then both are equal, and several processes that do the same share
-what is left. Asking glibc for its freed memory as well did not help.
+what is left. The pages of files count as free, in a container too, because the system drops
+them if it needs room. Asking glibc for its freed memory as well did not help.
 
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory

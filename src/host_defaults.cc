@@ -529,14 +529,15 @@ std::optional<uint64_t> ParseMemAvailable(std::string_view meminfo) {
   return *kib << 10;
 }
 
-std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::string_view reclaimable) {
+std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::initializer_list<std::string_view> reclaimable) {
   const auto used = ParseUnsigned(Trim(usage));
   if (!used) return std::nullopt;
   uint64_t files = 0;
   for (auto rest = stat; !rest.empty();) {
     const auto end = rest.find('\n');
     const auto line = rest.substr(0, end);
-    if (line.starts_with(reclaimable) && line.substr(reclaimable.size()).starts_with(' ')) files = ParseUnsigned(Trim(line.substr(reclaimable.size()))).value_or(0);
+    for (const auto name : reclaimable)
+      if (line.starts_with(name) && line.substr(name.size()).starts_with(' ')) files += ParseUnsigned(Trim(line.substr(name.size()))).value_or(0);
     rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
   }
   const auto kept = *used - std::min(*used, files);
@@ -571,7 +572,7 @@ std::vector<MemoryGroup> MemoryGroups() {
 }  // namespace
 #endif
 
-std::optional<uint64_t> AvailableMemory() noexcept try {
+std::optional<uint64_t> AvailableMemory([[maybe_unused]] FilePages free) noexcept try {
   if (const auto ask = AvailableMemoryForTests().load(std::memory_order_relaxed)) return ask();
 #ifdef __linux__
   const auto meminfo = ReadSmallFile("/proc/meminfo");
@@ -582,7 +583,9 @@ std::optional<uint64_t> AvailableMemory() noexcept try {
     const auto bytes = limit ? ParseCgroupMemoryMax(*limit, 0) : std::nullopt;
     if (!bytes) continue;
     const auto usage = ReadSmallFile(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")), stat = ReadSmallFile(dir / "memory.stat");
-    const auto left = usage ? LeftInContainer(*bytes, *usage, stat ? *stat : std::string(), v2 ? "inactive_file" : "total_inactive_file") : std::nullopt;
+    const std::string_view idle = v2 ? "inactive_file" : "total_inactive_file", active = v2 ? "active_file" : "total_active_file";
+    const auto text = stat ? *stat : std::string();
+    const auto left = !usage ? std::nullopt : free == FilePages::All ? LeftInContainer(*bytes, *usage, text, {idle, active}) : LeftInContainer(*bytes, *usage, text, {idle});
     if (!left) return std::nullopt;
     available = std::min(*available, *left);
   }
