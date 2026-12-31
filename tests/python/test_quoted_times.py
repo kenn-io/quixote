@@ -90,6 +90,42 @@ def test_comparisons(session, tmp_path, kind, unit):
     assert not wrong, (len(wrong), wrong[:3])
 
 
+# These become a range of the column if the constants allow it.
+STEPS = {f"date_trunc('{step}', x) {form}": (step, model) for step in ("second", "minute", "day") for form, model in {
+    "= y": lambda x, y, z: x == y, "<> y": lambda x, y, z: x != y, "< y": lambda x, y, z: x < y, "<= y": lambda x, y, z: x <= y, "> y": lambda x, y, z: x > y, ">= y": lambda x, y, z: x >= y,
+    "BETWEEN y AND z": lambda x, y, z: y <= x <= z, "NOT BETWEEN y AND z": lambda x, y, z: not y <= x <= z, "BETWEEN SYMMETRIC y AND z": lambda x, y, z: min(y, z) <= x <= max(y, z), "IN (y, z)": lambda x, y, z: x in (y, z)}.items()}
+
+
+@pytest.mark.parametrize("unit", NANOS)
+@pytest.mark.parametrize("kind", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_steps_of_a_time(session, tmp_path, kind, unit):
+    left = [time for time in [*TIMES, 5 * 10**9 // 2] if time % NANOS[unit] == 0] + [None]
+    pq.write_table(pa.table({"n": range(len(left)), "x": column(kind, unit, left)}), tmp_path / "t.parquet", row_group_size=1)
+    for number, y in enumerate(TIMES):
+        z = TIMES[(number * 5 + 2) % len(TIMES)]
+        for operation, (step, model) in STEPS.items():
+            sql = fill(operation, kind, y, z)
+            expected = [None if x is None else model(x // 10**9 * 10**9 if step == "second" else 0, y, z) for x in left]
+            result = pa.table(session.sql(f"SELECT {sql} AS v FROM '{tmp_path}/t.parquet' ORDER BY n").collect())["v"].to_pylist()
+            kept = pa.table(session.sql(f"SELECT n FROM '{tmp_path}/t.parquet' WHERE {sql} ORDER BY n").collect())["n"].to_pylist()
+            assert result == expected and kept == [n for n, value in enumerate(expected) if value], (sql, unit)
+
+
+@pytest.mark.parametrize("unit", NANOS)
+def test_a_far_date_beside_nanoseconds(session, unit):
+    """Each constant has a unit of its own, so that one with nine digits does not keep another one out that lies beyond the year 2262."""
+    left = [time for time in TIMES if time % NANOS[unit] == 0]
+    session.register("t", pa.table({"n": range(len(left)), "x": column("TIMESTAMP", unit, left)}))
+    if unit == "ns":
+        return  # That column cannot be compared with such a date at all.
+    fine, far = "'1970-01-01 00:00:01.000000001'", "'9999-12-31'"
+    after = [n for n, time in enumerate(left) if time > 10**9]
+    for typed in ("", "TIMESTAMP "):
+        for condition, expected in ((f"x BETWEEN {typed}{fine} AND {far}", after), (f"x NOT BETWEEN {typed}{fine} AND {far}", [n for n in range(len(left)) if n not in after]), (f"x BETWEEN '0001-01-01' AND {typed}{fine}", [n for n in range(len(left)) if n not in after]),
+                                    (f"x IN ({typed}{fine}, {far}, '1970-01-01 00:00:02')", [left.index(2 * 10**9)]), (f"x >= {typed}{fine} AND x < {far}", after), (f"date_trunc('second', x) BETWEEN {typed}{fine} AND {far}", [n for n, time in enumerate(left) if time // 10**9 > 1])):
+            assert pa.table(session.sql(f"SELECT n FROM t WHERE {condition} ORDER BY n").collect())["n"].to_pylist() == expected, condition
+
+
 @pytest.mark.parametrize(("kind", "unit"), CASES)
 def test_results(session, kind, unit):
     left = [time for time in TIMES if time % NANOS[unit] == 0] + [None]

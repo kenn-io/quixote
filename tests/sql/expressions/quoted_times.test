@@ -62,6 +62,26 @@ v timestamp(ns)
 2024-01-01 00:00:00
 2024-01-01 00:00:00.0000005
 
+# Each text has a unit of its own, so that nine digits in one do not keep out a date that nanoseconds do not reach. As above.
+skipif duckdb
+query
+SELECT id, s BETWEEN '2024-01-01 00:00:01.000000001' AND '9999-12-31' AS after, us IN ('2024-01-01 00:00:01.000000001', '9999-12-31', '2024-01-01 00:00:01') AS any FROM t ORDER BY id
+----
+id int32  after boolean  any boolean
+1         false          true
+2         true           false
+3         NULL           NULL
+
+# A comparison of date_trunc() becomes a range of the column. The range has all digits as well. As above.
+skipif duckdb
+query
+SELECT id, date_trunc('second', s) BETWEEN '2024-01-01 00:00:01.5' AND '2024-01-01 00:00:02.5' AS between, date_trunc('second', s) <= '2024-01-01 00:00:01.5' AS until, date_trunc('second', s) IN ('2024-01-01 00:00:01.5', '2024-01-01 00:00:01') AS any FROM t ORDER BY id
+----
+id int32  between boolean  until boolean  any boolean
+1         false            true           true
+2         true             false          false
+3         NULL             NULL           NULL
+
 # A cast has its type, and so has a column that is written.
 statement count 1
 INSERT INTO t (id, s) VALUES (4, '2024-01-01 00:00:09.25')

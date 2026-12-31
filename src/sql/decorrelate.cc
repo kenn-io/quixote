@@ -244,11 +244,13 @@ Type TypeOfTime(const ExprAst& text, const Type& beside) {
   return beside.is_time() ? Type::Time(unit) : Type::Timestamp(unit, beside.timezone());
 }
 
-// Before values are compared: quoted ones become lengths of time, timestamps or times of day if all others, and at least one, are. One
-// that fits into the unit of the others stays a text here, and takes their type later.
+// Before values are compared: quoted ones become lengths of time, timestamps or times of day if all others, and at least one, are. If
+// all of them have one unit and it holds the texts, these stay as they are here, and take that type later. Else each text gets the
+// coarsest unit that holds it, because a far date has no place in the unit that another constant needs.
 void ReadQuotedTimes(PlannerState& st, std::span<BoundVal* const> values, Position pos) {
   std::optional<Type> beside;
-  bool quoted = false;
+  std::optional<TimeUnit> coarsest;
+  bool quoted = false, apart = false;
   for (const auto* value : values) {
     if (value->is_untyped_null) continue;
     if (IsQuotedStringLiteral(*value)) {
@@ -260,13 +262,22 @@ void ReadQuotedTimes(PlannerState& st, std::span<BoundVal* const> values, Positi
     if (!beside) beside = type;
     else if (type.is_duration() != beside->is_duration() || type.is_time() != beside->is_time()) return;
     else if (!type.is_duration()) beside = CommonSqlType(*beside, type, pos);
+    if (type.is_date()) continue;
+    apart |= coarsest && *coarsest != type.unit();
+    if (!coarsest || detail::TicksPerSecond(type.unit()) < detail::TicksPerSecond(*coarsest)) coarsest = type.unit();
   }
   if (!quoted || !beside || beside->is_date()) return;
-  for (auto* value : values) {
-    if (value->is_untyped_null || !IsQuotedStringLiteral(*value)) continue;
-    if (beside->is_duration()) *value = LengthOfText(*value->literal_ast, *beside, true);
-    else if (const auto type = TypeOfTime(*value->literal_ast, *beside); type != *beside) *value = CoerceTo(st, std::move(*value), type, pos);
+  const auto text = [](const BoundVal& value) { return !value.is_untyped_null && IsQuotedStringLiteral(value); };
+  if (beside->is_duration()) {
+    for (auto* value : values)
+      if (text(*value)) *value = LengthOfText(*value->literal_ast, *beside, true);
+    return;
   }
+  const auto least = beside->is_time() ? Type::Time(*coarsest) : Type::Timestamp(*coarsest, beside->timezone());
+  const auto finer = [&](const BoundVal* value) { return text(*value) && TypeOfTime(*value->literal_ast, least) != least; };
+  if (!apart && std::ranges::none_of(values, finer)) return;
+  for (auto* value : values)
+    if (text(*value)) *value = CoerceTo(st, std::move(*value), TypeOfTime(*value->literal_ast, least), pos);
 }
 
 // A value that is looked for or compared, and nothing else, so that a month of an INTERVAL is one of 30 days.
@@ -3992,11 +4003,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Between: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       const auto side = [&](const ExprAst& arg) { return BindCompared(st, arg, cols, group_env, windows); };
       std::array<BoundVal, 3> ops{side(ast.args[0]), side(ast.args[1]), side(ast.args[2])};
+      ReadQuotedTimes(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
       if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
         Expr res = steps->Between();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
-      ReadQuotedTimes(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
       if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
