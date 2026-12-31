@@ -16,6 +16,7 @@
 
 #include "quixote/error.h"
 #include "quixote/runtime.h"
+#include "stack_guard.h"
 
 namespace quixote::sancho {
 // Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
@@ -71,7 +72,9 @@ std::string Message(Place place, const std::string& message, const std::string& 
 using Places = std::map<std::string, std::size_t, std::less<>>;
 
 struct Node;
-using NodePtr = std::unique_ptr<Node>;
+// Each node has one owner. It is no unique_ptr, because that would free a deep tree by one call for each level. An error at the end of the stack
+// frees the program there on Windows.
+using NodePtr = detail::TreePtr<Node>;
 
 // One way to read an `otherwise` that lacks brackets. It makes sense if one of `parts` can be missing.
 struct Reading {

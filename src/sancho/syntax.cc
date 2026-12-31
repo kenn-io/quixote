@@ -119,7 +119,7 @@ NodePtr WithDepth(Node node, std::size_t most_levels) {
   if (node.along)
     for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
   if (node.depth > most_levels) TooDeep(node.place, most_levels);
-  return std::make_unique<Node>(std::move(node));
+  return std::make_shared<Node>(std::move(node));
 }
 
 WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at, const Names* tables)

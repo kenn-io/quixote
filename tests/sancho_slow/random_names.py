@@ -743,8 +743,8 @@ def first_text(random, made):
 class DefinitionReader(Reader):
     """A definition of the pattern is about the table that is made, which whoever reads it calls like the pattern."""
     def __init__(self, random, m, at, refuses):
-        # `keep all` hands on the definitions, too. Without it a table of rows has the series and the time.
-        tables = [use.of if m.keeps_all else SimpleNamespace(things=[] if m.grouped else [thing for thing in (m.sym, m.time) if thing in use.of.things]) for use in m.uses]
+        # `keep all` hands on the definitions, too. Without it a table of rows has the series and the time, if there is one.
+        tables = [use.of if m.keeps_all else SimpleNamespace(things=[m.sym, m.time] if use.of.timed and not m.grouped else []) for use in m.uses]
         super().__init__(random, tables, above=m.above, parameters=m.parameters, given=True, call=m.pattern.name, refuses=refuses)
         self.its_own = [*(line for line in m.lines if line.kind == "line"), *m.keys, *m.own_ones[:at]]
 

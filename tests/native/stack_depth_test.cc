@@ -18,6 +18,7 @@
 #include "quixote/adbc.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "sancho/syntax.h"
 #include "scan.h"
 #include "small_stack.h"
 #include "sql/ast.h"
@@ -681,6 +682,18 @@ void DestroyStatementTest() {
   }
 }
 
+// The same for a program in Sancho, whose tree the parser and the checker hand on by moving it.
+void DestroyProgramTest() {
+  const auto plus = Repeat(" + 1", 900);
+  sancho::Uses uses;
+  auto parsed = std::make_unique<sancho::Program>(sancho::Parse(
+      "let many = 1" + plus + "\n\ninput t\n  ts : instant\n  x : float\n  define a = x" + plus + "\n\n" +
+      "table f(T, v = x" + plus + "): each row of T where x > 1" + Repeat(" and x > 1", 900) + "\n  y = " + Repeat("not ", 450) + "v > 1\n\n" +
+      "table r = f(t, " + Repeat("(", 400) + "x" + Repeat(" ^ 2)", 400) + ")\n\n" +
+      "table s: each row of t\n  y = max(history of x where x > 1" + Repeat(" or x > 2", 900) + ")\n  z = " + Repeat("1 if x > 2 else ", 450) + "2\n", uses));
+  OnSmallStack([&] { parsed.reset(); }, detail::kFrameScale * 32 * 1024);
+}
+
 void StackLeftTest() {
   // A system may round the size up or put its own data on the stack.
   const size_t left = detail::StackLeft();
@@ -730,6 +743,7 @@ int main() {
   OnSmallStack(StackLeftTest);
   OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
+  OnSmallStack(DestroyProgramTest, 16 * kSmallStack);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
 #ifdef __OPTIMIZE__

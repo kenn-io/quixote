@@ -558,41 +558,47 @@ class TableChecker {
   QUIXOTE_OWN_FRAME ValuePtr Condition(const Node& node, Asked& asked) {
     detail::CheckStack();
     switch (node.kind) {
-      case Node::Kind::Not: {
-        auto value = Condition(*node.parts[0], asked);
-        std::swap(asked.yes, asked.no);
-        const auto type = value->type;
-        return Make({.op = Op::Not, .type = type, .parts = {std::move(value)}});
-      }
-      case Node::Kind::And: case Node::Kind::Or: {
+      // Conditions nest as deep as a program likes, so what these make stands in frames that end before the next level begins.
+      case Node::Kind::Not: return Negated(Condition(*node.parts[0], asked), asked);
+      case Node::Kind::And: case Node::Kind::Or: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         const bool both = node.kind == Node::Kind::And;
         Asked right;
         auto a = Condition(*node.parts[0], asked);
-        auto b = [&] {
-          const Knowing knowing(known_, both ? asked.yes : asked.no);
-          return Condition(*node.parts[1], right);
-        }();
-        auto either = Intersection(both ? asked.no : asked.yes, both ? right.no : right.yes);
-        auto all = Union(std::move(both ? asked.yes : asked.no), std::move(both ? right.yes : right.no));
-        asked = both ? Asked{std::move(all), std::move(either)} : Asked{std::move(either), std::move(all)};
-        const Type type{Kind::Bool, a->type.optional || b->type.optional};
-        return Make({.op = both ? Op::And : Op::Or, .type = type, .parts = {std::move(a), std::move(b)}});
-      }
-      case Node::Kind::IsMissing: case Node::Kind::IsPresent: {
+        auto b = ConditionBehind(*node.parts[1], both ? asked.yes : asked.no, right);
+        return Joined(both, std::move(a), std::move(b), asked, right);
+      }();
+      case Node::Kind::IsMissing: case Node::Kind::IsPresent: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         const auto& of = *node.parts[0];
         const auto row = Row(of);
         const auto value = row ? OfFound(*row, Always(Seen(*row))) : Finished(Bind(of), of.place);
         (node.kind == Node::Kind::IsPresent ? asked.yes : asked.no) = row ? Facts{RowThere(*row)} : There(value);
         auto missing = Make({.op = Op::IsMissing, .type = {Kind::Bool, false}, .parts = {value}});
         return node.kind == Node::Kind::IsMissing ? missing : Make({.op = Op::Not, .type = {Kind::Bool, false}, .parts = {std::move(missing)}});
-      }
-      default: {
+      }();
+      default: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         auto value = Bind(node);
         if (value->type.kind != Kind::Bool)
           Refuse(node.place, value->type.kind == Kind::Missing ? "a condition is true or false, and this is missing" : "a condition is true or false, and this is of the type " + Name(value->type));
         return value;
-      }
+      }();
     }
+  }
+  QUIXOTE_OWN_FRAME static ValuePtr Negated(ValuePtr value, Asked& asked) {
+    std::swap(asked.yes, asked.no);
+    const auto type = value->type;
+    return Make({.op = Op::Not, .type = type, .parts = {std::move(value)}});
+  }
+  // The right side of an `and` or `or`, which counts only if these facts hold.
+  QUIXOTE_OWN_FRAME ValuePtr ConditionBehind(const Node& node, const Facts& facts, Asked& asked) {
+    const Knowing knowing(known_, facts);
+    return Condition(node, asked);
+  }
+  QUIXOTE_OWN_FRAME static ValuePtr Joined(bool both, ValuePtr a, ValuePtr b, Asked& asked, Asked& right) {
+    auto either = Intersection(both ? asked.no : asked.yes, both ? right.no : right.yes);
+    auto all = Union(std::move(both ? asked.yes : asked.no), std::move(both ? right.yes : right.no));
+    asked = both ? Asked{std::move(all), std::move(either)} : Asked{std::move(either), std::move(all)};
+    const Type type{Kind::Bool, a->type.optional || b->type.optional};
+    return Make({.op = both ? Op::And : Op::Or, .type = type, .parts = {std::move(a), std::move(b)}});
   }
 
   bool Grouped() const { return out_.kind != TableCore::Kind::Rows; }
@@ -1848,7 +1854,7 @@ class Meaning {
     if (defined.kind == Defined::Kind::Measure && kind_ == Of::Definition)
       Refuse(node.place, "the measure '" + node.text + "' is about many rows, and a definition is about one row", "a value of many rows has a name by `measure " + name_ + " = …`");
     const auto field = [](const Node& column, WrittenOut& out) {
-      return std::make_unique<Node>(Node{.kind = Node::Kind::Field, .place = out.Moved(column.place), .text = column.text});
+      return std::make_shared<Node>(Node{.kind = Node::Kind::Field, .place = out.Moved(column.place), .text = column.text});
     };
     auto body = WrittenOut(uses_, {std::make_shared<const std::string>(node.text), node.place}, MostLevels(), true, field).Body(*defined.body, node.condition.get());
     body->bracketed = true;
