@@ -242,6 +242,7 @@ bool IsStored(const BoundExpr& expr) {
 }
 
 // How many bytes texts take at most in all rows of the input that the statistics leave. That is `certain` if the metadata say it.
+constexpr double kTextRoom = 1.25;  // The memory for texts grows in steps.
 class TextSizes {
  public:
   // The conditions on the rows of the input are those of the lowest stage of `plan`.
@@ -425,7 +426,7 @@ class Looks {
       const auto texts = KeyTextBytes(*at.look);
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
-      const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + 1.25 * *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
+      const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }
@@ -455,14 +456,18 @@ class Looks {
 }  // namespace
 
 std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input) {
-  TextSizes out(input, grouping);
+  double all = 0;
+  bool counted = false;
   for (const auto& value : grouping.values) {
-    if (value->op != Op::CountDistinct && value->op != Op::Min && value->op != Op::Max) continue;
+    const bool pair = value->op == Op::CountDistinct;
+    if ((!pair && value->op != Op::Min && value->op != Op::Max) || (pair && std::exchange(counted, true))) continue;
     BoundPlan alone{{{{"text", value->left->type, true, {}}}, {}}, {value->left}};
     alone.upstream = grouping.upstream;
-    if (!out.Add(alone)) return {};
+    TextSizes sizes(input, grouping);
+    if (!sizes.Add(alone) || !sizes.certain) return {};
+    all += (pair ? kTextRoom : 2) * sizes.bytes;  // By measurement. Both steps have the texts of a min().
   }
-  return out.certain ? std::optional(out.bytes) : std::nullopt;
+  return all;
 }
 
 PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,

@@ -58,8 +58,8 @@ struct StageChoices {
     return spill && stage.many_groups;
   }
 };
-// How many bytes the texts take at most that a pair in the first of two steps keeps beside its keys, for all rows of the input that the
-// statistics leave: the operands of count(DISTINCT), min() and max(). Nothing if nobody can know.
+// What the texts beside the keys take at most in two steps, for all rows of the input that the statistics leave: the operands of
+// count(DISTINCT), min() and max(). Nothing if nobody can know.
 std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input);
 struct LookAt {
   std::shared_ptr<const GroupLook> look;

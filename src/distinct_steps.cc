@@ -48,8 +48,8 @@ std::optional<Type> TypeOfParts(const BoundExpr& operand, uint64_t rows) {
 TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
   uint64_t bytes = 0, parts = 0;
   bool text = false, unknown = false;
-  // By measurement. A group has more beside a wide number than beside others.
-  const auto size = [](const Type& type) { return type.id() == TypeId::Decimal128 ? 32 : 8; };
+  // By measurement. A group has more beside a wide number than beside others, and a text has a place and a length beside its bytes.
+  const auto size = [](const Type& type) { return type.id() == TypeId::Decimal128 ? 32 : type.has_byte_offsets() ? 20 : 8; };
   for (const auto& key : stage.keys) {
     text |= key->type.has_byte_offsets();
     unknown |= key->type.is_nested();
@@ -60,7 +60,8 @@ TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
     const bool pair = value->op == Op::CountDistinct, average = value->op == Op::Avg;
     unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && type.is_nested();
     // The parts of a sum of 64 bits have 128.
-    const auto part = type.integer_bits() == 64 && (average || value->op == Op::Sum) ? 16 : size(type);
+    const bool sum = average || value->op == Op::Sum, counts = value->op == Op::Count || value->op == Op::CountRows;
+    const auto part = counts ? 8 : type.integer_bits() == 64 && sum ? 16 : type.has_byte_offsets() && !pair ? 28 : size(type);
     bytes += average ? part + 8 : part;
     parts += pair ? 0 : average ? 2 : 1;
   }
