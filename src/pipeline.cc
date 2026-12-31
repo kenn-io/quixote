@@ -7928,7 +7928,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     size_t seat;
     bool begins, blocked;
   };
-  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}, owes = false](QueryState& query, std::size_t index) mutable {
+  // One turn of a context. `owes` tells whether the others have been spared a wake, and `passes` whether it leaves out stages below,
+  // which can have work.
+  auto turn = [stages, active = std::vector<std::shared_ptr<UnionWork>>{}, visits = std::vector<Visit>{}](
+                  QueryState& query, std::size_t index, bool& owes, bool& passes) mutable {
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
     auto release = [&] {
@@ -7938,19 +7941,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
-    bool passes = false;  // Whether it leaves out stages below, which can have work.
-    // Every way out. A context that is ready comes back at once, unless its own read or write is under way. If it does not come back,
-    // others can do what it has left out, and whoever has been spared a wake has to hear of that now.
-    const auto leave = [&](InvokeResult result) {
-      const bool back = result == InvokeResult::Ready && !query.HasOutstandingIO(index);
-      // A round of a recursion runs within a step. Only the loop around it knows if the context comes back.
-      if (owes && (!back || RunsAStep())) {
-        owes = false;
-        if (back) owes_wake = true;
-        else if (passes || result == InvokeResult::Ready) query.Wake();
-      }
-      return result;
-    };
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
     bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
@@ -7989,7 +7979,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) { pass(); continue; }
       if (stage.output->stopped) { pass(); continue; }
       if (stage.output->finished.load(std::memory_order_acquire)) {
-        if (last) { flush_deferred(); return leave(InvokeResult::Finished); }
+        if (last) { flush_deferred(); return InvokeResult::Finished; }
         i = stage.begin;
         continue;
       }
@@ -8026,7 +8016,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
         passes = true;
-        return leave(InvokeResult::Waiting);
+        return InvokeResult::Waiting;
       }
       release();
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
@@ -8041,10 +8031,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         continue;
       }
       // It waits for a read that has ended by now. Another file must not come before that, because nobody else can go on here.
-      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return leave(InvokeResult::Ready);
-      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return leave(result);
-      if (last && result == InvokeResult::Finished) return leave(result);
-      if (query.IsTerminal()) return leave(InvokeResult::Cancelled);
+      if (result == InvokeResult::Waiting && query.BegunIO(index) != begun && !query.HasOutstandingIO(index)) return InvokeResult::Ready;
+      if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
+      if (last && result == InvokeResult::Finished) return result;
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
       const bool blocked = result == InvokeResult::OutputBlocked;
       if (blocked && !visits.empty()) visits.back().blocked = true;
       if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
@@ -8082,12 +8072,26 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       // channel wait can fall through, but a context with a pending read must yield.
       if (result == InvokeResult::Waiting && query.HasOutstandingIO(index)) {
         passes = true;
-        return leave(result);
+        return result;
       }
       if (stage.parts && result == InvokeResult::Waiting) visits.push_back({&stage, i, i, index, true, false});
     }
     flush_deferred();
-    return leave(InvokeResult::Waiting);
+    return InvokeResult::Waiting;
+  };
+  return {[turn = std::move(turn), owes = false](QueryState& query, std::size_t index) mutable {
+    bool passes = false;
+    const auto result = turn(query, index, owes, passes);
+    // A context that is ready comes back at once, unless its own read or write is under way. If it does not come back, others can do
+    // what it has left out, and whoever has been spared a wake has to hear of that now.
+    const bool back = result == InvokeResult::Ready && !query.HasOutstandingIO(index);
+    // A round of a recursion runs within a step. Only the loop around it knows if the context comes back.
+    if (owes && (!back || RunsAStep())) {
+      owes = false;
+      if (back) owes_wake = true;
+      else if (passes || result == InvokeResult::Ready) query.Wake();
+    }
+    return result;
   }, limit, false, std::move(cancel)};
 }
 }  // namespace quixote::detail
