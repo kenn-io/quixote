@@ -271,7 +271,7 @@ void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk) {
 
 int main(int argc, char** argv) {
   const Directory disk;
-  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10};
+  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10};
   const bool all = argc > 3;
   const size_t part = all ? std::stoul(argv[2]) : 0, parts = all ? std::stoul(argv[3]) : 1;
   size_t number = 0;
@@ -294,7 +294,6 @@ int main(int argc, char** argv) {
     }
   }
   // A merge of many small parts by several contexts. The first part has to go on where it was, and the others begin again.
-  sort_step_rows.piece = 1 << 10;
   const Shape many{"many batches", std::vector<int64_t>(60, 400)};
   for (const bool ordered : {true, false}) {
     const Sort sort{many, By::Numbers, {}, false, 4, ordered};

@@ -66,7 +66,17 @@ std::vector<std::string> InMemory(const std::string& sql) {
   return std::move(rows.rows);
 }
 
-struct Outcome { std::vector<std::string> rows; uint64_t written = 0, most = 0; bool divided = false, failed = false; };
+struct Outcome { std::vector<std::string> rows; uint64_t written = 0, most = 0; size_t files = 0; bool divided = false, failed = false; };
+
+// How many files this process has open. Zero where nobody says.
+size_t OpenFiles() {
+  std::error_code error;
+  size_t files = 0;
+#if defined(__linux__) || defined(__APPLE__)
+  for (std::filesystem::directory_iterator file("/dev/fd/", error), end; !error && file != end; file.increment(error)) ++files;
+#endif
+  return files;
+}
 
 // Runs a query. For a stream, `seed` decides in which order the steps come, and between two batches the reader lets everything
 // run that can. A table is made by threads.
@@ -79,6 +89,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
   Outcome out;
   Rows rows;
   const auto divided = MergeParts::Divided().load();
+  const auto files = OpenFiles();
   {
     Session session(runtime, memory);
     session.RegisterTable("numbers", Numbers());
@@ -92,6 +103,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
           order->RunAll();
           CHECK(stream.WaitFor(std::chrono::milliseconds(0)));  // Otherwise a context was not woken.
           out.most = std::max(out.most, runtime->stats().working_live_bytes);
+          if (rows.rows.empty()) out.files = OpenFiles() - std::min(files, OpenFiles());
           const auto batch = stream.Next();
           if (!batch) break;
           rows.Add(*batch);
@@ -158,6 +170,22 @@ void AllKeysEqual(const std::filesystem::path& disk) {
   const auto got = OnDisk(sql, 6, 2 << 20, 5, false, disk, 6 << 10);
   CHECK(got.divided && got.most < 1 << 20 && got.rows == InMemory(sql));
 }
+// With so little memory that a block has to be shorter than usual, one context merges, and there are no lists of blocks. As-of
+// joins with two sorts in 350 KiB failed when they had those.
+void OneContextWithLittleMemory(const std::filesystem::path& disk) {
+  const std::string sql = "SELECT i, a FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
+  CHECK(!OnDisk(sql, 6, 1 << 20, 3, false, disk, 64 << 10).divided && OnDisk(sql, 6, 2 << 20, 3, false, disk, 8 << 10).divided);
+}
+
+// A process may often have only 256 files open, and a query can have many sorts. So several runs share a file.
+void FewOpenFiles(const std::filesystem::path& disk) {
+  const std::string sql = "SELECT i, a FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
+  for (const size_t contexts : {1, 6}) {
+    const auto got = OnDisk(sql, contexts, 512 << 10, 3, false, disk, 1 << 10);
+    std::cout << "  " << contexts << " contexts: " << got.files << " files, " << (got.written >> 10) << " KiB written" << std::endl;
+    CHECK(got.rows.size() == 150'000 && got.written > 4 << 20 && got.files <= 4);
+  }
+}
 }  // namespace
 
 int main() {
@@ -165,4 +193,6 @@ int main() {
   RUN(RandomSorts(disk.path));
   RUN(ASlowReader(disk.path));
   RUN(AllKeysEqual(disk.path));
+  RUN(OneContextWithLittleMemory(disk.path));
+  RUN(FewOpenFiles(disk.path));
 }
