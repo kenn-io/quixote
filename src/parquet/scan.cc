@@ -2321,8 +2321,9 @@ bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
 }
 
 // The next part if a context may take it. Each one holds the pages and the values that it works on. So a further one
-// starts only if there is room for that beside what the others will still take. The first one always starts, and nobody
-// waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
+// starts only if there is room for that beside what the others will still take. The first one starts without room too, but
+// not before the rows of those before it are out of the way. Nobody waits with a part in hand: the parts are taken in the
+// order of their rows, which a stage can need.
 std::optional<State::Part> State::MayRead(Context& context, bool larger) {
   EndRead(context);
   if (std::exchange(context.rests, std::nullopt)) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
@@ -2334,14 +2335,18 @@ std::optional<State::Part> State::MayRead(Context& context, bool larger) {
     context.starting = needs;
     const bool first = counts_->readers.fetch_add(1, std::memory_order_seq_cst) == 0;
     const auto starting = counts_->starting.fetch_add(context.starting, std::memory_order_seq_cst);
-    if (first || !part.range || HasRoom(starting, needs)) {
+    if (!part.range || (first && !counts_->InUse()) || HasRoom(starting, needs)) {
       if (noted) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
       return part;
     }
     context.counted = false;
     counts_->starting.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
-    // If all others have ended meanwhile, nobody would wake this one.
-    if (counts_->readers.fetch_sub(1, std::memory_order_seq_cst) == 1) continue;
+    // If all others have ended meanwhile, nobody would wake this one but the step that works on the last of their rows.
+    if (counts_->readers.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+      counts_->held_back.store(true, std::memory_order_seq_cst);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (!counts_->InUse()) continue;
+    }
     if (noted) {
       context.rests = room;
       return {};

@@ -279,7 +279,7 @@ class KeyOrder {
   // On Parallel, run each slice in any order until it returns true, before
   // the next Step. Each call visits at most about quantum rows.
   Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
-  // Takes the index for so many rows and as much again to move them, before the first step. All steps are serial then.
+  // Takes the index for so many rows and as much again to move them, before the first step.
   void Reserve(std::size_t count);
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
@@ -287,8 +287,7 @@ class KeyOrder {
   // Forgets all but the first `count` rows, from Sorted on.
   void Keep(std::size_t count);
   Entry operator[](std::size_t i) const { return compact_ ? Decode(compact_[i]) : entries_[i]; }
-  // Select the representation once per output chunk. Spill runs are
-  // always serial and use the wide index.
+  // Select the representation once per output chunk. An index that was reserved is wide, as in the runs of a sort on disk.
   bool compact() const { return compact_ != nullptr; }
   std::span<const Entry> wide_rows() const { return {entries_, count_}; }
   auto compact_rows(std::size_t begin, std::size_t count) const {
@@ -296,6 +295,11 @@ class KeyOrder {
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
   std::size_t slices() const { return active_; }
+  // What its index takes, with the room to move it.
+  uint64_t bytes() const {
+    const uint64_t rows = std::max(count_, reserved_);
+    return rows * ((!!entries_ + !!scratch_) * sizeof(Entry) + (!!compact_ + !!compact_scratch_) * sizeof(uint64_t));
+  }
   // Whether it has all the memory that it takes.
   bool has_index() const { return compact_scratch_ || scratch_; }
   bool RunSlice(std::size_t slice);

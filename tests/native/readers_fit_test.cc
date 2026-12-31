@@ -2,9 +2,11 @@
 // With little memory, only as many contexts read a Parquet file at once as there is room for.
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "parquet/file.h"
 #include "pipeline.h"
 #include "query.h"
+#include "quixote/aggregate_function.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -20,6 +22,7 @@
 #include <latch>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -254,7 +257,9 @@ void NoReadersWithoutAPart(const std::string& path) {
 // all threads do not. So they have to count their readers together.
 void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
   constexpr int kFiles = 12;
-  constexpr uint64_t kPageRows = 160'000, kThreads = 4, kMemory = 6 << 20;  // A page has 1.2 MiB, twice.
+  // A page has 1.2 MiB, and its reader needs 3. Two more pages can be in use then, by threads that stand still with a batch
+  // of theirs. So with less than 6.4 MiB some orders do not fit, also with one file after the other.
+  constexpr uint64_t kPageRows = 160'000, kThreads = 4, kMemory = 7 << 20;
   const auto query_bytes = ReadAheadSettings().query_bytes.exchange(kMemory / kThreads);
   // Numbers that need all of their 64 bits.
   const auto rows = "SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kPageRows) + ") t(i)";
@@ -274,6 +279,50 @@ void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
     std::optional<Query> all;
     for (const auto& file : files) all = all ? all->UnionAll(ScanParquet(session, file)) : ScanParquet(session, file);
     CHECK(Values(all->Filter(Col("x").Greater(Lit(int64_t{0}))).Select({CountRows().Alias("n")}).Collect()) == positive);
+  }
+  ReadAheadSettings().query_bytes = query_bytes;
+}
+
+// A thread can stand still for long while it works on rows. Here three of four do so, each with rows of another file, and the
+// fourth one goes on. The readers of those files have ended, so it would be the only one, but those rows are still in memory.
+// With the files one after the other, 5 MiB are enough for every order of the steps.
+void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
+  constexpr uint64_t kThreads = 4, kMemory = 5 << 20;
+  const auto [runtime, order] = ChosenOrder::Make({kThreads, 2, 2 * kMemory});
+  Session session(runtime, kMemory);
+  std::set<int64_t> held;
+  uint64_t turn = 0;
+  session.RegisterAggregate("held_rows", Aggregate<int64_t>{
+      .arguments = {Type::Int64, Type::Int64}, .result = Type::Int64,
+      .create = [](const AggregateRequest&) { return int64_t{0}; },
+      .update = [&, order = order](const Batch& rows, AggregateStates<int64_t> states) {
+        for (size_t i = 0; i < states.size(); ++i) ++states[i];
+        const auto& column = Columns(rows)[0];
+        int64_t file;
+        std::memcpy(&file, column.values.data() + column.offset * sizeof(file), sizeof(file));
+        if (held.size() == kThreads - 1 || held.contains(file) || ++turn % 2) return;
+        held.insert(file);
+        order->RunOthers();
+        held.erase(file);
+      },
+      .merge = [](AggregateStates<int64_t> from, AggregateStates<int64_t> into) { for (size_t i = 0; i < from.size(); ++i) into[i] += from[i]; },
+      .finish = [](AggregateStates<const int64_t> states) {
+        std::vector<Cell> counts;
+        for (size_t i = 0; i < states.size(); ++i) counts.push_back(states[i]);
+        return FixtureBatch({{{"n", Type::Int64, true, {}}}, {}}, {counts});
+      }});
+  // The files of the test above.
+  std::optional<Query> all;
+  for (int64_t i = 0; i < 12; ++i) {
+    auto file = ScanParquet(session, (dir / ("union" + std::to_string(i) + ".parquet")).string()).Select({Lit(i).Alias("file"), Col("x")});
+    all = all ? all->UnionAll(file) : file;
+  }
+  session.RegisterQuery("files", *all);
+  const auto query_bytes = ReadAheadSettings().query_bytes.exchange(kMemory / kThreads);
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    order->Seed(seed);
+    auto stream = session.Sql("SELECT held_rows(file, x) FROM files WHERE x > 0").Stream();
+    CHECK(order->TakeAll(stream) == 1);
   }
   ReadAheadSettings().query_bytes = query_bytes;
 }
@@ -304,4 +353,5 @@ int main() {
   WindowsShareAQuarter(large, kLargeRows);
   NoReadersWithoutAPart(path);
   FilesOfAUnionFitTogether(dir);
+  RowsInUseCountAfterTheirReader(dir);
 }
