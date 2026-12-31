@@ -274,7 +274,8 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 **Whose column is a bare name?** In a table line, a window, or a group, `size` in a condition is the column of the rows that are chosen. In a condition about
 rows of *another* table it is that of the current row, so write `q.size` for theirs. If both tables have a `size` and a comparison says nothing about the
 rows, as in `count(q where size > 100)`, the program is refused, because it would count all of them or none. Write `q.size`, or `trades.size` if you mean
-the current row. The same holds for an argument by itself, as in `arg_max(q.bid, size)`.
+the current row. The same holds for an argument by itself, as in `arg_max(q.bid, size)`, and for each comparison inside of an `and`, an `if` or an
+`otherwise`. A name alone can stand for a missing value of the rows: `q.open otherwise open`.
 
 ## What is slow
 
