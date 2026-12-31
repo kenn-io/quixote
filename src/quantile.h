@@ -44,6 +44,7 @@ auto VisitCollectedType(const Type& type, Visit visit) {
     case TypeId::Int64:
     case TypeId::kDate64:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Timestamp: return visit(int64_t{});
     default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }

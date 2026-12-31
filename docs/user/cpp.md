@@ -49,10 +49,11 @@ the query uses them.
   `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
-  for a naive timestamp. For another unit or time zone, or a time of day, use
+  for a naive timestamp. For another unit or time zone, a time of day or a length of time, use
   `LitTicks` with a count in the unit of the type:
-  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))` or
-  `LitTicks(seconds, Type::Time(TimeUnit::Second))`. `LitNull(type)` is a null.
+  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))`,
+  `LitTicks(seconds, Type::Time(TimeUnit::Second))` or
+  `LitTicks(5000, Type::Duration(TimeUnit::Milli))`. `LitNull(type)` is a null.
   Dates use `std::chrono::sys_days`. Check type descriptors with
   `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`, `Type::Binary()`,
   `Type::TimestampUtc()` and `Type::TimestampUs()`.
@@ -684,7 +685,7 @@ The details:
   with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
   with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
   `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
-  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  dates, times, timestamps and intervals, in the unit of the type: a `Date32` counts days and a
   `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
   the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or

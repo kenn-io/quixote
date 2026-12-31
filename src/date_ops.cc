@@ -180,6 +180,71 @@ bool DiffTemporalValues(int64_t end_raw, Type end_type, int64_t start_raw, Type 
   return true;
 }
 
+// How many ticks of the finer one of two units a tick of either type is.
+std::pair<int64_t, int64_t> FinerTicks(const Type& a, const Type& b) {
+  const auto second = [](const Type& type) { return type == Type::Date32 ? 1 : type.is_date() ? 1000 : TicksPerSecond(type.unit()); };
+  const auto finer = std::max(second(a), second(b));
+  const auto ticks = [&](const Type& type) { return type == Type::Date32 ? 86400 * finer : finer / second(type); };
+  return {ticks(a), ticks(b)};
+}
+
+bool CalculateWide(const BoundExpr& expr, int64_t left, int64_t right, int64_t& output) {
+  const auto [left_ticks, right_ticks] = FinerTicks(expr.left->type, expr.right->type);
+  const auto a = Int128{left} * left_ticks, b = Int128{right} * right_ticks;
+  Int128 result = 0;
+  switch (static_cast<Op>(expr.value)) {
+    case Op::Add: result = a + b; break;
+    case Op::Subtract: result = a - b; break;
+    case Op::Divide: output = std::bit_cast<int64_t>(static_cast<double>(a) / static_cast<double>(b)); return true;
+    case Op::IntDivide: if (!b) return false; result = a / b; break;
+    default: if (!b) return false; result = a % b; break;
+  }
+  output = static_cast<int64_t>(result);
+  return output == result;
+}
+
+// `ticks` times `factor`, divided by `divisor`. What lies between two ticks is cut off, or `round`s to the nearest and the even one of
+// two that are as near. False if it does not fit, or without a divisor.
+bool ScaleTicks(int64_t ticks, Int128 factor, Int128 divisor, bool round, int64_t& output) {
+  using UInt128 = unsigned __int128;
+  if (!divisor) return false;
+  const bool negative = (ticks < 0) != ((factor < 0) != (divisor < 0));
+  const auto magnitude = [](Int128 value) { return value < 0 ? -static_cast<UInt128>(value) : static_cast<UInt128>(value); };
+  const auto count = magnitude(ticks), times = magnitude(factor), by = magnitude(divisor);
+  UInt128 whole, rest;
+  if (times <= UINT64_MAX) {
+    whole = count * times / by, rest = count * times % by;
+  } else {
+    // The product of a tick and a DECIMAL has up to 190 bits. So its quotient grows with each bit of the ticks, and the rest stays below
+    // the divisor, which has 127 bits.
+    const auto more = times % by;
+    whole = rest = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+      const bool set = count >> bit & 1;
+      rest = 2 * rest;
+      whole = 2 * whole + (rest >= by);
+      if (rest >= by) rest -= by;
+      if (set) rest += more;
+      if (rest >= by) rest -= by, ++whole;
+    }
+    UInt128 large;
+    if (__builtin_mul_overflow(count, times / by, &large) || __builtin_add_overflow(whole, large, &whole)) return false;
+  }
+  if (round && (rest > by - rest || (rest == by - rest && whole % 2))) ++whole;
+  if (whole > static_cast<UInt128>(INT64_MAX) + negative) return false;
+  output = static_cast<int64_t>(negative ? -whole : whole);
+  return true;
+}
+
+// A length of time and a number that DOUBLE could not hold. A whole number cuts, as it does with other integers.
+bool ScaleByNumber(const BoundExpr& expr, int64_t ticks, Int128 number, int64_t& output) {
+  const auto& type = expr.right->type;
+  const bool decimal = type.id() == TypeId::Decimal128;
+  const auto one = decimal ? DecimalPower(type.scale()) : Int128{1};
+  if (!decimal) number = static_cast<uint64_t>(number);  // A lane has its bits.
+  return static_cast<Op>(expr.value) == Op::Multiply ? ScaleTicks(ticks, number, one, decimal, output) : ScaleTicks(ticks, one, number, decimal, output);
+}
+
 // Seconds since 1970 or, of a time, since midnight.
 class EpochOf {
  public:
@@ -204,6 +269,7 @@ bool DateValue(const BoundExpr& expr, int64_t left, int64_t right, int64_t& outp
       return AddIntervalValue(left, type, expr.type, static_cast<IntervalUnit>(expr.value), right, output);
     case Op::DateDiff:
       return DiffTemporalValues(left, type, right, expr.right->type, static_cast<IntervalUnit>(expr.value), output);
+    case Op::WideTicks: return CalculateWide(expr, left, right, output);
     case Op::Epoch:
       output = std::bit_cast<int64_t>(EpochOf(type)(left));
       return true;
@@ -260,6 +326,7 @@ class DateBlocks {
       case Op::DateAddInterval: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Month ? AddMonths(rows, to, outside) : AddTicks(rows, to);
       case Op::TimeBucket: return StartBuckets(rows, to, outside);
       case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to, outside) : DiffTicks(rows, to);
+      case Op::WideTicks: return AddTwoUnits(rows, to);
       default: break;
     }
     left_days_.Load(left_, rows, days_, a_, outside);
@@ -397,6 +464,26 @@ class DateBlocks {
     ForAll(rows.count, [&](uint64_t i) { overflow |= __builtin_sub_overflow(a_[i], b_[i], &to[i]); });
     return !overflow;
   }
+  // Mostly both fit into the finer unit. If one does not, the rows are done one by one, as other operators are.
+  bool AddTwoUnits(const LaneRows& rows, int64_t* to) {
+    const auto op = static_cast<Op>(expr_.value);
+    if (op != Op::Add && op != Op::Subtract) return false;
+    LoadLanes(left_, rows, a_);
+    LoadLanes(right_, rows, b_);
+    const auto [left_ticks, right_ticks] = FinerTicks(expr_.left->type, expr_.right->type);
+    bool overflow = false;
+    const auto calculate = [&, x = left_ticks, y = right_ticks](const auto& both) {
+      ForAll(rows.count, [&](uint64_t i) {
+        int64_t a, b;
+        overflow |= __builtin_mul_overflow(a_[i], x, &a);
+        overflow |= __builtin_mul_overflow(b_[i], y, &b);
+        overflow |= both(a, b, &to[i]);
+      });
+    };
+    if (op == Op::Add) calculate([](int64_t a, int64_t b, int64_t* sum) { return __builtin_add_overflow(a, b, sum); });
+    else calculate([](int64_t a, int64_t b, int64_t* difference) { return __builtin_sub_overflow(a, b, difference); });
+    return !overflow;
+  }
   bool Units(const Type& type, uint64_t count, LaneBlock& ticks) const {
     constexpr int64_t kPerDay[] = {24, 1440, 86400, 86400'000, 86400'000'000};
     const auto units = kPerDay[expr_.value - static_cast<int64_t>(IntervalUnit::Hour)], day = TicksPerDay(type);
@@ -454,8 +541,10 @@ void YearsOfColumn(const Vector& dates, std::span<int64_t> years) {
 void EvaluateRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t row, LaneStatus& status, int64_t& to) {
   to = 0;
   if (!status.Needs(row)) return;
-  const auto value = static_cast<int64_t>(ReadLane(left, row)), other = expr.right ? static_cast<int64_t>(ReadLane(right, row)) : 0;
-  if (!DateValue(expr, value, other, to)) status.Fail(row);
+  const auto value = static_cast<int64_t>(ReadLane(left, row));
+  const auto other = expr.right ? ReadLane(right, row) : 0;
+  const bool number = expr.op == Op::WideTicks && (expr.right->type == Type::UInt64 || expr.right->type.id() == TypeId::Decimal128);
+  if (!(number ? ScaleByNumber(expr, value, other, to) : DateValue(expr, value, static_cast<int64_t>(other), to))) status.Fail(row);
 }
 }  // namespace
 
@@ -509,7 +598,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
   switch (expr.op) {
     case Op::Year: case Op::Quarter: case Op::Month: case Op::Week: case Op::Day: case Op::DayOfYear: case Op::DayOfWeek:
     case Op::IsoDayOfWeek: case Op::Hour: case Op::Minute: case Op::Second: case Op::Epoch: case Op::LastDay:
-    case Op::DateAddInterval: case Op::DateDiff: break;
+    case Op::DateAddInterval: case Op::DateDiff: case Op::WideTicks: break;
     case Op::DateTrunc:
       // The other units have the same length everywhere.
       if (static_cast<DateUnit>(expr.value) <= DateUnit::Month) break;
@@ -530,7 +619,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
     YearsOfColumn(left, out.values);
     return true;
   }
-  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::TimeBucket || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
+  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::TimeBucket || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff || expr.op == Op::WideTicks, out, result);
   out.values.resize(count);
   result.kind = Vector::Integers;
   result.values = reinterpret_cast<const std::byte*>(out.values.data());

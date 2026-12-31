@@ -188,8 +188,13 @@ class DateFunctionBinder {
 
   // Like second(), but in milliseconds or microseconds, so they count the seconds too, as in DuckDB.
   BoundVal PartsOfMinute(int64_t parts) {
-    Arguments(1, "a timestamp or time");
+    Arguments(1, "a timestamp, a time or an interval");
     auto v = Argument(0, Type::TimestampUs());
+    if (v.type.is_duration()) {
+      const auto second = detail::TicksPerSecond(v.type.unit());
+      auto ticks = v.expr.Modulo(LitTicks(60 * second, v.type)).Cast(Type::Int64);
+      return Value(second >= parts ? ticks.IntDivide(Lit(second / parts)) : ticks.Multiply(Lit(parts / second)), Type::Int64);
+    }
     if (!v.type.is_time()) v = Temporal(0, std::move(v));
     if (v.type.is_date()) v = CoerceTo(st_, std::move(v), Type::Timestamp(TimeUnit::Milli), ast_.args[0].pos);
     return Value(detail::ExprAccess::PartsOfMinute(std::move(v.expr), parts), Type::Int64);

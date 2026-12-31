@@ -953,15 +953,19 @@ struct BoundMetadata {
     parts.reserve(inputs.size());
     data.schema = table ? table->schema() : decoded.front().schema;
     if (!table) data.unread = decoded.front().unread;
+    // The same types, but lengths of time where any file has them. Those with two units have no type, whatever stands between them.
+    std::vector<Type> noted;
+    for (const auto& field : data.schema.fields) noted.push_back(field.type);
     for (size_t f = 0; f < files.size(); ++f)
       for (size_t c = 0; c < data.schema.fields.size(); ++c) {
         auto& field = data.schema.fields[c];
         const auto& other = decoded[f].schema.fields[c];
         field.nullable |= other.nullable;
-        if (field.type == other.type) continue;
-        auto type = TypeForBoth(field.type, other.type);
-        if (!type) RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
+        if (field.type == other.type && noted[c] == other.type) continue;
+        auto type = TypeForBoth(field.type, other.type), length = TypeForBoth(noted[c], other.type, true);
+        if (!type || !length) RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
         field.type = std::move(*type);
+        noted[c] = std::move(*length);
       }
     uint64_t ordinal = 0;
     for (size_t f = 0; f < files.size(); ++f) {
@@ -1518,6 +1522,7 @@ class Plan final : public ScanPlan {
         case TypeId::Timestamp:
         case TypeId::kTime32:
         case TypeId::kTime64:
+        case TypeId::kDuration:
         case TypeId::Decimal128:
           return true;
         default:
@@ -1929,7 +1934,7 @@ void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
     const auto type = plan_.schema().fields[selected_[slot]].type;
     // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
     const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
-        type.id() == TypeId::Timestamp || type.is_time() || type.id() == TypeId::Decimal128;
+        type.has_unit() || type.id() == TypeId::Decimal128;
     if (!plain || std::ranges::find(output_columns_, slot) != output_columns_.end() ||
         std::ranges::any_of(keys, [&](const auto& key) { return key.column == slot; })) continue;
     std::vector<std::shared_ptr<const BoundExpr>> negations;
