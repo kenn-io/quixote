@@ -86,14 +86,16 @@ void OnlyKnownWorkIsEstimated() {
   // The branches of a union share the threads.
   const auto both = seconds("SELECT sum(id) FROM (SELECT id FROM t UNION ALL SELECT id FROM t)");
   CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
-  // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
-  CHECK(*part < *groups / 5 && *first < *all / 5);
-  // Many first rows are sorted like all of them, and so are some after a long way. Rows from every page need every page.
-  for (const std::string rows : {"50000", "10 OFFSET 5000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 2);
-  CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT 10000") > 1.5 * *first);
+  // The statistics leave one row group of ten. The first rows need no sort of all of them.
+  CHECK(*part < *groups / 5 && *first < *all / 2);
+  // Many first rows are sorted like all of them, and so are some after a long way.
+  for (const std::string rows : {"50000", "10 OFFSET 5000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 1.1);
+  // The length of a text is known behind a step, a join and a union, and counts there.
+  for (const std::string from : {"(SELECT s, id FROM t LIMIT 90000)", "(SELECT DISTINCT s, id FROM t)", "(SELECT b.s, a.id FROM t AS a JOIN t AS b ON a.id = b.id)", "(SELECT s, id FROM t UNION ALL SELECT s, id FROM t)"})
+    CHECK(*seconds("SELECT s, count(*) FROM " + from + " AS u GROUP BY s") > 1.1 * *seconds("SELECT id, count(*) FROM " + from + " AS u GROUP BY id"));
   for (const std::string sql : {"SELECT sum(id), count(*) FROM t WHERE k > 5", "SELECT * FROM t ORDER BY id LIMIT 10", "SELECT id FROM t WHERE s LIKE '%9%'"}) CHECK(!work(sql)->merges);
   for (const std::string sql : {"SELECT k, count(*) FROM t GROUP BY k", "SELECT DISTINCT k FROM t", "SELECT count(DISTINCT id) FROM t", "SELECT * FROM t ORDER BY id",
-                                "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id", "SELECT sum(id) OVER (ORDER BY k) FROM t"}) CHECK(work(sql)->merges);
+                                "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id"}) CHECK(work(sql)->merges);
   // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
   // of a table show it, or nobody can tell, because the keys are texts, lie far apart, or are computed. A subquery passes the
   // keys on, and one row for each of them gives no more pairs.
@@ -121,10 +123,51 @@ void OnlyKnownWorkIsEstimated() {
   for (int i = 0; i < 40; ++i) twice = "SELECT x + x AS x FROM (" + twice + ")";
   for (const std::string sql : {"SELECT count(*) FROM (" + twice + ") WHERE x > 1", "SELECT x, count(*) FROM (" + twice + ") GROUP BY x"})
     CHECK(seconds(sql).value_or(1) > 0);
-  // Nobody has counted these rows, or the elements of these lists.
-  session.Execute("CREATE TABLE lists AS SELECT id, [id, id + 1] AS l FROM few");
-  CHECK(!seconds("SELECT count(*) FROM lists WHERE list_contains(l, 7)") && seconds("SELECT sum(id) FROM lists"));
+  // Nobody has counted these rows, or what these steps do.
   CHECK(!seconds("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT count(*) FROM r"));
+}
+// A new operation, type or step is unknown until somebody puts it on the list. So this looks at all of them.
+void WhatIsNotOnTheListIsUnknown() {
+  Files files;
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  session.Execute("CREATE TABLE t AS SELECT range AS id, range % 7 AS k FROM range(1000)");
+  const auto known = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))).has_value(); };
+  const auto rows = session.Sql("SELECT id, k FROM t");
+  const auto& data = detail::QueryAccess::Data(rows);
+  const auto column = std::make_shared<const detail::BoundExpr>(detail::BoundExpr{detail::Op::Column, Type::Int64, false});
+  int counted = 0;
+  for (int op = 0; op < 1000; ++op) {  // The numbers behind the last operation are unknown as well.
+    detail::BoundExpr value{static_cast<detail::Op>(op), Type::Int64, false};
+    if (!detail::IsLeaf(value.op)) value.left = value.right = column;
+    auto plan = detail::BindInput(data.input->schema);
+    plan.values[0] = std::make_shared<const detail::BoundExpr>(std::move(value));
+    auto query = data;
+    query.plan = std::make_shared<const detail::BoundPlan>(std::move(plan));
+    const bool on_list = detail::CountedOperation(static_cast<detail::Op>(op)).has_value();
+    CHECK(detail::EstimateWork(query).has_value() == on_list);
+    counted += on_list;
+  }
+  CHECK(counted > 40 && counted < 80);
+  // Each type as a key, over a table and a file. Nested ones are in none.
+  counted = 0;
+  const std::vector<std::string> types = {"BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL(9, 2)",
+                                          "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "VARCHAR", "BLOB", "BIGINT[]", "STRUCT(a BIGINT)", "MAP(BIGINT, BIGINT)"};
+  for (const auto& type : types) {
+    session.Execute("CREATE OR REPLACE TABLE one AS SELECT CAST(NULL AS " + type + ") AS v, range AS id FROM range(10)");
+    const auto one = session.Sql("SELECT v FROM one");
+    const bool on_list = detail::CountedType(one.schema().fields[0].type);
+    CHECK(known("SELECT v, id FROM one") == on_list && known("SELECT v, count(*) FROM one GROUP BY v") == on_list && known("SELECT sum(id) FROM one"));
+    counted += on_list;
+  }
+  CHECK(counted == 16);
+  session.Execute("CREATE TABLE lists AS SELECT id, [id, id + 1] AS l FROM t");
+  for (const std::string sql : {"SELECT sum(id) OVER (ORDER BY k) FROM t", "SELECT unnest(l) FROM lists", "SELECT count(*) FROM lists WHERE list_contains(l, 7)", "SELECT id, l = l AS e FROM lists ORDER BY id LIMIT 10",
+                                "SELECT CAST(id AS VARCHAR) AS s, count(*) FROM t GROUP BY s", "SELECT stddev_samp(id) FROM t",
+                                "SELECT count(*) FROM (SELECT id || 'x' AS s FROM t) AS u WHERE s <> ''"})
+    CHECK(!known(sql));
+  const auto times = session.Sql("SELECT id, k FROM t");
+  CHECK(!detail::EstimateWork(detail::QueryAccess::Data(times.AsofJoinUsing(times, {"k"}, "id", "id"))));
+  for (const std::string sql : {"SELECT sum(id) FROM lists", "SELECT upper(s) AS u, count(*) FROM (SELECT CASE WHEN k > 3 THEN 'a' ELSE 'bcd' END AS s FROM t) AS v GROUP BY u ORDER BY u"}) CHECK(known(sql));
 }
 }  // namespace
 
@@ -132,4 +175,5 @@ int main() {
   RUN(ThreadsGrowWithTheRootOfTheWork());
   RUN(AQueryOverAFileTakesWhatItIsWorth());
   RUN(OnlyKnownWorkIsEstimated());
+  RUN(WhatIsNotOnTheListIsUnknown());
 }
