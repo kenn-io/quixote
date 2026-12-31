@@ -13,6 +13,7 @@ The checker has to make the same of both. Where the reader cannot know what a na
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 from types import SimpleNamespace
@@ -137,6 +138,23 @@ class Joined:
         return self.form.format(*(part.write(to) for part in self.parts))
 
 
+class If(Joined):
+    """If this is about the row of a condition around it and what it asks is not, a name in there can be meant for that row. So one that its table has, too, is refused."""
+    def __init__(self, value, condition, other):
+        super().__init__("({} if {} else {})", value, condition, other)
+
+    def write(self, to):
+        row = to.rows[-1] if to.rows else None
+        about = [any(getattr(part, "front", None) is row for part in parts_of(value)) for value in self.parts]
+        if row is None or about[1] or not any(about):
+            return super().write(to)
+        value, condition, other = self.parts
+        before = value.write(to)
+        with to.beside(row.table):
+            asked = condition.write(to)
+        return self.form.format(before, asked, other.write(to))
+
+
 class ColumnOf:
     """`near.bid` for a row or rows that a line, a definition, a condition or a table with one row gives."""
     def __init__(self, front, column):
@@ -171,20 +189,26 @@ class Reader:
     def __init__(self, random, about, own=(), above=(), parameters=(), given=False, members=False, call="", refuses=None):
         self.random, self.about, self.own_ones, self.above, self.parameters = random, about, list(own), list(above), list(parameters)
         self.given, self.members, self.table_name, self.refuses, self.rows = given, members, call, refuses, []
+        self.theirs = None  # The table for whose row a name by itself can be meant, see If.
 
     def spell(self, thing):
         return thing.name
 
+    @contextlib.contextmanager
     def inside(self, alias):
-        reader = self
+        self.rows.append(alias)
+        try:
+            yield
+        finally:
+            self.rows.pop()
 
-        class Inside:
-            def __enter__(self):
-                reader.rows.append(alias)
-
-            def __exit__(self, *_):
-                reader.rows.pop()
-        return Inside()
+    @contextlib.contextmanager
+    def beside(self, table):
+        self.theirs, outer = table, self.theirs
+        try:
+            yield
+        finally:
+            self.theirs = outer
 
     def meaning(self, name, before_dot):
         """The thing that this name is, or nothing."""
@@ -218,9 +242,16 @@ class Reader:
 
     def means(self, thing, before_dot, otherwise):
         """The name if it means this thing here, or `otherwise`. Without that the things need other names. Some texts stay as they are and have to be refused."""
+        # A table that looks into itself has any of the names. What a parameter gets is written out, so its name does not count.
+        other = self.theirs if not before_dot and thing not in self.parameters else None
+        theirs = other and (other.kind == "pattern" or any(one.name == thing.name for one in other.things))
         try:
             if self.meaning(thing.name, before_dot) is thing:
-                return thing.name
+                if not theirs:
+                    return thing.name
+                if self.refuses is not None and not self.refuses and other.kind != "pattern" and self.random.random() < 0.2:
+                    self.refuses.append(f"has '{thing.name}' as well")
+                    return thing.name
         except Refused as words:
             if self.refuses is not None and not self.refuses and self.random.random() < 0.05:
                 self.refuses.append(str(words))
@@ -270,15 +301,21 @@ class Reader:
 class Unfolded:
     """Everything by hand, with names that are there once. `stands_for` has what the parameters get, as texts, and `bodies` those of the definitions of the table."""
     def __init__(self, stands_for=None, bodies=None, row="", outer=()):
-        self.stands_for, self.bodies, self.row, self.outer = stands_for or {}, bodies or {}, row, outer
+        self.stands_for, self.bodies, self.row, self.outer, self.rows = stands_for or {}, bodies or {}, row, outer, []
 
     def spell(self, thing):
         return thing.only
 
-    def inside(self, _):
-        class Nothing:
-            __enter__ = __exit__ = lambda *_: None
-        return Nothing()
+    inside = Reader.inside
+
+    @contextlib.contextmanager
+    def beside(self, table):
+        # Only a table that looks into itself has the same names here.
+        self.row, outer = f"{self.table(table)}." if table.kind == "pattern" else self.row, self.row
+        try:
+            yield
+        finally:
+            self.row = outer
 
     def of_table(self, thing, whole, condition):
         if thing.kind in ("column", "line", "key"):
@@ -350,7 +387,7 @@ class Maker:
         if way == "sum":
             return Joined("({} " + pick("+-*") + " {})", self.expression(reads, depth + 1), self.expression(reads, depth + 1))
         if way == "if":
-            return Joined("({} if {} else {})", self.expression(reads, depth + 1), self.condition(reads), self.expression(reads, depth + 1))
+            return If(self.expression(reads, depth + 1), self.condition(reads), self.expression(reads, depth + 1))
         if way == "call" and self.functions:
             return Call(pick(self.functions), [self.expression(reads, depth + 1), self.expression(reads, depth + 1)])
         return self.atom(reads)
@@ -406,7 +443,8 @@ def a_program(random):
     def count(reads, tables, now, its_columns=None, given=False):
         """`count(quotes as q through ts where q.bid > price)`: what stands in the condition can be about both rows."""
         def made():
-            table, alias = pick(tables), new("alias")
+            table = pick(tables)
+            alias = new("alias", table=second_is if table is second else table)
             row = [lambda: ColumnOf(alias, pick(its_columns or look_columns))]
             condition = Joined("({} " + pick(["<", ">", ">="]) + " {})", row[0](), make.expression([*simple(reads), *row], 1))
             if not given:  # What is given can have any name for a row, whatever the text calls so.

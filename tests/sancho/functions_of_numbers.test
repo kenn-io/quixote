@@ -157,6 +157,21 @@ id int64  near float64?  dimes decimal128(9, 2)?  same decimal128(9, 2)?
 1         0.8            12.30                    12.25
 2         -0.8           -0.50                    -0.50
 
+# A number of digits that is there makes no result missing, also if the type of the parameter allows none.
+program
+parameter digits : int? = 1
+
+input numbers
+  key id : int
+
+table result: each row of numbers
+  where id <= 2
+  near = round(id / 3, digits)
+----
+id int64  near float64
+1         0.3
+2         0.7
+
 # A decimal has its digits in its type, so there a number stands.
 program error Invalid
 parameter digits : int = 1

@@ -162,6 +162,8 @@ ValuePtr CheckRound(Called call) {
   NeedNumber(call, 0);
   const auto digits = Constant(call, 1, "how many digits stay after the point", false);
   if (digits < 0) Refuse(call.places[1], "the number of digits after the point is not below 0");
+  // It is there, also if the type of the parameter allows that it is not.
+  if (auto known = *call.arguments[1]; known.type.optional) known.type.optional = false, known.nodes = Value{}.nodes, call.arguments[1] = Make(std::move(known));
   const auto type = call.arguments[0]->type;
   // No float has more digits after the point than 1074.
   if (type.kind == Kind::Int || (type.kind == Kind::Decimal && digits >= type.scale) || digits >= 1074) return std::move(call.arguments[0]);
