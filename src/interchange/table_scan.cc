@@ -900,16 +900,56 @@ class State final : public ScanState {
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::Invalid || !errors_wait_) throw;
     }
-    // Deferred error semantics: materialize coded filter columns for this slice and let SelectRows resolve.
-    std::vector<Column> flat(slice.begin(), slice.end());
-    for (size_t slot = 0; slot < flat.size(); ++slot) {
-      if (const auto* dict = detail::Dictionary(flat[slot])) {
-        const StringColumnView view(flat[slot]);
-        flat[slot] = MakeStrings(budget_, static_cast<size_t>(count), dict->offset_width,
-                                 [&](size_t r) { return view.Get(r); });
-      }
+    // Deferred error semantics: recover in bounded blocks, keeping dictionary encoding for
+    // columns used only by WorksOnDictionary predicates so repeated long strings never spike memory.
+    std::vector<bool> flatten(slice.size(), false);
+    for (const auto& p : filter_plan.predicates) {
+      if (WorksOnDictionary(*p)) continue;
+      VisitColumnRefs(*p, [&](size_t slot) {
+        if (slot < flatten.size() && detail::Dictionary(slice[slot])) flatten[slot] = true;
+      });
     }
-    return SelectRows(scratch, filter_plan, flat, 0, count, selection, filter_profile);
+    if (std::ranges::none_of(flatten, std::identity{})) {
+      return SelectRows(scratch, filter_plan, slice, 0, count, selection, filter_profile);
+    }
+    constexpr size_t kRecoverBlock = 4096;
+    constexpr uint64_t kRecoverBytes = 256 * 1024;
+    std::pmr::monotonic_buffer_resource local_mem;
+    std::pmr::vector<uint32_t> sub(&local_mem);
+    std::vector<Column> block(slice.size());
+    uint32_t* out = selection.data();
+    size_t kept = 0;
+    for (uint64_t off = 0; off < count;) {
+      size_t n = 0;
+      uint64_t bytes = 0;
+      const size_t limit = static_cast<size_t>(std::min<uint64_t>(kRecoverBlock, count - off));
+      while (n < limit) {
+        uint64_t row_bytes = 0;
+        for (size_t slot = 0; slot < slice.size(); ++slot) {
+          if (!flatten[slot]) continue;
+          const StringColumnView view(slice[slot]);
+          if (const auto v = view.Get(static_cast<size_t>(off) + n)) row_bytes += v->size();
+        }
+        if (n && bytes + row_bytes > kRecoverBytes) break;
+        bytes += row_bytes;
+        ++n;
+      }
+      for (size_t slot = 0; slot < slice.size(); ++slot) {
+        if (flatten[slot]) {
+          const auto* dict = detail::Dictionary(slice[slot]);
+          const StringColumnView view(slice[slot]);
+          block[slot] = MakeStrings(budget_, n, dict->offset_width,
+                                    [&](size_t i) { return view.Get(static_cast<size_t>(off) + i); });
+        } else {
+          block[slot] = slice[slot];
+          block[slot].offset += off;
+        }
+      }
+      const auto matched = SelectRows(scratch, filter_plan, block, 0, n, sub, filter_profile);
+      for (const uint32_t r : matched) out[kept++] = static_cast<uint32_t>(off + r);
+      off += n;
+    }
+    return std::span<const uint32_t>(out, kept);
   }
 
   // One context asks the application, and the others wait for it. If that fails, it fails for all of them. Not with
@@ -1098,7 +1138,7 @@ class Plan final : public ScanPlan {
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
-    detail::ProjectByteLengths(plan, projection);
+    detail::ProjectByteLengths(plan, projection, true);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectCodedText(plan, projection, true);

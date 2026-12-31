@@ -4331,13 +4331,14 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   return projection;
 }
 
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types) {
   // Direct projections and aggregate operands can use the same length slot.
   // Leave a slot alone if any key or other output needs the actual strings.
   auto length = [&](const auto& expr) -> const BoundExpr* {
     const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    return arg && arg->op == Op::ByteLength && arg->left->op == Op::Column && arg->left->type == Type::Utf8
-        ? arg : nullptr;
+    if (!arg || arg->op != Op::ByteLength || arg->left->op != Op::Column) return nullptr;
+    const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
+    return ok ? arg : nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;
   std::vector<bool> needs_bytes(projection.outputs.size());

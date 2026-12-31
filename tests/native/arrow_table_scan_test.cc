@@ -527,6 +527,98 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     tight.RegisterQuery("tight_d", interop::ScanTable(tight, fix.Table()));
     CHECK(Number(tight.Sql("SELECT count(*) AS n FROM tight_d WHERE k LIKE 'hit_%'").Collect()) == 800);
   }
+
+  // 6. Unfiltered OCTET_LENGTH on LargeUtf8, Binary, and LargeBinary shared dictionaries (>2 GiB expanded)
+  // reads lengths directly from offsets without copying string bytes.
+  {
+    const std::string big(32768, 'x');
+    constexpr int64_t kRows = 70000;
+    std::vector<int32_t> codes(kRows, 0);
+    std::vector<int32_t> off32{0, static_cast<int32_t>(big.size())};
+    std::vector<int64_t> off64{0, static_cast<int64_t>(big.size())};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    struct Spec { const char* fmt; Type type; bool large; };
+    for (const auto& spec : std::vector<Spec>{{"U", Type::LargeUtf8(), true}, {"z", Type::Binary(), false}, {"Z", Type::LargeBinary(), true}}) {
+      const void* dbufs[3] = {nullptr, spec.large ? static_cast<const void*>(off64.data()) : static_cast<const void*>(off32.data()), big.data()};
+      const void* kbufs[2] = {nullptr, codes.data()};
+      const void* rbufs[1] = {nullptr};
+      ArrowSchema ds{spec.fmt, "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+      ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+      ArrowSchema* fps[1] = {&ks};
+      ArrowSchema rs{"+s", "", nullptr, 0, 1, fps, nullptr, drop_s, nullptr};
+      ArrowArray da{1, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+      ArrowArray ka{kRows, 0, 0, 2, 0, kbufs, nullptr, &da, drop_a, nullptr};
+      ArrowArray* ch[1] = {&ka};
+      ArrowArray ra{kRows, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
+      auto table = std::make_shared<interop::TableInMemory>();
+      table->schema = {{Field{"k", spec.type, true, {}}}, {}};
+      table->rows = kRows;
+      table->open = [&](std::span<const size_t> cols) {
+        auto out = std::make_shared<interop::ForeignBatches>();
+        out->places = {cols.begin(), cols.end()};
+        out->schema.value = rs;
+        out->arrays.push_back(ra);
+        return out;
+      };
+      table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+      Session bounded(runtime, 64 << 20);
+      bounded.RegisterQuery("b", interop::ScanTable(bounded, table));
+      CHECK(Number(bounded.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM b").Collect()) == kRows * 32768);
+    }
+  }
+
+  // 7. Deferred error recovery with repeated 32-KiB dictionary strings under a 64 MiB limit must not spike memory.
+  {
+    const std::string big_miss(32768, 'm');
+    const std::string big_hit = std::string(16380, 'h') + "needle" + std::string(16382, 'h');
+    std::string k_bytes = big_miss + big_hit;
+    std::vector<int32_t> k_off{0, static_cast<int32_t>(big_miss.size()), static_cast<int32_t>(k_bytes.size())};
+    std::string v_bytes = "bad42";
+    std::vector<int32_t> v_off{0, 3, 5};
+    constexpr int64_t kRows = 40000;
+    std::vector<int32_t> k_codes(kRows, 0), v_codes(kRows, 0);
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i % 4000 == 0) {
+        k_codes[i] = 1;  // Surviving row has valid integer "42" in v.
+        v_codes[i] = 1;
+      }
+    }
+    const void* kd_bufs[3] = {nullptr, k_off.data(), k_bytes.data()};
+    const void* vd_bufs[3] = {nullptr, v_off.data(), v_bytes.data()};
+    const void* k_bufs[2] = {nullptr, k_codes.data()};
+    const void* v_bufs[2] = {nullptr, v_codes.data()};
+    const void* r_bufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema kds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema vds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &kds, drop_s, nullptr};
+    ArrowSchema vs{"i", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &vds, drop_s, nullptr};
+    ArrowSchema* fps[2] = {&ks, &vs};
+    ArrowSchema rs{"+s", "", nullptr, 0, 2, fps, nullptr, drop_s, nullptr};
+    ArrowArray kda{2, 0, 0, 3, 0, kd_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray vda{2, 0, 0, 3, 0, vd_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, k_bufs, nullptr, &kda, drop_a, nullptr};
+    ArrowArray va{kRows, 0, 0, 2, 0, v_bufs, nullptr, &vda, drop_a, nullptr};
+    ArrowArray* ch[2] = {&ka, &va};
+    ArrowArray ra{kRows, 0, 0, 1, 2, r_bufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"k", Type::Utf8, true, {}}, Field{"v", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+    Session bounded(runtime, 64 << 20);
+    bounded.RegisterQuery("rec", interop::ScanTable(bounded, table));
+    CHECK(Number(bounded.Sql("SELECT count(*) AS n FROM rec WHERE CAST(v AS BIGINT) > 0 AND k = '" + big_hit + "'").Collect()) == 10);
+    CHECK(Number(bounded.Sql("SELECT count(*) AS n FROM rec WHERE CAST(v AS BIGINT) > 0 AND k LIKE '%needle%'").Collect()) == 10);
+  }
 }
 
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
