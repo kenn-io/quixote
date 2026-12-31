@@ -568,16 +568,20 @@ void UnderAFilter() {
 
 // The footer knows the extremes of some columns, and nothing proves those of `ratio`. So only this one is read, with one page for each
 // of the 12 row groups. If all row groups know a column, its extremes are constants of the plan. So a file without statistics comes
-// along, of which all columns are read, or there is a filter.
+// along, of which all columns are read, or there is a filter. The values of that file lie between those of the other one, and the
+// extremes under the filter lie in row groups that it keeps whole. So they are right only if the scan tells what it has not read.
 void OnlyOpenColumnsAreRead() {
   const auto rows = FilteredRows();
   const auto known = PagesOf(rows, {.statistics = true});
   auto session = MakeSession();
   session.RegisterTable("memory", rows);
-  session.Execute("CREATE TABLE memory_twice AS SELECT * FROM memory UNION ALL SELECT * FROM memory");
+  const auto inner = session.Sql("SELECT 100 + id // 10 AS id, TIMESTAMP '2024-01-01 02:00:00' + (id % 60) * INTERVAL 1 MINUTE AS ts, CAST(price / 2 AS DECIMAL(12, 2)) AS price, "
+                                 "text, CAST(holes // 2 + 1 AS INTEGER) AS holes, ratio FROM memory ORDER BY memory.id").Collect();
+  session.RegisterTable("inner_rows", inner);
+  session.Execute("CREATE TABLE memory_twice AS SELECT * FROM memory UNION ALL SELECT * FROM inner_rows");
   const auto file = MakeFile(known, {.group_rows = kTwenty, .exact = true});
   SetFiles(session, "file", {file});
-  SetFiles(session, "both", {file, MakeFile(PagesOf(rows), {.group_rows = kTwenty})});
+  SetFiles(session, "both", {file, MakeFile(PagesOf(inner), {.group_rows = kTwenty})});
   const auto check = [&](const std::string& name, const std::string& memory, const std::string& query, uint64_t pages) {
     for (const size_t threads : {1, 4}) {
       const auto asked = Ask(session, With("SELECT " + query, name), threads);
@@ -597,8 +601,14 @@ void OnlyOpenColumnsAreRead() {
   check("both", "memory_twice", "max(text) AS a, max(ts) AS b, max(ratio) AS c FROM {}", 3 * 12 + 24);
   // The filter cuts two row groups. In the eight between them it holds for every row.
   check("file", "memory", "max(ts) AS a, max(ratio) AS b, count(*) AS c FROM {} WHERE " + kRange, 8 + 2 * 3);
+  check("file", "memory", "min(price) AS a, max(price) AS b, max(ratio) AS c FROM {} WHERE " + kRange, 8 + 2 * 3);
   check("file", "memory", "min(id) AS a, max(ratio) AS b FROM {} WHERE " + kRange, 8 + 2 * 2);
   check("file", "memory", "max(id) AS a, min(ratio) AS b FROM {} WHERE ratio > 0.25", 24);
+  // A list or a struct that is only counted has no extremes to tell, and with a NULL somewhere it has to be read.
+  session.RegisterTable("nested", session.Sql("SELECT i AS id, i * 7919 % 1801 AS price, CASE WHEN i % 7 <> 3 THEN [i, i + 1] END AS list, CASE WHEN i % 5 <> 2 THEN {'a': i} END AS pair FROM range(240) AS q(i)").Collect());
+  SetFiles(session, "nested_file", {Own(session, "SELECT * FROM nested ORDER BY id", {.row_group_rows = kTwenty, .page_rows = kTwenty})});
+  for (const std::string query : {"min(price) AS a, max(price) AS b, count(list) AS c", "count(pair) AS a, count(list) AS b, max(id) AS c, count(*) AS d", "max(price) AS a, count(pair.a) AS b"})
+    CHECK(Exact(Ask(session, With("SELECT " + query + " FROM {} WHERE " + kRange, "nested_file")).table) == Exact(session.Sql(With("SELECT " + query + " FROM {} WHERE " + kRange, "nested")).Collect()));
   // The dictionary of one column is a proof. That of the other one is not, because its last pages do not use it, and there is a NaN.
   PageColumn proven{PageType("a", format::Type::DOUBLE), {}, Coding::Dictionary, 0, true}, other{PageType("b", format::Type::DOUBLE), {}, Coding::EndsEarly, 0, true};
   for (int i = 0; i < 800; ++i) proven.values.push_back(Raw(i % 3 + 0.5)), other.values.push_back(Raw(i == 790 ? kNan : i % 4 + 0.25));
@@ -613,10 +623,11 @@ void OnlyOpenColumnsAreRead() {
   // Threads share one row group, and each of them reads its own rows.
   for (const uint32_t part_rows : {1, 7, 100}) {
     auto shared = MakeSession(8);
-    const ScannedInParts scanned(shared, {MakeFile(known, {.page_rows = 10, .exact = true}), MakeFile(PagesOf(rows), {.page_rows = 10})}, part_rows);
+    const ScannedInParts scanned(shared, {MakeFile(known, {.page_rows = 10, .exact = true}), MakeFile(PagesOf(inner), {.page_rows = 10})}, part_rows);
     shared.RegisterQuery("file", scanned.query());
     shared.RegisterTable("half", rows);
-    shared.Execute("CREATE TABLE memory AS SELECT * FROM half UNION ALL SELECT * FROM half");
+    shared.RegisterTable("inner_half", inner);
+    shared.Execute("CREATE TABLE memory AS SELECT * FROM half UNION ALL SELECT * FROM inner_half");
     const std::string query = "SELECT min(id) AS a, max(id) AS b, count(id) AS c, max(ts) AS d, max(holes) AS e, count(holes) AS f, max(ratio) AS g, count(*) AS h FROM ";
     CHECK(Exact(Ask(shared, query + "file", 8).table) == Exact(shared.Sql(query + "memory").Collect()));
   }

@@ -2668,7 +2668,7 @@ State::Known State::HasSummary(const RowGroup& group, GroupStats& kept, Context*
   for (size_t i = 0; i < summaries_.size(); ++i) {
     const auto& [c, need] = summaries_[i];
     const auto type = layout.schema.fields[c].type;
-    if (type.is_nested()) { all = false; continue; }
+    if (type.is_nested()) return Known::No;  // Nothing can be told of the others then, as each of them has a place in the summary.
     const auto stats = kept.Column(c);
     // Nobody knows in which part of a split row group the NULLs are.
     const bool counted = !need.count || (stats.null_count >= 0 && !(context && context->split && stats.null_count && stats.null_count != group.rows));
@@ -4225,6 +4225,8 @@ void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& gr
   FetchRanges(query, context, blocks, std::span(blocks).first(urgent), blocks, room);
 }
 
+static bool NeedsNoFile(const ColumnReader& reader) { return reader.made_up() || reader.constant(); }
+
 // The pages that the waiting columns need now, and those that they need later in this row group, as far as there is
 // memory. A column that nobody waits for is read later, because perhaps no row of it is needed. It comes along if it is
 // small and lies beside the others.
@@ -4241,7 +4243,7 @@ void State::ReadHostPages(Context& context) {
   const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
   const auto each = room / std::max<int64_t>(pending, 1);
   for (size_t i = 0; room && i < context.columns.size(); ++i) {
-    if (context.columns[i].reader.made_up()) continue;  // In memory.
+    if (NeedsNoFile(context.columns[i].reader)) continue;
     const auto& input = context.columns[i].input;
     const auto& chunk = context.chunks[i];
     // A nested column is put together for the whole row group, one leaf after the other.
@@ -4287,7 +4289,7 @@ void State::ReadHostPages(Context& context) {
       const auto& chunk = context.chunks[i];
       const FileRange late{chunk.offset, chunk.offset + chunk.length};
       const auto beside = [&](const FileRange& range) { return late.begin - range.end <= cheap && range.begin - late.end <= cheap; };
-      if (context.columns[i].input.pending() || context.columns[i].reader.made_up() || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
+      if (context.columns[i].input.pending() || NeedsNoFile(context.columns[i].reader) || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
       wanted.push_back(late);
       spare -= late.size();
     }
