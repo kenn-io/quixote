@@ -772,7 +772,7 @@ class LookFinder {
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
-      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty()) Add(*stage);
+      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_) && !DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
       limited &= !stage->aggregate && !stage->ExtendsRows() && !stage->single_row && stage->order.empty() && !stage->host_groups && stage->distinct == BoundPlan::Distinct::None;
     }
     if (!seen_.insert(&input).second) return;
@@ -787,16 +787,19 @@ class LookFinder {
   std::vector<LookAt> looks;
 
  private:
-  void Add(const BoundPlan& stage) {
+  void Add(const BoundPlan& stage, const Input& input) {
     const auto costs = CostsOfTwoSteps(stage);
+    const auto texts = TextsBesideKeys(stage, input);
     const auto known = std::ranges::find(looks, stage.look, &LookAt::look);
     if (known == looks.end()) {
-      looks.push_back({stage.look, costs, stage.many_groups});
+      looks.push_back({stage.look, costs, texts, stage.many_groups});
       return;
     }
     ++known->uses;
     if (known->costs.row_bytes && costs.row_bytes) *known->costs.row_bytes += *costs.row_bytes;
     else known->costs.row_bytes.reset();
+    if (known->texts && texts) *known->texts += *texts;
+    else known->texts.reset();
     known->costs.least_groups = std::max(known->costs.least_groups, costs.least_groups);
   }
   const uint64_t limit_;
