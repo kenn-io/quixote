@@ -23,7 +23,7 @@ change: look at the list below first.**
   `duration` in Arrow and a `timedelta` in Python, also from a plain `SELECT took`. `took > 600000000` is an error, so write `took > INTERVAL 10 MINUTE`,
   or in Python `qe.col("took") > timedelta(minutes=10)`. **`took / 1000000` gives no error, but no longer the seconds:** write `epoch(took)`.
 - **`COPY t TO 'result.csv'`** is an error, and so are other names that promise another format. It wrote a Parquet file under this name. If you want that,
-  add `(FORMAT PARQUET)`.
+  add `(FORMAT PARQUET)` (#1347).
 - **In Sancho,** `count(quotes of sym through ts where size > 100)` is an error if both tables have a `size`. Until now it took the one of the current row
   without a word, and counted all rows or none. The message says what to write (#1362).
 - **Quoted times and pandas `Timedelta` keep all their digits,** so some conditions find other rows than before.
@@ -106,8 +106,9 @@ Each change was measured against the code right before it, mostly with 16 thread
   (#1235).
 - **`list({'item': item, 'shop': shop})`** for each of 2 million groups takes 0.5 instead of 6.2 seconds (#1403).
 - **The top few of many groups,** such as the ten users with the most page views, take about a quarter less time if few rows share a group (#1414).
-- **Small gains:** counts by a whole number (#1377), joins with a condition over both tables (#1411), a `WITH` that a recursion reads several times (#1405,
-  #1416), and `ORDER BY ... LIMIT` behind a filter with many threads (#1363).
+- **Small gains:** counts by a whole number (#1377), joins below a range of dates that a view makes from numbers (#1306), rows that come back from disk
+  (#1395), joins with a condition over both tables (#1411), a `WITH` that a recursion reads several times (#1405, #1416), and `ORDER BY ... LIMIT` behind a
+  filter with many threads (#1363).
 
 ### Memory { #memory-080 }
 
