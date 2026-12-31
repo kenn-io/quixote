@@ -215,7 +215,7 @@ void Failures(const std::shared_ptr<Runtime>& runtime) {
 }
 // A grouping looks at a few rows first (group_look.h). It asks the application only for the columns of its keys, and can do without.
 void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
-  Session session(runtime, 256 << 20);
+  Session session(runtime, 400 << 20);  // Without a directory, two steps want to have enough in half of it.
   Host host(session, {3000, 5000});
   const auto before = detail::RowsForGroupLook().exchange(1);
   for (const bool gives : {true, false}) {
