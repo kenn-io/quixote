@@ -277,6 +277,12 @@ SELECT [t.for] AS a, [1, t.for + 1] AS b, [s.for FOR s IN [{'for': 3}]] AS c, [t
 a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>
 [1]                  [1, 2]               [3]                  [2]
 
+# A program can register a function apply(), and a column can have the name `lambda`.
+statement error NotImplemented
+SELECT apply(id, lambda IS NULL) FROM (SELECT id, k AS "lambda" FROM posts) p
+----
+unknown SQL function: apply
+
 # A name that is only one inside of the parser.
 statement error NotImplemented
 SELECT __list_apply([1])
