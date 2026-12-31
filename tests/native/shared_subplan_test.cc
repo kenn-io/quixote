@@ -238,7 +238,10 @@ void PartsThatDoNotFitAreComputedAgain() {
     nested += ", f" + std::to_string(i) + " AS (SELECT p.id, q.k FROM f" + before + " p JOIN f" + before + " q ON p.id = q.id)";
   }
   const auto last = "f" + std::to_string(kLevels);
-  CHECK(session.Sql(nested + " SELECT p.k FROM (SELECT k, max(id) AS a FROM " + last + " GROUP BY k) p JOIN (SELECT k, min(id) AS b FROM " + last + " GROUP BY k) q USING (k)").Collect().num_rows() == 5);
+  nested += " SELECT p.k FROM (SELECT k, max(id) AS a FROM " + last + " GROUP BY k) p JOIN (SELECT k, min(id) AS b FROM " + last + " GROUP BY k) q USING (k)";
+  Session with_directory(MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30, .spill_directory = directory.path}), 8 << 20);
+  with_directory.RegisterTable("t", t);
+  for (const auto* in : {&session, &with_directory}) CHECK(in->Sql(nested).Collect().num_rows() == 5);
 }
 
 int main() {
