@@ -1397,8 +1397,10 @@ class Writer final : public QuerySink {
     }
     auto& encoder = encoders_[index];
     if (!encoder.column_index) {
-      // With a single encoder, no finished column waits beside the next one.
-      if (working_ >= allowed_ || (allowed_ == 1 && finished_)) return InvokeResult::Waiting;
+      // A single encoder lets the column that it has finished go to the file before it makes the next one.
+      if (working_ >= allowed_ || (allowed_ == 1 && sealed_ && groups_[front_].done[next_write_])) return InvokeResult::Waiting;
+      // Each encoder keeps its buffers. So for a single group there are no more of them than columns.
+      if (sealed_ == 1 && index >= layout_.leaves.size()) return InvokeResult::Waiting;
       for (size_t i = 0; i < (tight_ ? std::min<size_t>(sealed_, 1) : sealed_) && !encoder.column_index; ++i) {
         const auto slot = (front_ + i) % groups_.size();
         if (const auto column = groups_[slot].Claim()) encoder.Start(*column), encoder.group_slot = slot;
@@ -1417,13 +1419,11 @@ class Writer final : public QuerySink {
       result = std::allocate_shared<EncodedColumn>(ResourceAllocator<EncodedColumn>(resource_), std::move(static_cast<EncodedColumn&>(encoder)));
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit || !GiveBack(encoder)) throw;
-      query.Wake();
       return InvokeResult::Ready;
     }
     encoder.column_index.reset();
     lock.lock();
     --working_;
-    ++finished_;
     group.done[column] = std::move(result);
     // Only the context that writes can go on with it, and only if it waits for this column.
     const bool next = &group == &groups_[front_] && column == next_write_;
@@ -1445,7 +1445,6 @@ class Writer final : public QuerySink {
         const auto found = std::move(groups_[front_].done[next_write_]);
         if (!found) break;
         auto& chunk = chunks[taken++];
-        --finished_;
         work |= allowed_ == 1;
         ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk_size),
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
@@ -1536,9 +1535,19 @@ class Writer final : public QuerySink {
     // The next column that nobody encodes or has encoded.
     std::optional<size_t> Claim() {
       if (again.empty()) return claimed < done.size() ? std::optional(claimed++) : std::nullopt;
+      // The first one, which can be the next to go to the file.
+      const auto first = std::ranges::min_element(again);
+      std::swap(*first, again.back());
       const auto column = again.back();
       again.pop_back();
       return column;
+    }
+    // Drops the columns that are finished. Somebody has to make them again.
+    bool Forget() {
+      bool any = false;
+      for (size_t c = 0; c < done.size(); ++c)
+        if (std::exchange(done[c], nullptr)) again.push_back(uint32_t(c)), any = true;
+      return any;
     }
     std::pmr::vector<Slice> slices;
     uint64_t rows = 0, bytes = 0;
@@ -1589,22 +1598,19 @@ class Writer final : public QuerySink {
     return need.bytes() < all;
   }
   // After a request was refused. The encoder gives back what it has, and so do the finished columns of all groups but the oldest.
-  // From now on there is one group at a time, with fewer encoders. False if there was only one of them.
+  // From now on there is one group at a time, with fewer encoders. If there was only one of them, the oldest group gives its columns
+  // back as well. False if it had none.
   bool GiveBack(ColumnEncoder& encoder) {
     const auto column = *encoder.column_index;
     encoder.Release();
     std::lock_guard lock(mutex_);
-    auto& group = groups_[encoder.group_slot];
-    group.again.push_back(uint32_t(column));
+    groups_[encoder.group_slot].again.push_back(uint32_t(column));
     --working_;
-    if (std::exchange(tight_, true) && !working_ && allowed_ == 1 && &group == &groups_[front_]) return false;
+    const bool alone = std::exchange(tight_, true) && allowed_ == 1;
     allowed_ = std::clamp<size_t>(working_, 1, allowed_);
-    for (size_t i = 1; i < sealed_; ++i) {
-      auto& later = groups_[(front_ + i) % groups_.size()];
-      for (size_t c = 0; c < later.done.size(); ++c)
-        if (std::exchange(later.done[c], nullptr)) --finished_, later.again.push_back(uint32_t(c));
-    }
-    return true;
+    bool any = !alone || working_;
+    for (size_t i = alone ? 0 : 1; i < sealed_; ++i) any |= groups_[(front_ + i) % groups_.size()].Forget();
+    return any;
   }
   // Before the file is finished: whatever fails later could not take that back.
   void Describe(size_t footer_size) {
@@ -1637,7 +1643,6 @@ class Writer final : public QuerySink {
   uint64_t carry_offset_ = 0;
   std::size_t front_ = 0, sealed_ = 0, next_write_ = 0;
   std::size_t working_ = 0, allowed_ = 1;  // How many encoders have a column, and how many may.
-  std::size_t finished_ = 0;               // How many columns wait to be written.
   bool tight_ = false;                     // Whether a request was refused once.
   uint64_t most_bytes_ = 0, most_below_ = 0;  // Of a group, and of the stages below.
   int64_t offset_ = 4;
@@ -1654,7 +1659,8 @@ std::atomic<uint64_t>& PageBytes() {
 }
 
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
-                         ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info) {
+                         ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info,
+                         std::function<void(QueryBudget&)> before) {
   const auto& schema = QueryAccess::OutputSchema(query);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
@@ -1671,7 +1677,8 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
   const bool calls_application = file->CallsApplication();
-  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
+  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), before = std::move(before)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
+    if (before) before(*budget);
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer);
   }, SIZE_MAX, execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,

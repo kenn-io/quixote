@@ -10,7 +10,7 @@ namespace quixote::detail::parquet_write {
 // How many bytes of texts or list values a page has at most, if the rows of a row group are about equally long. A page is in memory
 // as a whole, for the writer and for each reader, and cannot be larger than 2 GiB. Tests set a small one.
 std::atomic<uint64_t>& PageBytes();
-// Fills `info`, if there is one, before it finishes the file.
+// Fills `info`, if there is one, before it finishes the file. A test can change the budget before the writer takes any memory.
 SinkExecution StartWrite(const Query&, std::shared_ptr<WriteFile>, ParquetWriteOptions, ExecutionOptions,
-                         std::shared_ptr<ParquetFileInfo> info = nullptr);
+                         std::shared_ptr<ParquetFileInfo> info = nullptr, std::function<void(QueryBudget&)> before = {});
 }  // namespace quixote::detail::parquet_write
