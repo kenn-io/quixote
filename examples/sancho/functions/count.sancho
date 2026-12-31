@@ -1,0 +1,8 @@
+input trades
+  series sym : text
+  time   ts : instant
+  size : int
+
+table result: each group of trades by sym
+  all_trades = count()
+  large      = count(where size >= 200)

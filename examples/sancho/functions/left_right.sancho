@@ -1,0 +1,8 @@
+input stocks
+  key sym : text
+  name : text
+  sector : text
+
+table result: each row of stocks
+  head = left(sector, 4)
+  tail = right(name, 4)

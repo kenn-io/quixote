@@ -1,0 +1,11 @@
+input readings
+  series place : text
+  time   ts : instant
+
+table result: each row of readings where place == "roof"
+  let d = date(ts, "America/New_York")
+  y  = year(d)
+  q  = quarter(d)
+  m  = month(d)
+  dn = day(d)
+  wd = weekday(d)
