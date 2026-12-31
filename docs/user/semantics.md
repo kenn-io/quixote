@@ -404,8 +404,9 @@ number of whole days, and `hour()`, `minute()` and `second()` are the parts besi
 with the sign of the length.
 
 `sum()` adds the ticks up exactly and fails if the total does not fit into 64 bits: that is
-292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick,
-and `stddev()` and `variance()` need numbers, such as `epoch()`.
+292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick up
+to 104 days in nanoseconds or 285 years in microseconds, and the first 16 digits of longer ones.
+`stddev()` and `variance()` need numbers, such as `epoch()`.
 
 ### Date formats
 
