@@ -3312,8 +3312,11 @@ std::optional<BoundVal> BindListAggregate(PlannerState& st, const std::string& f
   auto list = BindExpr(st, ast.args[0], cols, group_env, windows);
   const bool bare = list.is_untyped_null || (list.type.is_list() && HasNoType(PartOf(list.untyped_parts, "")));
   if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, fn + " requires a list, got " + list.type.ToString(), ErrorCode::Type);
-  if (list.is_untyped_null || (bare && (text || truth)))
+  if (list.is_untyped_null || (bare && (text || truth))) {
     list = CoerceTo(st, std::move(list), Type::List(text ? Type::Utf8 : truth ? Type::Boolean : Type::Int32), pos);
+    // The elements of a bare NULL still take their type from what they meet, as those of [] do.
+    if (!text && !truth) list.untyped_parts = UntypedPart("", std::make_shared<Untyped>());
+  }
   if (aggregate == Op::FirstValue || aggregate == Op::LastValue) return ListItem(list, aggregate == Op::FirstValue ? 1 : -1);
 
   const auto item = list.type.value_field().type;

@@ -147,6 +147,13 @@ SELECT list_bool_and([true, false]) AS a, list_bool_or([false, true]) AS b, list
 a boolean  b boolean  c boolean  d boolean  e boolean  f boolean
 false      true       true       NULL       NULL       true
 
+# For each list in a list.
+query
+SELECT [list_sum(x)::BIGINT FOR x IN [[1, 2], NULL, [], [3]]] AS a, [array_to_string(x, '-') FOR x IN [['a', 'b'], []]] AS b, list_max([list_max([y * x FOR y IN l]) FOR x IN [1, -1]]) AS c FROM posts WHERE id = 5
+----
+a list<item: int64>  b list<item: utf8>  c int64
+[3, NULL, NULL, 3]   ["a-b", ""]         8
+
 # In a condition, an order, a group, an aggregate and a join.
 query
 SELECT id, list_max(l) AS most FROM posts WHERE list_sum(l) > 3 ORDER BY list_min(l) DESC
@@ -210,10 +217,10 @@ a boolean  b boolean  c int64  d boolean  e boolean  f utf8  g boolean
 true       true       0        true       true       ""      true
 
 query
-SELECT coalesce(list_max([]), DATE '2026-01-01') AS a, coalesce(list_first([NULL]), 'x') AS b, coalesce(list_any_value([NULL, NULL]), 2.5) AS c
+SELECT coalesce(list_max([]), DATE '2026-01-01') AS a, coalesce(list_first([NULL]), 'x') AS b, coalesce(list_any_value([NULL, NULL]), 2.5) AS c, coalesce(list_max(NULL), DATE '2026-01-01') AS d, coalesce(list_last(NULL), 'x') AS e
 ----
-a date32    b utf8  c decimal128(2, 1)
-2026-01-01  x       2.5
+a date32    b utf8  c decimal128(2, 1)  d date32    e utf8
+2026-01-01  x       2.5                 2026-01-01  x
 
 # Such a list can still fail.
 statement error Invalid
