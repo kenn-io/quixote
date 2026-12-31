@@ -11,7 +11,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
 
 ## Index
 
-- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`median`](#median), [`quantile`](#quantile) (percentile), [`std`](#std) (standard deviation), [`corr`](#corr) (correlation), [`first`](#first), [`last`](#last), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
+- **Over many rows:** [`count`](#count), [`sum`](#sum), [`mean`](#mean) (average), [`min`](#min), [`max`](#max), [`median`](#median), [`quantile`](#quantile) (percentile), [`std`](#std) (standard deviation), [`corr`](#corr) (correlation), [`first`](#first), [`last`](#last), [`time_mean`](#time_mean) (time-weighted average), [`arg_min`](#arg_min), [`arg_max`](#arg_max)
 - **Row neighbors:** [`prior`](#prior) (SQL `lag`), [`next`](#next) (SQL `lead`)
 - **Table checks:** [`exists`](#exists)
 - **Numbers:** [`abs`](#abs), [`sign`](#sign), [`floor`](#floor) (also `date_trunc` / `time_bucket`), [`ceil`](#ceil), [`round`](#round), [`mod`](#mod), [`sqrt`](#sqrt), [`exp`](#exp), [`ln`](#ln), [`log10`](#log10), [`least`](#least), [`greatest`](#greatest)
@@ -22,6 +22,7 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
 **Looking for something that is not a function in Sancho?**
 
 - **Moving average or rolling window:** `mean(last 20 rows of price)` or `sum(last 5 min of size)` — see [Moving averages and rolling windows](time.md#moving-averages-and-rolling-windows) and [Windows and rolling rows](reference.md#windows-and-rolling-rows).
+- **Time-weighted average (TWAP):** `time_mean(near.bid)` — see [`time_mean`](#time_mean) and [The mean over time](time.md#the-mean-over-time).
 - **Running total (`cumsum`):** `sum(history of size)` — see [Windows and rolling rows](reference.md#windows-and-rolling-rows).
 - **Row number (`row_number`):** `count(history of this)` along a `time`, or `first n rows for each k` for top-n per group — see [Coming from SQL](from-sql.md#top-n-for-each-group).
 - **Last row before a time (point-in-time / as-of lookup):** `last(quotes of sym through ts)` — see [`last`](#last) and [Match each trade to its last quote](time.md#match-each-trade-to-its-last-quote).
@@ -267,6 +268,32 @@ Returns the last matching **row** of table `T` in series `k` within the time cut
 
 ```sql
 --8<-- "examples/sancho/functions/last_lookup.sql"
+```
+
+### `time_mean`
+
+`time_mean(x : int | decimal(p, s) | float) -> float?`
+
+Returns the mean of `x` over time: each value counts for as long as it holds, which is until the next row of its series. It goes only over rows of another table, `of` a series and with an end (`before` or `through`).
+
+- **It begins with the row that was valid at the start,** also without [`valid`](time.md#what-was-still-valid). If there is no earlier row, it begins with the first one.
+- **Missing values:** the time of a missing `x`, or of a row that a `where` inside leaves out, does not count. If no time counts at all, the result is the value that holds at the end, or `missing`.
+- **A limit** as in `valid … for up to 5 min` holds for every value: 5 minutes after its row it no longer counts.
+- **For the share of time** in which something is true, write `time_mean(1 if near.bid > 100 else 0)`.
+- **For bars,** look at the rows from the bar: `time_mean((quotes of sym from start before start + 1 min).bid)`. The rows of the group itself lack the one that was valid when it began, so they are refused.
+
+```sancho
+--8<-- "examples/sancho/functions/time_mean.sancho"
+```
+
+```text
+--8<-- "examples/sancho/functions/time_mean.txt"
+```
+
+**In SQL:** add the time of the next row with `lead`, cut both to the range, and weight by the difference.
+
+```sql
+--8<-- "examples/sancho/functions/time_mean.sql"
 ```
 
 <a id="arg_min"></a>
