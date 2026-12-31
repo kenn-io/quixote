@@ -1,0 +1,8 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+
+table result: each group of trades by sym
+  low  = min(price)
+  high = max(price)

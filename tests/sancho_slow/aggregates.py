@@ -106,10 +106,12 @@ def deviation(values: list) -> float | None:
 
 
 def correlation(xs: list, ys: list) -> float | None:
-    if len(xs) < 2 or all(same(x, xs[0]) for x in xs) or all(same(y, ys[0]) for y in ys):
+    if len(xs) < 2:
         return None
     if special(xs) is not None or special(ys) is not None:
         return math.nan
+    if all(same(x, xs[0]) for x in xs) or all(same(y, ys[0]) for y in ys):
+        return None
     n, xs, ys = len(xs), list(map(exact, xs)), list(map(exact, ys))
     a, b = sum(xs) / n, sum(ys) / n
     both = sum((x - a) * (y - b) for x, y in zip(xs, ys))

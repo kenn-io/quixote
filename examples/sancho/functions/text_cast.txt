@@ -1,0 +1,4 @@
+sym   ts                   t_size  t_price  t_ts
+text  instant              text    text     text
+MSFT  2026-03-02 14:30:15  50      420.25   2026-03-02T14:30:15Z
+MSFT  2026-03-02 14:35:30  250     420.75   2026-03-02T14:35:30Z

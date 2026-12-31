@@ -1,0 +1,4 @@
+sym   close   last_large
+text  float   float?
+AAPL  180.75  181.25
+MSFT  420.75  420.75

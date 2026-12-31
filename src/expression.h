@@ -470,6 +470,8 @@ struct ExprAccess {
                          std::vector<OrderKey> ties = {});
   // A statistic of the rows where `y`, `x` and any condition are present and true.
   static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
+  // As Corr, but null and not NaN where a side never changes, also with one row, and never beyond -1 or 1.
+  static Expr CorrIfVaried(Expr y, Expr x);
   // A call of an aggregate function of the host, over the rows where `condition`, if any, is true.
   static Expr CallAggregate(std::shared_ptr<const HostAggregate> aggregate, std::vector<Expr> arguments,
                             std::optional<Expr> condition = {});
