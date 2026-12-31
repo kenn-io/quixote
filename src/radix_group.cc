@@ -1206,12 +1206,26 @@ void RadixGroupState::ScatterText(WorkerState& w, const Column& column, uint64_t
   const StringColumnView view(column);
   const auto get = [&](size_t r) { return view.Get(begin + (selection ? uint64_t{(*selection)[r]} : r)); };
   const uint64_t empty = HashText({});
+  // Where equal numbers next to each other mean equal texts: the entries of a dictionary, or the ends of empty texts.
+  const auto* dictionary = Dictionary(column);
+  const std::byte* numbers = nullptr;
+  if (!selection && !column.validity.size()) {
+    if (dictionary) numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+    else if (column.offset_width == sizeof(uint32_t)) numbers = column.offsets.data() + (column.offset + begin + 1) * sizeof(uint32_t);
+  }
   StringValue next = get(0);
   for (size_t r = 0; r < rows;) {
     const size_t first = r;
     const bool present = next.has_value();
     const std::string_view text = present ? *next : std::string_view();
-    for (++r; r < rows; ++r) {
+    ++r;
+    if (numbers && (dictionary || text.empty())) {
+      const auto number = [&](size_t i) { return LoadSlot<uint32_t>(numbers + i * sizeof(uint32_t)); };
+      const auto same = number(first);
+      const size_t end = std::min(rows, first + kMaxRepeats + 1);
+      while (r < end && number(r) == same) ++r;
+    }
+    for (; r < rows; ++r) {
       next = get(r);
       if (next.has_value() != present || r - first > kMaxRepeats) break;
       if (present && (next->size() != text.size() || (next->data() != text.data() && std::memcmp(next->data(), text.data(), text.size()) != 0))) break;
