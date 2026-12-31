@@ -120,7 +120,9 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   const auto overhead = Overhead(sort_.spill_schema);
   const uint64_t heads = runs.size() * (largest + overhead), piece = sort_.piece + overhead;
   each_ = heads + 2 * piece;
-  contexts = std::min<uint64_t>(contexts, bytes / (each_ + std::max(heads, piece)));
+  // Rather let fewer contexts work than read most blocks twice, but at least two.
+  const auto shortest = std::max(heads, piece);
+  contexts = std::min<uint64_t>(contexts, std::max(bytes / (each_ + 2 * shortest), std::min<uint64_t>(2, bytes / (each_ + shortest))));
   if (contexts < 2) return false;
   const auto part_bytes = std::min(2 * heads, bytes / contexts - each_);
   // With few blocks, rather read some twice than let contexts wait.
