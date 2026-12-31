@@ -9,6 +9,7 @@
 #include "quixote/aggregate_function.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
@@ -384,18 +385,18 @@ int main() {
     WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), path,
                  {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
   }
-  OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows);
-  OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
-  RowsFitWhenAllGoOn(dir);
-  RoomCountsAtTheNextBatch(path);
-  OneThatIsTooManyGivesWay(path);
+  RUN(OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows));
+  RUN(OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows));
+  RUN(RowsFitWhenAllGoOn(dir));
+  RUN(RoomCountsAtTheNextBatch(path));
+  RUN(OneThatIsTooManyGivesWay(path));
   // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 500'000;
   const auto large = (dir / "large.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kLargeRows) + ") t(i)"),
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
-  WindowsShareAQuarter(large, kLargeRows);
-  NoReadersWithoutAPart(path);
-  FilesOfAUnionFitTogether(dir);
-  RowsInUseCountAfterTheirReader(dir);
+  RUN(WindowsShareAQuarter(large, kLargeRows));
+  RUN(NoReadersWithoutAPart(path));
+  RUN(FilesOfAUnionFitTogether(dir));
+  RUN(RowsInUseCountAfterTheirReader(dir));
 }

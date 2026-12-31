@@ -6013,51 +6013,34 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     return PhysicalColumn(phys, sq_ast.pos);
   }
 
-  // Correlated non-aggregate scalar subquery:
-  // Restrict inner to demanded outer keys via LeftSemi BEFORE grouping & asserting count <= 1!
+  // Correlated non-aggregate scalar subquery: one join, which fails if it finds a second row for an outer one.
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
-
-  // Rows planned for the outer rows have no other keys.
-  if (!joinable.unnested()) {
-    std::vector<std::string> demand_names;
-    Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
-    inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
-  }
-
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
   const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
   std::vector<size_t> val_untyped_params;
   if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
-  const std::string val_phys = st.FreshCol("__sv");
-  {
-    std::vector<Expr> iproj;
-    for (const auto& ik : inner_key_names) iproj.push_back(Col(ik));
-    iproj.push_back(std::move(val_bv.expr).Alias(val_phys));
-    inner.query = inner.query.Select(std::move(iproj));
-    // SELECT DISTINCT counts distinct values per key, so duplicates of one value pass.
-    if (sel.distinct) inner.query = inner.query.Distinct();
+
+  // The value of a row that no outer one asks for must not fail the query. And if there are few outer rows, their keys keep most of a
+  // large table from being read. Rows planned for the outer rows have no other keys.
+  if (!joinable.unnested() && (st.inferred_params || !IsNonThrowingScalarBound(inner.columns, val_bv.expr) ||
+                               EstimateCardinality(rel.query) < EstimateCardinality(inner.query))) {
+    std::vector<std::string> demand_names;
+    Query demanded = DemandedOuterKeys(st, rel, split, outer_key_names, demand_names);
+    inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
   }
 
-  // Group by inner correlation keys and assert count(*) <= 1 on demanded keys.
-  const std::string cnt_phys = st.FreshCol("__scnt");
-  const std::string any_phys = st.FreshCol("__sany");
-  std::vector<Expr> gb_keys;
-  for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
-  Query checked = inner.query.GroupBy(std::move(gb_keys),
-                                      {CountRows().Alias(cnt_phys), Col(val_phys).AnyValue().Alias(any_phys)});
   const std::string sq_phys = st.FreshCol("__sq");
-  {
-    std::vector<Expr> cproj;
-    for (const auto& ik : inner_key_names) cproj.push_back(Col(ik));
-    Expr guard = detail::ExprAccess::Assert(Col(cnt_phys).LessEqual(Lit(int64_t{1})),
-                                            "scalar subquery returned more than one row");
-    cproj.push_back(IfElse(std::move(guard), Col(any_phys), LitNull(val_bv.type)).Alias(sq_phys));
-    checked = checked.Select(std::move(cproj));
-  }
+  std::vector<Expr> iproj;
+  for (const auto& ik : inner_key_names) iproj.push_back(Col(ik));
+  iproj.push_back(std::move(val_bv.expr).Alias(sq_phys));
+  inner.query = inner.query.Select(std::move(iproj));
+  // SELECT DISTINCT counts distinct values per key, so duplicates of one value pass.
+  if (sel.distinct) inner.query = inner.query.Distinct();
 
-  rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
+  rel.query = detail::QueryAccess::OnePartner(rel.query.Join(inner.query, outer_key_names, inner_key_names, JoinType::Left),
+                                              "scalar subquery returned more than one row");
   rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true,
                          val_untyped, val_bv.whole, std::move(val_untyped_params)});
   RestoreRelationCols(rel);

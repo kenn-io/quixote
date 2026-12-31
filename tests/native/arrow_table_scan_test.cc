@@ -7,7 +7,9 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -246,6 +248,672 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   detail::RowsForGroupLook() = before;
 }
 
+struct DictTableFixture {
+  struct Chunk {
+    std::vector<int64_t> ids;
+    std::vector<int32_t> codes;
+    std::vector<uint8_t> validity;
+    const void* id_bufs[2] = {nullptr, nullptr};
+    const void* key_bufs[2] = {nullptr, nullptr};
+    const void* root_bufs[1] = {nullptr};
+    ArrowArray id_arr{}, key_arr{}, dict_arr{}, root_arr{};
+    ArrowArray* children[2] = {&id_arr, &key_arr};
+  };
+
+  std::vector<int32_t> dict_offsets;
+  std::string dict_bytes;
+  std::vector<uint8_t> dict_validity;
+  bool has_dict_nulls = false;
+  int64_t dict_len = 0;
+  const void* dict_bufs[3] = {nullptr, nullptr, nullptr};
+  std::vector<std::unique_ptr<Chunk>> chunks;
+  uint64_t total_rows = 0;
+
+  ArrowSchema dict_schema{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema id_schema{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, DropSchema, nullptr};
+  ArrowSchema key_schema{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &dict_schema, DropSchema, nullptr};
+  ArrowSchema* field_ptrs[2] = {&id_schema, &key_schema};
+  ArrowSchema root_schema{"+s", "", nullptr, 0, 2, field_ptrs, nullptr, DropSchema, nullptr};
+
+  static void DropArray(ArrowArray* a) { a->release = nullptr; }
+  static void DropSchema(ArrowSchema* s) { s->release = nullptr; }
+
+  void SetDictionary(const std::vector<std::optional<std::string>>& entries) {
+    dict_offsets.clear();
+    dict_bytes.clear();
+    dict_validity.assign((entries.size() + 7) / 8, 0);
+    has_dict_nulls = false;
+    dict_offsets.push_back(0);
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i].has_value()) {
+        dict_bytes.append(*entries[i]);
+        dict_validity[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+      } else {
+        has_dict_nulls = true;
+      }
+      dict_offsets.push_back(static_cast<int32_t>(dict_bytes.size()));
+    }
+    dict_len = static_cast<int64_t>(entries.size());
+    dict_bufs[0] = has_dict_nulls ? dict_validity.data() : nullptr;
+    dict_bufs[1] = dict_offsets.data();
+    dict_bufs[2] = dict_bytes.empty() ? "" : dict_bytes.data();
+  }
+
+  void AddChunk(std::vector<int64_t> ids, std::vector<int32_t> codes, std::vector<uint8_t> validity = {}) {
+    auto c = std::make_unique<Chunk>();
+    const int64_t n = static_cast<int64_t>(ids.size());
+    c->ids = std::move(ids);
+    c->codes = std::move(codes);
+    c->validity = std::move(validity);
+    total_rows += static_cast<uint64_t>(n);
+    chunks.push_back(std::move(c));
+  }
+
+  std::shared_ptr<const interop::TableInMemory> Table() {
+    for (auto& c : chunks) {
+      const int64_t n = static_cast<int64_t>(c->ids.size());
+      c->id_bufs[1] = c->ids.data();
+      c->key_bufs[0] = c->validity.empty() ? nullptr : c->validity.data();
+      c->key_bufs[1] = c->codes.data();
+      c->dict_arr = ArrowArray{dict_len, has_dict_nulls ? -1 : 0, 0, 3, 0, dict_bufs, nullptr, nullptr, DropArray, nullptr};
+      c->id_arr = ArrowArray{n, 0, 0, 2, 0, c->id_bufs, nullptr, nullptr, DropArray, nullptr};
+      c->key_arr = ArrowArray{n, c->validity.empty() ? 0 : -1, 0, 2, 0, c->key_bufs, nullptr, &c->dict_arr, DropArray, nullptr};
+      c->root_arr = ArrowArray{n, 0, 0, 1, 2, c->root_bufs, c->children, nullptr, DropArray, nullptr};
+    }
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"id", Type::Int64, true, {}}, Field{"k", Type::Utf8, true, {}}}, {}};
+    table->rows = total_rows;
+    table->open = [this](std::span<const size_t> columns) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      for (const auto& c : chunks) out->arrays.push_back(c->root_arr);
+      return out;
+    };
+    table->look = [this](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {columns.begin(), columns.end()};
+      out->schema.value = root_schema;
+      for (const auto& c : chunks) out->arrays.push_back(c->root_arr);
+      return out;
+    };
+    return table;
+  }
+};
+
+void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  // 1. Multi-block parallel dictionary bitset (>4096 entries) with row nulls, dict nulls, duplicates, and byte lengths.
+  {
+    DictTableFixture fix;
+    constexpr int kDict = 5000;
+    std::vector<std::optional<std::string>> entries;
+    entries.reserve(kDict);
+    for (int i = 0; i < kDict; ++i) {
+      if (i % 500 == 0) entries.push_back(std::nullopt);
+      else if (i % 250 == 1) entries.push_back("");
+      else if (i % 100 == 2) entries.push_back("match_alpha");  // Duplicate entries across dictionary.
+      else if (i % 100 == 3) entries.push_back("UPPER_BETA_" + std::to_string(i));
+      else entries.push_back("item_" + std::to_string(i));
+    }
+    fix.SetDictionary(entries);
+    int64_t expected_like = 0, expected_ilike = 0, expected_eq = 0, expected_ne_empty = 0;
+    int64_t expected_null = 0, expected_not_null = 0, expected_sel_like = 0, expected_len_sum = 0, expected_like_len_sum = 0;
+    for (int c = 0; c < 4; ++c) {
+      constexpr int kChunk = 5000;
+      std::vector<int64_t> ids(kChunk);
+      std::vector<int32_t> codes(kChunk);
+      std::vector<uint8_t> valid((kChunk + 7) / 8, 0);
+      for (int r = 0; r < kChunk; ++r) {
+        const int64_t id = static_cast<int64_t>(c) * kChunk + r;
+        ids[r] = id;
+        const int code = static_cast<int>((id * 37) % kDict);
+        codes[r] = code;
+        const bool row_present = (id % 19) != 0;
+        if (row_present) valid[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+        const bool present = row_present && entries[code].has_value();
+        if (!present) {
+          ++expected_null;
+          continue;
+        }
+        ++expected_not_null;
+        const std::string& s = *entries[code];
+        expected_len_sum += static_cast<int64_t>(s.size());
+        const bool is_like = s.find("alpha") != std::string::npos;
+        if (is_like) {
+          ++expected_like;
+          expected_like_len_sum += static_cast<int64_t>(s.size());
+          if (id < 100) ++expected_sel_like;
+        }
+        if (s.find("BETA") != std::string::npos) ++expected_ilike;
+        if (s == "match_alpha") ++expected_eq;
+        if (!s.empty()) ++expected_ne_empty;
+      }
+      fix.AddChunk(std::move(ids), std::move(codes), std::move(valid));
+    }
+    session.RegisterQuery("d", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k LIKE '%alpha%'").Collect()) == expected_like);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k ILIKE '%beta%'").Collect()) == expected_ilike);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE REGEXP_MATCHES(k, 'alpha|BETA')").Collect()) ==
+          expected_like + expected_ilike);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k = 'match_alpha'").Collect()) == expected_eq);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k <> ''").Collect()) == expected_ne_empty);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k IS NULL").Collect()) == expected_null);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE k IS NOT NULL").Collect()) == expected_not_null);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE id < 100 AND k LIKE '%alpha%'").Collect()) == expected_sel_like);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM d WHERE id >= 0 AND k LIKE '%alpha%'").Collect()) == expected_like);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM d").Collect()) == expected_len_sum);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM d WHERE k LIKE '%alpha%'").Collect()) ==
+          expected_like_len_sum);
+    // Selective hydration for both filtered and late outputs.
+    CHECK(session.Sql("SELECT id, k FROM d WHERE id = 7").Collect().num_rows() == 1);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM (SELECT k, count(*) AS c FROM d WHERE k LIKE '%alpha%' GROUP BY k) x").Collect()) == 1);
+  }
+
+  // 2. Shared dictionary whose expanded text exceeds 32-bit offsets (>2 GiB): filtering, byte length, and selective
+  // hydration must all succeed without flattening the full column.
+  {
+    DictTableFixture fix;
+    const std::string big_a(32768, 'a');
+    const std::string big_b = std::string(16380, 'b') + "needle" + std::string(16382, 'b');
+    fix.SetDictionary({big_a, big_b});
+    for (int c = 0; c < 2; ++c) {
+      constexpr int kChunk = 35000;
+      std::vector<int64_t> ids(kChunk);
+      std::vector<int32_t> codes(kChunk);
+      for (int r = 0; r < kChunk; ++r) {
+        const int64_t id = static_cast<int64_t>(c) * kChunk + r;
+        ids[r] = id;
+        codes[r] = (id % 7000 == 0) ? 1 : 0;  // 10 matching rows out of 70,000.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
+    }
+    session.RegisterQuery("huge", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM huge WHERE k LIKE '%needle%'").Collect()) == 10);
+    CHECK(Number(session.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM huge").Collect()) == int64_t{70000} * 32768);
+    // Collect the filtered row directly so the planner does not prune k; verifies late selective hydration.
+    const auto one = session.Sql("SELECT id, k FROM huge WHERE id = 5").Collect();
+    CHECK(one.num_rows() == 1);
+    CHECK(Number(one, 0) == 5);
+    {
+      const auto& col = detail::Columns(one.batches().front())[1];
+      const auto* offsets = reinterpret_cast<const int32_t*>(col.offsets.data());
+      const std::string_view got(reinterpret_cast<const char*>(col.values.data()) + offsets[col.offset],
+                                   static_cast<size_t>(offsets[col.offset + 1] - offsets[col.offset]));
+      CHECK(got == big_a);
+    }
+    CHECK(session.Sql("SELECT id, k FROM huge WHERE k LIKE '%needle%'").Collect().num_rows() == 10);
+  }
+
+  // 3. Throwing predicate (CAST): unreferenced invalid entry must not fail; deferred error must respect other filters.
+  {
+    DictTableFixture fix;
+    fix.SetDictionary({"10", "20", "30", "not_a_number"});
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(50);
+      std::vector<int32_t> codes(50);
+      for (int i = 0; i < 50; ++i) {
+        const int row = c * 50 + i;
+        ids[i] = row;
+        codes[i] = row % 3;  // Entry 3 ("not_a_number") is never referenced.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
+    }
+    session.RegisterQuery("cast_unused", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_unused WHERE CAST(k AS BIGINT) > 15").Collect()) == 66);
+
+    // Reference entry 3 only on id = 0.
+    DictTableFixture fix_bad;
+    fix_bad.SetDictionary({"10", "20", "30", "not_a_number"});
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(50);
+      std::vector<int32_t> codes(50);
+      for (int i = 0; i < 50; ++i) {
+        const int row = c * 50 + i;
+        ids[i] = row;
+        codes[i] = row == 0 ? 3 : row % 3;
+      }
+      fix_bad.AddChunk(std::move(ids), std::move(codes));
+    }
+    session.RegisterQuery("cast_defer", interop::ScanTable(session, fix_bad.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE CAST(k AS BIGINT) > 15 AND id > 0").Collect()) == 66);
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM cast_defer WHERE id > 0 AND CAST(k AS BIGINT) > 15").Collect()) == 66);
+    bool failed = false;
+    try {
+      (void)session.Sql("SELECT count(*) AS n FROM cast_defer WHERE CAST(k AS BIGINT) > 15 AND id >= 0").Collect();
+    } catch (const EngineError& e) {
+      failed = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(failed);
+  }
+
+  // 4. Falling offset in an unreferenced dictionary entry: two chunks share the dictionary so DictFilterCache is
+  // populated and its !Ascends() guard falls back to lazy evaluation safely.
+  {
+    DictTableFixture fix;
+    fix.SetDictionary({"good_one", "other", "good_two", "unused_bad", "tail"});
+    fix.dict_offsets[4] = fix.dict_offsets[3] - 1;  // Falling offset on unreferenced entry 3; end offset stays valid.
+    for (int c = 0; c < 2; ++c) {
+      std::vector<int64_t> ids(100);
+      std::vector<int32_t> codes(100);
+      for (int i = 0; i < 100; ++i) {
+        const int row = c * 100 + i;
+        ids[i] = row;
+        codes[i] = row % 3;  // Never references entry 3 or 4.
+      }
+      fix.AddChunk(std::move(ids), std::move(codes));
+    }
+    session.RegisterQuery("bad_unused", interop::ScanTable(session, fix.Table()));
+    CHECK(Number(session.Sql("SELECT count(*) AS n FROM bad_unused WHERE k LIKE '%good%'").Collect()) == 133);
+  }
+
+  // 5. Small fixture that deterministically refuses DictFilterCache allocation and verifies bounded-block lazy
+  // evaluation and deferred-error recovery row-for-row against an identical plain UTF-8 column.
+  {
+    struct DictFilterHooksGuard {
+      uint64_t cap, bytes;
+      size_t rows;
+      DictFilterHooksGuard(uint64_t cap_in, size_t rows_in, uint64_t bytes_in)
+          : cap(interop::DictFilterHooks().cache_budget_cap.exchange(cap_in)),
+            bytes(interop::DictFilterHooks().lazy_block_bytes.exchange(bytes_in)),
+            rows(interop::DictFilterHooks().lazy_block_rows.exchange(rows_in)) {
+        ResetCounters();
+      }
+      ~DictFilterHooksGuard() {
+        auto& h = interop::DictFilterHooks();
+        h.cache_budget_cap.store(cap);
+        h.lazy_block_rows.store(rows);
+        h.lazy_block_bytes.store(bytes);
+      }
+      static void ResetCounters() {
+        auto& h = interop::DictFilterHooks();
+        h.cache_refusals.store(0);
+        h.lazy_blocks.store(0);
+        h.error_recovery_blocks.store(0);
+      }
+    };
+
+    const auto read_id_text = [](const Table& table) {
+      std::vector<std::pair<int64_t, std::optional<std::string>>> rows;
+      for (const auto& batch : table.batches()) {
+        const auto cols = detail::Columns(batch);
+        const auto* ids = reinterpret_cast<const int64_t*>(cols[0].values.data()) + cols[0].offset;
+        const auto& k = cols[1];
+        const auto* offsets = reinterpret_cast<const int32_t*>(k.offsets.data());
+        const auto* validity = k.validity.size() ? reinterpret_cast<const uint8_t*>(k.validity.data()) : nullptr;
+        const auto* data = reinterpret_cast<const char*>(k.values.data());
+        for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+          const size_t idx = static_cast<size_t>(k.offset + r);
+          if (validity && ((validity[idx / 8] >> (idx % 8)) & 1u) == 0) {
+            rows.emplace_back(ids[r], std::nullopt);
+          } else {
+            rows.emplace_back(ids[r], std::string(data + offsets[idx], static_cast<size_t>(offsets[idx + 1] - offsets[idx])));
+          }
+        }
+      }
+      return rows;
+    };
+
+    constexpr int kDict = 256;       // 4 bitset words = 32 bytes; cache requires 4x headroom = 128 bytes.
+    constexpr int kChunks = 4;
+    constexpr int kChunkRows = 160;  // 640 rows >= 256 entries so DictFilterCache is eligible.
+    constexpr int64_t kBadRowId = 200;
+    std::vector<std::optional<std::string>> entries;
+    entries.reserve(kDict);
+    for (int i = 0; i < kDict; ++i) {
+      if (i % 64 == 0) entries.push_back(std::nullopt);
+      else if (i % 32 == 1) entries.push_back("");
+      else if (i % 16 == 2) entries.push_back("hit_dup");
+      else if (i % 10 == 3) entries.push_back("hit_" + std::to_string(i));
+      else entries.push_back("miss_" + std::to_string(i));
+    }
+
+    // Build shared dictionary buffers.
+    std::vector<int32_t> dict_offsets{0};
+    std::string dict_bytes;
+    std::vector<uint8_t> dict_validity((kDict + 7) / 8, 0);
+    for (int i = 0; i < kDict; ++i) {
+      if (entries[i].has_value()) {
+        dict_bytes.append(*entries[i]);
+        dict_validity[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+      }
+      dict_offsets.push_back(static_cast<int32_t>(dict_bytes.size()));
+    }
+    const void* dict_bufs[3] = {dict_validity.data(), dict_offsets.data(), dict_bytes.data()};
+
+    struct PairChunk {
+      std::vector<int64_t> ids;
+      std::vector<int32_t> codes;
+      std::vector<uint8_t> code_valid;
+      std::vector<int32_t> plain_offsets;
+      std::string plain_bytes;
+      std::vector<uint8_t> plain_valid;
+      std::vector<int32_t> v_offsets;
+      std::string v_bytes;
+      const void* id_bufs[2] = {nullptr, nullptr};
+      const void* code_bufs[2] = {nullptr, nullptr};
+      const void* plain_bufs[3] = {nullptr, nullptr, nullptr};
+      const void* v_bufs[3] = {nullptr, nullptr, nullptr};
+      const void* root_bufs[1] = {nullptr};
+      ArrowArray dict_arr{}, id_arr{}, code_arr{}, plain_arr{}, v_arr{}, dict_root{}, plain_root{};
+      ArrowArray* dict_children[3] = {&id_arr, &code_arr, &v_arr};
+      ArrowArray* plain_children[3] = {&id_arr, &plain_arr, &v_arr};
+    };
+
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    std::vector<std::unique_ptr<PairChunk>> chunks;
+    for (int c = 0; c < kChunks; ++c) {
+      auto ch = std::make_unique<PairChunk>();
+      ch->ids.resize(kChunkRows);
+      ch->codes.resize(kChunkRows);
+      ch->code_valid.assign((kChunkRows + 7) / 8, 0);
+      ch->plain_valid.assign((kChunkRows + 7) / 8, 0);
+      ch->plain_offsets.push_back(0);
+      ch->v_offsets.push_back(0);
+      for (int r = 0; r < kChunkRows; ++r) {
+        const int64_t id = static_cast<int64_t>(c) * kChunkRows + r;
+        const int code = static_cast<int>((id * 37) % kDict);
+        const bool row_valid = (id % 23) != 0;
+        ch->ids[r] = id;
+        ch->codes[r] = code;
+        if (row_valid) ch->code_valid[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+        if (row_valid && entries[code].has_value()) {
+          ch->plain_bytes.append(*entries[code]);
+          ch->plain_valid[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+        }
+        ch->plain_offsets.push_back(static_cast<int32_t>(ch->plain_bytes.size()));
+        if (id == kBadRowId) {
+          CHECK(row_valid && entries[code].has_value() && entries[code]->starts_with("miss_"));
+          ch->v_bytes.append("bad");
+        } else {
+          ch->v_bytes.append(std::to_string(10 + (id % 5)));
+        }
+        ch->v_offsets.push_back(static_cast<int32_t>(ch->v_bytes.size()));
+      }
+      ch->id_bufs[1] = ch->ids.data();
+      ch->code_bufs[0] = ch->code_valid.data();
+      ch->code_bufs[1] = ch->codes.data();
+      ch->plain_bufs[0] = ch->plain_valid.data();
+      ch->plain_bufs[1] = ch->plain_offsets.data();
+      ch->plain_bufs[2] = ch->plain_bytes.data();
+      ch->v_bufs[1] = ch->v_offsets.data();
+      ch->v_bufs[2] = ch->v_bytes.data();
+      ch->dict_arr = ArrowArray{kDict, -1, 0, 3, 0, dict_bufs, nullptr, nullptr, drop_a, nullptr};
+      ch->id_arr = ArrowArray{kChunkRows, 0, 0, 2, 0, ch->id_bufs, nullptr, nullptr, drop_a, nullptr};
+      ch->code_arr = ArrowArray{kChunkRows, -1, 0, 2, 0, ch->code_bufs, nullptr, &ch->dict_arr, drop_a, nullptr};
+      ch->plain_arr = ArrowArray{kChunkRows, -1, 0, 3, 0, ch->plain_bufs, nullptr, nullptr, drop_a, nullptr};
+      ch->v_arr = ArrowArray{kChunkRows, 0, 0, 3, 0, ch->v_bufs, nullptr, nullptr, drop_a, nullptr};
+      ch->dict_root = ArrowArray{kChunkRows, 0, 0, 1, 3, ch->root_bufs, ch->dict_children, nullptr, drop_a, nullptr};
+      ch->plain_root = ArrowArray{kChunkRows, 0, 0, 1, 3, ch->root_bufs, ch->plain_children, nullptr, drop_a, nullptr};
+      chunks.push_back(std::move(ch));
+    }
+
+    ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema id_s{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema kd_s{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+    ArrowSchema kp_s{"u", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema v_s{"u", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema* dict_fields[3] = {&id_s, &kd_s, &v_s};
+    ArrowSchema* plain_fields[3] = {&id_s, &kp_s, &v_s};
+    ArrowSchema dict_root_s{"+s", "", nullptr, 0, 3, dict_fields, nullptr, drop_s, nullptr};
+    ArrowSchema plain_root_s{"+s", "", nullptr, 0, 3, plain_fields, nullptr, drop_s, nullptr};
+
+    const Schema pair_schema{{Field{"id", Type::Int64, true, {}}, Field{"k", Type::Utf8, true, {}}, Field{"v", Type::Utf8, true, {}}}, {}};
+    auto make_table = [&](bool dictionary) {
+      auto t = std::make_shared<interop::TableInMemory>();
+      t->schema = pair_schema;
+      t->rows = static_cast<uint64_t>(kChunks * kChunkRows);
+      t->open = [&, dictionary](std::span<const size_t> cols) {
+        auto out = std::make_shared<interop::ForeignBatches>();
+        out->places = {cols.begin(), cols.end()};
+        out->schema.value = dictionary ? dict_root_s : plain_root_s;
+        for (const auto& ch : chunks) out->arrays.push_back(dictionary ? ch->dict_root : ch->plain_root);
+        return out;
+      };
+      t->look = [open = t->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+      return t;
+    };
+
+    Session tight(runtime, 512 << 10);
+    tight.RegisterQuery("tight_d", interop::ScanTable(tight, make_table(true)));
+    tight.RegisterQuery("tight_p", interop::ScanTable(tight, make_table(false)));
+
+    {
+      // Cap available budget at 127 bytes (one byte below 4 * 32 = 128 bytes) so EnsureReady deterministically refuses.
+      DictFilterHooksGuard guard(127, 16, 256);
+
+      // Single predicate (all == true): cache refuses and bounded-block lazy path matches plain column row-for-row.
+      const auto plain_hit = read_id_text(tight.Sql("SELECT id, k FROM tight_p WHERE k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(!plain_hit.empty());
+      DictFilterHooksGuard::ResetCounters();
+      const auto dict_hit = read_id_text(tight.Sql("SELECT id, k FROM tight_d WHERE k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(interop::DictFilterHooks().cache_refusals.load() > 0);
+      CHECK(interop::DictFilterHooks().lazy_blocks.load() > 1);
+      CHECK(dict_hit == plain_hit);
+
+      // Two predicates (all == false): cache refuses on the second predicate and lazy selection matches plain column.
+      const auto plain_two = read_id_text(tight.Sql("SELECT id, k FROM tight_p WHERE id % 3 <> 0 AND k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(!plain_two.empty());
+      DictFilterHooksGuard::ResetCounters();
+      const auto dict_two = read_id_text(tight.Sql("SELECT id, k FROM tight_d WHERE id % 3 <> 0 AND k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(interop::DictFilterHooks().cache_refusals.load() > 0);
+      CHECK(interop::DictFilterHooks().lazy_blocks.load() > 1);
+      CHECK(dict_two == plain_two);
+
+      // Condition that fails on one rejected row (id == 200 has v == "bad" and k == "miss_..."):
+      // bounded-block error recovery suppresses the rejected-row error and matches plain column row-for-row.
+      const auto plain_defer =
+          read_id_text(tight.Sql("SELECT id, k FROM tight_p WHERE CAST(v AS BIGINT) > 0 AND k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(plain_defer == plain_hit);
+      DictFilterHooksGuard::ResetCounters();
+      const auto dict_defer =
+          read_id_text(tight.Sql("SELECT id, k FROM tight_d WHERE CAST(v AS BIGINT) > 0 AND k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(interop::DictFilterHooks().error_recovery_blocks.load() > 1);
+      CHECK(dict_defer == plain_defer);
+
+      // Same failing row surviving the filter (k LIKE 'miss_%') must raise Invalid on both plain and dictionary tables.
+      bool plain_failed = false;
+      try {
+        (void)tight.Sql("SELECT id, k FROM tight_p WHERE CAST(v AS BIGINT) > 0 AND k LIKE 'miss_%' ORDER BY id").Collect();
+      } catch (const EngineError& e) {
+        plain_failed = e.code() == ErrorCode::Invalid;
+      }
+      CHECK(plain_failed);
+      DictFilterHooksGuard::ResetCounters();
+      bool dict_failed = false;
+      try {
+        (void)tight.Sql("SELECT id, k FROM tight_d WHERE CAST(v AS BIGINT) > 0 AND k LIKE 'miss_%' ORDER BY id").Collect();
+      } catch (const EngineError& e) {
+        dict_failed = e.code() == ErrorCode::Invalid;
+      }
+      CHECK(dict_failed);
+      CHECK(interop::DictFilterHooks().error_recovery_blocks.load() > 0);
+    }
+
+    // Boundary check: at exactly 128 bytes (4 * 32), EnsureReady accepts the cache without refusal.
+    {
+      DictFilterHooksGuard guard(128, 16, 256);
+      const auto plain_hit = read_id_text(tight.Sql("SELECT id, k FROM tight_p WHERE k LIKE 'hit_%' ORDER BY id").Collect());
+      const auto dict_hit = read_id_text(tight.Sql("SELECT id, k FROM tight_d WHERE k LIKE 'hit_%' ORDER BY id").Collect());
+      CHECK(interop::DictFilterHooks().cache_refusals.load() == 0);
+      CHECK(dict_hit == plain_hit);
+    }
+  }
+
+  // 6. Unfiltered OCTET_LENGTH on LargeUtf8, Binary, and LargeBinary shared dictionaries (>2 GiB expanded)
+  // reads lengths directly from offsets without copying string bytes.
+  {
+    const std::string big(32768, 'x');
+    constexpr int64_t kRows = 70000;
+    std::vector<int32_t> codes(kRows, 0);
+    std::vector<int32_t> off32{0, static_cast<int32_t>(big.size())};
+    std::vector<int64_t> off64{0, static_cast<int64_t>(big.size())};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    struct Spec { const char* fmt; Type type; bool large; };
+    for (const auto& spec : std::vector<Spec>{{"U", Type::LargeUtf8(), true}, {"z", Type::Binary(), false}, {"Z", Type::LargeBinary(), true}}) {
+      const void* dbufs[3] = {nullptr, spec.large ? static_cast<const void*>(off64.data()) : static_cast<const void*>(off32.data()), big.data()};
+      const void* kbufs[2] = {nullptr, codes.data()};
+      const void* rbufs[1] = {nullptr};
+      ArrowSchema ds{spec.fmt, "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+      ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+      ArrowSchema* fps[1] = {&ks};
+      ArrowSchema rs{"+s", "", nullptr, 0, 1, fps, nullptr, drop_s, nullptr};
+      ArrowArray da{1, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+      ArrowArray ka{kRows, 0, 0, 2, 0, kbufs, nullptr, &da, drop_a, nullptr};
+      ArrowArray* ch[1] = {&ka};
+      ArrowArray ra{kRows, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
+      auto table = std::make_shared<interop::TableInMemory>();
+      table->schema = {{Field{"k", spec.type, true, {}}}, {}};
+      table->rows = kRows;
+      table->open = [&](std::span<const size_t> cols) {
+        auto out = std::make_shared<interop::ForeignBatches>();
+        out->places = {cols.begin(), cols.end()};
+        out->schema.value = rs;
+        out->arrays.push_back(ra);
+        return out;
+      };
+      table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+      Session bounded(runtime, 64 << 20);
+      bounded.RegisterQuery("b", interop::ScanTable(bounded, table));
+      CHECK(Number(bounded.Sql("SELECT sum(octet_length(k))::BIGINT AS s FROM b").Collect()) == kRows * 32768);
+    }
+  }
+
+  // 7. Deferred error recovery with repeated 32-KiB dictionary strings under a 64 MiB limit must not spike memory.
+  {
+    const std::string big_miss(32768, 'm');
+    const std::string big_hit = std::string(16380, 'h') + "needle" + std::string(16382, 'h');
+    std::string k_bytes = big_miss + big_hit;
+    std::vector<int32_t> k_off{0, static_cast<int32_t>(big_miss.size()), static_cast<int32_t>(k_bytes.size())};
+    std::string v_bytes = "bad42";
+    std::vector<int32_t> v_off{0, 3, 5};
+    constexpr int64_t kRows = 40000;
+    std::vector<int32_t> k_codes(kRows, 0), v_codes(kRows, 0);
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i % 4000 == 0) {
+        k_codes[i] = 1;  // Surviving row has valid integer "42" in v.
+        v_codes[i] = 1;
+      }
+    }
+    const void* kd_bufs[3] = {nullptr, k_off.data(), k_bytes.data()};
+    const void* vd_bufs[3] = {nullptr, v_off.data(), v_bytes.data()};
+    const void* k_bufs[2] = {nullptr, k_codes.data()};
+    const void* v_bufs[2] = {nullptr, v_codes.data()};
+    const void* r_bufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema kds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema vds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &kds, drop_s, nullptr};
+    ArrowSchema vs{"i", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &vds, drop_s, nullptr};
+    ArrowSchema* fps[2] = {&ks, &vs};
+    ArrowSchema rs{"+s", "", nullptr, 0, 2, fps, nullptr, drop_s, nullptr};
+    ArrowArray kda{2, 0, 0, 3, 0, kd_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray vda{2, 0, 0, 3, 0, vd_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, k_bufs, nullptr, &kda, drop_a, nullptr};
+    ArrowArray va{kRows, 0, 0, 2, 0, v_bufs, nullptr, &vda, drop_a, nullptr};
+    ArrowArray* ch[2] = {&ka, &va};
+    ArrowArray ra{kRows, 0, 0, 1, 2, r_bufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"k", Type::Utf8, true, {}}, Field{"v", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+    Session bounded(runtime, 64 << 20);
+    bounded.RegisterQuery("rec", interop::ScanTable(bounded, table));
+    CHECK(Number(bounded.Sql("SELECT count(*) AS n FROM rec WHERE CAST(v AS BIGINT) > 0 AND k = '" + big_hit + "'").Collect()) == 10);
+    interop::DictFilterHooks().error_recovery_blocks.store(0);
+    CHECK(Number(bounded.Sql("SELECT count(*) AS n FROM rec WHERE CAST(v AS BIGINT) > 0 AND k LIKE '%needle%'").Collect()) == 10);
+    CHECK(interop::DictFilterHooks().error_recovery_blocks.load() > 1);
+  }
+
+  // 8. A single 64 KiB outlier entry in a short-text dictionary must not over-slice short-text scans
+  // (whether referenced by one row or by zero surviving rows).
+  {
+    constexpr int64_t kRows = 131072;  // 4 x 32,768-row parts
+    constexpr int kShort = 1000;
+    const std::string outlier(65536, 'y');
+    std::string d_bytes;
+    std::vector<int32_t> d_off{0};
+    for (int i = 0; i < kShort; ++i) {
+      d_bytes.append("word_" + std::to_string(i));
+      d_off.push_back(static_cast<int32_t>(d_bytes.size()));
+    }
+    d_bytes.append(outlier);
+    d_off.push_back(static_cast<int32_t>(d_bytes.size()));
+
+    std::vector<int32_t> codes(kRows);
+    std::vector<int64_t> ids(kRows), vs(kRows);
+    for (int64_t i = 0; i < kRows; ++i) {
+      ids[i] = i;
+      vs[i] = i % 50;
+      codes[i] = (i == 12345) ? kShort : static_cast<int32_t>(i % kShort);
+    }
+    const void* dict_bufs[3] = {nullptr, d_off.data(), d_bytes.data()};
+    const void* code_bufs[2] = {nullptr, codes.data()};
+    const void* id_bufs[2] = {nullptr, ids.data()};
+    const void* v_bufs[2] = {nullptr, vs.data()};
+    const void* r_bufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "d", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+    ArrowSchema is{"l", "id", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema vs_s{"l", "v", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema* fps[3] = {&ks, &is, &vs_s};
+    ArrowSchema rs{"+s", "", nullptr, 0, 3, fps, nullptr, drop_s, nullptr};
+    ArrowArray da{kShort + 1, 0, 0, 3, 0, dict_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, code_bufs, nullptr, &da, drop_a, nullptr};
+    ArrowArray ia{kRows, 0, 0, 2, 0, id_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray va{kRows, 0, 0, 2, 0, v_bufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray* ch[3] = {&ka, &ia, &va};
+    ArrowArray ra{kRows, 0, 0, 1, 3, r_bufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"d", Type::Utf8, true, {}}, Field{"id", Type::Int64, true, {}}, Field{"v", Type::Int64, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+
+    Session sess(runtime, 256 << 20);
+    sess.RegisterQuery("out_t", interop::ScanTable(sess, table));
+
+    // One row (id=12345, v=45) has the 64 KiB outlier; v < 25 drops it, so every survivor is short.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r1 = sess.Sql("SELECT max(octet_length(d))::BIGINT AS m, max(d) AS mx FROM out_t WHERE v < 25").Collect();
+    CHECK(Number(r1) == 8);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 32);
+
+    // Outlier row survives (v = 45): still slices only around the outlier, not every 8 rows.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r2 = sess.Sql("SELECT max(octet_length(d))::BIGINT AS m, max(d) AS mx FROM out_t WHERE v >= 25").Collect();
+    CHECK(Number(r2) == 65536);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 32);
+
+    // Selective filter where 99%+ of parts have zero survivors: must not over-slice.
+    interop::DictFilterHooks().decode_slices.store(0);
+    const auto r3 = sess.Sql("SELECT count(d || 'x')::BIGINT AS c FROM out_t WHERE v = 7 AND id > 130000").Collect();
+    CHECK(Number(r3) > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() > 0);
+    CHECK(interop::DictFilterHooks().decode_slices.load() <= 16);
+  }
+}
+
 // Values that lead out of their buffers, in a row that the condition drops. Each buffer has just the size that it needs.
 struct Damaged {
   static constexpr int32_t kRows = 1000, kBad = 700;
@@ -440,6 +1108,7 @@ int main() {
     RUN(ManyThreads(runtime));
     RUN(ThePlannerSeesTheSameRows(runtime));
     RUN(AGroupingLooksAtItsKeys(runtime));
+    RUN(DictionaryPredicatesAndHydration(runtime));
     RUN(Failures(runtime));
     RUN(DamageInDroppedRows(runtime));
     RUN(DamageAtTheEndOfAPart(runtime));

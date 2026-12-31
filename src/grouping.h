@@ -402,7 +402,7 @@ class GroupState {
   }
   std::string_view KeyText(size_t c, int64_t lane) const;
   uint64_t KeyTextHash(size_t c, int64_t lane) const;
-  void AppendDirectDictGroup(uint32_t code, bool valid, uint64_t count);
+  void AppendCountedGroup(int64_t key, bool valid, uint64_t count);
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);

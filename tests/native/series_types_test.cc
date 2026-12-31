@@ -315,6 +315,26 @@ void NarrowDecimalsDoNotStay() {
     }
   std::filesystem::remove_all(folder);
 }
+
+// A join on disk has a sort below it, and the last merge of that one must not take all memory. Where it only just fitted, the
+// join failed at limits between others that worked. These gaps were a few KiB wide, at other places in each build.
+void OnDiskEveryLimitWorks() {
+  const auto folder = MakeTestDirectory("quixote-series");
+  const auto path = (folder / "r.parquet").string();
+  {
+    Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+    std::string columns;
+    for (int c = 0; c < 40; ++c) columns += ", (i * " + std::to_string(c) + " * 0.01)::DECIMAL(9, 2) AS d" + std::to_string(c);
+    WriteParquet(session.Sql("SELECT i AS t" + columns + " FROM range(2400) AS r(i)"), path, {.row_group_rows = 80, .page_rows = 80});
+  }
+  for (uint64_t kib = 828; kib >= 300; kib -= 44) {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, folder});
+    Session session(runtime, kib << 10);
+    const auto rows = Rows(session.Sql("SELECT 2399 AS t").AsofJoin(ScanParquet(session, path), {}, {}, "t", "t"));
+    CHECK(rows.size() == 1 && rows[0].ends_with(" | " + std::to_string(2399 * 39)) && runtime->stats().total_spilled_bytes);
+  }
+  std::filesystem::remove_all(folder);
+}
 #endif
 }  // namespace
 
@@ -337,6 +357,7 @@ int main() {
     RUN(RowsFromFiles(session));
     detail::series_step_rows = {};
     RUN(NarrowDecimalsDoNotStay());
+    RUN(OnDiskEveryLimitWorks());
 #endif
     // As if an as-of join had no memory for its index.
     const auto folder = MakeTestDirectory("quixote-series-types");
