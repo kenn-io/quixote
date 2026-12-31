@@ -228,7 +228,8 @@ RangeSearchLimits& RangeLimits() {
 }
 
 RangeSearch::Reading RangeSearch::Read(size_t context) noexcept {
-  if (RangeLimits().readings.load(std::memory_order_relaxed) && RangeLimits().readings.fetch_sub(1, std::memory_order_relaxed) == 1) GiveBack();
+  if (!held_ && RangeLimits().readings.load(std::memory_order_relaxed) && RangeLimits().readings.fetch_sub(1, std::memory_order_relaxed) == 1)
+    GiveBack();
   auto& reader = readers_[context];
   reader.reads.store(true, std::memory_order_seq_cst);
   Reading reading(&reader);
@@ -260,11 +261,14 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
   const auto places = uint64_t{rows} + rows / kFewest + 1, words = (uint64_t{rows} + 63) / 64;
   const uint64_t sides = terms_.end ? 2 : 1;
   const auto bytes = sides * 8 * (rows + places) + 8 * words + 4 * (rows + places);
-  // Three quarters stay for the rest of the query.
-  if (places >= kPlaced || bytes > free / 4) return off_.store(true, std::memory_order_relaxed);
+  // Three quarters stay for the rest of the query. Of the rows from disk, only as many were read as leave room for this, so two thirds do.
+  const bool fits = held_ ? bytes + readers_.size() * sizeof(Bounds) <= free / 3 : bytes <= free / 4;
+  if (places >= kPlaced || !fits) return off_.store(true, std::memory_order_relaxed);
   try {
-    budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
-    registered_ = true;
+    if (!held_) {
+      budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
+      registered_ = true;
+    }
     {
       const auto reading = Read(context);
       if (!reading) return;
