@@ -1518,22 +1518,27 @@ class TickComparison {
       times.push_back(Wide(node.value) * of);
     }
     TickComparison found{value.expr, value.type, times};
-    // date_trunc() of the first nanoseconds is before all of them. Microseconds have every start of its steps.
-    if (computed == detail::Op::DateTrunc && value.type.id() == TypeId::Timestamp && value.type.unit() == TimeUnit::Nano &&
-        std::ranges::any_of(found.ticks_, [&](const auto& tick) { return tick && !found.Fits(tick->first); })) {
-      const auto micros = Type::Timestamp(TimeUnit::Micro, value.type.timezone());
-      return TickComparison{value.expr.Cast(micros), micros, times};
+    const auto beyond = [&](const auto& tick) { return tick && !(found.Fits(tick->first) && found.Fits(tick->last)); };
+    if (!std::ranges::any_of(found.ticks_, beyond)) return found;
+    // A day that no DATE has: the values are compared as timestamps, and one on such a day is an error.
+    if (day) return {};
+    // The first step of date_trunc() begins before the first tick, maybe before the constant too. All starts are whole seconds, so a
+    // larger unit has them.
+    if (computed == detail::Op::DateTrunc && value.type.timezone().empty()) {
+      const auto larger = Type::Timestamp(value.type.unit() == TimeUnit::Nano ? TimeUnit::Micro : value.type.unit() == TimeUnit::Micro ? TimeUnit::Milli : TimeUnit::Second);
+      return TickComparison{value.expr.Cast(larger), larger, times};
     }
     return found;
   }
 
   Expr Compare(std::string_view op) const {
     const auto [first, last] = ticks_.front().value();
-    if (op == "=") return first == last && Fits(first) ? value_.Equal(Tick(first)) : Never();
-    if (op == "!=") return first == last && Fits(first) ? value_.NotEqual(Tick(first)) : Always();
+    if (op == "=") return first == last && Fits(first) ? value_.Equal(Tick(first)) : last < least_ ? Before() : Never();
+    if (op == "!=") return first == last && Fits(first) ? value_.NotEqual(Tick(first)) : last < least_ ? NotBefore() : Always();
     const bool less = op.front() == '<';
     const auto bound = op == "<" || op == ">=" ? first : last;
-    if (!Fits(bound)) return less == (bound > 0) ? Always() : Never();
+    if (bound < least_) return less ? Before() : NotBefore();
+    if (bound > most_) return less ? Always() : Never();
     if (less) return op == "<" ? value_.Less(Tick(bound)) : value_.LessEqual(Tick(bound));
     return op == ">" ? value_.Greater(Tick(bound)) : value_.GreaterEqual(Tick(bound));
   }
@@ -1545,8 +1550,8 @@ class TickComparison {
     // compared, because computing it can fail.
     const bool unknown = symmetric && (!low || !high);
     if (symmetric && !unknown && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
-    if (!unknown && ((low && low->first > most_) || (high && high->last < least_) || (low && high && low->first > high->last)))
-      return Never();
+    if (!unknown && ((low && low->first > most_) || (low && high && low->first > high->last))) return Never();
+    if (!unknown && high && high->last < least_) return Before();
     return detail::ExprAccess::Between(value_, low ? Tick(std::clamp(low->first, least_, most_)) : LitNull(type_),
                                        high ? Tick(std::clamp(high->last, least_, most_)) : LitNull(type_), unknown);
   }
@@ -1554,13 +1559,17 @@ class TickComparison {
   // Equal to one of the constants.
   Expr In() const {
     std::vector<detail::Int128> ticks;
-    bool null = false;
+    bool null = false, before = false;
     for (const auto& c : ticks_) {
       null |= !c;
+      before |= c && c->last < least_;
       if (c && c->first == c->last && Fits(c->first)) ticks.push_back(c->first);
     }
-    if (ticks.empty() && !null) return Never();
-    if (!type_.is_date()) return InTicks(value_, type_, std::move(ticks), null);
+    if (ticks.empty() && !null) return before ? Before() : Never();
+    if (!type_.is_date()) {
+      auto in = InTicks(value_, type_, std::move(ticks), null);
+      return before ? in.Or(Before()) : in;
+    }
     for (auto& day : ticks) day *= 86'400'000;  // A list of days has them in milliseconds.
     return InTicks(value_, Type::Date64(), std::move(ticks), null);
   }
@@ -1585,11 +1594,14 @@ class TickComparison {
     if (type_.is_date()) return Lit(std::chrono::sys_days{std::chrono::days{static_cast<int>(tick)}});
     return LitTicks(static_cast<int64_t>(tick), type_);
   }
-  // Whether the value can be before the first tick or after the last one: a step of date_trunc(), or a day that no DATE has.
-  bool LeavesType() const { return type_.is_date() || detail::ExprAccess::Get(value_).op == detail::Op::DateTrunc; }
-  // NULL for a NULL, as every comparison.
-  Expr Never() const { return LeavesType() ? detail::ExprAccess::Between(value_, Tick(most_), Tick(least_)) : value_.Less(Tick(least_)); }
-  Expr Always() const { return LeavesType() ? Never().Not() : value_.GreaterEqual(Tick(least_)); }
+  // Compared with a constant before the first tick. No time is there itself, but a column can be date_trunc() of another one, and then
+  // it can be on both sides of the constant. OnColumn() leaves this condition to the function, which is an error for such a time.
+  Expr Before() const { return value_.Less(Tick(least_)); }
+  Expr NotBefore() const { return value_.GreaterEqual(Tick(least_)); }
+  // NULL for a NULL, as every comparison. No time and no start of a step is after the last tick. The day of a time can be on both sides
+  // of all that a DATE has.
+  Expr Never() const { return type_.is_date() ? detail::ExprAccess::Between(value_, Tick(most_), Tick(least_)) : value_.Greater(Tick(most_)); }
+  Expr Always() const { return type_.is_date() ? Never().Not() : value_.LessEqual(Tick(most_)); }
 
   Expr value_;
   Type type_;

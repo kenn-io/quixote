@@ -140,6 +140,7 @@ class Conversion {
 
   std::shared_ptr<const BoundExpr> column_;
   std::vector<Step> steps_;
+  std::optional<Wide> first_;  // The first value of the type, if a start of date_trunc() can be before it.
   // All that comes out of the last step, or a little more. After one of the calendar also what its type does not have: there is a day
   // behind the last DATE, and a condition on that DATE does not mean it.
   Values results_;
@@ -164,6 +165,7 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Bey
   }
   steps_.push_back({kind, number, unit, results_});
   results_ = results;
+  first_ = kind == Kind::Truncate && IsTime(*type) && !Holds(*type) ? std::optional(AllOf(*type)->least) : std::nullopt;
   return !type || beyond == Beyond::kCalendar || Holds(*type);
 }
 
@@ -279,6 +281,8 @@ std::optional<Conversion::Wanted> Conversion::Undo(const Step& step, const Value
 }
 
 std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optional<Wide> most) const {
+  // The planner writes this for every constant before that value, and it does not say on which side of the constant such a start is.
+  if (first_ && (least == first_ || (most && *most == *first_ - 1))) return {};
   Wanted wanted{least, most};
   Values results = results_;
   bool none = false;

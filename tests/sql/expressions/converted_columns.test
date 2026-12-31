@@ -65,6 +65,13 @@ SELECT (SELECT string_agg(id, ' ' ORDER BY id) FROM first WHERE date_trunc('year
 equal utf8  before utf8  after utf8  between utf8  all utf8  none int64
 1 2         1 2          3           1             1 2 3     0
 
+# A subquery made the start of the year, and the constant is before all times that TIMESTAMP_NS has.
+query
+WITH years AS (SELECT id, date_trunc('year', ts) AS y FROM (VALUES (1, TIMESTAMP_NS '1678-01-01'), (2, TIMESTAMP_NS '2024-02-29'), (3, NULL)) v(id, ts)) SELECT (SELECT string_agg(id, ' ' ORDER BY id) FROM years WHERE y > DATE '0001-01-01') AS after, (SELECT string_agg(id, ' ' ORDER BY id) FROM years WHERE y <= DATE '9999-12-31') AS before, (SELECT string_agg(id, ' ' ORDER BY id) FROM years WHERE y IN (DATE '0001-01-01', DATE '2024-01-01')) AS any, (SELECT count(*) FROM years WHERE y = DATE '0001-01-01') AS none
+----
+after utf8  before utf8  any utf8  none int64
+1 2         1 2          2         0
+
 # A value that leaves its type is an error, whatever the condition says about it.
 statement error Invalid
 SELECT count(*) FROM (SELECT i::BIGINT * 9223372036854775807 AS n FROM t) WHERE n = 0
