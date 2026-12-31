@@ -693,6 +693,7 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
 }
 
 std::optional<std::pair<Int128, Int128>> ExtremeFloats(const ColumnRange& stats, ValueEncoding encoding, Type type, const FloatEntries* entries) {
+  if (!stats.all_coded) entries = nullptr;  // It says nothing about the pages that do not use it.
   if (!stats.extremes || !(stats.nan_count == 0 || (entries && !entries->nan))) return {};
   const auto bits = [&]<class Float, class Bits>(Float, Bits) -> std::optional<std::pair<Int128, Int128>> {
     // A column of the file can have another type than that of the table.

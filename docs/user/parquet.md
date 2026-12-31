@@ -424,15 +424,17 @@ files are unsupported.
 - A condition on a converted column counts as one on the column, also if a view or a subquery
   converts it: `ts::DATE = DATE '2024-05-05'`, `date_trunc('month', ts) >= DATE '2024-01-01'`,
   `year(ts) = 2024`, or `n * 10 + 3 > 73`. The conversion has to keep or reverse the order, and
-  its result has to fit the type for every value that the column's type can have. So `n + 1`
-  counts if `n` is an `INTEGER`, but not if it is a `BIGINT`. Timestamps with a time zone do not
-  count.
+  its result has to fit the type for every value. For `n + 1` of an `INTEGER` that is always so.
+  For a `BIGINT`, as in `epoch_ms(seconds * 1000)`, the smallest and largest value in the files
+  decide. If a row group has no such statistics, or a value would overflow, every row is
+  converted. Timestamps with a time zone do not count.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
 - `SELECT min(column), max(column)` without a filter reads no data of row groups whose
   statistics have the two values. That is also so for something that only rises or only falls with
-  the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`.
+  the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`. If they are
+  known for some columns of a row group, the scan reads only the others there.
 - For a `REAL` or `DOUBLE` the two values are not enough, because statistics leave out NaN, which
   is the largest value here. They count if the file says that it has no NaN, as DuckDB writes, or
   if the dictionary of the column shows it, as in most files of Arrow and pandas. The scan then

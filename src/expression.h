@@ -735,6 +735,8 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
+  // Bitmask of stage output columns whose downstream consumer accepts dictionary-encoded text.
+  uint64_t accepts_coded_text = 0;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
@@ -746,20 +748,23 @@ struct ScanProjection {
   // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
   // this about them instead.
   std::optional<std::vector<SummaryNeed>> summaries;
-  // What one context may read ahead of an ordered consumer, or 0. A scan without
-  // a filter splits row groups that take more.
+  // What one context may read ahead of an ordered consumer, or 0. A scan splits row
+  // groups that take more, as if all rows passed its filter.
   uint64_t part_bytes = 0;
   // That consumer keeps all rows. So a context never waits because it is too far ahead.
   bool keeps_rows = false;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
+  // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
+  // scan may skip those behind them.
+  uint64_t wanted_rows = UINT64_MAX;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false);
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);

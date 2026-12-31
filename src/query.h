@@ -96,6 +96,11 @@ struct QueryAccess {
   // The same rows. If the last step of `query` is a join that keeps left rows, they come out in the order in which they came,
   // and the matches of each stand together, in memory and on disk.
   static Query KeepOrder(const Query& query);
+  // The same rows. But if a left row of the inner or left join that is the last step of `query` has a second partner, the query fails
+  // with `message`.
+  static Query OnePartner(const Query& query, std::string message);
+  // The same query, whose last step is a join, with another plan for that.
+  static Query WithJoin(const Query& query, const std::function<void(struct JoinPlan&)>& change);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
   static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);

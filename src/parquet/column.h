@@ -132,6 +132,8 @@ class ColumnReader {
   uint64_t MostTextBytes(uint32_t rows);
   uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
+  // Not before it is known whether the dictionary, which comes first if there is one, has an entry that the filter accepts.
+  bool NeedsAllPages() const { return !entries_rejected_ && (!skip_rejected_ || seen_dictionary_ || seen_data_); }
   uint32_t EntryBytes(uint32_t entry) const;
   // Testing entries costs more than testing rows when few entries repeat. The
   // number of rows is that of the whole chunk, some of which may be PLAIN.

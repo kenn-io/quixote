@@ -40,6 +40,11 @@ struct AsofMatch {
   std::shared_ptr<const RangeAggregates> aggregates{};
   std::optional<std::size_t> left_start{}, left_end{};  // The columns that such a range counts its start and its end from, if not from the time.
 };
+// For a join that gives a left row at most one partner: the error if it finds a second one.
+struct OnePartner {
+  std::string message;
+  Place place;
+};
 struct JoinPlan {
   JoinChild left, right;
   JoinType type;
@@ -51,6 +56,9 @@ struct JoinPlan {
   // The left rows come out in the order in which they came, also if the join goes to disk. Without this they do so only in
   // memory. It costs nothing if the next step does not look at the order.
   bool keeps_order = false;
+  // Only for inner and left joins without a filter. Whatever rewrites the plan has to leave the join its right rows, or it hides the
+  // error. A left row that a later step drops can be gone before the join. Then it gives no error.
+  std::optional<OnePartner> one_partner{};
   // Joins that also give out right rows cannot do that.
   bool KeepsLeftOrder() const {
     return keeps_order && (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti);
@@ -83,6 +91,8 @@ struct JoinPartLimits {
   std::atomic<uint64_t> bytes_per_row{64};
   // For tests: the task with this number, counted from one, runs out of memory at its end. Zero if none does.
   std::atomic<uint32_t> failing_task{0};
+  std::atomic<uint64_t> dict_caches_allocated{0};
+  std::atomic<uint64_t> dict_caches_dropped{0};
 };
 JoinPartLimits& PartLimits();
 // The first keys of `right` have the names in `right_key_names` in the result, if there are any.

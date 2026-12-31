@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -81,6 +82,75 @@ Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other ki
   release.reset();
   if (other) other->Wait();
   return {std::move(values), std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name)};
+}
+
+// How many parts a UNION ALL of the file with itself has, if each context may read `ahead` bytes ahead.
+int64_t PartsOfUnion(const std::string& path, uint64_t ahead, bool stream, const std::function<Query(Query)>& above) {
+  ReadAheadSettings().ahead_bytes = ahead;
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  const auto one = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  const auto query = above(one.UnionAll(one));
+  const ExecutionOptions options{.max_contexts = 4, .profile = true};
+  std::optional<QueryProfile> profile;
+  if (stream) {
+    auto batches = query.Stream(options);
+    while (batches.Next()) {}
+    profile = batches.profile();
+  } else {
+    profile = query.Collect(options).profile();
+  }
+  return std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name);
+}
+
+// The rows that a stream over the file gives with these stages above the scan, and how many parts it had.
+Outcome Stages(const std::string& path, uint64_t ahead, const std::function<Query(Query)>& above, size_t contexts = 4) {
+  ReadAheadSettings().ahead_bytes = ahead;
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  auto batches = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = contexts, .profile = true});
+  std::vector<Cell> values;
+  while (const auto batch = batches.Next()) std::ranges::copy(Values(Table::FromBatches(batches.schema(), {*batch})), std::back_inserter(values));
+  return {std::move(values), std::ranges::count(batches.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name)};
+}
+
+// A scan with a filter divides its row groups as if all rows passed.
+void PartsWithAFilter(const std::string& path, const std::vector<Cell>& values, const std::string& small, const std::string& large) {
+  const auto at_most = [](int64_t most) { return [=](Query query) { return query.Filter(Col("x").LessEqual(Lit(most))); }; };
+  const auto passing = [&](int64_t most) {
+    std::vector<Cell> some;
+    std::ranges::copy_if(values, std::back_inserter(some), [&](const Cell& cell) { return *cell <= most; });
+    return some;
+  };
+  for (const int64_t most : {100'003, 50'000}) {
+    const auto [read, parts] = Stages(path, kGroupBytes / 5, at_most(most));
+    CHECK(read == passing(most) && parts == 5 * kGroups);
+  }
+  // Here the page index rules out nearly all rows. After the first parts have shown that, one context takes the rest of a row
+  // group at once.
+  const auto few = Stages(path, kGroupBytes / 5, at_most(200));
+  CHECK(few.values == passing(200) && few.parts < 3 * kGroups);
+  // One context can hold a row group.
+  CHECK(Stages(path, kGroupBytes, at_most(100'003)).parts == 0);
+  // Also behind twelve of these, a larger one is divided. Some rows of each page pass, so the page index rules out nothing.
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto both = parquet_scan::MakeScan(std::vector<parquet_scan::ScanFile>{{.path = small}, {.path = small}, {.path = large}},
+      RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  ReadAheadSettings().ahead_bytes = kGroupBytes;
+  auto batches = at_most(95'000)(QueryAccess::Make(session, std::make_shared<Input>(both))).Stream({.max_contexts = 4, .profile = true});
+  size_t rows = 0;
+  while (const auto batch = batches.Next()) rows += batch->num_rows();
+  CHECK(rows == 3 * passing(95'000).size() && std::ranges::count(batches.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == kGroups);
+  // The statistics rule out all row groups, so none is divided.
+  const auto none = Stages(path, kGroupBytes / 5, at_most(-1));
+  CHECK(none.values.empty() && none.parts == 0);
+  // More readers would read more that nobody needs behind a limit.
+  const auto first = Stages(path, kGroupBytes / 5, [&](Query query) { return at_most(50'000)(query).Limit(7); });
+  const auto some = passing(50'000);
+  CHECK(first.values == std::vector<Cell>(some.begin(), some.begin() + 7) && first.parts == 0);
 }
 
 // One query asks the scan for ranges, and where the next one would begin. All of it runs on one thread, so the
@@ -237,7 +307,7 @@ int main() {
              one_group = (dir / "one_group.parquet").string(), one_group_and_page = (dir / "one_group_and_page.parquet").string(),
              one_group_of_two = (dir / "one_group_of_two.parquet").string(),
              one_group_of_ten = (dir / "one_group_of_ten.parquet").string(), two = (dir / "two.parquet").string(),
-             five = (dir / "five.parquet").string();
+             five = (dir / "five.parquet").string(), small = (dir / "small.parquet").string(), large = (dir / "large.parquet").string();
   std::vector<Cell> values, two_values, five_values;
   for (int64_t i = 0; i < kGroups * kGroupRows; ++i) {
     values.push_back(i * 7919 % 100'003);
@@ -253,7 +323,7 @@ int main() {
     // The writer makes dictionaries for doubles, but not for integers of 64 bits.
     struct File { std::string path; uint32_t group_rows, page_rows; const std::vector<Cell>& values; Type type = Type::Int64; };
     for (const auto& [name, group_rows, page_rows, column, type] :
-         {File{path, kGroupRows, 1, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
+         {File{path, kGroupRows, 1, values}, File{small, kGroupRows, 14, values}, File{large, kGroups * kGroupRows, 14, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
           File{one_group_and_page, kGroups * kGroupRows, kGroups * kGroupRows, values}, File{one_group_of_two, kGroupRows, 5, first_two, Type::Float64},
           File{one_group_of_ten, kGroupRows, 14, first_ten, Type::Float64},
           File{two, kGroupRows, 14, two_values, Type::Float64}, File{five, kGroupRows, 14, five_values, Type::Float64}}) {
@@ -314,6 +384,12 @@ int main() {
     const auto [read, found] = Read(one_group, ahead, 1, Other::None, 4, 10, stream);
     CHECK(read == values && found == parts);
   }
+  // The same with a UNION ALL that is collected, but only if nothing is made of its rows on the way.
+  const auto same = [](Query query) { return query; };
+  CHECK(PartsOfUnion(one_group, kGroupBytes, false, same) == 2 * 4);
+  CHECK(PartsOfUnion(one_group, kGroupBytes, true, same) == 2 * 6);
+  CHECK(PartsOfUnion(one_group, kGroupBytes, false, [](Query query) { return query.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}); }) == 2 * 6);
+  PartsWithAFilter(path, values, small, large);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);
   ALateFilterLeavesOutEachPart(one_group);

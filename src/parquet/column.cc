@@ -1165,7 +1165,7 @@ void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
 
 Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> selection,
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
-  if (selection.size() == count) return Read(count, levels);
+  if (selection.size() == count || constant()) return Read(count, levels);
   if (assembled_) return GatherColumn(budget_, {"", type_}, Read(count, levels), selection);
   if (type_ == Type::Boolean) return ReadBooleans(count, levels, selection);
   if (type_.has_byte_offsets())

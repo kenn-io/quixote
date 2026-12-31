@@ -272,10 +272,11 @@ uv run --no-sync python benchmarks/taxi/benchdb_runner.py run --build-out build/
 The download takes one file at a time with a pause after each, because the city's server refuses faster clients. With
 `--raw-dir`, `prepare.py` takes files that you already have. It accepts only the files whose checksum is in `files.json`.
 
-Each query runs once without a clock and then two or three times. `taxi.json` in the results has the time, the CPU time and the
-peak of the memory for each run. For queries that write to disk it also has how much they wrote. `queries.py` sets the memory limits, so a new default of the
-engine does not change the numbers. Every answer is compared with `answers.json`, which was checked with a second engine.
-`taxi/answers.py` makes that file again after a change of a query.
+Each query runs once without a clock and then two or three times. The three that write most to disk skip the
+first of these runs. `taxi.json` in the results has the time, the CPU time and the peak of the memory for each
+run. For queries that write to disk it also has how much they wrote. `queries.py` sets the memory limits, so a
+new default of the engine does not change the numbers. Every answer is compared with `answers.json`, which was
+checked with a second engine. `taxi/answers.py` makes that file again after a change of a query.
 
 ## Publishing results
 
