@@ -13,6 +13,12 @@ namespace quixote::detail {
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers);
 // For each part of the plan that reads a scan, by the plan of its stages: which columns of the first stage anybody needs.
 std::unordered_map<const BoundPlan*, std::vector<uint8_t>> NeededAboveScans(const JoinChild& root, const std::vector<SharedProducer>& producers);
+// The columns that a first stage reads of its input, and the stage for an input that has only those.
+struct NarrowedStage {
+  std::vector<size_t> columns;
+  std::shared_ptr<const BoundPlan> stage;
+};
+NarrowedStage Narrow(const BoundPlan& stage, size_t input_columns);
 // SQL projects a temporary join key beside the original column. Both names
 // refer to the same input slot, even when only the original is selected.
 bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key);
