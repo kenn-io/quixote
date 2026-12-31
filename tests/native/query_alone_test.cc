@@ -58,8 +58,9 @@ constexpr uint64_t kMiB = 1 << 20;
 constexpr uint64_t Most(uint64_t limit) { return limit / 16 * kMostSixteenths; }
 const std::string kGroups = "SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u";
 struct Rows {
-  Rows(size_t threads, uint64_t limit, bool disk = true, size_t rows = 200'000)
-      : runtime(MakeTestRuntime({threads, 2, limit, disk ? directory.path : std::filesystem::path()})), usual(runtime, limit / 4), set(runtime, limit / 4) {
+  // How much memory a query needs depends on which thread gets which rows. `in_order` makes that the same each time.
+  Rows(size_t threads, uint64_t limit, bool disk = true, size_t rows = 200'000, bool in_order = false)
+      : runtime(Make({threads, 2, limit, disk ? directory.path : std::filesystem::path()}, in_order)), usual(runtime, limit / 4), set(runtime, limit / 4) {
     RuntimeAccess::LetQueriesGrow(usual);
     Session maker(MakeTestRuntime({4, 1, uint64_t{2} << 30}), uint64_t{1} << 30);
     const auto table = maker.Sql("SELECT range AS v, range * 7046029 % 1000000007 AS u, 'text ' || (range * 7919 % " + std::to_string(rows) + ") AS t FROM range(" + std::to_string(rows) + ")").Collect();
@@ -72,35 +73,46 @@ struct Rows {
   Ran Run(const Session& session, const std::string& sql, std::optional<uint64_t> limit = {}) const {
     Ran out;
     try {
-      const auto table = session.Sql(sql).Collect({.memory_limit = limit, .profile = true});
+      auto query = QueryAccess::StartCollect(session.Sql(sql), {.memory_limit = limit, .profile = true});
+      if (order) order->RunAll();
+      const auto table = query.Finish();
       out.sums.emplace();
       for (const auto& batch : table.batches()) out.sums->Add(batch);
       out.written = table.profile()->total_spilled_bytes;
       out.reserved = table.profile()->peak_reserved_bytes;
     } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+    if (order) order->RunAll();
     CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
     return out;
   }
+  std::shared_ptr<Runtime> Make(const RuntimeOptions& options, bool in_order) {
+    if (!in_order) return MakeTestRuntime(options);
+    const auto [made, by] = ChosenOrder::Make(options);
+    order = by;
+    order->Seed(1);
+    return made;
+  }
+  ChosenOrder* order = nullptr;
   const Directory directory;
   const std::shared_ptr<Runtime> runtime;
   Session usual, set;  // The second one has the same limit, but somebody has asked for it.
 };
 
 // Each kind goes to disk with a quarter of so many MiB, and stays in memory with half. Without a directory it fails with a quarter
-// of `alone`, and half is enough. So it does not matter here whether a query can get half or more.
+// of `alone`, and half is enough. A fifth more or less changes neither.
 struct Kind { std::string name, sql; uint64_t disk, alone; };
-const std::vector<Kind> kKinds{{"groups", kGroups, 64, 64},
-                               {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t", 192, 96},
-                               {"sort", "SELECT u, v, t FROM t ORDER BY u", 80, 32},
-                               {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u", 64, 40},
-                               {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t", 80, 32}};
+const std::vector<Kind> kKinds{{"groups", kGroups, 58, 50},
+                               {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t", 240, 78},
+                               {"sort", "SELECT u, v, t FROM t ORDER BY u", 80, 28},
+                               {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u", 60, 38},
+                               {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t", 76, 30}};
 
 void ItGetsMoreBeforeItGoesToDisk() {
   const Machine machine;
   for (const auto& kind : kKinds) {
     const auto fail = [&](const std::string& what) { throw std::runtime_error(kind.name + ": " + what); };
     const auto limit = kind.disk * kMiB;
-    const Rows rows(4, limit);
+    const Rows rows(4, limit, true, 200'000, true);
     const auto before = Machine::asked.load();
     const auto set = rows.Run(rows.set, kind.sql), called = rows.Run(rows.usual, kind.sql, limit / 4);
     // A limit that somebody has set stays exact, for the session and for one call.
@@ -115,7 +127,7 @@ void ItGetsMoreBeforeItGoesToDisk() {
 void ItGetsMoreBeforeItFails() {
   const Machine machine;
   for (const auto& kind : kKinds) {
-    const Rows rows(4, kind.alone * kMiB, false);
+    const Rows rows(4, kind.alone * kMiB, false, 200'000, true);
     if (rows.Run(rows.set, kind.sql).sums) throw std::runtime_error(kind.name + ": a quarter is enough");
     const auto usual = rows.Run(rows.usual, kind.sql);
     if (!usual.sums || usual.reserved > Most(kind.alone * kMiB)) throw std::runtime_error(kind.name + ": more is not enough");
