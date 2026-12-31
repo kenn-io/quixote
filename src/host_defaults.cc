@@ -16,17 +16,18 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
-#else
-#include <unistd.h>
-#ifdef __linux__
-#include <cerrno>
+#elif defined(__linux__)
 #include <sched.h>
-#endif
 #endif
 
 namespace quixote::detail {
@@ -123,12 +124,27 @@ bool HasCsvToken(std::string_view csv, std::string_view needle) {
 }
 
 std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
+#ifdef _WIN32
   std::ifstream input(path);
   if (!input.is_open()) return std::nullopt;
   std::ostringstream buffer;
   buffer << input.rdbuf();
   if (input.bad()) return std::nullopt;
   return buffer.str();
+#else
+  // A program that the application starts at this moment must not inherit the file, and a stream has no way to say so.
+  const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (file < 0) return std::nullopt;
+  std::string text;
+  char piece[4096];
+  ssize_t bytes;
+  do {
+    bytes = ::read(file, piece, sizeof(piece));
+    if (bytes > 0) text.append(piece, static_cast<std::size_t>(bytes));
+  } while (bytes > 0 || (bytes < 0 && errno == EINTR));
+  ::close(file);
+  return bytes < 0 ? std::nullopt : std::optional(std::move(text));
+#endif
 }
 
 std::vector<std::filesystem::path> BuildCgroupChain(const std::filesystem::path& mount_point, std::string_view rel) {
