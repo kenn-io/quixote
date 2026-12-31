@@ -734,7 +734,7 @@ class LookFinder {
     CheckStack();
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (!stage->look || !seen_.insert(stage->look.get()).second || !HasMemoryFor(*stage->look, limit_) || DistinctInTwoSteps(*stage, input).empty()) continue;
-      looks.push_back({stage->look, CostsOfTwoSteps(*stage)});
+      looks.push_back({stage->look, CostsOfTwoSteps(*stage), stage->many_groups});
     }
     if (!seen_.insert(&input).second) return;
     if (const auto& join = input.join) {

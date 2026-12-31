@@ -338,7 +338,7 @@ A grouping with `count(DISTINCT x)` and other aggregates runs in one step, with 
 values for each group, or in two: by the keys and `x` first, and then by the keys
 (`distinct_steps.h`). With many groups two steps take a fraction of the time, and with few
 they take longer. Only for whole numbers can the statistics of a file tell that there are
-few. Otherwise the query reads a few thousand rows from at least four places when it
+few. Otherwise the query reads a few thousand rows from four to eight places when it
 starts, compares the number of groups in half of them with that in all, and prepares its
 pipelines after that (`group_look.h`). This is not a part of planning. A look takes
 threads and memory, and while the application plans a query, these can belong to another

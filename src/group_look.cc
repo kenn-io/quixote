@@ -21,9 +21,9 @@
 namespace quixote::detail {
 namespace {
 // Rows that lie together are often alike, so one piece of them says little about the others.
-constexpr size_t kFewestPieces = 4;
-// So many rows for each piece if there are only those, but fewer of a small table: the look must not take long beside the query.
-uint64_t PieceRows(uint64_t all) { return std::clamp<uint64_t>(all / 512, 1 << 13, 1 << 15); }
+constexpr size_t kPieces = 8, kFewestPieces = 4;
+// So many rows for each of eight pieces, but fewer of a small table: the look must not take long beside the query.
+uint64_t PieceRows(uint64_t all) { return std::clamp<uint64_t>(all / 1024, 1 << 12, 1 << 14); }
 
 uint64_t RowsOf(const Input& input) {
   if (IsInMemory(input)) return RowsInMemory(input);
@@ -35,8 +35,8 @@ void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& 
   const auto all = RowsOf(input);
   auto rows = PieceRows(all);
   if (IsInMemory(input)) {
-    look.piece_rows = std::min(rows, all / kFewestPieces);
-    for (size_t i = 0; i < kFewestPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kFewestPieces - 1));
+    look.piece_rows = std::min(rows, all / kPieces);
+    for (size_t i = 0; i < kPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kPieces - 1));
     return;
   }
   const auto begins = input.scan->CheapPositions();
@@ -46,9 +46,9 @@ void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& 
   std::vector<size_t> columns;
   for (size_t c = 0; c < wanted.size(); ++c) if (wanted[c]) columns.push_back(c);
   if (const auto costs = input.scan->CostsOf(columns))
-    rows = std::max(rows / 4, std::min(rows, static_cast<uint64_t>(kLookBytes / kFewestPieces / std::max(1.0, costs->row_bytes))));
+    rows = std::max(rows / 4, std::min(rows, static_cast<uint64_t>(kLookBytes / kPieces / std::max(1.0, costs->row_bytes))));
   look.piece_rows = std::min(rows, std::max<uint64_t>(1, all / begins.size()));
-  const auto count = std::min<size_t>(begins.size(), kFewestPieces * rows / look.piece_rows) & ~size_t{1};
+  const auto count = std::min<size_t>(begins.size(), kPieces * rows / look.piece_rows) & ~size_t{1};
   for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
@@ -285,9 +285,12 @@ class Looks {
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
   // enough even if no two rows are alike, for all groupings of the query together. So no query fails because of two steps.
   bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
+    // The filter leaves so few rows that both are fast.
+    if (guess.rows < static_cast<double>(RowsForGroupLook().load(std::memory_order_relaxed) / 4)) return false;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
     const bool alone = invocations_.size() == 1;
-    if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8 : 1)) return false;
+    // A guess is often too low if rows with one key lie together. So statistics that say otherwise weigh something too.
+    if (guess.groups <= guess.rows * at.costs.least_groups * (alone ? 8.0 : 1.0) / (at.many ? 4.0 : 1.0)) return false;
     if (!spill_) {
       if (alone || !at.costs.row_bytes) return false;
       const auto bytes = guess.rows * (1.25 * guess.key_bytes + static_cast<double>(*at.costs.row_bytes));

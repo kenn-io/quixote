@@ -56,6 +56,7 @@ struct StageChoices {
 struct LookAt {
   std::shared_ptr<const GroupLook> look;
   TwoStepCosts costs;
+  bool many;  // BoundPlan::many_groups
 };
 // The query looks before it prepares its pipeline with the answers.
 PreparedPipeline LookFirst(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
