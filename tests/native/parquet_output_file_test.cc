@@ -602,8 +602,8 @@ void AnOwnFileGivesNoMoreMemory(const std::filesystem::path& dir) {
     const auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::absolute(dir) / "disk"});
     Session session(runtime, 16 << 20);
     detail::RuntimeAccess::LetQueriesGrow(session);
-    const auto query = session.Sql("SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(200000) GROUP BY 1");
-    if (own) CHECK(WriteParquet(query, std::make_shared<MemoryOutput>()).rows == 200000);
+    const auto query = session.Sql("SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(400000) GROUP BY 1");
+    if (own) CHECK(WriteParquet(query, std::make_shared<MemoryOutput>()).rows == 400000);
     else WriteParquet(query, (dir / "grown.parquet").string());
     CHECK((runtime->stats().peak_reserved_bytes == 16 << 20) == own);
   }

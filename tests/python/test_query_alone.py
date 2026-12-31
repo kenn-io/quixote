@@ -4,14 +4,14 @@ import pytest
 
 import quixote as qe
 
-GROUPS = "SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(600000) GROUP BY 1"
+GROUPS = "SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(1200000) GROUP BY 1"
 MIB = 1 << 20
 
 
 def ran(session, directory, **options):
     before = session.runtime.stats()["total_spilled_bytes"]
     result = session.sql(GROUPS).collect(profile=True, **options)
-    assert result.num_rows == 600000
+    assert result.num_rows == 1200000
     return result.profile.memory_limit, session.runtime.stats()["total_spilled_bytes"] - before
 
 
@@ -32,7 +32,7 @@ def test_without_a_directory_it_no_longer_fails():
         with qe.Session(runtime, query_memory_limit=40 * MIB) as exact, pytest.raises(qe.ResourceLimitError):
             exact.sql(GROUPS).collect()
         with qe.Session(runtime) as usual:
-            assert usual.sql(GROUPS).collect().num_rows == 600000
+            assert usual.sql(GROUPS).collect().num_rows == 1200000
 
 
 def test_a_query_that_writes_a_file_gets_more_too(tmp_path):

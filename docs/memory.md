@@ -8,7 +8,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T09:46:10Z" }
 # Allocation and ownership
 
 Each admitted execution owns a `QueryBudget`. Its reservation contributes to
-`active_reserved_bytes` until the runtime drains and closes that execution.
+`active_reserved_bytes` until the runtime drains and closes that execution. If
+nobody has set its limit, `BudgetState::AskForMore` can raise both while it runs.
 Allocation owners retain a separate budget state and ledger, with no worker,
 Session, or Runtime handle. Keeping output alive does not keep a reservation
 alive. The runtime admission queue and notifications are described in
@@ -97,6 +98,9 @@ at the same time, in every order in which a thread is interrupted at most once.
 | The same | A claim that fails has not put its bytes back | What is left is then more than the grant, and is read again. If it is not, the number is too high for an instant, but not above the grant. | only one of two claims fits |
 | What is left, then the grant, in a claim | The grant shrinks | A claim counts itself in `claiming` and does not begin while `settling` is set. A shrinking grant sets `settling` and waits for `claiming`. | claim, shrink |
 | Whether a claim fits, then the subtraction | Any claim | The first look only avoids claims that must fail. What the subtraction returns decides. | a claim that never fits |
+| The limit, before a claim asks for more memory | Another thread of the query has got a step | It is read again under the mutex, so one step is enough for both. | two claims that need more |
+| What is left and the grant, in `Used` | The grant grows | As when it shrinks. | two claims of which one needs more |
+| What all queries have reserved, before one gets a step | Another query gets a step, or `Close` | All three happen under the mutex. So a quarter of the memory stays free, and a closed query gets nothing. | claims of two queries that need too much; claim that needs more, close |
 | What is left, in a claim under the mutex | Claims and releases | `settling` keeps other claims away, as above, and releases only add. | claim, release and claim at the limit |
 | What the query has announced, and the sum of all queries | Another thread of the query announces | `announcements` is odd meanwhile and another number afterwards. It is not enough that the first number is the same again. | claim, release and claim |
 | The own claim, then what is announced | An announcement that began before the claim | The claim waits for its end, and announces more if it is too low. | claim, release |
