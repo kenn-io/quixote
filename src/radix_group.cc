@@ -2271,7 +2271,8 @@ bool RadixGroupState::FinishCounts(size_t p, const GroupTopK* limit, size_t max_
       // The least count that a kept group can have, and how many with that count are enough.
       last.least = last.by_count.size() - 1;
       for (kept = last.by_count[last.least]; last.least > 1 && kept < limit->rows; kept += last.by_count[last.least]) --last.least;
-      if (!limit->keep_ties && kept > limit->rows) {
+      // The counts in the last place differ, so all numbers there become groups.
+      if (!limit->keep_ties && last.least < last.by_count.size() - 1 && kept > limit->rows) {
         last.enough = last.by_count[last.least] - (kept - limit->rows);
         kept = limit->rows;
       }
