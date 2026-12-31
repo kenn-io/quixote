@@ -204,6 +204,14 @@ inline std::vector<size_t> PlacesOfOthers(const UnreadColumns* unread, size_t co
   return places;
 }
 
+// A field of a struct in a column. `path` has its place in the struct, then its place in that field if this is a struct too, and
+// so on. It does not go through a list or a map.
+struct FieldPath {
+  size_t column;
+  std::vector<size_t> path;
+  bool operator==(const FieldPath&) const = default;
+};
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -257,7 +265,7 @@ class ScanPlan {
   virtual CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // The first position from this one on whose row is not hidden. It can be behind the last one.
   virtual uint64_t NextVisible(uint64_t position) const { return position; }
-  // How many bytes the texts of a column take in the rows that the metadata do not rule out for these conditions. If a file does
+  // How many bytes the texts of a column, or in a nested one, take in the rows that the metadata do not rule out for these conditions. If a file does
   // not say so, it is what the column takes there without compression. That is less only if texts repeat. Nothing without metadata.
   virtual std::optional<double> TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
@@ -307,6 +315,10 @@ class ScanPlan {
   };
   virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
+  // The same scan with one more column for each of these fields, behind its own ones. So a query can read a field without the
+  // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
+  // in it. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

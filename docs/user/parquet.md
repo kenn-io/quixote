@@ -290,6 +290,16 @@ with one null element each retain their meaning. Select a top-level column
 by name to read its children together. A filter on a sibling scalar column
 can skip whole row groups before reading those children.
 
+A query that needs one field of a struct, as in `SELECT sum(shop.size) FROM 'visits.parquet'`,
+reads this field and not the rest of the struct. This is also so for a field of
+a struct in a struct, such as `shop.address.city`, and for a field that is a list
+or a map. Two cases still read the whole struct:
+
+- The query asks for a field of the structs in a list or a map.
+- Only a step after a join, a window function, a `UNION ALL` or a `LIMIT` takes the field out.
+  Take it out in a subquery below that step:
+  `SELECT sum(v.size) FROM (SELECT town, shop.size AS size FROM 'visits.parquet') v JOIN towns ON v.town = towns.id`.
+
 The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow
 schema metadata preserves LargeList, LargeUtf8, LargeBinary and the sorted
@@ -357,6 +367,8 @@ files are unsupported.
   only nulls or only NaNs, and some very long values have no maximum (see below).
   Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- All of this is the same for a field of a struct that the scan reads alone, as in
+  `WHERE shop.size = 42`. Lists, maps and whole structs have no bounds.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
   A dictionary without any value that passes the filter still lets the scan skip its pages.
 - Bounds of a text also decide conditions on its beginning, such as

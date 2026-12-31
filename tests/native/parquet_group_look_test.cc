@@ -262,15 +262,16 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
   if (all != 2 || none != 1) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(none) + " groupings");
   // Here the keys are short where it looks, in a table and in a file with eight row groups. In all they have 28 MB.
   for (const std::string apart : {"13700", "12500"}) {
-    const auto steps = [&](uint64_t limit) {
+    const auto steps = [&](uint64_t limit, const std::string& key = "k") {
       Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
       session.RegisterTable("t", session.Sql("SELECT CASE WHEN range % " + apart + " < 4200 THEN 'k' || range ELSE rpad(range::VARCHAR, 400, '.') END AS k, range * range % 1009 AS x FROM range(100000)").Collect());
-      if (const auto name = "long" + std::to_string(limit); apart == "12500") {
-        WriteParquet(session.Sql("SELECT * FROM t"), folder.File(name), {.row_group_rows = 12500});
+      if (const auto name = "long" + key + std::to_string(limit); apart == "12500") {
+        WriteParquet(session.Sql("SELECT *, struct_pack(name := k, number := x) AS st FROM t"), folder.File(name), {.row_group_rows = 12500});
         RegisterParquet(session, "u", folder.File(name));
       }
-      return Groupings(*session.Sql("SELECT k, count(DISTINCT x) AS xs, count(*) AS n FROM " + std::string(apart == "12500" ? "u" : "t") + " GROUP BY k").Collect({.profile = true}).profile());
+      return Groupings(*session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM " + std::string(apart == "12500" ? "u" : "t") + " GROUP BY 1").Collect({.profile = true}).profile());
     };
+    if (apart == "12500" && (steps(480 << 20, "st.name") != 2 || steps(300 << 20, "st.name") != 1)) throw std::runtime_error("keys in a struct");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
   }
 }

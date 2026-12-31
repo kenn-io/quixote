@@ -244,7 +244,8 @@ std::optional<double> KeyTextBytes(const GroupLook& look) {
   const auto wanted = ColumnsFor(input, BindSelect(plan, texts), false);
   double bytes = 0;
   for (size_t c = 0; c < wanted.size(); ++c) {
-    if (!wanted[c] || !input.schema.fields[c].type.has_byte_offsets()) continue;
+    const auto type = input.schema.fields[c].type;
+    if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
     if (input.scan) {
       const auto all = input.scan->TextBytes(c, bottom->predicates);
       if (!all) return {};
@@ -253,7 +254,7 @@ std::optional<double> KeyTextBytes(const GroupLook& look) {
     }
     for (const auto& batch : input.table->batches()) {
       const auto& column = Columns(batch)[c];
-      if (column.children) return {};  // A dictionary.
+      if (column.children) return {};  // A dictionary, or a struct with texts.
       if (batch.num_rows()) bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
     }
   }
