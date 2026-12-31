@@ -4,17 +4,20 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
 #include "group_look.h"
 #include "query.h"
 #include "parquet_answers.h"
+#include "parquet_files.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "run_test.h"
@@ -151,6 +154,36 @@ void OthersStayInOneStep(const Folder& folder) {
   CHECK(!Tables::Steps(tables.session().Sql("SELECT k, " + two + " FROM file GROUP BY k").Collect({.profile = true}), "Source"));
 }
 
+// Each call of this function gives other values, although a host promises that it does not.
+struct Changing final : FunctionEvaluator {
+  Batch Evaluate(const Batch& arguments) override {
+    std::vector<Cell> values(arguments.num_rows());
+    for (auto& value : values) value = next++ * 7919 % 2000;
+    return FixtureBatch(Schema{{{"x", Type::Int64}}}, {std::move(values)});
+  }
+  void RequestCancel() noexcept override {}
+  static inline std::atomic<int64_t> next{0};
+};
+
+// What the application computes or reads itself comes once. It could be other rows the second time, and a file may be far away.
+void TheApplicationIsAskedOnce(const Folder& folder) {
+  Tables tables(folder, true);
+  auto& session = tables.session();
+  session.RegisterFunction("acme_changing", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Changing>(); }});
+  Bytes bytes(std::filesystem::file_size(folder.File("rows")));
+  std::ifstream(folder.File("rows"), std::ios::binary).read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  session.RegisterQuery("remote", ScanParquet(session, std::vector<ParquetFile>{{.file = std::make_shared<Remote>(std::make_shared<const Bytes>(std::move(bytes)))}}));
+  const std::string two = "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(*) AS n FROM ";
+  for (const std::string sql : {"SELECT acme_changing(k) AS c, " + two + "file GROUP BY 1", "SELECT c, " + two + "(SELECT acme_changing(k) AS c, x, y FROM memory) AS q GROUP BY c",
+                                "SELECT k, " + two + "(SELECT k, acme_changing(x) AS x, y FROM memory) AS q GROUP BY k",
+                                "SELECT k, " + two + "(SELECT k, x, y, acme_changing(x) AS c FROM file) AS q WHERE c < 1000 GROUP BY k", "SELECT k, " + two + "remote GROUP BY k"}) {
+    const auto before = Changing::next.load();
+    const auto table = tables.Run(sql, true);
+    const auto called = Changing::next - before;
+    if (Tables::Steps(table, "HashJoin") || Tables::Steps(table, "GroupBy") != 1 || (called && called != 6000)) throw std::runtime_error(std::to_string(called) + " calls: " + sql);
+  }
+}
+
 // From more than enough down to where nothing works: the choice must not make a query fail that works in one step.
 void NoQueryFailsBecauseOfTheJoin(const Folder& folder) {
   const std::string sql = "SELECT nt, count(DISTINCT x) AS xs, count(DISTINCT z) AS zs, sum(w) AS s, max(z) AS m FROM file GROUP BY nt";
@@ -259,6 +292,7 @@ int main() try {
   const Folder folder;
   RUN(EachArgumentHasAGrouping(folder));
   RUN(OthersStayInOneStep(folder));
+  RUN(TheApplicationIsAskedOnce(folder));
   RUN(NoQueryFailsBecauseOfTheJoin(folder));
 #ifndef _WIN32  // There nobody can replace a file that is open.
   RUN(AFileIsReplacedBetweenItsReads(folder));
