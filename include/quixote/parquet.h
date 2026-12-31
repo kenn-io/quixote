@@ -97,7 +97,7 @@ struct ParquetScanOptions {
   bool binary_as_string = false;
   // Without `columns`: read all columns of all files, in the order in which they appear. A column is NULL where a file does not
   // have it, and gets the type that UNION ALL gives it if the files have several: DOUBLE for BIGINT and DOUBLE. A query fails if
-  // it reads a value that this type does not have, such as 2^53 + 1. Without this option, a query that reads a column fails if
+  // it reads a page with a value that this type does not have, such as 2^53 + 1, also if that row is hidden or filtered out. Without this option, a query that reads a column fails if
   // the files do not all have it, with one type. Names that differ in upper and lower case only are one column.
   bool union_by_name = false;
 };

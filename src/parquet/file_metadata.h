@@ -204,18 +204,19 @@ class FooterReader {
 };
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
-// With the columns of a `table`, every file must have those instead or a value for them. Names in other files than the first one can
-// differ in upper and lower case, and with `fold_names` also those in the first.
+// With the columns of a `table`, every file must have those instead or a value for them.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
   const ParquetFieldIds* field_ids = nullptr;  // there too
   size_t number = 0;  // its place in the list
+  // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
+  const std::vector<std::optional<std::string>>* names = nullptr;
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false, bool fold_names = false);
+                                        bool binary_as_string = false);
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.

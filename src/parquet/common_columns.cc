@@ -38,7 +38,7 @@ std::vector<Part> PartsOf(const FileMetadata& file, size_t number) {
   for (size_t c = 0; c < places.size(); ++c) {
     add_unread(places[c]);
     const auto& field = file.schema.fields[c];
-    parts.push_back({.file = number, .name = field.name, .field = &field, .only_nulls = file.encodings[c].only_nulls});
+    parts.push_back({.file = number, .name = field.name, .field = &field, .only_nulls = !field.type.is_nested() && file.encodings[c].only_nulls});
   }
   add_unread(SIZE_MAX);
   return parts;
@@ -115,6 +115,7 @@ std::string Quoted(std::string_view name) { return "'" + std::string(name) + "'"
 
 CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const std::string_view> names, bool union_by_name) {
   CommonColumns common;
+  common.names.resize(files.size());
   const auto columns = MatchByName(files);
   const std::string option = ". The option union_by_name reads it as ";
   const auto type_in = [&](const Part& part) { return part.field->type.ToString() + (part.only_nulls ? " without any value" : "") + " in " + Quoted(names[part.file]); };
@@ -162,6 +163,8 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
     }
     common.columns.push_back({.name = std::string(name), .type = *type, .nullable = nullable});
     if (nullable && !type->is_nested()) common.columns.back().missing = Value::Null(*type);
+    for (auto& of_file : common.names) of_file.emplace_back();
+    for (const auto& part : parts) if (!union_by_name || !part.only_nulls) common.names[part.file].back() = std::string(part.name);
   }
   return common;
 }

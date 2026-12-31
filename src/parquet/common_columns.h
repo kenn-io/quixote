@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -11,6 +12,8 @@ namespace quixote::detail::parquet_scan {
 // that only later files have.
 struct CommonColumns {
   std::vector<ParquetColumn> columns;
+  // For each file, what it calls each of `columns`, and nothing for one that it does not have or that has no value there.
+  std::vector<std::vector<std::optional<std::string>>> names;
   UnreadColumns left_out;  // The others, which are an error for a query that reads them.
 };
 // `files` are the metadata of whole files, and `names` say which ones. Two names that differ in upper and lower case only are one

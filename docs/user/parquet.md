@@ -310,7 +310,8 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
   times, or a timestamp for a date beside one.
 - a column that has no values in a file, and so no type, gets the type that it has in the others.
 - numbers never change without a word. If a file has 9007199254740993 and the column is a
-  `DOUBLE`, which would make it 9007199254740992, a query that reads it fails.
+  `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
+  pages, so it can fail as well if a condition leaves out that very row.
 
 Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
 a signed integer, and lists, structs or maps with other types inside have no common type here.

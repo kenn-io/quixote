@@ -950,8 +950,8 @@ struct BoundMetadata {
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
-                            std::span<const TableFile> of, bool fold_names) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, of, options.binary_as_string, fold_names);
+                            std::span<const TableFile> of) {
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, of, options.binary_as_string);
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all.
@@ -973,7 +973,7 @@ struct BoundMetadata {
     std::exception_ptr differs;
     const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
     try {
-      decoded = decode(compare ? footers : std::move(footers), columns, table, table_files, false);
+      decoded = decode(compare ? footers : std::move(footers), columns, table, table_files);
     } catch (const EngineError& error) {
       if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
       differs = std::current_exception();
@@ -986,7 +986,8 @@ struct BoundMetadata {
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
       if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
-      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr, table_files, true);
+      for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
+      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr, table_files);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
     }
@@ -1016,12 +1017,13 @@ struct BoundMetadata {
     std::vector<FileMetadata> whole;
     std::vector<std::string_view> names;
     for (size_t f = 0; f < files.size(); ++f) {
-      whole.push_back(std::move(decode({footers[f]}, std::nullopt, nullptr, files.subspan(f, 1), false).front()));
+      whole.push_back(std::move(decode({footers[f]}, std::nullopt, nullptr, files.subspan(f, 1)).front()));
       names.push_back(files[f].name);
     }
     auto common = CompareFiles(whole, names, union_by_name);
     if (!columns) return common;
     CommonColumns chosen;
+    chosen.names.resize(files.size());
     for (const auto& name : *columns) {
       const auto same = [&](const auto& column) { return column.name == name; };
       if (const auto bad = std::ranges::find_if(common.left_out, same); bad != common.left_out.end()) throw EngineError(bad->code, bad->why);
@@ -1030,7 +1032,9 @@ struct BoundMetadata {
         if (differs) std::rethrow_exception(differs);
         throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
       }
+      if (std::ranges::any_of(chosen.columns, same)) throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
       chosen.columns.push_back(*found);
+      for (size_t f = 0; f < files.size(); ++f) chosen.names[f].push_back(common.names[f][found - common.columns.begin()]);
     }
     return chosen;
   }

@@ -188,6 +188,13 @@ def test_names_that_differ_in_letter_case(session, tmp_path):
     both = write(tmp_path, c={"x": [1]}, d={"X": [20], "x": [2]}, e={"x": [3], "X": [30]})
     result = rows(session.scan_parquet(both, union_by_name=True))
     assert result.schema.names == ["x", "X"] and [column.to_pylist() for column in result.columns] == [[1, 2, 3], [None, 20, 30]]
+    # Also if only one of them is asked for: the other one must not take its place.
+    for name, values in (("X", [None, 20, 30]), ("x", [1, 2, 3])):
+        assert rows(session.scan_parquet(both, columns=[name], union_by_name=True)).to_pydict() == {name: values}
+    with pytest.raises(ValueError, match="cannot read the column 'X' of these Parquet files together: '.*d.parquet' has it and '.*c.parquet' does not"):
+        session.scan_parquet(both, columns=["X"])
+    kinds = write(tmp_path, h={"x": pa.array([1.5], pa.float32())}, i={"X": [7], "x": pa.array([2.5], pa.float32())})
+    assert rows(session.scan_parquet(kinds, columns=["X"], union_by_name=True)).to_pydict() == {"X": [None, 7]}
     # One column is never two of them.
     apart = write(tmp_path, f={"Ab": [1], "aB": [10]}, g={"AB": [2]})
     assert rows(session.scan_parquet(apart, union_by_name=True)).to_pylist() == [{"Ab": 1, "aB": 10}, {"Ab": 2, "aB": None}]
@@ -244,6 +251,16 @@ def test_nested_columns(session, tmp_path):
     assert result.to_pylist() == [{"k": 1.0, "l": ["a", None]}, {"k": 2.5, "l": ["b"]}]
     with pytest.raises(ValueError, match="cannot read the column 's'.*struct<a: int64>.*struct<a: float64>.*Read these files apart"):
         session.sql(f"SELECT s FROM {read(paths, union_by_name='true')}")
+
+
+def test_a_struct_whose_first_field_has_no_values(session, tmp_path):
+    """That field is empty, and not the struct."""
+    empty, full = pa.struct([("a", pa.null()), ("b", pa.int64())]), pa.struct([("a", pa.int64()), ("b", pa.int64())])
+    paths = write(tmp_path, a={"k": [1], "s": pa.array([{"a": None, "b": 1}], empty)}, b={"k": [2], "s": pa.array([{"a": 5, "b": 2}], full)})
+    for options in ({}, {"union_by_name": "true"}):
+        assert rows(session.sql(f"SELECT sum(k) AS k, count(*) AS n FROM {read(paths, **options)}")).to_pylist() == [{"k": 3, "n": 2}]
+        with pytest.raises(ValueError, match="cannot read the column 's' of these Parquet files together"):
+            session.sql(f"SELECT s FROM {read(paths, **options)}")
 
 
 def test_columns_that_no_query_could_read_before(session, tmp_path):

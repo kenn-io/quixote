@@ -13,7 +13,6 @@
 #include "table_columns.h"
 #include "temporal.h"
 #include "runtime_filter.h"
-#include "sql/catalog.h"
 #include "utf8_check.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
@@ -28,7 +27,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <ranges>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -1318,44 +1316,18 @@ class IdsByName {
 // The places of the columns of a table among the fields of a file, or `absent` for one that the file surely
 // does not have.
 constexpr size_t absent = SIZE_MAX;
-// Finds columns by name. If none has this very name, it is the first one that differs in upper and lower case only and that nobody
-// has asked for.
-template <class Names>
-std::vector<size_t> FindNames(const LeafPlan& plan, const Names& names) {
+// Where a file has the columns that it calls so.
+std::vector<size_t> FindNames(const LeafPlan& plan, const std::vector<std::optional<std::string>>& names) {
   std::vector<size_t> found;
-  std::vector<bool> taken(plan.roots.size());
-  bool all = true;
-  for (const std::string& name : names) {
-    const auto root = plan.positions.find(name);
-    all &= root != plan.positions.end();
-    found.push_back(root == plan.positions.end() ? absent : root->second);
-    if (found.back() != absent) taken[found.back()] = true;
-  }
-  if (all) return found;
-  std::unordered_multimap<std::string, size_t> folded;
-  for (size_t i = plan.roots.size(); i--;)
-    if (!taken[i]) folded.emplace(FoldAscii(plan.roots[i].field.name), i);
-  size_t next = 0;
-  for (const std::string& name : names) {
-    auto& place = found[next++];
-    if (place != absent) continue;
-    const auto [begin, end] = folded.equal_range(FoldAscii(name));
-    auto first = end;
-    for (auto at = begin; at != end; ++at) if (first == end || at->second < first->second) first = at;
-    if (first == end) continue;
-    place = first->second;
-    folded.erase(first);
+  for (const auto& name : names) {
+    const auto root = name ? plan.positions.find(*name) : plan.positions.end();
+    if (name && root == plan.positions.end()) throw EngineError(ErrorCode::Internal, "a Parquet file has other columns than before");
+    found.push_back(name ? root->second : absent);
   }
   return found;
 }
 
 std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table) {
-  if (table.of_files()) {
-    auto found = FindNames(plan, table.columns() | std::views::transform(&ParquetColumn::name));
-    // A column that has no values can have another type than in the other files.
-    for (auto& root : found) if (root != absent && plan.roots[root].children.empty() && OnlyNulls(plan.roots[root].field)) root = absent;
-    return found;
-  }
   const auto missing = [](const ParquetColumn& column, const std::string& what) {
     throw EngineError(ErrorCode::Invalid, "no column '" + column.name + "' of the table: " + what);
   };
@@ -1409,7 +1381,7 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
 
 std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema,
     const std::optional<std::vector<std::string>>& columns, bool require_all, const TableColumns* table,
-    const ParquetFieldIds* field_ids, const UnreadColumns* unread, bool fold_names) {
+    const ParquetFieldIds* field_ids, const UnreadColumns* unread, const std::vector<std::optional<std::string>>* names) {
   auto plan = std::make_unique<LeafPlan>();
   plan->schema = std::move(schema);
   if (plan->schema.empty()) Invalid("missing Parquet schema");
@@ -1436,17 +1408,18 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
       for (const auto& node : plan->roots) ids.Set(node, node.field.name);
       plan->ids_by_name = true;
     }
-    plan->selected = FindColumns(*plan, *table);
+    plan->selected = names ? FindNames(*plan, *names) : FindColumns(*plan, *table);
+  } else if (names) {
+    plan->selected = FindNames(*plan, *names);
   } else if (columns) {
     plan->selected.reserve(columns->size());
-    const auto folded = fold_names ? FindNames(*plan, *columns) : std::vector<size_t>();
     for (const auto& name : *columns) {
-      const auto exact = plan->positions.find(name);
-      const auto found = fold_names ? folded[plan->selected.size()] : exact == plan->positions.end() ? absent : exact->second;
-      if (found == absent) throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
-      if (included[found]) throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
-      included[found] = true;
-      plan->selected.push_back(found);
+      const auto found = plan->positions.find(name);
+      if (found == plan->positions.end()) throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
+      if (included[found->second])
+        throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
+      included[found->second] = true;
+      plan->selected.push_back(found->second);
     }
   } else {
     plan->selected.reserve(plan->positions.size());
@@ -1972,10 +1945,12 @@ bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
 // For a type that CompareFiles() has found for this and other files: says in `encoding` how its numbers come from those of the file.
 void ReadAs(const Type& want, const Type& type, ValueEncoding& encoding) {
   if (want == type || want.is_nested() || IsWider(want, type, encoding)) return;
-  const bool number = type.integer_bits() || type == Type::Date32 || type.is_time() || type.id() == TypeId::Timestamp;
   const auto same = [](const Type& a, const Type& b) { return a.integer_bits() == b.integer_bits() || std::max(a.integer_bits(), b.integer_bits()) <= 32; };
   // Texts and bytes with wider offsets and a time in another zone are the same in the file.
-  if (!number || (type.integer_bits() && want.integer_bits() && same(type, want))) return;
+  if (TypeForBoth(want, type) == want || (type.integer_bits() && want.integer_bits() && same(type, want))) return;
+  const auto time = [](const Type& t) { return t == Type::Date32 || t.id() == TypeId::Timestamp; };
+  const bool known = type.integer_bits() ? want == Type::Float64 || (want == Type::Int64 && type.integer_bits() < 64) : (time(type) && want.id() == TypeId::Timestamp) || (type.is_time() && want.is_time());
+  if (!known) throw EngineError(ErrorCode::Internal, "a Parquet column of type " + type.ToString() + " cannot be read as " + want.ToString());
   const auto ticks = [](const Type& t) { return t == Type::Date32 ? Int128{1} : Int128{86400} * TicksPerSecond(t.unit()); };  // in a day
   ValueEncoding numbers{.bytes = 8, .big_endian = false, .stored = encoding.bytes, .no_sign = type.is_unsigned_integer()};
   if (type.integer_bits()) numbers.integers = want == Type::Float64;
@@ -2029,7 +2004,7 @@ class ColumnCheck {
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
     const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread,
-    bool binary_as_string, bool fold_names) {
+    bool binary_as_string, const std::vector<std::optional<std::string>>* names) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -2067,7 +2042,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           head.push_back(CompactReader::Stop);
           auto parsed = ParseFileMetaData(head.data(), head.size());
           CheckVersion(parsed);
-          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, fold_names);
+          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, names);
           groups = ReadList(in, begin, *plan, share);
           groups_end = in.position();
           continue;
@@ -2113,7 +2088,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
   const bool ascending = plan != nullptr;
   if (!plan) {
-    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, fold_names);
+    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, names);
     CompactReader in(groups_begin, groups_end);
     groups = ReadList(in, begin, *plan, share);
     if (in.remaining()) Invalid("invalid Parquet row group metadata");
@@ -2387,12 +2362,16 @@ Footer FooterReader::Read(const File& file) {
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
-                                        const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string,
-                                        bool fold_names) {
+                                        const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
   const auto ids_of = [&](size_t f) { return f < table_files.size() ? table_files[f].field_ids : nullptr; };
+  const auto names_of = [&](size_t f) { return f < table_files.size() ? table_files[f].names : nullptr; };
+  const auto same_names = [&](size_t a, size_t b) {
+    const auto *x = names_of(a), *y = names_of(b);
+    return x == y || (x && y && *x == *y);
+  };
   const auto named = [&](size_t f, const auto& decode) {
     try { return decode(); }
     catch (const EngineError& error) {
@@ -2411,7 +2390,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     files.push_back(named(files.size(), [&] {
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table,
                                   ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get(), binary_as_string,
-                                  fold_names || !files.empty());
+                                  names_of(files.size()));
       return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
     }));
     GroupList groups;
@@ -2426,7 +2405,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     std::vector<int64_t> rows;
     const auto together = files.size();
     for (size_t f = together; f < footers.size() && lists.size() < most; ++f) {
-      if (ids_of(f) != ids_of(together - 1)) break;  // The same names can mean other columns.
+      if (ids_of(f) != ids_of(together - 1) || !same_names(f, together - 1)) break;  // The same names can mean other columns.
       auto list = schema.Match(footers[f], rows.emplace_back(), share);
       if (!list) break;
       lists.push_back(std::move(*list));
