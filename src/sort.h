@@ -229,6 +229,12 @@ class RowOrder {
   bool pair_ = false;
 };
 
+// Whether a sort and the limit after it run as one top-K stage. Larger offset
+// pages use a full sort followed by the streaming limit.
+bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit);
+// A top-K for more rows than this reads all columns of the scan below it at once.
+inline constexpr uint64_t kLateTopKMaxRows = 16384;
+
 // Orders rows by sort keys without comparing them pairwise. For the first key
 // it copies an order-preserving 8-byte word of each row's value next to the
 // row's index and sorts the words with a stable radix sort. Rows whose words

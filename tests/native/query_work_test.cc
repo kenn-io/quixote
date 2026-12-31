@@ -88,13 +88,16 @@ void OnlyKnownWorkIsEstimated() {
   CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
   // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
   CHECK(*part < *groups / 5 && *first < *all / 5);
+  // Many first rows are sorted like all of them, and so are some after a long way. Rows from every page need every page.
+  for (const std::string rows : {"50000", "10 OFFSET 50000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 2);
+  CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT 10000") > 1.5 * *first);
   for (const std::string sql : {"SELECT sum(id), count(*) FROM t WHERE k > 5", "SELECT * FROM t ORDER BY id LIMIT 10", "SELECT id FROM t WHERE s LIKE '%9%'"}) CHECK(!work(sql)->merges);
   for (const std::string sql : {"SELECT k, count(*) FROM t GROUP BY k", "SELECT DISTINCT k FROM t", "SELECT count(DISTINCT id) FROM t", "SELECT * FROM t ORDER BY id",
                                 "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id", "SELECT sum(id) OVER (ORDER BY k) FROM t"}) CHECK(work(sql)->merges);
   // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
   // of a table show it, or nobody can tell, because the keys are texts, lie far apart, or are computed. A subquery passes the
   // keys on, and one row for each of them gives no more pairs.
-  session.Execute("CREATE TABLE few AS SELECT range AS id, range % 10 AS k, CAST(range % 10 AS VARCHAR) AS s, range % 10 * 1000000007 AS far FROM range(100000)");
+  session.Execute("CREATE TABLE few AS SELECT range AS id, range % 10 AS k, 9 - range % 10 AS j, CAST(range % 10 AS VARCHAR) AS s, range % 10 * 1000000007 AS far FROM range(100000)");
   WriteParquet(session.Sql("SELECT * FROM few"), (files.path / "few.parquet").string());
   session.RegisterQuery("few_file", ScanParquet(session, (files.path / "few.parquet").string()));
   for (const std::string few : {"few", "few_file"}) {
@@ -105,6 +108,10 @@ void OnlyKnownWorkIsEstimated() {
     for (const std::string right : {"(SELECT k, count(*) AS n FROM " + few + " GROUP BY k) AS b ON a.k = b.k", few + " AS b ON a.k = b.k AND a.id = b.id"})
       CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + right) < 10 * *by_id);
     CHECK(*seconds("SELECT sum(id) FROM " + few + " WHERE k IN (SELECT k FROM " + few + ")") < 10 * *by_id);
+    // A condition is tested for each pair, also if the join only keeps rows or drops them. And two keys can repeat together.
+    for (const std::string test : {"EXISTS", "NOT EXISTS"})
+      CHECK(*seconds("SELECT sum(id) FROM " + few + " AS a WHERE " + test + " (SELECT 1 FROM " + few + " AS b WHERE a.k = b.k AND a.s < b.s)") > 100 * *by_id);
+    CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + few + " AS b ON a.k = b.k AND a.j = b.j") > 100 * *by_id);
   }
   // The texts of a table in memory are not in its rows.
   session.Execute("CREATE TABLE m AS SELECT id, k, repeat(s, 20) AS s FROM t");

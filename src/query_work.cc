@@ -11,6 +11,7 @@
 #include "scan.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
+#include "sort.h"
 #include "stack_guard.h"
 #include "utf8.h"
 
@@ -46,13 +47,13 @@ class Work {
     while (lowest->upstream) lowest = lowest->upstream.get();
     Part out;
     if (IsInMemory(input)) {
-      const auto read = ReadBy(input, *lowest, BestRowsOf(plan, *lowest));
+      const auto read = ReadBy(input, *lowest, BestRowsOf(plan, *lowest).sort);
       // Nobody has counted the elements of lists, also not those in a struct.
       for (size_t c = 0; c < read.size(); ++c) if (read[c] && input.schema.fields[c].type.is_nested()) return {};
       out.rows = static_cast<double>(RowsInMemory(input));
       out.text = Texts(input, read);
     } else if (input.scan) {
-      const auto scan = Scan(input, *lowest, ReadBy(input, *lowest, BestRowsOf(plan, *lowest)));
+      const auto scan = Scan(input, *lowest, input.scan->CanFetchPositions() ? BestRowsOf(plan, *lowest) : BestRows{});
       if (!scan) return {};
       out = *scan;
     } else if (input.join) {
@@ -62,12 +63,13 @@ class Work {
       const auto right = Of(*join.right.input, *join.right.plan);
       if (!right) return {};
       // Each row meets all others with the same key. If nobody knows how many keys there are, those are all. So a join is only
-      // little work if a key is known to have many values.
+      // little work if a key is known to have many values. Of several keys the best one counts: they can repeat together.
       double keys = 1, each = kPair;
       for (size_t i = 0; i < join.left_keys.size(); ++i) {
         const auto a = Values(*join.left.input, join.left.plan.get(), join.left_keys[i], true), b = Values(*join.right.input, join.right.plan.get(), join.right_keys[i], true);
-        if (const auto fewest = a && b ? std::min(a, b) : a ? a : b) keys *= *fewest;
+        if (const auto fewest = a && b ? std::min(a, b) : a ? a : b) keys = std::max(keys, *fewest);
       }
+      // A condition is tested for each pair, also if the join gives none of them.
       if (join.filter) for (const auto& e : join.filter->predicates) each += Cost(*e, {});
       const auto most = std::max(left->rows, right->rows), pairs = left->rows * right->rows / keys;
       out.seconds = left->seconds + right->seconds + (left->rows * kProbedRow + right->rows * kBuiltRow) / 1e9;
@@ -77,7 +79,9 @@ class Work {
         default:
           out.rows = join.asof ? left->rows : join.left_keys.empty() ? pairs : std::max(most, pairs);
           out.seconds += std::min(pairs, out.rows) * each / 1e9;
+          each = 0;
       }
+      if (join.filter) out.seconds += pairs * each / 1e9;  // Joins that only keep rows, or drop them.
       out.merges = true;
     } else if (input.set_op) {
       const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
@@ -95,25 +99,30 @@ class Work {
     while (!stages.empty()) {
       const auto* stage = stages.back();
       stages.pop_back();
-      if (!Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
+      if (!Step(input, *stage, FirstRows(*stage, stages.empty() ? nullptr : stages.back()) != 0, out)) return {};
     }
     return out;
   }
 
  private:
-  // Whether of the rows of a step only the first ones are asked for, by itself or by the next one.
-  static bool OnlyFirstRows(const BoundPlan& stage, const BoundPlan* next) {
-    return stage.row_limit || (next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty());
+  // How many of the first rows of a sort are asked for, by itself or by the next step. Zero if it has to sort all.
+  static uint64_t FirstRows(const BoundPlan& stage, const BoundPlan* next) {
+    const auto* limit = stage.row_limit ? &stage : next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty() ? next : nullptr;
+    if (!limit || !FusesTopK(stage, *limit)) return 0;
+    const auto rows = *limit->row_limit + limit->row_offset;
+    return rows <= kLateTopKMaxRows ? rows : 0;
   }
-  // The step that sorts the rows of the scan, if only the first ones are asked for. The other columns are then read for few rows.
-  static const BoundPlan* BestRowsOf(const BoundPlan& plan, const BoundPlan& lowest) {
-    if (lowest.aggregate || lowest.distinct != BoundPlan::Distinct::None || lowest.ExtendsRows()) return nullptr;
+  // The step that sorts the rows of the scan, if only the first ones are asked for. The other columns are then read for these.
+  struct BestRows { const BoundPlan* sort = nullptr; uint64_t rows = 0; };
+  static BestRows BestRowsOf(const BoundPlan& plan, const BoundPlan& lowest) {
+    if (lowest.aggregate || lowest.distinct != BoundPlan::Distinct::None || lowest.ExtendsRows()) return {};
     const BoundPlan* above = nullptr;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-      if ((stage->upstream.get() == &lowest || stage == &lowest) && !stage->order.empty() && OnlyFirstRows(*stage, above)) return stage;
+      if (stage->upstream.get() == &lowest || stage == &lowest)
+        if (const auto rows = FirstRows(*stage, above)) return {stage, rows};
       above = stage;
     }
-    return nullptr;
+    return {};
   }
 
   // The columns that the lowest step reads of all rows, or of all but the best ones.
@@ -129,7 +138,8 @@ class Work {
     return read;
   }
 
-  std::optional<Part> Scan(const Input& input, const BoundPlan& plan, const std::vector<bool>& read) {
+  std::optional<Part> Scan(const Input& input, const BoundPlan& plan, const BestRows& best) {
+    const auto read = ReadBy(input, plan, nullptr), sorted = best.sort ? ReadBy(input, plan, best.sort) : read;
     const auto width = read.size();
     std::vector<size_t> columns;
     for (size_t c = 0; c < width; ++c) if (read[c]) columns.push_back(c);
@@ -141,7 +151,9 @@ class Work {
         left = static_cast<double>(known->surviving_rows) / static_cast<double>(known->total_rows);
     Part out{.rows = costs->rows * left, .text = std::vector<double>(width, 0)};
     for (size_t i = 0; i < columns.size(); ++i) {
-      out.seconds += costs->columns[i].bytes * left * kByte / 1e9;
+      // The best rows can be anywhere, so few of them can need many pages.
+      const auto part = sorted[columns[i]] ? left : std::min(left, 1 - std::exp(-static_cast<double>(best.rows) / costs->columns[i].pages));
+      out.seconds += costs->columns[i].bytes * part * kByte / 1e9;
       if (input.schema.fields[columns[i]].type.has_byte_offsets() && costs->rows) out.text[columns[i]] = costs->columns[i].plain / costs->rows;
     }
     return out;
