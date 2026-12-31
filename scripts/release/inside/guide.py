@@ -19,6 +19,27 @@ t = dt.datetime(2026, 1, 1)
 news = qe.from_arrow(pa.table({"ts": [t], "sym": ["A"]}))
 trades = qe.from_arrow(pa.table({"ts": [t], "sym": ["A"], "size": [5]}))
 """
+ORDERS_OPEN = """import datetime as dt
+import pyarrow as pa, quixote as qe
+t = dt.datetime(2026, 1, 1)
+orders = qe.from_arrow(pa.table({"sym": ["A"], "opened": [t], "closed": [t]}))
+trades = qe.from_arrow(pa.table({"ts": [t], "sym": ["A"], "size": [5]}))
+"""
+QUOTES = """import datetime as dt
+from datetime import timedelta
+import pyarrow as pa, quixote as qe
+t = dt.datetime(2026, 1, 1)
+trades = qe.from_arrow(pa.table({"ts": [t], "sym": ["A"]}))
+quotes = qe.from_arrow(pa.table({"ts": [t], "sym": ["A"], "bid": [1.0]}))
+"""
+SANCHO_FILES = """from pathlib import Path
+import pyarrow as pa, quixote as qe
+Path("examples/sancho/library").mkdir(parents=True)
+Path("examples/sancho/library/double.sancho").write_text("function double(v) = v * 2")
+program = 'use double from "library/double.sancho"\\n\\ninput t\\n  x : int\\n\\ntable r: each row of t\\n  y = double(x)'
+session = qe.Session()
+session.register("t", pa.table({"x": [1]}))
+"""
 VECTORS = """import pyarrow as pa, quixote as qe
 result = pa.table(qe.from_arrow(pa.table({"v": pa.array([[0.5] * 768], pa.list_(pa.float32(), 768))})).collect())
 """
@@ -37,6 +58,9 @@ BEFORE = {
     "default_runtime().memory_limit // 16": "import quixote as qe\n",
     "kept_memory_limit=0": "import quixote as qe\n",
     "news.window_join(": NEWS,
+    "orders.window_join(": ORDERS_OPEN,
+    "valid_at_start=True)": QUOTES,
+    "session.sancho(program, files=files)": SANCHO_FILES,
     'vectors = result["v"].cast(': VECTORS,
     "CREATE VIEW fills AS": TRADES,
     'params=("east", 50)': ORDERS,

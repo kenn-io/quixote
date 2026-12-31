@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "raw_array.h"
 #include "growth_room.h"
 #include "swiss_table.h"
 #include <algorithm>
@@ -75,6 +76,9 @@ struct RadixGroupLayout {
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
+  // The inputs of MIN and MAX that are fixed-width numbers, dates, timestamps, booleans, floats, or decimals.
+  struct ExtremeNumber { size_t offset, bit; uint8_t bytes; bool largest, wide128, floating, float32; };
+  std::vector<ExtremeNumber> extreme_numbers;
   // The keys start with so many words, and may end with half of one.
   size_t key_words = 0;
   bool key_half = false;
@@ -221,7 +225,7 @@ class RadixGroupState {
   static constexpr size_t kBlockBytes = 64 << 10;
 
   struct StagedChunk {
-    std::pmr::vector<std::byte> rows;
+    RawArray<std::byte> rows;  // A vector with a memory resource would copy them byte by byte.
     std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;
