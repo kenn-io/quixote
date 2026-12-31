@@ -374,7 +374,7 @@ void FewRowsBoundTheScanOfManyContexts() {
     CHECK(rows.size() >= 30 && taken < 800);  // Of 1,024 that pass.
     for (const size_t contexts : {4, 16, 32}) {
       // Each context goes on with up to two pages that it began before the bound was as good as it is now. And the row groups
-      // come in another order, which makes fewer rows more or less than the LIMIT. A heap for each context would take 80 to 850 more.
+      // come in another order, which makes fewer rows more or less than the LIMIT. A heap for each context would take about 70 to 850 more, but 30 to 340 for the text.
       const auto most = taken + 40 + 4 * contexts;
       for (uint64_t seed = 0; seed < 6; ++seed) {
         const auto [same, more] = run(contexts, seed);
