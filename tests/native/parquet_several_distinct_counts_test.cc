@@ -100,6 +100,12 @@ void EachArgumentHasAGrouping(const Folder& folder) {
     // Keys of all kinds, also with NULL, and several.
     for (const std::string keys : {"k", "n", "t", "nt", "day", "n, nt", "k, b", "k + 1", "price, k", "blob", "zero", "empty", "empty, zero", "CASE WHEN few > 0 THEN price + k END"})
       if (joins(keys, two) != 1) throw std::runtime_error("no join by " + keys);
+    // Each type has a value that stands for NULL in the join, such as the first day of 1970. A group with that value stays apart.
+    for (const std::string key : {"DATE '1970-01-01' + zero::INTEGER", "epoch_ms(zero)", "epoch_ms(zero * 1000)::TIMESTAMP_S", "epoch_ms(zero)::TIMESTAMP_NS", "to_timestamp(zero)", "zero::SMALLINT", "zero::USMALLINT", "zero::INTEGER",
+                                  "zero::UINTEGER", "zero::UBIGINT", "zero::DECIMAL(9, 2)", "zero::DECIMAL(38, 0)", "zero::VARCHAR", "ltrim(zero::VARCHAR, '0')::BLOB", "nullif(zero, 5) = 0, k"}) {
+      const auto took = joins(key, two);
+      if (took != 1) throw std::runtime_error(std::to_string(took) + " joins by " + key);
+    }
     // Lists and structs are grouped by their bytes. Nobody knows how many these are, so without a directory there is one step.
     for (const std::string keys : {"[k, v] AS l", "CASE WHEN n IS NOT NULL THEN [n / 2.0, 0.0] END AS l", "struct_pack(a := nt, b := n) AS s"}) CHECK(joins(keys, two) == disk);
     CHECK(joins("k", "count(DISTINCT x) AS xs, count(DISTINCT y) AS ys, count(DISTINCT z) AS zs") == 2);

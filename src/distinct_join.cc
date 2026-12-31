@@ -2,6 +2,7 @@
 #include "distinct_join.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -32,7 +33,8 @@ bool CanJoinBy(const Type& type) {
          type.id() == TypeId::Decimal128;
 }
 Expr KeyWithoutNull(Expr key, const Type& type) {
-  const auto none = type.has_byte_offsets() ? LitUtf8("").Cast(type) : type == Type::Boolean ? Lit(false) : Lit(int64_t{0}).Cast(type);
+  const auto none = type.has_byte_offsets() ? LitUtf8("").Cast(type) : type == Type::Boolean ? Lit(false) :
+                    type == Type::Date32 ? Lit(std::chrono::sys_days{}) : type.has_unit() ? LitTicks(0, type) : Lit(int64_t{0}).Cast(type);
   return Coalesce({std::move(key), none});
 }
 
