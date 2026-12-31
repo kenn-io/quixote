@@ -12,6 +12,7 @@
 
 namespace quixote::detail {
 class QueryBudget;
+struct RegisteredScan;
 }
 
 namespace quixote::sql {
@@ -28,6 +29,7 @@ struct StoredTable {
   DdlTarget target;
   Table table;           // the version this statement reads
   uint64_t version = 0;  // its catalog version, checked when a rewrite publishes
+  std::shared_ptr<const detail::RegisteredScan> scan = {};
 };
 
 // The stored table a statement names. Unqualified names resolve as queries do: a temporary table shadows a main

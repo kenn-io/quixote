@@ -14,6 +14,7 @@
 
 #include "batch.h"
 #include "interchange/dictionary_keys.h"
+#include "interchange/foreign.h"
 #include "nested.h"
 #include "pipeline.h"
 #include "profile.h"
@@ -22,6 +23,7 @@
 #include "scan.h"
 #include "scan_predicate.h"
 #include "some_rows.h"
+#include "sql/catalog.h"
 #include "string_ops_view.h"
 #include "utf8.h"
 
@@ -1502,5 +1504,138 @@ DictFilterTestHooks& DictFilterHooks() {
 
 Query ScanTable(const Session& session, std::shared_ptr<const TableInMemory> table) {
   return QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<Plan>(std::move(table))));
+}
+
+namespace {
+Table MaterializeTableInMemory(const TableInMemory& table) {
+  std::vector<size_t> all(table.schema.fields.size());
+  std::iota(all.begin(), all.end(), size_t{0});
+  const auto batches = table.open(all);
+  CheckBatches(*batches, table.schema, all);
+  const Selected selected(*batches, all);
+  std::vector<Batch> out;
+  out.reserve(batches->arrays.size());
+  for (size_t i = 0; i < batches->arrays.size(); ++i) {
+    const auto rows = static_cast<uint64_t>(batches->arrays[i].length);
+    if (rows) out.push_back(ReadRows(batches, selected, i, 0, rows));
+  }
+  return Table::FromBatches(table.schema, std::move(out));
+}
+}  // namespace
+
+std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<const ForeignBatches> batches, Schema schema) {
+  if (!batches) throw EngineError(ErrorCode::Invalid, "missing Arrow batches");
+  std::vector<size_t> all_cols(schema.fields.size());
+  std::iota(all_cols.begin(), all_cols.end(), size_t{0});
+  CheckBatches(*batches, schema, all_cols);
+  const auto& c_schema = batches->schema.value;
+  uint64_t total_rows = 0;
+  for (const auto& array : batches->arrays) {
+    if (array.n_buffers != 1 || !array.buffers)
+      throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
+    if (array.null_count > 0 && !array.buffers[0])
+      throw EngineError(ErrorCode::Invalid, "nulls require a validity buffer");
+    if (array.buffers[0]) {
+      const auto* bits = static_cast<const uint8_t*>(array.buffers[0]);
+      for (int64_t i = 0; i < array.length; ++i) {
+        if (!bits::GetBit(bits, array.offset + i))
+          throw EngineError(ErrorCode::NotImplemented, "null record-batch rows are unsupported");
+      }
+    }
+    const auto len = static_cast<uint64_t>(array.length);
+    if (len > UINT64_MAX - total_rows) throw EngineError(ErrorCode::Invalid, "Arrow table row count overflows");
+    total_rows += len;
+  }
+
+  std::vector<size_t> plain_cols, dict_cols;
+  for (size_t c = 0; c < schema.fields.size(); ++c) {
+    if (HasTextEntries(*c_schema.children[batches->places[c]])) dict_cols.push_back(c);
+    else plain_cols.push_back(c);
+  }
+  const Selected plain_sel(*batches, plain_cols);
+  using Place = std::tuple<const void*, const void*, int64_t, int64_t>;
+  struct CheckedDict {
+    std::shared_ptr<const NestedColumns> entries;
+    bool ascends = false;
+  };
+  std::vector<std::map<Place, CheckedDict>> checked_dicts(dict_cols.size());
+  const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+
+  for (size_t b = 0; b < batches->arrays.size(); ++b) {
+    const auto& batch = batches->arrays[b];
+    const auto rows = static_cast<uint64_t>(batch.length);
+    if (!plain_cols.empty()) {
+      if (!rows) {
+        (void)ReadRows(batches, plain_sel, b, 0, 0);
+      } else {
+        for (uint64_t off = 0; off < rows; off += kPartRows) {
+          const auto chunk = std::min<uint64_t>(kPartRows, rows - off);
+          (void)ReadRows(batches, plain_sel, b, off, chunk);
+        }
+      }
+    }
+    for (size_t di = 0; di < dict_cols.size(); ++di) {
+      const size_t c = dict_cols[di];
+      const ArrowSchema& field_schema = *c_schema.children[batches->places[c]];
+      const ArrowArray* col = batch.children[batches->places[c]];
+      const ArrowArray* values = col ? col->dictionary : nullptr;
+      if (!col || !values || values->length <= 0 || values->length > UINT32_MAX ||
+          values->n_buffers != 3 || !values->buffers) {
+        const Selected one(*batches, std::span(&c, 1));
+        if (!rows) {
+          (void)ReadRows(batches, one, b, 0, 0);
+        } else {
+          for (uint64_t off = 0; off < rows; off += kPartRows) {
+            const auto chunk = std::min<uint64_t>(kPartRows, rows - off);
+            (void)ReadRows(batches, one, b, off, chunk);
+          }
+        }
+        continue;
+      }
+      const Place place{values->buffers[1], values->buffers[2], values->offset, values->length};
+      auto [it, fresh] = checked_dicts[di].try_emplace(place);
+      if (fresh) {
+        it->second.entries = DescribeDictionary(*field_schema.dictionary, *values, schema.fields[c].type, {owner, budget, false});
+        it->second.ascends = OffsetsAscend(*it->second.entries);
+      }
+      if (!rows) {
+        const foreign::Source indices(&field_schema, col);
+        (void)indices;
+        continue;
+      }
+      for (uint64_t off = 0; off < rows; off += kPartRows) {
+        const auto chunk = std::min<uint64_t>(kPartRows, rows - off);
+        (void)ReadKey(field_schema, *col, schema.fields[c], batch.offset + static_cast<int64_t>(off),
+                      static_cast<int64_t>(chunk), {owner, budget, false}, it->second.entries, it->second.ascends);
+      }
+    }
+  }
+
+  auto table = std::make_shared<TableInMemory>();
+  table->schema = schema;
+  table->rows = total_rows;
+  table->open = [batches = std::move(batches)](std::span<const size_t> columns) {
+    auto view = std::make_shared<ForeignBatches>();
+    view->schema.value = batches->schema.value;
+    view->arrays = batches->arrays;
+    view->places.reserve(columns.size());
+    for (const auto col : columns) view->places.push_back(batches->places[col]);
+    view->free = [owner = batches](ForeignBatches& v) mutable {
+      v.schema.value.release = nullptr;
+      v.arrays.clear();
+      owner.reset();
+    };
+    return std::shared_ptr<const ForeignBatches>(std::move(view));
+  };
+  table->look = [open = table->open](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) {
+    return open(columns);
+  };
+  auto out = std::make_shared<RegisteredScan>();
+  out->schema = std::move(schema);
+  out->rows = total_rows;
+  out->plan = std::make_shared<Plan>(table);
+  out->materialize = [table = std::move(table)] { return MaterializeTableInMemory(*table); };
+  return out;
 }
 }  // namespace quixote::detail::interop

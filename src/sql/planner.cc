@@ -628,7 +628,11 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
   };
-  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(detail::QueryAccess::WithUnread(st.session.FromTable(t->table), t->unread));
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload))
+    return read(detail::QueryAccess::WithUnread(
+        t->scan ? detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(t->scan->plan))
+                : st.session.FromTable(t->table),
+        t->unread));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
     ReadAs(r->query, obj.name);
     return read(r->query);
@@ -5266,7 +5270,7 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
   // The new rows would be without the column.
   if (stored->unread) Fail(pos, "cannot " + std::string(verb) + " " + name + ": " + stored->unread->front().why, ErrorCode::NotImplemented);
-  return {std::move(target), stored->table, object->version};
+  return {std::move(target), stored->table, object->version, stored->scan};
 }
 
 void PublishRewrite(detail::SessionCatalog& cat, const StoredTable& stored, const std::string& name, Table rows,
@@ -5816,11 +5820,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     auto statement = std::make_optional<StatementState>(active, &stmt, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
-    const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
-      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(read.schema(), {}), cancelled, del->pos);
-      return {std::nullopt, static_cast<int64_t>(read.num_rows())};
+      const uint64_t rows = prepared.stored.scan ? prepared.stored.scan->rows : prepared.stored.table.num_rows();
+      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(prepared.stored.table.schema(), {}), cancelled, del->pos);
+      return {std::nullopt, static_cast<int64_t>(rows)};
     }
+    const Table read = prepared.stored.scan
+                           ? run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(prepared.stored.scan->plan)))
+                           : prepared.stored.table;
     auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;

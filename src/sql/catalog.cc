@@ -198,7 +198,8 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   if (appended && appended->version == it->second.version) return publish(appended->table);
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
-  return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
+  const Table& base = existing->scan ? existing->scan->materialize() : existing->table;
+  return publish(WithBatches(base, base.batches().size(), added.batches()));
 }
 
 namespace {
@@ -363,12 +364,26 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     std::optional<Table> rows;
     if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
     std::optional<DatabaseCatalog::Appended> appended;
-    if (const auto& added = rows ? *rows : data; ledger_ && columns && *columns == added.schema()) {
-      try {
-        if (auto joined = AppendRows(ledger_, table->table, added))
-          appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+    if (const auto& added = rows ? *rows : data; columns && *columns == added.schema() && !table->unread) {
+      if (table->scan) {
+        const Table base = table->scan->materialize();
+        try {
+          if (ledger_) {
+            if (auto joined = AppendRows(ledger_, base, added))
+              appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+          }
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
+        if (!appended)
+          appended = DatabaseCatalog::Appended{stored->version, WithBatches(base, base.batches().size(), added.batches())};
+      } else if (ledger_) {
+        try {
+          if (auto joined = AppendRows(ledger_, table->table, added))
+            appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
       }
     }
     if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;
