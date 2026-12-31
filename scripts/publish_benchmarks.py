@@ -503,7 +503,7 @@ class Pages:
         note = f" {own_client[0]} starts a process for each query here too, and runs the query once untimed in it." \
             if own_client and condition == TITLES[WARM_SESSION] else ""
         read = f"`{files}` files, " if files else ""
-        old = f" These results are from the set before, with Quixote {edition['version']}." if (edition := self._edition(place)) else ""
+        old = f" These results are from an earlier set, with Quixote {edition['version']}." if (edition := self._edition(place)) else ""
         return [f"**{condition}**, {data}, {read}{machine}. {MEANS[place.split('/')[2]]}{note}{old}", ""]
 
     def _rows(self, place: str, both: bool = False) -> list[tuple[str, str, dict]]:
@@ -796,8 +796,9 @@ def charts_of(summary: dict) -> dict[str, str]:
             raise ValueError(f"{chart['name']}: every engine of this chart failed, so there is nothing to draw")
         # A chart is often copied without the text around it. Its places can come from different sets.
         versions: dict[str, dict[str, None]] = {}
+        several = len({(pages._edition(at) or summary)["main"] for at, _ in drawn}) > 1
         for at, (engine, _, result) in drawn:
-            where = f"{PLACES[at.split('/')[1]]}, {_parts(at)[0]}: " if pages._edition(at) else ""
+            where = f"{PLACES[at.split('/')[1]]}, {_parts(at)[0]}: " if several else ""
             versions.setdefault(where, {})[f"{_label(engine)} {result['version']}".rstrip()] = None
         footer = " ".join(["Medians of all runs.", *(f"{where}{', '.join(names)}." for where, names in sorted(versions.items())), *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):

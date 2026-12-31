@@ -426,7 +426,11 @@ def test_a_machine_can_keep_its_results_of_the_set_before_and_everything_says_so
     summary["charts"] = [{"name": "both", "kind": "against", "title": "T", "subtitle": "S", "engines": [OPENED, "clickhouse-local"], "files": "v1", "at": [[WARM, 64], [there, 18]]}]
     summary["tables"][f"{there}/v1"]["engines"][OPENED]["threads"]["18"]["total_s"] = 1.0
     text = " ".join(_texts(publish.charts_of(summary)["both-light.svg"]))
-    assert re.search(r"Medians of all runs\. Quixote SQL 0\.7\.0, ClickHouse local 1\.0\. Laptop, TPC-H SF 100: Quixote SQL 0\.6\.0, ClickHouse local 0\.9\.", text)
+    assert re.search(r"Medians of all runs\. Laptop, TPC-H SF 100: Quixote SQL 0\.6\.0, ClickHouse local 0\.9\. Server, TPC-H SF 100: Quixote SQL 0\.7\.0, ClickHouse local 1\.0\.", text)
+    # One with a single set does not repeat where each version ran, also if that set is the earlier one.
+    summary["charts"][0]["at"] = [[there, 18]]
+    text = " ".join(_texts(publish.charts_of(summary)["both-light.svg"]))
+    assert re.search(r"Medians of all runs\. Quixote SQL 0\.6\.0, ClickHouse local 0\.9\.", text)
     # An entry that fits nothing is a mistake too.
     (data / "published.toml").write_text(current.replace(', "old"', "") + 'machines = ["epyc-7763"]\n' + earlier)
     with pytest.raises(ValueError, match="an \\[\\[earlier\\]\\] for m5max, but none of its results are there"):
