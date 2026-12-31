@@ -41,6 +41,9 @@ is missing if one of its operands is, but for these:
 - `x in (a, b)` is true if `x` equals a member. Else it is missing if `x` or a member is.
 - `least` and `greatest` skip what is missing.
 - `is missing`, `is present` and `same as` are always true or false.
+- A comparison of two names for the same value of the same row is refused, such as `size > size`, also if a line above only gives one of them another
+  name. It says at most whether the value is there, and whoever wrote it meant two rows. Calculated values are not looked into. In the text of a
+  function or of a table with parameters nothing is refused for this, since whoever writes it does not know what the names stand for.
 
 **There are two kinds of equality.** `==` asks about values, and is missing if a side is. *Same
 as* asks who somebody is: missing is the same as missing, and different from every value. The

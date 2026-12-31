@@ -76,7 +76,7 @@ table result: each row of trades
   known  = sym is present
   is_a   = sym same as "A"
   none   = size same as missing
-  same   = sym same as sym
+  same   = sym same as trim(sym)
 ----
 ts timestamp(ns, UTC)   nobody boolean  known boolean  is_a boolean  none boolean  same boolean
 2026-01-05 14:30:00+00  false           true           true          false         true

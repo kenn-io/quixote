@@ -12,7 +12,9 @@
 
 #include "executor.h"
 #include "join.h"
+#include "pipeline.h"
 #include "query.h"
+#include "quixote/query.h"
 #include "runtime.h"
 #include "shared_subplan.h"
 
@@ -26,6 +28,19 @@
 //   auto stream = session.Sql(sql).Stream();
 //   CHECK(order->waiting() == 5);  // Over a single small table a query has only one context.
 //   order->TakeAll(stream);  // Throws if the query stands still.
+//
+// A missing wake rarely ends in a query that stands still, since the next wake often comes for another reason. Until then,
+// somebody only sleeps beside work, which costs time and stays unseen. A test finds that with this question: whenever all
+// threads sleep, one more wake must find nothing to do. If you change who wakes whom, ask it for queries that come there:
+//
+//   for (uint64_t seed = 0; seed < 20; ++seed) {
+//     order->Seed(seed);
+//     CHECK(order->RunForASlowCaller(session, session.Sql(sql), 128 << 20) == rows);  // Throws if a wake was missing.
+//   }
+//
+// All threads sleep often if the caller is slow, so this one takes rows only then. Check first that the test fails without the
+// wake that you have in mind. If it does not, the queries do not come there: try small steps (ReadAheadSettings().step_rows),
+// more threads that run steps, or little memory. A test with a pipeline of its own calls OneMoreWake() itself.
 //
 // Reads and writes of files are steps like all others. Calls of the application run on threads of their own. A query with
 // such calls can still go on when no task is left here, so its test has to know when they have ended. If its calls never wait
@@ -86,6 +101,19 @@ class ChosenOrder : public quixote::detail::Executor {
     return steps;
   }
 
+  // Keeps back the reads and writes that steps hand over. So a test sees what the others do meanwhile.
+  void HoldIo() {
+    std::lock_guard lock(mutex_);
+    holds_io_ = true;
+  }
+  // Lets those go that have been kept back so far, and returns how many. Those after them wait again.
+  std::size_t LetIoGo() {
+    std::lock_guard lock(mutex_);
+    for (auto& task : held_) tasks_.push_back(std::move(task));
+    changed_.notify_all();
+    return std::exchange(held_, {}).size();
+  }
+
   // Called when a step hands over a read or a write (false), and again when that begins (true). With one thread the step has
   // ended by then.
   std::function<void(bool)> on_io;
@@ -111,6 +139,45 @@ class ChosenOrder : public quixote::detail::Executor {
       throw std::runtime_error("the query stands still");
     }
     query.Wait();
+  }
+
+  // Called when all threads sleep. One more wake must find nothing to do: each context looks once and sleeps again. One that
+  // finds something comes a second time.
+  void OneMoreWake(quixote::detail::QueryState& query) {
+    const auto before = steps();
+    query.Wake();
+    RunAll();
+    if (steps() - before > contexts_) throw std::runtime_error("somebody slept beside work");
+  }
+
+  // Runs a query for a caller that takes rows only when all threads sleep, and calls OneMoreWake() each time. Returns how many
+  // rows it had. `limit` is the memory of the query.
+  uint64_t RunForASlowCaller(quixote::Session& session, const quixote::Query& query, uint64_t limit, std::size_t threads = 1) {
+    using namespace quixote::detail;
+    const auto output = std::make_shared<OutputState>();
+    auto plan = PrepareQuery(QueryAccess::Data(query), output, false, contexts_, limit);
+    const auto state = RuntimeAccess::Start(session, std::move(plan.invoke), limit, [output] { output->Fail(); }, contexts_);
+    uint64_t rows = 0;
+    try {
+      for (bool ended = false; !ended;) {
+        RunAll(threads);
+        OneMoreWake(*state);
+        // Nobody goes on before the output has been full.
+        for (bool blocked = false; !blocked && !ended;) {
+          std::lock_guard lock(output->mutex);
+          const auto batch = output->TakeBatch(&blocked);
+          if (batch) rows += batch->num_rows();
+          ended = !batch;
+        }
+        if (!ended) state->Wake();
+      }
+    } catch (...) {
+      state->Cancel();
+      RunAll();
+      throw;
+    }
+    RunToEnd(*state, threads);  // Throws if there are no more rows because the query has failed, or because all sleep before the end.
+    return rows;
   }
 
   // Takes all batches of a result and returns how many rows they have.
@@ -165,7 +232,8 @@ class ChosenOrder : public quixote::detail::Executor {
     std::lock_guard lock(mutex_);
     if (closed_) return false;
     if (kind == Kind::Io && on_io) on_io(false);
-    tasks_.push_back([this, task = std::move(task), kind]() mutable {
+    auto& tasks = kind == Kind::Io && holds_io_ ? held_ : tasks_;
+    tasks.push_back([this, task = std::move(task), kind]() mutable {
       const auto worked = std::exchange(works_, kind);
       if (kind == Kind::Io && on_io) on_io(true);
       task();
@@ -202,7 +270,8 @@ class ChosenOrder : public quixote::detail::Executor {
   const std::size_t contexts_;
   std::mutex mutex_;
   std::condition_variable changed_;
-  std::vector<std::function<void()>> tasks_;
+  std::vector<std::function<void()>> tasks_, held_;
+  bool holds_io_ = false;
   std::size_t running_ = 0, steps_ = 0;
   bool closed_ = false;
   std::mt19937_64 random_;

@@ -13,6 +13,7 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "merge_parts.h"
+#include "nobody_asks.h"
 #include "query.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -220,6 +221,7 @@ void RoomForTheStagesBefore(const std::filesystem::path& disk) {
 }  // namespace
 
 int main() {
+  const NobodyAsksTheSystem quiet;
   const Directory disk;
   RUN(RandomSorts(disk.path));
   RUN(ASlowReader(disk.path));

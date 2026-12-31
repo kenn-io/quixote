@@ -16,17 +16,18 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
-#else
-#include <unistd.h>
-#ifdef __linux__
-#include <cerrno>
+#elif defined(__linux__)
 #include <sched.h>
-#endif
 #endif
 
 namespace quixote::detail {
@@ -123,12 +124,29 @@ bool HasCsvToken(std::string_view csv, std::string_view needle) {
 }
 
 std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
+#ifdef _WIN32
   std::ifstream input(path);
   if (!input.is_open()) return std::nullopt;
   std::ostringstream buffer;
   buffer << input.rdbuf();
   if (input.bad()) return std::nullopt;
   return buffer.str();
+#else
+  // A program that the application starts at this moment must not inherit the file, and a stream has no way to say so.
+  const struct File {
+    int number;
+    ~File() { if (number >= 0) ::close(number); }
+  } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (file.number < 0) return std::nullopt;
+  std::string text;
+  char piece[4096];
+  ssize_t bytes;
+  do {
+    bytes = ::read(file.number, piece, sizeof(piece));
+    if (bytes > 0) text.append(piece, static_cast<std::size_t>(bytes));
+  } while (bytes > 0 || (bytes < 0 && errno == EINTR));
+  return bytes < 0 ? std::nullopt : std::optional(std::move(text));
+#endif
 }
 
 std::vector<std::filesystem::path> BuildCgroupChain(const std::filesystem::path& mount_point, std::string_view rel) {
@@ -529,14 +547,15 @@ std::optional<uint64_t> ParseMemAvailable(std::string_view meminfo) {
   return *kib << 10;
 }
 
-std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::string_view reclaimable) {
+std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::initializer_list<std::string_view> reclaimable) {
   const auto used = ParseUnsigned(Trim(usage));
   if (!used) return std::nullopt;
   uint64_t files = 0;
   for (auto rest = stat; !rest.empty();) {
     const auto end = rest.find('\n');
     const auto line = rest.substr(0, end);
-    if (line.starts_with(reclaimable) && line.substr(reclaimable.size()).starts_with(' ')) files = ParseUnsigned(Trim(line.substr(reclaimable.size()))).value_or(0);
+    for (const auto name : reclaimable)
+      if (line.starts_with(name) && line.substr(name.size()).starts_with(' ')) files += ParseUnsigned(Trim(line.substr(name.size()))).value_or(0);
     rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
   }
   const auto kept = *used - std::min(*used, files);
@@ -571,7 +590,7 @@ std::vector<MemoryGroup> MemoryGroups() {
 }  // namespace
 #endif
 
-std::optional<uint64_t> AvailableMemory() noexcept try {
+std::optional<uint64_t> AvailableMemory([[maybe_unused]] FilePages free) noexcept try {
   if (const auto ask = AvailableMemoryForTests().load(std::memory_order_relaxed)) return ask();
 #ifdef __linux__
   const auto meminfo = ReadSmallFile("/proc/meminfo");
@@ -582,7 +601,9 @@ std::optional<uint64_t> AvailableMemory() noexcept try {
     const auto bytes = limit ? ParseCgroupMemoryMax(*limit, 0) : std::nullopt;
     if (!bytes) continue;
     const auto usage = ReadSmallFile(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")), stat = ReadSmallFile(dir / "memory.stat");
-    const auto left = usage ? LeftInContainer(*bytes, *usage, stat ? *stat : std::string(), v2 ? "inactive_file" : "total_inactive_file") : std::nullopt;
+    const std::string_view idle = v2 ? "inactive_file" : "total_inactive_file", active = v2 ? "active_file" : "total_active_file";
+    const auto text = stat ? *stat : std::string();
+    const auto left = !usage ? std::nullopt : free == FilePages::All ? LeftInContainer(*bytes, *usage, text, {idle, active}) : LeftInContainer(*bytes, *usage, text, {idle});
     if (!left) return std::nullopt;
     available = std::min(*available, *left);
   }

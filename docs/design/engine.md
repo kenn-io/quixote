@@ -728,6 +728,14 @@ If nothing runs, all of K goes back after two seconds. Two seconds would be too 
 the first case: a large query that comes every three seconds would fetch all of its pages
 from the system each time, which takes a fifth more CPU time.
 
+K also yields to other processes. Twice a second a runtime asks how much memory the system
+has left. It asks again once queries have freed half of what was left beyond K, and at least
+64 MiB. In between it does not ask, because an answer can take milliseconds: for a group with
+a limit the kernel first adds up the counts of all processors. If less is left than K, half of
+the difference goes back. Then both are equal, and several processes that do the same share
+what is left. The pages of files count as free, in a container too, because the system drops
+them if it needs room. Asking glibc for its freed memory as well did not help.
+
 A thread that takes memory adds it to the used bytes, and compares the sum that
 this addition returned with R before it goes on. It does so also if the memory
 came from K. So of many threads the last one to add sees what all others have
@@ -913,6 +921,20 @@ preparation and a local-file sink. It reports success only after footer completi
 and close. Define cancellation and partial-file cleanup before exposing the
 Python sink. Cross-read output with official readers; do not validate it only
 with our own reader. Keep writer throughput as a separate measurement from scans.
+
+The writer has many row groups at once, so that each thread has a column to encode.
+One thread at a time fills the next group from the input. Any thread takes a column
+of any full group, the oldest first, and leaves the result with the group. All
+columns that are ready go to the file together, in its order. So the order of the
+rows, the size of the groups and the bytes do not depend on the threads.
+
+Rows cannot be given back once the writer has them. So a further group begins only
+if there is room for what all of them can need, and the stages below can still take
+twice what they once had. If an encoder is refused memory, it drops its column,
+later groups drop those that they have finished, and the writer goes on with one
+group at a time. The query fails only if a single encoder does not get what it needs.
+With one full group no more encoders than columns take turns, because each keeps
+its buffers.
 
 ## Python interface
 
