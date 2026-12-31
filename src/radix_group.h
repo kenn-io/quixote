@@ -624,6 +624,8 @@ class RadixGroupState {
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
+  // Makes an empty state for groups of a partition.
+  void InitGroups(GroupContext& context) const;
   // Returns nothing if there is no room. Else the bytes are taken as long as the caller keeps what it gets.
   using Room = std::optional<GrowthRoom::Taken>;
   Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }
