@@ -144,6 +144,21 @@ void LongAndCollectedLists() {
             {"0 | [2, 4] | [2, 2, 4, 4] | [{4, 'é2'}, {2, 'é4'}]", "1 | [1, 3] | [1, 1, 3, 3] | [{3, 'é1'}, {1, 'é3'}]"}, "lists of a group");
 }
 
+// Two rows are left of three, and the one between them has a million lists. They take no memory.
+void ListsFarApart() {
+  const auto runtime = MakeTestRuntime({1, 1, 1ULL << 30});
+  const Session session(runtime, 256ULL << 20);
+  const auto lists = Type::List(Type::List(Type::Int64));
+  Item many{false};
+  many.parts.assign(1'000'000, Of({}));
+  Maker maker(1);
+  maker.plain = true;
+  const auto table = maker.Batches({{{"id", Type::Int64}, {"ll", lists}}, {}},
+                                   {{Number(0), Number(1), Number(2), Number(3)}, {Of({Of({Number(1), Number(2)}), Null()}), many, Of({Of({Number(3)}), Of({Null()})}), Null()}}, {4});
+  const auto few = session.Sql("SELECT id, flatten(ll) AS a, flatten([l FOR l IN ll IF len(l) > 1]) AS b FROM t WHERE id <> 1", {{"t", session.FromTable(table)}});
+  CheckRows(few.Collect({.memory_limit = 4 << 20}), {"0 | [1, 2] | [1, 2]", "2 | [3, NULL] | []", "3 | NULL | NULL"}, "lists far apart");
+}
+
 // One list can have billions of elements, so each function has to look whether its query still wants it, also where it copies nothing.
 void StopsWithItsQuery() {
   const auto list = Type::List(Type::Int64);
@@ -190,5 +205,6 @@ int main() {
   for (const auto& type : kTypes)
     for (const unsigned nulls : {0, 3}) RUN(ElementsOfAnyType(type, nulls));
   RUN(LongAndCollectedLists());
+  RUN(ListsFarApart());
   RUN(StopsWithItsQuery());
 }

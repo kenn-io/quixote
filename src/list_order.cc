@@ -327,25 +327,45 @@ Vector FlattenLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
   const FlatLists outer(scratch, *expr.left, values, count, selection);
   StopCheck stop(scratch.query, kListsCancelled);  // One list can have billions of lists.
   // The lists inside are rows of their own, so that their elements get into one vector as well. They count from the first one that
-  // the batch reads: a table can have more of them than a selection can number.
-  uint64_t base = UINT64_MAX, end = 0;
+  // the batch reads.
+  uint64_t base = UINT64_MAX, end = 0, wanted = 0;
   const auto each_list = [&](const auto& fn) {
     outer.ForRows([&](uint64_t row) { if (outer.Has(row) && outer.runs[row].size) fn(outer.runs[row]); });
   };
-  each_list([&](ListRun run) { base = std::min(base, run.first), end = std::max(end, run.first + run.size); });
+  each_list([&](ListRun run) { base = std::min(base, run.first), end = std::max(end, run.first + run.size), wanted += run.size; });
   base = std::min(base, end);
-  if (end - base > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "flatten has too many lists in one batch");
-  std::pmr::vector<uint32_t> rows(scratch.slots.get_allocator().resource());
-  each_list([&](ListRun run) { ForElements(run.size, stop, [&](uint64_t i) { rows.push_back(static_cast<uint32_t>(run.first - base + i)); }); });
+  auto* resource = scratch.slots.get_allocator().resource();
+  std::pmr::vector<uint32_t> selected(resource);
+  std::pmr::vector<NestedRow> moved(resource);
+  std::pmr::vector<uint8_t> there(resource);
+  std::pmr::vector<uint64_t> first_inside(count, resource);
   auto lists_inside = outer.elements;
-  lists_inside.offset += base;
-  if (lists_inside.nested_rows) lists_inside.nested_rows += base;
+  // Lists that a filter has dropped can lie between them. If these are many more, only the others are looked at.
+  const bool scattered = end - base > UINT32_MAX || end - base > 4 * wanted + 1024;
+  if (scattered) {
+    moved.reserve(wanted);
+    there.assign((wanted + 7) / 8, 0xff);
+    outer.ForRows([&](uint64_t row) {
+      first_inside[row] = moved.size();
+      if (outer.Has(row)) ForElements(outer.runs[row].size, stop, [&](uint64_t i) {
+        const auto cell = CellAt(expr.type, outer.elements, outer.runs[row].first + i);
+        if (!cell.valid) bits::SetBitTo(there.data(), static_cast<int64_t>(moved.size()), false);
+        moved.push_back(cell.nested);
+      });
+    });
+    lists_inside = {.validity = there.data(), .nested_rows = moved.data()};
+  } else {
+    selected.reserve(wanted);
+    outer.ForRows([&](uint64_t row) { first_inside[row] = outer.runs[row].first - base; });
+    each_list([&](ListRun run) { ForElements(run.size, stop, [&](uint64_t i) { selected.push_back(static_cast<uint32_t>(run.first - base + i)); }); });
+    lists_inside.offset += base;
+    if (lists_inside.nested_rows) lists_inside.nested_rows += base;
+  }
   const BoundExpr element{Op::CastPart, expr.type, true};
-  const FlatLists inner(scratch, element, lists_inside, end - base, Selection(rows));
+  const FlatLists inner(scratch, element, lists_inside, scattered ? wanted : end - base, scattered ? Selection{} : Selection(selected));
   const auto each_run = [&](uint64_t row, const auto& fn) {
-    const auto lists = outer.runs[row];
-    ForElements(lists.size, stop, [&](uint64_t i) {
-      const auto inside = lists.first - base + i;
+    ForElements(outer.runs[row].size, stop, [&](uint64_t i) {
+      const auto inside = first_inside[row] + i;
       if (inner.Has(inside) && inner.runs[inside].size) fn(inner.runs[inside]);
     });
   };

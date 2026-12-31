@@ -31,3 +31,10 @@ def test_entries_have_the_same_names_from_every_source(maps, source, tmp_path):
     assert got["v"].to_pylist() == [[1, None], [], [3]]
     assert got["k"].to_pylist() == ["a", None, "c"]
     assert got["m"].to_pylist() == maps["m"].to_pylist()
+
+
+def test_names_that_differ_only_in_their_case_are_two_fields():
+    entries = pa.StructArray.from_arrays([pa.array([1, 3]), pa.array([2, 4])], ["a", "A"])
+    session = qe.Session()
+    session.register("pairs", pa.table({"l": pa.ListArray.from_arrays(pa.array([0, 2], pa.int32()), entries)}))
+    assert pa.table(session.sql("SELECT map_from_entries(l) AS m FROM pairs").collect())["m"].to_pylist() == [[(1, 2), (3, 4)]]

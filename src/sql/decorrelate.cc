@@ -5243,8 +5243,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (item.id() != TypeId::kStruct || item.fields().size() != 2)
           Fail(ast.args[0].pos, "MAP_FROM_ENTRIES requires a list of structs with two fields, a key and a value", ErrorCode::Type);
         const auto id = static_cast<int64_t>(st.elements.size());
-        const auto side = [&](size_t field) { return detail::ExprAccess::ListApply(l.expr, id, BindField(ElementOf(l, detail::ExprAccess::Element(id)), item.fields()[field].name, ast.pos).expr); };
         const auto untyped = [&](size_t field) { return PartOf(PartOf(l.untyped_parts, ""), item.fields()[field].name); };
+        const auto side = [&](size_t field) {
+          // Not as SQL finds a name: Arrow can have fields that differ only in upper and lower case.
+          auto part = detail::ExprAccess::Element(id).StructField(item.fields()[field].name);
+          if (untyped(field)) part = detail::ExprAccess::WithType(part, item);
+          return detail::ExprAccess::ListApply(l.expr, id, std::move(part));
+        };
         return {detail::ExprAccess::MapPack(side(0), side(1)), Type::Map(item.fields()[0].type, item.fields()[1].type), false, nullptr, {}, l.has_param, UntypedMap(untyped(0), untyped(1))};
       }();
       if (fn == "map_values") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
