@@ -5,6 +5,7 @@
 #include "window.h"
 #include "masked_reduce.h"
 #include "nested.h"
+#include "run_writer.h"
 #include "spill.h"
 #include "string_ops_view.h"
 #include "topk_cutoff.h"
@@ -267,7 +268,15 @@ struct ExternalSort {
     uint64_t row = 0;
     bool eof = false;
     std::optional<Batch> head;
-    std::optional<RunIndex> index;  // Not if there was no memory for it.
+    std::optional<RunIndex> index;  // Not if there was no memory for it. Then the blocks lie one after the other.
+    size_t block = 0;               // The next one, if there is an index.
+    std::optional<Batch> Next(const Schema& schema, const std::shared_ptr<QueryBudget>& budget) {
+      if (!index) return reader.offset() < end ? reader.Next(*file, schema, budget) : std::nullopt;
+      if (block == index->size()) return {};
+      auto batch = SpillReader(index->offset(block)).Next(*file, schema, budget);
+      ++block;
+      return batch;
+    }
   };
   ExternalSort(std::pmr::memory_resource* resource, const BoundPlan& plan) : words(plan), sizes(plan.schema), keys(plan), runs(resource) {}
   Schema spill_schema;
@@ -284,6 +293,7 @@ struct ExternalSort {
   std::optional<Batch> remainder;
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
+  size_t run_writers = 0;  // How many contexts write the next run together.
   size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
@@ -783,6 +793,7 @@ class SortState {
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
     if (merges_in_parts_.load(std::memory_order_acquire)) return MergePartsStep(query, index);
+    if (writes_run_.load(std::memory_order_acquire)) return WriteRunStep(query, index);
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
     if (cut_remaining_.load(std::memory_order_acquire)) return CutSlice(query);
     if (index != 0) return InvokeResult::Waiting;
@@ -2355,18 +2366,22 @@ class SortState {
     return std::min<uint64_t>(piece_bytes_, budget_->state()->limit / 32);
   }
 
+  // The file for the next run, on an I/O thread.
+  void OpenDestination() {
+    auto& ext = *external_;
+    if (ext.shared.size() <= ext.level()) ext.shared.resize(ext.level() + 1);
+    auto& shared = ext.shared[ext.level()];
+    if (!shared.file || shared.runs == ExternalSort::runs_per_file) shared = {std::make_shared<SpillFile>(resource_->ledger())};
+    ++shared.runs;
+    ext.destination = shared.file;
+    ext.begin = ext.destination->size();
+    ext.rows_before = ext.destination->rows();
+    if (HasRoomForParts()) ext.index.emplace(resource_.get());
+  }
+
   InvokeResult WriteFrame(QueryState& query, Batch batch) {
     query.StartIO(0, [this, batch = std::move(batch)] {
-      if (auto& ext = *external_; !ext.destination) {
-        if (ext.shared.size() <= ext.level()) ext.shared.resize(ext.level() + 1);
-        auto& shared = ext.shared[ext.level()];
-        if (!shared.file || shared.runs == ExternalSort::runs_per_file) shared = {std::make_shared<SpillFile>(resource_->ledger())};
-        ++shared.runs;
-        ext.destination = shared.file;
-        ext.begin = ext.destination->size();
-        ext.rows_before = ext.destination->rows();
-        if (HasRoomForParts()) external_->index.emplace(resource_.get());
-      }
+      if (!external_->destination) OpenDestination();
       auto& file = *external_->destination;
       const auto start = file.size();
       SpillWriter::Write(file, batch, budget_);
@@ -2395,40 +2410,93 @@ class SortState {
     return MakeSinkBatch(budget_, external_->spill_schema, 1, columns);
   }
 
+  // How many rows of the run from this one on make a block.
+  uint64_t RowsOfBlock(uint64_t position, uint64_t most) const {
+    most = std::min<uint64_t>(most, ExternalSort::max_frame_rows);
+    if (const auto same = external_->sizes.same()) return std::clamp<uint64_t>(FrameBudget() / *same, 1, most);
+    return WithRows(position, most, [&](const auto& rows) {
+      uint64_t count = 0;
+      for (uint64_t bytes = 0; count < most; ++count) {
+        const auto row = rows[count];
+        bytes += external_->sizes(batches_[row.batch])(row.row);
+        if (count && bytes > FrameBudget()) break;
+      }
+      return count;
+    });
+  }
+  Batch CopyForRun(uint64_t position, uint64_t count) {
+    return WithRows(position, count, [&](const auto& rows) {
+      return Materialize(rows, spill_ordinals_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
+    });
+  }
+  Batch BorrowForRun(uint64_t position) const {
+    return WithRows(position, 1, [&](const auto& rows) { return SliceForFrame(rows[0].batch, rows[0].row); });
+  }
+
+  // How many contexts can write a run of so many rows at the same time. Each has a copy of the rows of a block and its bytes.
+  size_t RunWriters(uint64_t rows) const {
+    if (!HasRoomForParts()) return 1;
+    const uint64_t each = 2 * FrameBudget() + FrameBudget() / 4 + 1024 * external_->spill_schema.fields.size();
+    const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed());
+    return std::min<uint64_t>({contexts_, free / 2 / each, rows / RowsOfStretch()});
+  }
+
+  // About a block. If rows are of different lengths, it can be more than one.
+  uint64_t RowsOfStretch() const {
+    const auto row = external_->sizes.same().value_or(EstimateEmitChunkBytes(1) + 2 * sizeof(uint64_t));
+    return std::clamp<uint64_t>(FrameBudget() / row, 1, ExternalSort::max_frame_rows);
+  }
+
+  InvokeResult WriteRunStep(QueryState& query, std::size_t index) {
+    if (writer_->working()) return writer_->Step(query, index);
+    if (index) return InvokeResult::Waiting;
+    auto& ext = *external_;
+    ext.largest_frame = std::max(ext.largest_frame, writer_->largest());
+    ForgetOrder();  // So that there is room for the list of blocks.
+    ext.index.emplace(writer_->Index(resource_.get()));
+    writes_run_.store(false, std::memory_order_release);
+    return FinishRun();
+  }
+
   InvokeResult WriteRun(QueryState& query) {
     ProfileScope phase(output_->op, "Sort.SpillRun");
     auto& ext = *external_;
     const auto end = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
     if (ext.run_position < end) {
-      const auto most = std::min<uint64_t>(end - ext.run_position, ExternalSort::max_frame_rows);
-      auto batch = WithRows(ext.run_position, most, [&](const auto& rows) {
-        size_t count = 0;
-        if (const auto same = external_->sizes.same()) {
-          count = std::clamp<uint64_t>(FrameBudget() / *same, 1, most);
-        } else {
-          for (uint64_t bytes = 0; count < most; ++count) {
-            const auto row = rows[count];
-            bytes += external_->sizes(batches_[row.batch])(row.row);
-            if (count && bytes > FrameBudget()) break;
-          }
+      if (ext.run_writers > 1) {
+        if (!writer_) {
+          writer_ = std::allocate_shared<RunWriter>(ResourceAllocator<RunWriter>(resource_), resource_.get(), RunWriter::Sort{
+              budget_, ext.keys, spill_ordinals_, output_->op, [this](uint64_t row, uint64_t most) { return RowsOfBlock(row, most); },
+              [this](uint64_t row, uint64_t rows) { return CopyForRun(row, rows); }, [this](uint64_t row) { return BorrowForRun(row); }}, contexts_);
         }
-        // Others can have taken what was free. A run has to go to disk nevertheless, with fewer rows in a frame.
-        for (; count > 1; count /= 2) {
-          try {
-            auto frame = WithRows(ext.run_position, count, [&](const auto& some) {
-              return Materialize(some, spill_ordinals_ ? MaterializeMode::SpillFromInput : MaterializeMode::Public);
-            });
-            ext.run_position += count;
-            return frame;
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit) throw;
-          }
+        writer_->Begin(ext.destination, ext.run_position, end, RowsOfStretch(), std::exchange(ext.run_writers, 0));
+        writes_run_.store(true, std::memory_order_release);
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+      if (!ext.destination) {
+        if (const auto writers = RunWriters(end - ext.run_position); writers > 1) {
+          query.StartIO(0, [this, writers] {
+            OpenDestination();
+            external_->run_writers = writers;
+          });
+          return InvokeResult::Ready;
         }
-        ++ext.run_position;
-        return SliceForFrame(rows[0].batch, rows[0].row);
-      });
-      return WriteFrame(query, std::move(batch));
+      }
+      // Others can have taken what was free. A run has to go to disk nevertheless, with fewer rows in a frame.
+      std::optional<Batch> batch;
+      auto count = RowsOfBlock(ext.run_position, end - ext.run_position);
+      for (; count > 1 && !batch;)
+        if (!GetsMemory([&] { batch.emplace(CopyForRun(ext.run_position, count)); })) count /= 2;
+      if (!batch) batch.emplace(BorrowForRun(ext.run_position));
+      ext.run_position += count;
+      return WriteFrame(query, std::move(*batch));
     }
+    return FinishRun();
+  }
+
+  InvokeResult FinishRun() {
+    auto& ext = *external_;
     AddRun(0);
     ext.flush = false;
     ForgetOrder();
@@ -2585,6 +2653,7 @@ class SortState {
       if (i >= others && !ext.emitted) continue;  // This is still its first head.
       run.head.reset();
       run.reader = SpillReader(run.begin);
+      run.block = 0;
       run.eof = false;
     }
     ext.merge_count = count;
@@ -2622,7 +2691,7 @@ class SortState {
         if (!run.head && !run.eof) {
           query.StartIO(0, [this, &run, have = ext.emitted ? runs.size() : runs.size() - 1 - i] {
             try {
-              if (run.reader.offset() < run.end) run.head = run.reader.Next(*run.file, external_->spill_schema, budget_);
+              run.head = run.Next(external_->spill_schema, budget_);
             } catch (const EngineError& error) {
               if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
               return;
@@ -2800,6 +2869,8 @@ class SortState {
   std::shared_ptr<ExternalSort> external_;
   std::shared_ptr<MergeParts> parts_;
   std::atomic<bool> merges_in_parts_{false};
+  std::shared_ptr<RunWriter> writer_;
+  std::atomic<bool> writes_run_{false};
   bool parts_begun_ = false;
   std::optional<SortRanks> ranks_;
   // The keys for `keys_`, which orders the rows unless a key's type or a batch's
@@ -4048,7 +4119,7 @@ void KeyOrder::AllocateIndex() {
     if (compact) {
       compact_ = narrow.allocate(count_);
       compact_scratch_ = narrow.allocate(count_);
-    } else if (!reserved_) {
+    } else if (!reserved_) {  // Otherwise both are there.
       entries_ = wide.allocate(count_);
       scratch_ = wide.allocate(count_);
     }
@@ -4061,7 +4132,7 @@ void KeyOrder::AllocateIndex() {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     // One integer without nulls sorts faster unmeasured. But only its range shows whether a compact index will do, which
     // takes half as much.
-    if (keys_.size() == 1 && !first.measured && (first.kind == Kind::Signed || first.kind == Kind::Unsigned)) {
+    if (!reserved_ && keys_.size() == 1 && !first.measured && (first.kind == Kind::Signed || first.kind == Kind::Unsigned)) {
       if (entries_) wide.deallocate(std::exchange(entries_, nullptr), count_);
       if (scratch_) wide.deallocate(std::exchange(scratch_, nullptr), count_);
       std::pmr::vector<Shared>(resource_).swap(level_);

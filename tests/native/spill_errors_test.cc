@@ -69,9 +69,9 @@ ssize_t Transfer(Call& call, int file, size_t size, Real&& real) {
 // These stand in for those of the system.
 #define REAL(name) reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name))
 extern "C" {
-ssize_t write(int file, const void* data, size_t bytes) {
-  static const auto real = REAL(write);
-  return Transfer(writes, file, bytes, [&](size_t size) { return real(file, data, size); });
+ssize_t pwrite(int file, const void* data, size_t bytes, off_t offset) {
+  static const auto real = REAL(pwrite);
+  return Transfer(writes, file, bytes, [&](size_t size) { return real(file, data, size, offset); });
 }
 ssize_t pread(int file, void* data, size_t bytes, off_t offset) {
   static const auto real = REAL(pread);

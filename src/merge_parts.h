@@ -52,10 +52,17 @@ class RunIndex {
   explicit RunIndex(std::pmr::memory_resource* resource) : blocks_(resource), keys_(resource) {}
   // `place` is the one of the first row in the input, if the run has them.
   void Add(uint64_t offset, uint64_t rows, const KeyBytes::Made& key, uint64_t place);
+  // Takes the memory for one more block, so that Add() cannot fail.
+  void MakeRoom();
+  // Takes the memory for so many blocks with so many bytes of keys.
+  void Reserve(std::size_t blocks, std::size_t key_bytes) { blocks_.reserve(blocks), keys_.reserve(key_bytes); }
+  void Append(const RunIndex& from, std::size_t block);
+  std::size_t key_bytes() const { return keys_.size(); }
   std::size_t size() const { return blocks_.size(); }
   uint64_t offset(std::size_t block) const { return blocks_[block].offset; }
   uint64_t rows_before(std::size_t block) const { return blocks_[block].rows_before; }
   uint64_t rows() const { return rows_; }
+  uint64_t rows(std::size_t block) const { return (block + 1 < blocks_.size() ? blocks_[block + 1].rows_before : rows_) - blocks_[block].rows_before; }
   RowPlace first(std::size_t block, bool places, uint64_t run) const {
     const auto& b = blocks_[block];
     const auto begin = block ? blocks_[block - 1].key_end : 0;
