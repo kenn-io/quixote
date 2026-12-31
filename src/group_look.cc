@@ -316,8 +316,9 @@ class Looks {
     if (cancelled && cancel) (*cancel)();
   }
 
-  // Whether a filter leaves so few rows that both are fast. That can be wrong in a sorted table, so statistics come first.
-  static bool IsSmall(double rows) { return rows < static_cast<double>(RowsForGroupLook().load(std::memory_order_relaxed) / 4); }
+  // Whether a filter leaves so few rows that both are fast, and that the look finds too few of them for a good guess. In a sorted
+  // table that can be wrong, so statistics come first.
+  static bool IsSmall(double rows) { return rows < static_cast<double>(RowsForGroupLook().load(std::memory_order_relaxed) / 2); }
 
   // One step has a set of (group, x) for all groups. With many groups each thread has a part of nearly every one, and to put these
   // together takes longer than the first of two steps, which groups by the keys and x. With few groups it is the other way
