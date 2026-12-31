@@ -12,6 +12,7 @@
 #include "radix_group.h"
 #include "runtime_factory.h"
 #include "scan.h"
+#include "test_platform.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -440,6 +441,42 @@ void RowsWaitIfFewOfThemShareAGroup() {
   hooks.chunk_rows = hooks.queue_bytes = 0;
   PartitionedGroupingActivationGroups() = 0;
 }
+
+// Two groupings at once in one runtime. Each has its own part of the memory from the beginning, so they decide independently of
+// each other whether their rows wait. With enough for each, all rows wait. With less, both go to disk. The groups are right.
+void TwoGroupingsShareTheMemory() {
+  constexpr int64_t kRows = 40'000, kBatchRows = 500;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows;) {
+    std::vector<Cell> keys;
+    for (const auto end = row + kBatchRows; row < end; ++row) keys.push_back(row * 7919 % 1'000'003 * 1'000'003);
+    batches.push_back(FixtureBatch(schema, {std::move(keys)}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 256;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;
+  const auto directory = MakeTestDirectory("quixote-two-groupings");
+  for (const bool enough : {true, false}) {
+    const uint64_t limit = enough ? 4 << 20 : 2 << 20;
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      hooks.rows_at_end = 0;
+      auto [runtime, order] = ChosenOrder::Make({2, 1, 2 * limit, directory, 64 << 20});
+      order->Seed(seed);
+      Session session(runtime, limit);
+      std::vector<ResultStream> streams;
+      for (int i = 0; i < 2; ++i)
+        streams.push_back(session.FromTable(table).GroupBy({Col("k")}, {CountRows().Alias("n")}).Stream({.max_contexts = 2}));
+      for (auto& stream : streams) CHECK(order->TakeAll(stream) == kRows);
+      CHECK((hooks.rows_at_end > 2 * kRows / 4 * 3) == enough && (runtime->stats().total_spilled_bytes == 0) == enough);
+    }
+  }
+  CHECK(std::filesystem::remove(directory));
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
 }  // namespace
 
 int main() try {
@@ -457,6 +494,7 @@ int main() try {
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();
   RowsWaitIfFewOfThemShareAGroup();
+  TwoGroupingsShareTheMemory();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;
