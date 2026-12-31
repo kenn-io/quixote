@@ -44,6 +44,31 @@ A         2026-01-05 14:30:10+00  1.875         3.5             20.0           2
 B         2026-01-05 14:30:10+00  8.0           8.0             60.0           8.25          9.0            7.0            0.0             0.0               0.0
 C         2026-01-05 14:30:10+00  NULL          NULL            NULL           NULL          NULL           NULL            NULL            NULL             NULL
 
+# A function inside of it goes over the rows that the program names, without the one that was valid at the start: for A three, and none below 1.5.
+program
+input trades
+  series sym : text
+  time ts : instant
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym from ts - 10 s through ts
+  let n = float(count(near))
+  inside  = time_mean(near.bid * float(count(near)))
+  beside  = time_mean(near.bid * n)
+  written = time_mean(near.bid * float(count(quotes of sym from ts - 10 s through ts)))
+  below   = time_mean(near.bid - max(near.bid))
+  low     = time_mean(near.bid if exists(near where near.bid < 1.5e0) else 0.0e0)
+----
+sym utf8  ts timestamp(ns, UTC)   inside float64?  beside float64?  written float64?  below float64?  low float64?
+A         2026-01-05 14:30:10+00  5.625            5.625            5.625             -3.125          0.0
+B         2026-01-05 14:30:10+00  24.0             24.0             24.0              -1.0            0.0
+C         2026-01-05 14:30:10+00  NULL             NULL             NULL              NULL            NULL
+
 # With a limit a value stops to count when it is too old. At the start the first quote of A is 10 s old, so with 12 s it counts for 2 more, and with 9 s not
 # at all. A mean of the rows has it or not, as a whole. The limit holds for each value: with 2 s, 2.0 counts for
 # 2 and 5.0 for 1.

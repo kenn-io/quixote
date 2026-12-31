@@ -1649,7 +1649,14 @@ class TableChecker {
       if (value->type.kind == Kind::Bool) true_or_false_.insert(&node);
       return value;
     }
-    if (node.text == "exists") return Exists(node);
+    // Inside of a mean over time a function goes over the rows as the program names them, and not over those with the valid one.
+    const auto by_itself = [&](const auto& make) {
+      const auto held = std::exchange(held_, {});
+      auto value = make();
+      held_ = held;
+      return value;
+    };
+    if (node.text == "exists") return by_itself([&] { return Exists(node); });
     const auto& aggregates = kAggregates();
     const auto aggregate = aggregates.find(node.text);
     if (const auto* defined = aggregate == aggregates.end() && node.place.use == table_.use ? DefinedIn(source_, node.text) : nullptr) {
@@ -1668,7 +1675,7 @@ class TableChecker {
       if (words::Has(words::kFunctionsLater, node.text) ) NotYet(node.place, "the function `" + node.text + "`");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
-    return Aggregate(node, aggregate->second);
+    return by_itself([&] { return Aggregate(node, aggregate->second); });
   }
 
   static const std::map<std::string, Op, std::less<>>& kAggregates() {
@@ -1814,7 +1821,6 @@ class TableChecker {
 
   // The same over rows of another table, which stand at `where`. The current row stays as it is.
   ValuePtr Over(const Node& node, Op op, std::size_t rows, const Node& where, bool values) {
-    const auto held = std::exchange(held_, {});
     if (op == Op::TimeMean) held_ = {rows, WithValid(node, rows)}, rows = held_->second;
     const ChosenRows chosen{Seen(rows), where, false};
     const auto* const around = std::exchange(chosen_, &chosen);
@@ -1827,7 +1833,6 @@ class TableChecker {
     for (std::size_t i = 0; values && i < (node.text == "quantile" ? 1 : node.parts.size()); ++i) NeedRows(*node.parts[i]);
     if (node.condition) Conditions(*node.condition);
     walking_ = outer;
-    held_ = held;
     chosen_ = around;
     return out;
   }
