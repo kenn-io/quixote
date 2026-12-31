@@ -10,7 +10,7 @@ published to PyPI.
 
 ## 0.8.0
 
-<small>2027-01-01</small>
+<small>2026-12-31</small>
 
 SQL can subtract two times, work with the elements of a list, and read files of one table whose columns differ. Queries with a spill directory stay in
 memory in most cases where they fit, and what does not fit is sorted by all threads. Distinct counts beside other aggregates, views over many Parquet files
