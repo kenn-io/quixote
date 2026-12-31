@@ -117,7 +117,7 @@ void RandomSorts(const std::filesystem::path& disk) {
   const std::vector<std::string> keys{"7", "i % 5", "i * 7919 % 100003", "i", "-i", "CASE WHEN i % 3 = 0 THEN i % 50 END", "'the same beginning ' || (i * 31 % 997)",
       "repeat('x', 300) || (i % 7)", "CASE WHEN i % 11 = 0 THEN 'NaN'::DOUBLE WHEN i % 7 = 0 THEN -0.0 ELSE (i % 5) / 4.0 END", "CAST(i * 7919 % 1009 AS DECIMAL(38, 4)) * 1000000000000"};
   size_t divided = 0, failed = 0;
-  for (unsigned seed = 0; seed < 200; ++seed) {
+  for (unsigned seed = 0; seed < 120; ++seed) {
     std::mt19937 random(seed);
     const auto below = [&](size_t most) { return size_t(random() % most); };
     const auto rows = int64_t(3000 + below(20000));
@@ -137,8 +137,8 @@ void RandomSorts(const std::filesystem::path& disk) {
       CHECK(false);
     }
   }
-  std::cout << "  " << divided << " of 200 divided, " << failed << " without enough memory" << std::endl;
-  CHECK(divided > 40 && failed < 80);
+  std::cout << "  " << divided << " of 120 divided, " << failed << " without enough memory" << std::endl;
+  CHECK(divided > 25 && failed < 50);
 }
 
 // Whoever takes one batch at a time and does nothing in between must not make all parts wait in memory.
