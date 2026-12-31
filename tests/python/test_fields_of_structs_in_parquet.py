@@ -96,6 +96,10 @@ def test_the_whole_struct_is_not_read_twice(session, path):
         rows, read, _ = ask(session, sql.format(path))
         assert len(rows) == ROWS and all(r["note"] == (r["shop"] and r["shop"]["note"]) for r in rows)
         assert read < everything * 1.1 + 2 * stored(path, "id"), sql
+    # The same for a struct inside of it.
+    rows, read, _ = ask(session, f"SELECT shop.at AS place, shop.at.tags AS tags, shop.at.x AS x FROM '{path}'")
+    assert len(rows) == ROWS and all((r["tags"], r["x"]) == ((r["place"]["tags"], r["place"]["x"]) if r["place"] else (None, None)) for r in rows)
+    assert read < stored(path, "shop.at") * 1.1
     # Nobody asks for the struct outside, so only the field is read.
     assert ask(session, f"SELECT count(note) AS n FROM (SELECT shop, shop.size AS note FROM '{path}' ORDER BY id LIMIT 9000) v")[1] < everything / 2
 

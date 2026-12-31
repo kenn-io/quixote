@@ -45,15 +45,20 @@ class Reads {
     for (const auto* part : {&expr.left, &expr.right, &expr.otherwise}) if (*part) Add(**part, alone);
     for (const auto& part : expr.fields) Add(*part, alone);
   }
-  // Those that are worth a column. If somebody reads the whole struct, the others are there already.
+  // Those that are worth a column. If somebody reads a whole struct, the others inside of it are there already.
   std::vector<FieldPath> Fields() const {
     auto fields = alone_;
-    for (const auto& field : others_)
-      if (!whole_.contains(field.column) && std::ranges::find(fields, field) == fields.end()) fields.push_back(field);
+    for (const auto& field : others_) {
+      const bool there = whole_.contains(field.column) || std::ranges::any_of(others_, [&](const auto& other) { return IsInside(field, other); });
+      if (!there && std::ranges::find(fields, field) == fields.end()) fields.push_back(field);
+    }
     return fields;
   }
 
  private:
+  static bool IsInside(const FieldPath& field, const FieldPath& other) {
+    return field.column == other.column && field.path.size() > other.path.size() && std::equal(other.path.begin(), other.path.end(), field.path.begin());
+  }
   std::vector<FieldPath> alone_, others_;
   std::unordered_set<size_t> whole_;
   std::array<std::unordered_set<const BoundExpr*>, 2> seen_;
@@ -70,8 +75,9 @@ class Replacement {
     if (!expr) return expr;
     if (const auto known = done_.find(expr.get()); known != done_.end()) return known->second;
     auto result = expr;
-    if (const auto path = PathOf(*expr)) {
-      if (const auto at = std::ranges::find(fields_, *path); at != fields_.end()) result = Column(expr, first_ + static_cast<size_t>(at - fields_.begin()));
+    const auto path = PathOf(*expr);
+    if (const auto at = path ? std::ranges::find(fields_, *path) : fields_.end(); at != fields_.end()) {
+      result = Column(expr, first_ + static_cast<size_t>(at - fields_.begin()));
     } else {
       const ExprPtr left = In(expr->left), right = In(expr->right), otherwise = In(expr->otherwise);
       std::vector<TreePtr<const BoundExpr>> parts;
