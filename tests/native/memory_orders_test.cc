@@ -83,7 +83,7 @@ class PageHeap {
   uint64_t stored = 0, taken = 0;
   bool in_pieces = false;  // None of the kept ones is large enough.
 };
-std::optional<uint64_t> AvailableMemory() noexcept { return UINT64_MAX / 2; }  // The machine has enough for everybody.
+std::optional<uint64_t> AvailableMemory(FilePages) noexcept { return UINT64_MAX / 2; }  // The machine has enough for everybody.
 }  // namespace quixote::detail
 
 namespace std {

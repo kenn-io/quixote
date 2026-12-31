@@ -196,12 +196,34 @@ const std::vector<Case> kReads = {
     {"i * 10", "c IN (5000, 9000)", 2},
     // More than a few constants are looked up in a list, and the computed value with them.
     {"i * 10", "c IN (0, 10, 20, 30, 40)", 10},
-    // These stay as they are: the value can leave its type, or two columns are in it, or it is no longer a whole number.
-    {"id + 1", "c = 1", 10},
+    // A BIGINT could leave the type, and a year could begin before the first nanosecond, but the bounds of the file say that these do not.
+    {"id + 1", "c = 1", 1},
+    {"epoch_ms(id * 1000)", "c < TIMESTAMP '1970-01-01 00:00:50'", 1},
+    {"id * 9000000000000000", "c = 0 OR c = 900000000000000000", 2},
+    {"ts + INTERVAL 1 DAY", "c < TIMESTAMP '1970-01-02' + INTERVAL 5 DAY", 1},
+    {"date_trunc('day', ts::TIMESTAMP_NS)", "c < DATE '0001-01-01'", 0},
+    {"ts::TIMESTAMP_S::DATE", "c = (86400 * 4)::TIMESTAMP_S", 1},
+    // These stay as they are: two columns are in it, or it is no longer a whole number.
     {"id + i", "c = 0", 10},
     {"i::DOUBLE", "c = 0", 10},
     {"timezone('Europe/Paris', ts)::DATE", "c = DATE '1970-01-05'", 10},
 };
+
+// One value of the file is too large for the conversion. That is an error, also if the condition leaves out its row group.
+int ErrorsOfAFileStay(Session& session, const std::string& path) {
+  WriteParquet(session.Sql("SELECT CASE WHEN range = 950 THEN 9223372036854775807 ELSE range END AS n FROM range(1000)"), path, {.row_group_rows = 100, .page_rows = 100});
+  session.RegisterQuery("largest", ScanParquet(session, path));
+  int wrong = 0;
+  for (const std::string condition : {"n + 1 = 5", "n * 1000 < 5000", "epoch_ms(n) < TIMESTAMP '1970-01-01 00:00:00.05'", "n < 100 OR n + 1 = 0"}) {
+    std::string got = "no error";
+    try { (void)session.Sql("SELECT count(*) FROM largest WHERE " + condition).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    if (got.find("overflow") == std::string::npos) std::cerr << "largest: " << condition << "\n  " << got << '\n', ++wrong;
+  }
+  // A row that another condition leaves out first never gets there.
+  CHECK(*Values(session.Sql("SELECT count(*) FROM largest WHERE n < 500 AND n + 1 = 5").Collect()).at(0) == 1);
+  return wrong;
+}
 
 int RowGroupsRead(Session& session, const std::string& path) {
   WriteParquet(session.Sql("SELECT range AS id, range::INTEGER AS i, range::USMALLINT AS small, TIMESTAMP '1970-01-01' + range * INTERVAL 1 DAY AS ts FROM range(1000)"),
@@ -246,7 +268,7 @@ int main() {
                   "(3, TIMESTAMP '1970-01-01', 0, 7, 0), (4, TIMESTAMP '1970-01-01 00:00:00.000001', 1, 8, 1), (5, TIMESTAMP '2024-02-29', 7, 100, 3), "
                   "(6, TIMESTAMP '2024-02-29 23:59:59.999999', 6, 65535, 7), (7, TIMESTAMP '2024-03-01', 2147483647, 65534, 127), (8, TIMESTAMP '2023-12-31 23:59:59', -100, 9, 100), "
                   "(9, TIMESTAMP '2024-01-01', 100, 10, -100), (10, NULL, NULL, NULL, NULL)) v(id, ts, i, small, tiny)");
-  const int wrong = SameRows(session) + EndsOfTheTypes(session) + RowGroupsRead(session, (dir / "f.parquet").string());
+  const int wrong = SameRows(session) + EndsOfTheTypes(session) + RowGroupsRead(session, (dir / "f.parquet").string()) + ErrorsOfAFileStay(session, (dir / "largest.parquet").string());
   ErrorsStay(session);
   return wrong != 0;
 }

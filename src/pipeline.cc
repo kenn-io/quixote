@@ -8,6 +8,7 @@
 #include "stored_rows.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/window_join.h"
+#include "column_range.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -977,6 +978,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (ahead_ && !filtered_ && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = collect_;
       parts.end_row = RowsEnd();
+      if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (host) scan_->SetOwner(*this);
@@ -3236,13 +3238,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t seen_rows = 0, seen_bytes = 0;
   };
 
-  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
-  // ones of the file.
-  uint64_t RowsEnd() const {
-    const bool plain = input_->scan && !filtered_ && !plan_->aggregate && !plan_->row_limit &&
-        plan_->distinct == BoundPlan::Distinct::None;
+  // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
+  // first ones.
+  uint64_t FirstRows() const {
+    const bool plain = input_->scan && !plan_->aggregate && !plan_->row_limit && !plan_->ExtendsRows() && !plan_->single_row &&
+        plan_->order.empty() && plan_->distinct == BoundPlan::Distinct::None;
     return plain && output_->ordered_output ? output_->wanted_rows : UINT64_MAX;
   }
+  // The consumer needs no source rows from here on. Without a filter, the rows that a limit takes are the first
+  // ones of the file.
+  uint64_t RowsEnd() const { return filtered_ ? UINT64_MAX : FirstRows(); }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
   bool HasRoom() const {
@@ -5943,6 +5948,28 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   return projection;
 }
 
+// Conditions on conversions that could fail for other values than those of the file. Whether any has become one on the column itself.
+static bool ConvertWithinBounds(const ScanPlan& scan, BoundPlan& plan) {
+  std::vector<bool> wanted(scan.schema().fields.size());
+  bool any = false;
+  for (const auto& condition : plan.predicates)
+    if (!IsNonThrowingScanExpr(*condition)) VisitColumnRefs(*condition, [&](size_t c) { any = wanted[c] = true; });
+  const auto known = any ? scan.EstimateScan({}, wanted) : std::nullopt;
+  if (!known) return false;
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    const auto& column = known->columns.at(c);
+    return column.has_total_bounds ? std::optional(std::pair(column.total_min_int, column.total_max_int)) : std::nullopt;
+  };
+  any = false;
+  for (auto& condition : plan.predicates) {
+    if (IsNonThrowingScanExpr(*condition)) continue;
+    auto on_column = OnColumn(condition, bounds);
+    any = any || on_column != condition;
+    condition = std::move(on_column);
+  }
+  return any;
+}
+
 // A condition that holds for every row needs no look at the rows, and the simple ones come first.
 static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std::shared_ptr<const BoundPlan> plan) {
   if (plan->predicates.empty()) return plan;
@@ -5954,10 +5981,11 @@ static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std
     return ordered;
   }
   auto rest = std::make_shared<BoundPlan>(*plan);
+  const bool fitting = ConvertWithinBounds(*input.scan, *rest);
   SplitScanConjunctions(*rest);
   const auto count = rest->predicates.size();
   input.scan->DropSettled(rest->predicates);
-  if (rest->predicates.size() < count) return rest;
+  if (fitting || rest->predicates.size() < count) return rest;
   return plan;
 }
 
