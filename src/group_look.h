@@ -62,6 +62,7 @@ struct LookAt {
   std::shared_ptr<const GroupLook> look;
   TwoStepCosts costs;
   bool many;  // BoundPlan::many_groups
+  uint64_t uses = 1;  // Several parts of a query can read the same grouping, and need other aggregates of it. All take the same way.
 };
 // The query looks before it prepares its pipeline with the answers. A look can fail where the query does not: it reads rows that the
 // query may never get to, and some that are hidden. Then it has no answer, and nobody hears of the error. If the query meets it as

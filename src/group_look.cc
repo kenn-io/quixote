@@ -232,33 +232,39 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
 }
 
 namespace {
-// How many bytes the texts of the keys take in all rows that the statistics leave: those of the columns that the keys read. Nothing
-// if only the rows can tell.
-std::optional<double> KeyTextBytes(const GroupLook& look) {
+// How many bytes the texts take, in all rows that the statistics leave, that the keys read. That is `certain` if each key is a column of
+// which the metadata say it. An expression can make longer texts, also of numbers.
+struct KeyTexts { double bytes = 0; bool certain = true; };
+KeyTexts KeyTextBytes(const GroupLook& look) {
   const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
+  KeyTexts out;
   std::vector<Expr> texts;
-  for (const auto& key : look.keys) if (BindSelect(plan, {key}).values.front()->type.has_byte_offsets()) texts.push_back(key);
-  if (texts.empty()) return 0;
+  for (const auto& key : look.keys) {
+    const auto alone = BindSelect(plan, {key});
+    if (!alone.values.front()->type.has_byte_offsets()) continue;
+    texts.push_back(key);
+    out.certain &= !alone.upstream && alone.values.front()->op == Op::Column;
+  }
+  if (texts.empty()) return out;
   const auto* bottom = &plan;
   while (bottom->upstream) bottom = bottom->upstream.get();
   const auto wanted = ColumnsFor(input, BindSelect(plan, texts), false);
-  double bytes = 0;
   for (size_t c = 0; c < wanted.size(); ++c) {
     const auto type = input.schema.fields[c].type;
     if (!wanted[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
     if (input.scan) {
       const auto all = input.scan->TextBytes(c, bottom->predicates);
-      if (!all) return {};
-      bytes += *all;
+      out.certain &= all.has_value();
+      out.bytes += all.value_or(0);
       continue;
     }
     for (const auto& batch : input.table->batches()) {
       const auto& column = Columns(batch)[c];
-      if (column.children) return {};  // A dictionary, or a struct with texts.
-      if (batch.num_rows()) bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
+      if (column.children) out.certain = false;  // A dictionary, or a struct with texts.
+      else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
     }
   }
-  return bytes;
+  return out;
 }
 
 // The looks, one after the other, and then the pipeline of the query. A few contexts look, because each piece can be read by one.
@@ -400,7 +406,8 @@ class Looks {
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
       const auto rows = static_cast<double>(at.look->all_rows), seen = rows * guess.key_bytes;
       const auto texts = KeyTextBytes(*at.look);
-      const auto bytes = kTables + rows * static_cast<double>(*at.costs.row_bytes) + 1.25 * (texts ? std::max(seen, *texts) : 2 * seen);
+      const auto uses = static_cast<double>(at.uses);
+      const auto bytes = uses * (kTables + 1.25 * std::max(texts.certain ? seen : 2 * seen, texts.bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) return false;
       room_ -= static_cast<uint64_t>(bytes);
     }

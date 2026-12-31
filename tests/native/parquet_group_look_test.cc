@@ -242,9 +242,20 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
     tables.Register(session, folder);
     return Groupings(*session.Sql("SELECT sum(xs) AS xs, sum(n) AS n FROM (" + With(part, "three") + " UNION ALL " + With(part, "third") + ")").Collect({.profile = true}).profile());
   };
-  // Each needs 564 bytes for a row at most, so 13.5 MB, and 134 MB for the tables. The sums over both are a grouping as well.
-  const auto all = groupings(600 << 20), some = groupings(400 << 20);
+  // Each needs 1,064 bytes for a row at most, so 26 MB, and 134 MB for the tables: an expression can make longer texts than those that
+  // it has seen, so these count twice. The sums over both are a grouping as well.
+  const auto all = groupings(640 << 20), some = groupings(590 << 20);
   if (all != 5 || some != 4) throw std::runtime_error(std::to_string(all) + " and " + std::to_string(some) + " groupings");
+  // Two parts of a query read the same grouping, and only the second one needs the text. Without a directory nobody knows what that
+  // would take in two steps, whichever part comes first. If none needs it, both have to fit.
+  const auto twice = [&](const std::string& first, const std::string& second, uint64_t limit) {
+    Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
+    tables.Register(session, folder);
+    return Groupings(*session.Sql("WITH g AS (SELECT three AS k, count(DISTINCT x) AS xs, count(*) AS n, min(word) AS w FROM rows GROUP BY three) "
+                                  "SELECT k, " + first + " AS v FROM g UNION ALL SELECT k, " + second + " AS v FROM g").Collect({.profile = true}).profile());
+  };
+  const auto steps = std::array{twice("(n + xs)::VARCHAR", "w || xs", 900 << 20), twice("w || xs", "(n + xs)::VARCHAR", 900 << 20), twice("n + xs", "n * xs", 900 << 20), twice("n + xs", "n * xs", 400 << 20)};
+  if (steps != std::array<int64_t, 4>{2, 2, 4, 2}) throw std::runtime_error("read twice: " + std::to_string(steps[0]) + " " + std::to_string(steps[1]) + " " + std::to_string(steps[2]) + " " + std::to_string(steps[3]) + " groupings");
 }
 
 // A filter can keep other rows than those that the look sees, and keys can be longer there. The limit must not rely on what it saw.
@@ -353,6 +364,11 @@ void NoQueryFailsBecauseOfALook(const Folder& folder, const Tables& tables) {
   const auto rows = [&](const std::string& sql) { return session.Sql(sql).Collect().num_rows(); };
   Fails(ErrorCode::Invalid, [&] { rows(With(numbers, "texts")); });
   CHECK(rows(With(numbers, "deleted")) == kRows - kRows / 100);
+  // The steps of all branches are known only after the looks. The profile has a place for each, also if the query ends at once.
+  std::string branches = "SELECT 'one' AS k, 2 AS xs, 3 AS n";
+  for (int i = 0; i < 40; ++i) branches += " UNION ALL " + With(grouping, "each || " + std::to_string(i));
+  const auto profiled = session.Sql("SELECT * FROM (" + branches + ") LIMIT 1").Collect({.profile = true});
+  CHECK(profiled.num_rows() == 1 && Groupings(*profiled.profile()) >= 40);
   // The first branch is enough, and the look at the second one fails: in each of its places, in a key and in the filter.
   const auto first = [&](const std::string& second) { return rows("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + second + ") LIMIT 1"); };
   CHECK(first(With(numbers, "texts")) == 1);
