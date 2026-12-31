@@ -1,0 +1,4 @@
+sym   moves
+text  float?
+AAPL  -0.051
+MSFT  1.0

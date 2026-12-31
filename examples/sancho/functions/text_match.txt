@@ -1,0 +1,5 @@
+sym   starts  ends   has_o
+text  bool    bool   bool
+AAPL  false   false  false
+KO    true    false  true
+MSFT  false   true   true

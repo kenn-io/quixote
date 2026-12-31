@@ -1,0 +1,5 @@
+sym   label
+text  text
+AAPL  AAPL: Apple
+KO    KO: Coca-Cola
+MSFT  MSFT: Microsoft

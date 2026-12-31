@@ -1,0 +1,4 @@
+sym   avg_price
+text  float
+AAPL  180.63
+MSFT  420.5

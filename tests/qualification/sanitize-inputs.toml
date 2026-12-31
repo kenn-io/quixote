@@ -7,7 +7,7 @@ objects = ["ninja", "-C", "$native_build", "-t", "inputs"]
 reserve_bytes = 1073741824
 build_timeout = 1200
 timeout = 300
-include_regex = "^(interchange|c_stream|brotli_codec|parquet_decode|parquet_delta_native|parquet_delta_portable|parquet_split_streams_native|parquet_split_streams_portable|parquet_strings|parquet_late_dictionary|parquet_coded_text|parquet_rejected_pages|parquet_footer|parquet_hidden_rows|parquet_table_columns|parquet_missing_columns|parquet_wider_types|parquet_files|parquet_host_file|utf8_check|table_source|cancellation|cancellation_parallel|sql/.*|sql_stress/.*|sql_memory/.*|sql_stress_memory/.*|sancho/.*|sancho_stress/.*|sancho_memory/.*|sancho_stress_memory/.*)$$"
+include_regex = "^(interchange|c_stream|brotli_codec|gzip_random|parquet_decode|parquet_delta_native|parquet_delta_portable|parquet_split_streams_native|parquet_split_streams_portable|parquet_strings|parquet_late_dictionary|parquet_coded_text|parquet_rejected_pages|parquet_footer|parquet_hidden_rows|parquet_table_columns|parquet_missing_columns|parquet_wider_types|parquet_files|parquet_host_file|utf8_check|table_source|cancellation|cancellation_parallel|sql/.*|sql_stress/.*|sql_memory/.*|sql_stress_memory/.*|sancho/.*|sancho_stress/.*|sancho_memory/.*|sancho_stress_memory/.*)$$"
 
 # The time limit is for all tests of a target. Those of a program that runs in parts go side by side, if each needs less
 # than all processors.
@@ -18,6 +18,7 @@ CTEST_PARALLEL_LEVEL = "4"
 interchange_test = ["interchange"]
 c_stream_consumer = ["c_stream"]
 brotli_codec_test = ["brotli_codec"]
+gzip_random_test = ["gzip_random"]
 parquet_decode_test = ["parquet_decode"]
 parquet_delta_native_test = ["parquet_delta_native"]
 parquet_delta_portable_test = ["parquet_delta_portable"]

@@ -1,0 +1,6 @@
+place  ts                   celsius  nat      base10
+text   instant              float    float?   float?
+roof   2026-03-07 15:00:00  4.0      1.39     0.6
+roof   2026-03-08 04:30:00  -1.5     missing  missing
+roof   2026-03-08 15:00:00  6.5      1.87     0.81
+roof   2026-03-09 15:00:00  8.0      2.08     0.9

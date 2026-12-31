@@ -516,7 +516,7 @@ SQL does; `count()` would count it.
 
 ## FILTER
 
-`where` inside an aggregate function chooses which rows enter that aggregate.
+`where` inside an aggregate function chooses which rows enter that aggregate (see [Where in four places](reference.md#where-in-four-places) for how this differs from table and lookup `where`).
 `one group of orders` makes a single-row summary of the whole table. If no row
 is left, `sum` is `0` in Sancho and `NULL` in SQL.
 
@@ -630,10 +630,48 @@ status)`:
 --8<-- "examples/sancho/from_sql/13_share_group.txt"
 ```
 
+To compute each group's share of the total across all groups, aggregate the groups in one table and divide by `sum(total within all)` in a second table:
+
+<div class="qx-grid qx-rosetta" markdown>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**SQL**
+
+</div>
+
+```sql
+--8<-- "examples/sancho/from_sql/20_share_of_groups.sql"
+```
+
+</div>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**Sancho**
+
+</div>
+
+```sancho
+--8<-- "examples/sancho/from_sql/20_share_of_groups.sancho"
+```
+
+</div>
+
+</div>
+
+```text
+--8<-- "examples/sancho/from_sql/20_share_of_groups.txt"
+```
+
 ## Top n for each group
 
 `sort by ...` followed by `first n rows for each ...` replaces `QUALIFY
-row_number() OVER (PARTITION BY ... ORDER BY ...) <= n`.
+row_number() OVER (PARTITION BY ... ORDER BY ...) <= n`. In a table with a `time`, `first n rows` needs `hindsight table` (unless `for each` includes the `time` column).
 
 <div class="qx-grid qx-rosetta" markdown>
 

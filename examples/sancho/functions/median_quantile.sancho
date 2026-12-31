@@ -1,0 +1,9 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym
+  middle = median(price)
+  p90    = quantile(size, 0.9)
