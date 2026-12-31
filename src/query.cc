@@ -1037,7 +1037,16 @@ void PlanText::Write(const Part& part) {
 }
 }  // namespace
 
-std::string Query::Explain() const { return PlanText().Write(*data_); }
+std::string Query::Explain() const {
+  auto text = PlanText().Write(*data_);
+  const auto limit = detail::RuntimeAccess::MemoryLimit(data_->binding, {});
+  const auto size = [](double bytes) { return std::to_string(static_cast<uint64_t>(std::ceil(bytes / (1 << 20)))) + " MiB"; };
+  for (const auto& part : detail::PartsNotHeld(*data_, limit))
+    text += "\ncomputed " + std::to_string(part.times) + " times: a part with about " + std::to_string(static_cast<uint64_t>(part.rows)) +
+            " rows. To hold them would take about " + size(part.bytes) + ", and without a spill directory such parts get " +
+            size(static_cast<double>(detail::RoomForParts(limit))) + " together, a quarter of the memory limit";
+  return text;
+}
 
 Table Query::Collect(ExecutionOptions options) const {
   return detail::QueryAccess::StartCollect(*this, options).Finish();

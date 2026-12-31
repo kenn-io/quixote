@@ -12,6 +12,8 @@
 #include "quixote/query.h"
 
 namespace quixote::detail {
+struct BoundPlan;
+struct Input;
 class ScanPlan;
 struct BoundExpr;
 }  // namespace quixote::detail
@@ -43,6 +45,17 @@ struct JoinCardEstimate {
 // rows of each table in memory, which has no metadata but its number of rows.
 QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
 double EstimateCardinality(const Query& query);
+// The same for parts of a query. What several of them read is estimated once.
+class PartEstimates {
+ public:
+  PartEstimates();
+  ~PartEstimates();
+  double RowsOf(const detail::Input& input, const detail::BoundPlan& plan);
+
+ private:
+  struct Known;
+  std::unique_ptr<Known> known_;
+};
 // The share of those rows of a scan that pass its `own` conditions which pass these too. It is a guess, apart from the parts of the scan
 // that the metadata rule out.
 double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const detail::BoundExpr>> own,
