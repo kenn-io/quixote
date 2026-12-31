@@ -69,6 +69,13 @@ id int32  over_a_month boolean  less boolean  over_a_year boolean  equal boolean
 5         false                 true          false                true           false           false
 6         false                 true          false                true           false           false
 
+# So it does on either side, and wherever a value is only looked for or compared.
+query
+SELECT INTERVAL 1 MONTH IN (INTERVAL 30 DAY) AS a, INTERVAL 1 MONTH IN (INTERVAL 30 DAY, INTERVAL 1 YEAR) AS b, CASE INTERVAL 1 MONTH WHEN INTERVAL 30 DAY THEN 1 ELSE 2 END AS c, INTERVAL 1 YEAR BETWEEN INTERVAL 1 DAY AND INTERVAL 360 DAY AS d, INTERVAL 1 MONTH = ANY([INTERVAL 30 DAY]) AS e, list_contains([INTERVAL 30 DAY], INTERVAL 1 MONTH) AS f, nullif(INTERVAL 30 DAY, INTERVAL 1 MONTH) AS g, INTERVAL 1 MONTH IS DISTINCT FROM INTERVAL 30 DAY AS h
+----
+a boolean  b boolean  c int64  d boolean  e boolean  f boolean  g duration(us)  h boolean
+true       true       1        true       true       true       NULL            false
+
 query
 SELECT id FROM t WHERE b - a > INTERVAL 10 MINUTE ORDER BY b - a DESC
 ----

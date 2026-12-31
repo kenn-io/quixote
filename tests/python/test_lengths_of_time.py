@@ -61,6 +61,15 @@ def test_arrow_and_parquet_keep_every_value(session, tmp_path, unit):
         assert answer(session.sql(f"SELECT x FROM '{path}' WHERE x < INTERVAL 0 DAY")).column("x").equals(table.column("x").take([2, 4]))
 
 
+@pytest.mark.parametrize("unit", UNITS)
+def test_a_file_with_nothing_else_keeps_the_type(session, tmp_path, unit):
+    table = pa.table({"i": [1, 2, 3], "x": pa.array([1, None, -5], pa.duration(unit))})
+    session.register("flat", table)
+    path = tmp_path / "copy.parquet"
+    session.execute(f"COPY flat TO '{path}' (FORMAT PARQUET)")
+    assert pq.read_table(path).equals(table) and answer(session.sql(f"SELECT * FROM '{path}'")).equals(table)
+
+
 def test_type():
     kind = qe.Type.duration("ms")
     assert (str(kind), kind.unit, kind.id) == ("duration(ms)", "ms", qe.TypeId.DURATION)
@@ -117,6 +126,19 @@ def test_window_join_adds_lengths_up(session):
     around = answer(asked.window_join(stops, col("wait").sum().alias("s"), col("wait").avg().alias("m"), col("wait").max().alias("most"), on="t", start=timedelta(minutes=-5), end=timedelta(minutes=5)))
     assert around.schema.types[1:] == [pa.duration("s")] * 3
     assert around.column("s").to_pylist() == [timedelta(seconds=12), timedelta(seconds=11)] and around.column("m").to_pylist() == [timedelta(seconds=6), timedelta(seconds=11)]
+
+
+def test_sums_of_what_no_column_has(session):
+    """Differences of constants, and lengths out of a struct, a list or a function."""
+    days = qe.lit(datetime(2024, 1, 3)) - qe.lit(datetime(2024, 1, 1))
+    texts = qe.col("late").strptime("%Y-%m-%d") - qe.col("early").strptime("%Y-%m-%d")
+    lengths = pa.array([{"x": 5}, {"x": 7}, None], pa.struct([("x", pa.duration("s"))]))
+    query = session.from_arrow(pa.table({"s": lengths, "l": pa.array([[1, 2], [3], None], pa.list_(pa.duration("s"))), "late": ["2024-01-02"] * 3, "early": ["2024-01-01"] * 3}))
+    table = answer(query.select(days.sum().alias("a"), texts.sum().alias("b"), qe.col("s").struct_field("x").avg().alias("c"), qe.if_else(qe.col("s").is_null(), qe.lit_null(qe.Type.duration("us")), days).sum().alias("d")))
+    assert table.to_pylist() == [{"a": timedelta(days=6), "b": timedelta(days=3), "c": timedelta(seconds=6), "d": timedelta(days=4)}]
+    session.register("nested", query)
+    summed = answer(session.sql("SELECT sum(s.x) AS a, avg(l[1]) AS b, sum(TIMESTAMP '2024-01-03' - TIMESTAMP '2024-01-01') AS c, sum(DISTINCT l[1]) AS d FROM nested"))
+    assert summed.to_pylist() == [{"a": timedelta(seconds=12), "b": timedelta(seconds=2), "c": timedelta(days=6), "d": timedelta(seconds=4)}]
 
 
 def test_casts(trips):

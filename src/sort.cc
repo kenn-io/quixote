@@ -428,7 +428,7 @@ void KeyWords::Open(Row& row, const Batch& batch, uint64_t number) const {
         case TypeId::Int8: return Load::I8;
         case TypeId::Int16: return Load::I16;
         case TypeId::Int32: case TypeId::Date32: case TypeId::kTime32: return Load::I32;
-        case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: return Load::I64;
+        case TypeId::Int64: case TypeId::kDate64: case TypeId::Timestamp: case TypeId::kTime64: case TypeId::kDuration: return Load::I64;
         case TypeId::UInt8: return Load::U8;
         case TypeId::UInt16: return Load::U16;
         case TypeId::UInt32: return Load::U32;

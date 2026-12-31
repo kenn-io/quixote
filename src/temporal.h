@@ -19,6 +19,9 @@ constexpr int64_t TicksPerSecond(TimeUnit unit) {
   }
   return 1000000;
 }
+// Lengths of time with different units are compared as seconds with nine digits behind the point. Those hold every length of every
+// unit, while a finer unit does not hold the longest ones of a coarser one.
+inline const Type kSecondsToCompare = Type::Decimal128(28, 9);
 constexpr TimeUnit FinerUnit(TimeUnit a, TimeUnit b) { return TicksPerSecond(a) >= TicksPerSecond(b) ? a : b; }
 // Ticks of a date, timestamp or time of day per day.
 inline int64_t TicksPerDay(const Type& type) {

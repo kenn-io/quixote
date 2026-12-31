@@ -403,6 +403,12 @@ a Float64. `int_divide()` gives the whole quotient of two of them, and `%` the r
 number of whole days, and `hour()`, `minute()` and `second()` are the parts beside them, all
 with the sign of the length.
 
+Two lengths with different units compare by how long they are, wherever values are compared:
+in conditions, `IN`, `CASE`, joins and searches in lists and maps. That is exact, and works for
+lengths that do not fit into the unit of the other one. A result that can be either of two, as
+of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does not fit.
+In the C++ and Python API, the keys of a join need the same unit.
+
 `sum()` adds the ticks up exactly and fails if the total does not fit into 64 bits: that is
 292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick up
 to 104 days in nanoseconds or 285 years in microseconds, and the first 16 digits of longer ones.

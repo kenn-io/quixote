@@ -218,10 +218,16 @@ bool IsIntervalOrMultiple(const ExprAst& ast) {
   return ast.kind == ExprKind::Interval || (ast.kind == ExprKind::Binary && ast.text == "*" && FindInterval(ast));
 }
 
-// A constant INTERVAL as a value.
+// A constant INTERVAL as a value. One with months is only for a value that is `compared` with other lengths.
 BoundVal IntervalAsValue(const ExprAst& ast, bool compared = false) {
   const auto type = Type::Duration(TimeUnit::Micro);
   return {LitTicks(MicrosOfInterval(ast, compared), type), type, false, nullptr};
+}
+
+// A value that is looked for or compared, and nothing else, so that a month of an INTERVAL is one of 30 days.
+BoundVal BindCompared(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                      std::vector<WindowBinding>* windows, std::optional<Type> hint = {}) {
+  return IsInterval(ast) ? IntervalAsValue(ast, true) : BindExpr(st, ast, cols, group_env, windows, std::move(hint));
 }
 
 bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
@@ -1406,11 +1412,11 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
 // constant. So this finds the ticks of its own unit that the constant lies between instead.
 class TickComparison {
  public:
-  // Nothing if `value` is no timestamp and no time, if `constants` are not all of its kind, dates for a
+  // Nothing if `value` is no timestamp, no time and no length of time, if `constants` are not all of its kind, dates for a
   // timestamp, quoted ones or NULL, or if none of them has another unit.
   static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
-    const bool time = value.type.is_time();
-    if ((!time && value.type.id() != TypeId::Timestamp) || value.is_untyped_null) return {};
+    const bool time = value.type.is_time(), length = value.type.is_duration();
+    if (!value.type.has_unit() || value.is_untyped_null) return {};
     // A quoted constant has the common type of the others.
     auto common = value.type;
     bool converted = false;
@@ -1420,7 +1426,7 @@ class TickComparison {
       const auto op = detail::ExprAccess::Get(c.expr).op;
       if (op != detail::Op::Literal && op != detail::Op::TypedNull) return {};
       if (c.is_untyped_null || IsQuotedStringLiteral(c)) continue;
-      if (time ? !c.type.is_time() : !c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
+      if (time ? !c.type.is_time() : length ? !c.type.is_duration() : !c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
       converted |= op == detail::Op::Literal && c.type != value.type;
       common = CommonSqlType(common, c.type, pos);
     }
@@ -2107,7 +2113,28 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
   }
 }
 
+// Two lengths of time with different units, or more of them, become seconds that hold every length, only to be compared. NULL and
+// quoted ones are left as they are if they stand beside others, or else become such seconds too.
+void CompareAsSeconds(PlannerState& st, std::span<BoundVal* const> values, Position pos) {
+  std::optional<Type> common;
+  bool differ = false;
+  for (const auto* value : values) {
+    if (value->is_untyped_null || IsQuotedStringLiteral(*value)) continue;
+    if (!value->type.is_duration()) return;
+    differ |= common && *common != value->type;
+    common = common ? CommonSqlType(*common, value->type, pos) : value->type;
+  }
+  if (!differ) return;
+  for (auto* value : values) {
+    if (value->is_untyped_null) continue;
+    if (IsQuotedStringLiteral(*value)) *value = CoerceTo(st, std::move(*value), *common, pos);
+    *value = {value->expr.Cast(detail::kSecondsToCompare), detail::kSecondsToCompare, false, nullptr, {}, value->has_param};
+  }
+}
+
+// For two sides of a comparison.
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  CompareAsSeconds(st, std::array{&a, &b}, pos);
   if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, pos);
   return UnifyValues(st, std::move(a), std::move(b), pos);
 }
@@ -2116,8 +2143,6 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // precision and scale, because the engine compares mixed-scale decimals exactly and a
 // shared type may need more than 38 digits.
 std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
-  // The engine compares lengths in the unit of the column if the constant allows that.
-  if (!a.is_untyped_null && !b.is_untyped_null && a.type.is_duration() && b.type.is_duration()) return {std::move(a), std::move(b)};
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
@@ -2138,6 +2163,7 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   const auto unknown = [&] { return list ? in.ListContains(std::nullopt) : in.MapGet(std::nullopt); };
   if (value.is_untyped_null) return find(CoerceTo(st, std::move(value), type, pos).expr);
   const auto time = [](const Type& t) { return t.is_date() || t.id() == TypeId::Timestamp; };
+  const bool lengths = value.type.is_duration() && type.is_duration();
   const bool numbers = IsNumeric(value.type) && IsNumeric(type), integers = value.type.integer_bits() && type.integer_bits();
   if (integers && value.type != type) {
     NarrowComparisonLiterals({LitNull(type), type}, {&value, 1});
@@ -2145,7 +2171,7 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   }
   // As in DuckDB, 0.1 is a FLOAT among those.
   const bool as_float = type == Type::Float32 && !value.type.is_floating();
-  if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
+  if (as_float || (!numbers && !lengths && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
     return find(CoerceTo(st, std::move(value), type, pos).expr);
   const auto own = numbers && type.id() == TypeId::Decimal128 ? IntegerOperandAsDecimal(value).value_or(value.type) : value.type;
   // Not for points in time: finer units reach less far, so that not every date is a timestamp in nanoseconds.
@@ -2225,6 +2251,8 @@ std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list,
   if (value.is_untyped_null) value = CoerceTo(st, std::move(value), type, pos);
   NarrowComparisonLiterals(element, {&value, 1});
   std::tie(value, element) = UnifyForCompare(st, std::move(value), std::move(element), pos);
+  if (type.is_duration() && element.type != type)
+    list = {list.expr.Cast(Type::List(element.type)), Type::List(element.type), false, nullptr, {}, list.has_param};
   if (element.type != type) list = CoerceTo(st, std::move(list), Type::List(element.type), pos);
   return {std::move(list), std::move(value)};
 }
@@ -2671,6 +2699,9 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
 // Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
 std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::vector<BoundVal>& items, Position pos) {
+  std::vector<BoundVal*> values{&probe};
+  for (auto& item : items) values.push_back(&item);
+  CompareAsSeconds(st, values, pos);
   std::vector<std::pair<const BoundVal*, Position>> all{{&probe, pos}};
   for (const auto& it : items) all.emplace_back(&it, pos);
   if (std::ranges::any_of(all, [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); })) {
@@ -3149,7 +3180,7 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
 static Expr IsOneOf(PlannerState& st, BoundVal probe, std::vector<BoundVal> items, Position pos) {
   NarrowComparisonLiterals(probe, items);
   const auto type = UnifyComparisonList(st, probe, items, pos);
-  if (type && (type->id() == TypeId::Timestamp || type->is_time()))
+  if (type && type->has_unit())
     if (auto ticks = InTicks(probe.expr, *type, items)) return std::move(*ticks);
   // Prefer fast Expr::IsIn when all items are literals of a supported type.
   if (type && IsIsInSupportedType(*type)) {
@@ -3505,8 +3536,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::vector<Expr> eq_terms;
         eq_terms.reserve(arity);
         for (size_t j = 0; j < arity; ++j) {
-          auto lj = BindExpr(st, ast.args[0].args[j], cols, group_env, windows);
-          auto rj = BindExpr(st, ast.args[1].args[j], cols, group_env, windows);
+          auto lj = BindCompared(st, ast.args[0].args[j], cols, group_env, windows);
+          auto rj = BindCompared(st, ast.args[1].args[j], cols, group_env, windows);
           auto [lu, ru] = UnifyForCompare(st, std::move(lj), std::move(rj), ast.pos);
           eq_terms.push_back(lu.expr.Equal(ru.expr));
         }
@@ -3636,7 +3667,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       const bool compares = op == "=" || op == "!=" || op.starts_with("<") || op.starts_with(">") || op.starts_with("is_");
       const auto side = [&](const ExprAst& arg) {
-        return compares && IsInterval(arg) ? IntervalAsValue(arg, true) : BindExpr(st, arg, cols, group_env, windows);
+        return compares ? BindCompared(st, arg, cols, group_env, windows) : BindExpr(st, arg, cols, group_env, windows);
       };
       auto l = side(ast.args[0]);
       auto r = side(ast.args[1]);
@@ -3791,7 +3822,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     }();
 
     case ExprKind::Between: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-      const auto side = [&](const ExprAst& arg) { return IsInterval(arg) ? IntervalAsValue(arg, true) : BindExpr(st, arg, cols, group_env, windows); };
+      const auto side = [&](const ExprAst& arg) { return BindCompared(st, arg, cols, group_env, windows); };
       std::array<BoundVal, 3> ops{side(ast.args[0]), side(ast.args[1]), side(ast.args[2])};
       if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
         Expr res = steps->Between();
@@ -3813,6 +3844,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = detail::ExprAccess::Between(std::move(ops[0].expr), std::move(ops[1].expr), std::move(ops[2].expr), ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
+      CompareAsSeconds(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -3912,11 +3944,11 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         probes.reserve(arity);
         std::vector<std::vector<BoundVal>> col_items(arity);
         for (size_t j = 0; j < arity; ++j) {
-          probes.push_back(BindExpr(st, ast.args[0].args[j], cols, group_env, windows));
+          probes.push_back(BindCompared(st, ast.args[0].args[j], cols, group_env, windows));
           const auto hint = TypeForOthers(probes[j]);
           col_items[j].reserve(n_items);
           for (size_t i = 1; i < ast.args.size(); ++i) {
-            col_items[j].push_back(BindExpr(st, ast.args[i].args[j], cols, group_env, windows, hint));
+            col_items[j].push_back(BindCompared(st, ast.args[i].args[j], cols, group_env, windows, hint));
           }
           (void)UnifyComparisonList(st, probes[j], col_items[j], ast.pos);
         }
@@ -3934,7 +3966,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.flag) any_match = any_match.Not();
         return {std::move(any_match), Type::Boolean, false, nullptr};
       }
-      auto probe = BindExpr(st, ast.args[0], cols, group_env, windows);
+      auto probe = BindCompared(st, ast.args[0], cols, group_env, windows);
       bool all_null = true;
       for (size_t i = 1; i < ast.args.size(); ++i) all_null = all_null && ast.args[i].kind == ExprKind::Null;
       if (all_null) {
@@ -3946,7 +3978,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::vector<BoundVal> items;
       items.reserve(ast.args.size() - 1);
       for (size_t i = 1; i < ast.args.size(); ++i) {
-        items.push_back(IsInterval(ast.args[i]) ? IntervalAsValue(ast.args[i], true) : BindExpr(st, ast.args[i], cols, group_env, windows, hint));
+        items.push_back(BindCompared(st, ast.args[i], cols, group_env, windows, hint));
       }
       // A test of many ranges would cost more than the function and one look into a list.
       if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
@@ -3965,14 +3997,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       const bool simple = ast.flag;
       size_t idx = 0;
       if (simple) {
-        auto operand = BindExpr(st, ast.args[idx++], cols, group_env, windows);
+        auto operand = BindCompared(st, ast.args[idx++], cols, group_env, windows);
         const auto when_hint = TypeForOthers(operand);
         std::vector<BoundVal> when_vals, then_vals;
         std::vector<Position> then_pos;
         while (idx + 1 < ast.args.size()) {
           const auto& w_ast = ast.args[idx++];
           const auto& t_ast = ast.args[idx++];
-          when_vals.push_back(BindExpr(st, w_ast, cols, group_env, windows, when_hint));
+          when_vals.push_back(BindCompared(st, w_ast, cols, group_env, windows, when_hint));
           then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows));
           then_pos.push_back(t_ast.pos);
         }
@@ -4087,7 +4119,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         const bool whole = container.whole;
-        auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        auto key = BindCompared(st, ast.args[1], cols, group_env, windows, kt);
         st.whole_parts = whole;
         return MapItem(st, container, std::move(key), ast.args[1].pos);
       }
@@ -4243,7 +4275,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (fn == "nullif") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
         auto a = BindExpr(st, ast.args[0], cols, group_env, windows);
-        auto b = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto b = BindCompared(st, ast.args[1], cols, group_env, windows);
         st.whole_parts = a.whole;  // The other one is only compared.
         const bool all_untyped = a.is_untyped_null && b.is_untyped_null;
         const bool untyped = all_untyped && !expected_type;
@@ -4293,7 +4325,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             return keep(equal.op == detail::Op::Literal && equal.value ? NullIf(a.expr, constant.expr) : a.expr);
           }
         }
-        if (common == a.type) return keep(NullIf(a.expr, CoerceTo(st, std::move(b), a.type, ast.pos).expr));
+        if (common == a.type && !a.type.is_duration()) return keep(NullIf(a.expr, CoerceTo(st, std::move(b), a.type, ast.pos).expr));
         return keep(detail::ExprAccess::NullIfEqual(a.expr, std::move(b.expr)));
       }();
       if (fn == "if" || fn == "iff") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4836,7 +4868,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!l.is_untyped_null && !l.type.is_list())
           Fail(ast.args[0].pos, in_list ? "IN requires values in parentheses, a subquery or a list, got " + l.type.ToString() : fn + " requires a list", ErrorCode::Type);
         const bool open = l.is_untyped_null || HasNoType(PartOf(l.untyped_parts, ""));
-        auto value = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
+        auto value = BindCompared(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
         const auto pos = ast.args[1].pos;
         if (contains) return {FindInList(st, std::move(l), std::move(value), pos), Type::Boolean, false, nullptr};
         const auto [list, wanted] = UnifyWithElements(st, std::move(l), std::move(value), pos);
@@ -4867,7 +4899,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return JoinLists(st, std::move(parts), at, fn, true);
       }();
       if ((fn == "__compare_any" || fn == "__compare_all") && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows), value = BindCompared(st, ast.args[1], cols, group_env, windows);
         return {CompareWithElements(st, std::move(value), ast.extra, fn == "__compare_all", std::move(l), ast.args[0].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == kNullAsValue && !ast.extra.empty()) return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4903,7 +4935,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
-        auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        auto k = BindCompared(st, ast.args[1], cols, group_env, windows, kt);
         st.whole_parts = m.whole;
         return MapItem(st, m, std::move(k), ast.args[1].pos);
       }();

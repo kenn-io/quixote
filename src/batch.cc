@@ -656,14 +656,14 @@ Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column,
 }
 }  // namespace
 
-std::optional<Type> TypeForBoth(const Type& a, const Type& b) {
+std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths) {
   CheckStack();
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return Type::LargeUtf8();
   if (a.is_binary() && b.is_binary()) return Type::LargeBinary();
-  if ((a.is_duration() && b == Type::Int64) || (a == Type::Int64 && b.is_duration())) return Type::Int64;
-  const auto both = [](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
-    auto type = TypeForBoth(x.type, y.type);
+  if ((a.is_duration() && b == Type::Int64) || (a == Type::Int64 && b.is_duration())) return keep_lengths == a.is_duration() ? a : b;
+  const auto both = [&](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
+    auto type = TypeForBoth(x.type, y.type, keep_lengths);
     if (!type) return {};
     return Field{x.name == y.name ? x.name : name, std::move(*type), x.nullable || y.nullable};
   };

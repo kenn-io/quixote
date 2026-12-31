@@ -952,15 +952,19 @@ struct BoundMetadata {
     parts.reserve(inputs.size());
     data.schema = table ? table->schema() : decoded.front().schema;
     if (!table) data.unread = decoded.front().unread;
+    // The same types, but lengths of time where any file has them. Those with two units have no type, whatever stands between them.
+    std::vector<Type> noted;
+    for (const auto& field : data.schema.fields) noted.push_back(field.type);
     for (size_t f = 0; f < files.size(); ++f)
       for (size_t c = 0; c < data.schema.fields.size(); ++c) {
         auto& field = data.schema.fields[c];
         const auto& other = decoded[f].schema.fields[c];
         field.nullable |= other.nullable;
-        if (field.type == other.type) continue;
-        auto type = TypeForBoth(field.type, other.type);
-        if (!type) RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
+        if (field.type == other.type && noted[c] == other.type) continue;
+        auto type = TypeForBoth(field.type, other.type), length = TypeForBoth(noted[c], other.type, true);
+        if (!type || !length) RefuseFile(ErrorCode::Invalid, "incompatible Parquet type for column " + field.name, files[f].first);
         field.type = std::move(*type);
+        noted[c] = std::move(*length);
       }
     uint64_t ordinal = 0;
     for (size_t f = 0; f < files.size(); ++f) {

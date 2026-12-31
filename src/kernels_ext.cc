@@ -97,6 +97,10 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = ticks;
     return true;
   }
+  if (from.is_duration() && to == kSecondsToCompare) {
+    result = input * (TicksPerSecond(TimeUnit::Nano) / TicksPerSecond(from.unit()));
+    return true;
+  }
   if (from == Type::Date32 && to.id() == TypeId::Timestamp) {
     int64_t ticks;
     if (__builtin_mul_overflow(static_cast<int64_t>(input), 86400LL * TicksPerSecond(to.unit()), &ticks)) return false;

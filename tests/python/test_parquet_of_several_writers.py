@@ -110,6 +110,17 @@ def test_lengths_of_time_are_numbers_if_one_file_does_not_name_them(session, tmp
         assert result["y"].to_pylist() == [[5], None, [None, 6]] * 3 and result["z"].to_pylist() == [{"a": number} for number in numbers] * 3
     session.register("t", paths)
     assert pa.table(session.sql("SELECT count(*) AS n, min(x) AS low, sum(x) AS s FROM t WHERE x < 5").collect()).to_pylist() == [{"n": 3, "low": -7, "s": -21}]
+    # Those of two units are never read together, whatever stands between them.
+    other = tmp_path / "other.parquet"
+    pq.write_table(pa.table({"x": lengths.cast(pa.duration("ms"), safe=False), "y": table["y"], "z": table["z"]}), other)
+    for order in itertools.permutations([*paths, other]):
+        with pytest.raises(ValueError, match="incompatible Parquet type for column x"):
+            session.scan_parquet(list(order))
+    nested = tmp_path / "nested.parquet"
+    pq.write_table(pa.table({"x": lengths, "y": pa.array([[5], None, [None, 6]], pa.list_(pa.duration("ns"))), "z": table["z"]}), nested)
+    for order in itertools.permutations([paths[1], nested, paths[0]]):
+        with pytest.raises(ValueError, match="incompatible Parquet type for column y"):
+            session.scan_parquet(list(order))
     noted = pa.table(session.scan_parquet([paths[0], paths[2]]).collect())
     assert noted.schema.types == table.schema.types and noted["x"].to_pylist() == lengths.to_pylist() * 2
 

@@ -809,9 +809,9 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
     return;
   }
   if (a.is_duration() && b.is_duration()) {
-    // A constant is compared in the unit of the other side if it can say the same in that. To convert a column takes time and can fail.
+    // A constant is compared in the unit of the other side if it can say the same in that. To convert a column takes time.
     if (comparison && (HasTicksIn(left, b) || HasTicksIn(right, a))) return HasTicksIn(left, b) ? Widen(left, b) : Widen(right, a);
-    const auto type = Type::Duration(FinerUnit(a.unit(), b.unit()));
+    const auto type = comparison ? kSecondsToCompare : Type::Duration(FinerUnit(a.unit(), b.unit()));
     Widen(left, type);
     Widen(right, type);
     return;
@@ -825,6 +825,21 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
   else return;
   Widen(left, target);
   Widen(right, target);
+}
+
+// For a comparison of more than two values: if they are lengths of time with different units, all become what Promote makes of two.
+void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
+  const Type* first = nullptr;
+  bool differ = false;
+  for (const auto& some : values)
+    for (const auto& value : some) {
+      if (!value.field.type.is_duration()) return;
+      differ |= first && *first != value.field.type;
+      if (!first) first = &value.field.type;
+    }
+  if (!differ) return;
+  for (const auto& some : values)
+    for (auto& value : some) Widen(value, kSecondsToCompare);
 }
 
 bool CanOverflow(const BoundExpr& e);
@@ -1549,6 +1564,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       ChargePlanWork(SaturatingNodes(*between));
       return {std::move(between), inside};
     }
+    PromoteLengths({{&left, 1}, {&low, 1}, {&high, 1}});
     PromoteForCompare(left, low);
     PromoteForCompare(left, high);
     PromoteForCompare(low, high);
@@ -1579,6 +1595,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Binding> items;
     items.reserve(node.fields.size());
     for (const auto& f : node.fields) items.push_back(Bind(*f.second, input, false, extract));
+    PromoteLengths({{&left, 1}, items});
     for (auto& item : items) PromoteForCompare(left, item);
     for (auto& item : items) PromoteForCompare(left, item);
     bool nullable = left.field.nullable;
@@ -1648,6 +1665,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       thens.push_back(Bind(*node.fields[2 * k + 1].second, input, false, extract));
     }
     auto else_b = Bind(*node.otherwise, input, false, extract);
+    PromoteLengths({{&left, 1}, whens});
     for (auto& w : whens) PromoteForCompare(left, w);
     for (auto& w : whens) PromoteForCompare(left, w);
     for (const auto& w : whens) {
@@ -1883,8 +1901,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         const auto& list = *node.membership;
         const Type expected = type.integer_bits() ? Type::Int64 : type.is_text() ? Type::Utf8 :
             type.is_binary() ? Type::Binary() : type.is_date() ? Type::Date64() : type;
-        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp &&
-             !expected.is_time()) ||
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && !expected.has_unit()) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
         if (type == Type::Date32 && list.element_type) {
@@ -2106,6 +2123,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     // Int64 <-> Timestamp or Duration reinterprets ticks; between two of one kind the unit converts. A time of day is as long after midnight.
     const bool timestamp_cast = node.op == Op::Cast && ((time_storage(left.field.type) && time_storage(node.type)) ||
                                                         (length_storage(left.field.type) && length_storage(node.type)) ||
+                                                        (left.field.type.is_duration() && node.type == kSecondsToCompare) ||
                                                         (left.field.type.is_time() && (node.type.is_time() || node.type.is_duration())));
     const auto text_or_bool_cast = [](Type a, Type b) {
       return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b.is_text());
@@ -3139,25 +3157,32 @@ std::shared_ptr<const BoundExpr> LengthFromTicks(std::shared_ptr<const BoundExpr
 }
 
 namespace {
-// Finds each sum and average of lengths of time. Only those that read something with a unit are bound for their type.
+// Whether the value could be a time or a length of time, as far as a look at the expression can tell. To bind it is the only way to
+// be sure, and takes longer. Numbers of columns and what is calculated with them alone are neither.
+bool MayBeTime(const ExprNode& node, const BoundPlan& input) {
+  CheckStack();
+  ChargePlanWork();
+  const auto time = [](const Type& type) { return type.is_date() || type.has_unit(); };
+  switch (node.op) {
+    case Op::Column: {
+      if (node.value) return time(input.schema.fields[node.value - 1].type);
+      const auto field = std::ranges::find(input.schema.fields, node.name, &Field::name);
+      return field != input.schema.fields.end() && time(field->type);
+    }
+    case Op::Literal: case Op::TypedNull: case Op::Cast: return time(node.type);
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::Modulo: case Op::IntDivide: case Op::Negate: case Op::Abs:
+      return MayBeTime(*node.left, input) || (node.right && MayBeTime(*node.right, input));
+    case Op::IfElse: return MayBeTime(*node.right, input) || MayBeTime(*node.otherwise, input);
+    default: return true;
+  }
+}
+
+// Finds each sum and average of lengths of time.
 void FindSumsOfLengths(const ExprNode& node, const BoundPlan& input, std::vector<const ExprNode*>& found, std::vector<Field>& fields) {
   CheckStack();
   ChargePlanWork();
   if (AddsUp(node.op)) {
-    const auto reads_time = [&](const auto& self, const ExprNode& part) -> bool {
-      CheckStack();
-      ChargePlanWork();
-      if (part.op == Op::Column) {
-        if (part.value) return input.schema.fields[part.value - 1].type.has_unit();
-        const auto field = std::ranges::find(input.schema.fields, part.name, &Field::name);
-        return field != input.schema.fields.end() && field->type.has_unit();
-      }
-      if (part.type.is_duration()) return true;
-      for (const auto* child : {part.left.get(), part.right.get(), part.otherwise.get()})
-        if (child && self(self, *child)) return true;
-      return std::ranges::any_of(part.fields, [&](const auto& child) { return self(self, *child.second); });
-    };
-    if (!reads_time(reads_time, *node.left)) return;
+    if (!MayBeTime(*node.left, input)) return;
     if (auto value = Bind(*node.left, input, false).field; value.type.is_duration()) found.push_back(&node), fields.push_back(std::move(value));
     return;
   }
