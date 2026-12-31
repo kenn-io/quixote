@@ -13,6 +13,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime.h"
@@ -149,6 +150,7 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
                       " UNION ALL SELECT " + kColumns + " FROM p WHERE r % 2 = 1", 800 << 10, expected}};
   const Directory directory;
   for (const auto& step : steps) {
+    const detail::JoinsGoToDisk always;
     const auto runtime = MakeTestRuntime({3, 1, 64 << 20, directory.path});
     Session session(runtime, step.limit);
     session.RegisterTable("t", table);

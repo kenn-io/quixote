@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "batch.h"
+#include "join.h"
 #include "nested.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -162,6 +163,7 @@ void Check(const Case& test) {
       RuntimeOptions options{workers, 4, 1ull << 30};
       if (test.disk) options.spill_directory = directory.path;
       Result result;
+      const detail::JoinsGoToDisk always(test.disk);
       try { result = Run(test, type, options, test.limit); }
       catch (const EngineError& error) { check(false, error.what()); }
       const auto& stats = result.stats;

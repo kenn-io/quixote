@@ -4,16 +4,20 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <tuple>
 
 #include "batch.h"
+#include "interchange/dictionary_keys.h"
 #include "pipeline.h"
 #include "profile.h"
 #include "query.h"
 #include "runtime.h"
 #include "scan.h"
+#include "scan_predicate.h"
 #include "some_rows.h"
 
 namespace quixote::detail::interop {
@@ -36,6 +40,124 @@ struct Selected {
   std::vector<size_t> places;
   std::vector<ArrowSchema*> fields;
   ArrowSchema schema;  // Not an owner.
+};
+
+// A dictionary of a key column. Only the check of its offsets comes later.
+struct Dictionary {
+  std::shared_ptr<const NestedColumns> entries;
+  enum Offsets : uint8_t { kUnknown, kAscend, kBroken };
+  mutable std::atomic<Offsets> offsets{kUnknown};
+  // The threads that need it at the same time each look, instead of waiting for one of them.
+  bool Ascends() const {
+    auto known = offsets.load(std::memory_order_relaxed);
+    if (known == kUnknown) offsets.store(known = OffsetsAscend(*entries) ? kAscend : kBroken, std::memory_order_relaxed);
+    return known == kAscend;
+  }
+};
+
+// A text column that a grouping reads as the numbers of dictionary entries. The scan makes these before any thread reads, and
+// nothing in them changes until it ends.
+struct KeyColumn {
+  KeyColumn(const std::shared_ptr<const ForeignBatches>& batches, const Field& field, size_t column,
+            const std::shared_ptr<QueryBudget>& budget)
+      : field(field), texts(*batches, std::span(&column, 1)) {
+    if (!HasTextEntries(schema())) return;
+    using Place = std::tuple<const void*, const void*, int64_t, int64_t>;
+    // All batches stay where they are, so what is at the same place is the same.
+    std::map<Place, uint32_t> known;
+    std::vector<size_t> first;  // For each dictionary, the first batch that has it, and whether there are more.
+    std::vector<bool> shared;
+    Place last{};
+    uint64_t rows = 0, entries = 0;
+    of_batch.assign(batches->arrays.size(), kTexts);
+    for (size_t i = 0; i < of_batch.size(); ++i) {
+      const auto& array = batches->arrays[i];
+      if (!array.length) continue;
+      rows += static_cast<uint64_t>(array.length);
+      const auto* values = Array(array) ? Array(array)->dictionary : nullptr;
+      if (!values || values->length <= 0 || values->length > UINT32_MAX || values->n_buffers != 3 || !values->buffers) continue;
+      const Place place{values->buffers[1], values->buffers[2], values->offset, values->length};
+      if (place == last) {
+        of_batch[i] = of_batch[i - 1] == kTexts ? known.at(place) : of_batch[i - 1];
+        shared[of_batch[i]] = true;
+        continue;
+      }
+      // A thread begins a new table whenever another dictionary follows.
+      entries += static_cast<uint64_t>(values->length);
+      last = place;
+      const auto [at, fresh] = known.try_emplace(place, static_cast<uint32_t>(first.size()));
+      if (fresh) first.push_back(i);
+      shared.resize(first.size());
+      if (!fresh) shared[at->second] = true;
+      of_batch[i] = at->second;
+    }
+    use = !first.empty() && WorthADictionary(static_cast<int64_t>(std::min<uint64_t>(entries, INT64_MAX)), rows);
+    if (!use) return;
+    // One that a single thread reads needs no description that others can find. There can be thousands of these.
+    dictionaries.resize(first.size());
+    for (size_t d = 0; d < first.size(); ++d) {
+      if (!shared[d] && static_cast<uint64_t>(batches->arrays[first[d]].length) <= kPartRows) continue;
+      try {
+        auto made = std::make_unique<Dictionary>();
+        made->entries = Describe(batches, first[d], budget);
+        dictionaries[d] = std::move(made);
+      } catch (const EngineError& error) {
+        // A damaged one matters only if the query reads a batch that has it. Then this comes again.
+        if (error.code() != ErrorCode::Invalid) throw;
+      }
+    }
+  }
+  static constexpr uint32_t kTexts = UINT32_MAX;
+  const ArrowSchema& schema() const { return *texts.fields.front(); }
+  const ArrowArray* Array(const ArrowArray& batch) const { return batch.children[texts.places.front()]; }
+  std::shared_ptr<const NestedColumns> Describe(const std::shared_ptr<const ForeignBatches>& batches, size_t batch,
+                                                const std::shared_ptr<QueryBudget>& budget) const {
+    const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
+    return DescribeDictionary(*schema().dictionary, *Array(batches->arrays[batch])->dictionary, field.type, {owner, budget, true});
+  }
+  Column Read(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin, uint64_t rows,
+              const std::shared_ptr<QueryBudget>& budget) const {
+    const auto* known = dictionaries[of_batch[batch]].get();
+    auto entries = known ? known->entries : Describe(batches, batch, budget);
+    const bool ascends = known ? known->Ascends() : OffsetsAscend(*entries);
+    const auto& array = batches->arrays[batch];
+    const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
+    return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
+                   {owner, budget, true}, std::move(entries), ascends);
+  }
+  Field field;
+  Selected texts;
+  std::vector<std::unique_ptr<const Dictionary>> dictionaries;  // Null if the thread that reads the batch describes it.
+  std::vector<uint32_t> of_batch;                               // Or kTexts, if the texts of the batch are read.
+  bool use = false;
+};
+
+// A column of the table, as a key or with its texts.
+struct Wanted {
+  size_t column;
+  const KeyColumn* key = nullptr;
+  bool Is(const Wanted& other) const { return column == other.column && key == other.key; }
+};
+
+// Columns that are read together.
+struct ColumnSet {
+  ColumnSet(const ForeignBatches& batches, std::span<const size_t> asked, std::span<const Wanted> wanted)
+      : size(wanted.size()), others(batches, Others(asked, wanted)) {
+    for (size_t slot = 0; slot < size; ++slot) {
+      if (wanted[slot].key) keys.push_back({slot, wanted[slot].key});
+      else slots.push_back(slot);
+    }
+  }
+  // Where those that are not keys are among the columns that the application was asked for.
+  static std::vector<size_t> Others(std::span<const size_t> asked, std::span<const Wanted> wanted) {
+    std::vector<size_t> out;
+    for (const auto& w : wanted) if (!w.key) out.push_back(static_cast<size_t>(std::ranges::find(asked, w.column) - asked.begin()));
+    return out;
+  }
+  size_t size;
+  std::vector<std::pair<size_t, const KeyColumn*>> keys;
+  std::vector<size_t> slots;  // Of the others.
+  Selected others;
 };
 
 // `columns` says which columns of `table` the application was asked for.
@@ -91,24 +213,18 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
 class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
-      : table_(std::move(table)), budget_(std::move(budget)), filtering_(projection.filtering) {
-    const auto add = [](std::vector<size_t>& set, size_t column) {
-      const auto at = std::ranges::find(set, column) - set.begin();
-      if (at == std::ssize(set)) set.push_back(column);
-      return static_cast<size_t>(at);
-    };
-    if (filtering_) for (const auto column : projection.filters) filters_.push_back(add(first_, column));
-    for (const auto column : projection.outputs) {
-      // What the condition does not need is only converted if a row passes.
-      const bool early = !filtering_ || std::ranges::find(first_, column) != first_.end();
-      outputs_.push_back({early, add(early ? first_ : later_, column)});
-    }
+      : table_(std::move(table)), budget_(std::move(budget)), filtering_(projection.filtering), wanted_filters_(projection.filters),
+        wanted_outputs_(projection.outputs), coded_text_(projection.coded_text), coded_filters_(projection.coded_filters) {
+    if (!filtering_) wanted_filters_.clear();
+    for (const auto* list : {&wanted_filters_, &wanted_outputs_})
+      for (const auto column : *list)
+        if (std::ranges::find(columns_, column) == columns_.end()) columns_.push_back(column);
     for (size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>());
   }
 
   ScanResult Next(QueryState& query, size_t index, uint64_t max_rows, ScanWork& work) override {
     auto& c = *contexts_[index];
-    if (first_.empty() && later_.empty()) return Count(max_rows);
+    if (columns_.empty()) return Count(max_rows);
     if (!ready_.load(std::memory_order_acquire)) OpenOnce();
     while (c.begin == c.rows) {
       c.Drop();
@@ -121,7 +237,7 @@ class State final : public ScanState {
       }
       c.current = parts_[c.part++];
       ProfileScope read(work.scan_profile, "ArrowScan.Read");
-      c.first = Read(*first_columns_, c.current);
+      Read(*first_columns_, c.current, c.first);
       c.rows = read.rows = c.current.rows;
     }
     c.count = std::min(max_rows, c.rows - c.begin);
@@ -129,7 +245,7 @@ class State final : public ScanState {
     c.begin += c.count;
     c.slice.clear();
     if (filtering_) {
-      for (const auto at : filters_) c.slice.push_back(At(*c.first, at, c.row));
+      for (const auto at : filters_) c.slice.push_back(At(c.first, at, c.row));
     } else {
       Outputs(c);
       std::swap(c.slice, c.output);
@@ -139,7 +255,7 @@ class State final : public ScanState {
 
   std::optional<uint64_t> NextOrdinal(size_t index) const override {
     const auto& c = *contexts_[index];
-    if (first_.empty() && later_.empty()) {
+    if (columns_.empty()) {
       const auto row = counted_.load(std::memory_order_relaxed);
       return row < table_->rows ? row : no_more_rows;
     }
@@ -157,7 +273,7 @@ class State final : public ScanState {
   }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     auto& c = *contexts_[index];
-    if (selection.empty() && !later_.empty() && !c.later) {
+    if (selection.empty() && ReadsLater() && c.later.empty()) {
       c.output.assign(outputs_.size(), Column{});
       return {c.output, true};
     }
@@ -179,13 +295,12 @@ class State final : public ScanState {
     Part current{};
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
     uint64_t row = 0, count = 0;   // The rows that Next gave last.
-    std::optional<Batch> first, later;
-    std::vector<Column> slice, output;
+    std::vector<Column> first, later, slice, output;
     void Drop() {
       slice.clear();
       output.clear();
-      first.reset();
-      later.reset();
+      first.clear();
+      later.clear();
       begin = rows = 0;
     }
   };
@@ -204,14 +319,9 @@ class State final : public ScanState {
     }
   }
   void Open() {
-    auto all = first_;
-    all.insert(all.end(), later_.begin(), later_.end());
-    batches_ = table_->open(all);
-    CheckBatches(*batches_, table_->schema, all);
-    std::vector<size_t> places(all.size());
-    std::iota(places.begin(), places.end(), size_t{0});
-    first_columns_.emplace(*batches_, std::span(places).first(first_.size()));
-    later_columns_.emplace(*batches_, std::span(places).subspan(first_.size()));
+    batches_ = table_->open(columns_);
+    CheckBatches(*batches_, table_->schema, columns_);
+    ChooseColumns();
     uint64_t rows = 0, in_claim = 0;
     for (size_t i = 0; i < batches_->arrays.size(); ++i) {
       const auto length = static_cast<uint64_t>(batches_->arrays[i].length);
@@ -241,33 +351,80 @@ class State final : public ScanState {
     return {ScanStatus::Ready, {}, rows, row};
   }
 
-  Batch Read(const Selected& columns, const Part& part) {
-    const auto batch = ReadRows(batches_, columns, part.batch, part.begin, part.rows);
-    BudgetResource scratch(budget_);
-    return ImportBatch(budget_, &scratch, batch, false);
+  // What is read first, what only if a row passes, and which keys come as numbers.
+  void ChooseColumns() {
+    const auto contains = [](const std::vector<size_t>& set, size_t column) { return std::ranges::find(set, column) != set.end(); };
+    const auto wanted = [&](size_t column, const std::vector<size_t>& coded) {
+      Wanted out{column};
+      if (!contains(coded, column)) return out;
+      auto key = std::ranges::find(keys_, column, [](const auto& known) { return known.first; });
+      if (key == keys_.end()) {
+        const auto place = static_cast<size_t>(std::ranges::find(columns_, column) - columns_.begin());
+        keys_.emplace_back(column, std::make_unique<const KeyColumn>(batches_, table_->schema.fields[column], place, budget_));
+        key = std::prev(keys_.end());
+      }
+      if (key->second->use) out.key = key->second.get();
+      return out;
+    };
+    std::vector<Wanted> first, later;
+    const auto find = [](const std::vector<Wanted>& set, const Wanted& column) {
+      return std::ranges::find_if(set, [&](const Wanted& other) { return other.Is(column); });
+    };
+    const auto add = [&](std::vector<Wanted>& set, const Wanted& column) {
+      const auto at = find(set, column) - set.cbegin();
+      if (at == std::ssize(set)) set.push_back(column);
+      return static_cast<size_t>(at);
+    };
+    for (const auto column : wanted_filters_) filters_.push_back(add(first, wanted(column, coded_filters_)));
+    for (const auto column : wanted_outputs_) {
+      const auto output = wanted(column, coded_text_);
+      const bool early = !filtering_ || find(first, output) != first.cend();
+      outputs_.push_back({early, add(early ? first : later, output)});
+    }
+    first_columns_.emplace(*batches_, columns_, first);
+    later_columns_.emplace(*batches_, columns_, later);
   }
-  static Column At(const Batch& batch, size_t column, uint64_t row) {
-    auto out = Columns(batch)[column];
+
+  void Read(const ColumnSet& set, const Part& part, std::vector<Column>& out) {
+    BudgetResource scratch(budget_);
+    const auto read = [&](const Selected& columns) {
+      return ImportBatch(budget_, &scratch, ReadRows(batches_, columns, part.batch, part.begin, part.rows), false);
+    };
+    // Even without columns, this checks the batch itself.
+    const auto others = read(set.others);
+    std::vector<Column> columns(set.size);
+    for (size_t i = 0; i < set.slots.size(); ++i) columns[set.slots[i]] = Columns(others)[i];
+    for (const auto& [slot, key] : set.keys)
+      columns[slot] = key->of_batch[part.batch] == KeyColumn::kTexts ? Columns(read(key->texts)).front()
+                                                                     : key->Read(batches_, part.batch, part.begin, part.rows, budget_);
+    out = std::move(columns);
+  }
+  static Column At(std::span<const Column> columns, size_t column, uint64_t row) {
+    auto out = columns[column];
     out.offset += row;
     return out;
   }
+  // Without any column the table is not opened.
+  bool ReadsLater() const { return later_columns_ && later_columns_->size; }
   void Outputs(Context& c) {
-    if (!later_.empty() && !c.later) c.later = Read(*later_columns_, c.current);
+    if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
     c.output.clear();
-    for (const auto& output : outputs_) c.output.push_back(At(output.early ? *c.first : *c.later, output.at, c.row));
+    for (const auto& output : outputs_) c.output.push_back(At(output.early ? c.first : c.later, output.at, c.row));
   }
 
   const std::shared_ptr<const TableInMemory> table_;
   const std::shared_ptr<QueryBudget> budget_;
   const bool filtering_;
-  std::vector<size_t> first_, later_;  // Columns of the table: those that are read at once, and the others.
-  std::vector<size_t> filters_;        // Where they are in `first_`.
-  std::vector<Output> outputs_;
+  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_;  // See ScanProjection.
+  std::vector<size_t> columns_;                                                       // All columns of the table that are read.
   std::mutex open_mutex_;
   std::exception_ptr open_error_;
   std::atomic<bool> ready_{false};
   std::shared_ptr<const ForeignBatches> batches_;
-  std::optional<Selected> first_columns_, later_columns_;
+  std::vector<std::pair<size_t, std::unique_ptr<const KeyColumn>>> keys_;
+  std::optional<ColumnSet> first_columns_, later_columns_;  // Those that are read at once, and those that wait for a row to pass.
+  std::vector<size_t> filters_;                             // Where they are among the first.
+  std::vector<Output> outputs_;
   std::vector<Part> parts_;
   std::vector<size_t> claims_;  // The first part of each, and the end.
   std::atomic<size_t> next_{0};
@@ -282,6 +439,15 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    detail::ProjectCodedText(plan, projection, true);
+    std::vector<bool> needs_text(projection.filters.size());
+    for (const auto& predicate : plan.predicates)
+      if (!WorksOnDictionary(*predicate)) VisitColumnRefs(*predicate, [&](size_t slot) { needs_text[slot] = true; });
+    for (size_t slot = 0; slot < needs_text.size(); ++slot)
+      if (const auto column = projection.filters[slot]; !needs_text[slot] && std::ranges::find(projection.coded_text, column) != projection.coded_text.end())
+        projection.coded_filters.push_back(column);
+  }
   // As for a registered table: the rows are memory of the application.
   std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
   std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& wanted, std::span<const uint64_t> begins, uint64_t rows) const override {

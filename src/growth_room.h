@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "memory.h"
 
@@ -19,6 +20,17 @@ inline VectorGrowth GrowVector(size_t capacity, size_t need) {
   if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
   if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
   return {2 * need, need};
+}
+// The same for a vector that begins without room and gets `need` entries one after the other, exactly as the library at hand does it.
+inline VectorGrowth FillVector(size_t need) {
+  static const bool doubles = [] {
+    std::vector<char> full(64);
+    full.push_back(0);
+    return full.capacity() >= 128;
+  }();
+  VectorGrowth out{1, 0};
+  while (out.last < need) out = {out.last + (doubles ? out.last : std::max<size_t>(1, out.last / 2)), out.last};
+  return out;
 }
 
 // What it takes to add entries to the arrays of a table: so many bytes `more` than now, and while the largest array moves to

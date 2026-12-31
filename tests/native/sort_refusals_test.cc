@@ -199,7 +199,7 @@ struct Sort {
     }
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
-    CHECK(!state->Used() && !state->in_sorts && !state->sorts_need && !state->sorts_on_disk);
+    CHECK(!state->Used() && !state->in_sorts && !state->will_need && !state->sorts_on_disk);
     return {failed, stats.total_spilled_bytes, state->asked};
   }
 

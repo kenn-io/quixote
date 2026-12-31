@@ -346,8 +346,9 @@ def test_keyed_join_spills_nested_payload(tmp_path, how, map_payload):
     values = pa.array([[None], [], None, [4]] * (n // 4), pa.list_(pa.int64()))
     if map_payload:
         values = pa.array([[(1, None)], [], None, [(2, 4)]] * (n // 4), pa.map_(pa.int64(), pa.int64()))
-    left = pa.table({"i": range(n), "p": values})
-    right = pa.table({"j": range(4, n + 4), "v": values})
+    # Keys so far apart need a hash table, which does not fit.
+    left = pa.table({"i": range(0, 1000 * n, 1000), "p": values})
+    right = pa.table({"j": range(4000, 1000 * (n + 4), 1000), "v": values})
     with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
         q = s.from_arrow(left).join(s.from_arrow(right), how=how, left_on="i", right_on="j")
         out = pa.table(q.stream(memory_limit="4 MiB"))
