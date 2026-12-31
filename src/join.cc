@@ -288,14 +288,17 @@ class DictProbeCache {
   ~DictProbeCache() {
     if (heads_) resource_->deallocate(heads_, static_cast<size_t>(entries_) * sizeof(uint32_t), alignof(uint32_t));
     if (bits_) resource_->deallocate(bits_, bit_words_ * sizeof(uint64_t), alignof(uint64_t));
-    if (charged_bytes_) cache_bytes_->fetch_sub(charged_bytes_, std::memory_order_relaxed);
+    if (charged_bytes_) {
+      cache_bytes_->fetch_sub(charged_bytes_, std::memory_order_relaxed);
+      if (caches_disabled_->load(std::memory_order_acquire))
+        PartLimits().dict_caches_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   DictProbeCache(const DictProbeCache&) = delete;
   DictProbeCache& operator=(const DictProbeCache&) = delete;
 
   bool Expired() const noexcept { return owner_.expired(); }
   State state() const noexcept { return state_.load(std::memory_order_acquire); }
-  uint64_t charged_bytes() const noexcept { return charged_bytes_; }
   bool keys_only() const noexcept { return keys_only_; }
   uint64_t entries() const noexcept { return entries_; }
   const uint32_t* heads() const noexcept { return heads_; }
@@ -2750,11 +2753,6 @@ class BuildStore {
       std::lock_guard lock(dict_cache_mu_);
       doomed.swap(dict_caches_);
     }
-    uint64_t dropped = 0;
-    for (const auto& [_, cache] : doomed) {
-      if (cache && cache->charged_bytes() > 0) ++dropped;
-    }
-    if (dropped) PartLimits().dict_caches_dropped.fetch_add(dropped, std::memory_order_relaxed);
   }
 
   std::shared_ptr<DictProbeCache> GetDictCache(const std::shared_ptr<const NestedColumns>& dict,
