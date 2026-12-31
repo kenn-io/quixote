@@ -25,6 +25,9 @@ struct OutputState;
 struct GroupLook {
   std::shared_ptr<const QueryData> rows;  // What the grouping reads.
   std::vector<Expr> keys;
+  // Some of the rows below that: so many from each of these positions, which increase. Their number is even.
+  std::vector<uint64_t> begins;
+  uint64_t piece_rows = 0;
 };
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
 std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys);

@@ -12,6 +12,7 @@
 #include "batch.h"
 #include "column_pruning.h"
 #include "query.h"
+#include "round_gate.h"
 #include "scan.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
@@ -29,36 +30,38 @@ uint64_t RowsOf(const Input& input) {
   return input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
 }
 
-struct Pieces {
-  std::vector<uint64_t> begins;
-  uint64_t rows = 0;  // of each
-};
-// An even number of them. None if the input cannot give rows from several places without much work.
-Pieces ChoosePieces(const Input& input) {
+// Chooses the pieces of a look at these columns. None if the input cannot give rows from several places without much work.
+void ChoosePieces(GroupLook& look, const Input& input, const std::vector<bool>& wanted) {
   const auto all = RowsOf(input);
-  Pieces out;
+  auto rows = PieceRows(all);
   if (IsInMemory(input)) {
-    out.rows = std::min(PieceRows(all), all / kFewestPieces);
-    for (size_t i = 0; i < kFewestPieces; ++i) out.begins.push_back((all - out.rows) * i / (kFewestPieces - 1));
-    return out;
+    look.piece_rows = std::min(rows, all / kFewestPieces);
+    for (size_t i = 0; i < kFewestPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kFewestPieces - 1));
+    return;
   }
   const auto begins = input.scan->CheapPositions();
-  if (begins.size() < kFewestPieces) return out;
-  out.rows = std::min(PieceRows(all), std::max<uint64_t>(1, all / begins.size()));
-  const auto count = std::min<size_t>(begins.size(), kFewestPieces * PieceRows(all) / out.rows) & ~size_t{1};
-  for (size_t i = 0; i < count; ++i) out.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
-  return out;
+  if (begins.size() < kFewestPieces) return;
+  // Long texts take time to unpack. A quarter of the rows is enough for a good guess.
+  constexpr double kLookBytes = 2 << 20;
+  std::vector<size_t> columns;
+  for (size_t c = 0; c < wanted.size(); ++c) if (wanted[c]) columns.push_back(c);
+  if (const auto costs = input.scan->CostsOf(columns))
+    rows = std::max(rows / 4, std::min(rows, static_cast<uint64_t>(kLookBytes / kFewestPieces / std::max(1.0, costs->row_bytes))));
+  look.piece_rows = std::min(rows, std::max<uint64_t>(1, all / begins.size()));
+  const auto count = std::min<size_t>(begins.size(), kFewestPieces * rows / look.piece_rows) & ~size_t{1};
+  for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
 // The rows of each second piece, from the first or the second one on.
-std::shared_ptr<Input> RowsOfHalf(const Input& input, const std::vector<bool>& wanted, const Pieces& pieces, size_t half) {
+std::shared_ptr<Input> RowsOfHalf(const GroupLook& look, const std::vector<bool>& wanted, size_t half) {
+  const auto& input = *look.rows->input;
   std::vector<uint64_t> begins;
-  for (size_t i = half; i < pieces.begins.size(); i += 2) begins.push_back(pieces.begins[i]);
+  for (size_t i = half; i < look.begins.size(); i += 2) begins.push_back(look.begins[i]);
   if (!IsInMemory(input)) {
     auto positions = std::make_shared<std::pmr::vector<uint64_t>>();
     uint64_t next = 0;
     for (const auto begin : begins) {
-      const auto end = std::min(RowsOf(input), begin + pieces.rows);
+      const auto end = std::min(RowsOf(input), begin + look.piece_rows);
       for (next = std::max(next, begin); next < end; ++next) positions->push_back(next);
     }
     return std::make_shared<Input>(input.scan->FetchPositions(std::move(positions)));
@@ -66,7 +69,7 @@ std::shared_ptr<Input> RowsOfHalf(const Input& input, const std::vector<bool>& w
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
   const auto resource = std::make_shared<BudgetResource>(budget);
   std::pmr::vector<Batch> batches(resource.get());
-  VisitSomeRows(input, wanted, begins, pieces.rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
+  VisitSomeRows(input, wanted, begins, look.piece_rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
     std::vector<Column> part(columns.begin(), columns.end());
     for (auto& column : part) column.offset += row;
     batches.push_back(MakeUncheckedBatch(budget, input.schema, count, part));
@@ -131,18 +134,19 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   for (const auto* stage = rows->plan.get(); stage; stage = stage->upstream.get())
     if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
         stage->host_groups || stage->distinct != BoundPlan::Distinct::None) return {};
-  if (ChoosePieces(input).begins.empty() || HasFewValues(*rows, keys)) return {};
-  return std::make_shared<const GroupLook>(std::move(rows), std::vector<Expr>(keys.begin(), keys.end()));
+  if (HasFewValues(*rows, keys)) return {};
+  auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
+  ChoosePieces(*look, input, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
+  if (look->begins.empty()) return {};
+  return look;
 }
 
 bool HasMemoryFor(const GroupLook& look, uint64_t limit) {
   constexpr uint64_t kRowBytes = 512;  // 64 MiB for most looks.
-  const auto pieces = ChoosePieces(*look.rows->input);
-  return limit >= pieces.begins.size() * pieces.rows * kRowBytes;
+  return limit >= look.begins.size() * look.piece_rows * kRowBytes;
 }
 
 std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
-  const auto pieces = ChoosePieces(*look.rows->input);
   std::vector<Expr> columns, keys;
   for (const auto& key : look.keys) {
     const auto& node = ExprAccess::Get(key);
@@ -156,7 +160,7 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
   const auto half = [&](size_t half) {
     auto all = columns;
     all.push_back(Lit(static_cast<int64_t>(half)).Alias("half"));
-    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfHalf(*input, wanted, pieces, half), after)).Select(std::move(all));
+    return QueryAccess::Of(std::make_shared<QueryData>(binding, RowsOfHalf(look, wanted, half), after)).Select(std::move(all));
   };
   return QueryAccess::Share(half(0).UnionAll(half(1)).GroupBy(std::move(keys), {CountRows().Alias("rows"), Col("half").Min().Alias("first"), Col("half").Max().Alias("last")}));
 }
@@ -177,10 +181,9 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
     }
   }
   if (!rows) return {};
-  const auto pieces = ChoosePieces(*look.rows->input);
   const auto part = static_cast<double>(rows), different = static_cast<double>(groups);
   GroupGuess guess;
-  guess.rows = part * std::max(1.0, static_cast<double>(RowsOf(*look.rows->input)) / static_cast<double>(pieces.begins.size() * pieces.rows));
+  guess.rows = part * std::max(1.0, static_cast<double>(RowsOf(*look.rows->input)) / static_cast<double>(look.begins.size() * look.piece_rows));
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
@@ -191,13 +194,13 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
 }
 
 namespace {
-// Only the first context looks. The others come when the pipeline is there.
+// The looks, one after the other, and then the pipeline of the query. A few contexts look, because each piece can be read by one.
 class Looks {
  public:
   Looks(std::vector<LookAt> looks, std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit, bool spill,
         std::function<PreparedPipeline(const StageChoices&)> prepare)
       : looks_(std::move(looks)), output_(std::move(output)), limit_(limit), spill_(spill), room_(limit / 2), prepare_(std::move(prepare)),
-        invocations_(contexts) {}
+        gate_(contexts), invocations_(contexts), looking_(std::min<size_t>(contexts, 2)) {}
 
   InvokeResult Invoke(QueryState& query, size_t context) {
     if (prepared_.load(std::memory_order_acquire)) {
@@ -205,33 +208,23 @@ class Looks {
       if (!invoke) invoke = pipeline_.invoke;
       return invoke(query, context);
     }
-    if (context) return InvokeResult::Waiting;
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (!look_output_) {
-      look_output_ = std::make_shared<OutputState>();
-      look_output_->internal_sink = true;
-      SetPipeline(look_, PrepareQuery(*LookQuery(*looks_[next_].look), look_output_, true, 1, limit_));
-    }
-    const auto result = look_.invoke(query, context);
-    if (result == InvokeResult::Cancelled || query.IsTerminal() || query.HasOutstandingIO(context)) return result;
-    std::optional<Table> answer;
-    {
+    if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Between(query);
+    if (std::exchange(gate_.Held(context), false) && gate_.Leave()) return Between(query);
+    if (context >= looking_.size() || !gate_.Enter()) return InvokeResult::Waiting;
+    auto& invoke = looking_[context];
+    if (!invoke) invoke = look_.invoke;
+    const auto result = invoke(query, context);
+    if (look_output_->sink_wake.exchange(false)) {
       std::lock_guard lock(look_output_->mutex);
-      answer = std::move(look_output_->table);
+      if (look_output_->table) gate_.Close();
     }
-    if (!answer) return result;
-    const auto& at = looks_[next_];
-    two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, *answer)));
-    answer.reset();
-    SetPipeline(look_, {});
-    look_output_.reset();
-    if (++next_ < looks_.size()) return InvokeResult::Ready;
-    SetPipeline(pipeline_, prepare_({spill_, std::make_shared<const std::unordered_map<const GroupLook*, bool>>(std::move(two_steps_))}));
-    prepare_ = {};
-    if (output_->op && output_->op_above) output_->op->Parent(output_->op_above);
-    prepared_.store(true, std::memory_order_release);
-    query.Wake();
-    return InvokeResult::Ready;
+    if (query.HasOutstandingIO(context)) {
+      gate_.Held(context) = true;
+      return InvokeResult::Waiting;
+    }
+    if (gate_.Leave()) return Between(query);
+    return result == InvokeResult::Ready || result == InvokeResult::Cancelled ? result : InvokeResult::Waiting;
   }
 
   void RequestCancel() {
@@ -245,6 +238,30 @@ class Looks {
   }
 
  private:
+  // No look runs, and the caller owns everything here.
+  InvokeResult Between(QueryState& query) {
+    if (look_output_) {
+      const auto& at = looks_[next_++];
+      two_steps_.emplace(at.look.get(), TwoSteps(at, Guess(*at.look, *look_output_->table)));
+      std::ranges::fill(looking_, Invocation());
+      SetPipeline(look_, {});
+      look_output_.reset();
+    }
+    if (next_ < looks_.size()) {
+      look_output_ = std::make_shared<OutputState>();
+      look_output_->internal_sink = true;
+      SetPipeline(look_, PrepareQuery(*LookQuery(*looks_[next_].look), look_output_, true, looking_.size(), limit_));
+      gate_.Open();
+    } else {
+      SetPipeline(pipeline_, prepare_({spill_, std::make_shared<const std::unordered_map<const GroupLook*, bool>>(std::move(two_steps_))}));
+      prepare_ = {};
+      if (output_->op && output_->op_above) output_->op->Parent(output_->op_above);
+      prepared_.store(true, std::memory_order_release);
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
   void SetPipeline(PreparedPipeline& to, PreparedPipeline pipeline) {
     to = std::move(pipeline);
     const auto cancel = to.cancel_sources ? std::make_shared<const std::function<void()>>(to.cancel_sources) : nullptr;
@@ -282,9 +299,11 @@ class Looks {
   std::function<PreparedPipeline(const StageChoices&)> prepare_;
   std::unordered_map<const GroupLook*, bool> two_steps_;
   size_t next_ = 0;
+  std::atomic<bool> begun_{false};
+  RoundGate gate_;
   std::shared_ptr<OutputState> look_output_;
   PreparedPipeline look_, pipeline_;
-  std::vector<Invocation> invocations_;  // Each context runs its own copy.
+  std::vector<Invocation> invocations_, looking_;  // Each context runs its own copy.
   std::atomic<bool> prepared_{false};
   std::mutex cancel_mutex_;
   std::shared_ptr<const std::function<void()>> cancel_;
