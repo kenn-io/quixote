@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <tuple>
 
 namespace quixote::detail {
@@ -498,8 +499,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
           max_queued_bytes / std::max<size_t>(1, num_partitions_ * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
       crowded_(table_resource),
-      divisions_(table_resource),
-      division_steps_(table_resource),
+      crowds_(table_resource),
+      lookups_(table_resource),
       targets_(num_partitions_, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
@@ -2168,6 +2169,8 @@ bool RadixGroupState::DrainPartitionTry(WorkerState& w, size_t p) {
   // A longer pass over deferred rows would keep the partition from the other
   // contexts for so long that they take it back.
   const size_t rows = DrainPartitionPass(p, std::min(w.drain_rows, kMaxQueuedRows));
+  if (const size_t crowd = PartitionHooks().crowd_groups.load(std::memory_order_relaxed); crowd && p < crowded_.size() && targets_[p].state) [[unlikely]]
+    if (targets_[p].state->size() >= crowd) crowded_[p].store(true, std::memory_order_relaxed);
   part.draining.store(false, std::memory_order_release);
   w.drain_rows -= std::min(w.drain_rows, rows);
   return true;
@@ -2241,9 +2244,15 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
       }
     }
     MaterializeDirectPartition(p);
-    DropPartitionLookup(p);
-    return true;
+  } else if (!DrainQueue(p, max_rows)) {
+    return false;
   }
+  DropPartitionLookup(p);
+  return true;
+}
+
+bool RadixGroupState::DrainQueue(size_t p, size_t max_rows) {
+  auto& part = partitions_[p];
   size_t queued = part.queued_rows.load(std::memory_order_relaxed);
   for (size_t rows = 0; rows < max_rows;) {
     std::optional<Batch> partial;
@@ -2294,7 +2303,6 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     if (!part.partial_batches.empty() || !part.queue.empty()) return false;
     part.queued_rows.store(0, std::memory_order_relaxed);
   }
-  DropPartitionLookup(p);
   return true;
 }
 
@@ -2316,7 +2324,7 @@ void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen) {
   const auto further = std::min<size_t>(256, std::bit_ceil(4 * workers_.size()));
   further_shift_ = 64 - static_cast<unsigned>(std::countr_zero(further));
   // The groups of a target point into it, so it could not move later.
-  std::pmr::vector<GroupContext>(num_partitions_ + further, targets_.get_allocator()).swap(targets_);
+  std::pmr::vector<GroupContext>(num_partitions_ + further + 1, targets_.get_allocator()).swap(targets_);
   std::pmr::vector<std::atomic<bool>>(num_partitions_, crowded_.get_allocator()).swap(crowded_);
   for (const auto p : crowded) crowded_[p].store(true, std::memory_order_relaxed);
   while (partitions_.size() < targets_.size()) partitions_.emplace_back(table_resource_);
@@ -2326,66 +2334,96 @@ void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen) {
   }
 }
 
-bool RadixGroupState::DividedAgain() {
-  if (std::exchange(divisions_planned_, true)) return divisions_.empty() || divided_.load(std::memory_order_acquire);
-  if (dividing_keys_ == SIZE_MAX) return true;
-  const auto rows = [&](size_t p) { return QueuedRows(p) + (targets_[p].state ? targets_[p].state->size() : 0); };
-  size_t all = 0;
-  for (size_t p = 0; p < targets_.size(); ++p) all += rows(p);
-  constexpr size_t kLeast = 1 << 17;
-  const auto set = PartitionHooks().divide_rows.load(std::memory_order_relaxed);
-  const auto most = std::max(set ? set : kLeast, all / workers_.size());
-  for (size_t p = 0; p < num_partitions_; ++p)
-    if (crowded_[p].load(std::memory_order_relaxed) || rows(p) > most) divisions_.push_back(p);
-  PartitionHooks().divided_partitions.fetch_add(divisions_.size(), std::memory_order_relaxed);
-  return divisions_.empty();
+bool RadixGroupState::LookedUp() {
+  if (std::exchange(lookups_planned_, true)) return crowds_.empty() || looked_up_.load(std::memory_order_acquire);
+  for (size_t p = 0; p < crowded_.size(); ++p) if (crowded_[p].load(std::memory_order_relaxed)) crowds_.push_back(p);
+  PartitionHooks().crowded_partitions.fetch_add(crowds_.size(), std::memory_order_relaxed);
+  return crowds_.empty();
 }
 
-size_t RadixGroupState::ClaimDivision() {
-  const auto ready = divisions_.size() + (division_steps_ready_.load(std::memory_order_acquire) ? division_steps_.size() : 0);
-  return next_division_ < ready ? next_division_++ : SIZE_MAX;
+size_t RadixGroupState::ClaimLookup() {
+  const auto ready = LookupDrains() + (lookups_ready_.load(std::memory_order_acquire) ? lookups_.size() : 0);
+  return next_lookup_ < ready ? next_lookup_++ : SIZE_MAX;
 }
 
-bool RadixGroupState::RunDivision(size_t step) {
-  const auto finished = [&] { return divisions_done_.fetch_add(1, std::memory_order_acq_rel) + 1; };
-  if (step < divisions_.size()) {
-    (void)DrainPartitionFinal(divisions_[step]);
-    if (finished() < divisions_.size()) return false;
+RadixGroupState::Progress RadixGroupState::RunLookup(size_t step, size_t max_rows) {
+  const auto drains = LookupDrains();
+  const auto finished = [&] { return lookups_done_.fetch_add(1, std::memory_order_acq_rel) + 1; };
+  if (step < drains) {
+    // Only the further partitions keep their lookups.
+    const auto p = WithCrowds(step);
+    if (step < crowds_.size() ? !DrainPartitionFinal(p, max_rows) : !DrainQueue(p, max_rows)) return {false, false};
+    if (finished() < drains) return {true, false};
     // Nobody else works on these partitions now.
     constexpr size_t kStep = 32768;
-    for (const auto p : divisions_)
-      for (size_t at = 0, size = targets_[p].state ? targets_[p].state->size() : 0; at < size; at += kStep)
-        division_steps_.push_back({p, at, std::min(kStep, size - at)});
-    divided_.store(division_steps_.empty(), std::memory_order_release);
-    division_steps_ready_.store(true, std::memory_order_release);
-    return true;
+    for (const auto crowd : crowds_) {
+      const auto size = targets_[crowd].state ? targets_[crowd].state->size() : 0;
+      partitions_[crowd].elsewhere.resize(size);
+      for (size_t at = 0; at < size; at += kStep) lookups_.push_back({crowd, at, std::min(kStep, size - at)});
+    }
+    looked_up_.store(lookups_.empty(), std::memory_order_release);
+    lookups_ready_.store(true, std::memory_order_release);
+    return {true, true};
   }
-  const auto& [p, begin, count] = division_steps_[step - divisions_.size()];
-  const auto& state = *targets_[p].state;
-  GroupState::Buckets groups(targets_.size() - num_partitions_, table_resource_);
-  for (size_t id = begin; id < begin + count; ++id) groups[FurtherPartition(state.RadixKeyHash(id)) - num_partitions_].push_back(static_cast<uint32_t>(id));
-  for (size_t i = 0; i < groups.size(); ++i)
-    if (!groups[i].empty()) PushPartials(num_partitions_ + i, state.EncodeSelectedPartials(budget_, GroupState::SpillSchema(plan_), groups[i]));
-  if (finished() < divisions_.size() + division_steps_.size()) return false;
-  for (const auto partition : divisions_) targets_[partition].Reset();
-  divided_.store(true, std::memory_order_release);
-  return true;
+  const auto& [crowd, begin, count] = lookups_[step - drains];
+  const auto& tuples = *targets_[crowd].state;
+  // The tuples of a block in the order of their further partitions, so that each lookup is in the cache for some of them.
+  constexpr size_t kBlock = 8192;
+  std::pmr::vector<uint32_t> hashes(std::min(kBlock, count), table_resource_), ids(hashes.size(), table_resource_), sorted(hashes.size(), table_resource_);
+  std::pmr::vector<uint8_t> further(hashes.size(), table_resource_);
+  swiss_util::TempVectorStack temp(table_resource_, 8 * SwissTable::kMiniBatchLength);
+  for (size_t at = begin; at < begin + count; at += kBlock) {
+    const auto rows = std::min(kBlock, begin + count - at);
+    std::array<uint32_t, 257> ends{};
+    for (size_t i = 0; i < rows; ++i) {
+      const auto hash = tuples.RadixKeyHash(at + i);
+      hashes[i] = static_cast<uint32_t>(hash);
+      further[i] = static_cast<uint8_t>(FurtherPartition(hash) - num_partitions_);
+      ++ends[further[i] + 1];
+    }
+    std::partial_sum(ends.begin(), ends.end(), ends.begin());
+    for (size_t i = 0; i < rows; ++i) {
+      const auto to = ends[further[i]]++;
+      ids[to] = static_cast<uint32_t>(at + i);
+      sorted[to] = hashes[i];
+    }
+    for (size_t f = 0, first = 0; first < rows; first = ends[f++]) {
+      const auto& target = targets_[num_partitions_ + f].state;
+      const auto& lookup = partitions_[num_partitions_ + f].swiss;
+      const auto here = ends[f] - first;
+      if (here && target && lookup)
+        target->FindGroups(*lookup, temp, tuples, std::span(ids).subspan(first, here), std::span(sorted).subspan(first, here), partitions_[crowd].elsewhere);
+    }
+  }
+  if (finished() < drains + lookups_.size()) return {true, false};
+  looked_up_.store(true, std::memory_order_release);
+  return {true, true};
 }
 
-void RadixGroupState::JoinDivided(const BoundPlan& count) {
-  if (divisions_.empty() || uncounted_.load(std::memory_order_relaxed)) return;
-  auto& target = targets_[divisions_.front()];
-  target.Init(table_resource_, count);
-  for (size_t p = num_partitions_; p < targets_.size(); ++p) {
-    if (targets_[p].state) target.state->Merge(*targets_[p].state, 0, targets_[p].state->size());
-    targets_[p].Reset();
+bool RadixGroupState::JoinCounts(const BoundPlan& count, size_t max_rows) {
+  if (crowds_.empty() || uncounted_.load(std::memory_order_relaxed)) return true;
+  auto& target = targets_.back();
+  if (!target.state) target.Init(table_resource_, count);
+  for (size_t rows = 0; join_next_ < LookupDrains(); ++join_next_, join_at_ = 0) {
+    auto& source = targets_[WithCrowds(join_next_)];
+    const auto size = source.state ? source.state->size() : 0;
+    const auto next = std::min(max_rows - rows, size - join_at_);
+    if (next) target.state->Merge(*source.state, join_at_, next);
+    rows += next, join_at_ += next;
+    if (join_at_ < size) return false;
+    source.Reset();
   }
   target.state->DropLookup();
+  return true;
 }
 
 bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
   auto& part = partitions_[p];
   auto& target = targets_[p];
+  if (!part.elsewhere.empty()) {
+    target.state->DropGroups(part.elsewhere);
+    std::pmr::vector<uint8_t>(table_resource_).swap(part.elsewhere);
+  }
   if (!target.state || !target.state->size()) return true;
   auto& tuples = *target.state;
   if (!part.counts) {

@@ -111,8 +111,8 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 struct PartitionTestHooks {
   std::atomic<size_t> chunk_rows{0}, queue_bytes{0};
   std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
-  std::atomic<size_t> divide_rows{0};         // From how many tuples on DivideAgain takes a partition. Zero for the usual number.
-  std::atomic<size_t> divided_partitions{0};  // How many it has taken.
+  // How many partitions were crowded at the end, see DivideByPrefix. And from how many groups on one is, if not zero.
+  std::atomic<size_t> crowded_partitions{0}, crowd_groups{0};
 };
 PartitionTestHooks& PartitionHooks();
 
@@ -398,20 +398,22 @@ class RadixGroupState {
   // `seen` has the tuples of the first rows of one context. Does nothing if a few prefixes have most of these.
   //
   // A prefix can have so many tuples that the one context of its partition would work much longer than the others. Such a partition is
-  // crowded: its rows go to further partitions, which all keys choose. It is crowded from the start if a prefix has more of `seen` than
-  // the share of one context, and later as soon as rows reach it faster than one context can group them. Once all workers are flushed,
-  // all contexts together move the tuples that it has to the further partitions as well, and also those of a partition that got more
-  // than the share of one context. So each tuple is in one place. The further partitions are drained and counted like the others, and
-  // JoinDivided adds up their counts.
+  // crowded: further rows for it go to further partitions, which all keys choose. It is crowded from the start if a prefix has more of
+  // `seen` than the share of one context, and else as soon as rows reach it faster than one context can group them. Then a tuple can be
+  // in the crowded partition and in a further one. So once all workers are flushed, all contexts together look up the tuples of the
+  // crowded partitions in the further ones, and those that are there too count only there. JoinCounts adds up what both have counted.
   void DivideByPrefix(size_t keys, const GroupState& seen);
-  // Under the pipeline's lock, for each call of the pipeline: whether this is done, or there is nothing to do.
-  bool DividedAgain();
+  // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
+  bool LookedUp();
   // Under the lock: a step, or SIZE_MAX if there is none for now.
-  size_t ClaimDivision();
-  // Returns whether contexts that wait can go on.
-  bool RunDivision(size_t step);
-  // After the last partition is done, on one context. Without memory for some of the counts, the parts stay as they are.
-  void JoinDivided(const BoundPlan& count);
+  size_t ClaimLookup();
+  // Works on this step, on about `max_rows` rows. Whether the step is done, and whether contexts that wait can go on.
+  struct Progress { bool done, wake; };
+  Progress RunLookup(size_t step, size_t max_rows);
+  // After the last partition is done, on one context: adds up some of the counts, and says whether that was all. Without memory for
+  // some of the counts, the parts stay as they are.
+  static constexpr size_t kJoinCounts = SIZE_MAX - 1;  // The FinalClaim of this context.
+  bool JoinCounts(const BoundPlan& count, size_t max_rows);
   // After the last partition is done: whether each prefix is one group now.
   bool PrefixesAreCounted() const { return dividing_keys_ != SIZE_MAX && !uncounted_.load(std::memory_order_relaxed); }
 
@@ -567,13 +569,15 @@ class RadixGroupState {
     // The counts of the tuples that CountPrefixes has seen.
     std::shared_ptr<GroupState> counts;
     size_t counted = 0;
+    // Of a crowded partition, whether a further one has the tuple too.
+    std::pmr::vector<uint8_t> elsewhere;
 
     explicit Partition(std::pmr::memory_resource* r)
         : queue(r), partial_batches(r), free_chunks(r),
           direct_queue(r), direct_free(r), direct_drain(r),
           direct_counts(r), direct_counts64(r),
           drain_kbuf(r), drain_vbuf(r), drain_hbuf(r), drain_gids(r),
-          drain_partials(r), drain_chunks(r) {}
+          drain_partials(r), drain_chunks(r), elsewhere(r) {}
   };
 
   template <class T> void ScatterNumber(WorkerState& w, const Vector& v, size_t rows, Selection selection, const auto& batch_row);
@@ -657,18 +661,23 @@ class RadixGroupState {
   // How many of the first keys choose the partition of a row. See DivideByPrefix.
   size_t dividing_keys_ = SIZE_MAX;
   std::atomic<bool> uncounted_{false};  // Whether CountPrefixes has left the tuples of a partition as they are.
-  // The further partitions are behind the others. `crowded_` has a flag for each of the others.
+  // The further partitions are behind the others, and a last one is for the counts of all of these. `crowded_` has a flag for each of
+  // the others.
   std::pmr::vector<std::atomic<bool>> crowded_;
   unsigned further_shift_ = 0;
   size_t FurtherPartition(uint64_t hash) const { return num_partitions_ + static_cast<size_t>(hash >> further_shift_); }
-  // The partitions whose tuples move. The first steps group what is queued for them, one each. Then each step moves a range.
-  struct MovedRange { size_t partition, begin, count; };
-  std::pmr::vector<size_t> divisions_;
-  std::pmr::vector<MovedRange> division_steps_;
-  bool divisions_planned_ = false;
-  size_t next_division_ = 0;
-  std::atomic<size_t> divisions_done_{0};
-  std::atomic<bool> division_steps_ready_{false}, divided_{false};
+  // The first steps group what is queued for one of these partitions each. Then each step looks up a range of a crowded one.
+  struct LookupRange { size_t partition, begin, count; };
+  std::pmr::vector<size_t> crowds_;
+  std::pmr::vector<LookupRange> lookups_;
+  size_t LookupDrains() const { return crowds_.size() + targets_.size() - 1 - num_partitions_; }
+  size_t WithCrowds(size_t i) const { return i < crowds_.size() ? crowds_[i] : num_partitions_ + (i - crowds_.size()); }
+  bool DrainQueue(size_t p, size_t max_rows);  // DrainPartitionFinal without the release.
+  bool lookups_planned_ = false;
+  size_t next_lookup_ = 0;
+  std::atomic<size_t> lookups_done_{0};
+  std::atomic<bool> lookups_ready_{false}, looked_up_{false};
+  size_t join_next_ = 0, join_at_ = 0;  // Where JoinCounts goes on.
   size_t chunk_rows_;
   size_t max_queued_bytes_;
   size_t max_queued_rows_;

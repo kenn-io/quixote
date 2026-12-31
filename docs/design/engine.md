@@ -363,10 +363,11 @@ distinct, and the keys alone choose the partition of a pair (`RadixGroupState::D
 So each partition counts its pairs for good, and the second step passes the counts on. A key
 with very many pairs would then keep one context busy while the others wait. Its partition is
 crowded: from then on its rows go to further partitions, which all columns of the pair choose.
-At the end the pairs that it already had move there too, so that no pair is in two places, and
-the counts of the further partitions are added up. A key can become frequent at any time, so
-nothing here relies on a sample. Without memory for the counts, the pairs go on to the second
-step, which then counts them.
+Then a pair can be in both. So at the end all contexts look up the pairs of the crowded
+partitions in the further ones, and those that are there too count only there. That copies no
+pair, which matters if the keys are long texts. Then the counts of both are added up. A key can
+become frequent at any time, so nothing here relies on a sample. Without memory for the counts,
+the pairs go on to the second step, which then counts them.
 
 With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
 in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All

@@ -26,18 +26,18 @@ using namespace quixote::detail;
 
 namespace {
 constexpr int64_t kRows = 30'000;
-// Partitions from a few groups on, with short queues.
+// Partitions from a few groups on, with short queues. A partition is crowded once it has `crowd` pairs.
 struct Small {
-  Small() {
+  explicit Small(size_t crowd = 1000) {
     PartitionedGroupingActivationGroups() = 300;
     PartitionHooks().chunk_rows = 64;
     PartitionHooks().queue_bytes = 64 << 10;
-    PartitionHooks().divide_rows = 1000;
-    PartitionHooks().divided_partitions = 0;
+    PartitionHooks().crowd_groups = crowd;
+    PartitionHooks().crowded_partitions = 0;
   }
   ~Small() {
     PartitionedGroupingActivationGroups() = 0;
-    PartitionHooks().chunk_rows = PartitionHooks().queue_bytes = PartitionHooks().divide_rows = 0;
+    PartitionHooks().chunk_rows = PartitionHooks().queue_bytes = PartitionHooks().crowd_groups = 0;
   }
 };
 
@@ -49,10 +49,11 @@ const std::vector<Rows> kKinds{{"no frequent key", "false", false},
                                {"nearly all of the later rows", "r > 6000 AND r % 50 > 0", true},
                                {"all of the last rows", "r > 20000", true},
                                {"only the last batch", "r >= 29500", {}}};
-std::string Made(const std::string& when, const std::string& often) {
+std::string Made(const std::string& when, const std::string& often, int64_t rows) {
+  const auto pairs = std::to_string(rows - 11);
   return "SELECT CASE WHEN " + when + " THEN " + often + " ELSE 'key ' || (r * 7919 % 4993) END AS t, CASE WHEN " + when +
-         " THEN " + (often == "NULL" ? "NULL" : "7") + " ELSE r * 7919 % 4993 * 100000000003 END AS k, r % 3 AS j, CASE WHEN r % 11 > 0 THEN r * 104729 % 29989 * 100000000003 END AS u, 'u ' || (r * 31 % 29989 // 2) AS s "
-         "FROM (SELECT range AS r FROM range(" + std::to_string(kRows) + ")) AS q";
+         " THEN " + (often == "NULL" ? "NULL" : "7") + " ELSE r * 7919 % 4993 * 100000000003 END AS k, r % 3 AS j, CASE WHEN r % 11 > 0 THEN r * 104729 % " + pairs + " // 2 * 100000000003 END AS u, 'u ' || (r * 31 % " + pairs + " // 2) AS s "
+         "FROM (SELECT range AS r FROM range(" + std::to_string(rows) + ")) AS q";
 }
 const std::vector<std::string> kQueries{"SELECT t, count(DISTINCT u) AS n FROM rows GROUP BY t", "SELECT k, count(DISTINCT s) AS n FROM rows GROUP BY k",
                                         "SELECT t, j, count(DISTINCT u) AS n FROM rows GROUP BY t, j", "SELECT t, count(*) AS n FROM (SELECT DISTINCT t, u FROM rows) AS q GROUP BY t",
@@ -78,9 +79,9 @@ struct Expected {
   std::vector<uint64_t> groups;
 };
 
-Table Make(const std::string& when, const std::string& often) {
+Table Make(const std::string& when, const std::string& often, int64_t rows = kRows) {
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  return InBatchesOf(500, maker.Sql(Made(when, often)).Collect());
+  return InBatchesOf(500, maker.Sql(Made(when, often, rows)).Collect());
 }
 // From a source of the application, which gives the batches in their order and does not say how many rows there will be. Few rows of a
 // table would stay in one hash table.
@@ -109,7 +110,7 @@ void EachPairCountsOnce() {
       for (size_t q = 0; q < kQueries.size(); ++q) {
         size_t moved = 0;
         for (uint64_t seed = 0; seed < 3; ++seed) {
-          const auto before = PartitionHooks().divided_partitions.load();
+          const auto before = PartitionHooks().crowded_partitions.load();
           const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
           order->Seed(seed);
           if (seed % 2) order->LetSomeWait(20);
@@ -121,7 +122,7 @@ void EachPairCountsOnce() {
           order->RunAll();
           const auto where = kind.name + ", " + often + ", seed " + std::to_string(seed) + ": " + kQueries[q];
           if (!Sums(table).SameRows(expected.sums[q])) throw std::runtime_error("other rows with " + where);
-          moved += PartitionHooks().divided_partitions - before;
+          moved += PartitionHooks().crowded_partitions - before;
           // The next stage gets each key once.
           const auto profile = *table.profile();
           const auto pairs = std::ranges::find(profile.operators, "Distinct", &OperatorProfile::name);
@@ -133,6 +134,31 @@ void EachPairCountsOnce() {
         if (kQueries[q].find(", j") == std::string::npos && kind.moves && *kind.moves != (moved > 0)) throw std::runtime_error(std::to_string(moved) + " partitions moved with " + kind.name + ": " + kQueries[q]);
       }
     }
+}
+
+// Larger partitions. In one, a single key has so many pairs that they are looked up in several steps. Nearly each of them comes twice,
+// often before and after the moment when the partition becomes crowded. In the others, all partitions are crowded and have so many
+// keys together that their counts are added up in several steps.
+void LargeCrowds() {
+  const auto rows = Make("r > 6000 AND r % 4 > 0", "'often'", 200'000);
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", rows);
+  auto queries = kQueries;
+  queries.push_back("SELECT s, count(DISTINCT u) AS n FROM rows GROUP BY s");
+  for (const size_t crowd : {40'000, 1'000}) {
+    const Small small(crowd);
+    for (size_t q = 0; q < queries.size(); ++q) {
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(q);
+      Session session(runtime, 512 << 20);
+      Register(session, rows);
+      auto query = QueryAccess::StartCollect(session.Sql(queries[q]), {});
+      order->RunAll();
+      if (!Sums(query.Finish()).SameRows(Sums(one.Sql(queries[q]).Collect()))) throw std::runtime_error("other rows with " + std::to_string(crowd) + " pairs: " + queries[q]);
+      order->RunAll();
+    }
+    CHECK(PartitionHooks().crowded_partitions >= (crowd == 1'000 ? 16 : 1));
+  }
 }
 
 // Threads that run at the same time, with memory for everything or for little, and with a directory for the disk or without one.
@@ -190,6 +216,7 @@ void CanBeCancelled() {
 
 int main() try {
   RUN(EachPairCountsOnce());
+  RUN(LargeCrowds());
   RUN(WithLittleMemory());
   RUN(CanBeCancelled());
 } catch (const std::exception& error) {
