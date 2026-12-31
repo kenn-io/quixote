@@ -6,6 +6,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
@@ -20,6 +21,8 @@
 #include "parquet/file_metadata.h"
 #include "parquet_pages.h"
 #include "query.h"
+#include "quixote/file.h"
+#include "quixote/parquet.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -51,14 +54,11 @@ struct TwelveGroups {
 };
 
 // Every read is a step of its own. `on_read` runs before it, and knows the row group and the column.
-struct WatchedFile final : parquet_scan::File {
+struct Watched {
   std::shared_ptr<const Bytes> bytes;
   std::vector<std::vector<parquet_scan::ColumnRange>> chunks;
   std::function<void(size_t group, size_t column)> on_read;
-  int64_t size() const override { return static_cast<int64_t>(bytes->size()); }
-  bool CanReadAvailable() const noexcept override { return false; }
-  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
-  void Read(int64_t offset, std::span<std::byte> to) const override {
+  void Read(int64_t offset, std::span<std::byte> to) const {
     if (on_read)
       for (size_t g = 0; g < chunks.size(); ++g)
         for (size_t c = 0; c < chunks[g].size(); ++c)
@@ -66,23 +66,47 @@ struct WatchedFile final : parquet_scan::File {
     std::memcpy(to.data(), bytes->data() + offset, to.size());
   }
 };
+struct WatchedFile final : parquet_scan::File {
+  explicit WatchedFile(std::shared_ptr<Watched> watched) : watched(std::move(watched)) {}
+  int64_t size() const override { return static_cast<int64_t>(watched->bytes->size()); }
+  bool CanReadAvailable() const noexcept override { return false; }
+  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> to) const override { watched->Read(offset, to); }
+  const std::shared_ptr<Watched> watched;
+};
+// The same for a file that the application reads.
+struct WatchedObject final : RandomAccessFile {
+  explicit WatchedObject(std::shared_ptr<Watched> watched) : watched(std::move(watched)) {}
+  uint64_t size() const override { return watched->bytes->size(); }
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
+    watched->Read(static_cast<int64_t>(offset), to);
+    return to.size();
+  }
+  const std::shared_ptr<Watched> watched;
+};
 
 struct Fixture {
-  explicit Fixture(const TwelveGroups& table, std::vector<RowRange> hidden = {}) {
-    std::tie(runtime, order) = ChosenOrder::Make({kContexts, kContexts, 256 << 20});
+  explicit Fixture(const TwelveGroups& table, std::vector<RowRange> hidden = {}, bool of_application = false) {
+    std::tie(runtime, order) = ChosenOrder::Make({kContexts, kContexts, 256 << 20}, ChosenOrder::Calls::AreSteps);
     session.emplace(runtime, 128 << 20);
     file->bytes = table.bytes;
-    const auto metadata = parquet_scan::ReadMetadata(*file, {});
+    const auto local = std::make_shared<WatchedFile>(file);
+    const auto metadata = parquet_scan::ReadMetadata(*local, {});
     for (const auto& group : metadata.groups) {
       auto& chunks = file->chunks.emplace_back();
       for (size_t c = 0; c < 6; ++c) chunks.push_back(group.Column(c));
     }
     CHECK(file->chunks.size() == kGroups);
-    plan = parquet_scan::MakeScan({{.file = file, .hidden = std::move(hidden)}}, RuntimeAccess::Ledger(RuntimeAccess::Bind(*session)));
+    if (of_application) {
+      scan = ScanParquet(*session, std::vector<ParquetFile>{{.file = std::make_shared<WatchedObject>(file)}});
+    } else {
+      scan = QueryAccess::Make(*session, std::make_shared<Input>(parquet_scan::MakeScan(
+          {{.file = local, .hidden = std::move(hidden)}}, RuntimeAccess::Ledger(RuntimeAccess::Bind(*session)))));
+    }
   }
   // The values of `row` in the result.
   std::vector<int64_t> Rows(const std::function<Query(const Query&)>& make) {
-    auto stream = make(QueryAccess::Make(*session, std::make_shared<Input>(plan))).Stream();
+    auto stream = make(*scan).Stream();
     std::vector<int64_t> rows;
     for (;;) {
       order->RunAll();
@@ -98,8 +122,8 @@ struct Fixture {
   std::shared_ptr<Runtime> runtime;
   ChosenOrder* order;
   std::optional<Session> session;
-  std::shared_ptr<WatchedFile> file = std::make_shared<WatchedFile>();
-  std::shared_ptr<ScanPlan> plan;
+  std::shared_ptr<Watched> file = std::make_shared<Watched>();
+  std::optional<Query> scan;
 };
 
 std::vector<int64_t> Expected(size_t limit, size_t offset = 0, const std::function<bool(size_t)>& passes = TwelveGroups::Passes) {
@@ -131,15 +155,16 @@ void ASlowFirstRowGroup(const TwelveGroups& table, uint64_t seed) {
 }
 
 // The two rows of the first page are enough. The filter has been to other row groups by then, and has found rows there too, but
-// nobody reads any other column for them. Those that are being read at that moment stop between two columns.
-void RowGroupsThatWereBegun(const TwelveGroups& table, uint64_t seed) {
-  Fixture f(table);
+// nobody reads any other column for them. One of these row groups has just begun with that: it stops before the next column.
+void RowGroupsThatWereBegun(const TwelveGroups& table, uint64_t seed, bool of_application) {
+  Fixture f(table, {}, of_application);
   f.order->Seed(seed);
   size_t behind = 0;
-  bool known = false;
+  bool known = false, waited = false;
   f.file->on_read = [&](size_t group, size_t column) {
     if (!group && column) known = true;
     else if (known && column) ++behind;
+    else if (column && !std::exchange(waited, true)) while (!known && f.order->RunSteps(1)) {}
   };
   CHECK(f.Rows([](const Query& scan) { return Matches(scan).Limit(2); }) == Expected(2));
   CHECK(known && !behind);
@@ -184,15 +209,18 @@ void OnlyRightUnderTheLimit(const TwelveGroups& table) {
   CHECK(f.Rows([](const Query& scan) { return Matches(scan).Sort({{"row", true}}).Limit(2); }) == (std::vector<int64_t>{11999, 11600}));
   CHECK(f.Rows([](const Query& scan) { return Matches(scan).Select({Col("row").Modulo(Lit(int64_t{10})).Alias("row")}).Distinct().Sort({{"row"}}).Limit(3); }) ==
         (std::vector<int64_t>{0, 1, 9}));
-  CHECK(f.Rows([](const Query& scan) { return Matches(scan).Select({Col("row").Sum()}).Limit(1); }).size() == 1);
+  const auto rows = Expected(kRows);
+  CHECK(f.Rows([](const Query& scan) { return Matches(scan).Select({Col("row").Sum()}).Limit(1); }) ==
+        (std::vector<int64_t>{std::accumulate(rows.begin(), rows.end(), int64_t{0})}));
   CHECK(f.Rows([](const Query& scan) { return Matches(scan).Limit(0); }).empty());
 }
 }  // namespace
 
 int main() {
+  parquet_scan::HostReadAhead().window = 0;  // Column by column, as without memory to read ahead.
   for (const bool index : {false, true}) {
     const TwelveGroups table({.group_rows = kGroup, .page_rows = 200, .index = index});
-    for (uint64_t seed = 0; seed < 50; ++seed) ASlowFirstRowGroup(table, seed), RowGroupsThatWereBegun(table, seed);
+    for (uint64_t seed = 0; seed < 50; ++seed) ASlowFirstRowGroup(table, seed), RowGroupsThatWereBegun(table, seed, false), RowGroupsThatWereBegun(table, seed, true);
     AnyOrder(table);
     OnlyRightUnderTheLimit(table);
   }

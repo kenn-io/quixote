@@ -4270,7 +4270,7 @@ void State::ReadHostPages(Context& context) {
   }
   if (room) FetchRanges(query, context, std::move(wanted), urgent, needed, room);
   for (auto& column : context.columns) {
-    if (query.IsTerminal()) return;
+    if (query.IsTerminal() || PastEnd(context)) return;
     if (column.input.pending()) context.host->Read(column.input.read_offset(), column.input.read_buffer());
   }
 }
