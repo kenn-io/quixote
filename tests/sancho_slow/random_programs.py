@@ -1160,7 +1160,7 @@ def write_file(sqltest, path, seed, count, counts):
         for program, core in zip(programs, listed, strict=True):
             try:
                 # The other kinds only add floats of which every order gives the same.
-                found.append(an_answer(file, core) if asked(core) and not (definitions and adds_floats(core)) else None)
+                found.append(an_answer(file, core) if asked(core) and not ((definitions or made) and adds_floats(core)) else None)
             except NeverMissing as error:
                 report({program: str(error)})
                 found.append(None)
