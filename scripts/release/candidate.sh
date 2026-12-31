@@ -99,21 +99,27 @@ uv pip install -q --target "$work/tools" "uv==$(uv --version | cut -d ' ' -f 2)"
 docker build -q -t quixote-release-arm - < "$here/inside/arm.Dockerfile" > /dev/null || exit 1
 export UV_NO_PROGRESS=1
 
+almalinux=almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+ubuntu=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+debian=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# Arch rebuilds its latest tag every week, so its image could never wait seven days. Its dated tags can.
+arch=archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+
 # Each Python with each set of libraries, on the oldest glibc that the packages promise.
-container almalinux:8 /inside/pythons.sh "${pythons[@]}" || exit 1
+container "$almalinux" /inside/pythons.sh "${pythons[@]}" || exit 1
 for libraries in all none pyarrow pandas polars adbc; do
   for python in "${pythons[@]}"; do
-    check "python-$python-$libraries" container almalinux:8 /inside/environment.sh "$python" "$libraries"
+    check "python-$python-$libraries" container "$almalinux" /inside/environment.sh "$python" "$libraries"
   done
 done
 # As a distribution installs Python packages and builds C++ programs.
-check pip-almalinux-8 distribution almalinux:8 /inside/pip.sh python3.12
-check pip-ubuntu-24.04 distribution ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 /inside/pip.sh python3
-check pip-debian distribution debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 /inside/pip.sh python3
-check sdk-ubuntu-24.04 distribution ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 /inside/sdk.sh
-check sdk-debian distribution debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 /inside/sdk.sh
-check sdk-arch distribution archlinux:latest /inside/sdk.sh
-check driver-by-dbc container almalinux:8 /inside/dbc.sh
+check pip-almalinux-8 distribution "$almalinux" /inside/pip.sh python3.12
+check pip-ubuntu-24.04 distribution "$ubuntu" /inside/pip.sh python3
+check pip-debian distribution "$debian" /inside/pip.sh python3
+check sdk-ubuntu-24.04 distribution "$ubuntu" /inside/sdk.sh
+check sdk-debian distribution "$debian" /inside/sdk.sh
+check sdk-arch distribution "$arch" /inside/sdk.sh
+check driver-by-dbc container "$almalinux" /inside/dbc.sh
 # There may be no ARM machine here. The job of the packages has tested them on one. The emulator tries the oldest and the newest Python.
 check arm-files python3 -I "$here/arm_files.py" "$packages/quixote-wheels-linux-aarch64/linux-aarch64" "$packages/quixote-sdk-linux-aarch64"
 check arm-3.11 on_arm 3.11

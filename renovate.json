@@ -12,10 +12,14 @@
       "groupSlug": "docker-images"
     },
     {
-      "description": ["Release checks name the Ubuntu release that they cover, so only its digest updates."],
-      "matchPackageNames": ["ubuntu"],
+      "description": ["Release checks name the Ubuntu and AlmaLinux releases that they cover, so only their digests update."],
+      "matchPackageNames": ["almalinux", "ubuntu"],
       "matchUpdateTypes": ["major", "minor", "patch"],
       "enabled": false
+    },
+    {
+      "matchPackageNames": ["archlinux"],
+      "versioning": "regex:^base-(?<minor>\\d{8})\\.(?<patch>\\d+)\\.(?<build>\\d+)$"
     }
   ]
 }
