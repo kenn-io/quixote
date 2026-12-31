@@ -35,7 +35,7 @@ Int128 DivideRounding(Int128 value, Int128 divisor, bool up) {
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 
-// The nanoseconds between two neighbouring values of a date, timestamp or time.
+// The nanoseconds between two neighbouring values of a date or of a type with a unit.
 Int128 TickNanos(const Type& key) {
   return key.is_date() ? Int128(86'400'000'000'000) / TicksPerDay(key) : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
 }
@@ -50,10 +50,11 @@ Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
                          {"second", 0, 1'000'000'000}, {"millisecond", 0, 1'000'000}, {"microsecond", 0, 1000}, {"nanosecond", 0, 1}};
   const auto it = std::ranges::find(units, unit, &Unit::name);
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid interval unit: " + unit);
-  if (!key.is_date() && !key.is_time() && key.id() != TypeId::Timestamp)
-    throw EngineError(ErrorCode::Type, "an interval frame offset requires a date, timestamp or time order key");
+  if (!key.is_date() && !key.has_unit())
+    throw EngineError(ErrorCode::Type, "an interval frame offset requires an order key of dates, timestamps, times or lengths of time");
   if (it->months) {
-    if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
+    if (key.is_time() || key.is_duration())
+      throw EngineError(ErrorCode::Type, "a frame over " + std::string(key.is_time() ? "times of day" : "lengths of time") + " has no offset in units of a " + unit);
     return {SaturatingMultiply(count, it->months), 0};
   }
   return {0, Int128(count) * it->nanos};
@@ -788,7 +789,7 @@ class CountInFrame : public FrameFunction {
 void SetExact(FixedOutput& output, size_t row, const WindowFunction& function, Type type, const DecimalSum& sum,
               uint64_t count) {
   if (!count) return output.SetNull(row);
-  if (type == Type::Float64)
+  if (BaseAggregateOp(function.op) == Op::Avg || type == Type::Float64)
     return output.Set(row, static_cast<int64_t>(FinishExtended(*function.aggregate, {0, count}, &sum, {})));
   Int128 value;
   if (!sum.Get(type, value)) ThrowWindowSum(function, type);

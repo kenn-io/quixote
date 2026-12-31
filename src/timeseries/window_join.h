@@ -35,7 +35,7 @@ struct RangeInputs {
   BoundPlan plan;
   RangeAggregates aggregates;
   std::vector<Field> outputs;  // The results, with their names.
-  NestedKeys nested;  // For each result that is the key of a nested value, the type of that. See BindNestedValues.
+  NestedKeys nested;  // For each result that is the key of a nested value or a sum of lengths of time, the type of that. See BindNestedValues.
   std::vector<std::string> keys;
 };
 RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::string>& keys, const std::string& time,

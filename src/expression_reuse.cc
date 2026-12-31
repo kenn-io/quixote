@@ -69,7 +69,9 @@ class Numbering {
   static bool SameOperator(const BoundExpr& a, const BoundExpr& b) {
     return a.op == b.op && a.type == b.type && a.nullable == b.nullable && a.column == b.column &&
            a.value == b.value && a.decimal == b.decimal && a.text == b.text && a.length == b.length &&
-           (a.membership == b.membership || (a.membership && b.membership && *a.membership == *b.membership));
+           (a.membership == b.membership || (a.membership && b.membership && *a.membership == *b.membership)) &&
+           // For a cast, those of the parts follow from the types.
+           (a.op != Op::ListApply || std::ranges::equal(a.part_casts, b.part_casts, [](const auto& x, const auto& y) { return BoundExprEqual(x, y); }));
   }
   // Of all values, or lists that differ in one value would all be compared with each other. The copies of an
   // expression share a list, which can be very long, so it is read once.

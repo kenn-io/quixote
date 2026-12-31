@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "cells.h"
+#include "list_apply.h"
 #include "quixote/error.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
@@ -70,6 +71,7 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   quixote::detail::sort_step_rows.free = 1 << 10;  // A sort can stay in memory with little of it, and has to go to disk late.
   quixote::detail::HeapsBytes() = 1;
   quixote::sql::RowsWorthALook() = 1;
+  quixote::detail::ElementsAtOnce() = 3;
   return MakeTestRuntime(options);
 }
 

@@ -74,6 +74,7 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
+  `datetime.timedelta` to a Duration in microseconds,
   `decimal.Decimal` to Decimal128, and a naive or UTC
   `datetime.datetime` to a microsecond timestamp. Use helpers such as
   `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
@@ -84,7 +85,11 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
   `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
   `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.time("us")`,
-  `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+  `qe.Type.duration("us")`, `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+- Subtract two times to get the length between them, as in
+  `trips.filter(qe.col("dropoff") - qe.col("pickup") > timedelta(minutes=5))`. It is a
+  `timedelta` in Python and a `duration` in Arrow, pandas and Polars. See
+  [lengths of time](semantics.md#lengths-of-time).
 - A cast rounds, as in SQL: 2.7 becomes 3 as an Int64. Polars, NumPy and pandas drop the
   digits and give 2. Pass `rounding="truncate"` for that. `try_cast()` gives null for a value
   that cannot be converted, where `cast()` raises an error.

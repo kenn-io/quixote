@@ -305,6 +305,12 @@ two-phase plan, so it also helps queries that filter on their only payload.
   source position when there is only one key, in a `TopKCutoff`
   (`src/topk_cutoff.h`). Readers take a snapshot without a lock. An old
   snapshot keeps too many rows but never too few.
+- **Few heaps for few rows.** A context takes a heap only for one batch, and
+  the one that was used last. So if a filter leaves few rows, one or two heaps
+  get them all, and the bound is there after the first `K + OFFSET` of them.
+  With a heap for each context it came after about that many for each: with 192
+  threads and `LIMIT 10`, 1,500 rows passed the filter and not 60, and the scan
+  read six times as much. If many batches come at once, as many heaps are in use.
 - **Row groups.** The scan starts with the groups whose statistics allow the
   best keys. It skips a group whose best key sorts after the bound, and leaves
   a group part way through once the rest of it cannot win.

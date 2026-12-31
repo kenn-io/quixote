@@ -1,0 +1,319 @@
+# list_transform and list_filter compute something for each element of a list, and a list comprehension is another way to write both.
+statement ok
+CREATE TABLE posts AS
+SELECT * FROM (VALUES
+  (1, [3, NULL, 1], 10, [{'name': 'sql', 'n': 4}, {'name': NULL, 'n': 9}]),
+  (2, [], 20, [NULL, {'name': 'c++', 'n': 1}]),
+  (3, NULL, 30, NULL),
+  (4, [5], 0, []),
+  (5, [2, 4, 6, 8], NULL, [{'name': 'arrow', 'n': NULL}])) AS v(id, l, k, tags)
+
+query
+SELECT id, list_transform(l, lambda x: x * 2) AS double, [x * 2 FOR x IN l] AS same FROM posts ORDER BY id
+----
+id int64  double list<item: int64>  same list<item: int64>
+1         [6, NULL, 2]              [6, NULL, 2]
+2         []                        []
+3         NULL                      NULL
+4         [10]                      [10]
+5         [4, 8, 12, 16]            [4, 8, 12, 16]
+
+query
+SELECT id, list_filter(l, lambda x: x > 2) AS large, [x FOR x IN l IF x > 2] AS same, [x IS NULL FOR x IN l] AS missing FROM posts ORDER BY id
+----
+id int64  large list<item: int64>  same list<item: int64>  missing list<item: boolean>
+1         [3]                      [3]                     [false, true, false]
+2         []                       []                      []
+3         NULL                     NULL                    NULL
+4         [5]                      [5]                     [false]
+5         [4, 6, 8]                [4, 6, 8]               [false, false, false, false]
+
+query
+SELECT id, [t.name FOR t IN tags] AS names, [t.name FOR t IN tags IF t.n > 3] AS some, [upper(t.name) || '!' FOR t IN tags] AS loud FROM posts ORDER BY id
+----
+id int64  names list<item: utf8>  some list<item: utf8>  loud list<item: utf8>
+1         ["sql", NULL]           ["sql", NULL]          ["SQL!", NULL]
+2         [NULL, "c++"]           []                     [NULL, "C++!"]
+3         NULL                    NULL                   NULL
+4         []                      []                     []
+5         ["arrow"]               []                     ["ARROW!"]
+
+# The names that DuckDB has besides.
+query
+SELECT list_apply(l, lambda x: -x) AS a, array_transform(l, lambda x: -x) AS b, array_apply(l, lambda x: -x) AS c, apply(l, lambda x: -x) AS d,
+       array_filter(l, lambda x: x < 4) AS e, filter(l, lambda x: x < 4) AS f FROM posts WHERE id = 5
+----
+a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e list<item: int64>  f list<item: int64>
+[-2, -4, -6, -8]     [-2, -4, -6, -8]     [-2, -4, -6, -8]     [-2, -4, -6, -8]     [2]                  [2]
+
+# The place of an element is the second name. It counts from 1, and also those that the condition drops.
+query
+SELECT id, list_transform(l, lambda x, i: i) AS places, [x + i FOR x, i IN l] AS sums, list_filter(l, lambda x, i: i % 2 = 0) AS even, [i FOR x, i IN l IF x > 2] AS found FROM posts ORDER BY id
+----
+id int64  places list<item: int64>  sums list<item: int64>  even list<item: int64>  found list<item: int64>
+1         [1, 2, 3]                 [4, NULL, 4]            [NULL]                  [1]
+2         []                        []                      []                      []
+3         NULL                      NULL                    NULL                    NULL
+4         [1]                       [6]                     []                      [1]
+5         [1, 2, 3, 4]              [3, 6, 9, 12]           [4, 8]                  [2, 3, 4]
+
+# Columns of the row, and what is computed from them.
+query
+SELECT id, [x + k FOR x IN l] AS more, [x FOR x IN l IF x < k / 5] AS less, [k FOR x IN l] AS k, ['a' FOR x IN l] AS a FROM posts ORDER BY id
+----
+id int64  more list<item: int64>    less list<item: int64>  k list<item: int64>       a list<item: utf8>
+1         [13, NULL, 11]            [1]                     [10, 10, 10]              ["a", "a", "a"]
+2         []                        []                      []                        []
+3         NULL                      NULL                    NULL                      NULL
+4         [5]                       []                      [0]                       ["a"]
+5         [NULL, NULL, NULL, NULL]  []                      [NULL, NULL, NULL, NULL]  ["a", "a", "a", "a"]
+
+# A NULL condition drops the element, and a NULL element stays without one.
+query
+SELECT list_filter([1, NULL, 3], lambda x: x <> 1) AS a, list_filter([1, NULL], lambda x: NULL) AS b, list_filter([1, NULL], lambda x: x IS NULL) AS c, [x FOR x IN [1, NULL]] AS d
+----
+a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>
+[3]                  []                   [NULL]               [1, NULL]
+
+# Two functions over the same list are not one, and each may stand anywhere.
+query
+SELECT id, [x + 1 FOR x IN l] AS a, [x + 2 FOR x IN l] AS b, len([x FOR x IN l IF x > 2]) AS n FROM posts WHERE len([x FOR x IN l IF x > 2]) > 0 ORDER BY [x + 1 FOR x IN l][1] DESC
+----
+id int64  a list<item: int64>  b list<item: int64>  n int64
+4         [6]                  [7]                  1
+1         [4, NULL, 2]         [5, NULL, 3]         1
+5         [3, 5, 7, 9]         [4, 6, 8, 10]        3
+
+# Lists in lists. The inner one can read the outer element, and gives the same name another meaning.
+query
+SELECT id, [[x * y FOR y IN l IF y <> x] FOR x IN l] AS products, [[x FOR x IN [x, x + 1]] FOR x IN l] AS pairs FROM posts WHERE id IN (1, 4) ORDER BY id
+----
+id int64  products list<item: list<item: int64>>  pairs list<item: list<item: int64>>
+1         [[3], [], [3]]                          [[3, 4], [NULL, NULL], [1, 2]]
+4         [[]]                                    [[5, 6]]
+
+# The innermost of three reads both elements and both places around it.
+query
+SELECT [[[a * c + b * c + a FOR c IN [100, 200]] FOR b IN [10]] FOR a IN [1, 2]] AS v, [[[i * 100 + j * 10 + k FOR c, k IN [0, 0]] FOR b, j IN [0]] FOR a, i IN [0, 0]] AS places,
+       [[[len(a) + len(b) FOR c IN ['z']] FOR b IN ['yy']] FOR a IN ['x']] AS texts
+----
+v list<item: list<item: list<item: int64>>>  places list<item: list<item: list<item: int64>>>  texts list<item: list<item: list<item: int64>>>
+[[[1101, 2201]], [[1202, 2402]]]             [[[111, 112]], [[211, 212]]]                      [[[3]]]
+
+query
+SELECT [[x + i * 10 + j * 100 + k FOR x, j IN y] FOR y, i IN [[1, 2], [], NULL, [3]]] AS v FROM posts WHERE id = 1
+----
+v list<item: list<item: int64>>
+[[121, 222], [], NULL, [153]]
+
+query
+SELECT list_transform(list_filter([5, 1, 7], lambda x: x > 2), lambda y: {'v': y, 'all': [z - y FOR z IN [5, 1, 7]]}) AS v
+----
+v list<item: struct<v: int64, all: list<item: int64>>>
+[{v: 5, all: [0, -4, 2]}, {v: 7, all: [-2, -6, 0]}]
+
+# Structs, texts and numbers of other types.
+query
+SELECT [{'x': x, 'id': id} FOR x IN l] AS a, [x::DOUBLE / 4 FOR x IN l] AS b, [x::DECIMAL(5, 2) FOR x IN l] AS c, [x > 2 FOR x IN l] AS d, [DATE '2026-01-01' + x FOR x IN l] AS e FROM posts WHERE id = 1
+----
+a list<item: struct<x: int64, id: int64>>         b list<item: float64>  c list<item: decimal128(5, 2)>  d list<item: boolean>  e list<item: date32>
+[{x: 3, id: 1}, {x: NULL, id: 1}, {x: 1, id: 1}]  [0.75, NULL, 0.25]     [3.00, NULL, 1.00]              [true, NULL, false]    [2026-01-04, NULL, 2026-01-02]
+
+query
+SELECT [x.a FOR x IN [{'a': [1, 2]}, {'a': NULL}]] AS a, [x.a[1] FOR x IN [{'a': [1, 2]}, {'a': NULL}]] AS b, [m['k'] FOR m IN [MAP {'k': 1}, MAP {'j': 2}]] AS c
+----
+a list<item: list<item: int64>>  b list<item: int64>  c list<item: int64>
+[[1, 2], NULL]                   [1, NULL]            [1, NULL]
+
+# The elements are whole numbers if the list has no others, also where they need a DECIMAL.
+query
+SELECT [(x // 10)::BIGINT FOR x IN [25, 18446744073709551616]] AS a, ([x + 1 FOR x IN [25, 18446744073709551616]][1] // 10)::BIGINT AS b, [25 FOR x IN [1.5]][1] // 10 AS c
+----
+a list<item: int64>       b int64  c int64
+[2, 1844674407370955161]  2        2
+
+query
+SELECT [typeof(x) FOR x IN [1.5, 2.5]] AS a, [[typeof(x) || typeof(y) || typeof([x]) FOR x IN y] FOR y IN [['a'], ['b']]] AS b, [typeof(k + i) FOR x, i IN l] AS c FROM posts WHERE id = 4
+----
+a list<item: utf8>                b list<item: list<item: utf8>>  c list<item: utf8>
+["DECIMAL(2,1)", "DECIMAL(2,1)"]  [["VARCHARVARCHAR[]VARCHAR[]"], ["VARCHARVARCHAR[]VARCHAR[]"]]  ["BIGINT"]
+
+# What is computed only for some rows or elements fails only for these.
+query
+SELECT id, [10 // x FOR x IN l IF x <> 5] AS a, CASE WHEN id <> 4 THEN [10 // (x - 5) FOR x IN l] END AS b FROM posts ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: int64>
+1         [3, 10]              [-5, NULL, -2]
+2         []                   []
+3         NULL                 NULL
+4         []                   NULL
+5         [5, 2, 1, 1]         [-3, -10, 10, 3]
+
+query
+SELECT [10 // (x - 5) FOR x IN l] AS v FROM (SELECT * FROM posts WHERE id < 4) p ORDER BY id
+----
+v list<item: int64>
+[-5, NULL, -2]
+[]
+NULL
+
+query
+SELECT [10 // (k - 30) + x FOR x IN l] AS v FROM posts ORDER BY id
+----
+v list<item: int64>
+[3, NULL, 1]
+[]
+NULL
+[5]
+[NULL, NULL, NULL, NULL]
+
+statement error Invalid
+SELECT [10 // (x - 5) FOR x IN l] FROM posts
+----
+division by zero
+
+statement error Invalid
+SELECT list_filter(l, lambda x: 10 // (x - 5) > 0) FROM posts
+----
+division by zero
+
+statement error Invalid
+SELECT [[CAST(CAST(x AS VARCHAR) || 'z' AS INTEGER) FOR x IN l] FOR y IN [1]] FROM posts
+----
+a string cannot be converted to int32
+
+# With groups, aggregates and subqueries, each computed once for the row.
+query
+SELECT k > 10 AS large, [x + max(k) FOR x IN list(id ORDER BY id)] AS v FROM posts WHERE k IS NOT NULL GROUP BY k > 10 ORDER BY large
+----
+large boolean  v list<item: int64>
+false          [11, 14]
+true           [32, 33]
+
+query
+SELECT [x + 1 FOR x IN l] AS v, count(*) AS n FROM posts WHERE id > 3 GROUP BY [x + 1 FOR x IN l] ORDER BY v[1]
+----
+v list<item: int64>  n int64
+[3, 5, 7, 9]         1
+[6]                  1
+
+# DuckDB has no subquery here.
+skipif duckdb
+query
+SELECT id, [x + (SELECT max(k) FROM posts) FOR x IN l] AS v, [x FOR x IN l IF x > (SELECT count(*) FROM posts q WHERE q.id < p.id)] AS w FROM posts p ORDER BY id
+----
+id int64  v list<item: int64>  w list<item: int64>
+1         [33, NULL, 31]       [3, 1]
+2         []                   []
+3         NULL                 NULL
+4         [35]                 [5]
+5         [32, 34, 36, 38]     [6, 8]
+
+query
+SELECT u.x, count(*) AS n FROM posts, unnest([x % 3 FOR x IN l IF x IS NOT NULL]) AS u(x) GROUP BY u.x ORDER BY u.x
+----
+x int64  n int64
+0        2
+1        2
+2        3
+
+query
+SELECT a.id, [x FOR x IN a.l IF x = b.id] AS v FROM posts a JOIN posts b ON len([x FOR x IN a.l IF x = b.id]) > 0 ORDER BY a.id, b.id
+----
+id int64  v list<item: int64>
+1         [1]
+1         [3]
+4         [5]
+5         [2]
+5         [4]
+
+# An element has the name of a column or a table.
+query
+SELECT [id FOR id IN l] AS a, [k + id FOR k IN l] AS b, list_transform(l, lambda "Big Name": "big name" + 1) AS c FROM posts WHERE id = 5
+----
+a list<item: int64>  b list<item: int64>  c list<item: int64>
+[2, 4, 6, 8]         [7, 9, 11, 13]       [3, 5, 7, 9]
+
+query
+SELECT l FROM (SELECT [x FOR x IN l IF x > 100] AS l FROM posts) v WHERE l IS NOT NULL AND len(l) = 0 LIMIT 1
+----
+l list<item: int64>
+[]
+
+# DuckDB has a type for bare NULLs, and gives it these lists.
+skipif duckdb
+query
+SELECT list_transform(NULL, lambda x: x + 1) IS NULL AS a, [x FOR x IN []] AS b, [NULL FOR x IN [1, 2]] AS c, len(list_transform([], lambda x: x)) AS n
+----
+a boolean  b list<item: int32>  c list<item: int32>  n int64
+true       []                   [NULL, NULL]         0
+
+# The values that have no type take it from what they meet.
+query
+SELECT [NULL FOR x IN [1, 2]]::DATE[] AS a, list_filter([NULL, NULL], lambda x, i: i > 1)::DATE[] AS b, [{'d': NULL, 'x': x} FOR x IN [1]]::STRUCT(d DATE, x BIGINT)[] AS c,
+       [x FOR x IN [{'d': NULL, 'n': 1}]]::STRUCT(d DATE, n BIGINT)[] AS d, [x.d FOR x IN [{'d': NULL}]]::DATE[] AS e, [x FOR x IN [[], [NULL]]]::DATE[][] AS f, [[] FOR x IN [1]]::DATE[][] AS g
+----
+a list<item: date32>  b list<item: date32>  c list<item: struct<d: date32, x: int64>>  d list<item: struct<d: date32, n: int64>>  e list<item: date32>  f list<item: list<item: date32>>  g list<item: list<item: date32>>
+[NULL, NULL]          [NULL]                [{d: NULL, x: 1}]                          [{d: NULL, n: 1}]                          [NULL]                [[], [NULL]]                      [[]]
+
+query
+SELECT CASE WHEN id = 4 THEN [DATE '2026-01-01'] ELSE [NULL FOR x IN l] END AS a, coalesce([x FOR x IN [NULL]][1], 'a') AS b, [NULL FOR x IN l] || ['b'] AS c FROM posts WHERE id IN (1, 4) ORDER BY id
+----
+a list<item: date32>  b utf8  c list<item: utf8>
+[NULL, NULL, NULL]    a       [NULL, NULL, NULL, "b"]
+[2026-01-01]          a       [NULL, "b"]
+
+# With the elements of its own list a value can be a constant.
+query
+SELECT count(*) AS n FROM range(len([[x + y FOR y IN [x, 1]] FOR x IN [1, 2]]))
+----
+n int64
+2
+
+# FOR can be the name of a column or a field.
+query
+SELECT [t.for] AS a, [1, t.for + 1] AS b, [s.for FOR s IN [{'for': 3}]] AS c, [t.for + x FOR x IN [t.for]] AS d FROM (SELECT 1 AS "for") t
+----
+a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>
+[1]                  [1, 2]               [3]                  [2]
+
+# A name that is only one inside of the parser.
+statement error NotImplemented
+SELECT __list_apply([1])
+----
+unknown SQL function: __list_apply
+
+statement error Invalid
+SELECT list_transform(l, x -> x + 1) FROM posts
+----
+the arrow of a lambda is not supported; write
+
+statement error Invalid
+SELECT list_transform(l, 5) FROM posts
+----
+list_transform needs a lambda, as in list_transform(l, lambda x: x + 1)
+
+statement error Type
+SELECT list_filter(k, lambda x: x > 1) FROM posts
+----
+list_filter requires a list, got
+
+statement error Invalid
+SELECT list_transform(l, lambda x, y, z: x) FROM posts
+----
+a lambda for a list has one or two names
+
+statement error NotImplemented
+SELECT list_transform(l, lambda x: (SELECT max(k) FROM posts WHERE id = x)) FROM posts
+----
+which a subquery inside the function cannot read
+
+statement error Invalid
+SELECT list_transform(l, lambda x: sum(x)) FROM posts
+----
+which an aggregate or a window function inside of the lambda cannot read
+
+statement error Invalid
+SELECT x, [x FOR x IN l] FROM posts
+----
+x

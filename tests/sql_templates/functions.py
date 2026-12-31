@@ -272,7 +272,7 @@ def dates(file):
     # Not two seconds in a column named fortnight.
     file.refused("Invalid", "unknown unit 'fortnight'", "SELECT ts + INTERVAL '2' fortnight FROM t")
     file.refused("NotImplemented", "INTERVAL does not support fractions of months, quarters or years", "SELECT ts + INTERVAL '1.5 months' FROM t")
-    file.refused("NotImplemented", "write them as one", "SELECT INTERVAL '1 day' + INTERVAL '1 month' + ts FROM t")
+    file.refused("Invalid", "Write a sum of two as one", "SELECT INTERVAL '1 day' + INTERVAL '1 month' + ts FROM t")
     file.refused("Invalid", "time_bucket requires a positive interval", "0 days", "-1 day", form="SELECT time_bucket(INTERVAL '{}', ts) FROM t")
     file.refused("NotImplemented", "time_bucket cannot mix months with days or time", "SELECT time_bucket(INTERVAL '1 month 1 day', ts) FROM t")
 
