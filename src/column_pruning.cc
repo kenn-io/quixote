@@ -583,6 +583,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     out->upstream = std::move(pruned_upstream);
     out->aggregate = true;
     out->many_groups = stage.many_groups;
+    out->look = stage.look;
     out->distinct = stage.distinct;
     out->predicates.reserve(stage.predicates.size());
     for (const auto& p : stage.predicates) out->predicates.push_back(remap(p));

@@ -1245,7 +1245,13 @@ void QueryState::Wake() noexcept {
   runtime_->PumpTasksLocked(lock);
 }
 
-void QueryState::StartIO(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), false); }
+void QueryState::StartIO(std::size_t index, std::function<void()> body) {
+  if (auto* const failed = failed_reads_; failed && body)
+    body = [failed, read = std::move(body)] {
+      try { read(); } catch (...) { failed->store(true, std::memory_order_release); }
+    };
+  QueueIO(index, std::move(body), false);
+}
 void QueryState::StartPublish(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), true); }
 
 void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool publish) {

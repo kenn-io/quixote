@@ -72,6 +72,9 @@ class QueryState {
   // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
+  // For a part of the query that it can do without. From now on, an exception of a read sets `failed` and does not end the
+  // query. The context goes on as after any read. Null ends that. Only while no context reads or is about to.
+  void ForgiveReads(std::atomic<bool>* failed) noexcept { failed_reads_ = failed; }
   // Runs code of the host, which can wait forever: the next read of a source, a call of a function. Only for a
   // context that runs. The call has a thread of its own and belongs to no context: one that waited for it could not
   // hand on the rows that it holds. `body` wakes the query when there is something to do. The query does not end while
@@ -182,6 +185,7 @@ class QueryState {
   void QueueIO(std::size_t index, std::function<void()> body, bool publish);
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
+  std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;

@@ -340,7 +340,7 @@ void OthersTakeTheRestOfABatch() {
   channel->internal_sink = true;
   const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()}));
   const auto output = std::make_shared<OutputState>();
-  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit, {}, true).invoke;
+  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit, {}, {.spill = true}).invoke;
   size_t asleep = 0;
   bool alone = false;
   std::vector<int> steps(kContexts);
@@ -386,7 +386,7 @@ void LongTextsWaitForRoom() {
     const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t WHERE c > 0");
     const auto& data = QueryAccess::Data(sql);
     const auto output = std::make_shared<OutputState>();
-    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit, {}, true).invoke;
+    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit, {}, {.spill = true}).invoke;
     const auto ended = [&] {
       std::lock_guard lock(output->mutex);
       return output->table.has_value();
