@@ -472,6 +472,21 @@ std::map<std::string, Value> NamedParams(nb::handle values) {
   }
   return params;
 }
+// The texts of the files that a program uses, by their names. Quixote opens none, so a path is no text.
+std::map<std::string, std::string> Files(nb::handle values) {
+  std::map<std::string, std::string> files;
+  if (values.is_none()) return files;
+  constexpr auto kForm = "files must be a mapping of names to texts, such as files={\"library/bars.sancho\": text}";
+  if (!PyDict_Check(values.ptr()) && !nb::isinstance(values, nb::module_::import_("collections.abc").attr("Mapping"))) throw nb::type_error(kForm);
+  const auto items = nb::steal<nb::list>(PyMapping_Items(values.ptr()));
+  if (!items.is_valid()) throw nb::python_error();
+  for (nb::handle item : items) {
+    auto [name, text] = nb::cast<std::pair<nb::object, nb::object>>(item);
+    if (!PyUnicode_Check(name.ptr()) || !PyUnicode_Check(text.ptr())) throw nb::type_error(kForm);
+    files.insert_or_assign(nb::cast<std::string>(name), nb::cast<std::string>(text));
+  }
+  return files;
+}
 // The values for the parameters of a statement.
 sql::ParamValues Params(nb::handle values) {
   sql::ParamValues params;
@@ -964,27 +979,32 @@ void Bind(nb::module_& module) {
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
        "(when tables is omitted) to resolve missing unqualified names from the caller's Python scope.\n"
        "Use execute() for DDL.")
-    .def("sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
+    .def("sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables, nb::handle files) {
       const auto extra = SqlTables(self, tables);
       const auto params = NamedParams(values);
+      const auto texts = Files(files);
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(self.value->Sancho(program, params, extra), self.value);
-    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
+      return std::make_unique<PyQuery>(self.value->Sancho(program, params, extra, texts), self.value);
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(), "files"_a = nb::none(),
        "EXPERIMENTAL: this and the language can still change. Plan a program in Sancho, a language for\n"
        "time series and tables, as a lazy Query for its last table. Its inputs are the tables that\n"
        "sql() finds by the same names. params has a value for each parameter of the program by its name,\n"
-       "and tables maps extra names to sources for this program only.")
-    .def("check_sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables) {
+       "and tables maps extra names to sources for this program only. files has the texts of the files that\n"
+       "the program uses, by the names that it gives them. They are only names: Quixote opens no file.")
+    .def("check_sancho", [](PySession& self, std::string_view program, nb::handle values, nb::handle tables, nb::handle files) {
       const auto extra = SqlTables(self, tables);
       const auto params = NamedParams(values);
+      const auto texts = Files(files);
       std::vector<SanchoMistake> mistakes;
       {
         WithoutGil unlock;
-        mistakes = self.value->CheckSancho(program, params, extra);
+        mistakes = self.value->CheckSancho(program, params, extra, texts);
       }
       nb::list out;
       for (const auto& mistake : mistakes) {
         nb::dict one;
+        const auto file = [](const std::optional<std::string>& name) -> nb::object { return name ? nb::object(nb::cast(*name)) : nb::none(); };
+        one["file"] = file(mistake.file);
         one["kind"] = mistake.kind == ErrorCode::NotImplemented ? "not_supported" : mistake.kind == ErrorCode::Type ? "type" : "invalid";
         one["line"] = mistake.line;
         one["column"] = mistake.column;
@@ -996,6 +1016,7 @@ void Bind(nb::module_& module) {
         for (const auto& use : mistake.uses) {
           nb::dict at;
           at["function"] = use.function;
+          at["file"] = file(use.file);
           at["line"] = use.line;
           at["column"] = use.column;
           at["end_line"] = use.end_line;
@@ -1006,12 +1027,13 @@ void Bind(nb::module_& module) {
         out.append(one);
       }
       return out;
-    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(),
+    }, "program"_a, nb::kw_only(), "params"_a = nb::none(), "tables"_a = nb::none(), "files"_a = nb::none(),
        "EXPERIMENTAL: the mistakes for which sancho() would refuse a program, for an editor or an agent.\n"
        "The list is empty if it would not, and for now has only the first mistake. The words that are\n"
        "wrong stand from line and column to before end_line and end_column. All count from 1, and\n"
        "columns count characters. hint is what to write instead, or empty. If the words stand in a function\n"
-       "of the program, uses has where that is used, from the inside to a table. kind is one of three:\n"
+       "of the program, uses has where that is used, from the inside to a table. file is the name of the file\n"
+       "that has the words, and None for the program itself. kind is one of three:\n"
        "invalid, type for a column or a parameter whose data do not fit the type in the program, and\n"
        "not_supported for what the language has and Quixote has not yet.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,
@@ -1425,8 +1447,10 @@ void Bind(nb::module_& module) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);
   module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
+    if (then_expr.is_none() || else_expr.is_none())
+      throw nb::type_error("if_else() cannot tell which type None has: write qe.lit_null(type), such as qe.lit_null(qe.Type.float64)");
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
-  }, "cond"_a, "then_expr"_a, "else_expr"_a);
+  }, "cond"_a, "then_expr"_a.none(), "else_expr"_a.none());
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
   module.def("lit_int8", &LitInt8, "value"_a);
   module.def("lit_int16", &LitInt16, "value"_a);

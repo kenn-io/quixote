@@ -113,7 +113,7 @@ Answer Execute(quixote::Session& session, const Record& record, std::optional<Di
     quixote::ExecutionOptions options;
     if (memory) options.memory_limit = uint64_t{memory} << 10;
     if (record.program) {
-      const auto table = session.Sancho(sql).Collect(options);
+      const auto table = session.Sancho(sql, {}, {}, record.files ? *record.files : std::map<std::string, std::string>()).Collect(options);
       answer.rows = TableRows(table);
       const auto& fields = table.schema().fields;
       for (std::size_t i = 0; i < fields.size(); ++i)

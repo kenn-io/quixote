@@ -1245,7 +1245,11 @@ class BuildStore {
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
-        parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
+        parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r), tested_(r) {
+    if (!plan.filter) return;
+    tested_.resize(plan.combined.fields.size());
+    for (const auto& predicate : plan.filter->predicates) VisitColumnRefs(*predicate, [&](size_t column) { tested_[column] = true; });
+  }
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
@@ -1790,6 +1794,8 @@ class BuildStore {
   }
 
   size_t row_count() const { return rows_.size(); }
+  // Of a join without keys, which keeps all columns.
+  std::span<const Column> FirstRow() const { return Columns(batches_.front()); }
   // Whether any row came in, also one of which only the key is kept.
   bool received_rows() const { return received_rows_; }
   size_t batch_count() const { return rows_.batches(); }
@@ -1918,7 +1924,21 @@ class BuildStore {
   // Nothing if the bytes of its texts exceed `room`. That costs no extra work, since they are added up anyway.
   std::optional<Batch> Gather(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
                               const Schema& schema, const Batch& left, std::span<const Pair> pairs,
-                              const QueryState& query, bool use_projected = true, uint64_t room = UINT64_MAX) const {
+                              const QueryState& query, uint64_t room = UINT64_MAX) const {
+    const auto columns = GatherColumns(budget, resource, schema, left, pairs, query, room, false);
+    return columns ? std::optional(MakeSinkBatch(budget, schema, pairs.size(), *columns)) : std::nullopt;
+  }
+
+  // The columns of both sides that the filter of the join reads. The others stay empty, since a pair that the filter drops needs none of them.
+  std::optional<std::pmr::vector<Column>> GatherTested(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource, const Batch& left,
+                                                       std::span<const Pair> pairs, const QueryState& query, uint64_t room = UINT64_MAX) const {
+    return GatherColumns(budget, resource, plan_.combined, left, pairs, query, room, true);
+  }
+
+ private:
+  std::optional<std::pmr::vector<Column>> GatherColumns(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
+                                                        const Schema& schema, const Batch& left, std::span<const Pair> pairs,
+                                                        const QueryState& query, uint64_t room, bool tested) const {
     std::pmr::vector<Column> columns(&resource);
     const auto nleft = plan_.left.plan->schema.fields.size();  // `left` can have a number too, see GraceJoin.
     columns.reserve(schema.fields.size());
@@ -1927,19 +1947,22 @@ class BuildStore {
     for (auto pair : pairs) offsets.push_back(pair.left);
     const bool consecutive = std::adjacent_find(offsets.begin(), offsets.end(),
         [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
-    const bool use_map = use_projected && !plan_.output_columns.empty();
+    const bool use_map = !tested && !plan_.output_columns.empty();
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
     for (; out < schema.fields.size() && source(out) < nleft; ++out) {
+      if (tested && !tested_[out]) {
+        columns.emplace_back();
+        continue;
+      }
       columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive, &query, room));
       if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return {};
     }
-    if (!GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query, room))
+    if (!GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query, room, tested))
       return {};
-    return MakeSinkBatch(budget, schema, pairs.size(), columns);
+    return columns;
   }
 
- private:
   // Subtracts the bytes of a new text column. False if it was not made because there are too many.
   static bool TakeRoom(const Type& type, const Column& col, uint64_t& room) {
     if (!type.has_byte_offsets()) return true;
@@ -2036,7 +2059,7 @@ class BuildStore {
   bool GatherBuildColumns(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                           std::span<const Pair> pairs, size_t out, BuildColumn&& build_column,
                           std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns,
-                          const QueryState* query, uint64_t room = UINT64_MAX) const {
+                          const QueryState* query, uint64_t room = UINT64_MAX, bool tested = false) const {
     if (out == schema.fields.size()) return true;
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
@@ -2053,6 +2076,10 @@ class BuildStore {
       const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
           [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
       for (; out < schema.fields.size(); ++out) {
+        if (tested && !tested_[out]) {
+          columns.emplace_back();
+          continue;
+        }
         columns.push_back(GatherRows(budget, schema.fields[out], data[build_column(out)], offsets, run, query, room));
         if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return false;
       }
@@ -2060,6 +2087,10 @@ class BuildStore {
     }
     const auto nright = plan_.right.plan->schema.fields.size();
     for (; out < schema.fields.size(); ++out) {
+      if (tested && !tested_[out]) {
+        columns.emplace_back();
+        continue;
+      }
       const auto c = build_column(out);
       const auto& field = schema.fields[out];
       auto visit = [&](size_t i, auto get_value) {
@@ -2439,6 +2470,7 @@ class BuildStore {
   std::pmr::vector<FilterZeroTask> filter_zero_tasks_;
   std::pmr::vector<FilterInsertTask> filter_insert_tasks_;
   std::pmr::vector<uint64_t> filter_insert_distinct_;
+  std::pmr::vector<bool> tested_;  // Which columns of both sides the filter reads. Empty without a filter.
 };
 
 // What one kind of batch copies. The rows of the columns in `left` and
@@ -3528,8 +3560,8 @@ class GraceJoin {
     if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
     const auto taken = pairs.size();
     if (plan_.filter) {
-      const auto batch = *chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, q, false);
-      auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection, nullptr);
+      const auto columns = *chunk_->GatherTested(budget_, *r_, *p.left, pairs, q);
+      auto selected = SelectRows(p.scratch, *plan_.filter, columns, 0, pairs.size(), p.selection, nullptr);
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
       pairs = p.result;
@@ -3716,6 +3748,7 @@ class JoinState {
 
   // A build side that spills tells the source nothing.
   void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
+  void SetOnlyRow(std::shared_ptr<OnlyRow> row) { only_row_ = std::move(row); }
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -3729,6 +3762,7 @@ class JoinState {
           if (store_->row_count() >= RangeSearch::kFewest)
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
+          if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
         }
@@ -4348,14 +4382,20 @@ class JoinState {
 
   // Copies the columns of the first pairs that fit into one batch, and reduces `pairs` to those. Nearly always all of
   // them fit. So copy first, and count the bytes of each pair only if that finds too many.
-  Batch GatherFit(const ProbeContext& p, std::span<const Pair>& pairs, const Schema& schema, bool use_projected,
-                  const QueryState& query) const {
+  template <class Make>
+  auto Fit(const ProbeContext& p, std::span<const Pair>& pairs, const Make& make) const {
     const auto beside = pairs.size() * (copied_.fixed + copied_.text_nulls);
     if (!copied_.nested && beside <= p.share)
-      if (auto batch = store_->Gather(budget_, *resource_, schema, *p.left, pairs, query, use_projected, p.share - beside))
-        return std::move(*batch);
+      if (auto made = make(p.share - beside)) return std::move(*made);
     pairs = pairs.first(FitPairs(copied_, *store_, *p.left, pairs, p.share, kUnknown));
-    return *store_->Gather(budget_, *resource_, schema, *p.left, pairs, query, use_projected);
+    return *make(UINT64_MAX);
+  }
+  Batch GatherFit(const ProbeContext& p, std::span<const Pair>& pairs, const Schema& schema, const QueryState& query) const {
+    return Fit(p, pairs, [&](uint64_t room) { return store_->Gather(budget_, *resource_, schema, *p.left, pairs, query, room); });
+  }
+  // The same for the columns that the filter reads.
+  std::pmr::vector<Column> GatherTested(const ProbeContext& p, std::span<const Pair>& pairs, const QueryState& query) const {
+    return Fit(p, pairs, [&](uint64_t room) { return store_->GatherTested(budget_, *resource_, *p.left, pairs, query, room); });
   }
 
   uint64_t Free() const { return budget_->state()->Room(); }
@@ -4470,7 +4510,7 @@ class JoinState {
   void Emit(ProbeContext& p, const QueryState& query, size_t most = SIZE_MAX) {
     if (p.result.empty()) return;
     auto pairs = std::span<const Pair>(p.result).first(std::min(most, p.result.size()));
-    p.pending = GatherFit(p, pairs, plan_.schema, true, query);
+    p.pending = GatherFit(p, pairs, plan_.schema, query);
     MarkMatched(pairs);
     p.result.erase(p.result.begin(), p.result.begin() + pairs.size());
   }
@@ -4612,14 +4652,14 @@ class JoinState {
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
       std::span<const Pair> pairs = candidates;
-      const auto batch = GatherFit(p, pairs, plan_.combined, false, query);
+      const auto columns = GatherTested(p, pairs, query);
       if (const auto fit = pairs.size(); fit < candidates.size()) {
         // Go on with the first one that has no room.
         p.lane = candidates[fit].left - p.begin;
         p.next = candidates[fit].right;
         candidates.resize(fit);
       }
-      selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
+      selected = SelectRows(p.scratch, *plan_.filter, columns, 0, candidates.size(), p.selection, nullptr);
     }
     Settle(p, query, first, selected);
   }
@@ -4809,7 +4849,7 @@ class JoinState {
       selected = std::span(p.selection).first(candidates.size());
     } else if (!candidates.empty()) {
       std::span<const Pair> pairs = candidates;
-      const auto batch = GatherFit(p, pairs, plan_.combined, false, query);
+      const auto columns = GatherTested(p, pairs, query);
       if (const auto fit = pairs.size(); fit < candidates.size()) {
         // Go on with the first one that has no room.
         const auto next = candidates[fit];
@@ -4842,9 +4882,9 @@ class JoinState {
         }
         candidates.resize(fit);
       }
-      selected = SelectRows(p.scratch, filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
+      selected = SelectRows(p.scratch, filter, columns, 0, candidates.size(), p.selection, nullptr);
       if (after && !selected.empty()) {
-        const auto keys = range_->KeysOf(Columns(batch), selected, static_cast<uint32_t>(candidates.size()));
+        const auto keys = range_->KeysOf(columns, selected, static_cast<uint32_t>(candidates.size()));
         size_t kept = 0;
         for (size_t i = 0; i < selected.size(); ++i) {
           const auto pair = candidates[selected[i]];
@@ -4899,6 +4939,7 @@ class JoinState {
   bool deferred_keys_ = false;
   bool filter_only_ = false;
   JoinBounds bounds_;
+  std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;
@@ -5040,7 +5081,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
-    JoinBounds bounds) {
+    JoinBounds bounds, std::shared_ptr<OnlyRow> only_row) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
@@ -5065,6 +5106,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
       lazy->state->SetBounds(bounds);
+      lazy->state->SetOnlyRow(only_row);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());

@@ -421,6 +421,12 @@ files are unsupported.
 - Bounds of a text also decide conditions on its beginning, such as
   `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
   the largest text have to agree on all characters before `start`.
+- A condition on a converted column counts as one on the column, also if a view or a subquery
+  converts it: `ts::DATE = DATE '2024-05-05'`, `date_trunc('month', ts) >= DATE '2024-01-01'`,
+  `year(ts) = 2024`, or `n * 10 + 3 > 73`. The conversion has to keep or reverse the order, and
+  its result has to fit the type for every value that the column's type can have. So `n + 1`
+  counts if `n` is an `INTEGER`, but not if it is a `BIGINT`. Timestamps with a time zone do not
+  count.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
@@ -452,6 +458,11 @@ files are unsupported.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.
+- A comparison with the value of a subquery works like one with a constant, as in
+  `WHERE ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)`. The subquery runs first, and the
+  scan then skips what cannot match. That is also so for a table that turns out to have one row,
+  as in `FROM trips, settings WHERE ts >= settings.since`. It does not yet work for a column that
+  the condition converts, as in `ts::DATE = (SELECT ...)`, or for a table on the right side of a join.
 
 A surviving row may still require reading and decompressing a whole page.
 A large page or dictionary can exceed the query's memory budget.

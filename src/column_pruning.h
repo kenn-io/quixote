@@ -17,7 +17,7 @@ bool WindowFunctionHasInput(Op op);
 // not computed, so it cannot fail. Only scalar subqueries are still checked.
 // Also gives each table of a host its narrowed source for this execution.
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers);
-// For each stage of a plan, which of its columns anybody needs.
+// For each stage of a plan, which of its columns anybody needs. The step of a recursion that is not planned yet is left out.
 using NeededColumns = std::unordered_map<const BoundPlan*, std::vector<uint8_t>>;
 NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers);
 // The columns that a first stage reads of its input, and the stage for an input that has only those.

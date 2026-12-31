@@ -224,7 +224,8 @@ void TextKeysWithBoundsOfAnyWriter(const std::string& shared) {
 }
 
 // The best rows are too much for the memory. So the sort moves them to disk while the scan goes on testing rows against
-// its bound. With 64 MiB, each context keeps its own best rows until all of them spill together.
+// its bound. It does so with a third of the memory, and the best rows alone take more, so it does not depend on what the
+// contexts have at that moment. With 64 MiB, they find the best rows together before that.
 void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t rows, int64_t limit, size_t width) {
   Folder folder;
   std::filesystem::create_directory(folder.path / "spill");
@@ -611,7 +612,7 @@ int main() {
   RUN(TextKeysWithBoundsOfAnyWriter(std::string(64, 'p')));
   RUN(BestRowsOnDiskSurviveTheBound(1, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
-  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 250, 64 << 10));
+  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
   RUN(ReadsOnlyGroupsThatCanWin());
   RUN(FewRowsBoundTheScanOfManyContexts());
   RUN(NullsAfterTheBestValue());

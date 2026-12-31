@@ -6,6 +6,7 @@
 #include "distinct_steps.h"
 #include "host_function.h"
 #include "list_unnest.h"
+#include "plan_work.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
 #include "sort.h"
@@ -584,6 +585,22 @@ Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std
     }, [&](std::vector<Expr> parts) {
       return WindowJoin(left, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range), std::move(held_until));
     });
+  const auto has = [](const Query& side, const std::string& name) {
+    const auto& fields = side.schema().fields;
+    return std::ranges::find(fields, name, &Field::name) != fields.end();
+  };
+  const auto need_right = [&](const auto& self, const detail::ExprNode& node) -> void {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.op == detail::Op::Column && !node.name.empty() && !has(right, node.name) && has(left, node.name))
+      throw EngineError(ErrorCode::Invalid, "'" + node.name + "' is a column of the left rows, and an aggregate of a window join reads those of the other side. It can stand outside, as in bid.avg() - " +
+                                                node.name + ". For a value of both sides inside of an aggregate, join the two with a condition on the time and group the pairs");
+    for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+      if (child) self(self, *child);
+    for (const auto& field : node.fields) self(self, *field.second);
+  };
+  for (const auto& aggregate : aggregates)
+    if (const auto& node = detail::ExprAccess::Get(aggregate); detail::Contains(node, detail::ReadsRange)) need_right(need_right, node);
   // A start or an end that is a time of the left row is a column of it. If the program calculates it, it becomes one for this step.
   std::optional<std::string> moments[2];
   std::vector<Expr> calculated;

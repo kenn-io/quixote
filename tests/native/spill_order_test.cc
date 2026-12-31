@@ -2,18 +2,25 @@
 // A read or a write of a file begins on another thread while the step that started it still runs. If that step holds memory
 // that nobody needs any more, the other thread may not get what it needs. Then a query near its limit fails or not as the
 // threads happen to run. Here the steps run one after the other, so the memory at both times can be compared.
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "array_fixture.h"
+#include "batches_source.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "grouping.h"
 #include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "show_row.h"
+#include "sort.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 
@@ -86,6 +93,46 @@ void ArraysLeaveRoomForTheirGroups() {
   CHECK(std::filesystem::remove(path));
 }
 
+// When the groups go to disk, the rows that still wait for a partition are grouped first, in a table that takes memory too. In a
+// few orders many rows wait for one partition. The table must not take all the memory that is left then. The rows come from
+// the application, because those of a table never wait like that.
+void WaitingRowsLeaveRoom() {
+  constexpr uint64_t kLimit = 3450 << 10;
+  constexpr int64_t kRows = 40000;
+  const auto path = MakeTestDirectory("quixote-waiting-rows");
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}, {"w", Type::Int16}}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows;) {
+    std::vector<Cell> k, v, w;
+    for (const auto end = row + 500; row < end; ++row) k.push_back(row), v.push_back(row * 7919 % kRows), w.push_back(row % 100);
+    batches.push_back(FixtureBatch(schema, {std::move(k), std::move(v), std::move(w)}));
+  }
+  const auto table = Table::FromBatches(schema, batches);
+  // Partitions for few groups, with small chunks of rows.
+  auto& hooks = detail::NumericPartitionHooks();
+  const auto groups = detail::PartitionedGroupingActivationGroups().exchange(300);
+  const auto headroom = hooks.headroom_per_context.exchange(1);
+  const auto chunk = hooks.max_rows.exchange(64);
+  for (uint64_t seed = 0; seed < 30; ++seed) {
+    auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20, path, 64 << 20}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    order->LetSomeWait(5);
+    Session session(runtime, kLimit);
+    const auto v = Col("v"), w = Col("w");
+    auto stream = session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(table); }, {.estimated_rows = kRows})
+        .GroupBy({Col("k")}, {CountRows().Alias("n"), v.Sum().Alias("a"), w.Avg().Alias("b"), w.Min().Alias("c"), w.Max().Alias("d")})
+        .Sort({{"n", true}, {"k", true}}).Limit(10).Stream({.max_contexts = 2, .profile = true});
+    CHECK(order->TakeAll(stream) == 10);
+    CHECK(runtime->stats().total_spilled_bytes > 1 << 20);
+    if (const auto most = stream.profile()->peak_working_bytes; most > kLimit - (150 << 10))
+      throw std::runtime_error("seed " + std::to_string(seed) + ": only " + std::to_string(kLimit - most) + " bytes stayed free");
+  }
+  detail::PartitionedGroupingActivationGroups() = groups;
+  hooks.headroom_per_context = headroom;
+  hooks.max_rows = chunk;
+  CHECK(std::filesystem::remove(path));
+}
+
 // A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
 // merge its runs with what is left, and then it must not write the same rows again and again.
 void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
@@ -124,6 +171,40 @@ void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& lim
   CHECK(std::filesystem::remove(path));
 }
 
+// Contexts share the heaps for the best rows, and each has one while it works on a batch. A batch of more than 2,048 rows takes
+// several steps, so others need heaps of their own meanwhile. In these orders, three or four heaps hold 100 rows when the
+// memory runs short, and all go to disk together. That is certain: a sort goes to disk with a third of the 16 MiB, and the best
+// rows take more, however they are divided.
+void SeveralHeapsGoToDiskTogether() {
+  constexpr int64_t kRows = 262144, kLimit = 100;
+  const auto path = MakeTestDirectory("quixote-heaps");
+  const auto least = detail::HeapsBytes().exchange(1 << 20);
+  Session main(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
+  const auto table = main.Sql("SELECT i * 7919 % 262144 AS k FROM range(262144) AS r(i)").Collect();
+  for (uint64_t seed = 0; seed < 10; seed += 2) {
+    auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, path});
+    Session session(runtime, 16 << 20);
+    session.RegisterTable("t", table);
+    order->Seed(seed);
+    auto stream = session.Sql("SELECT s FROM (SELECT lpad(CAST(k AS VARCHAR), 6, '0') || CASE WHEN k >= 262144 - 200 THEN repeat('y', 65536) ELSE '' END AS s "
+                              "FROM t) AS u WHERE s <> '' ORDER BY s DESC LIMIT 100").Stream({.max_contexts = 4});
+    CHECK(order->waiting() == 4);
+    std::vector<std::string> best;  // An error before the query has ended would wait for steps that nobody runs.
+    order->RunAll();
+    while (stream.WaitFor(std::chrono::milliseconds(0))) {
+      const auto batch = stream.Next();
+      if (!batch) break;
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) best.emplace_back(*detail::StringAt(detail::Columns(*batch)[0], row));
+      order->RunAll();
+    }
+    order->RunAll();
+    CHECK(best.size() == kLimit && runtime->stats().total_spilled_bytes);
+    for (int64_t i = 0; i < kLimit; ++i) CHECK(best[i] == std::to_string(kRows - 1 - i) + std::string(65536, 'y'));
+  }
+  detail::HeapsBytes() = least;
+  CHECK(std::filesystem::remove(path));
+}
+
 // A semi or anti join asks only whether a key is on the other side. So it goes through the rows of a key once, and not again for each
 // row that asks, also if both sides come from disk. A step passes thousands of pairs, so the number of steps shows it. With another
 // condition a join has to look at all pairs, but it computes nothing for those rows that have a partner already.
@@ -155,8 +236,10 @@ int main() {
     AKeyIsMarkedOnce();
     CountsNeedRoomToo();
     ArraysLeaveRoomForTheirGroups();
+    WaitingRowsLeaveRoom();
     ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
     ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
+    SeveralHeapsGoToDiskTogether();
     NothingIsHeld("SELECT k FROM t GROUP BY k", 256 << 10, 3000);
     NothingIsHeld("SELECT s, max(i), sum(k), count(*) FROM t GROUP BY s", 256 << 10, 3000);
     NothingIsHeld("SELECT k, count(DISTINCT i) FROM t GROUP BY k", 256 << 10, 3000);

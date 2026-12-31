@@ -267,6 +267,12 @@ The range can also begin or end at a time that the row has itself, such as when 
 --8<-- "examples/window_ends.py"
 ```
 
+An aggregate there reads the rows of the other side only. To compare each of them with the left row itself, join the pairs with a condition and group them:
+
+```python
+--8<-- "examples/rows_in_a_range.py"
+```
+
 A quote or a level holds until the next one comes. `valid_at_start=True` also takes the one that was still valid when the range begins:
 
 ```python

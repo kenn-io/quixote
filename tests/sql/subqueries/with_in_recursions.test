@@ -1,0 +1,161 @@
+# The step of a recursion can use a WITH several times. The uses that keep all of its rows compute it once, if they need the same
+# columns. Each still gets its own rows, and so does every other use.
+statement ok
+CREATE TABLE works AS SELECT i AS person, i // 4 AS team, i % 5 AS day FROM range(40) AS r(i) UNION ALL SELECT i * 4 + 3, i + 1, 9 FROM range(9) AS r(i)
+
+# Who works with whom: from a person to the teams, and from there to the people.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 3)
+SELECT d, count(*) AS n, max(person) AS last FROM s GROUP BY d ORDER BY d
+----
+d int64  n int64  last int64
+0        1        0
+1        4        3
+2        8        7
+3        12       11
+
+# The first part reads it too, and takes only the rows to begin with.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT person, 0 FROM f WHERE day = 9 AND team = 5 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 2)
+SELECT d, count(*) AS n, min(person) AS first, max(person) AS last FROM s GROUP BY d ORDER BY d
+----
+d int64  n int64  first int64  last int64
+0        1        19           19
+1        9        15           23
+2        17       11           27
+
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT max(person), 0 FROM f UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 2)
+SELECT s.person, d, (SELECT count(*) FROM f WHERE f.team = s.person // 4) AS team FROM s ORDER BY ALL LIMIT 4
+----
+person int64  d int64  team int64
+31            2        5
+32            2        5
+33            2        5
+34            2        5
+
+# Three uses, each with a condition of its own: from the head of a team to the next team, and to its member who is a head too.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 3, 0 UNION SELECT c.person, d + 1 FROM s JOIN f a ON a.person = s.person AND a.day = 9 JOIN f b ON b.team = a.team AND b.day <> 9 JOIN f c ON c.person = b.person AND c.day = 9)
+SELECT count(*) AS n, max(person) AS last, max(d) AS d FROM s
+----
+n int64  last int64  d int64
+9        35          8
+
+# One use groups the rows, and the other one keeps them.
+query
+WITH RECURSIVE f AS (SELECT w.team, w.person, w.day FROM works w JOIN works v ON v.person = w.person AND v.day <= w.day),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT f.person, d + 1 FROM s JOIN (SELECT person, max(team) AS team FROM f GROUP BY person) l ON l.person = s.person JOIN f ON f.team = l.team WHERE d < 5)
+SELECT d, count(*) AS n, min(person) AS first FROM s GROUP BY d ORDER BY d
+----
+d int64  n int64  first int64
+0        1        0
+1        4        0
+2        8        0
+3        12       0
+4        16       0
+5        20       0
+
+# The same with MATERIALIZED, and with the arms of a UNION ALL.
+query
+WITH RECURSIVE f AS MATERIALIZED (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT u.person, d + 1 FROM s JOIN (SELECT team AS at, person FROM f WHERE day = 9 UNION ALL SELECT person // 4, person FROM f WHERE day < 2) u ON u.at = s.person // 4 WHERE d < 4)
+SELECT count(*) AS n, sum(person)::BIGINT AS total FROM s
+----
+n int64  total int64
+9        4
+
+# Once in the step, and once more around the recursion: joined to it, in front of it and behind it.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f b ON b.team = s.person // 4 WHERE d < 4)
+SELECT count(*) AS n, sum(f.day)::BIGINT AS days FROM s JOIN f ON f.person = s.person
+----
+n int64  days int64
+21       60
+
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 3)
+SELECT kind, count(*) AS n, sum(person)::BIGINT AS total
+FROM (SELECT 'before' AS kind, person FROM f UNION ALL SELECT 'steps', person FROM s UNION ALL SELECT 'after', person FROM f WHERE day = 9) u GROUP BY kind ORDER BY kind
+----
+kind utf8  n int64  total int64
+after      9        171
+before     49       951
+steps      25       100
+
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 3)
+SELECT (SELECT count(*) FROM s) AS n, (SELECT count(*) FROM (SELECT person FROM f LIMIT 3) z) AS some
+----
+n int64  some int64
+25       3
+
+# Two recursions with the same WITH, and one inside of the other.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     up(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM up JOIN f a ON a.person = up.person JOIN f b ON b.team = a.team WHERE d < 3 AND b.person >= a.person),
+     down(person, d) AS (SELECT 39, 0 UNION SELECT b.person, d + 1 FROM down JOIN f a ON a.person = down.person JOIN f b ON b.team = a.team WHERE d < 3 AND b.person <= a.person)
+SELECT (SELECT max(person) FROM up) AS up, (SELECT min(person) FROM down) AS down, (SELECT count(*) FROM up JOIN down USING (d)) AS n
+----
+up int64  down int64  n int64
+11        27          249
+
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f b ON b.person = s.person + 1
+                      WHERE d < 20 AND b.person IN (WITH RECURSIVE t(k) AS (SELECT 0 UNION SELECT q.person FROM t JOIN f p ON p.person = t.k JOIN f q ON q.team = p.team WHERE q.person < 14) SELECT k FROM t))
+SELECT count(*) AS n, max(person) AS last FROM s
+----
+n int64  last int64
+14       13
+
+# A number that depends on the order of the rows is the same for all uses.
+query
+WITH RECURSIVE f AS (SELECT person, team, row_number() OVER () AS number FROM works),
+     s(person, same, d) AS (SELECT 0, true, 0 UNION ALL SELECT a.person + 1, a.number = b.number, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.person = a.person AND b.team = a.team WHERE d < 9)
+SELECT bool_and(same) AS same, max(d) AS d FROM s
+----
+same boolean  d int64
+true          9
+
+# Without a first row there is no other one.
+query
+WITH RECURSIVE f AS (SELECT team, person, max(day) AS day FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 WHERE false UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team WHERE d < 3)
+SELECT count(*) AS n FROM s
+----
+n int64
+0
+
+# An error in a value that a round needs.
+statement error Invalid
+WITH RECURSIVE f AS (SELECT team, person, 90 // (max(person) - 39) AS share FROM works GROUP BY team, person),
+     s(person, d) AS (SELECT 0, 0 UNION SELECT b.person, d + 1 FROM s JOIN f a ON a.person = s.person JOIN f b ON b.team = a.team AND b.share < 0 WHERE d < 3)
+SELECT count(*) AS n FROM s
+----
+division by zero
+
+# But not in one that nobody needs. Here the LIMIT ends the query before the recursion begins that reads the sum, which is too large.
+query
+WITH RECURSIVE f AS (SELECT x, count(*) AS n, sum(v) AS total FROM (VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, 1)) AS t(x, v) GROUP BY x),
+     s(m) AS (SELECT 1::BIGINT UNION ALL SELECT b.total::BIGINT FROM s JOIN f a ON a.x = s.m JOIN f b ON b.x = a.x WHERE s.m = 1)
+SELECT count(*) AS n FROM f UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+2
+
+query
+WITH RECURSIVE f AS (SELECT x, count(*) AS n, sum(v) AS total FROM (VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, 1)) AS t(x, v) GROUP BY x),
+     s(m, d) AS (SELECT 1::BIGINT, 0 UNION ALL SELECT b.n, d + 1 FROM s JOIN f a ON a.x = s.m JOIN f b ON b.x = a.x AND a.n = b.n WHERE d < 2),
+     u(m, d) AS (SELECT 1::BIGINT, 0 UNION ALL SELECT b.total::BIGINT, d + 1 FROM u JOIN f a ON a.x = u.m JOIN f b ON b.x = a.x AND a.total = b.total WHERE d < 2)
+SELECT count(*) AS n FROM s UNION ALL SELECT count(*) FROM u LIMIT 1
+----
+n int64
+3
