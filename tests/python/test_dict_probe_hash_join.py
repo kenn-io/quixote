@@ -1,0 +1,230 @@
+import random
+import pyarrow as pa
+import pytest
+import quixote as qx
+
+
+def _run_sorted(sess, sql):
+    tbl = sess.sql(sql).collect().to_arrow()
+    rows = [tuple(row[c] for c in tbl.column_names) for row in tbl.to_pylist()]
+    return sorted(rows, key=lambda r: tuple((x is not None, x) for x in r))
+
+
+def _make_shared_chunks(arr, chunk_size):
+    return pa.chunked_array([arr.slice(i, min(len(arr) - i, chunk_size)) for i in range(0, len(arr), chunk_size)])
+
+
+def test_dict_probe_all_join_types_and_key_emission():
+    # Dictionary with duplicate entries ("dup" at codes 0 and 3), empty string, and NULL entry (code 4).
+    dict_vals = pa.array(["dup", "only_left", "match_multi", "dup", None, "zero"], type=pa.string())
+    n = 12_000  # Exceeds DictProbeCache activation threshold (2048) to exercise both direct & cached paths.
+    indices = [None if i % 17 == 0 else (i % 6) for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int32()), dict_vals)
+    vals = pa.array([i % 31 for i in range(n)], type=pa.int64())
+
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 2000), "v": vals})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": vals})
+
+    # Right side has duplicate key "match_multi", a key matching both duplicate codes ("dup"),
+    # a key only on right ("only_right"), empty string, and NULL.
+    right = pa.table({
+        "k": pa.array(["dup", "match_multi", "match_multi", "only_right", None, ""], type=pa.string()),
+        "w": pa.array([10, 20, 30, 40, 50, 60], type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=2, memory_limit=512 << 20)
+    sess = qx.Session(rt, query_memory_limit=256 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    queries = [
+        # Key omitted from output
+        "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k",
+        "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l LEFT JOIN r ON l.k = r.k",
+        "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l RIGHT JOIN r ON l.k = r.k",
+        "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l FULL OUTER JOIN r ON l.k = r.k",
+        "SELECT COUNT(*), SUM(l.v) FROM {L} l WHERE l.k IN (SELECT k FROM r)",
+        "SELECT COUNT(*), SUM(l.v) FROM {L} l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)",
+        # Key emitted in output (verifies selective materialization and canonical output)
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k GROUP BY l.k",
+        "SELECT l.k, r.k AS rk, COUNT(*), SUM(l.v) FROM {L} l LEFT JOIN r ON l.k = r.k GROUP BY l.k, r.k",
+        "SELECT l.k, r.k AS rk, COUNT(*) FROM {L} l FULL OUTER JOIN r ON l.k = r.k GROUP BY l.k, r.k",
+        "SELECT l.k, COUNT(*) FROM {L} l WHERE l.k IN (SELECT k FROM r) GROUP BY l.k",
+        "SELECT l.k, COUNT(*) FROM {L} l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k) GROUP BY l.k",
+        # Residual join filter (both non-key and key-referencing)
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k AND l.v < r.w GROUP BY l.k",
+        "SELECT l.k, COUNT(*) FROM {L} l INNER JOIN r ON l.k = r.k AND l.k <> 'dup' GROUP BY l.k",
+        # Pre-join probe filters (non-key, dict-friendly, and flat-text)
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k WHERE l.v % 3 = 0 GROUP BY l.k",
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k WHERE l.k <> 'only_left' GROUP BY l.k",
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l INNER JOIN r ON l.k = r.k WHERE UPPER(l.k) = 'DUP' GROUP BY l.k",
+    ]
+
+    for tmpl in queries:
+        got = _run_sorted(sess, tmpl.format(L="ld"))
+        exp = _run_sorted(sess, tmpl.format(L="lf"))
+        assert got == exp, f"Mismatch for {tmpl}: {got} != {exp}"
+
+
+@pytest.mark.parametrize("index_type", [pa.int8(), pa.int16(), pa.int32()])
+@pytest.mark.parametrize("val_type", [pa.string(), pa.large_string(), pa.binary(), pa.large_binary()])
+def test_dict_probe_types_and_index_widths(index_type, val_type):
+    is_bin = pa.types.is_binary(val_type) or pa.types.is_large_binary(val_type)
+    raw_dict = [b"a\x00b", b"hit", b"miss", b""] if is_bin else ["alpha", "hit", "miss", ""]
+    right_vals = [b"a\x00b", b"hit"] if is_bin else ["alpha", "hit"]
+    dict_arr = pa.DictionaryArray.from_arrays(
+        pa.array([None if i % 11 == 0 else (i % 4) for i in range(6000)], type=index_type),
+        pa.array(raw_dict, type=val_type),
+    )
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 1500), "v": pa.array(range(6000), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(val_type), "v": pa.array(range(6000), type=pa.int64())})
+    right = pa.table({"k": pa.array(right_vals, type=val_type), "w": pa.array([3, 7], type=pa.int64())})
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess = qx.Session(rt, query_memory_limit=128 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    for sql in [
+        "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l JOIN r ON l.k = r.k",
+        "SELECT l.k, COUNT(*), SUM(r.w) FROM {L} l LEFT JOIN r ON l.k = r.k GROUP BY l.k",
+        "SELECT COUNT(*) FROM {L} l WHERE l.k IN (SELECT k FROM r)",
+    ]:
+        assert _run_sorted(sess, sql.format(L="ld")) == _run_sorted(sess, sql.format(L="lf"))
+
+
+def test_dict_probe_sliced_and_varying_chunk_dictionaries():
+    # Chunks share the same backing dictionary buffer via different slices (same code -> different strings),
+    # plus chunks with completely distinct dictionaries to exercise ABA-free cache lookup.
+    base_dict = pa.array(["zero", "one", "two", "three", "four", "five"], type=pa.string())
+    c0 = pa.DictionaryArray.from_arrays(pa.array([i % 3 for i in range(4000)], type=pa.int32()), base_dict.slice(0, 3))
+    c1 = pa.DictionaryArray.from_arrays(pa.array([i % 3 for i in range(4000)], type=pa.int32()), base_dict.slice(2, 3))
+    c2 = pa.DictionaryArray.from_arrays(
+        pa.array([i % 3 for i in range(4000)], type=pa.int32()),
+        pa.array(["five", "zero", "extra"], type=pa.string()),
+    )
+    batches = [
+        pa.record_batch([c0, pa.array(range(0, 4000), type=pa.int64())], names=["k", "v"]),
+        pa.record_batch([c1, pa.array(range(4000, 8000), type=pa.int64())], names=["k", "v"]),
+        pa.record_batch([c2, pa.array(range(8000, 12000), type=pa.int64())], names=["k", "v"]),
+    ]
+    left_dict = pa.Table.from_batches(batches)
+    left_flat = pa.table({
+        "k": pa.concat_arrays([c0.cast(pa.string()), c1.cast(pa.string()), c2.cast(pa.string())]),
+        "v": pa.array(range(12000), type=pa.int64()),
+    })
+    right = pa.table({
+        "k": pa.array(["zero", "two", "four", "five"], type=pa.string()),
+        "w": pa.array([1, 2, 4, 5], type=pa.int64()),
+    })
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess = qx.Session(rt, query_memory_limit=128 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r", sess.from_arrow(right))
+
+    for sql in [
+        "SELECT l.k, COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l JOIN r ON l.k = r.k GROUP BY l.k",
+        "SELECT COUNT(*), SUM(l.v) FROM {L} l WHERE l.k IN (SELECT k FROM r)",
+        "SELECT l.k, COUNT(*) FROM {L} l LEFT JOIN r ON l.k = r.k GROUP BY l.k",
+    ]:
+        assert _run_sorted(sess, sql.format(L="ld")) == _run_sorted(sess, sql.format(L="lf"))
+
+
+def test_dict_probe_empty_build_and_large_dict_cache_bitset():
+    # Exercises bitset + heads path (>= 65536 dictionary entries) AND empty build table path.
+    rng = random.Random(42)
+    num_entries = 70_000
+    dict_vals = pa.array([f"entry_{i:06d}" for i in range(num_entries)], type=pa.string())
+    n = 160_000
+    codes = [rng.randrange(num_entries) if i % 23 != 0 else None for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 20_000), "v": pa.array(range(n), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n), type=pa.int64())})
+    right_some = pa.table({
+        "k": pa.array([f"entry_{i:06d}" for i in range(0, num_entries, 500)], type=pa.string()),
+        "w": pa.array(range(num_entries // 500), type=pa.int64()),
+    })
+    right_empty = pa.table({"k": pa.array([], type=pa.string()), "w": pa.array([], type=pa.int64())})
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=512 << 20)
+    sess = qx.Session(rt, query_memory_limit=256 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("lf", sess.from_arrow(left_flat))
+    sess.register("r_some", sess.from_arrow(right_some))
+    sess.register("r_empty", sess.from_arrow(right_empty))
+
+    for rname in ("r_some", "r_empty"):
+        for sql in [
+            f"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {{L}} l JOIN {rname} r ON l.k = r.k",
+            f"SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {{L}} l LEFT JOIN {rname} r ON l.k = r.k",
+            f"SELECT COUNT(*), SUM(l.v) FROM {{L}} l WHERE l.k IN (SELECT k FROM {rname})",
+            f"SELECT COUNT(*), SUM(l.v) FROM {{L}} l WHERE NOT EXISTS (SELECT 1 FROM {rname} r WHERE r.k = l.k)",
+            f"SELECT l.k, r.w FROM {{L}} l JOIN {rname} r ON l.k = r.k ORDER BY r.w, l.v LIMIT 10",
+        ]:
+            assert _run_sorted(sess, sql.format(L="ld")) == _run_sorted(sess, sql.format(L="lf"))
+
+
+def test_dict_probe_spill_to_disk(tmp_path):
+    # Force GraceJoin spill with a tiny query memory limit so MaterializeDictBatch is exercised.
+    rng = random.Random(123)
+    num_keys = 16_000
+    keys = [f"spill_key_{i:05d}_" + ("x" * 200) for i in range(num_keys)]
+    dict_vals = pa.array(keys, type=pa.string())
+    n = 32_000
+    codes = [rng.randrange(num_keys) for _ in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 4000), "v": pa.array(range(n), type=pa.int64())})
+    left_flat = pa.table({"k": dict_arr.cast(pa.string()), "v": pa.array(range(n), type=pa.int64())})
+    right = pa.table({
+        "k": pa.array(keys, type=pa.string()),
+        "w": pa.array(range(num_keys), type=pa.int64()),
+    })
+
+    rt_ref = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess_ref = qx.Session(rt_ref, query_memory_limit=128 << 20)
+    sess_ref.register("lf", sess_ref.from_arrow(left_flat))
+    sess_ref.register("r", sess_ref.from_arrow(right))
+
+    spill_dir = (tmp_path / "spill").resolve()
+    spill_dir.mkdir()
+    rt_spill = qx.Runtime(cpu_threads=2, io_threads=2, memory_limit=64 << 20,
+                          spill_directory=str(spill_dir), max_spill_bytes=256 << 20)
+    sess_spill = qx.Session(rt_spill, query_memory_limit=2 << 20)
+    sess_spill.register("ld", sess_spill.from_arrow(left_dict))
+    sess_spill.register("r", sess_spill.from_arrow(right))
+
+    sql = "SELECT COUNT(*), SUM(l.v), SUM(r.w) FROM {L} l LEFT JOIN r ON l.k = r.k"
+    st = sess_spill.sql(sql.format(L="ld")).stream(profile=True)
+    got_batches = [pa.record_batch(b) for b in st]
+    got = pa.Table.from_batches(got_batches).to_pylist()
+    exp = sess_ref.sql(sql.format(L="lf")).collect().to_arrow().to_pylist()
+    assert got == exp
+    assert any(op["spill_bytes_written"] > 0 for op in st.profile.operators if op["name"] == "HashJoin")
+
+
+def test_dict_probe_avoids_32bit_offset_overflow():
+    # 32 KiB string repeated 70,000 times (~2.24 GiB flattened, exceeding 32-bit UTF-8 offsets).
+    # Keeping the probe key dictionary-encoded lets the join succeed without flattening all rows.
+    big_miss = "m" * 32_768
+    big_hit = "h" * 32_768
+    dict_vals = pa.array([big_miss, big_hit], type=pa.string())
+    n = 70_000
+    codes = [1 if i in (5, 50_000) else 0 for i in range(n)]
+    dict_arr = pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), dict_vals)
+    left_dict = pa.table({"k": _make_shared_chunks(dict_arr, 10_000), "v": pa.array(range(n), type=pa.int64())})
+    right = pa.table({"k": pa.array([big_hit], type=pa.string()), "w": pa.array([99], type=pa.int64())})
+
+    rt = qx.Runtime(cpu_threads=4, io_threads=1, memory_limit=256 << 20)
+    sess = qx.Session(rt, query_memory_limit=128 << 20)
+    sess.register("ld", sess.from_arrow(left_dict))
+    sess.register("r", sess.from_arrow(right))
+
+    res = sess.sql("SELECT COUNT(*) AS n, SUM(l.v) AS sv, SUM(r.w) AS sw FROM ld l JOIN r ON l.k = r.k").collect().to_arrow().to_pylist()
+    assert res == [{"n": 2, "sv": 50_005, "sw": 198}]
+    # Selective emission of the matching 2 strings also succeeds without overflowing 32-bit offsets.
+    emitted = sess.sql("SELECT l.v, OCTET_LENGTH(l.k) AS len, r.w FROM ld l JOIN r ON l.k = r.k ORDER BY l.v").collect().to_arrow().to_pylist()
+    assert emitted == [{"v": 5, "len": 32_768, "w": 99}, {"v": 50_000, "len": 32_768, "w": 99}]

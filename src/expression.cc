@@ -4378,7 +4378,25 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
-  if (!plan.aggregate) return;
+  if (!plan.aggregate) {
+    if (!projection.accepts_coded_text || !plan.order.empty() || plan.distinct != BoundPlan::Distinct::None ||
+        plan.ExtendsRows() || plan.window || plan.call)
+      return;
+    std::vector<bool> needs_text(projection.outputs.size());
+    const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
+    for (size_t out = 0; out < plan.values.size(); ++out) {
+      const bool accepted = out < 64 && (projection.accepts_coded_text & (uint64_t{1} << out)) != 0;
+      if (!accepted || plan.values[out]->op != Op::Column) reads(*plan.values[out]);
+    }
+    for (size_t out = 0; out < plan.values.size() && out < 64; ++out) {
+      if (!(projection.accepts_coded_text & (uint64_t{1} << out))) continue;
+      const auto& col = *plan.values[out];
+      if (col.op != Op::Column || !col.type.has_byte_offsets() || needs_text[col.column]) continue;
+      projection.coded_text.push_back(projection.outputs[col.column]);
+      needs_text[col.column] = true;
+    }
+    return;
+  }
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
   for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
