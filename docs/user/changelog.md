@@ -13,21 +13,22 @@ published to PyPI.
 <small>2027-01-01</small>
 
 SQL can subtract two times, work with the elements of a list, and read files of one table whose columns differ. Queries with a spill directory
-stay in memory as long as they fit, and what does not fit is sorted by all threads. Distinct counts beside other aggregates, views over many
+stay in memory in most cases where they fit, and what does not fit is sorted by all threads. Distinct counts beside other aggregates, views over many
 Parquet files and fields of nested columns take a small part of the time. Programs in Sancho can define functions and share them between files.
 **A few programs have to change: look at the list below first.**
 
 **When you upgrade**
 
 - **Columns with a `timedelta` in Parquet files** of PyArrow, pandas or Polars are an `INTERVAL` now. Until now they were whole numbers.
-  `took > 600000000` is an error, so write `took > INTERVAL 10 MINUTE`. **`took / 1000000` gives no error, but no longer the seconds:** write
+  You get a `duration` in Arrow and a `timedelta` in Python, also from a plain `SELECT took`. `took > 600000000` is an error, so write
+  `took > INTERVAL 10 MINUTE`, or in Python `qe.col("took") > timedelta(minutes=10)`. **`took / 1000000` gives no error, but no longer the seconds:** write
   `epoch(took)`.
 - **`COPY t TO 'result.csv'`** is an error, and so are other names that promise another format. It wrote a Parquet file under this name. If you want
   that, add `(FORMAT PARQUET)`.
-- **Sancho refuses a name that two tables have** in a condition about rows of the other one, as in `count(quotes of sym through ts where size > 100)`.
-  It took the `size` of the current row, and counted all rows or none. The message says what to write.
+- **In Sancho,** `count(quotes of sym through ts where size > 100)` is an error if both tables have a `size`. Until now it took the one of the current
+  row without a word, and counted all rows or none. The message says what to write (#1362).
 - **Quoted times and pandas `Timedelta` keep all their digits,** so some conditions find other rows than before.
-- **A query that runs alone can use half of the runtime's memory** and no longer only a quarter. See [all changes](#changes-080).
+- **A query that runs alone can use more memory:** on a machine with 32 GB up to about 13 instead of 6.4 GB. See [all changes](#changes-080).
 
 ### What changes for your code { #changes-080 }
 
@@ -40,21 +41,23 @@ Parquet files and fields of nested columns take a small part of the time. Progra
   concerns `asof_join`, `window_join`, `range_between`, `fill_gaps` and `ewm_mean`. `time_bucket` needs whole microseconds, and 1500 ns is
   an error there (#1369).
 - **`DISTINCT` in a function that is no aggregate,** as in `abs(DISTINCT x)`, is an error. It was ignored (#1379).
-- **Memory:** a query gets more than its quarter only with the default limits, if no other one waits and the machine has the memory. Set
-  `query_memory_limit` to keep it lower. `profile.memory_limit` says what it had (#1385).
+- **Memory:** a query gets up to half of the runtime's limit instead of a quarter. That happens only with the default limits, if no other one waits
+  and the machine has the memory. Set `query_memory_limit` to keep it lower. `profile.memory_limit` says what it had (#1385).
 - **Fewer errors.** Above a `UNION ALL`, a cast that fails is no error any more in rows that your condition drops (#1340, #1364, #1398). `ts < '9999-12-31'`
   works beside nanoseconds, and `TIMESTAMP + NULL` is NULL (#1394).
 
 ### New in SQL { #sql-080 }
 
 - **`dropoff - pickup` gives a length of time,** an `INTERVAL` in SQL and a `duration` in Arrow. It can be compared, sorted, grouped, added up and averaged:
-  `avg(dropoff - pickup)`, `WHERE dropoff - pickup > INTERVAL 5 HOUR`. A month has no fixed length, so `INTERVAL 1 MONTH` still works only beside a date (#1348).
+  `avg(dropoff - pickup)`, `WHERE dropoff - pickup > INTERVAL 5 HOUR`. A month has no fixed length, so `INTERVAL 1 MONTH` still works only beside a
+  date or a time (#1348).
 - **Something for each element of a list:** `[t.name FOR t IN tags IF t.n > 3]`, or `list_transform` and `list_filter` with a `lambda` (#1361). **One value of
   a list:** `list_max`, `list_sum`, `list_avg`, `array_to_string` and others (#1366). **Lists from lists:** `list_sort`, `list_distinct`,
   `list_intersect`, `list_has_any`, `list_zip`, `flatten` and others (#1383). Most take a fifth to a tenth of the time of a subquery with `unnest`. `map_contains(m, k)`
   says whether a map has a key (#1399).
-- **Files of one table whose columns differ in type or name** can be read together. A column that differs matters only if the query reads it. With
-  `read_parquet('trips/*.parquet', union_by_name => true)`, also in `scan_parquet`, it gets a common type, and is NULL where a file does not have it (#1355).
+- **Files of one table whose columns differ in type or name** can be read together (#1355). With `union_by_name => true`, as in
+  `read_parquet('trips/*.parquet', union_by_name => true)`, or `union_by_name=True` in `scan_parquet`, such a column gets a common type, and is NULL where a
+  file does not have it. Without the option, it is an error in SQL only if the query reads the column. In Python, name the others with `columns=[...]`.
 - **Errors about types** say where in the statement, and which types they are (#1394).
 
 ### New in Python and C++ { #python-080 }
@@ -78,12 +81,14 @@ Parquet files and fields of nested columns take a small part of the time. Progra
 
 Each change was measured against the code right before it, mostly with 16 threads, on workstations that others used too.
 
-- **With a spill directory, sorts, joins and `count(DISTINCT)` stay in memory if they fit.** This was the known problem of 0.7.2. The first row of each user
+- **With a spill directory, sorts, joins and `count(DISTINCT)` mostly stay in memory if they fit.** This was the known problem of 0.7.2, and most of it is
+  repaired. The first row of each user
   in 100 million rows takes 2.7 instead of 46 seconds with a limit of 6,400 MiB, and a distinct count over 30 million rows 1.1 instead of 13 (#1303, #1313, #1331).
 - **Sorts that do not fit** use all threads and compare rows faster. 25 million taxi trips with 400 MiB: from 22 to 12 seconds with 4 threads (#1342), and
-  from 17 to 8 with 16 (#1357). 100 million rows into a Parquet file: from 38 to 14 seconds (#1386).
+  from 17 to 8 with 16 (#1357). To sort 100 million rows into a Parquet file: from 38 to 14 seconds (#1386).
 - **`count(DISTINCT x)` beside other aggregates** with many groups: 1.0 instead of 15 seconds for 6 million texts with a spill directory, and 2.7 instead of 5.6
-  with half of the memory for 18 million without one (#1301, #1352). It helps sums and averages of 64-bit integers (#1393) and distinct texts (#1404) as well.
+  with half of the memory for 18 million without one (#1301, #1352). The same goes for
+  distinct counts beside sums and averages of 64-bit integers (#1393), and of texts (#1404).
 - **Views over many files:** a condition above a `UNION ALL` reaches each file, 2.3 instead of 82 ms (#1340). `WHERE year = 2012` opens only the files of
   that year if each branch sets a `year` (#1364). `count`, `min` and `max` come from the footers (#1398). Small files are read at the same time,
   32 instead of 207 ms for 200 of them (#1359).
@@ -106,7 +111,9 @@ Each change was measured against the code right before it, mostly with 16 thread
 
 - **Near its memory limit, a grouping by categories or dictionaries can fail** where it worked. With 16 threads one needed 86 instead of 60 MB. Fewer threads
   or a spill directory help (#1235, #1330).
-- **Distinct counts in two steps are sometimes the wrong guess:** 6.0 instead of 4.7 seconds where nearly every row is a group of its own (#1352). `min` and
+- **With a spill directory, some queries still go to disk although they fit** (#1297): joins with a limit below about twice of what they need, and
+  `count(DISTINCT)` of a text that the query computes, beside other aggregates. If your data fit into memory, leave the directory out.
+- **The new way to count distinct values is sometimes slower:** 6.0 instead of 4.7 seconds where nearly every row is a group of its own (#1352). `min` and
   `max` of texts beside one take more memory, 4.9 instead of 2.8 GB (#1404).
 - **A grouping or sort above a join** can be slower at some limits, because the join now keeps its memory: 0.73 instead of 0.29 seconds in one case (#1331).
 - **A sort that is a little too large** still writes all of its rows to disk (#1325).
