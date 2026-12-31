@@ -32,6 +32,7 @@ constexpr double kKept = 0.3;
 
 struct Part {
   double rows = 0, seconds = 0;
+  bool merges = false;
   std::vector<double> text;  // bytes in a row of each column of the input, if it is a text and that is known
 };
 
@@ -77,6 +78,7 @@ class Work {
           out.rows = join.asof ? left->rows : join.left_keys.empty() ? pairs : std::max(most, pairs);
           out.seconds += std::min(pairs, out.rows) * each / 1e9;
       }
+      out.merges = true;
     } else if (input.set_op) {
       const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
       if (!left) return {};
@@ -84,6 +86,7 @@ class Work {
       if (!right) return {};
       out.rows = left->rows + right->rows;
       out.seconds = left->seconds + right->seconds + (input.set_op->kind == SetKind::UnionAll ? 0 : out.rows * kGroupedRow / 1e9);
+      out.merges = left->merges || right->merges || input.set_op->kind != SetKind::UnionAll;
     } else {
       return {};
     }
@@ -284,6 +287,9 @@ class Work {
     if (!stage.order.empty()) each += only_first ? kTotal : kSortedRow;
     if (!stage.order.empty() && stage.schema.fields[stage.order.front().column].type.has_byte_offsets()) each += kText;
     if (stage.window) each += kWindowRow;
+    // The best rows are few, and so are totals without keys.
+    part.merges = part.merges || !stage.keys.empty() || distinct || stage.distinct == BoundPlan::Distinct::Rows || stage.window ||
+                  (!stage.order.empty() && !only_first);
     part.seconds += part.rows * each / 1e9;
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
     if (stage.aggregate && !stage.keys.empty()) {
@@ -301,18 +307,19 @@ class Work {
 };
 }  // namespace
 
-std::size_t WorthThreads(double seconds, std::size_t threads, std::size_t cores) {
+std::size_t WorthThreads(QueryWork work, std::size_t threads, std::size_t cores) {
   if (threads <= kFewestThreads) return threads;
-  constexpr double kSecondsPerThread = 0.0008, kSecondThread = 0.2;
-  // With n threads a query takes seconds / n + n * kSecondsPerThread, which is least here:
-  auto best = std::sqrt(seconds / kSecondsPerThread);
+  constexpr double kSecondThread = 0.2;
+  const double each = work.merges ? 0.0008 : 0.0001;
+  // With n threads a query takes seconds / n + n * each, which is least here:
+  auto best = std::sqrt(work.seconds / each);
   const auto all = static_cast<double>(threads), real = static_cast<double>(cores ? std::min(cores, threads) : threads);
-  if (best > real) best = std::max(real, real + (std::sqrt(kSecondThread * seconds / kSecondsPerThread) - real) / kSecondThread);
+  if (best > real) best = std::max(real, real + (std::sqrt(kSecondThread * work.seconds / each) - real) / kSecondThread);
   return static_cast<std::size_t>(std::clamp(best, static_cast<double>(kFewestThreads), all));
 }
 
-std::optional<double> EstimateSeconds(const QueryData& query) {
+std::optional<QueryWork> EstimateWork(const QueryData& query) {
   const auto part = Work().Of(*query.input, *query.plan);
-  return part ? std::optional(part->seconds) : std::nullopt;
+  return part ? std::optional(QueryWork{part->seconds, part->merges}) : std::nullopt;
 }
 }  // namespace quixote::detail

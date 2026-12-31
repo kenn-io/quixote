@@ -185,7 +185,7 @@ void TextsCountAsWork(const std::shared_ptr<Runtime>& runtime) {
     host.gives_pieces = pieces;
     session.RegisterQuery("t", interop::ScanTable(session, host.Table()));
     session.Execute("CREATE OR REPLACE TABLE own AS SELECT * FROM t");
-    const auto seconds = [&](const std::string& sql) { return *detail::EstimateSeconds(detail::QueryAccess::Data(session.Sql(sql))); };
+    const auto seconds = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql)))->seconds; };
     for (const std::string sql : {"SELECT text, count(*) FROM # GROUP BY text", "SELECT count(*) FROM # WHERE text LIKE '%9%'"}) {
       const auto of = [&](const std::string& table) { return seconds(std::string(sql).replace(sql.find('#'), 1, table)); };
       CHECK(of("t") > 0 && std::abs(of("t") - of("own")) < 0.05 * of("own"));

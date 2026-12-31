@@ -25,16 +25,19 @@ using detail::WorthThreads;
 
 namespace {
 void ThreadsGrowWithTheRootOfTheWork() {
+  const auto threads = [](double seconds, size_t all, size_t cores, bool merges = true) { return WorthThreads({seconds, merges}, all, cores); };
   // On 192 cores: a query of a tenth of a second, one of 2, one of 8, and one of a minute.
-  CHECK(WorthThreads(0.1, 192, 192) == 32 && WorthThreads(2, 192, 192) == 50 && WorthThreads(8, 192, 192) == 100 && WorthThreads(60, 192, 192) == 192);
+  CHECK(threads(0.1, 192, 192) == 32 && threads(2, 192, 192) == 50 && threads(8, 192, 192) == 100 && threads(60, 192, 192) == 192);
   // The second thread of a core pays only for much work: on 32 cores for four seconds, on 128 for a minute.
-  CHECK(WorthThreads(0.02, 64, 32) == 32 && WorthThreads(3, 64, 32) == 32 && WorthThreads(10, 64, 32) == 64);
-  CHECK(WorthThreads(23, 256, 128) == 128 && WorthThreads(60, 256, 128) == 128 && WorthThreads(300, 256, 128) == 256);
+  CHECK(threads(0.02, 64, 32) == 32 && threads(3, 64, 32) == 32 && threads(10, 64, 32) == 64);
+  CHECK(threads(23, 256, 128) == 128 && threads(60, 256, 128) == 128 && threads(300, 256, 128) == 256);
+  // If there is nothing to put together at the end, a further thread costs less.
+  CHECK(threads(0.1, 192, 192, false) == 32 && threads(1, 192, 192, false) == 100 && threads(4, 192, 192, false) == 192);
   // Few threads stay as they are, and so do all if nobody knows the cores and there is much to do.
-  for (const size_t threads : {1, 4, 32}) CHECK(WorthThreads(0, threads, threads / 2) == threads);
-  CHECK(WorthThreads(100, 256, 0) == 256 && WorthThreads(2, 256, 0) == 50);
+  for (const size_t few : {1, 4, 32}) CHECK(threads(0, few, few / 2) == few);
+  CHECK(threads(100, 256, 0) == 256 && threads(2, 256, 0) == 50);
   // A runtime with fewer threads than cores.
-  CHECK(WorthThreads(100, 64, 128) == 64);
+  CHECK(threads(100, 64, 128) == 64);
 }
 
 struct Files {
@@ -73,7 +76,8 @@ void OnlyKnownWorkIsEstimated() {
   const auto path = (files.path / "t.parquet").string();
   WriteParquet(session.Sql("SELECT range AS id, range % 1000 AS k, 'a longer text ' || range AS s FROM range(100000)"), path, {.row_group_rows = 10000, .page_rows = 1000});
   session.RegisterQuery("t", ScanParquet(session, path));
-  const auto seconds = [&](const std::string& sql) { return detail::EstimateSeconds(detail::QueryAccess::Data(session.Sql(sql))); };
+  const auto work = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))); };
+  const auto seconds = [&](const std::string& sql) { const auto found = work(sql); return found ? std::optional(found->seconds) : std::nullopt; };
   const auto total = seconds("SELECT sum(id) FROM t"), groups = seconds("SELECT id, count(*) FROM t GROUP BY id"), texts = seconds("SELECT s, count(*) FROM t GROUP BY s"),
              join = seconds("SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id WHERE a.s < b.s"), part = seconds("SELECT id, count(*) FROM t WHERE id < 10000 GROUP BY id"),
              first = seconds("SELECT * FROM t ORDER BY id LIMIT 10"), all = seconds("SELECT * FROM t ORDER BY id");
@@ -84,6 +88,9 @@ void OnlyKnownWorkIsEstimated() {
   CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
   // The statistics leave one row group of ten. And for the first rows, the scan does not read the texts of the others.
   CHECK(*part < *groups / 5 && *first < *all / 5);
+  for (const std::string sql : {"SELECT sum(id), count(*) FROM t WHERE k > 5", "SELECT * FROM t ORDER BY id LIMIT 10", "SELECT id FROM t WHERE s LIKE '%9%'"}) CHECK(!work(sql)->merges);
+  for (const std::string sql : {"SELECT k, count(*) FROM t GROUP BY k", "SELECT DISTINCT k FROM t", "SELECT count(DISTINCT id) FROM t", "SELECT * FROM t ORDER BY id",
+                                "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id", "SELECT sum(id) OVER (ORDER BY k) FROM t"}) CHECK(work(sql)->merges);
   // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
   // of a table show it, or nobody can tell, because the keys are texts, lie far apart, or are computed. A subquery passes the
   // keys on, and one row for each of them gives no more pairs.
