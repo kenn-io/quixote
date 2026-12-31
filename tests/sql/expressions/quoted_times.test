@@ -1,0 +1,85 @@
+# A bare quoted time beside a column. It keeps the digits that the unit of the column does not have.
+statement ok
+CREATE TABLE t (id INTEGER, s TIMESTAMP_S, ms TIMESTAMP_MS, us TIMESTAMP, z TIMESTAMPTZ, clock TIME)
+
+statement count 3
+INSERT INTO t VALUES (1, '2024-01-01 00:00:01', '2024-01-01 00:00:01', '2024-01-01 00:00:01', '2024-01-01 01:00:01+01', '00:00:01'), (2, '2024-01-01 00:00:02', '2024-01-01 00:00:01.001', '2024-01-01 00:00:01.0005', '2024-01-01 00:00:01.5+00', '00:00:01.5'), (3, NULL, NULL, NULL, NULL, NULL)
+
+# DuckDB rounds the text to the unit of the column, so that '... 01.5' is 2 seconds there. PostgreSQL compares as this does.
+skipif duckdb
+query
+SELECT id, s = '2024-01-01 00:00:01.5' AS eq, s < '2024-01-01 00:00:01.5' AS lt, s >= '2024-01-01 00:00:01.5' AS ge, '2024-01-01 00:00:01.5' < s AS turned, s BETWEEN '2024-01-01 00:00:01.5' AND '2024-01-01 00:00:02.5' AS between, s IN ('2024-01-01 00:00:01.5', '2024-01-01 00:00:02') AS any, s IS DISTINCT FROM '2024-01-01 00:00:01.5' AS other, CASE s WHEN '2024-01-01 00:00:01.5' THEN 1 WHEN '2024-01-01 00:00:02' THEN 2 ELSE 3 END AS arm FROM t ORDER BY id
+----
+id int32  eq boolean  lt boolean  ge boolean  turned boolean  between boolean  any boolean  other boolean  arm int64
+1         false       true        false       false           false            false        true           3
+2         false       false       true        true            true             true         true           2
+3         NULL        NULL        NULL        NULL            NULL             NULL         true           3
+
+# As above.
+skipif duckdb
+query
+SELECT id, ms = '2024-01-01 00:00:01.0005' AS eq, ms > '2024-01-01 00:00:01.0005' AS gt, us = '2024-01-01 00:00:01.0005' AS same, z = '2024-01-01 01:00:01+01' AS zone, z < '2024-01-01 01:00:01.5+01' AS before, clock > '00:00:01.25' AS late FROM t ORDER BY id
+----
+id int32  eq boolean  gt boolean  same boolean  zone boolean  before boolean  late boolean
+1         false       false       false         true          true            false
+2         false       true        true          false         false           true
+3         NULL        NULL        NULL          NULL          NULL            NULL
+
+# As above.
+skipif duckdb
+query
+SELECT id FROM t WHERE s <= '2024-01-01 00:00:01.999' ORDER BY id
+----
+id int32
+1
+
+# As above, for more than six digits.
+skipif duckdb
+query
+SELECT id, us = '2024-01-01 00:00:01.0000005' AS eq, us < '2024-01-01 00:00:01.0000005' AS lt, us BETWEEN '2024-01-01 00:00:01.0000005' AND '2025-01-01' AS between, clock < '00:00:01.0000005' AS early, z IN ('2024-01-01 00:00:01.0000005+00') AS any FROM t ORDER BY id
+----
+id int32  eq boolean  lt boolean  between boolean  early boolean  any boolean
+1         false       true        false            true           false
+2         false       false       true             false          false
+3         NULL        NULL        NULL             NULL           NULL
+
+# The type of the result holds the text. DuckDB has that of the column.
+skipif duckdb
+query
+SELECT id, coalesce(s::TIMESTAMP_S, '2024-01-01 00:00:09') AS fits, coalesce(s::TIMESTAMP_S, '2024-01-01 00:00:09.5') AS millis, coalesce(s::TIMESTAMP_S, '2024-01-01 00:00:09.0005') AS micros, greatest(us, '2024-01-01 00:00:01.000000001') AS nanos, CASE WHEN id = 1 THEN clock ELSE '00:00:09.0000005' END AS clock, nullif(ms, '2024-01-01 00:00:01.0005') AS kept FROM t ORDER BY id
+----
+id int32  fits timestamp(s)    millis timestamp(ms)   micros timestamp(us)      nanos timestamp(ns)            clock time64(ns)  kept timestamp(ms)
+1         2024-01-01 00:00:01  2024-01-01 00:00:01    2024-01-01 00:00:01       2024-01-01 00:00:01.000000001  00:00:01          2024-01-01 00:00:01
+2         2024-01-01 00:00:02  2024-01-01 00:00:02    2024-01-01 00:00:02       2024-01-01 00:00:01.0005       00:00:09.0000005  2024-01-01 00:00:01.001
+3         2024-01-01 00:00:09  2024-01-01 00:00:09.5  2024-01-01 00:00:09.0005  2024-01-01 00:00:01.000000001  00:00:09.0000005  NULL
+
+# In VALUES, a text has the type of the rows beside it, and here one that holds both. DuckDB has microseconds.
+skipif duckdb
+query
+SELECT v FROM (VALUES (TIMESTAMP '2024-01-01'), ('2024-01-01 00:00:00.0000005')) AS t(v) ORDER BY v
+----
+v timestamp(ns)
+2024-01-01 00:00:00
+2024-01-01 00:00:00.0000005
+
+# A cast has its type, and so has a column that is written.
+statement count 1
+INSERT INTO t (id, s) VALUES (4, '2024-01-01 00:00:09.25')
+
+query
+SELECT s = '2024-01-01 00:00:09' AS stored FROM t WHERE id = 4
+----
+stored boolean
+true
+
+# A day has no time, and the text beside it is a day, too.
+query
+SELECT DATE '2024-01-02' = '2024-01-02' AS day, DATE '2024-01-02' < '2024-01-03' AS earlier
+----
+day boolean  earlier boolean
+true         true
+
+statement error Invalid
+SELECT 1 FROM t WHERE s = '2024-01-01 00:00:61.5'
+----
+time component out of range: 2024-01-01 00:00:61.5
