@@ -165,7 +165,7 @@ constexpr auto kWhichFloat = "write `float(x)` for the one that is no float";
 // A float beside a decimal of a column: neither has all values of the other. A decimal that is written out takes the type of the float.
 void NoDecimal(const std::vector<ValuePtr>& values, Place place) {
   for (const auto& value : values)
-    if (value->type.kind == Kind::Decimal && value->op != Op::Literal) Refuse(place, "a decimal and a float have no exact result together", "write `float(x)` for the decimal");
+    if (value->type.kind == Kind::Decimal && value->op != Op::Literal) Refuse(place, "a decimal and a float have no exact result together", "write `float(x)` for the decimal. A number in the program is a float with an `e`, as in `1.0e0`");
 }
 
 // Values of which one is chosen, or that are compared: all in the type that they have in common.

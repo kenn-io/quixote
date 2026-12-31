@@ -175,4 +175,6 @@ def of_both(made: Cut, first: dict, second: dict) -> tuple:
     if made.renamed and isinstance(a, str) and isinstance(b, str):
         b = WORD.sub(lambda found: made.renamed.get(found[0], found[0]), b)
         a, b = (re.sub(r", column \d+", "", one) for one in (a, b))
+        if "both sides are the same value" in b:  # Behind that stands an example, with names that are not from the program.
+            a, b = (one.split("\n")[0] for one in (a, b))
     return a, b

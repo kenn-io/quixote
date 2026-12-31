@@ -1145,6 +1145,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   const auto counts = QueryContexts(data, options, false);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
+  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+  if (overlap.preparation_bytes) preparations = std::max<uint64_t>(preparations, limit / 3 / overlap.preparation_bytes);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
       producers > std::numeric_limits<std::size_t>::max() - preparations - 1)
@@ -1162,7 +1164,6 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     bool cancelled = false;
   };
   auto lazy = std::make_shared<LazySink>();
-  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
   auto pipeline = PrepareQuery(data, output, false, producers, limit);
   ProfileSlot* writer = nullptr;
   if (execution->profiler) {
@@ -1174,19 +1175,12 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     auto& bound = *output->producer_bound;
     const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
     const auto overlaps = [&](uint64_t producer_bytes) {
-      return producer_bytes < limit && count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
+      return producer_bytes < limit && count < std::numeric_limits<size_t>::max() - producers &&
              overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
     };
     // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
     const auto ahead = MaxReadAhead(producers, limit), with_ahead = bound.working_bytes + ahead;
-    const bool two_groups = overlaps(bound.working_bytes);
-    output->ahead_bytes = (two_groups ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
-    if (two_groups) {
-      preparations = count;
-      bound.working_bytes += output->ahead_bytes;
-    } else {
-      output->producer_bound.reset();
-    }
+    output->ahead_bytes = (overlaps(bound.working_bytes) ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
   }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
@@ -1201,7 +1195,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   };
   execution->query = RuntimeAccess::Start(data.binding,
       [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
-       writer, factory = std::move(factory)](QueryState& state, std::size_t index) {
+       writer, factory = std::move(factory), before_step = std::move(overlap.before_step)](QueryState& state, std::size_t index) {
+        if (before_step) before_step(*state.budget());
         if (index < producers) {
           const auto result = pipeline(state, index);
           if (output->sink_wake.exchange(false)) state.Wake();

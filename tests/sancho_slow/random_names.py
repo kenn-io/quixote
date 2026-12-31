@@ -307,7 +307,7 @@ class Reader:
                 raise Clash
             self.refuses.append(f"there is no '{thing.name}' here")
         except Refused as words:  # For a table that has it. One before that may not.
-            self.refuses += [str(words), f"there is no '{thing.name}' here"]
+            self.refuses += [str(words), f"there is no '{thing.name}' here", f"'{thing.name}' is a table with many rows", f"'{thing.name}' is a row, and one value"]
         return thing.name
 
     def table(self, thing):
@@ -407,7 +407,10 @@ class Maker:
         return self.random.choice(ways)()
 
     def condition(self, reads):
-        return Joined("({} " + self.random.choice(["<", ">", "!=", ">="]) + " {})", self.atom(reads), self.atom(reads))
+        left, right = self.atom(reads), self.atom(reads)
+        while alike(left, right):  # That would be refused, and test nothing.
+            right = self.atom(reads)
+        return Joined("({} " + self.random.choice(["<", ">", "!=", ">="]) + " {})", left, right)
 
     def expression(self, reads, depth=0):
         pick = self.random.choice
@@ -419,6 +422,15 @@ class Maker:
         if way == "call" and self.functions:
             return Call(pick(self.functions), [self.expression(reads, depth + 1), self.expression(reads, depth + 1)])
         return self.atom(reads)
+
+
+def alike(a, b):
+    """Whether both are the same value of the same row."""
+    if type(a) is not type(b) or isinstance(a, Text):
+        return False
+    if isinstance(a, Joined):
+        return a.form == b.form and all(one is other or alike(one, other) for one, other in zip(a.parts, b.parts))
+    return all(getattr(a, name, None) is getattr(b, name, None) for name in ("thing", "front", "column", "function", "table", "condition"))
 
 
 def simple(ways):
@@ -965,8 +977,13 @@ def without_names(core):
     return {key: without_names(value) for key, value in core.items() if key != "name"} if isinstance(core, dict) else core
 
 
+WITH_ITSELF = "both sides are the same value"
+
+
 def difference(first, second, words):
     """What is wrong with what the checker says of both texts, or nothing. `words` have to be in the refusal of the first."""
+    if any(WITH_ITSELF in one.get("refused", "") for one in (first, second)):
+        return None  # In one text two arguments are the same, and in the other they stand beside each other.
     if words:
         return None if any(one in first.get("refused", "") for one in words) else f"this has to be refused with {' or '.join(map(repr, words))}:\n  {first.get('refused', 'accepted')}"
     if "core" in first and "core" in second:
