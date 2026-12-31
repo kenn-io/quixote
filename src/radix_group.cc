@@ -2408,11 +2408,11 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
       if ((chunk || !layout_.counts_of_number) && !std::exchange(part.sized, true)) {
         const size_t here = targets_[p].state->size(), groups = here + NewGroups(queued);
         const size_t tables = std::min(workers_.size(), num_partitions_);
-        // Each row may bring a number of its own, and each number may become a group while the table is still there. So much
-        // is also enough for the table before the last one, when it grows.
+        // Each row may bring a number of its own, and each number may become a group while the table is still there. When it
+        // grows, the last one is there too, which is half as large.
         const size_t most = here + queued, group_bytes = sizeof(int64_t) + 1 + layout_.aggs.size() * sizeof(Accumulator);
         if (layout_.counts_of_number && here <= queued && most <= NumberCounts::kMostNumbers &&
-            NumberCounts::Bytes(most) + most * group_bytes <= FreeBytes() / tables) {
+            NumberCounts::Bytes(most) + std::max(NumberCounts::Bytes(most) / 2, most * group_bytes) <= FreeBytes() / tables) {
           part.numbers.emplace(table_resource_, groups);
         } else {
           targets_[p].state->Reserve(groups);
