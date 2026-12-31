@@ -477,9 +477,10 @@ uint64_t SpillWriter::WriteEncoded(SpillFile& file, std::span<const std::byte> f
 
 // One staged read can hold several small frames; consecutive frames share it.
 struct SpillReader::Staging {
-  Staging(const SpillFile& file, uint64_t offset, const std::shared_ptr<QueryBudget>& budget)
-      : capacity(std::min<uint64_t>({16 * 1024, file.size() - offset, budget->state()->limit / 32 + 1})),
+  Staging(const SpillFile& file, uint64_t offset, const std::shared_ptr<QueryBudget>& budget, bool more)
+      : more(more), capacity(std::min<uint64_t>({16 * 1024, file.size() - offset, budget->state()->limit / 32 + 1})),
         bytes(MutableBuffer::Allocate(budget, capacity)), buffered_end(offset) {}
+  bool more;  // Whether the frames after this one are wanted, too.
   uint64_t capacity;
   MutableBuffer bytes;
   uint64_t buffered_end;
@@ -489,14 +490,14 @@ struct SpillReader::Staging {
 std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& schema,
                                        const std::shared_ptr<QueryBudget>& budget) {
   if (offset_ == file.size()) return {};
-  Staging staging(file, offset_, budget);
+  Staging staging(file, offset_, budget, false);
   return Read(file, schema, budget, staging);
 }
 
 void SpillReader::Next(const SpillFile& file, const Schema& schema, const std::shared_ptr<QueryBudget>& budget,
                        uint64_t target, std::pmr::vector<Batch>& frames) {
   if (offset_ == file.size()) return;
-  Staging staging(file, offset_, budget);
+  Staging staging(file, offset_, budget, true);
   const auto begin = offset_;
   const auto first = frames.size();
   while (offset_ != file.size() && (frames.size() == first || offset_ - begin < target)) {
@@ -519,27 +520,32 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
   auto& staging = stage.bytes;
   auto& buffered_end = stage.buffered_end;
   auto& buffered_size = stage.buffered_size;
-  auto take = [&](std::span<std::byte> bytes) {
+  auto take = [&](std::span<std::byte> bytes, bool ahead = true) {
     if (bytes.empty()) return;
     if (bytes.size() > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill frame");
-    if (bytes.size() > buffered_end - offset_ && bytes.size() < capacity) {
-      buffered_size = std::min<uint64_t>(capacity, file.size() - offset_);
-      file.Read(offset_, {staging.data(), buffered_size});
-      buffered_end = offset_ + buffered_size;
-    }
-    if (bytes.size() <= buffered_end - offset_) {
-      std::memcpy(bytes.data(), staging.data() + buffered_size - (buffered_end - offset_), bytes.size());
-    } else {
-      file.Read(offset_, bytes);
-      buffered_size = 0;
-      buffered_end = offset_ + bytes.size();
+    // What is staged first, and only the rest from the file.
+    for (auto rest = bytes; !rest.empty();) {
+      if (const auto staged = std::min<uint64_t>(rest.size(), buffered_end - offset_)) {
+        std::memcpy(rest.data(), staging.data() + buffered_size - (buffered_end - offset_), staged);
+        rest = rest.subspan(staged);
+        offset_ += staged;
+      } else if (ahead && rest.size() < capacity) {
+        buffered_size = std::min<uint64_t>(capacity, file.size() - offset_);
+        file.Read(offset_, {staging.data(), buffered_size});
+        buffered_end = offset_ + buffered_size;
+      } else {
+        file.Read(offset_, rest);
+        offset_ += rest.size();
+        buffered_size = 0;
+        buffered_end = offset_;
+        rest = {};
+      }
     }
     hash.AddField(bytes);
-    offset_ += bytes.size();
   };
-  auto word = [&] {
+  auto word = [&](bool ahead = true) {
     uint64_t value;
-    take(std::as_writable_bytes(std::span(&value, 1)));
+    take(std::as_writable_bytes(std::span(&value, 1)), ahead);
     return value;
   };
   if (word() != magic) throw EngineError(ErrorCode::IO, "invalid spill frame");
@@ -577,7 +583,8 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
   };
   for (const auto& field : schema.fields) columns.push_back(read(read, field, rows));
   const auto checksum = hash.value;
-  if (word() != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
+  // The last word of the frame.
+  if (word(stage.more) != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
   return MakeSinkBatch(budget, schema, rows, columns);
 }
 }  // namespace quixote::detail
