@@ -420,8 +420,10 @@ class GroupState {
   // Its hash is the lower half of its RadixKeyHash. Several threads can ask at once.
   void FindGroups(const SwissTable& table, swiss_util::TempVectorStack&, const GroupState& source, std::span<const uint32_t> ids,
                   std::span<const uint32_t> hashes, std::span<uint8_t> found) const;
-  // Leaves out the marked groups of a partition that has no aggregates and no lookup.
-  void DropGroups(std::span<const uint8_t> dropped);
+  // Of a partition without aggregates and without a lookup: moves those of the groups from `begin` to `end` that are not marked
+  // behind the first `kept` ones. Returns how many are there now. KeepFirst() ends this.
+  size_t MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept);
+  void KeepFirst(size_t groups);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);

@@ -573,8 +573,10 @@ class RadixGroupState {
     // The counts of the tuples that CountPrefixes has seen.
     std::shared_ptr<GroupState> counts;
     size_t counted = 0;
-    // Of a crowded partition, whether a further one has the tuple too.
+    // Of a crowded partition, whether a further one has the tuple too. CountPrefixes first leaves these out: it has checked
+    // so many tuples, and kept so many of them.
     std::pmr::vector<uint8_t> elsewhere;
+    size_t checked = 0, kept = 0;
 
     explicit Partition(std::pmr::memory_resource* r)
         : queue(r), partial_batches(r), free_chunks(r),

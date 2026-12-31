@@ -2548,19 +2548,22 @@ void GroupState::FindGroups(const SwissTable& table, swiss_util::TempVectorStack
   }
 }
 
-void GroupState::DropGroups(std::span<const uint8_t> dropped) {
-  assert(partition_indexed_ && !aggregate_count_ && dropped.size() == size());
-  size_t kept = 0;
-  for (size_t id = 0; id < dropped.size(); ++id) {
-    if (dropped[id]) continue;
+size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept) {
+  assert(partition_indexed_ && !aggregate_count_ && marked.size() == size());
+  for (size_t id = begin; id < end; ++id) {
+    if (marked[id]) continue;
     if (kept != id) {
       std::ranges::copy(Key(id), keys_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
       std::ranges::copy(Valid(id), valid_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
     }
     ++kept;
   }
-  keys_.resize(kept * key_count_);
-  valid_.resize(kept * key_count_);
+  return kept;
+}
+
+void GroupState::KeepFirst(size_t groups) {
+  keys_.resize(groups * key_count_);
+  valid_.resize(groups * key_count_);
 }
 
 void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t width,

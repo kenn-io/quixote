@@ -2055,9 +2055,9 @@ uint64_t RadixGroupState::BytesToFinish() const {
     return bytes;
   }
   std::vector<uint64_t> moved;
-  for (size_t p = 0; p < num_partitions_; ++p) {
+  for (size_t p = 0; p < targets_.size(); ++p) {
     size_t rows = partitions_[p].queued_rows.load(std::memory_order_relaxed);
-    for (const auto& w : workers_) rows += w.staging[p].count + (w.blocks.empty() ? 0 : w.blocks[p].count);
+    for (const auto& w : workers_) rows += w.staging[p].count + (p < w.blocks.size() ? w.blocks[p].count : 0);
     if (!rows || !targets_[p].state) {
       bytes += rows * group_bytes_;
       continue;
@@ -2463,7 +2463,11 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   auto& part = partitions_[p];
   auto& target = targets_[p];
   if (!part.elsewhere.empty()) {
-    target.state->DropGroups(part.elsewhere);
+    const auto checked = std::min(part.elsewhere.size(), part.checked + max_rows);
+    part.kept = target.state->MoveGroups(part.elsewhere, part.checked, checked, part.kept);
+    part.checked = checked;
+    if (checked < part.elsewhere.size()) return false;
+    target.state->KeepFirst(part.kept);
     std::pmr::vector<uint8_t>(table_resource_).swap(part.elsewhere);
   }
   if (!target.state || !target.state->size()) return true;

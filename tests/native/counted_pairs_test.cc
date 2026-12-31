@@ -192,6 +192,32 @@ void WithLittleMemory() {
   CHECK(std::filesystem::remove(path));
 }
 
+// With a directory a query goes to disk in time, whatever its limit is, also if many rows wait for the further partitions of a frequent
+// key when the input ends.
+void EndsWithADirectory() {
+  const Small small;
+  const auto path = MakeTestDirectory("quixote-counted-pairs-end");
+  const auto rows = Make("r > 6000 AND r % 4 > 0", "'often'", 100'000);
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", rows);
+  const auto expected = Sums(one.Sql(kQueries[0]).Collect());
+  uint64_t written = 0;
+  for (uint64_t limit = 1 << 20; limit < 40 << 20; limit += limit / 12) {
+    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path}, ChosenOrder::Calls::AreSteps);
+    order->Seed(limit);
+    Session session(runtime, limit);
+    Register(session, rows);
+    auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {});
+    order->RunAll();
+    try {
+      CHECK(Sums(query.Finish()).SameRows(expected));
+    } catch (const std::exception& error) { throw std::runtime_error(std::to_string(limit >> 10) + " KiB: " + error.what()); }
+    order->RunAll();
+    written += runtime->stats().total_spilled_bytes;
+  }
+  CHECK(written && std::filesystem::remove(path));
+}
+
 // Somebody cancels while the contexts count or move pairs.
 void CanBeCancelled() {
   const Small small;
@@ -218,6 +244,7 @@ int main() try {
   RUN(EachPairCountsOnce());
   RUN(LargeCrowds());
   RUN(WithLittleMemory());
+  RUN(EndsWithADirectory());
   RUN(CanBeCancelled());
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());
