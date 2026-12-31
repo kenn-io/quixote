@@ -390,6 +390,9 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs()", "requires 1 argument");
   rejects("SELECT acme_abs(1, 2)", "requires 1 argument");
   rejects("SELECT acme_abs(DISTINCT 1)", "plain arguments");
+  rejects("SELECT acme_abs(1) FILTER (WHERE true)", "plain arguments");
+  rejects("SELECT acme_abs(1 ORDER BY 1)", "which is not an aggregate");
+  rejects("SELECT acme_abs(1) WITHIN GROUP (ORDER BY 1)", "WITHIN GROUP is not supported");
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
 }
 

@@ -1240,6 +1240,10 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ListContains:
     case Op::ListPosition:
     case Op::ListAny:
+    case Op::ListOrder:
+    case Op::ListFlatten:
+    case Op::ListMeet:
+    case Op::ListZip:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
