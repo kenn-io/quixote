@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <tuple>
+#include <vector>
 
 using namespace quixote;
 
@@ -63,6 +65,17 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 ORDER BY day LIMIT 30) UNION ALL SELECT day FROM year2) t WHERE day = 5").second == 1);
   CHECK(read("SELECT count(*) FROM ((SELECT day FROM year0 ORDER BY day LIMIT 3) UNION ALL SELECT day FROM year1) t WHERE day = 5").second == 0);
+  // Each branch says which year it is. The scans of the other years are not there at all, and no condition is left in this one.
+  const std::string years = "(SELECT 2010 AS year, * FROM year0 UNION ALL SELECT 2011, * FROM year1 UNION ALL SELECT 2012, * FROM year2) t";
+  for (const auto& [condition, scans, rows] : std::vector<std::tuple<std::string, uint64_t, int64_t>>{
+           {"year = 2012", 1, 100}, {"year <> 2010 AND shop = 1", 2, 50}, {"year IN (2010, 2012) AND day < 3", 2, 3}, {"year >= 2010", 3, 300},
+           {"year = 2011 AND day > 1000", 1, 0}, {"year > 2012", 0, 0}, {"year = 2012 OR day = 5", 3, 101}}) {
+    const auto run = Run(session, "SELECT count(*) FROM " + years + " WHERE " + condition);
+    CHECK(run.groups_total == 10 * scans && run.result == rows);
+  }
+  // From one year into the next, five row groups of the last one and one of that before.
+  const auto across = Run(session, "SELECT count(*) FROM " + years + " WHERE (year > 2011 AND day >= 250) OR (year = 2011 AND day < 110)");
+  CHECK(across.groups_total == 20 && across.groups_pruned == 14 && across.result == 60);
   // The first branch has none of these days, but that spares little beside a join.
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT a.day FROM year1 a JOIN year2 b ON a.day = b.day - 100 "
              "JOIN year1 c ON a.day = c.day) t WHERE day >= 100") == Expected(40, 100));
@@ -77,6 +90,18 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(fails("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0"));
   CHECK(read("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0 AND d <> 50 AND d < 60") == Expected(6, 9));
   CHECK(fails("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day = 5"));
+  // So also if its constant says that nobody wants its rows, and in a step before it.
+  const std::string bad = "SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5", other = " UNION ALL SELECT 2, day FROM year1) t WHERE k = 2";
+  // The condition can also be about a value that a step before it computes, and that one can fail.
+  const std::string cast = "SELECT day, shop, CAST(amount AS INTEGER) AS n FROM year0";
+  for (const auto& branch : std::vector<std::string>{bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b",
+                             "SELECT day FROM (" + cast + " LIMIT 1000) b WHERE n = 5", "SELECT day FROM (SELECT * FROM (" + cast + " UNION ALL " + cast + ") c LIMIT 1000) b WHERE n = 5",
+                             "SELECT shop AS day FROM year0 GROUP BY shop HAVING sum(CAST(amount AS INTEGER)) > 0", "SELECT * FROM (SELECT max(n) AS day FROM (" + cast + ") c GROUP BY shop) b WHERE day > 0"})
+    CHECK(fails("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other));
+  // Nobody asks for these values, so the branch goes with them.
+  for (const auto& branch : std::vector<std::string>{"SELECT day FROM (" + cast + " LIMIT 1000) b WHERE shop = 1", "SELECT max(n) AS day FROM (" + cast + ") b GROUP BY shop"})
+    CHECK(read("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other) == Expected(10, 100));
+  CHECK(read("SELECT count(*) FROM (SELECT 1 AS k, day FROM (SELECT * FROM year0 WHERE shop = 1 LIMIT 5) a" + other) == Expected(10, 100));
 }
 
 int main() {

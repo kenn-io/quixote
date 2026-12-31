@@ -108,6 +108,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | Message | How to fix |
 | --- | --- |
 | `'price' can be the column of trades or the 'price' above` | Write `trades.price`, or give the line above another name. |
+| `'size' is that of the current row here, and 'quotes' has 'size' as well` | A condition or an argument about rows of `quotes` says nothing about them. Write `q.size` for theirs, or `trades.size` for the current row ([more](reference.md#where-in-four-places)). |
 | `there is no 'prise' here` | The second line lists available names. An `input` exposes only declared columns, and a table exposes only what it keeps or defines. |
 | `there is no table 'trade' above` | A table can only read inputs and tables declared above it. |
 | `there is no table 'typo'` | Register the table in the session, or pass it in `tables`. |

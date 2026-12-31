@@ -74,7 +74,8 @@ void BindTypes(nb::module_& module) {
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128)
     .value("TIME32", TypeId::kTime32)
-    .value("TIME64", TypeId::kTime64);
+    .value("TIME64", TypeId::kTime64)
+    .value("DURATION", TypeId::kDuration);
   nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes, timestamp(unit, tz=None) and time(unit) with unit 's', 'ms', 'us' or 'ns'.")
     .def_static("map_", nb::overload_cast<Type, Type, bool>(&Type::Map),
                 "key_type"_a, "value_type"_a, nb::kw_only(), "keys_sorted"_a = false)
@@ -99,8 +100,9 @@ void BindTypes(nb::module_& module) {
       return Type::Timestamp(ParseTimeUnit(unit), tz.is_none() ? std::string() : nb::cast<std::string>(tz));
     }, "unit"_a, "tz"_a = nb::none())
     .def_static("time", [](const std::string& unit) { return Type::Time(ParseTimeUnit(unit)); }, "unit"_a)
+    .def_static("duration", [](const std::string& unit) { return Type::Duration(ParseTimeUnit(unit)); }, "unit"_a)
     .def_prop_ro("unit", [](const Type& t) -> nb::object {
-      if (t.id() != TypeId::Timestamp && !t.is_time()) return nb::none();
+      if (!t.has_unit()) return nb::none();
       constexpr const char* names[] = {"us", "ms", "s", "ns"};
       return nb::str(names[static_cast<int>(t.unit())]);
     })

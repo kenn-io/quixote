@@ -92,6 +92,14 @@ struct Along {
   std::vector<NodePtr> peers;  // Of Within: what the rows have in common. Nothing for `all`.
 };
 
+// A name by itself in a function or a condition about rows of another table that have it as well, for a message about it. `is` says what it is
+// there, and `instead` how else to write it.
+struct Bare {
+  std::string name;
+  Place place;
+  std::string is, instead;
+};
+
 // The part of a program that is one value, or one row.
 struct Node {
   enum class Kind : uint8_t {
@@ -140,6 +148,7 @@ struct Node {
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
+  std::shared_ptr<const Bare> bare = {};  // Of a name in a definition that has got its meaning: what stood there.
   bool accepted = false;               // Of an Otherwise in a definition. It was checked where it stands, and can be of no use where that is used.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.

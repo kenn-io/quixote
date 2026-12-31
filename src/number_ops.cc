@@ -293,18 +293,22 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 
-// By how much a cast multiplies the stored number of a time, or 0 if it does something else. A time is a number of ticks, also as a
-// BIGINT, and a time zone does not change it. A finer unit has more ticks. A coarser one has to round, which the slower loop does.
+// By how much a cast multiplies the stored number of a time, or 0 if it does something else. A time or a length is a number of ticks,
+// also as a BIGINT, and a time zone does not change it. A finer unit has more ticks. A coarser one has to round, which the slower loop does.
 int64_t TicksFactor(const BoundExpr& expr) {
   if (expr.op != Op::Cast) return 0;
   const auto &from = expr.left->type, &to = expr.type;
   const bool from_time = from.id() == TypeId::Timestamp, to_time = to.id() == TypeId::Timestamp;
   if ((from_time && to == Type::Int64) || (from == Type::Int64 && to_time)) return 1;
+  if ((from.is_duration() && to == Type::Int64) || (from == Type::Int64 && to.is_duration())) return 1;
+  if (from.is_duration() && to.is_duration()) return TicksPerSecond(to.unit()) / TicksPerSecond(from.unit());
   if (!to_time || (!from_time && from != Type::Date32)) return 0;
   const auto ticks = TicksPerSecond(to.unit());
   return from_time ? ticks / TicksPerSecond(from.unit()) : 86400 * ticks;
 }
 }  // namespace
+
+bool KeepsLanes(const BoundExpr& cast) { return TicksFactor(cast) == 1; }
 
 bool EvaluateBetween(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
                      Selection selection, KernelScratch::Slot& out, Vector& result) {
@@ -312,7 +316,7 @@ bool EvaluateBetween(const BoundExpr& expr, const Vector& value, const Vector& l
   const auto all = [&](const auto& has) { return has(type) && has(low_type) && has(high_type); };
   const bool decimals = all([&](const Type& t) { return t.id() == TypeId::Decimal128 && t.scale() == type.scale(); });
   const bool same = all([&](const Type& t) { return t == type; });
-  const bool numbers = all(HasLanes) || (same && (type.is_floating() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp));
+  const bool numbers = all(HasLanes) || (same && (type.is_floating() || type.is_date() || type.has_unit()));
   // SYMMETRIC is rare.
   if (expr.value || value.errors || low.errors || high.errors) return false;
   if (!decimals && !(numbers && CanLoad(value) && CanLoad(low) && CanLoad(high))) return false;

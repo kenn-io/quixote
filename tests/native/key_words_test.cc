@@ -25,7 +25,7 @@ using nested_rows::Items;
 namespace {
 std::vector<Type> Types() {
   return {Type::Boolean, Type::Int8, Type::Int16, Type::Int32, Type::Int64, Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64,
-          Type::Date32, Type::Date64(), Type::TimestampUs(), Type::TimestampUtc(), Type::Time(TimeUnit::Second), Type::Time(TimeUnit::Micro),
+          Type::Date32, Type::Date64(), Type::TimestampUs(), Type::TimestampUtc(), Type::Time(TimeUnit::Second), Type::Time(TimeUnit::Micro), Type::Duration(TimeUnit::Milli),
           Type::Float32, Type::Float64, Type::Decimal128(9, 2), Type::Decimal128(18, 0), Type::Decimal128(38, 10),
           Type::Utf8, Type::LargeUtf8(), Type::Binary(), Type::LargeBinary()};
 }

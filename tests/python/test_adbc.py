@@ -366,6 +366,20 @@ def test_adbc_view_metadata_tracks_replaced_base_table(conn):
         assert cols == [("a", "utf8"), ("b", "float64")]
 
 
+def test_lengths_of_time(conn):
+    import datetime
+
+    lengths = pa.array([5, None, -7], pa.duration("ms"))
+    with conn.cursor() as cur:
+        cur.adbc_ingest("waits", pa.table({"i": [1, 2, 3], "x": lengths}))
+        cur.execute("SELECT x FROM waits ORDER BY i")
+        assert cur.fetch_arrow_table()["x"].combine_chunks().equals(lengths)
+        for unit in ("s", "ms", "us", "ns"):
+            second = pa.array([{"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}[unit]], pa.duration(unit))
+            cur.execute("SELECT ? AS given, x + ? AS later FROM waits WHERE x < ? AND x > INTERVAL 0 DAY", pa.record_batch([second] * 3, names=["a", "b", "c"]))
+            assert cur.fetch_arrow_table().to_pylist() == [{"given": datetime.timedelta(seconds=1), "later": datetime.timedelta(seconds=1, milliseconds=5)}]
+
+
 def test_parameters_in_rows_of_values(conn):
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE p (a INTEGER, b VARCHAR)")
