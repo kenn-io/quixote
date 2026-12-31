@@ -1,16 +1,16 @@
 ---
 type: Guide
-title: "Time and look-ahead"
-description: "How Sancho knows when a row was known, how to look back without using later data, and how to work with days and time zones."
+title: "Time series and windows"
+description: "Point-in-time lookups, bars, moving averages, rolling windows, look-ahead checks, late data, and time zones in Sancho."
 generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T13:00:00Z" }
 ---
 
-# Time and look-ahead
+# Time series and windows
 
 Whoever tests an idea on old data can fool themselves with a value that nobody had at that time.
 Sancho refuses such a program before it reads a row. This page introduces time series with trades,
-quotes, and bars, explains how Sancho decides when a row is known, and shows what to write in the
-usual cases.
+quotes, bars, and moving averages, explains how Sancho decides when a row is known, and shows what
+to write in the usual cases.
 
 ## Trades, quotes, and bars
 
@@ -83,14 +83,35 @@ in which a trade happened:
 `first` and `last` follow the time of the trades. A name from a line above can be used further
 down, as `volume` is for `vwap`. Five minutes without a trade have no bar.
 
+## Moving averages and rolling windows
+
+In a table with a `time`, rolling windows run along each series in time order. Use `prior` for the
+previous row (SQL `lag`), `mean(last n rows of x)` for a moving average, `history of` for a
+running total or running high, and `last 5 min of` for a time-based rolling window:
+
+```sancho
+--8<-- "examples/sancho/windows.sancho"
+```
+
+```text
+--8<-- "examples/sancho/windows.txt"
+```
+
+- `last 2 rows of price` returns `missing` on the first row so a short window never looks like a full
+  one; write `last up to 2 rows of price` to include partial windows.
+- `last 3 rows of price` counts three rows even if `price` is missing in some of them; `mean` then
+  averages only the present values.
+- `next(price)` (SQL `lead`), `next 5 rows of`, and `next 5 min of` look forward and need `hindsight`.
+- Full window rules and `within` partitions are in [Windows and rolling rows](reference.md#windows-and-rolling-rows); see [Where in four places](reference.md#where-in-four-places) for how `where` interacts with windows and lookups.
+
 ## When a row is known
 
 | Row | Known |
 | --- | --- |
 | of an input with a `time` | at that time, or later if the input [says so](#data-that-arrive-late) |
 | of `each row of t` | when the row of `t` is |
-| of a bar, such as `start = floor(ts, 5 min)` | when the bar is over, so 5 minutes after `start` |
-| of a day, such as `day = date(ts, "America/New_York")` | when that day has ended there |
+| of a bar of any width, such as `start = floor(ts, 5 min)` or `floor(ts, 1 min)` | when the bar is over (5 minutes or 1 minute after `start`) |
+| of a day—an input with `time day : date in "Europe/Berlin"`, or a group by `day = date(ts, "America/New_York")` | when that day has ended there |
 | of an input without a `time` | always. Sancho takes a list of stocks as known from the beginning. |
 | of a group without a time, such as a total for each symbol | when the data end |
 
@@ -103,9 +124,9 @@ The cut stands at the end of a lookup and says which rows count:
 
 | Cut | Rows of the other table |
 | --- | --- |
-| `through ts` | up to this time, also those with exactly this time |
-| `before ts` | before this time |
-| `known by ts` | that are known at this time |
+| `through ts` | up to and including `ts` |
+| `before ts` | strictly before `ts` (without `ts`) |
+| `known by ts` | known at or before `ts` (includes rows known at exactly `ts`) |
 | `at ts` | with exactly this time |
 | `from ts - 5 min before ts` | in the five minutes before. `after` in place of `from` leaves the beginning out. |
 | `from ts - 1 h known by ts` | both conditions together |
@@ -152,7 +173,8 @@ With `known by ts`, each trade gets the last bar that has ended:
 --8<-- "examples/sancho/complete_bar.txt"
 ```
 
-The trade at 14:31:40 finds nothing, because the bar of 14:30 is still running.
+The trade at 14:31:40 finds nothing, because the bar of 14:30 is still running. Five minutes without a
+trade produce no bar, so `last(bars of sym known by ts)` returns the most recent bar that exists.
 
 `last(bars of sym before floor(ts, 5 min))` works too: the bar before the present one is over. In a table made from
 the bars themselves, `prior(high)` is the bar before.

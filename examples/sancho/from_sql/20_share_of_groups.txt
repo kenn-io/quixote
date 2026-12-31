@@ -1,0 +1,4 @@
+status  total  share
+text    float  float?
+open    70.0   0.298
+paid    165.0  0.702
