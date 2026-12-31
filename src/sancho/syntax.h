@@ -129,6 +129,7 @@ struct Node {
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
+  NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
@@ -237,8 +238,8 @@ class WrittenOut {
  public:
   using At = std::function<NodePtr(const Node&, WrittenOut&)>;
   WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at);
-  // `also` is one more condition for each aggregate over the rows that the body is about, or null.
-  NodePtr Body(const Node& body, const Node* also = nullptr);
+  // For the aggregates over the rows that the body is about: one more condition, and the name of these rows. Both can be null.
+  NodePtr Body(const Node& body, const Node* also = nullptr, const Node* over = nullptr);
   // A copy of what the caller has written. That keeps its place.
   NodePtr Given(const Node& node);
   // A place in the body, as one of this use.
@@ -251,7 +252,7 @@ class WrittenOut {
   const std::uint32_t use_;
   const std::size_t most_levels_;
   const At at_;
-  const Node* also_ = nullptr;
+  const Node *also_ = nullptr, *over_ = nullptr;
   std::size_t written_ = 0;
   std::unordered_map<std::uint32_t, std::uint32_t> moved_;
   std::unordered_map<const Node*, const Node*> copies_;
@@ -260,6 +261,6 @@ class WrittenOut {
 std::size_t MostLevels();
 // Sets the levels below a node whose parts are in place. Refuses it if there are more than so many.
 NodePtr WithDepth(Node node, std::size_t most_levels);
-// Whether something in it is about another table.
-bool LooksElsewhere(const Node& node);
+// Whether this is a function of many rows, such as `max(price - last(quotes of sym through ts).bid)`, that goes over those of the table itself.
+bool OverItsRows(const Node& node);
 }  // namespace quixote::sancho

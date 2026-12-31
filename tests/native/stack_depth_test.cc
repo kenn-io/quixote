@@ -481,6 +481,11 @@ void SanchoTest() {
     return Join(n, "", [&](size_t i) { return "function f" + std::to_string(i) + "(a) = " + (i ? "f" + std::to_string(i - 1) + "(a)" + more : first) + "\n"; }) +
            row("f" + std::to_string(n - 1) + "(x)");
   };
+  // The same with values that a table defines, and measures of its rows.
+  const auto defined = [&](size_t n, const std::string& word, const std::string& first, const std::string& more, const std::string& use) {
+    return input.substr(0, input.size() - 1) +
+           Join(n, "", [&](size_t i) { return "  " + word + " d" + std::to_string(i) + " = " + (i ? "d" + std::to_string(i - 1) + more : first) + "\n"; }) + "\n" + use + std::to_string(n - 1) + "\n";
+  };
   RunForms("sancho", {
       {"sum", [&](size_t n) { return row("x" + Repeat(" + x", n)); }, 150},
       {"sum of whole numbers", [&](size_t n) { return row("x" + Repeat(" * 1", n)); }, 150},
@@ -500,6 +505,10 @@ void SanchoTest() {
       {"choices", [&](size_t n) { return row(Repeat("1 if x > 2 else ", n) + "2"); }, 40},
       {"functions that build on one another", [&](size_t n) { return functions(n, "a + 1", " + 1"); }, 60},
       {"functions that pass on a value", [&](size_t n) { return functions(n, "a + 1", ""); }, 5000},
+      {"definitions that build on one another", [&](size_t n) { return defined(n, "define", "x + 1", " + 1", "table r: each row of t\n  y = d"); }, 60},
+      {"definitions that pass on a value", [&](size_t n) { return defined(n, "define", "x + 1", "", "table r: each row of t\n  y = d"); }, 5000},
+      {"measures that build on one another", [&](size_t n) { return defined(n, "measure", "sum(x)", " + 1", "table r: each group of t by s\n  y = d"); }, 60},
+      {"measures with more and more conditions", [&](size_t n) { return defined(n, "measure", "sum(x)", "(where x > 0)", "table r: each row of t\n  let near = t of s through ts\n  y = near.d"); }, 60},
       {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},

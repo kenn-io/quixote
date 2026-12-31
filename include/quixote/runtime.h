@@ -111,12 +111,12 @@ struct SanchoMistake {
   std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
   std::string message{};
   std::string hint{};  // What to write instead, or empty.
-  // Where the program uses a function of its own.
+  // Where the program uses a function, a definition or a measure of its own.
   struct Use {
     std::string function;
     std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
   };
-  // If the words stand in the body of a function: where that is used. If this is in the body of another one, then where that one is
+  // If the words stand in the body of one of these: where that is used. If this is in the body of another one, then where that one is
   // used, and so on up to a table.
   std::vector<Use> uses{};
 };

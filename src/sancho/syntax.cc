@@ -76,9 +76,16 @@ namespace {
 }
 }  // namespace
 
-bool LooksElsewhere(const Node& node) {
-  detail::CheckStack();
-  return node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey || std::ranges::any_of(node.parts, [](const auto& part) { return LooksElsewhere(*part); });
+bool OverItsRows(const Node& node) {
+  if (node.kind != Node::Kind::Call || !words::Has(words::kFunctionsOfRows, node.text) || node.along) return false;
+  // A function inside of the arguments, such as `last(quotes of sym through ts)`, has rows of its own.
+  const auto others = [](const Node& part, const auto& self) -> bool {
+    detail::CheckStack();
+    if (part.kind == Node::Kind::Rows) return true;
+    if (part.kind == Node::Kind::Call && (words::Has(words::kFunctionsOfRows, part.text) || part.text == "exists")) return false;
+    return std::ranges::any_of(part.parts, [&](const auto& p) { return self(*p, self); });
+  };
+  return std::ranges::none_of(node.parts, [&](const auto& part) { return others(*part, others); });
 }
 
 NodePtr WithDepth(Node node, std::size_t most_levels) {
@@ -95,8 +102,9 @@ WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at)
     : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), at_(std::move(at)), moved_{{0, use_}} {
   uses_.push_back(std::move(use));
 }
-NodePtr WrittenOut::Body(const Node& body, const Node* also) {
+NodePtr WrittenOut::Body(const Node& body, const Node* also, const Node* over) {
   also_ = also;
+  over_ = over;
   return Copy(body, false);
 }
 NodePtr WrittenOut::Given(const Node& node) { return Copy(node, true); }
@@ -107,7 +115,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   detail::ChargePlanWork();
   if (++written_ > kMostWritten)
     Refuse(uses_[use_].place, "`" + *uses_[use_].function + "` has more than " + std::to_string(kMostWritten) + " parts when it is written out",
-           "a function that uses another one twice is twice as long: give a part a name with `let` in a table");
+           "one that uses another one twice is twice as long: give a part a name with `let` in a table");
   if (!given && (node.kind == Node::Kind::Parameter || node.kind == Node::Kind::Field)) {
     auto value = at_(node, *this);
     copies_[&node] = value.get();
@@ -117,7 +125,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
             .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
-            .upper_word = node.upper_word, .condition = copy(node.condition), .alias = node.alias, .first = node.first, .sign = node.sign,
+            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
   for (const auto& part : node.parts) made.parts.push_back(copy(part));
   if (const auto& along = node.along) {
@@ -127,7 +135,9 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   made.readings = node.readings;
   for (auto& reading : made.readings)
     for (auto& part : reading.parts) part = copies_.at(part);
-  if (also_ && !given && node.kind == Node::Kind::Call && words::Has(words::kAggregates, node.text) && !node.along && !LooksElsewhere(node)) {
+  const bool over_its_rows = (also_ || over_) && !given && OverItsRows(node);
+  if (over_ && over_its_rows) made.over = Given(*over_);
+  if (also_ && over_its_rows) {
     auto more = Given(*also_);
     if (made.condition) {
       const auto at = more->place;
@@ -674,6 +684,11 @@ class Parser {
   QUIXOTE_OWN_FRAME NodePtr OfRow(NodePtr row) {
     auto node = Behind(std::move(row), Node::Kind::Column);
     std::tie(node.text, node.place) = Name("a column");
+    if (!Sees("(")) return Finish(std::move(node));
+    if (!Sees("where", 1)) Fail("unexpected '('", "behind the name of a measure stands only a condition, as in `near.vwap(where near.price > 10)`");
+    at_ += 2;
+    node.condition = Expression();
+    Need(")");
     return Finish(std::move(node));
   }
 

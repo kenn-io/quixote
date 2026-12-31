@@ -32,7 +32,7 @@ They go over the rows of a group, [along the rows](reference.md#look-along-the-r
 - **`where` inside** chooses among the rows: `sum(size where side == "buy")`, `count(where side == "buy")`.
 - `x` can be calculated: `max(price * size)`. In a table of groups it cannot use a line above in the same table.
 - Results can be combined: `range = max(price) - min(price)`, and `vwap = sum(price * size) / sum(size)` is a weighted mean. To use it in several places, make it
-  [a function](reference.md#functions-of-your-own).
+  [a measure or a function](reference.md#definitions-and-measures).
 - `min`, `max`, `first` and `last` work for every type. `false` is less than `true`, texts are compared by their characters, and
   `NaN` is the largest number.
 - For a group, `min(x)`, `max(x)`, `mean(x)`, `first(x)` and `last(x)` have a `?` only if `x` has one, or if there is a `where`. In

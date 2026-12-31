@@ -224,6 +224,20 @@ of the tree at the use, and nothing here needs a rule for functions.
 - `E` names no table and no column, so a function gets rows only through its parameters.
 - A function cannot use itself, and what is written out has at most 100,000 parts for each use.
 
+### Definitions and measures
+
+`define d = E` and `measure m = E` stand at the end of an input or a table `T`. They give a name to a value of each row of `T`, or
+of many of its rows. A use means the tree of `E` in brackets, and is written out like that of a function. So these need no rule
+for types, missing values or later data either.
+
+- **Each name in `E` is settled in `T`:** a row of a condition inside of `E`, a column of `T`, a definition of `T` above it, or a value or a table
+  of the program above it. At the use, the columns are those of the row or the rows for which `E` is asked.
+- `E` is checked where it stands, also if nobody uses it: for `define` as a line of `each row of T`, for `measure` as one of `one group of T`.
+- `define` is a value of one row and looks at no neighbors. It can be a row of another table. `measure` is not the same as a column:
+  it is computed from the members each time, so `m` for a group of groups is right where a mean of means is not.
+- `m(where C)` adds `C` to the condition of each aggregate in `E` that goes over the rows of `T`.
+- **`T` hands a definition on** to a table with `keep all`, or through `keep only`, if every column that `E` names is there and is the one of `T`.
+
 ## Looking at other rows
 
 ### Rows of another table
@@ -594,6 +608,7 @@ For every program that is accepted, on all data on which it runs without an erro
 | A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |
+| Definitions and measures are no columns | been columns that are computed only if needed | `keep all` would bring all of them into the result, and a measure has no value for one row |
 | A decimal column and a float column do not mix | converted one of them | The program says which digits it is ready to lose |
 | `otherwise` beside a sum needs brackets | had a strength of its own | `price - fee otherwise 0` has two readings. Both fit by their types, and they differ where a fee is missing |
 | `20 rows` means 20 rows, or missing | taken what is there | A mean of three values looks like one of 20 |
@@ -607,6 +622,6 @@ For every program that is accepted, on all data on which it runs without an erro
 for every program. They cost more time. Comparing an int column with a float column is refused
 today. It could be allowed later, by the exact value, and would break no program.
 
-**Later.** These parts have a design and are not on this page: definitions and measures that travel
-with a table, and files that share these and functions; tables with parameters; sessions; a table made from
-several tables or from pairs of rows; and a row for each point in time.
+**Later.** These parts have a design and are not on this page: files that share functions and tables;
+tables with parameters; sessions; a table made from several tables or from pairs of rows; and a row
+for each point in time.

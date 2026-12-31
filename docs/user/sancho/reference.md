@@ -28,7 +28,7 @@ A complete program, and its result on the tables of
 - A program is a list of declarations: `input` and `table`, and
   [`let` and `parameter`](#values-for-the-whole-program) for values that all tables can use, and
   [`function`](#functions-of-your-own) for calculations. Each can use only what stands above it. The last `table` is the result. A program needs
-  at least one. `hindsight table` marks a table that [uses later data](time.md#look-at-what-came-later).
+  at least one. [`define` and `measure`](#definitions-and-measures) name values of one input or table. `hindsight table` marks a table that [uses later data](time.md#look-at-what-came-later).
 - A declaration begins in the first column. Its lines are indented by two or three
   spaces. A line that is indented by four or more continues the line above. Tabs are
   refused.
@@ -102,7 +102,7 @@ several columns, and a column can have several roles:
 | `table t: one group of s` | the whole of `s`, also if it has no rows |
 
 `s` is an input or a table above. A key behind `by` is a column of `s`, or a calculation with a name:
-`by sym, start = floor(ts, 5 min), large = size >= 200`.
+`by sym, start = floor(ts, 5 min), large = size >= 200`. The name of a [definition](#definitions-and-measures) of `s` is enough.
 
 **Columns that are there by themselves.** A table with `each row of s` has the key, the
 series and the time of `s`, and they keep their roles. A table with `each group of s by a, b`
@@ -126,7 +126,8 @@ functions [`first` and `last`](functions.md#first-and-last) go by the time all t
 | `name = value` | A column of the result. | every table |
 | `let name = value` | A helper. It is no column. | every table |
 | `let name = last(…)` | A name for a row of another table, or for many. `name.column` is a value. | every table |
-| `keep a, b` | Takes columns over from the source. | `each row of` |
+| `keep a, b` | Takes columns over from the source. The value of a [definition](#definitions-and-measures) becomes a column. | `each row of` |
+| `keep vwap` | The same for a [measure](#definitions-and-measures) of the source. | groups |
 | `keep all` | All columns of the source that this table does not define itself. | `each row of` |
 | `keep all except a, b` | The same without some. | `each row of` |
 | `where condition` | Only the rows for which the condition is true. In a table of groups, it chooses the rows that go into the groups, so it stands above the calculations. | every table |
@@ -141,6 +142,7 @@ These come after the columns, in this order:
 | `first 10 rows` | Only these rows. |
 | `first 2 rows for each sector` | The first two for each value of one or more columns. |
 | `keep only a, b` | Only these columns, in this order. |
+| `define name = value`, `measure name = value` | [Names for the tables below](#definitions-and-measures), and no columns. Also at the end of an input. |
 
 ```sancho
 --8<-- "examples/sancho/largest.sancho"
@@ -452,6 +454,42 @@ A mistake in a body has two places, and the message names both: first the body, 
 --8<-- "examples/sancho/two_places.txt"
 ```
 
+## Definitions and measures
+
+A name for a calculation can also belong to a table. `define` names a value of each row, and `measure` a value of many rows. They
+stand at the end of an input or a table, and every table below can use them:
+
+```sancho
+--8<-- "examples/sancho/definitions.sancho"
+```
+
+```text
+--8<-- "examples/sancho/definitions.txt"
+```
+
+| Where | A definition | A measure |
+| --- | --- | --- |
+| in `each row of trades` | `paid`, like a column | |
+| in a table of groups of `trades` | `max(paid)`, or a definition behind `by` | `vwap` |
+| for many rows of `trades`, `let near = trades of …` | `max(near.paid)` | `near.vwap` |
+| for one row of `trades`, `let t = last(trades of …)` | `t.paid` | |
+
+- **They are no columns.** Nothing is calculated for one that nobody uses. `keep over` makes a column of it.
+- **A definition can be a row,** as `quote` above. Then `quote.bid` is a value.
+- **The body names only columns of its own table,** definitions above it there, and values, functions and tables above. A name
+  means the same at every use, whatever has that name there.
+- **A measure stays right for every group,** because it goes over the rows of that group. Do not take the mean of a column `vwap`: that gives
+  a small group the weight of a large one.
+- **For some of the rows,** write a condition: `vwap(where size >= 200)`, or `near.vwap(where near.size >= 200)`. It holds for each function in the measure.
+- **`keep all` hands them on** to the new table, each one if all columns that it needs are still there and mean the same. `keep only` drops those
+  that lose a column. Other tables have only their own.
+- **A definition that looks ahead** needs `hindsight` in each table that uses it.
+- In a definition, nothing goes along the rows: `prior(price)` or `mean(last 20 rows of price)` is a column of a table.
+- `max(near.over)` is not supported yet, because `over` looks into a third table for each of these rows. Keep it as a column first.
+
+**Which one to take:** a definition or measure if the value belongs to one table, such as what `vwap` means for `trades`. A
+[function](#functions-of-your-own) if other tables with other columns need it too. A measure can call a function.
+
 ## Run a program
 
 | From | Call | Gives |
@@ -468,7 +506,7 @@ that is empty if `sancho` would accept the program. Each mistake has these field
 | `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
 | `line`, `column`, `end_line`, `end_column` | the place, counted from 1 in characters. The end is behind the last character. |
 | `message`, `hint` | what is wrong, and what to write. The hint can be empty. |
-| `uses` | If the place is in a [function of the program](#functions-of-your-own), a list of where that is used: first the function itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
+| `uses` | If the place is in a [function](#functions-of-your-own) or a [definition](#definitions-and-measures) of the program, a list of where that is used: first itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
 
 It gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
 ([example](index.md#find-mistakes-before-there-are-data)).
@@ -500,7 +538,10 @@ line of the program.
 | `'quote' is a row` | Write a column of it: `quote.mid`. |
 | `'price' has many values in a group` | Use `max(price)` or `min(price)`, or put `price` behind `by`. |
 | `there is no 'price' in the function `f`` | Make it a parameter: `function f(x, price) = …`. |
-| `` `keep` is for a table of rows `` | In a group, write a function: `price = max(price)`. |
+| `'vwap' is a measure, and needs many rows` | Use it in a table of groups, or name some rows: `let near = trades of …`, and then `near.vwap`. |
+| `only a measure takes a condition` | Put the condition into a function: `max(near.price where near.size > 1)`. |
+| `'trades' defines it, and 'fills' hands on only what it has all columns for` | Write `keep all` in `fills`, or define it there again. |
+| `` `keep` is for a table of rows, or for measures `` | In a group, write a function: `price = max(price)`. |
 | `this condition can be missing, and then neither side is right` | Ask `x is present` first, or write `(condition) otherwise false`. |
 | `` `otherwise` can be read in two ways here `` | Put brackets around the one that you mean. The second line shows both. |
 | `this is never missing, so `otherwise` has nothing to do` | Leave `otherwise` out. |
@@ -550,7 +591,7 @@ These belong to the language, and the message for them ends with `is not support
 
 - **Declarations:** `use`, and tables with parameters
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
-- **Lines:** `expect`, `define`, `measure`
+- **Lines:** `expect`
 - **Functions:** `median`, `quantile`, `std`, `corr`, `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
   For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
   [a table of groups](functions.md#over-many-rows).
@@ -582,21 +623,23 @@ declaration = input | table
          | "parameter" name ":" type [ "=" value ] nl
          | "function" name "(" name { "," name } ")" "=" value nl ;
 
-input    = "input" name nl { inputline nl } ;
+input    = "input" name nl { inputline nl } { definition nl } ;
 inputline = [ role ] name ":" type | role name { "," name } | "known" value ;
 role     = "key" | "series" | "time" ;
 type     = ( "bool" | "int" | "float" | "text" | "instant" | "time_of_day" | "duration"
          | "decimal" "(" int "," int ")" | "date" [ "in" text ] ) [ "?" ] ;
 
-table    = [ "hindsight" ] "table" name ":" header [ "where" value ] nl { line nl } { end nl } ;
+definition = "define" name "=" ( value | row ) | "measure" name "=" value ;
+
+table    = [ "hindsight" ] "table" name ":" header [ "where" value ] nl { line nl } { end nl } { definition nl } ;
 header   = "each" "row" "of" name
          | "each" "group" "of" name "by" groupkey { "," groupkey }
          | "one" "group" "of" name ;
 groupkey = [ "time" ] name [ "=" value ] ;
 line     = "let" name "=" ( value | row | rows )
          | [ "hindsight" ] name "=" value
-         | "keep" name { "," name }
-         | "keep" "all" [ "except" name { "," name } ]
+         | [ "hindsight" ] "keep" name { "," name }
+         | [ "hindsight" ] "keep" "all" [ "except" name { "," name } ]
          | "where" value ;
 end      = "having" value
          | "sort" "by" value [ "down" ] { "," value [ "down" ] }
@@ -617,9 +660,10 @@ sum      = product { ( "+" | "-" ) product } ;
 product  = unary { ( "*" | "/" ) unary } ;
 unary    = "-" unary | primary [ "^" unary ] ;
 primary  = number | text | length | moment | "true" | "false" | "missing"
-         | name | name "." name | row "." name | "(" rows ")" "." name | call | "(" value ")" ;
+         | name | name "." name | row "." name | "(" rows ")" "." name | call | measure | "(" value ")" ;
 
 call     = function "(" [ over ] [ "where" value ] ")" ;
+measure  = [ name "." ] name "(" "where" value ")" ;
 over     = value { "," value } | rows
          | window ( "this" | value { "," value } )
          | ( "this" | value { "," value } ) "within" ( "all" | value | "(" value { "," value } ")" ) ;

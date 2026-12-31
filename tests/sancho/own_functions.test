@@ -404,4 +404,4 @@ function d(x) = c(c(x))
 table r: each row of t
 ----
 line 4, column 17: `c` has more than 100000 parts when it is written out
-    a function that uses another one twice is twice as long: give a part a name with `let` in a table
+    one that uses another one twice is twice as long: give a part a name with `let` in a table

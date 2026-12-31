@@ -183,6 +183,12 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     assert (mistake["line"], mistake["column"]) == (1, 19)
     assert mistake["uses"] == [{"function": "f", "line": 2, "column": 21, "end_line": 2, "end_column": 22},
                                {"function": "g", "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
+    defined = "input t\n  sym : text\n  x : float\n  define y = concat(sym, x)\n\ntable r: each row of t\n  v = y\n"
+    mistake, = session.check_sancho(defined)  # It is found where it stands, also without a use.
+    assert (mistake["line"], mistake["column"], mistake["uses"]) == (4, 26, [])
+    ahead = "input t\n  series sym : text\n  time ts : instant\n  x : float\n  define y = last(t of sym through ts + 1 h).x\n\ntable r: each row of t\n  v = y\n"
+    mistake, = session.check_sancho(ahead)
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
     mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
     assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})

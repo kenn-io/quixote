@@ -30,7 +30,8 @@ The first one computes the answers in `tests/sancho` again. The second one write
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
 In about a third of the random programs, some calculations stand in functions: values of columns, keys of groups and the delay of an input.
-`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series.
+`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series. In about as many,
+some calculations stand in a `define` or a `measure` of the table that they read.
 
 ## No program looks ahead
 
