@@ -153,3 +153,70 @@ def test_shared_dictionary_avoids_32bit_offset_overflow():
             assert selected.column("k")[0].as_py() == big_b
     finally:
         rt.close()
+
+
+def test_long_dictionary_hydration_bounded_memory():
+    # Two 32,768-row parts of long dictionary strings (~1,000 B average): decoding a whole part at once
+    # would allocate >64 MiB per thread. Slicing decoded survivors to <= 256 KiB (and per-context share)
+    # keeps the minimum working memory limit close to that of the plain column for both entry-filtered
+    # and non-entry-filtered queries.
+    rng = random.Random(2026)
+    n_dict = 2_000
+    n_rows = 65_536
+    entries = [("google " if i % 9 == 0 else "") + ("x" * (i % 2001)) + str(i) for i in range(n_dict)]
+    dict_arr = pa.array(entries, type=pa.string())
+    d_col = pa.DictionaryArray.from_arrays(pa.array([rng.randrange(n_dict) for _ in range(n_rows)], type=pa.int32()), dict_arr)
+    e_col = pa.DictionaryArray.from_arrays(pa.array([rng.randrange(n_dict) for _ in range(n_rows)], type=pa.int32()), dict_arr)
+    t_dict = pa.table({
+        "d": d_col,
+        "e": e_col,
+        "i": pa.array(range(n_rows), type=pa.int64()),
+        "v": pa.array([rng.randrange(50) for _ in range(n_rows)], type=pa.int64()),
+    })
+    t_flat = t_dict.set_column(0, "d", d_col.cast(pa.string())).set_column(1, "e", e_col.cast(pa.string()))
+
+    queries = [
+        "SELECT COUNT(*) AS n FROM t WHERE d LIKE '%google%'",
+        "SELECT i, d FROM t WHERE d NOT LIKE '%y%' ORDER BY i LIMIT 20",
+        "SELECT i, d, e, OCTET_LENGTH(d) AS o FROM t WHERE COALESCE(e, 'none') <> 'x1' ORDER BY i LIMIT 20",
+        "SELECT MIN(d) AS a, MAX(e) AS b, COUNT(d) AS n FROM t WHERE e NOT LIKE '%1%'",
+        "SELECT i, d FROM t WHERE d <> '' ORDER BY i LIMIT 20",
+        "SELECT i, d FROM t WHERE v < 5 ORDER BY i LIMIT 20",
+    ]
+
+    def least_kib(tbl, sql, rt):
+        lo, hi = 16, 1 << 17
+        while hi / lo > 1.25:
+            mid = (lo * hi) ** 0.5
+            ok = True
+            with qe.Session(rt, query_memory_limit=int(mid * 1024)) as sess:
+                sess.register("t", sess.from_arrow(tbl))
+                try:
+                    sess.sql(sql).collect()
+                except qe.ResourceLimitError:
+                    ok = False
+            if ok:
+                hi = mid
+            else:
+                lo = mid
+        return hi
+
+    rt = qe.Runtime(cpu_threads=4, memory_limit=512 * 1024 * 1024)
+    try:
+        with qe.Session(rt, query_memory_limit=256 * 1024 * 1024) as ref:
+            ref.register("td", ref.from_arrow(t_dict))
+            ref.register("tf", ref.from_arrow(t_flat))
+            for sql in queries:
+                rd = ref.sql(sql.replace("FROM t", "FROM td")).collect(profile=True)
+                rf = ref.sql(sql.replace("FROM t", "FROM tf")).collect()
+                assert rd.to_arrow().to_pylist() == rf.to_arrow().to_pylist(), f"Mismatch: {sql}"
+                assert rd.profile.peak_working_bytes < 16 * 1024 * 1024, f"Peak too high for {sql}: {rd.profile.peak_working_bytes}"
+
+        for sql in queries:
+            flat_kib = least_kib(t_flat, sql, rt)
+            dict_kib = least_kib(t_dict, sql, rt)
+            assert dict_kib <= max(flat_kib * 2.5, 256), (
+                f"Dict least memory ({dict_kib:.0f} KiB) exceeded bound vs plain ({flat_kib:.0f} KiB) for: {sql}"
+            )
+    finally:
+        rt.close()
