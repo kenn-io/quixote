@@ -975,6 +975,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.end_row = RowsEnd();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
+      if (((output_->may_stop & OutputState::kLimit) || (plan_->row_limit && plan_->order.empty())) && !plan_->aggregate && !plan_->single_row)
+        scan_->LimitMayStop();
       if (host) scan_->SetOwner(*this);
       if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
