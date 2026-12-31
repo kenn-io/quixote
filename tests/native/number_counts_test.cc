@@ -6,6 +6,7 @@
 #include "kernels.h"
 #include "number_counts.h"
 #include "query.h"
+#include "quixote/error.h"
 #include "quixote/query.h"
 #include "radix_group.h"
 #include "run_test.h"
@@ -58,7 +59,8 @@ void TheTableIsARing() {
   CHECK((found == std::map<int64_t, uint64_t>{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 15}, {7, 1}}));
 }
 
-constexpr size_t kPartitions = 16, kBatchRows = 4096, kBatches = 16;
+// NULL must not belong to the first partition, which is the sample.
+constexpr size_t kPartitions = 16, kBatchRows = 2048, kBatches = 16;
 
 // Counts the rows of each key as a query does, and compares that with a plain count. Two contexts have rows, and the first
 // one has groups of its own from before. Returns how many groups the partitions made, without the first one: that is the
@@ -176,12 +178,16 @@ void OnlyTheBestBecomeGroups() {
 }
 
 // The table of counts takes more memory than the other one. If there is little, a partition does without it, and so it makes
-// all of its groups.
+// all of its groups. Where that begins, and where even that does not fit, depends on how the arrays of the platform grow.
 void LittleMemoryIsEnough() {
   const auto keys = Keys(INT64_MIN, INT64_MAX, 5);
   const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
   CHECK(Counts(Type::Int64, {CountRows()}, most, keys) < 1000);
-  CHECK(Counts(Type::Int64, {CountRows()}, most, keys, 200 << 10) > 5000);
+  size_t without = 0;
+  try {
+    for (size_t free = 800 << 10; free; free -= 50 << 10) without = std::max(without, Counts(Type::Int64, {CountRows()}, most, keys, free));
+  } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); }
+  CHECK(without > 2500);
 }
 
 // More numbers have hundreds of rows than the query keeps. The table does not tell such counts apart when it looks for the
