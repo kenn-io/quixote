@@ -6156,13 +6156,13 @@ struct Stage {
 class UseOfRows {
  public:
   UseOfRows(QueryState& query, const Stage& stage) : query_(query), counts_(stage.uses) {
-    for (const auto& counts : counts_) counts->steps.fetch_add(1, std::memory_order_seq_cst);
+    for (const auto& counts : counts_) counts->BeginStep();
   }
   UseOfRows(const UseOfRows&) = delete;
   UseOfRows& operator=(const UseOfRows&) = delete;
   ~UseOfRows() {
     for (const auto& counts : counts_) {
-      counts->steps.fetch_sub(1, std::memory_order_seq_cst);
+      counts->EndStep();
       std::atomic_thread_fence(std::memory_order_seq_cst);
       if (!counts->held_back.load(std::memory_order_seq_cst) || counts->InUse() || !counts->held_back.exchange(false)) continue;
       counts->room.fetch_add(1, std::memory_order_seq_cst);

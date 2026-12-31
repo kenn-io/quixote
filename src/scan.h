@@ -96,14 +96,20 @@ class ScanOwner {
 struct ReaderCounts {
   std::atomic<uint32_t> readers{0}, resting{0}, room{0};
   std::atomic<uint64_t> starting{0};
-  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them. One
-  // that begins between the two looks can empty the last queue, so the steps come once more at the end.
+  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them. A
+  // step can take them out of a queue just before this looks there, and put them into another one just after. So it starts over
+  // if any step has begun or ended meanwhile. To say "in use" would be wrong then: maybe nobody is left to wake the caller.
   bool InUse() const {
-    const auto works = [&] { return steps.load(std::memory_order_seq_cst) != 0; };
-    return works() || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); }) || works();
+    for (;;) {
+      const auto before = steps.load(std::memory_order_seq_cst);
+      if (static_cast<uint32_t>(before) || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); })) return true;
+      if (steps.load(std::memory_order_seq_cst) == before) return false;
+    }
   }
+  void BeginStep() { steps.fetch_add(1, std::memory_order_seq_cst); }
+  void EndStep() { steps.fetch_add((uint64_t{1} << 32) - 1, std::memory_order_seq_cst); }
   std::vector<const std::atomic<bool>*> queues;
-  std::atomic<uint32_t> steps{0};
+  std::atomic<uint64_t> steps{0};  // How many run now, in the low half, and how many have ended.
   std::atomic<bool> held_back{false};  // Nobody reads, and somebody waits until nothing is in use.
 };
 
