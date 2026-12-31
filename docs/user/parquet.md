@@ -295,7 +295,11 @@ reads this field and not the rest of the struct. This is also so for a field of
 a struct in a struct, such as `shop.address.city`, for a field that is a list or
 a map, and if a join, a view or a `LIMIT` stands between the file and the field.
 The whole struct is read if the query needs all of it, as with `SELECT shop` or
-`GROUP BY shop`. A field of the structs in a list or a map is not read alone.
+`GROUP BY shop`.
+
+The same goes for the structs in a list. `tags[1].name`, `[t.name FOR t IN tags IF t.n > 5]` and
+`t.name` from `unnest(tags) AS u(t)` read the fields `name` and `n` of the elements and no others,
+and `len(tags)` reads the smallest one. The structs in a map are always read whole.
 
 The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow

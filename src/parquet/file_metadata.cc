@@ -2420,6 +2420,46 @@ FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields,
   return result;
 }
 
+namespace {
+// Calls add(number) for the leaves of a type that are among these parts. `first` is the number of its first leaf.
+template <class Add>
+void ForLeaves(const Type& type, const Parts& parts, size_t first, const Add& add) {
+  CheckStack();
+  if (parts.all) {
+    for (size_t leaf = 0; leaf < CountLeaves(type); ++leaf) add(first + leaf);
+    return;
+  }
+  for (size_t place = 0, next = 0; place < type.fields().size(); ++place) {
+    const auto& inner = type.fields()[place].type;
+    if (next < parts.places.size() && parts.places[next] == place) ForLeaves(inner, parts.parts[next++], first, add);
+    first += CountLeaves(inner);
+  }
+}
+}  // namespace
+
+FileLayout WithParts(const FileLayout& file, std::span<const Parts> parts) {
+  FileLayout result = file;
+  auto sources = std::make_shared<FooterColumns::Sources>();
+  for (size_t c = 0; c < file.schema.fields.size(); ++c) {
+    auto& source = sources->emplace_back(file.columns->source(c));
+    if (parts[c].all) continue;
+    auto& field = result.schema.fields[c];
+    field.type = source.type = Narrowed(field.type, parts[c]);
+    ParquetSchema layout(Schema{{field}}, ParquetSchema::Use::Read);
+    result.leaves[c].clear();
+    source.leaves.clear();
+    ForLeaves(file.schema.fields[c].type, parts[c], 0, [&](size_t leaf) {
+      result.leaves[c].push_back({std::move(layout.leaves[result.leaves[c].size()]), file.leaves[c][leaf].encoding});
+      source.leaves.push_back(file.columns->source(c).leaves[leaf]);
+    });
+  }
+  result.columns = std::make_shared<const FooterColumns>(file.columns, std::move(sources));
+  return result;
+}
+
+FooterColumns::FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::shared_ptr<const Sources> sources)
+    : FooterColumns(all->footer_, all->footer_bytes_, std::move(sources), all->rows_, all->positions_, all->made_up_, all->ledger_, all) {}
+
 FooterColumns::FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more)
     : FooterColumns(all->footer_, all->footer_bytes_, [&] {
         auto sources = std::make_shared<Sources>(*all->sources_);
