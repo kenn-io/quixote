@@ -2330,10 +2330,85 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   return files;
 }
 
+namespace {
+size_t CountLeaves(const Type& type) {
+  CheckStack();
+  if (!type.is_nested()) return 1;
+  size_t count = 0;
+  for (const auto& field : type.fields()) count += CountLeaves(field.type);
+  return count;
+}
+
+// `field` with nothing but the way to the field at `path`.
+Field OnlyPath(const Field& field, std::span<const size_t> path) {
+  CheckStack();
+  if (path.empty()) return field;
+  return {field.name, Type::Struct({OnlyPath(field.type.fields()[path.front()], path.subspan(1))}), field.nullable, field.metadata};
+}
+}  // namespace
+
+Field ColumnOf(const FieldPath& wanted, const Schema& schema) {
+  const auto& column = schema.fields[wanted.column];
+  Field field = column;
+  for (const auto child : wanted.path) {
+    auto inner = field.type.fields()[child];
+    field = {field.name + "." + inner.name, inner.type, field.nullable || inner.nullable};
+  }
+  return field.type.is_nested() ? OnlyPath(column, wanted.path) : field;
+}
+
+FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan) {
+  FileLayout result = file;
+  FooterColumns::Sources sources;
+  for (const auto& wanted : fields) {
+    size_t first = 0;
+    const auto* type = &file.schema.fields[wanted.column].type;
+    for (const auto child : wanted.path) {
+      const auto& inner = type->fields();
+      for (size_t i = 0; i < child; ++i) first += CountLeaves(inner[i].type);
+      type = &inner[child].type;
+    }
+    auto column = ColumnOf(wanted, file.schema);
+    const auto& of_struct = file.leaves[wanted.column];
+    const auto& places = file.columns->source(wanted.column).leaves;
+    auto& leaves = result.leaves.emplace_back();
+    auto& source = sources.emplace_back(column.type);
+    if (column.type.is_nested()) {
+      ParquetSchema layout(Schema{{column}}, ParquetSchema::Use::Read);
+      for (size_t i = 0; i < layout.leaves.size(); ++i) {
+        leaves.push_back({std::move(layout.leaves[i]), of_struct[first + i].encoding});
+        source.leaves.push_back(places[first + i]);
+      }
+    } else {
+      column.type = ColumnOf(wanted, scan).type;
+      source.type = column.type;
+      source.encoding = of_struct[first].encoding;
+      leaves.push_back(of_struct[first]);
+      source.leaves.push_back(places[first]);
+    }
+    result.encodings.push_back(leaves.front().encoding);
+    result.schema.fields.push_back(std::move(column));
+  }
+  result.columns = std::make_shared<const FooterColumns>(file.columns, sources);
+  return result;
+}
+
+FooterColumns::FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more)
+    : FooterColumns(all->footer_, all->footer_bytes_, [&] {
+        auto sources = std::make_shared<Sources>(*all->sources_);
+        sources->insert(sources->end(), more.begin(), more.end());
+        return sources;
+      }(), all->rows_, all->positions_, [&] {
+        auto made_up = all->made_up_;
+        if (!made_up.empty()) made_up.resize(made_up.size() + more.size());
+        return made_up;
+      }(), all->ledger_, all) {}
+
 FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
-                             std::vector<uint32_t> positions, MadeUpColumns made_up, std::shared_ptr<MemoryLedger> ledger)
-    : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
+                             std::vector<uint32_t> positions, MadeUpColumns made_up, std::shared_ptr<MemoryLedger> ledger,
+                             std::shared_ptr<const FooterColumns> counted)
+    : counted_(std::move(counted)), footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
       rows_(std::move(rows)), positions_(std::move(positions)), made_up_(std::move(made_up)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
@@ -2355,7 +2430,7 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       }
     }
   }
-  if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
+  if (ledger_) charge_.emplace(ledger_, (counted_ ? 0 : footer_bytes_) + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
                                             made_up_.capacity() * sizeof(made_up_[0]) +
                                             converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);

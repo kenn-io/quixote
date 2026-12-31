@@ -238,7 +238,45 @@ std::vector<std::string> Read(std::shared_ptr<const Bytes> file, const Field& fi
     for (uint64_t r = 0; r < batch.num_rows(); ++r) out.push_back(Show(field, At(detail::Columns(batch)[0], field.type, r), false));
   return out;
 }
+// The fields of a struct, those in the structs among them, and so on, each as a query gets it that asks for nothing else of the struct.
+// Such a field is NULL where a struct around it is.
+struct Inside {
+  Field field;
+  Expr expr;
+  std::vector<Value> rows;
+};
+void FindInside(const Inside& outer, std::vector<Inside>& out) {
+  if (outer.field.type.id() != TypeId::kStruct) return;
+  for (size_t i = 0; i < outer.field.type.fields().size(); ++i) {
+    const auto& child = outer.field.type.fields()[i];
+    Inside inside{child, outer.expr.StructField(child.name), {}};
+    for (const auto& row : outer.rows) inside.rows.push_back(row.null ? Value{} : row.parts[i]);
+    out.push_back(inside);
+    FindInside(inside, out);
+  }
+}
+void CheckFieldsAlone(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
+  std::vector<Inside> all;
+  FindInside({field, Col(field.name), rows}, all);
+  if (all.empty()) return;
+  std::vector<Expr> exprs;
+  for (size_t i = 0; i < all.size(); ++i) exprs.push_back(all[i].expr.Alias(std::to_string(i)));
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  const auto table = ScanParquet(session, {InMemory(file)}).Select(exprs).Collect();
+  size_t row = 0;
+  for (const auto& batch : table.batches())
+    for (uint64_t r = 0; r < batch.num_rows(); ++r, ++row)
+      for (size_t i = 0; i < all.size(); ++i) {
+        CHECK(table.schema().fields[i].type == all[i].field.type && row < rows.size());
+        const auto got = Show(all[i].field, At(detail::Columns(batch)[i], all[i].field.type, r), false), expected = Show(all[i].field, all[i].rows[row], true);
+        if (got == expected) continue;
+        std::fprintf(stderr, "%s: field %zu (%s) of row %zu is %s and not %s\n", what.c_str(), i, all[i].field.name.c_str(), row, got.c_str(), expected.c_str());
+        CHECK(false);
+      }
+  CHECK(row == rows.size());
+}
 void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
+  CheckFieldsAlone(file, field, rows, what);
   std::vector<std::string> expected;
   for (const auto& row : rows) expected.push_back(Show(field, row, true));
   const auto got = Read(file, field);
@@ -507,6 +545,38 @@ void WrongLevels() {
     Wrong(kIntegers, 3, {{events}}, "length disagrees", {false, true});
 }
 
+// The same for a field of a struct that is read alone. Its levels go from 0 to 2 and take two bits, so a file can also say 3.
+void WrongLevelsOfOneField() {
+  const Field field{"v", Type::Struct({Field{"a", Type::Int64, true, {}}}), true, {}};
+  const auto leaf = LeavesOf(field)[0];
+  const auto sum = [&](const PageParts& page, bool version_2, size_t rows = 3) {
+    Chunk chunk;
+    chunk.Add(DataPage(page, version_2), rows);
+    Session session(MakeTestRuntime({.cpu_threads = 2}));
+    return ScanParquet(session, {InMemory(FileOf(field, rows, {chunk}))}).Select({Col("v").StructField("a").Sum().Alias("s")}).Collect();
+  };
+  const auto refused = [&](const PageParts& page, bool version_2, std::string_view why) {
+    const auto message = Fails(ErrorCode::Invalid, [&] { sum(page, version_2); });
+    if (message.find(why) == message.npos) std::fprintf(stderr, "The error is \"%s\" and not \"%s\"\n", message.c_str(), std::string(why).c_str());
+    CHECK(message.find(why) != message.npos);
+  };
+  for (const auto coding : {LevelCoding::Runs, LevelCoding::Packed, LevelCoding::Old})
+    for (const bool version_2 : {false, true}) {
+      if (version_2 && coding == LevelCoding::Old) continue;
+      const Events events{Item1(0, 2, 5), {0, 1}, Item1(0, 2, 7)};
+      const auto right = PageOf(events, leaf, Coding::Plain, coding);
+      const auto total = sum(right, version_2);
+      CHECK(At(detail::Columns(total.batches()[0])[0], total.schema().fields[0].type, 0).bytes.starts_with(Number(12).bytes));
+      auto high = right;
+      high.definition = EncodeLevels({2, 3, 2}, 3, coding);
+      refused(high, version_2, "Parquet level exceeds its schema");
+      auto none = right;
+      none.definition = "";
+      none.values = "";
+      refused(none, version_2, "truncated Parquet");
+    }
+}
+
 // Texts are checked wherever they are.
 void DamagedTextInside() {
   const auto pair = PairOf(Type::Int64, Type::Utf8);
@@ -560,6 +630,14 @@ int main() {
   const auto half = kinds.begin() + static_cast<std::ptrdiff_t>(kinds.size() / 2);
   fields.push_back(ListOf(Type::Struct({kinds.begin(), half})));
   fields.push_back({"l", Type::Map(Field{"key", Type::Utf8, false, {}}, Field{"value", Type::Struct({half, kinds.end()}), true, {}}), true, {}});
+  // Structs without a list around them. Some fields are never NULL, and some structs are not.
+  const Field inner{"s", Type::Struct({Field{"x", Type::Int64, true, {}}, Field{"y", Type::Utf8, false, {}}, Field{"b", Type::Boolean, true, {}},
+                                       Field{"l", Type::List(Field{"element", Type::Int64, true, {}}), true, {}}}), true, {}};
+  auto always = inner;
+  always.name = "t", always.nullable = false;
+  fields.push_back({"v", Type::Struct({Field{"a", Type::Int64, true, {}}, inner, Field{"r", Type::Int64, false, {}}, always}), true, {}});
+  fields.push_back({"v", Type::Struct({Field{"a", Type::Int64, false, {}}, always}), false, {}});
+  fields.push_back({"v", Type::Struct({Field{"in", Type::Struct(std::vector(kinds)), true, {}}}), true, {}});
   for (const auto& field : fields) {
     RUN(PagesThatEndAnywhere(field, false, false));
     RUN(PagesThatEndAnywhere(field, false, true));
@@ -572,6 +650,7 @@ int main() {
     for (const bool list : {false, true}) RUN(NoReadingOnInThePageBefore(item, list));
   }
   RUN(WrongLevels());
+  RUN(WrongLevelsOfOneField());
   RUN(DamagedTextInside());
   RUN(WrongHeaders());
 }

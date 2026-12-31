@@ -7,6 +7,7 @@
 #include "iterate.h"
 #include "scan_predicate.h"
 #include "semi_joins.h"
+#include "struct_fields.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -730,6 +731,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   output->texts = data.texts;
   auto [root, producers] = BuildPlan(data, collect, contexts);
+  ReadFieldsAlone(root, producers);
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
   PruneColumns(root, producers);
