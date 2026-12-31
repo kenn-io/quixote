@@ -38,8 +38,9 @@ or a path object such as `pathlib.Path`. You can also query files and globs
 directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
 `read_parquet(...)`.
 Quixote reads each footer when you build the query and schedules row groups
-across files when you run it. Selected fields must have the same names and
-types. If any file allows nulls in a field, the result allows nulls there.
+across files when you run it. The fields that a query reads must have the same names and
+types, or see [files whose columns differ](#files-whose-columns-differ). If any file allows
+nulls in a field, the result allows nulls there.
 Files of several programs can stand in one folder. Some, such as Polars, note 64-bit offsets
 for text, bytes and lists. If one file does, the result has these types too, whatever the
 order of the files.
@@ -281,6 +282,50 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
   A map has its own and those of its key and its value.
 - **Disk.** The writer keeps page indexes of more than 64 KiB in a temporary file on the local disk until the end. With
   a memory limit below 64 MiB, it does so with all of them.
+
+## Files whose columns differ
+
+A data set that grows over years often has other columns in its later files: a new one, a
+`DOUBLE` that was a `BIGINT`, or `Airport_fee` in place of `airport_fee`. In SQL this only
+matters for a query that reads such a column. `SELECT count(*) FROM 'trips/*.parquet'` always
+works. `sum(riders)` fails if `riders` has two types, and the error names both files and both
+types. Names that differ in upper and lower case only are one column, with the name that it
+has in the first file. But if any of the files has two such names, each of them is a column of
+its own.
+
+With `union_by_name` the columns of all files are read together:
+
+```sql
+SELECT year(pickup) AS year, sum(riders) AS riders
+FROM read_parquet('trips/*.parquet', union_by_name => true)
+GROUP BY year;
+```
+
+In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and in C++ set
+`ParquetScanOptions::union_by_name`. Then
+
+- a column is `NULL` in the rows of a file that does not have it. This does not work for
+  lists, structs and maps yet, so a query that reads one of them fails.
+- a column with several types gets the one that `UNION ALL` gives it: the wider integer,
+  `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
+  times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
+- a column that has no values in a file, and so no type, gets the type that it has in the others.
+- numbers never change without a word. If a file has 9007199254740993 and the column is a
+  `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
+  pages, so it can fail as well if a condition leaves out that very row.
+
+Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
+a signed integer, and lists, structs or maps with other types inside have no common type here.
+Read these files apart, and cast the column in one of them:
+
+```sql
+SELECT CAST(code AS VARCHAR) AS code FROM 'old/*.parquet'
+UNION ALL
+SELECT code FROM 'new/*.parquet';
+```
+
+`scan_parquet` without `union_by_name` needs `columns` if some of the columns differ, and fails
+without them.
 
 ## Supported files
 

@@ -164,8 +164,7 @@ bool StringPredicate::Matches(std::string_view text) const {
   return match != negate;
 }
 
-// Whether the operator gives a part of its first operand, a text.
-static bool TakesPart(Op op) {
+bool TakesPart(Op op) {
   return op == Op::Substr || op == Op::Slice || op == Op::Left || op == Op::Right || op == Op::Trim ||
          op == Op::LTrim || op == Op::RTrim;
 }

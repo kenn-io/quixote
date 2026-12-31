@@ -85,13 +85,13 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/known_totals.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/known_totals.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_apply.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_apply.cc src/list_join.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc src/sql/lateral_conditions.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
@@ -231,7 +231,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -469,7 +469,7 @@ if(QUIXOTE_BUILD_PARQUET)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
     foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages
-        row_filters entry_filters settled_conditions distinct_counts fixed_bytes binary_as_string types unread_columns utf8 damaged_dictionary long_texts little_memory)
+        row_filters entry_filters settled_conditions distinct_counts group_look fixed_bytes binary_as_string types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
       target_link_libraries(parquet_${name}_test PRIVATE Quixote::parquet)
@@ -1254,6 +1254,11 @@ if(BUILD_TESTING)
   target_link_libraries(key_words_test PRIVATE Quixote::core)
   add_test(NAME key_words COMMAND key_words_test)
   set_tests_properties(key_words PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(merge_parts_test tests/native/merge_parts_test.cc)
+  target_include_directories(merge_parts_test PRIVATE src tests/support)
+  target_link_libraries(merge_parts_test PRIVATE Quixote::core)
+  add_test(NAME merge_parts COMMAND merge_parts_test)
+  set_tests_properties(merge_parts PROPERTIES LABELS core TIMEOUT 120)
   add_executable(sort_memory_test tests/native/sort_memory_test.cc)
   target_include_directories(sort_memory_test PRIVATE src tests/support)
   target_link_libraries(sort_memory_test PRIVATE Quixote::core)
@@ -1476,6 +1481,11 @@ if(BUILD_TESTING)
   target_link_libraries(nested_copy_test PRIVATE Quixote::core)
   add_test(NAME nested_copy COMMAND nested_copy_test)
   set_tests_properties(nested_copy PROPERTIES LABELS core TIMEOUT 15)
+  add_executable(list_reduce_test tests/native/list_reduce_test.cc)
+  target_include_directories(list_reduce_test PRIVATE src tests/support)
+  target_link_libraries(list_reduce_test PRIVATE Quixote::core)
+  add_test(NAME list_reduce COMMAND list_reduce_test)
+  set_tests_properties(list_reduce PROPERTIES LABELS core TIMEOUT 60)
   add_executable(nested_moves_test tests/native/nested_moves_test.cc)
   target_include_directories(nested_moves_test PRIVATE src tests/support)
   target_link_libraries(nested_moves_test PRIVATE Quixote::core)

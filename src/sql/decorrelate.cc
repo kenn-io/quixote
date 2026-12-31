@@ -1772,6 +1772,14 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       const auto value = detail::ExprAccess::Make(std::move(typed));
       return known == type ? value : cast(value);
     }
+    case detail::Op::ListReduce: {
+      // One of the elements. Those that have a type are compared as they are.
+      const auto known = ResolveUntyped(from, untyped, type);
+      auto typed = node;
+      typed.left = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(known), try_cast));
+      const auto value = detail::ExprAccess::Make(std::move(typed));
+      return known == type ? value : cast(value);
+    }
     case detail::Op::StructField: {
       const auto [known, field] = CastField(node, from, untyped, type, try_cast);
       return known == type ? field : cast(field);
@@ -1940,6 +1948,12 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
                       RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target));
       }
       return LitNull(target);
+    case detail::Op::ListReduce: {
+      auto typed = node;
+      typed.left = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
+                                                        Type::List(target), false));
+      return detail::ExprAccess::Make(std::move(typed));
+    }
     case detail::Op::ListElement:
       return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
                          Type::List(target), false).ListElement(node.value);
@@ -3368,6 +3382,71 @@ BoundVal BindListElement(PlannerState& st, const BoundVal& list, const ExprAst& 
   auto one = list;
   one.expr = detail::ExprAccess::SliceAt(list.expr, at);
   return ListItem(one, 1);
+}
+
+// list_max(l) and the like, list_aggregate(l, 'max') and array_to_string(l, ','), or nothing for any other function.
+std::optional<BoundVal> BindListAggregate(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                                          GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+  using detail::Op;
+  const bool to_text = fn == "array_to_string";
+  const bool by_name = fn == "list_aggregate" || fn == "list_aggr" || fn == "array_aggregate" || fn == "array_aggr" || fn == "aggregate";
+  std::string name = to_text ? "string_agg" : !by_name && fn.starts_with("list_") ? fn.substr(5) : "";
+  const auto know = [&]() -> std::optional<Op> {
+    if (name == "count") return Op::Count;
+    if (name == "sum") return Op::Sum;
+    if (name == "avg" || (by_name && name == "mean")) return Op::Avg;
+    if (name == "min" || name == "bool_and") return Op::Min;
+    if (name == "max" || name == "bool_or") return Op::Max;
+    if (name == "any_value") return Op::AnyValue;
+    if (name == "first") return Op::FirstValue;
+    if (name == "last") return Op::LastValue;
+    if (IsStringAggName(name) && (by_name || name == "string_agg")) return Op::StringAgg;
+    return std::nullopt;
+  };
+  auto aggregate = know();
+  const auto refuse = [&](Position at, const std::string& what) {
+    Fail(at, fn + what + "; a subquery takes any aggregate, as in (SELECT median(x) FROM unnest(l) AS u(x))", ErrorCode::NotImplemented);
+  };
+  // The other aggregates of DuckDB. A program can register functions with these names.
+  if (!aggregate && (IsAggregateName(name) || name == "mode" || name == "product" || name == "histogram")) {
+    st.unknown_function = true;
+    refuse(ast.pos, " is not supported");
+  }
+  if (!aggregate && !by_name) return std::nullopt;
+
+  const size_t least = by_name || to_text ? 2 : 1;
+  if (by_name && ast.args.size() >= 2) {
+    name = detail::FoldAscii(RequireConstString(ast.args[1], "the aggregate of " + fn));
+    aggregate = know();
+    if (!aggregate) refuse(ast.args[1].pos, " has no aggregate '" + name + "'");
+  }
+  if (ast.args.size() < least || ast.args.size() > (by_name && aggregate == Op::StringAgg ? 3 : least))
+    Fail(ast.pos, fn + (by_name ? " requires a list and the name of an aggregate" : to_text ? " requires a list and a separator" : " requires 1 argument"));
+
+  const bool text = aggregate == Op::StringAgg, truth = name == "bool_and" || name == "bool_or";
+  const auto pos = ast.args[0].pos;
+  auto list = BindExpr(st, ast.args[0], cols, group_env, windows);
+  const bool bare = list.is_untyped_null || (list.type.is_list() && HasNoType(PartOf(list.untyped_parts, "")));
+  if (!list.is_untyped_null && !list.type.is_list()) Fail(pos, fn + " requires a list, got " + list.type.ToString(), ErrorCode::Type);
+  if (list.is_untyped_null || (bare && (text || truth))) {
+    list = CoerceTo(st, std::move(list), Type::List(text ? Type::Utf8 : truth ? Type::Boolean : Type::Int32), pos);
+    // The elements of a bare NULL still take their type from what they meet, as those of [] do.
+    if (!text && !truth) list.untyped_parts = UntypedPart("", std::make_shared<Untyped>());
+  }
+  if (aggregate == Op::FirstValue || aggregate == Op::LastValue) return ListItem(list, aggregate == Op::FirstValue ? 1 : -1);
+
+  const auto item = list.type.value_field().type;
+  if (truth && item != Type::Boolean) Fail(pos, fn + " requires a list of booleans, got " + list.type.ToString(), ErrorCode::Type);
+  std::string separator = ",";
+  if (text) {
+    if (ast.args.size() > 2 || to_text) separator = BindSeparator(st, ast.args[by_name ? 2 : 1], fn);
+    if (to_text ? !item.is_text() : !item.has_byte_offsets()) list = CastTo(st, std::move(list), Type::List(Type::Utf8), pos, false);
+  }
+  auto value = detail::ExprAccess::ListReduce(list.expr, *aggregate, text ? std::move(separator) : "", to_text);
+  if (aggregate == Op::Min || aggregate == Op::Max || aggregate == Op::AnyValue) return ElementOf(list, std::move(value));
+  if ((*aggregate == Op::Sum || *aggregate == Op::Avg) && !IsNumeric(item) && !item.is_duration() && (*aggregate == Op::Avg || item != Type::Boolean))
+    Fail(pos, fn + " requires a list of numbers or lengths of time, got " + list.type.ToString(), ErrorCode::Type);
+  return BoundVal{std::move(value), text ? Type(list.type.value_field().type) : detail::AggregateType(*aggregate, item), false, nullptr, {}, list.has_param};
 }
 
 // The field `name` of a struct, or the value of that key in a map with text keys.
@@ -4976,6 +5055,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {detail::ExprAccess::ListPosition(list.expr, wanted.expr), Type::Int64, false, nullptr};
       }();
       if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
+      if (auto value = BindListAggregate(st, fn, ast, cols, group_env, windows)) return std::move(*value);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");
         std::vector<BoundVal> lists;

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "addLabels": ["dependencies"],
+  "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
+  "timezone": "America/New_York",
+  "prCreation": "not-pending",
+  "enabledManagers": ["custom.regex", "dockerfile"],
+  "packageRules": [
+    {
+      "matchManagers": ["dockerfile"],
+      "groupName": "Docker images",
+      "groupSlug": "docker-images"
+    },
+    {
+      "description": ["Release checks name the Ubuntu and AlmaLinux releases that they cover, so only their digests update."],
+      "matchPackageNames": ["almalinux", "ubuntu"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["archlinux"],
+      "versioning": "regex:^base-(?<minor>\\d{8})\\.(?<patch>\\d+)\\.(?<build>\\d+)$"
+    }
+  ]
+}
