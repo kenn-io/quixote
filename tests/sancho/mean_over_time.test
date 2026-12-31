@@ -3,14 +3,14 @@ statement ok
 CREATE TABLE quotes AS SELECT * FROM (VALUES
   ('A', TIMESTAMPTZ '2026-01-05 14:29:50+00', 1.0::DOUBLE, 10::BIGINT, 1.25::DECIMAL(9, 2), 'X'), ('A', TIMESTAMPTZ '2026-01-05 14:30:04+00', 2.0, 20, 2.50, 'Y'),
   ('A', TIMESTAMPTZ '2026-01-05 14:30:07+00', NULL, 30, NULL, 'X'), ('A', TIMESTAMPTZ '2026-01-05 14:30:09+00', 5.0, 40, 5.00, 'X'),
-  ('B', TIMESTAMPTZ '2026-01-05 14:30:06+00', 7.0, 50, 7.75, 'X'), ('B', TIMESTAMPTZ '2026-01-05 14:30:06+00', 8.0, 60, 8.25, 'Y'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:12+00', 100.0, 90, 99.00, 'X'), ('B', TIMESTAMPTZ '2026-01-05 14:30:06+00', 7.0, 50, 7.75, 'X'), ('B', TIMESTAMPTZ '2026-01-05 14:30:06+00', 8.0, 60, 8.25, 'Y'),
   ('B', TIMESTAMPTZ '2026-01-05 14:30:10+00', 9.0, 70, 9.00, 'X')) AS t(sym, ts, bid, size, mid, venue)
 
 statement ok
 CREATE TABLE trades AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:30:10+00', 3::BIGINT), ('B', TIMESTAMPTZ '2026-01-05 14:30:10+00', 60), ('C', TIMESTAMPTZ '2026-01-05 14:30:10+00', 1)) AS t(sym, ts, lot)
 
 # The ten seconds before 14:30:10. A: 1.0 was valid at the start and holds for 4 s, 2.0 for 3 s, nobody knows the bid for 2 s, and 5.0 holds for 1 s. So it is
-# (4 + 6 + 5) / 8. B begins with its first quote, of two at one time the last one counts, and that of 14:30:10 has no
+# (4 + 6 + 5) / 8. That another quote comes at 14:30:12 nobody can know at 14:30:10. B begins with its first quote, of two at one time the last one counts, and that of 14:30:10 has no
 # time yet. Only where no other time counts, as at X, the result is that value. C has no quotes.
 program
 input trades
@@ -43,7 +43,8 @@ B         2026-01-05 14:30:10+00  8.0           8.0             60.0           8
 C         2026-01-05 14:30:10+00  NULL          NULL            NULL           NULL          NULL           NULL            NULL            NULL
 
 # With a limit a value stops to count when it is too old. At the start the first quote of A is 10 s old, so with 12 s it counts for 2 more, and with 9 s not
-# at all. A mean of the rows has it or not, as a whole.
+# at all. A mean of the rows has it or not, as a whole. The limit holds for each value: with 2 s, 2.0 counts for
+# 2 and 5.0 for 1.
 program
 input trades
   series sym : text
@@ -63,9 +64,10 @@ table result: each row of trades where sym == "A"
   of_rows   = mean(near.bid) * 3
   shorter   = time_mean(short.bid)
   short_of_rows = mean(short.bid)
+  brief     = time_mean((quotes of sym valid from ts - 10 s through ts for up to 2 s).bid)
 ----
-sym utf8  ts timestamp(ns, UTC)   over_time float64?  of_rows float64?  shorter float64?  short_of_rows float64?
-A         2026-01-05 14:30:10+00  13.0                8.0               2.75              3.5
+sym utf8  ts timestamp(ns, UTC)   over_time float64?  of_rows float64?  shorter float64?  short_of_rows float64?  brief float64?
+A         2026-01-05 14:30:10+00  13.0                8.0               2.75              3.5                     3.0
 
 # Cuts that lie no fixed distance around one time go another way, and give the same.
 program
@@ -78,6 +80,7 @@ input quotes
   series sym : text
   time ts : instant
   bid : float?
+  size : int
   venue : text
 
 table result: each row of trades
@@ -87,13 +90,14 @@ table result: each row of trades
   n      = count(near)
   at_x   = time_mean(near.bid where near.venue == "X")
   aged   = time_mean(limited.bid) * 6
+  recent = time_mean((quotes of sym valid from floor(ts, 1 min) through ts for up to 4 s).size)
   both   = time_mean(near.bid if near.bid < float(lot) otherwise false else 0)
   moment = time_mean((quotes of sym from floor(ts, 1 min) before floor(ts, 10 s) - 10 s).bid)
 ----
-sym utf8  ts timestamp(ns, UTC)   bid float64?  n int64  at_x float64?  aged float64?  both float64?  moment float64?
-A         2026-01-05 14:30:10+00  1.875         3        1.8            13.0           1.0            1.0
-B         2026-01-05 14:30:10+00  8.0           3        9.0            48.0           8.0            NULL
-C         2026-01-05 14:30:10+00  NULL          0        NULL           NULL           NULL           NULL
+sym utf8  ts timestamp(ns, UTC)   bid float64?  n int64  at_x float64?  aged float64?  recent float64?     both float64?  moment float64?
+A         2026-01-05 14:30:10+00  1.875         3        1.8            13.0           26.666666666666668  1.0            1.0
+B         2026-01-05 14:30:10+00  8.0           3        9.0            48.0           60.0                8.0            NULL
+C         2026-01-05 14:30:10+00  NULL          0        NULL           NULL           NULL                NULL           NULL
 
 # A quote that nobody knows yet is not there, so the one before it holds until the end. In both ways.
 program
@@ -106,17 +110,20 @@ input quotes
   series sym : text
   time ts : instant
   bid : float?
+  size : int
   venue : text
   known ts + 2 s
 
 table result: each row of trades
   known = time_mean((quotes of sym from ts - 10 s through ts known by ts).bid) * 7
   same  = time_mean((quotes of sym from floor(ts, 1 min) through ts known by ts).bid) * 7
+  size  = time_mean((quotes of sym from ts - 10 s through ts known by ts).size)
+  sizes = time_mean((quotes of sym from floor(ts, 1 min) through ts known by ts).size)
 ----
-sym utf8  ts timestamp(ns, UTC)   known float64?  same float64?
-A         2026-01-05 14:30:10+00  10.0            10.0
-B         2026-01-05 14:30:10+00  56.0            56.0
-C         2026-01-05 14:30:10+00  NULL            NULL
+sym utf8  ts timestamp(ns, UTC)   known float64?  same float64?  size float64?  sizes float64?
+A         2026-01-05 14:30:10+00  10.0            10.0           19.0           19.0
+B         2026-01-05 14:30:10+00  56.0            56.0           60.0           60.0
+C         2026-01-05 14:30:10+00  NULL            NULL           NULL           NULL
 
 # The way for bars: each one looks for the quotes of its minute, and finds the one that was valid when it began.
 program
@@ -136,7 +143,7 @@ table result: each group of quotes by sym, start = floor(ts, 1 min)
 ----
 sym utf8  start timestamp(ns, UTC)  bid float64?
 A         2026-01-05 14:29:00+00    1.0
-A         2026-01-05 14:30:00+00    4.568965517241379
+A         2026-01-05 14:30:00+00    83.1896551724138
 B         2026-01-05 14:30:00+00    8.925925925925926
 
 # A group and a window do not have the row that was valid before them.
