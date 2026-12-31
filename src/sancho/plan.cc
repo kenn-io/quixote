@@ -877,24 +877,13 @@ class Planner {
     if (lookup.keys.empty()) Pair(work, Lit(true), Lit(true), columns, left, right);
     const Names bounds{lookup.lower ? Named(work, *lookup.lower) : "", lookup.upper ? Named(work, *lookup.upper) : "", lookup.known ? Named(work, *lookup.known) : ""};
     Flush(work);
-    const auto join = [&](const Query& with, const Names& keys, JoinType type) {
-      auto out = work.query.Join(with, left, keys, type);
-      work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
-    };
-    const auto right_rows = rows.query.Select(std::move(columns));
+    auto joined = work.query.Join(rows.query.Select(std::move(columns)), left, right, work.only_found ? JoinType::Inner : JoinType::Left);
     if (!OneForEachKey(other)) {
-      detail::ChargePlanWork(4 * work.query.schema().fields.size());
-      // Most tables have no such keys, and then this is a join with nothing.
-      std::vector<Expr> keys;
-      Names twice;
-      for (const auto& name : right) keys.push_back(Col(name).Alias(twice.emplace_back(Fresh())));
-      const auto count = Fresh();
-      join(right_rows.GroupBy(std::move(keys), {CountRows().Alias(count)}).Filter(Col(count).Greater(Lit(int64_t{1}))), twice, JoinType::Left);
       std::string names;
       for (const auto key : other.keys) names += (names.empty() ? "" : ", ") + other.columns[key].name;
-      work.query = work.query.Filter(detail::ExprAccess::Assert(Col(count).IsNull(), Message(lookup.place, "'" + other.name + "' has several rows with this key", "`key " + names + "` in the input says that there is only one")));
+      joined = detail::QueryAccess::OnePartner(joined, Message(lookup.place, "'" + other.name + "' has several rows with this key", "`key " + names + "` in the input says that there is only one"));
     }
-    join(right_rows, right, work.only_found ? JoinType::Inner : JoinType::Left);
+    work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(joined) : joined;
     std::vector<Expr> cut;
     if (lookup.lower || lookup.upper || lookup.known) {
       const auto time = Col(There(work, found, *other.time));

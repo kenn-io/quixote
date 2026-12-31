@@ -210,8 +210,8 @@ class RowLimits {
     const auto pairs = Times(left.rows, right.rows);
     Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
     switch (join.type) {
-      case JoinType::Inner: case JoinType::Cross: break;
-      case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
+      case JoinType::Inner: case JoinType::Cross: if (join.one_partner) out.rows = left.rows; break;
+      case JoinType::Left: out.rows = join.asof || join.one_partner ? left.rows : std::max(pairs, left.rows); break;
       case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
       case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
       case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
@@ -714,13 +714,22 @@ Query detail::QueryAccess::WithUnread(const Query& query, std::shared_ptr<const 
 }
 std::shared_ptr<const detail::UnreadColumns> detail::QueryAccess::UnreadOf(const Query& query) { return query.data_->unread; }
 
-Query detail::QueryAccess::KeepOrder(const Query& query) {
-  if (!query.data_->input->join) throw EngineError(ErrorCode::Internal, "only a join keeps an order");
+Query detail::QueryAccess::WithJoin(const Query& query, const std::function<void(JoinPlan&)>& change) {
   auto join = std::make_shared<JoinPlan>(*query.data_->input->join);
-  join->keeps_order = true;
+  change(*join);
   auto data = std::make_shared<QueryData>(*query.data_);
   data->input = std::make_shared<Input>(join->schema, join);
   return Query(std::move(data));
+}
+Query detail::QueryAccess::KeepOrder(const Query& query) {
+  if (!query.data_->input->join) throw EngineError(ErrorCode::Internal, "only a join keeps an order");
+  return WithJoin(query, [](JoinPlan& join) { join.keeps_order = true; });
+}
+Query detail::QueryAccess::OnePartner(const Query& query, std::string message) {
+  const auto* join = query.data_->input->join.get();
+  if (!join || join->filter || join->asof || (join->type != JoinType::Inner && join->type != JoinType::Left))
+    throw EngineError(ErrorCode::Internal, "only an inner or a left join without a filter looks for a second partner");
+  return WithJoin(query, [&](JoinPlan& plan) { plan.one_partner = {std::move(message), current_place}; });
 }
 
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
@@ -960,6 +969,7 @@ class PlanText {
 void PlanText::Write(const Part& part) {
   detail::CheckStack();
   text_ += Name(*part.input);
+  if (part.input->join && part.input->join->one_partner) text_ += " with one partner";
   const auto number = numbers_.find(part.input);
   const bool known = number != numbers_.end() && number->second;
   if (number != numbers_.end()) {
