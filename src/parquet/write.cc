@@ -1597,7 +1597,8 @@ class Writer final : public QuerySink {
   }
   // With the lock held. Whether the rows of one more group fit beside those that are here. All of them can need their bytes
   // six times: the rows, the encoded columns in buffers that grow, and what the encoders make of a page on the way. The stages
-  // below go on meanwhile. They can take as much again as they once did, and also twice that.
+  // below go on meanwhile. They can take as much again as they once did, and also twice that. What the footer will say of the
+  // groups in the file stays here, and when it grows, the old and the new place are there at once.
   bool HasRoomForGroup() {
     uint64_t bytes = most_bytes_;
     for (size_t i = 0; i < sealed_; ++i) bytes += groups_[(front_ + i) % groups_.size()].bytes;
@@ -1608,6 +1609,7 @@ class Writer final : public QuerySink {
     need.Add(bytes, 6);
     need.Add(encoders_.size(), EncoderAllowance(schema_, options_));
     need.Add(2 * most_below_);
+    need.Add(3 * (summaries_.capacity() * sizeof(ColumnSummary) + bounds_.capacity() + group_rows_.capacity() * sizeof(int64_t)));
     need.Add(budget_->will_need.load(std::memory_order_relaxed));
     return need.bytes() < all;
   }

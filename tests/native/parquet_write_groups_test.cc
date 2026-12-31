@@ -93,6 +93,7 @@ struct Setting {
   uint64_t seed = 0, limit = 64 << 20;
   Refused refused = {};
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
+  uint32_t group_rows = 500;
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
@@ -106,8 +107,8 @@ Outcome Write(const std::string& sql, const Setting& setting) {
     Session session(runtime, 128 << 20);
     session.RegisterTable("t", Rows());
     ParquetWriteOptions options;
-    options.row_group_rows = 500;
-    options.page_rows = 128;
+    options.row_group_rows = setting.group_rows;
+    options.page_rows = std::min(setting.group_rows, 128u);
     try {
       auto write = parquet_write::StartWrite(session.Sql(sql), file, options, {.memory_limit = setting.limit, .profile = true}, nullptr, [&](QueryBudget& budget) {
         if (state) return;
@@ -257,6 +258,22 @@ void RoomForTheRows() {
   }
 }
 
+// Here 400 row groups are in the file before the large ones come, and what the footer says about their columns takes 2 MB. If the
+// writer takes that for free memory, all of these writes fail. A few bytes more or less elsewhere can make one fail that has
+// nothing to do with it.
+void RoomForTheFooter() {
+  std::string sql = "SELECT a";
+  for (int i = 2; i < 42; ++i) sql += ", a % " + std::to_string(i) + " AS c" + std::to_string(i);
+  sql += ", CASE WHEN a < 8000 THEN 'x' ELSE repeat('text ' || a, 2000) END AS g FROM t WHERE a < 8600";
+  const auto expected = Write(sql, {.group_rows = 20}).bytes;
+  size_t complete = 0;
+  for (const uint64_t limit : {14'800'000, 15'000'000})
+    for (uint64_t seed = 0; seed < 4; ++seed)
+      complete += Same(sql, {.threads = 4, .seed = seed, .limit = limit, .group_rows = 20}, expected, {ErrorCode::ResourceLimit});
+  std::cout << "  " << complete << " of 8 are complete" << std::endl;
+  CHECK(!expected.empty() && complete >= 6);
+}
+
 void BrokenFiles() {
   for (const auto& sql : {kSources[1], kSources[3]}) {
     const auto expected = Alone(sql);
@@ -281,6 +298,7 @@ int main(int argc, char**) {
   RUN(RefusedRequests(argc > 1));
   RUN(LastColumns());
   RUN(RoomForTheRows());
+  RUN(RoomForTheFooter());
   RUN(BrokenFiles());
   RUN(Cancelled());
 }
