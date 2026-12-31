@@ -58,7 +58,7 @@ TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
   for (const auto& value : stage.values) {
     const auto& type = value->left ? value->left->type : value->type;
     const bool pair = value->op == Op::CountDistinct, average = value->op == Op::Avg;
-    unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && (type.has_byte_offsets() || type.is_nested());
+    unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && type.is_nested();
     // The parts of a sum of 64 bits have 128.
     const auto part = type.integer_bits() == 64 && (average || value->op == Op::Sum) ? 16 : size(type);
     bytes += average ? part + 8 : part;

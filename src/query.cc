@@ -835,7 +835,7 @@ Query detail::QueryAccess::GroupBy(const Query& query, std::vector<Expr> keys, s
     const auto mark = [&](BoundPlan& stage) {
       // Statistics can be wrong, and then two steps take more memory than one. So the query has to be able to write to disk.
       stage.many_groups = many.value_or(false) && RuntimeAccess::Ledger(rows->binding)->spill;
-      stage.look = MakeGroupLook(rows, keys);
+      stage.look = MakeGroupLook(rows, keys, &stage);
     };
     if (&groups == &out) {
       mark(out);

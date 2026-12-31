@@ -25,6 +25,9 @@ struct OutputState;
 struct GroupLook {
   std::shared_ptr<const QueryData> rows;  // What the grouping reads.
   std::vector<Expr> keys;
+  // The texts that a pair in the first of two steps keeps beside the keys: a plan for each operand of count(DISTINCT), min() and
+  // max() that is a text.
+  std::vector<BoundPlan> texts = {};
   // Some of the rows below that: so many from each of these positions, which increase. Their number is even. They stand for as many
   // rows as statistics leave for the filter.
   std::vector<uint64_t> begins;
@@ -32,7 +35,7 @@ struct GroupLook {
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
-std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys);
+std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys, const BoundPlan* grouping = nullptr);
 // Whether a query with this memory limit can look. With little memory it needs all of it for its own work.
 bool HasMemoryFor(const GroupLook& look, uint64_t limit);
 // Its plan. The result has a row for each different group among these few rows, see Guess().

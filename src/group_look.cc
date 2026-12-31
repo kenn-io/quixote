@@ -127,7 +127,7 @@ std::atomic<uint64_t>& RowsForGroupLook() {
   return rows;
 }
 
-std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys) {
+std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys, const BoundPlan* grouping) {
   const auto& input = *rows->input;
   auto count = RowsOf(input);
   const auto least = RowsForGroupLook().load(std::memory_order_relaxed);
@@ -155,6 +155,10 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
   look->filtered = filtered;
+  if (grouping)
+    for (const auto& value : grouping->values)
+      if ((value->op == Op::CountDistinct || value->op == Op::Min || value->op == Op::Max) && value->left->type.has_byte_offsets())
+        look->texts.push_back({{{{"text", value->left->type, true, {}}}, {}}, {value->left}}), look->texts.back().upstream = grouping->upstream;
   return look;
 }
 
@@ -233,27 +237,26 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
 }
 
 namespace {
-// Whether a key is a stored text, a field of a struct or a part of one of these. Any other expression can make long texts, also of
+// Whether an expression is a stored text, a field of a struct or a part of one of these. Any other expression can make long texts, also of
 // numbers, and in places where the look has not been.
-bool IsStored(const BoundExpr& key) {
-  const auto* text = &key;
+bool IsStored(const BoundExpr& expr) {
+  const auto* text = &expr;
   while (TakesPart(text->op) || text->op == Op::StructField) text = text->left.get();
   return text->op == Op::Column;
 }
 
-// How many bytes the texts of the keys take at most in all rows that the statistics leave. That is `certain` if the metadata say it. Nothing
-// if nobody can know.
-struct KeyTexts { double bytes = 0; bool certain = true; };
-std::optional<KeyTexts> KeyTextBytes(const GroupLook& look) {
+// How many bytes the texts of the keys, and those beside them, take at most in all rows that the statistics leave. That is `certain`
+// if the metadata say it. Nothing if nobody can know. The look sees only those of the keys.
+struct TextSizes { double bytes = 0; bool certain = true; };
+std::optional<TextSizes> TextBytes(const GroupLook& look) {
   const auto& [input, plan] = std::tie(*look.rows->input, *look.rows->plan);
   const auto* bottom = &plan;
   while (bottom->upstream) bottom = bottom->upstream.get();
-  KeyTexts out;
-  // Each key by itself: several can be pieces of the same text, and each of them can be nearly all of it.
-  for (const auto& key : look.keys) {
-    const auto alone = BindSelect(plan, {key});
-    if (!alone.values.front()->type.has_byte_offsets()) continue;
-    if (alone.upstream || !IsStored(*alone.values.front())) return {};
+  TextSizes out;
+  // Each one by itself: several can be pieces of the same text, and each of them can be nearly all of it.
+  const auto add = [&](const BoundPlan& alone) {
+    if (!alone.values.front()->type.has_byte_offsets()) return true;
+    if (alone.upstream || !IsStored(*alone.values.front())) return false;
     const auto wanted = ColumnsFor(input, alone, false);
     for (size_t c = 0; c < wanted.size(); ++c) {
       const auto type = input.schema.fields[c].type;
@@ -270,7 +273,11 @@ std::optional<KeyTexts> KeyTextBytes(const GroupLook& look) {
         else if (batch.num_rows()) out.bytes += static_cast<double>(TextEnd(column, batch.num_rows()) - TextEnd(column, 0));
       }
     }
-  }
+    return true;
+  };
+  for (const auto& key : look.keys) if (!add(BindSelect(plan, {key}))) return {};
+  for (const auto& text : look.texts) if (!add(text)) return {};
+  if (!out.certain && !look.texts.empty()) return {};
   return out;
 }
 
@@ -412,7 +419,7 @@ class Looks {
       if (alone || !at.costs.row_bytes) return false;
       constexpr double kTables = 128 << 20;  // What the tables of the first step take at least, once there are a million rows.
       const auto rows = static_cast<double>(at.look->all_rows), seen = rows * guess.key_bytes;
-      const auto texts = KeyTextBytes(*at.look);
+      const auto texts = TextBytes(*at.look);
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + 1.25 * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + rows * static_cast<double>(*at.costs.row_bytes);
