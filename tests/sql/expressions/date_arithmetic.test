@@ -44,6 +44,13 @@ NULL     NULL      NULL      NULL
 NULL     NULL      NULL      NULL
 NULL     NULL      NULL      NULL
 
+# Only a length of time can be added to a timestamp, so NULL is one, and the timestamp keeps its unit and its zone.
+query
+SELECT ts + NULL AS a, NULL + ts AS b, ts::TIMESTAMP_S + NULL AS c, ts::TIMESTAMP_NS + NULL AS d, tz + NULL AS e, NULL + tz AS f, ts + NULL + INTERVAL 1 DAY AS g, ts + NULL - ts AS h, coalesce(ts + NULL, ts) AS i FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00', TIMESTAMPTZ '2024-01-01 10:00:00+00')) v(ts, tz)
+----
+a timestamp(us)  b timestamp(us)  c timestamp(s)  d timestamp(ns)  e timestamp(us, UTC)  f timestamp(us, UTC)  g timestamp(us)  h duration(us)  i timestamp(us)
+NULL             NULL             NULL            NULL             NULL                  NULL                  NULL             NULL            2024-01-01 10:00:00
+
 query
 SELECT avg(a - b) AS a, min(a + 1) AS b, max(b - a) AS c FROM t
 ----

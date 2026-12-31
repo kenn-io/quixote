@@ -17,13 +17,6 @@ SELECT d + d FROM t
 ----
 line 1, column 10: a value of type date32 cannot be added to one of type date32
 
-# DuckDB gives NULL.
-skipif duckdb
-statement error Type
-SELECT TIMESTAMP '2024-01-01' + NULL
-----
-line 1, column 31: a value of type timestamp(us) cannot be added to one of type timestamp(us)
-
 # The innermost expression is the one at fault, also in a window and in a view.
 statement error Type
 SELECT sum(i + sqrt(ts)) OVER (ORDER BY i) FROM t

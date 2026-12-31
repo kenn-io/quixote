@@ -2179,6 +2179,8 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // Whether a calculation has a length of time in it, or the difference of two times as its result.
 bool IsAboutLengths(const std::string& op, const BoundVal& l, const BoundVal& r) {
   if ((l.type.is_duration() && !l.is_untyped_null) || (r.type.is_duration() && !r.is_untyped_null)) return true;
+  const auto added = [](const BoundVal& a, const BoundVal& b) { return a.is_untyped_null && !b.is_untyped_null && b.type.id() == TypeId::Timestamp; };
+  if (op == "+") return added(l, r) || added(r, l);  // Nothing else can be added to a timestamp.
   if (op != "-") return false;
   const auto time = [](const BoundVal& v) { return !v.is_untyped_null && (v.type.id() == TypeId::Timestamp || v.type.is_time()); };
   const auto fits = [&](const BoundVal& v) { return time(v) || v.is_untyped_null || v.type.is_date() || IsQuotedStringLiteral(v); };
@@ -2192,6 +2194,7 @@ BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundV
     // A length can be multiplied and divided by a number, but what is divided by a length is one, too.
     const bool scales = op == "*" || (op == "/" && &v == &r), quoted = IsQuotedStringLiteral(v);
     if (scales && other.is_duration()) v = CoerceTo(st, std::move(v), Type::Float64, pos);
+    else if (op == "+" && other.id() == TypeId::Timestamp) v = CoerceTo(st, std::move(v), Type::Duration(other.unit()), pos);
     else if (quoted && other.is_duration()) v = LengthOfText(*v.literal_ast, other);
     else if (quoted && other.has_unit()) v = CoerceTo(st, std::move(v), TypeOfTime(*v.literal_ast, other), pos);
     else v = CoerceTo(st, std::move(v), other, pos);
