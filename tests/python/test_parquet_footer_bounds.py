@@ -4,8 +4,10 @@ What these values are is in tests/native/parquet_write_limits_test.cc."""
 import datetime as dt
 import decimal
 import itertools
+import math
 import operator
 import os
+import random
 from decimal import Decimal
 
 import duckdb
@@ -13,6 +15,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
@@ -71,3 +74,43 @@ def test_readers_find_every_row(tmp_path):
                 found["polars", "x"] = frame.filter(compare(pl.col("x"), pl.lit(edge, kind))).collect()["id"].to_list()
                 found["quixote", "x"] = pa.table(scan.filter(compare(qe.col("x"), qe.lit(edge))).collect())["id"].to_pylist()
                 assert found == dict.fromkeys(found, expected), (name, compare.__name__, edge)
+
+
+@pytest.mark.parametrize("kind", [pa.float32(), pa.float64()], ids=str)
+def test_floating_point_limits(tmp_path, kind):
+    """The limits say that they are values of the column if it has no NaN. Each reader answers as it does for the same rows in memory."""
+    nan, inf, generator, rows = math.nan, math.inf, random.Random(1), 200
+    groups = [[0.0, -0.0], [0.0, 2.5], [-2.5, -0.0], [1.5, nan], [nan], [None], [None, -0.0], [nan, None, 0.0], [-inf, -2.5], [2.5, inf]]
+    few = [group[i % len(group)] for group in groups for i in range(rows)]
+    # Different numbers between those of the row group, so that they are not worth a dictionary.
+    many = [x if i % rows < 20 or x is None or not math.isfinite(x) else x * generator.random() for i, x in enumerate(few)]
+    table = pa.table({"g": [i // rows for i in range(len(few))], "few": pa.array(few, kind), "many": pa.array(many, kind)})
+    path = tmp_path / "t.parquet"
+    with qe.Session() as session, duckdb.connect(config={"threads": 1}) as db:
+        session.from_arrow(table).write_parquet(path, row_group_rows=rows, page_rows=50)
+        file = pq.read_metadata(path)
+        assert "RLE_DICTIONARY" in file.row_group(1).column(1).encodings and "RLE_DICTIONARY" not in file.row_group(1).column(2).encodings
+        marked = db.execute("SELECT row_group_id FROM parquet_metadata(?) WHERE path_in_schema = 'few' AND min_is_exact AND max_is_exact", [str(path)])
+        assert {g for g, in marked.fetchall()} == {g for g, group in enumerate(groups) if nan not in group and group != [None]}
+
+        def text(answers):  # Two zeros are the same here, and so is NaN with itself.
+            return [str(x if x is None else x + 0.0) for x in answers]
+
+        def ask(arrow, frame, relation, column):
+            """The answers of the three readers, over the file or over the table."""
+            for compare, edge in itertools.product((operator.lt, operator.le, operator.eq, operator.ge, operator.gt), (-inf, -2.5, -0.0, 0.0, 1.5, 2.5, inf, nan)):
+                name = f"{compare.__name__} {edge}"
+                yield f"pyarrow {name}", arrow.scanner(columns=["g"], filter=compare(pc.field(column), pa.scalar(edge, kind))).to_table()["g"].to_pylist()
+                yield f"polars {name}", frame.filter(compare(pl.col(column), edge)).select("g").collect()["g"].to_list()
+                condition = compare(duckdb.ColumnExpression(column), duckdb.ConstantExpression(edge))
+                yield f"duckdb {name}", [g for g, in relation.filter(condition).select("g").order("g").fetchall()]
+            for group in (None, *range(len(groups))):
+                some = frame if group is None else frame.filter(pl.col("g") == group)
+                yield f"polars {group}", text(some.select(pl.col(column).min().alias("low"), pl.col(column).max().alias("high")).collect().row(0))
+                some = relation if group is None else relation.filter(f"g = {group}")
+                yield f"duckdb {group}", text(some.aggregate(f"min({column}), max({column})").fetchall()[0])
+
+        for column in ("few", "many"):
+            stored = dict(ask(ds.dataset(path), pl.scan_parquet(path), db.read_parquet(str(path)), column))
+            memory = dict(ask(ds.dataset(table), pl.from_arrow(table).lazy(), db.from_arrow(table), column))
+            assert {name for name in stored if stored[name] != memory[name]} == set()
