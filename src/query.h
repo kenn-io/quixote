@@ -56,6 +56,9 @@ bool SameValues(const Type&, const Type&);
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
+  // In a mean over time the last value holds until `held_until`, which can lie after the end of the range: rows can be left out because nobody knew them by then.
+  static Query WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
+                          std::string right_time, std::vector<Expr> aggregates, TimeRange range, std::optional<FrameBound> held_until = {});
   // The rows of `seed`, then those that `step` makes from the rows added last, again and again
   // until it adds none. Columns have the seed's names and types. With `distinct`, a row that is
   // there already is not added again. `expected_rows` is an estimate of what `step` reads in a round.

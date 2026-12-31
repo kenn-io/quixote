@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <numeric>
 #include <random>
 #include <set>
@@ -59,6 +60,11 @@ std::vector<Expr> OfTwo() {
   const auto v = Col("v"), ts = Col("ts"), square = v.Multiply(v);
   return {v.ArgMax(ts).Alias("latest"), ts.ArgMax(v).Alias("time of largest"), ts.ArgMin(v).Alias("time of least"), v.ArgMax(square).Alias("farthest"),
           v.Add(ts).ArgMin(square).Alias("nearest and its time"), v.Max().Alias("max")};
+}
+// The mean over time, and that of the values which are not too small.
+std::vector<Expr> OverTime() {
+  const auto v = Col("v");
+  return {v.TimeMean().Alias("mean"), IfElse(v.Greater(Lit(int64_t{-5})), v, LitNull(Type::Int64)).TimeMean().Alias("of some")};
 }
 // The aggregates of every left row, one column after the other.
 Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4,
@@ -127,6 +133,10 @@ void ValidAtStart() {
   CHECK(of({9}, aged)[1] == V{50});
   aged.valid_for = part("3.25");
   CHECK(of({9}, aged)[0] == V{0});
+  bool refused = false;
+  aged.valid_for = part("0.1234567890123456789");
+  try { of({9}, aged); } catch (const EngineError& e) { refused = e.code() == ErrorCode::NotImplemented; }
+  CHECK(refused);
   const Rows ends{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}};
   TimeRange first{0, 0}, before{-1, 0};
   first.valid_at_start = before.valid_at_start = true;
@@ -173,7 +183,7 @@ void AgreesWithAllPairs() {
     range.valid_at_start = from && pick(0, 1);
     const Cell age = range.valid_at_start && pick(0, 1) ? Cell{pick(0, 24) / parts * parts} : Cell{};
     if (age) range.valid_for = bound(*age);
-    Rows expected(7), prepared(5), of_two(6);
+    Rows expected(7), prepared(5), of_two(6), over_time(2);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
       std::optional<std::pair<int64_t, size_t>> valid;  // The last row up to the start.
@@ -184,6 +194,31 @@ void AgreesWithAllPairs() {
         if (from && (range.include_start ? distance < *from : distance <= *from)) continue;
         if (to && (range.include_end ? distance > *to : distance >= *to)) continue;
         rows.emplace_back(*right[1][j], j);
+      }
+      if (to) {
+        // Each row holds from its own time or the start until the next one or the end, in quarters of a unit.
+        auto holding = rows;
+        const bool any = from && *to >= *from;
+        if (any && valid && std::ranges::find(rows, *valid) == rows.end()) holding.push_back(*valid);
+        std::ranges::sort(holding);
+        for (size_t c = 0; c < over_time.size(); ++c) {
+          const auto value = [&](size_t k) {
+            const auto cell = right[2][holding[k].second];
+            return c && cell && *cell <= -5 ? Cell{} : cell;
+          };
+          int64_t total = 0, length = 0;
+          const auto at = [&](size_t k) { return 4 * (holding[k].first - *left[1][i]); };
+          for (size_t k = 0; k < holding.size(); ++k) {
+            const auto begin = std::max(at(k), from.value_or(at(k)));
+            const auto end = std::min(k + 1 < holding.size() ? at(k + 1) : *to, age ? at(k) + *age : *to);
+            if (value(k) && end > begin) total += *value(k) * (end - begin), length += end - begin;
+          }
+          const auto last = holding.size() - 1;
+          std::optional<double> mean;
+          if (length) mean = double(total) / double(length);
+          else if (!holding.empty() && value(last) && (!age || at(last) + *age >= *to)) mean = double(*value(last));
+          over_time[c].push_back(mean ? Cell{std::bit_cast<int64_t>(*mean + 0.0)} : Cell{});
+        }
       }
       // It is not there yet if it lies before the start, or at a start that does not count.
       if (range.valid_at_start && valid && std::ranges::find(rows, *valid) == rows.end() && (!to || *to >= *from) && (!age || *from - 4 * (valid->first - *left[1][i]) <= *age)) rows.push_back(*valid);
@@ -229,6 +264,7 @@ void AgreesWithAllPairs() {
     CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4))) == expected);
     CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared()) == prepared);
     CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OfTwo()) == of_two);
+    if (to) CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OverTime()) == over_time);
   }
 }
 

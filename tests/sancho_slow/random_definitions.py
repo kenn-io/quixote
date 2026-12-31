@@ -164,7 +164,9 @@ class Maker:
             return lambda to: f"({a(to)}) if {condition(to.asking())} else ({b(to)})"
         if way == "call" and (functions := [function for function in self.functions if function.kind == kind]):
             function = pick(functions)
+            before, self.shared = self.shared, self.shared | self.theirs  # The second text has the function written out, so what it compares stands there.
             arguments = [self.value(kind, depth + 1), self.value(kind, depth + 1)]
+            self.shared = before
             return lambda to: to.call(function, arguments)
         if way == "row" and not self.inside and (theirs := [(other, name) for other in self.others for name in (*self.columns(kind, other), *self.columns(kind + "?", other))]):
             (other, name), cut, none = pick(theirs), pick(["through", "before"]), {"int": "0", "float": "2.5e0"}[kind]

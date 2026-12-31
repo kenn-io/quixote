@@ -1,0 +1,115 @@
+# A recursion and other parts of a query can read the same rows of a WITH, each another field of the structs in a list. The rows
+# are kept once, so both have to agree on their fields. A LIMIT makes sure that they are kept.
+statement ok
+CREATE TABLE steps AS
+SELECT i AS id, i // 2 AS up, [{'name': 'n' || i, 'note': 'a longer note ' || i, 'v': i * 3}, {'name': 'x', 'note': NULL, 'v': i}] AS tags FROM generate_series(1, 9) AS g(i)
+
+# The others read a field that no round needs, and the other way round.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), r AS (SELECT id FROM u WHERE id = 1 UNION ALL SELECT u.id FROM r JOIN u ON u.up = r.id AND u.tags[1].v > 0)
+SELECT count(*) AS n, (SELECT max(tags[1].name) FROM u) AS c FROM r
+----
+n int64  c utf8
+9        n9
+
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), r AS (SELECT id, 1 AS n FROM u WHERE id = 1 UNION ALL SELECT u.id, len(u.tags[1].note)::INTEGER FROM r JOIN u ON u.up = r.id)
+SELECT (SELECT count(tags[1].name) FROM u) AS c, count(*) AS rows, sum(n)::BIGINT AS n FROM r
+----
+c int64  rows int64  n int64
+9        9           121
+
+# Only the first rows of the recursion come from there.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), r AS (SELECT id, tags[1].note AS note FROM u WHERE tags[2].v < 3 UNION ALL SELECT id + 10, note FROM r WHERE id < 20)
+SELECT r.id, r.note, (SELECT max(tags[1].name) FROM u) AS c FROM r ORDER BY id
+----
+id int64  note utf8        c utf8
+1         a longer note 1  n9
+2         a longer note 2  n9
+11        a longer note 1  n9
+12        a longer note 2  n9
+21        a longer note 1  n9
+22        a longer note 2  n9
+
+# Only the rounds read them, or only the others.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), r AS (SELECT 1 AS id, 'none' AS name UNION ALL SELECT u.id::INTEGER, u.tags[1].name FROM r JOIN u ON u.up = r.id)
+SELECT id, name FROM r ORDER BY id LIMIT 4
+----
+id int64  name utf8
+1         none
+2         n2
+3         n3
+4         n4
+
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), r AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM r WHERE id < 4)
+SELECT r.id, a.tags[1].name AS name, b.tags[2].v AS v FROM r JOIN u a ON a.id = r.id JOIN u b ON b.up = r.id ORDER BY r.id, v
+----
+id int64  name utf8  v int64
+1         n1         2
+1         n1         3
+2         n2         4
+2         n2         5
+3         n3         6
+3         n3         7
+4         n4         8
+4         n4         9
+
+# A part of the step that is the same in every round, and is computed once.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000),
+  r AS (SELECT id, '' AS name FROM u WHERE id = 1 UNION ALL SELECT p.up * 2, p.name FROM r JOIN (SELECT up, max(tags[1].name) AS name FROM u GROUP BY up) p ON p.up = r.id)
+SELECT r.id, r.name, (SELECT sum(tags[2].v)::BIGINT FROM u) AS total FROM r ORDER BY id
+----
+id int64  name utf8  total int64
+1         ""         45
+2         n3         45
+4         n5         45
+8         n9         45
+
+# A part of the step that two others in it read, with the rows of the round before.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000),
+  r AS (SELECT id, 0 AS v FROM u WHERE id = 1 UNION ALL
+        SELECT * FROM (WITH pair AS (SELECT u.id, u.tags FROM r JOIN u ON u.up = r.id LIMIT 100) SELECT a.id, b.tags[1].v::INTEGER FROM pair a JOIN pair b ON a.id = b.id AND a.tags[1].note IS NOT NULL) w)
+SELECT count(*) AS n, sum(v)::BIGINT AS v, (SELECT max(tags[1].name) FROM u) AS c FROM r
+----
+n int64  v int64  c utf8
+9        132      n9
+
+# A recursion in the step of another one.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000),
+  r AS (SELECT id, 0 AS depth FROM u WHERE id = 1 UNION ALL
+        SELECT r.id + 1, (WITH RECURSIVE s AS (SELECT id, tags[1].v AS v FROM u WHERE id = 9 UNION ALL SELECT u.id, u.tags[1].v FROM s JOIN u ON s.id = u.id + 1 AND u.tags[2].v > 6) SELECT count(v) FROM s)::INTEGER FROM r WHERE r.id < 3)
+SELECT id, depth, (SELECT max(tags[1].name) FROM u) AS c FROM r ORDER BY id
+----
+id int64  depth int64  c utf8
+1         0            n9
+2         3            n9
+3         3            n9
+
+# What a recursion reads is made of rows that are kept too.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000), w AS (SELECT id, up, tags FROM u WHERE tags[2].v > 0 LIMIT 100),
+  r AS (SELECT id, 'a' AS note FROM w WHERE id = 1 UNION ALL SELECT w.id, w.tags[1].note FROM r JOIN w ON w.up = r.id)
+SELECT max(note) AS note, (SELECT min(tags[1].name) FROM w) AS w, (SELECT count(tags[2].note) FROM u) AS u FROM r
+----
+note utf8        w utf8  u int64
+a longer note 9  n1      0
+
+# Two recursions, and one that hands on whole lists.
+query
+WITH RECURSIVE u AS (SELECT * FROM steps LIMIT 1000),
+  r AS (SELECT id, tags FROM u WHERE id = 1 UNION ALL SELECT u.id, u.tags FROM r JOIN u ON u.up = r.id),
+  s AS (SELECT id, tags[1].v AS v FROM u WHERE id = 9 UNION ALL SELECT u.id, u.tags[1].v FROM s JOIN u ON u.id = s.id - 1 AND u.tags[1].name <> 'n4')
+SELECT r.id, r.tags[1].name AS name, s.v, u.tags[1].note AS note FROM r JOIN s ON r.id = s.id JOIN u ON u.id = r.id ORDER BY r.id
+----
+id int64  name utf8  v int64  note utf8
+5         n5         15       a longer note 5
+6         n6         18       a longer note 6
+7         n7         21       a longer note 7
+8         n8         24       a longer note 8
+9         n9         27       a longer note 9

@@ -78,6 +78,15 @@ range. The functions are those of `ORDER BY` windows with a frame:
 what differs from the one before it, and a minimum or a floating-point sum is
 never undone.
 
+`valid_at_start` begins a range one row earlier, at the row that was valid when it
+starts. A `time_mean` always does that, so it gets ranges of its own. It also gets the
+times from which and until which each range goes, without rounding to the unit of the
+time. A row counts until the next one of its series, so what the rows inside of a range
+add is the same for all ranges. It is folded like a sum. Only the first and the last row
+are cut to the range, for each left row anew. The next row after a range is never read:
+it may lie in the future. `WeightedMean` holds a sum in two doubles, so that a value
+which does not change comes out as it is.
+
 The functions read their columns by position. If the index had to distribute the
 rows, the columns are put into that order once, before the first left row.
 

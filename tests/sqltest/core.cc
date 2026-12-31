@@ -65,6 +65,7 @@ std::string Show(const ValuePtr& value) {
     case Op::Quantile: op = "quantile", more = ", \"q\": " + Json(value->text); break;
     case Op::Std: op = "std"; break;
     case Op::Corr: op = "corr"; break;
+    case Op::TimeMean: op = "time_mean"; break;
     case Op::First: op = "first"; break;
     case Op::Last: op = "last"; break;
     case Op::ArgMin: op = "arg_min"; break;

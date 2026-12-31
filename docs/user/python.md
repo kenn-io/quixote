@@ -256,6 +256,12 @@ A quote or a level holds until the next one comes. `valid_at_start=True` also ta
 --8<-- "examples/valid_at_start.py"
 ```
 
+`time_mean()` counts each value for as long as it holds:
+
+```python
+--8<-- "examples/mean_over_time.py"
+```
+
 `fill_gaps` adds the rows that are missing between the times of a series:
 
 ```python

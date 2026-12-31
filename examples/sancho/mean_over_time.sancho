@@ -1,0 +1,16 @@
+input trades
+  series sym : text
+  time   ts : instant
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+
+table result: each row of trades where ts after 2026-03-02T14:35Z
+  let near  = quotes of sym from ts - 2 min through ts
+  let fresh = quotes of sym valid from ts - 2 min through ts
+                for up to 4 min
+  over_time   = round(time_mean(near.bid), 4)
+  while_fresh = round(time_mean(fresh.bid), 4)
+  of_quotes   = mean(fresh.bid)

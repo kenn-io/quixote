@@ -1074,6 +1074,19 @@ struct BoundMetadata {
     for (auto& group : data.groups) refer(group, parts[group.file_index]->layout);
   }
 
+  // The same with fewer fields in its nested columns, see ScanPlan::WithParts.
+  BoundMetadata(const BoundMetadata& all, std::span<const Parts> of_columns) : data(all.data) {
+    if (all.parts.empty()) {
+      static_cast<FileLayout&>(data) = parquet_scan::WithParts(all.data, of_columns);
+      for (auto& group : data.groups) group.footer = data.columns.get();
+      return;
+    }
+    for (size_t c = 0; c < of_columns.size(); ++c) data.schema.fields[c].type = Narrowed(data.schema.fields[c].type, of_columns[c]);
+    parts.reserve(all.parts.size());
+    for (const auto& part : all.parts) parts.push_back(std::make_unique<Partition>(*part, parquet_scan::WithParts(part->layout, of_columns)));
+    for (auto& group : data.groups) group.footer = parts[group.file_index]->layout.columns.get();
+  }
+
   FileMetadata data;
   std::vector<std::unique_ptr<Partition>> parts;
 };
@@ -1784,6 +1797,10 @@ class Plan final : public ScanPlan {
   std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath> fields) const override {
     if (positions || coverage || reuse) return {};
     return std::make_shared<Plan>(*this, std::make_shared<const BoundMetadata>(*bound, fields));
+  }
+  std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> of_columns) const override {
+    if (positions || coverage || reuse) return {};
+    return std::make_shared<Plan>(*this, std::make_shared<const BoundMetadata>(*bound, of_columns));
   }
   std::shared_ptr<ScanPlan> FetchPositions(
       std::shared_ptr<const std::pmr::vector<uint64_t>> requested) const override {
