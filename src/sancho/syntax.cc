@@ -149,7 +149,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
             .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
-            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias,
+            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
   if (tables_ && !given && (node.kind == Node::Kind::Table || node.kind == Node::Kind::Source || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
