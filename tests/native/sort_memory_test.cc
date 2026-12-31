@@ -141,6 +141,7 @@ struct Driver {
   int64_t batches = kBatches;
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
+  size_t contexts = 1;
   int64_t given = 0, got = 0;  // batches in, rows out
   uint64_t most_held = 0;      // what the stage said that it holds
   bool failed = false;         // whether the memory was not enough for a sort without rows
@@ -159,7 +160,7 @@ struct Driver {
     std::iota(order.begin(), order.end(), 0);
     if (!ordered) std::ranges::shuffle(order, random);
     const auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
-    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false);
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false, contexts);
     int64_t last = -1;
     const auto batch = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first) {
       std::vector<Column> columns;
@@ -203,7 +204,7 @@ struct Driver {
         }
       }
       return result == InvokeResult::Finished ? result : InvokeResult::Ready;
-    });
+    }, {}, {}, contexts);
     try {
       query->Wait();
     } catch (const EngineError& error) {
@@ -285,6 +286,10 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
     return merges.Run();
   };
   CHECK(written(64) > written(1) * 3 / 2);
+  // The memory stays short from the first batch on. So a run has one batch, and one context orders it.
+  sort_step_rows.order = 10;
+  Driver one{.disk = disk, .before_step = [](QueryBudget& budget) { budget.state()->will_need = 900 << 10; }, .contexts = 2};
+  CHECK(one.Run() >= kRowBytes);
 }
 
 // Without rows there is nothing to write that would give memory back.

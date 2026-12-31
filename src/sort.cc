@@ -2059,12 +2059,13 @@ class SortState {
     const auto few = 4 * contexts_ * order_rows_;  // Less is quick for one context as well.
     while (!(external_->together = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) >= KeptForRun())) {
       ForgetOrder();
-      run_batches_ = (run_batches_ + 1) / 2;
-      if (RowsOf(RunBatches()) < few) {
+      const auto half = (run_batches_ + 1) / 2;
+      if (run_batches_ == 1 || RowsOf(std::span(batches_).first(half)) < few) {
         // The memory is short for another reason. So take as many rows as before.
         run_batches_ = most;
         return ReserveLargestRun();
       }
+      run_batches_ = half;
       if (!ReserveRun()) return;
     }
   }
