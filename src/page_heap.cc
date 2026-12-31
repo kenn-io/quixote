@@ -14,6 +14,7 @@
 #include <sanitizer/asan_interface.h>
 #endif
 
+#include "host_defaults.h"
 #include "memory.h"
 
 namespace quixote::detail {
@@ -287,6 +288,9 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
   // Then its pages go back at once, and its addresses stay unused.
   if (!stored) return Return(at, size);
   if (stored_.load(std::memory_order_seq_cst) > cap_) Shrink(WithSlack(cap_));
+  // Only one thread sees the count end. The others go on while it asks.
+  const auto until = until_question_.fetch_sub(static_cast<int64_t>(size), std::memory_order_relaxed);
+  if (until > 0 && until <= static_cast<int64_t>(size)) YieldToOthers();
   Watch();
 }
 
@@ -326,13 +330,13 @@ void PageHeap::MakeRoomSlow(uint64_t others) noexcept {
   }
 }
 
-bool PageHeap::ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept {
+uint64_t PageHeap::ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept {
   std::pair<uintptr_t, std::size_t> piece;
   {
     std::lock_guard lock(shard.mutex);
     const auto bytes = std::min({uint64_t{kPiece}, most, shard.kept.total - std::min(shard.kept.total, keep)});
     piece = shard.kept.TakeUpTo(static_cast<std::size_t>((bytes + kPage - 1) & ~uint64_t{kPage - 1}));
-    if (!piece.second) return false;
+    if (!piece.second) return 0;
     NoteLargest(shard);
     leaving_.fetch_add(piece.second, std::memory_order_seq_cst);
     stored_.fetch_sub(piece.second, std::memory_order_seq_cst);
@@ -341,7 +345,7 @@ bool PageHeap::ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept {
   std::lock_guard lock(shard.mutex);
   // Without memory to note them, the addresses stay unused.
   try { shard.empty.Add(piece.first, piece.second); } catch (...) {}
-  return true;
+  return piece.second;
 }
 
 void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
@@ -354,6 +358,16 @@ void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
   }
 }
 
+void PageHeap::YieldToOthers() noexcept {
+  const auto stored = stored_.load(std::memory_order_seq_cst);
+  const int saved = errno;
+  const auto available = stored ? AvailableMemory(FilePages::All) : std::nullopt;
+  errno = saved;
+  const uint64_t beyond = available && *available > stored ? *available - stored : 0;
+  until_question_.store(std::max(kAskAfter, static_cast<int64_t>(beyond / 2)), std::memory_order_relaxed);
+  if (available && *available < stored) Shrink(*available + (stored - *available) / 2);
+}
+
 uint64_t PageHeap::Uses() const noexcept {
   uint64_t uses = 0;
   for (std::size_t i = 0; i < shard_count_; ++i) uses += shards_[i].uses.load(std::memory_order_relaxed);
@@ -361,23 +375,26 @@ uint64_t PageHeap::Uses() const noexcept {
 }
 
 bool PageHeap::Tick() noexcept {
+  YieldToOthers();
   const auto uses = Uses();
   if (uses != std::exchange(seen_uses_, uses)) quiet_ = 0;
   else if (++quiet_ >= kQuietTicks) Shrink(0, uses);
   const auto now = ticks_++ % kSpareTicks;
   for (std::size_t i = 0; i < shard_count_; ++i) {
     auto& shard = shards_[i];
-    uint64_t keep;
+    uint64_t keep, left;
     {
       std::lock_guard lock(shard.mutex);
       shard.spare[now] = std::exchange(shard.kept.least, shard.kept.total);
       const auto spare = *std::ranges::min_element(shard.spare);
       if (!spare) continue;
       for (auto& before : shard.spare) before -= spare;
-      keep = shard.kept.total - spare;  // What was left over all the time is still there.
+      keep = shard.kept.total - spare, left = spare;  // What was left over all the time is still there.
     }
-    // Ends early if somebody takes the memory now.
-    while (ShrinkPart(shard, keep, kPiece)) {}
+    // Ends early if somebody takes the memory now. What others free meanwhile stays.
+    while (left)
+      if (const auto gone = ShrinkPart(shard, keep, left)) left -= gone;
+      else break;
   }
   return !kept();
 }
