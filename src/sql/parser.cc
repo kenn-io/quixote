@@ -209,7 +209,7 @@ std::vector<Token> Tokenize(const SqlText& text, size_t begin = 0, size_t end = 
     }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" || two == "=>" ||
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "&&" || two == "@>" || two == "<@" || two == "**" || two == ":=" || two == "=>" ||
           two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
@@ -1977,9 +1977,18 @@ class Parser {
 
   ExprAst ParseConcat() {
     auto left = ParseBits();
-    for (size_t links = 0; AtSym("||");) {
+    for (size_t links = 0; AtSym("||") || AtSym("&&") || AtSym("@>") || AtSym("<@");) {
       CountChain(links, Peek().pos);
-      ParseOperation(left, &Parser::ParseBits);
+      if (AtSym("||")) {
+        ParseOperation(left, &Parser::ParseBits);
+        continue;
+      }
+      const auto& token = Advance();
+      auto call = Node(ExprKind::Call, token.pos, token.text == "&&" ? "list_has_any" : "list_has_all");
+      auto right = ParseBits();
+      if (token.text == "<@") std::swap(left, right);
+      Finish(call, std::move(left), std::move(right));
+      left = std::move(call);
     }
     return left;
   }

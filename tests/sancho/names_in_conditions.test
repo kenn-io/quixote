@@ -1007,3 +1007,40 @@ table result: each row of trades
 sym utf8  ts timestamp(ns, UTC)   either int64  known int64  large int64  past int64  middle float64?
 A         2026-01-05 14:30:02+00  2             2            0            0           150.0
 A         2026-01-05 14:30:04+00  2             2            3            700         200.0
+
+# The first `otherwise` is of use only for the second table that is made. For the first one it says as much about the names behind it.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool?
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2
+
+table seldom: each row of trades
+  keep open
+  size = size if size > 100 else missing
+
+table made(T): each row of T
+  let near = marked of sym through ts
+  n = first((near.size > T.size) otherwise (open otherwise near.size > 300))
+
+table one = made(trades)
+table two = made(seldom)
+
+table result: each row of one
+  keep n
+  m = last(two of sym at ts).n
+----
+sym utf8  ts timestamp(ns, UTC)   n boolean?  m boolean?
+A         2026-01-05 14:30:02+00  true        true
+A         2026-01-05 14:30:04+00  false       false

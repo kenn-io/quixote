@@ -101,8 +101,8 @@ void RestoredOrder::Keep(const Batch& batch, uint64_t number) {
   if (!on_disk_) {
     held_ += Bytes(batch);
     // The step before needs its memory for the next partitions.
-    const auto& state = *budget_->state();
-    on_disk_ = held_ > state.limit / 8 || budget_->state()->Available() < state.limit / 4;
+    auto& state = *budget_->state();
+    on_disk_ = state.StaysShort([&] { return held_ > state.limit / 8 || state.Available() < state.limit / 4; });
     if (!on_disk_) run.batches.push_back(MakeSinkBatch(budget_, numbered_, rows, Columns(batch)));
     else for (auto& kept : runs_) {
       for (const auto& one : kept.batches) Write(kept, one, one.num_rows());

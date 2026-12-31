@@ -72,6 +72,22 @@ id int32  after boolean  any boolean
 2         true           false
 3         NULL           NULL
 
+# Nanoseconds end in the year 2262, and every one is before a later date. DuckDB cannot convert that date to them.
+skipif duckdb
+query
+SELECT id, us::TIMESTAMP_NS < '9999-12-31' AS before, us::TIMESTAMP_NS BETWEEN '0001-01-01' AND '2024-01-01 00:00:01.000000001' AS between, us::TIMESTAMP_NS NOT IN ('9999-12-31', '2024-01-01 00:00:01') AS other FROM t ORDER BY id
+----
+id int32  before boolean  between boolean  other boolean
+1         true            true             false
+2         true            false            true
+3         NULL            NULL             NULL
+
+# A result keeps the digits of the column, and so it has nanoseconds and no place for that date.
+statement error Invalid
+SELECT coalesce(us::TIMESTAMP_NS, '9999-12-31') FROM t
+----
+timestamp is out of range for timestamp(ns): 9999-12-31
+
 # A comparison of date_trunc() becomes a range of the column. The range has all digits as well.
 query
 SELECT id, date_trunc('second', s) BETWEEN '2024-01-01 00:00:01.5' AND '2024-01-01 00:00:02.5' AS between, date_trunc('second', s) <= '2024-01-01 00:00:01.5' AS until, date_trunc('second', s) IN ('2024-01-01 00:00:01.5', '2024-01-01 00:00:01') AS any FROM t ORDER BY id

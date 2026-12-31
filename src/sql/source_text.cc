@@ -124,6 +124,8 @@ detail::Place PlaceOf(Position pos) {
   return {pos.text, pos.offset};
 }
 
+bool SqlText::Describes(std::string_view message) const { return message.starts_with("SQL error at line "); }
+
 bool NamesPlace(const EngineError& error) { return std::string_view(error.what()).starts_with("SQL error at line "); }
 
 std::string AddToMessage(std::string error, const std::string& more) {

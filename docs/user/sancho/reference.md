@@ -59,7 +59,7 @@ is rounded or converted from text.
 | `date` | DATE | `date32` |
 | `date in "America/New_York"` | DATE. These are days of that place. | `date32` |
 | `time_of_day` | TIME | `time64[ns]` |
-| `duration` | none: declare the number, and write `size * 1 s` | none in the final result (allowed in `let` and intermediate tables; divide by a unit, as in `gap / 1 s`, for the final output) |
+| `duration` | INTERVAL, which is `duration` in Arrow, of any unit. For a number write `size * 1 s`. | `duration[ns]` |
 
 - **A BIGINT is an `int`,** and no `float`, because not every one has the same value there.
   Beside a `float` it can be used as it is, as in `price * size`.
@@ -282,7 +282,7 @@ the current row. The same holds for an argument by itself, as in `arg_max(q.bid,
 Two patterns over another table scan many rows per row in this release:
 
 - **A lookup condition without `==`** (`orders as o where o.amount > amount`) compares every row with every row of the other table. On two large tables, keep SQL or join on an equality key.
-- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds.
+- **An aggregate over a time range that also reads the current row inside** (`sum(near.price - price)` or `count(near where near.price > price)`) scans the whole series for each row. With 20,000 rows in one series that takes seconds, whereas a [range join in SQL](../sql.md#joins-and-common-table-expressions) takes milliseconds. Aggregates that read only the other table—including `arg_max(near.price, near.size)`, `median(near.price)`, and `corr(near.price, near.size)`—take milliseconds, also between two different moments, as in `trades of sym from opened through closed`.
 
 <a id="look-along-the-rows"></a>
 ## Windows and rolling rows

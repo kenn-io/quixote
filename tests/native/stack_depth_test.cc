@@ -126,6 +126,10 @@ const std::vector<Form>& FailingForms() {
       {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
       {"cast of a text", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "CAST('x' AS BIGINT)" + Repeat(")", n) + " FROM t"; }, 0},
+      // Each level looks whether the error names its place.
+      {"type of an operand", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "sqrt(DATE '2024-01-01')" + Repeat(")", n) + " FROM t"; }, 0},
+      {"type of the first term", [](size_t n) { return "SELECT max(sqrt(DATE '2024-01-01')" + Repeat(" + 1", n) + ") FROM t"; }, 0},
+      {"type of an operand of an aggregate", [](size_t n) { return "SELECT max(" + Repeat("-(", n) + "sqrt(DATE '2024-01-01')" + Repeat(")", n) + ") FROM t"; }, 0},
   };
   return forms;
 }

@@ -168,6 +168,12 @@ TimeUnit UnitOfText(std::string_view text, const Type& type, Position pos) {
   return unit;
 }
 
+bool OnlyMicrosReach(std::string_view text, Position pos, bool apply_offset) {
+  const auto parts = ParseIsoTimestampParts(text, pos);
+  const auto nanos = (__int128{parts.seconds} + (apply_offset ? 0 : parts.offset_seconds)) * 1'000'000'000 + parts.nanos;
+  return parts.nanos % 1000 == 0 && (nanos < INT64_MIN || nanos > INT64_MAX);
+}
+
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos) {
   while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);

@@ -37,6 +37,13 @@ Expr ListPack(std::vector<Expr> values) {
   for (auto& value : values) detail::ExprAccess::AddField(node, {}, std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr detail::ExprAccess::ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest) {
+  ExprNode node{Op::ListZip};
+  node.value = to_shortest;
+  node.fields.reserve(lists.size());
+  for (auto& [name, list] : lists) AddField(node, std::move(name), std::move(list));
+  return Make(std::move(node));
+}
 Expr detail::ExprAccess::Series(Expr start, Expr stop, Expr step, int64_t months, bool with_stop) {
   return Make({.op = Op::Series, .value = with_stop, .left = start.node_, .right = stop.node_, .otherwise = step.node_, .length = months});
 }
@@ -853,6 +860,17 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
 
 bool CanOverflow(const BoundExpr& e);
 
+// For two values that no operator `op` takes, or no comparison.
+[[noreturn]] void ThrowOperands(Op op, const Type& a, const Type& b) {
+  const bool turned = op == Op::Add || op == Op::Subtract;
+  const char* verb = "compared with";
+  if (op == Op::Add) verb = "added to";
+  if (op == Op::Subtract) verb = "subtracted from";
+  if (op == Op::Multiply) verb = "multiplied by";
+  if (op == Op::Divide || op == Op::IntDivide || op == Op::Modulo) verb = "divided by";
+  throw EngineError(ErrorCode::Type, "a value of type " + (turned ? b : a).ToString() + " cannot be " + verb + " one of type " + (turned ? a : b).ToString());
+}
+
 // The calculations with lengths of time, and with the points in time around them. Each is one with the numbers of ticks.
 class TimeArithmetic {
  public:
@@ -901,9 +919,7 @@ class TimeArithmetic {
       real.field.name = std::move(name);
       return real;
     }
-    constexpr auto verb = [](Op o) { return o == Op::Add ? "added to" : o == Op::Subtract ? "subtracted from" : o == Op::Multiply ? "multiplied by" : "divided by"; };
-    const bool turned = op == Op::Add || op == Op::Subtract;
-    throw EngineError(ErrorCode::Type, "a value of type " + (turned ? b : a).ToString() + " cannot be " + verb(op) + " one of type " + (turned ? a : b).ToString());
+    ThrowOperands(op, a, b);
   }
 
   static Binding Negated(const ExprNode& node, const Binding& length) {
@@ -1046,26 +1062,33 @@ Type ConditionalType(Binding& yes, Binding& no) {
   Promote(yes, no);
   auto a = yes.field.type, b = no.field.type;
   auto type = a;
+  const auto refused = [&] { return EngineError(ErrorCode::Type, "a condition cannot choose between a value of type " + a.ToString() + " and one of type " + b.ToString()); };
   if (a.is_nested()) return NestedCommonType(a,b);
   if (a != b) {
-    auto decimal_type = [](const Binding& arm) {
+    auto decimal_type = [&](const Binding& arm) {
       if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
       if (arm.field.type.integer_bits() && arm.expr->op == Op::Literal)
         return ParseDecimal(DecimalString(LiteralNumber(*arm.expr), 0)).type;
-      throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+      throw refused();
     };
     if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
       auto x = decimal_type(yes), y = decimal_type(no);
       int scale = std::max(x.scale(), y.scale());
       int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
       type = Type::Decimal128(std::min(38, precision), scale);
-    } else throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+    } else throw refused();
   }
   return type;
 }
 
 }  // namespace
 
+Type MapEntriesType(const Type& map) {
+  std::vector<Field> fields{map.key_field(), map.item_field()};
+  fields[0].name = "key";
+  fields[1].name = "value";
+  return Type::List(Type::Struct(std::move(fields)));
+}
 Type AggregateType(Op op, const Type& value) {
   if (op == Op::Min || op == Op::Max || op == Op::AnyValue || IsBitwiseAggregate(op)) return value;
   if (value.is_duration() && (op == Op::Sum || op == Op::Avg)) return value;
@@ -1282,8 +1305,14 @@ bool SumAlwaysFits(const BoundExpr& e) {
   return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
 }
 
+Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract);
+
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract) {
+  return WithPlace(node.place, [&] { return BindNode(node, input, reduction, extract); });
+}
+
+Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, const BindReduction* extract) {
   CheckStack();
   ChargePlanWork();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
@@ -1464,6 +1493,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }();
+  if (node.op == Op::ListZip) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    std::vector<Field> fields;
+    for (const auto& [name, expr] : node.fields) {
+      auto list = Bind(*expr, input, false, extract);
+      if (!list.field.type.is_list()) throw EngineError(ErrorCode::Type, "list_zip requires lists");
+      fields.push_back({name, list.field.type.value_field().type, true, {}});
+      result->fields.push_back(std::move(list.expr));
+    }
+    result->value = node.value;
+    result->type = Type::List(Type::Struct(std::move(fields)));
+    return {result, {"list_zip", result->type, false}};
+  }();
   if (node.op == Op::ListPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     std::vector<Binding> values;
     values.reserve(node.fields.size());
@@ -1640,6 +1681,38 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::MapEntries) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    if (left.field.type.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map_entries requires a map");
+    result->left = left.expr;
+    result->nullable = left.field.nullable;
+    result->type = MapEntriesType(left.field.type);
+    return {result, {"map_entries(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::ListOrder || node.op == Op::ListFlatten || node.op == Op::ListMeet) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto& type = left.field.type;
+    if (!type.is_list()) throw EngineError(ErrorCode::Type, "list expression requires a list");
+    result->left = left.expr;
+    result->value = node.value;
+    result->nullable = left.field.nullable;
+    result->type = type;
+    std::string name = node.op == Op::ListOrder ? node.value & kListOnce ? "list_distinct" : node.value & kListReverses ? "list_reverse" : "list_sort"
+                       : node.op == Op::ListFlatten ? "flatten" : node.value == kFirstHasAny ? "list_has_any" : node.value == kFirstHasAll ? "list_has_all" : "list_intersect";
+    if (node.op == Op::ListFlatten) {
+      if (!type.value_field().type.is_list()) throw EngineError(ErrorCode::Type, "flatten requires a list of lists");
+      result->type = Type(type.value_field().type);
+    }
+    name += "(" + left.field.name;
+    if (node.op == Op::ListMeet) {
+      const auto right = Bind(*node.right, input, false, extract);
+      if (!right.field.type.is_list() || right.field.type.value_field().type != type.value_field().type)
+        throw EngineError(ErrorCode::Type, "two lists are compared only with elements of the same type");
+      result->right = right.expr;
+      result->nullable = result->nullable || right.field.nullable;
+      if (node.value != kListsShare) result->type = Type::Boolean;
+      name += ", " + right.field.name;
+    }
+    return {result, {name + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::ListReduce) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const auto op = static_cast<Op>(node.value);
     const char* const name = op == Op::Count ? "list_count" : op == Op::Sum ? "list_sum" : op == Op::Avg ? "list_avg" : op == Op::Min ? "list_min"
@@ -1732,7 +1805,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool same = left.field.type == low.field.type && left.field.type == high.field.type;
     if (!decimals && (!same || (!Numeric(left.field.type) && !left.field.type.has_byte_offsets() &&
         !left.field.type.is_date() && !left.field.type.has_unit() && left.field.type != Type::Boolean)))
-      throw EngineError(ErrorCode::Type, "between requires compatible comparable operand types");
+      ThrowOperands(node.op, left.field.type, (left.field.type != low.field.type ? low : high).field.type);
     result->left = left.expr;
     result->right = low.expr;
     result->otherwise = high.expr;
@@ -1761,7 +1834,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       const bool decimals = left.field.type.id() == TypeId::Decimal128 && item.field.type.id() == TypeId::Decimal128;
       bool ok = decimals || left.field.type == item.field.type;
       if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, item.field.type); ok = true; }
-      if (!ok) throw EngineError(ErrorCode::Type, "in expression operand types do not match");
+      if (!ok) ThrowOperands(node.op, left.field.type, item.field.type);
       result->fields.push_back(item.expr);
     }
     result->left = left.expr;
@@ -1801,7 +1874,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool ok = decimals || left.field.type == right.field.type;
     if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, right.field.type); ok = true; }
-    if (!ok) throw EngineError(ErrorCode::Type, "is_distinct_from operand types do not match");
+    if (!ok) ThrowOperands(node.op, left.field.type, right.field.type);
     result->left = left.expr;
     result->right = right.expr;
     result->value = node.value;
@@ -2413,7 +2486,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && !left.field.type.is_date() &&
          !left.field.type.has_unit() && left.field.type != Type::Boolean))) {
-      throw EngineError(ErrorCode::Type, "expression operand types do not match");
+      ThrowOperands(node.op, left.field.type, right.field.type);
     }
     result->left = left.expr;
     result->right = right.expr;

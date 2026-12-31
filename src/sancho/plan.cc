@@ -177,10 +177,12 @@ class Planner {
     Schema schema;
     for (std::size_t c = 0; c < names.size(); ++c) {
       const auto& type = table.columns[c].type;
-      const bool clock = type.kind == Kind::TimeOfDay;
-      const auto time = quixote::Type::Time(TimeUnit::Nano);
-      columns.push_back(clock ? Col(names[c]).Cast(quixote::Type::Timestamp(TimeUnit::Nano)).Cast(time) : Col(names[c]));
-      schema.fields.push_back({table.columns[c].name, clock ? time : TypeOf(type), type.optional, {}});
+      // Inside both are numbers of nanoseconds.
+      const bool clock = type.kind == Kind::TimeOfDay, length = type.kind == Kind::Duration;
+      const auto shown = clock ? quixote::Type::Time(TimeUnit::Nano) : length ? quixote::Type::Duration(TimeUnit::Nano) : TypeOf(type);
+      const auto value = clock ? Col(names[c]).Cast(quixote::Type::Timestamp(TimeUnit::Nano)) : Col(names[c]);
+      columns.push_back(clock || length ? value.Cast(shown) : value);
+      schema.fields.push_back({table.columns[c].name, shown, type.optional, {}});
     }
     return detail::QueryAccess::WithSchema(query.Select(std::move(columns)), std::move(schema));
   }
@@ -220,6 +222,8 @@ class Planner {
     if (column.type.kind == Kind::Date && type.id() == TypeId::Timestamp)
       return "write `" + column.name + " : instant`, and `date(" + column.name + ", \"America/New_York\")` for the day in some place";
     if (type.is_date()) return "write `" + column.name + " : date`";
+    if (type.is_duration()) return "write `" + column.name + " : duration`";
+    if (column.type.kind == Kind::Duration && type.integer_bits()) return "write `" + column.name + " : int`, and for example `" + column.name + " * 1 s` where the length is needed";
     if (column.type.kind == Kind::Decimal && type.integer_bits()) return "write `" + column.name + " : int`";
     if (column.type.kind == Kind::Decimal && type.is_floating()) return "not every float is a decimal: write `" + column.name + " : float`";
     return {};
@@ -247,7 +251,8 @@ class Planner {
       }
       case Kind::Date: return type.is_date();
       case Kind::TimeOfDay: return type.is_time();
-      case Kind::Duration: case Kind::Period: case Kind::Missing: break;
+      case Kind::Duration: return type.is_duration();
+      case Kind::Period: case Kind::Missing: break;
     }
     return false;
   }
@@ -299,6 +304,7 @@ class Planner {
                                                     Message(column.place, "a value of " + shown + " does not fit an int", "the largest one is 9223372036854775807")));
       const detail::PlaceScope here(PlaceOf(text_, column.place));
       if (column.type.kind == Kind::TimeOfDay) value = SinceMidnight(value, at->type);
+      else if (column.type.kind == Kind::Duration) value = value.Cast(quixote::Type::Duration(TimeUnit::Nano)).Cast(quixote::Type::Int64);
       else if (at->type != TypeOf(column.type)) value = value.Cast(TypeOf(column.type));
       out.names[c] = Fresh();
       columns.push_back(value.Alias(out.names[c]));
@@ -663,7 +669,7 @@ class Planner {
     switch (value.op) {
       case Op::Count: return of.Count();
       case Op::Sum: return of.Sum();
-      case Op::Mean: return of.Avg();
+      case Op::Mean: return (value.type.kind == Kind::Duration ? of.Cast(quixote::Type::Duration(TimeUnit::Nano)) : of).Avg();
       case Op::Min: return of.Min();
       case Op::Max: return of.Max();
       case Op::Quantile: return of.QuantileCont(NearestFloat(value.text));
@@ -770,6 +776,7 @@ class Planner {
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
     if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
+    if (value.op == Op::Mean && value.type.kind == Kind::Duration) return {};  // It is no number of nanoseconds yet.
     switch (value.op) {
       case Op::Source: return There(work, work.source, value.index);
       case Op::Key: return There(work, work.keys, value.index);
@@ -1032,6 +1039,26 @@ class Planner {
     return out;
   }
 
+  // The same for any other cut, whose moments are columns by now.
+  std::optional<TimeRange> Between(const Lookup& lookup, const Other& other) const {
+    // The row that is valid at a start is one that is known by then. So these cuts would need an end for each, and a third one until which the last row holds.
+    if (lookup.known && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::TimeMean; }))) return {};
+    TimeRange out;
+    if (lookup.lower) out.start = Col(other.lower), out.include_start = lookup.from, out.valid_at_start = lookup.valid;
+    if (lookup.valid_for) out.valid_for = {*lookup.valid_for, "nanosecond"};
+    if (lookup.upper) out.end = Col(other.upper), out.include_end = lookup.through;
+    if (lookup.known) {
+      const auto known = LatestKnown(core_[lookup.table], Col(other.known));
+      out.end = lookup.upper ? BothEnds(core_[lookup.table], Col(other.upper), lookup.through, known) : known, out.include_end = true;
+    }
+    return out;
+  }
+  // The last time that both ends of a cut let through. The moment before a time is the last one that is less. If one of them is missing, so are both.
+  static Expr BothEnds(const TableCore& table, const Expr& upper, bool through, const Expr& known) {
+    const auto last = through ? upper : table.columns[*table.time].type.kind == Kind::Date ? upper.DateAddDays(Lit(int64_t{-1})) : Earlier(upper, 1);
+    return IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last));
+  }
+
   // Adds the aggregates over rows of another table.
   void JoinOther(Work& work, std::size_t step, Other& other) {
     const auto& lookup = std::get<Lookup>(work.table.steps[step]);
@@ -1064,16 +1091,18 @@ class Planner {
     const bool cut = lookup.lower || lookup.upper || lookup.known;
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
     const auto around = cut && alone && !other.decimals ? AroundOne(work, lookup) : std::nullopt;
+    const auto between = cut && alone && !other.decimals && !around ? Between(lookup, other) : std::nullopt;
     const auto join = [&](const Query& with, const Names& left, const Names& right) {
       const auto out = work.query.Join(with, left, right, JoinType::Left);
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
     };
-    if (around) {
+    if (around || between) {
       // The engine keeps rows of one time as they come, which matters for the first and the last one. The columns of the join are the same in all.
       std::erase_if(order, [&](const SortKey& key) { return key.name == other.found[*table.time] || std::ranges::find(other.right, key.name) != other.right.end(); });
       if (!order.empty() && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; }))) rows = rows.Sort(order);
-      const auto moment = PlainThere(work, *around->moment);
-      work.query = detail::QueryAccess::WindowJoin(work.query, rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range, around->held_until);
+      const auto moment = around ? PlainThere(work, *around->moment) : "";
+      work.query = detail::QueryAccess::WindowJoin(work.query, rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true),
+                                                   around ? around->range : *between, around ? around->held_until : std::nullopt);
     } else if (!cut && alone) {
       if (other.left.empty()) {
         // One result for all rows.
@@ -1229,11 +1258,8 @@ class Planner {
         through = true;
         return column(known);
       }
-      // Both bounds in one. The moment before a time is the last one that is less. If a bound is missing, so are both.
-      const auto bound = Compile(work, *lookup.upper);
-      const auto last = lookup.through ? bound : days ? bound.DateAddDays(Lit(int64_t{-1})) : Earlier(bound, 1);
       through = true;
-      return column(IfElse(known.Less(last), known, IfElse(known.IsNull(), known, last)));
+      return column(BothEnds(other, Compile(work, *lookup.upper), lookup.through, known));
     }();
     Flush(work);
     detail::ChargePlanWork(4 * work.query.schema().fields.size());
@@ -1352,7 +1378,7 @@ class Planner {
       case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
-        if (OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) out = out.Cast(quixote::Type::Int64);
+        if ((OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) || (value.op == Op::Mean && value.type.kind == Kind::Duration)) out = out.Cast(quixote::Type::Int64);
         if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
         return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;
       }

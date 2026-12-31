@@ -20,6 +20,7 @@ class ProgramText final : public sql::SqlText {
  public:
   explicit ProgramText(std::string_view program) : SqlText(std::string(program)) {}
   std::string Describe(uint64_t at, const std::string& message) const override;
+  bool Describes(std::string_view message) const override { return message.starts_with("Sancho error at line "); }
   // A place as a number for Describe(). Finding its byte takes as long as the program, so only an error does that.
   static uint64_t Packed(Place place) {
     if (place.use && place.line < kSmall && place.column < kSmall && place.use < 4 * kSmall)

@@ -106,4 +106,4 @@ id int32  zoned duration(us)  kind utf8
 statement error Type
 SELECT d - t0 FROM t
 ----
-expression operand types do not match
+a value of type time64(us) cannot be subtracted from one of type date32

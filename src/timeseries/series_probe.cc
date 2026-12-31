@@ -39,8 +39,10 @@ bool SeriesProbe::ShortOfMemory() const {
   auto& state = *budget_->state();
   // The results take up to an eighth of the memory, see AsofJoin::Prepared. All contexts can be at work at once, and the steps
   // around this one need something too.
-  const auto eighth = state.limit / 8;
-  return spill_early_ || state.Available() < eighth + std::max(eighth, std::min<uint64_t>(eighth, 1 << 20) + locals_.size() * LocalBytes());
+  return spill_early_ || state.StaysShort([&] {
+    const auto eighth = state.limit / 8;
+    return state.Available() < eighth + std::max(eighth, std::min<uint64_t>(eighth, 1 << 20) + locals_.size() * LocalBytes());
+  });
 }
 
 template <class Work>
