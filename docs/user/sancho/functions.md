@@ -186,7 +186,7 @@ Returns the last present value of `x` by `time` (or table order if there is no t
 
 **2. Row lookup:** `last(T of k <cut>) -> row`
 
-Returns the last matching **row** of table `T` in series `k` within the time cut, or no row. Unlike the aggregate, it does **not** skip a row whose column is missing: if the last matching row has a missing `bid`, `last(quotes of sym through ts).bid` is `missing`, whereas `last((quotes of sym through ts).bid)` looks further back for the last present `bid`. Every column read from the row has `?`. See [The last row up to a time](reference.md#the-last-row-up-to-a-time).
+Returns the last matching **row** of table `T` in series `k` within the time cut, or no row. Unlike the aggregate, it does **not** skip a row whose column is missing: if the last matching row has a missing `bid`, `last(quotes of sym through ts).bid` is `missing`, whereas `last((quotes of sym through ts).bid)` looks further back for the last present `bid`. Every column read from the row has `?` until a condition has said that the row is there (`where q is present` removes `?`). See [The last row up to a time](reference.md#the-last-row-up-to-a-time).
 
 ```sancho
 --8<-- "examples/sancho/functions/last_lookup.sancho"
@@ -297,7 +297,7 @@ All functions below operate on values of one row. If any argument is `missing`, 
 --8<-- "examples/sancho/functions/abs_sign.txt"
 ```
 
-**In SQL:**
+**In SQL:** `sign(NaN)` is `1` in Sancho and `0` in SQL.
 
 ```sql
 --8<-- "examples/sancho/functions/abs_sign.sql"
@@ -309,7 +309,7 @@ All functions below operate on values of one row. If any argument is `missing`, 
 
 `floor(x : number) -> int`, `ceil(x : number) -> int`
 
-Rounds `x` down (`floor`) or up (`ceil`) to an `int`. Fails if the result does not fit in a 64-bit integer. For time buckets and calendar truncation (`date_trunc` / `time_bucket`), see [`floor` for times](#floor-time).
+Rounds `x` down (`floor`) or up (`ceil`) to an `int`. Fails if the result does not fit in a 64-bit integer or for `NaN`. For time buckets and calendar truncation (`date_trunc` / `time_bucket`), see [`floor` for times](#floor-time).
 
 ```sancho
 --8<-- "examples/sancho/functions/floor_ceil.sancho"
@@ -329,7 +329,7 @@ Rounds `x` down (`floor`) or up (`ceil`) to an `int`. Fails if the result does n
 
 `round(x : number) -> int`, `round(x : number, digits : int) -> same type`
 
-Rounds `x` to the nearest integer (1 argument) or to `digits` decimal places in the same type (2 arguments). Halves round away from zero: `round(2.5)` is `3` and `round(-2.5)` is `-3`.
+Rounds `x` to the nearest integer (1 argument; fails on overflow or `NaN`) or to `digits` decimal places in the same type (2 arguments). Halves round away from zero: `round(2.5)` is `3` and `round(-2.5)` is `-3`.
 
 - **Second argument:** `digits` is a non-negative whole number, the same for all rows. `round(x, 0)` keeps `float` or `decimal(p, s)` rather than returning `int`. For the nearest quarter, write `round(price * 4) / 4`.
 
@@ -457,7 +457,7 @@ All text functions work on values of one row, count Unicode characters from 1, a
 --8<-- "examples/sancho/functions/length_trim.txt"
 ```
 
-**In SQL:**
+**In SQL:** SQL `trim` removes only spaces; Sancho `trim` also removes tabs, line ends, and other Unicode whitespace.
 
 ```sql
 --8<-- "examples/sancho/functions/length_trim.sql"
@@ -501,7 +501,7 @@ Returns the first or last `n` characters of `x`. Characters beyond the ends are 
 --8<-- "examples/sancho/functions/left_right.txt"
 ```
 
-**In SQL:**
+**In SQL:** for negative `n`, Sancho returns `""` while SQL drops characters from the other end (`left('abc', -1)` is `'ab'` and `right('abc', -1)` is `'bc'`).
 
 ```sql
 --8<-- "examples/sancho/functions/left_right.sql"
@@ -521,7 +521,7 @@ Returns up to `count` characters of `x` starting at 1-based position `start`. Po
 --8<-- "examples/sancho/functions/substring.txt"
 ```
 
-**In SQL:**
+**In SQL:** for a negative start, Sancho clips from position `1` while SQL counts from the end (`substring("abc", -1, 3)` is `"a"`, SQL `substr('abc', -1, 3)` is `'c'`).
 
 ```sql
 --8<-- "examples/sancho/functions/substring.sql"
@@ -592,7 +592,7 @@ Tests whether `x` begins with, ends with, or contains `part`. `part` can be a li
 
 ## Times
 
-Every time zone argument is an IANA zone name written as a literal or `let` (such as `"America/New_York"`), covering the years 1970 to 2199. All functions below return `missing` if any argument is `missing`. See [Days and time zones](time.md#days-and-time-zones) for daylight-saving rules.
+Every time zone argument is an IANA zone name written as a literal or `let` (and not a `parameter`), such as `"America/New_York"`, covering the years 1970 to 2199. All functions below return `missing` if any argument is `missing`. See [Days and time zones](time.md#days-and-time-zones) for daylight-saving rules.
 
 <a id="floor-time"></a>
 ### `floor` for timestamps and dates
@@ -609,7 +609,7 @@ Every time zone argument is an IANA zone name written as a literal or `let` (suc
 --8<-- "examples/sancho/functions/floor_time.txt"
 ```
 
-**In SQL:**
+**In SQL:** `floor(ts, width)` and `time_bucket` agree only for widths that divide a day; for 7 minutes, `floor` counts from 1970 and `time_bucket` from another origin.
 
 ```sql
 --8<-- "examples/sancho/functions/floor_time.sql"
@@ -706,7 +706,7 @@ All conversion functions work on one row and return `missing` if their argument 
 --8<-- "examples/sancho/functions/numeric_casts.txt"
 ```
 
-**In SQL:**
+**In SQL:** `TRY_CAST` also accepts `' 42'`, `'+4'`, and `'1.6'` (giving `2`), whereas Sancho returns `missing` for all three; Sancho parses `"1_000"`, which `TRY_CAST` rejects.
 
 ```sql
 --8<-- "examples/sancho/functions/numeric_casts.sql"
@@ -726,7 +726,7 @@ Formats any value—`bool`, `int`, `decimal`, `float`, `instant`, `date`, `time_
 --8<-- "examples/sancho/functions/text_cast.txt"
 ```
 
-**In SQL:**
+**In SQL:** `strftime` with `%H:%M:%SZ` drops sub-second digits, whereas `text(ts)` keeps them.
 
 ```sql
 --8<-- "examples/sancho/functions/text_cast.sql"

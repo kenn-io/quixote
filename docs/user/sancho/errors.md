@@ -29,7 +29,7 @@ Call `session.check_sancho(program, params=None, tables=None)` in Python, or `se
 | `'x' is not known yet when its row is (at ts): …` | The column would use later data; the rest of the message says which. Add a cut such as `through ts` or `known by ts`, or mark the column with `hindsight` if intended. See [Time series and windows](time.md). |
 | `` `where` looks ahead `` | The row filter uses later data. Mark the whole table with `hindsight table`. |
 | `which rows are the first is settled only at the end of the data` | Write `first 10 rows for each ts`, or mark the table with `hindsight table`. |
-| `'result' has a time, but 'best' is complete only at the end of the data` | A table built on a hindsight or untimed table needs `hindsight table` too, or no time column. |
+| `'result' has a time, but 'best' is complete only at the end of the data` | A table made from one marked `hindsight table` needs the mark as well, unless it has no time. |
 | `'x' is known with its row and needs no `hindsight`` | Remove `hindsight`. |
 
 ## Missing values and conditions

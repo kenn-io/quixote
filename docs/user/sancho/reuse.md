@@ -46,7 +46,7 @@ To define a function, write `function name(a, b) = value` in the first column. A
 
 - **It works wherever its body would.** `vwap` above runs over rows of another table in `fills`, and over the rows of a group in `result`.
 - **A function takes at least one parameter.** For a value with no parameters, use `let`.
-- **The body names only its parameters,** whole-program values above it, and functions above it. A column or a table must be passed in from the call site, so `price` inside a body never picks up a table column by accident.
+- **The body names only its parameters,** whole-program values above it, and functions above it. A column must be passed in from the call site, and rows of a table under a name from `let`, so `price` inside a body never picks up a table column by accident.
 - **An argument is a value, or named rows.** With `function vwap(r) = sum(r.price * r.size) / sum(r.size)` and `let near = quotes of sym through ts`, write `vwap(near)`. Put a window in the body or around one argument: `vwap(last 20 rows of price, size)` is refused.
 - **A parameter can be a window size,** as in `function smooth(x, n) = mean(last n rows of x)`. Its argument must be the same for all rows.
 - **Types and look-ahead are checked at each call.** `function change(x) = x - prior(x)` works for both prices and times. A function that looks ahead needs `hindsight` in each table that calls it.

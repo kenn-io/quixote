@@ -204,7 +204,7 @@ A lookup never changes the number of rows. The other table is an input or a tabl
   | `at ts` | equal to `ts` |
   | `from a` / `after a` | lower bound, with (`from`) or without (`after`) `a` |
 - If several rows have the last time, the one that comes last in the data is taken.
-- **A column of the row** always has a type with `?`, because there may be no such row. Ask with `row is present`.
+- **A column of the row** has a type with `?` until a condition has said that the row is there (`where q is present` removes `?`).
 - **In a table of groups, a row from `let` belongs to the whole group.** With `let q = last(…)`, `sum(size) * q.bid` works and
   `sum(size * q.bid)` is refused. For a row of its own for each member, write the lookup inside:
   `sum(size * last(quotes of sym through ts).bid)`.
@@ -255,9 +255,9 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 
 | Place | Example | When it runs |
 | --- | --- | --- |
-| Table header | `each row of trades where size >= 100` | Filters source rows first, before groups, windows, or columns; in a group table, `where x is present` here lets `x` act as the table's `time`. |
+| Table header | `each row of trades where size >= 100` | Filters source rows first, before groups, windows, or columns. If the source has no time, `by time x where x is present` in the header lets `x` put the groups in order; in a line below, `where` comes too late for that. |
 | Table line | `where sym == "AAPL"` | Filters source rows before windows or aggregates; dropped rows compute nothing. In `each group of`, it chooses rows entering the groups and must stand above column lines. (Use `having` to filter finished rows.) |
-| Behind rows of another table | `quotes as q through ts where q.sym == sym and q.bid >= 180.25` | Filters the other table's rows *before* `last(...)`, `count(...)`, or an aggregate sees them. |
+| Behind rows of another table | `quotes as q through ts where q.sym == sym and q.bid >= 180.25` | Filters the other table's rows *before* `last((…).bid)`, `count(…)`, or another function sees them. A lookup of a single row, `last(…).bid`, takes no `where` yet. |
 | Inside a function | `mean(history of price where size >= 200)` | Filters only the rows entering that one aggregate, *after* the group, window, or lookup set is formed; the row itself stays. |
 
 ```sancho
