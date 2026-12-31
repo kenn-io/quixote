@@ -339,8 +339,7 @@ class OrderedBatches {
   std::size_t SlotAhead(std::size_t context) {
     if (const auto slot = ExtraSlot(context); slot != SIZE_MAX) return slot;
     const auto size = Size();
-    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges || size >= kMaxDepth * ahead_->contexts)
-      return SIZE_MAX;
+    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
     try {
       auto& order = ahead_->order;
       if (order.capacity() < size + ahead_->contexts)
@@ -362,10 +361,7 @@ class OrderedBatches {
   // The batch in this slot gets only the first `extent` rows. The others come in another one.
   void Shorten(std::size_t slot, uint64_t extent) { At(slot).extent = extent; }
   // There is no batch for this slot yet after all.
-  void Cancel(std::size_t slot) {
-    At(slot) = {};
-    --count_;
-  }
+  void Cancel(std::size_t slot) { Free(slot); }
   // Whether the batch in this slot is ready and cannot go out before the one with this ordinal.
   bool WaitsFor(std::size_t slot, uint64_t ordinal) const { return ordered_ && At(slot).ready && At(slot).ordinal > ordinal; }
   // `bytes` is what the batch takes, for waiting_bytes().
@@ -375,8 +371,7 @@ class OrderedBatches {
       const auto ordinal = target.ordinal;
       const auto extent = target.extent;
       if (ordinal == next_) {
-        target = {};
-        --count_;
+        Free(slot);
         next_ += extent;
         AdvanceSkipped();
         return;
@@ -384,8 +379,7 @@ class OrderedBatches {
       if (ahead_->empty_ranges.size() < ahead_->max_empty_ranges) {
         // An empty or skipped slice needs no batch buffer slot; record only its
         // ordinal range so the slot can be reused immediately for scanning ahead.
-        target = {};
-        --count_;
+        Free(slot);
         ahead_->empty_ranges.push_back({ordinal, extent});
         std::push_heap(ahead_->empty_ranges.begin(), ahead_->empty_ranges.end(), LaterRange);
         return;
@@ -433,18 +427,26 @@ class OrderedBatches {
       if (batch) ahead_->waiting_rows -= batch->num_rows();
     }
     next_ += slot.extent;
-    slot = {};
-    --count_;
+    Free(front);
     if (ahead_ && ordered_) AdvanceSkipped();
     return batch;
   }
  private:
-  static constexpr std::size_t kMaxEmptyRanges = 65536, kMaxDepth = 256;
+  static constexpr std::size_t kMaxEmptyRanges = 65536;
+  // A context that collects a large row group can have thousands of batches here. So the search begins where the last
+  // one ended, or at a slot before that which is free again.
   std::size_t ExtraSlot(std::size_t context) const {
     if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
-    for (auto slot = context + ahead_->contexts; slot < Size(); slot += ahead_->contexts)
-      if (!At(slot).reserved) return slot;
-    return SIZE_MAX;
+    auto& slot = ahead_->search[context];
+    while (slot < Size() && At(slot).reserved) slot += ahead_->contexts;
+    return slot < Size() ? slot : SIZE_MAX;
+  }
+  void Free(std::size_t slot) {
+    At(slot) = {};
+    --count_;
+    if (!ahead_ || slot < ahead_->contexts) return;
+    auto& search = ahead_->search[slot % ahead_->contexts];
+    search = std::min(search, slot);
   }
   struct Slot {
     std::optional<Batch> batch;
@@ -467,8 +469,10 @@ class OrderedBatches {
   // What a buffer with more than one slot per context keeps besides its slots.
   struct Ahead {
     Ahead(std::size_t contexts, std::size_t slots, std::size_t max_empty, std::pmr::memory_resource* resource)
-        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty), more(resource) {
+        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty), more(resource),
+          search(contexts, resource) {
       order.reserve(slots);
+      for (std::size_t i = 0; i < contexts; ++i) search[i] = i + contexts;
     }
     std::pmr::vector<Entry> order;
     std::pmr::vector<EmptyRange> empty_ranges;
@@ -476,6 +480,7 @@ class OrderedBatches {
     std::size_t contexts;
     std::size_t max_empty_ranges;
     std::pmr::vector<std::pmr::vector<Slot>> more;  // One slot for each context, as often as SlotAhead needs.
+    std::pmr::vector<std::size_t> search;  // For each context: all its slots before this one are reserved, but for the first.
   };
   std::size_t Size() const { return slots_.size() + (ahead_ ? ahead_->more.size() * ahead_->contexts : 0); }
   const Slot& At(std::size_t slot) const {
