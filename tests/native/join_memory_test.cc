@@ -159,8 +159,10 @@ void DecidesByWhatIsFree(const std::filesystem::path& disk) {
   // It says what the index will take until that is there, and not after that.
   CHECK(fits.claimed > 28'000 * 20 && !fits.claimed_after && !large.claimed_after);
   // It is clear long before the last row that these do not fit. So the join does not wait for that to begin to write.
-  Driver early{.disk = disk, .limit = 16 << 20, .rows = 200'000, .keys = Keys::SomeMissing};
-  CHECK(early.Run() && early.given_then < early.batches() * 2 / 3);
+  for (const auto keys : {Keys::SomeMissing, Keys::Far, Keys::FarTwice}) {
+    Driver early{.disk = disk, .limit = 16 << 20, .rows = 200'000, .keys = keys};
+    CHECK(early.Run() && early.given_then < early.batches() * 4 / 5);
+  }
   // As many keys that lie close together need far less.
   for (const auto keys : {Keys::Close, Keys::CloseTwice}) {
     Driver close{.disk = disk, .rows = 60'000, .keys = keys};

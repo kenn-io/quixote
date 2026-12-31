@@ -1721,15 +1721,22 @@ class BuildStore {
   // What the index of so many rows takes, with its largest arrays beside the ones before. Most keys take about kIndexRow bytes
   // for a row. Single integers without a null are known better, above all if they lie so close together in `range` that each
   // value has a slot.
-  static constexpr uint64_t kIndexRow = 56, kClosestRow = 12;
+  static constexpr uint64_t kIndexRow = 56;
   uint64_t IndexBytes(uint64_t rows, size_t contexts, bool nulls, const KeyRange* range) const {
     if (!SingleInteger() || nulls || !rows) return rows * kIndexRow;
-    const uint64_t keys = rows * (integer_.membership() ? sizeof(int64_t) : sizeof(int64_t) + sizeof(uint32_t));
-    if (range && Int128(range->high) - range->low < Int128(rows) * 2)
-      return keys + (uint64_t(range->high) - uint64_t(range->low) + 1) * sizeof(uint32_t);
+    if (range && Int128(range->high) - range->low < Int128(rows) * 2) return SlotBytes(rows, *range);
     // A table for each part, and beside it a list of the keys that doubles.
     const uint64_t parts = std::min<uint64_t>({contexts, 8, (rows + 32767) / 32768}), each = (rows + parts - 1) / parts;
-    return std::min(rows * kIndexRow, keys + parts * (index_.GrowthBytes(each) + std::bit_ceil(each) / 2 * 3 * sizeof(Chain)));
+    return std::min(rows * kIndexRow, KeyBytes(rows) + parts * (index_.GrowthBytes(each) + std::bit_ceil(each) / 2 * 3 * sizeof(Chain)));
+  }
+
+  // The same with a slot for each value from the first to the last one. More rows can only make that larger.
+  uint64_t SlotBytes(uint64_t rows, const KeyRange& range) const {
+    const auto slots = std::min<Int128>(Int128(range.high) - range.low + 1, Int128(1) << 60);
+    return KeyBytes(rows) + static_cast<uint64_t>(slots) * sizeof(uint32_t);
+  }
+  uint64_t KeyBytes(uint64_t rows) const {
+    return rows * (integer_.membership() ? sizeof(int64_t) : sizeof(int64_t) + sizeof(uint32_t));
   }
 
   bool CanDeferIntegerKeys() const { return integer_.enabled && !integer_.membership(); }
@@ -2947,9 +2954,16 @@ class GraceJoin {
   // While rows come in, they can go to disk at any time. So wait unless Fits() will say no in any case: the sooner the join
   // begins to write, the less it waits for that. The stages below hold much of their memory until their last row is out, such
   // as a sort, and the index comes only after that.
-  bool MayFit(const BuildStore& store, const OutputState& right) const {
-    const auto least = build_rows_ * (store.SingleInteger() && !null_keys_ ? BuildStore::kClosestRow : BuildStore::kIndexRow);
-    return least + key_bytes_ + probe_bytes_ < FreeForIndex(right.Held()) / 2;
+  bool MayFit(const BuildStore& store, const OutputState& right) {
+    const auto room = FreeForIndex(right.Held()) / 2;
+    const auto fits = [&](uint64_t index) { return index + key_bytes_ + probe_bytes_ < room; };
+    if (fits(store.IndexBytes(build_rows_, all_contexts_, null_keys_, nullptr))) return true;
+    if (!store.SingleInteger() || null_keys_) return false;
+    // With more rows it can still turn out that the keys lie close together. Often the first batch shows that they do not.
+    for (;; LookAtKeys(store)) {
+      if (keys_ && !fits(store.SlotBytes(build_rows_, range_))) return false;
+      if (ranged_ == staged_.size()) return true;
+    }
   }
 
   // With all rows, whether to keep them and make the index. That is for good: once the probe has begun, nothing of it can go to
