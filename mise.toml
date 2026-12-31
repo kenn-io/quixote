@@ -44,7 +44,7 @@ windows-arm64 = { asset_pattern = "*-aarch64-pc-windows-msvc.tar.xz" }
 
 # mise needs Go to install kennlint, and does not find it in the tools of a task.
 [tools.go]
-version = "latest"
+version = "1.27.5"
 
 [tasks.check-frontmatter]
 description = "Check the frontmatter of changed Markdown; takes a base commit"

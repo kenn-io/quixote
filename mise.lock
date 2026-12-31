@@ -177,7 +177,7 @@ url_api = "https://api.github.com/repos/uxlfoundation/oneTBB/releases/assets/475
 [[tools.go]]
 version = "1.27.5"
 backend = "core:go"
-specifiers = ["latest"]
+specifiers = ["1.27.5"]
 
 [tools.go."platforms.linux-arm64"]
 checksum = "sha256:6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
