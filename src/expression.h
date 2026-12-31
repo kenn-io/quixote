@@ -29,7 +29,7 @@ enum class Op {
   IntDivide,
   Negate,
   Cast,
-  CastPart,
+  CastPart,  // a part of the nested value in a cast, or an element of the list in a ListApply. Both are computed for all of them at once
   Avg,
   Min,
   Max,
@@ -197,6 +197,7 @@ enum class Op {
   Split,
   Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
+  ListApply,   // a new list with a value for each element, or for some of them, see ExprAccess::ListApply
   MapPack,  // of a list of keys and a list of values
   StructField,
   ListLength,
@@ -412,6 +413,11 @@ struct ExprAccess {
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
+  // `value` for each element of the list for which `condition` is true, if there is one. In both, Element(id) stands for the
+  // element and ElementPlace(id) for its place, from 1. The id tells it apart from those of a ListApply around this one.
+  static Expr ListApply(Expr list, int64_t id, Expr value, std::optional<Expr> condition = {});
+  static Expr Element(int64_t id) { return Make({Op::CastPart, {}, 2 * id}); }
+  static Expr ElementPlace(int64_t id) { return Make({Op::CastPart, {}, 2 * id + 1}); }
   // A map of the keys in one list and the values in the other. It is NULL if a list is. A key that is NULL or there twice
   // fails, as do lists of different lengths.
   static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
@@ -497,7 +503,9 @@ struct BoundExpr {
   std::vector<TreePtr<const BoundExpr>> fields;
   // A cast to a nested type: how to convert the elements of a list, the keys and values
   // of a map, or what goes into each field of a struct. These read a part of the value
-  // (CastPart) and no column, so they are not among the fields.
+  // (CastPart) and no column, so they are not among the fields. For ListApply these are the condition, if there is
+  // one, and the value. They read the element, its place, and the `fields`, which are computed once for each row.
+  // `length` says whether they read the place.
   std::vector<TreePtr<const BoundExpr>> part_casts;
   // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
   bool exact_sum = false;

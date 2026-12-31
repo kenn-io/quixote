@@ -740,7 +740,7 @@ has the same name, so that you can tell how old the match is.
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
   A `timedelta` is a whole number of microseconds. For times in nanoseconds a pair such as
-  `(500, "nanosecond")` goes further.
+  `(500, "nanosecond")` goes further, and so does a `Timedelta` of pandas.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,

@@ -223,10 +223,14 @@ constexpr const char* kInterval = "an interval is a (count, unit) pair such as (
 std::optional<std::pair<int64_t, std::string>> Interval(nb::handle value) {
   if (PyTuple_Check(value.ptr()) && nb::len(value) == 2)
     return std::pair{As<int64_t>(value[0], kInterval), As<std::string>(value[1], kInterval)};
-  const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
-  if (!nb::isinstance(value, timedelta)) return {};
-  // Python's division of two timedeltas is exact.
-  return std::pair{nb::cast<int64_t>(value.attr("__floordiv__")(timedelta(0, 0, 1))), std::string("microsecond")};
+  if (!nb::isinstance(value, nb::module_::import_("datetime").attr("timedelta"))) return {};
+  const auto part = [&](const char* name) { return nb::cast<int64_t>(value.attr(name)); };
+  const auto micros = (static_cast<__int128>(part("days")) * 86400 + part("seconds")) * 1000000 + part("microseconds");
+  const auto nanos = nb::cast<int64_t>(nb::getattr(value, "nanoseconds", nb::int_(0)));  // A Timedelta of pandas has them, too.
+  const auto count = nanos ? micros * 1000 + nanos : micros;
+  if (count < INT64_MIN || count > INT64_MAX)
+    throw EngineError(ErrorCode::Invalid, nanos ? "a timedelta with nanoseconds is longer than 292 years" : "a timedelta is longer than 292,000 years");
+  return std::pair{static_cast<int64_t>(count), std::string(nanos ? "nanosecond" : "microsecond")};
 }
 FrameBound FrameEdge(nb::handle offset) {
   if (offset.is_none()) return {};
@@ -1123,6 +1127,10 @@ void Bind(nb::module_& module) {
     .def("time_bucket", [](const Expr& e, nb::handle width) {
       auto interval = Interval(width);
       if (!interval) throw nb::type_error("the width of a time bucket must be a timedelta or a (count, unit) pair");
+      if (interval->second == "nanosecond") {
+        if (interval->first % 1000) throw nb::value_error("the width of a time bucket must be whole microseconds");
+        interval = {interval->first / 1000, "microsecond"};
+      }
       return e.TimeBucket(interval->first, std::move(interval->second));
     }, "width"_a, "The start of the bucket that a date or timestamp lies in. width is a timedelta or a pair such as (3, 'month').")
     .def("day_of_week", &Expr::DayOfWeek)
