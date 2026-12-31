@@ -196,6 +196,7 @@ Int128 KeyValue(const Type& type, const Column& col, uint32_t row) {
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: return Read<int64_t>(col, row);
     case TypeId::Decimal128:
       if (col.value_width == 4) return Read<int32_t>(col, row);

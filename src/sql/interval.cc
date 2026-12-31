@@ -16,6 +16,7 @@ namespace {
 using Int128 = __int128;
 constexpr int64_t kSecond = 1'000'000;
 constexpr int64_t kDay = 86'400 * kSecond;
+constexpr int64_t kNanos = 1000;  // in a microsecond
 
 // A unit is a number of months, of days or of microseconds.
 enum class Field : uint8_t { Months, Days, Micros };
@@ -49,117 +50,16 @@ const Unit* FindUnit(std::string_view name) {
 
 class Reader {
  public:
-  Reader(std::string_view text, Position pos) : text_(text), pos_(pos) {}
+  // `parts` says how many parts of a microsecond are counted.
+  Reader(std::string_view text, Position pos, int64_t parts = 1) : parts_(parts), text_(text), pos_(pos) { Read(); }
 
-  std::vector<ExprAst> Read() {
-    std::string_view rest = text_;
-    // Drop trailing spaces once. Scanning them from the end on every element
-    // (to recognise a trailing "ago") made a long literal take time quadratic
-    // in its length.
-    rest = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1);
-    bool any = false, time_of_day = false;
-    for (SkipSpace(rest); !rest.empty(); SkipSpace(rest)) {
-      // A trailing "ago" negates the whole interval; it is the entire remainder.
-      if (any && rest.size() == 3 &&
-          std::ranges::equal(rest, std::string_view("ago"), [](char a, char b) { return (a | 0x20) == (b | 0x20); })) {
-        for (auto& value : fields_) value = -value;
-        break;
-      }
-      if (time_of_day) Invalid();
-      const bool negative = rest.front() == '-';
-      if (negative) rest.remove_prefix(1);
-      const Int128 sign = negative ? -1 : 1;
-      const Int128 whole = Digits(rest);
-      if (!rest.empty() && rest.front() == ':') {
-        time_of_day = true;
-        Add(Field::Micros, sign * ClockTime(rest, whole));
-      } else {
-        Amount(rest, sign, whole, !any);
-      }
-      any = true;
-    }
-    if (!any) Invalid();
-    return Parts();
-  }
+  // The time is in those parts.
+  Int128 months() const { return fields_[0]; }
+  Int128 days() const { return fields_[1]; }
+  Int128 time() const { return fields_[2]; }
 
- private:
-  [[noreturn]] void Invalid() { Fail(pos_, "invalid INTERVAL '" + std::string(text_) + "'"); }
-
-  static void SkipSpace(std::string_view& rest) {
-    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
-  }
-  static bool AtDigit(std::string_view rest) { return !rest.empty() && rest.front() >= '0' && rest.front() <= '9'; }
-
-  Int128 Digits(std::string_view& rest) {
-    if (!AtDigit(rest)) Invalid();
-    Int128 value = 0;
-    for (; AtDigit(rest); rest.remove_prefix(1)) {
-      value = value * 10 + (rest.front() - '0');
-      if (value > INT64_MAX) Fail(pos_, "INTERVAL is out of range");
-    }
-    return value;
-  }
-
-  // The digits after a decimal point as microseconds of `size`, rounded to the nearest.
-  Int128 Fraction(std::string_view& rest, Int128 size) {
-    if (rest.empty() || rest.front() != '.') return 0;
-    rest.remove_prefix(1);
-    if (!AtDigit(rest)) Invalid();
-    Int128 numerator = 0, denominator = 1;
-    for (; AtDigit(rest); rest.remove_prefix(1)) {
-      if (denominator > INT64_MAX / 10) continue;  // below any microsecond
-      numerator = numerator * 10 + (rest.front() - '0');
-      denominator *= 10;
-    }
-    return (numerator * size + denominator / 2) / denominator;
-  }
-
-  // The rest of 02:03 or 02:03:04.5, after the hour.
-  Int128 ClockTime(std::string_view& rest, Int128 hour) {
-    Int128 parts[2] = {0, 0};
-    size_t count = 0;
-    for (; count < 2 && !rest.empty() && rest.front() == ':'; ++count) {
-      rest.remove_prefix(1);
-      parts[count] = Digits(rest);
-      if (parts[count] > 59) Invalid();
-    }
-    const Int128 fraction = count == 2 ? Fraction(rest, kSecond) : 0;  // 02:03.5 is not a time
-    return (hour * 3600 + parts[0] * 60 + parts[1]) * kSecond + fraction;
-  }
-
-  // A number and its unit. A number alone counts seconds.
-  void Amount(std::string_view& rest, Int128 sign, Int128 whole, bool first) {
-    std::string_view number_end = rest;
-    if (!rest.empty() && rest.front() == '.') {
-      rest.remove_prefix(1);
-      while (AtDigit(rest)) rest.remove_prefix(1);
-    }
-    const bool fractional = rest.size() != number_end.size();
-    SkipSpace(rest);
-    size_t length = 0;
-    while (length < rest.size() && std::isalpha(static_cast<unsigned char>(rest[length]))) ++length;
-    const std::string name = detail::FoldAscii(rest.substr(0, length));
-    rest.remove_prefix(length);
-    if (name.empty() && !(first && rest.empty())) Invalid();
-    const Unit* unit = FindUnit(name.empty() ? "second" : name);
-    if (!unit) Fail(pos_, "unknown unit '" + name + "' in INTERVAL '" + std::string(text_) + "'");
-    if (fractional && unit->field == Field::Months)
-      Fail(pos_, "INTERVAL does not support fractions of months, quarters or years", ErrorCode::NotImplemented);
-    Add(unit->field, sign * whole * unit->size);
-    if (!fractional) return;
-    const Int128 micros = Fraction(number_end, Int128(unit->size) * (unit->field == Field::Days ? kDay : 1));
-    if (unit->field == Field::Days) Add(Field::Days, sign * (micros / kDay));
-    Add(Field::Micros, sign * (unit->field == Field::Days ? micros % kDay : micros));
-  }
-
-  void Add(Field field, Int128 value) {
-    const auto at = static_cast<size_t>(field);
-    present_[at] = true;
-    fields_[at] += value;
-    if (fields_[at] > INT64_MAX || fields_[at] < -Int128(INT64_MAX)) Fail(pos_, "INTERVAL is out of range");
-  }
-
-  std::vector<ExprAst> Parts() {
+  // As Interval nodes to add in turn.
+  std::vector<ExprAst> Parts() const {
     std::vector<ExprAst> parts;
     auto part = [&](std::string unit, Int128 count) {
       ExprAst e;
@@ -181,6 +81,125 @@ class Reader {
     return parts;
   }
 
+ private:
+  void Read() {
+    std::string_view rest = text_;
+    // Drop trailing spaces once. Scanning them from the end on every element
+    // (to recognise a trailing "ago") made a long literal take time quadratic
+    // in its length.
+    rest = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1);
+    bool any = false, time_of_day = false;
+    for (SkipSpace(rest); !rest.empty(); SkipSpace(rest)) {
+      // A trailing "ago" negates the whole interval; it is the entire remainder.
+      if (any && rest.size() == 3 &&
+          std::ranges::equal(rest, std::string_view("ago"), [](char a, char b) { return (a | 0x20) == (b | 0x20); })) {
+        for (const auto field : {Field::Months, Field::Days, Field::Micros}) {
+          auto& value = fields_[static_cast<size_t>(field)];
+          value = -value;
+          Check(field);
+        }
+        break;
+      }
+      if (time_of_day) Invalid();
+      const bool negative = rest.front() == '-';
+      if (negative) rest.remove_prefix(1);
+      const Int128 sign = negative ? -1 : 1;
+      const Int128 whole = Digits(rest);
+      if (!rest.empty() && rest.front() == ':') {
+        time_of_day = true;
+        Add(Field::Micros, sign * ClockTime(rest, whole));
+      } else {
+        Amount(rest, sign, whole, !any);
+      }
+      any = true;
+    }
+    if (!any) Invalid();
+  }
+
+  [[noreturn]] void Invalid() { Fail(pos_, "invalid INTERVAL '" + std::string(text_) + "'"); }
+
+  static void SkipSpace(std::string_view& rest) {
+    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+  }
+  static bool AtDigit(std::string_view rest) { return !rest.empty() && rest.front() >= '0' && rest.front() <= '9'; }
+
+  Int128 Digits(std::string_view& rest) {
+    if (!AtDigit(rest)) Invalid();
+    Int128 value = 0;
+    for (; AtDigit(rest); rest.remove_prefix(1)) {
+      value = value * 10 + (rest.front() - '0');
+      if (value > -Int128{INT64_MIN}) Fail(pos_, "INTERVAL is out of range");  // One more than INT64_MAX is right behind a minus.
+    }
+    return value;
+  }
+
+  // The digits after a decimal point as parts of `size`, rounded to the nearest.
+  Int128 Fraction(std::string_view& rest, Int128 size) {
+    if (rest.empty() || rest.front() != '.') return 0;
+    rest.remove_prefix(1);
+    if (!AtDigit(rest)) Invalid();
+    Int128 numerator = 0, denominator = 1;
+    for (; AtDigit(rest); rest.remove_prefix(1)) {
+      if (denominator > INT64_MAX / 10) continue;  // below any part
+      numerator = numerator * 10 + (rest.front() - '0');
+      denominator *= 10;
+    }
+    return (numerator * size + denominator / 2) / denominator;
+  }
+
+  // The rest of 02:03 or 02:03:04.5, after the hour.
+  Int128 ClockTime(std::string_view& rest, Int128 hour) {
+    Int128 parts[2] = {0, 0};
+    size_t count = 0;
+    for (; count < 2 && !rest.empty() && rest.front() == ':'; ++count) {
+      rest.remove_prefix(1);
+      parts[count] = Digits(rest);
+      if (parts[count] > 59) Invalid();
+    }
+    const Int128 second = Int128{kSecond} * parts_, fraction = count == 2 ? Fraction(rest, second) : 0;  // 02:03.5 is not a time
+    return (hour * 3600 + parts[0] * 60 + parts[1]) * second + fraction;
+  }
+
+  // A number and its unit. A number alone counts seconds.
+  void Amount(std::string_view& rest, Int128 sign, Int128 whole, bool first) {
+    std::string_view number_end = rest;
+    if (!rest.empty() && rest.front() == '.') {
+      rest.remove_prefix(1);
+      while (AtDigit(rest)) rest.remove_prefix(1);
+    }
+    const bool fractional = rest.size() != number_end.size();
+    SkipSpace(rest);
+    size_t length = 0;
+    while (length < rest.size() && std::isalpha(static_cast<unsigned char>(rest[length]))) ++length;
+    const std::string name = detail::FoldAscii(rest.substr(0, length));
+    rest.remove_prefix(length);
+    if (name.empty() && !(first && rest.empty())) Invalid();
+    const Unit* unit = FindUnit(name.empty() ? "second" : name);
+    if (!unit) Fail(pos_, "unknown unit '" + name + "' in INTERVAL '" + std::string(text_) + "'");
+    if (fractional && unit->field == Field::Months)
+      Fail(pos_, "INTERVAL does not support fractions of months, quarters or years", ErrorCode::NotImplemented);
+    const Int128 day = Int128{kDay} * parts_;
+    Add(unit->field, sign * whole * unit->size * (unit->field == Field::Micros ? parts_ : 1));
+    if (!fractional) return;
+    const Int128 time = Fraction(number_end, unit->size * (unit->field == Field::Days ? day : parts_));
+    if (unit->field == Field::Days) Add(Field::Days, sign * (time / day));
+    Add(Field::Micros, sign * (unit->field == Field::Days ? time % day : time));
+  }
+
+  void Add(Field field, Int128 value) {
+    const auto at = static_cast<size_t>(field);
+    present_[at] = true;
+    fields_[at] += value;
+    Check(field);
+  }
+
+  void Check(Field field) const {
+    // A length in seconds can have more of the parts than 64 bits count.
+    const Int128 value = fields_[static_cast<size_t>(field)], unit = parts_ > 1 && field == Field::Micros ? kSecond * parts_ : 1;
+    if (value > INT64_MAX * unit || value < INT64_MIN * unit) Fail(pos_, "INTERVAL is out of range");
+  }
+
+  const int64_t parts_;
   std::string_view text_;
   Position pos_;
   Int128 fields_[3] = {0, 0, 0};
@@ -202,7 +221,7 @@ std::optional<std::string> TryNormalizeIntervalUnit(std::string_view raw) {
   return std::nullopt;
 }
 
-std::vector<ExprAst> ParseIntervalText(std::string_view text, Position pos) { return Reader(text, pos).Read(); }
+std::vector<ExprAst> ParseIntervalText(std::string_view text, Position pos) { return Reader(text, pos).Parts(); }
 
 bool IsInterval(const ExprAst& arg) {
   return arg.kind == ExprKind::Interval ||
@@ -236,6 +255,25 @@ IntervalValue ReadInterval(const ExprAst& ast, const std::string& what) {
     else value.micros += count * (*unit == "millisecond" ? 1000 : 1);
   }
   return value;
+}
+
+// The days of a length of time.
+static Int128 DaysOf(Int128 months, Int128 days, Position pos, bool compared) {
+  if (months && !compared)
+    Fail(pos, "an INTERVAL with months or years has no fixed length, so it can only be added to a DATE or TIMESTAMP, subtracted from one, or compared with another INTERVAL. Write a sum of two as one, as in INTERVAL '1 month 2 days'");
+  return months * 30 + days;
+}
+
+int64_t MicrosOfInterval(const ExprAst& ast, bool compared) {
+  const auto [months, days, micros] = ReadInterval(ast, "a length of time");
+  const auto total = DaysOf(months, days, ast.pos, compared) * kDay + micros;
+  if (total < INT64_MIN || total > INT64_MAX) Fail(ast.pos, "an INTERVAL is longer than 292,000 years");
+  return static_cast<int64_t>(total);
+}
+
+Int128 NanosOfText(std::string_view text, Position pos, bool compared) {
+  const Reader length(text, pos, kNanos);
+  return DaysOf(length.months(), length.days(), pos, compared) * kDay * kNanos + length.time();
 }
 
 }  // namespace quixote::sql

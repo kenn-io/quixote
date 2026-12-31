@@ -112,5 +112,7 @@ struct DecimalSum {
   bool Get(Type, Int128&) const noexcept;
   // The nearest DOUBLE to the average of `count` decimals with this sum.
   double Average(uint64_t count, int scale) const noexcept;
+  // The nearest integer to the average of `count` integers of 64 bits, and the even one of two that are as near.
+  int64_t WholeAverage(uint64_t count) const noexcept;
 };
 }  // namespace quixote::detail

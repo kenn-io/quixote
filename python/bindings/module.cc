@@ -149,6 +149,15 @@ Expr Literal(nb::handle input) {
                          nb::cast<int64_t>(input.attr("second"));
     return LitTicks(seconds * 1000000 + nb::cast<int64_t>(input.attr("microsecond")), Type::Time(TimeUnit::Micro));
   }
+  if (nb::isinstance(input, datetime.attr("timedelta"))) {
+    const auto part = [&](const char* name) { return nb::cast<int64_t>(input.attr(name)); };
+    const auto micros = (static_cast<__int128>(part("days")) * 86400 + part("seconds")) * 1000000 + part("microseconds");
+    const auto nanos = nb::cast<int64_t>(nb::getattr(input, "nanoseconds", nb::int_(0)));  // One of pandas has them, too.
+    const auto ticks = nanos ? micros * 1000 + nanos : micros;
+    if (ticks < INT64_MIN || ticks > INT64_MAX)
+      throw EngineError(ErrorCode::Invalid, nanos ? "a timedelta literal with nanoseconds is longer than 292 years" : "a timedelta literal is longer than 292,000 years");
+    return LitTicks(static_cast<int64_t>(ticks), Type::Duration(nanos ? TimeUnit::Nano : TimeUnit::Micro));
+  }
   if (nb::isinstance(input, date)) {
     // Python ordinals start at 0001-01-01; Date32 starts at 1970-01-01.
     const auto days = nb::cast<int64_t>(date.attr("toordinal")(input)) - 719163;
@@ -171,7 +180,7 @@ Expr Literal(nb::handle input) {
       throw EngineError(ErrorCode::Invalid, "decimal literal exceeds supported precision or scale");
     return LitDecimal(nb::cast<std::string>(decimal.attr("__format__")(input, "f")));
   }
-  throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime, time or Decimal");
+  throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime, time, timedelta or Decimal");
 }
 // A value that has to be of one type. Without this, nanobind raises a RuntimeError with the text "std::bad_cast".
 template <typename T>
