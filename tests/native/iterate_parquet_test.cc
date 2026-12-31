@@ -171,6 +171,31 @@ void TestGroupedFileIsKept(const Files& files, std::size_t workers) {
   CheckIdle(*runtime);
 }
 
+// Parts of the step that read the same WITH read its file once, and so does the query around the recursion. But rows of which it may
+// need only the first few come from a scan of their own, so that they do not wait for the last one.
+void TestAWithThatPartsOfTheStepRead(const Files& files, std::size_t workers) {
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const std::map<std::string, Query> tables{{"edges", ScanParquet(session, files.edges)}};
+  const std::string nodes = "f AS (SELECT a, max(b) AS b FROM edges GROUP BY a)", step = " JOIN f x ON x.a = n JOIN f y ON y.a = x.b WHERE d < 4)";
+  const auto walk = [&](const std::string& name, int64_t from) {
+    return ", " + name + "(n, d) AS (SELECT " + std::to_string(from) + "::BIGINT, 0 UNION SELECT y.b, d + 1 FROM " + name + step;
+  };
+  const auto scans = [&](const std::string& sql) {
+    const auto result = session.Sql("WITH RECURSIVE " + nodes + sql, tables).Collect({.profile = true});
+    CHECK(result.num_rows() > 0);
+    return std::ranges::count(result.profile()->operators, "ParquetScan", &OperatorProfile::name);
+  };
+  CHECK(scans(walk("r", 0) + " SELECT n FROM r") == 1);
+  CHECK(scans(walk("r", 0) + ", u(n, d) AS (SELECT 1::BIGINT, 0 UNION SELECT z.b, d + 1 FROM u" + step.substr(0, step.find(" WHERE")) +
+              " JOIN f z ON z.a = y.b WHERE d < 4) SELECT n FROM u") == 1);
+  CHECK(scans(walk("r", 0) + walk("u", 1) + " SELECT r.n FROM r JOIN u ON r.d = u.d") == 1);
+  CHECK(scans(walk("r", 0) + " SELECT n FROM r UNION ALL SELECT a FROM f") == 1);
+  CHECK(scans(walk("r", 0) + " SELECT count(*) FROM r JOIN f ON a = n") == 1);
+  CHECK(scans(walk("r", 0) + " SELECT a FROM f UNION ALL SELECT n FROM r LIMIT 3") == 3);
+  CheckIdle(*runtime);
+}
+
 // An empty seed gives nothing that would wake the other contexts, and the scan needs all of them to end.
 void TestKeptScanAfterAnEmptySeed(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
@@ -261,6 +286,7 @@ int main() {
       TestScanInEachRound(files, workers);
       TestRoundsSpill(files, workers);
       TestGroupedFileIsKept(files, workers);
+      TestAWithThatPartsOfTheStepRead(files, workers);
       TestKeptScanAfterAnEmptySeed(files, workers);
       TestKeptScanDuringAnotherScan(files, workers);
       TestKeptScanInPartOfAQuery(files, workers);

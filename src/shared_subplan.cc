@@ -452,13 +452,15 @@ class SharedPlanner {
   // then comes without sharing too. A total, which is one row, is shared if every reader is sure to read it, as in the
   // arms of a UNION ALL without a LIMIT. It comes only after all rows below it, so nobody waits longer for it. That is
   // not so simple for groups: there can be many to hold, and a reader with a filter on the keys may do without some
-  // that are large, or fail. `whole` is whether the caller takes all rows of the query.
+  // that are large, or fail. A recursion takes all rows of the parts of its step that it keeps, before a round goes on. So
+  // what they read is shared as in a join, unless another reader may stop early or gives its first rows sooner alone.
+  // `whole` is whether the caller takes all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
     Read(uses_.at(order_.back()), 0, whole ? Sure::Values : Sure::Nothing);
-    uses_.at(order_.back()).leaves_rows = !whole;
+    uses_.at(order_.back()).leaves_rows = uses_.at(order_.back()).early = !whole;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
@@ -467,7 +469,7 @@ class SharedPlanner {
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
+                        (node.read_whole || (use.needs_values && ((optional && !use.streams_to_union) || (use.kept && !use.early))) ||
                          (use.repeated >= kRepeated && use.sure == Sure::Values) ||
                          (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
@@ -495,6 +497,8 @@ class SharedPlanner {
         const bool may_not_run = (!use.share && use.may_not_run) || MayNotRun(node, place, !leaves_rows);
         upstream.may_not_run |= may_not_run;
         upstream.leaves_values |= !needs_values;
+        upstream.kept |= use.kept || (node.IsRecursion() && place > 0);
+        upstream.early |= stops || (!use.share && use.early && !ReadsAll(node, place));
         upstream.leaves_rows |= may_not_run || stops || (leaves_rows && !ReadsAll(node, place));
         ++place;
       });
@@ -589,6 +593,9 @@ class SharedPlanner {
     Sure sure = Sure::Nothing;
     // Whether some reader may not run, may leave rows, or may leave values.
     bool may_not_run = false, leaves_rows = false, leaves_values = false;
+    // Whether a part that a recursion keeps reads it, and whether some reader that runs may stop before the last row, or
+    // hand on its first rows before that.
+    bool kept = false, early = false;
     JoinChild result;
   };
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
