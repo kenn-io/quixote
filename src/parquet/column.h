@@ -69,8 +69,10 @@ class ColumnReader {
   struct ReadBuffers {
     MutableBuffer values, validity;
   };
+  // `definition` is the level at which a value is there: 0 without NULLs, 1 for a nullable column, and more for a field of a
+  // struct that can be NULL itself.
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
-      Type type, bool nullable, int64_t rows,
+      Type type, int16_t definition, int64_t rows,
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // For errors. The names must outlive the reader.
   void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
@@ -266,14 +268,14 @@ class ColumnReader {
   bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
-  RleDecoder definitions_, indices_;
+  DefinitionLevels definitions_;
+  RleDecoder indices_;
   DeltaDecoder delta_;
-  const uint8_t* legacy_levels_ = nullptr;
-  uint32_t legacy_offset_ = 0;
   const uint8_t* plain_ = nullptr;
   int32_t plain_bytes_ = 0, page_left_ = 0;
   int64_t rows_left_, prefix_ = 0;
   bool skipped_page_ = false;
+  int16_t definition_;
   bool nullable_, seen_data_ = false, seen_dictionary_ = false, late_dictionary_ = false, borrowed_ = false, delta_active_ = false;
 };
 }  // namespace quixote::detail::parquet_scan
