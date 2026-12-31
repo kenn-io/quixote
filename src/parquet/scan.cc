@@ -2293,7 +2293,7 @@ void State::StartRead(QueryState& query, std::size_t index) {
   auto& context = contexts_[index];
   context.reading = true;
   context.io_query = &query;
-  query.StartIO(index, [this, &context] {
+  query.StartIO(RunningContext(index), [this, &context] {
     if (context.io_query->IsTerminal()) return;
     context.OpenForRead();
     for (auto& column : context.columns) {
@@ -3722,7 +3722,7 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
 template <class Body>
 void State::StartStorageRead(QueryState& query, std::size_t index, Context& context, Body body) {
   if (!context.host) {
-    query.StartIO(index, std::move(body));
+    query.StartIO(RunningContext(index), std::move(body));
     return;
   }
   auto& reads = host_reads_[index];
