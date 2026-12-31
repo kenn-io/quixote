@@ -746,7 +746,10 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
 
 // A group in its table takes as much memory as about two queued rows. So queued rows
 // take less only while clearly more than half of them start a group.
-bool RadixGroupState::MostlyNew(size_t groups, size_t rows) { return groups >= rows / 3 * 2; }
+uint64_t RadixGroupState::BytesOfGroups(size_t p) const {
+  const auto& state = targets_[p].state;
+  return state ? state->FilledBytes() * (groups_stay_ ? 2 : 1) : 0;
+}
 
 // Groups the latest block of a partition whose rows wait. If its rows repeat groups, the
 // partition drains from now on. Else its input only comes in another order than that
@@ -755,10 +758,10 @@ void RadixGroupState::CheckPartition(size_t p, size_t queued) {
   auto& part = partitions_[p];
   if (part.draining.exchange(true, std::memory_order_acquire)) return;
   part.drains.store(true, std::memory_order_relaxed);
-  const size_t before = targets_[p].state ? targets_[p].state->size() : 0;
+  const uint64_t groups_before = BytesOfGroups(p), rows_before = part.grouped_bytes;
   // A pass takes whole blocks. Those of rows with text are small, and a context has joined the rows of each group in them.
   const size_t rows = DrainPartitionPass(p, layout_.text_offsets.empty() ? 1 : kFewestPassRows);
-  if (!rows || MostlyNew(targets_[p].state->size() - before, rows)) {
+  if (!rows || BytesOfGroups(p) - groups_before >= part.grouped_bytes - rows_before) {
     part.checked_rows.store(queued, std::memory_order_relaxed);
     part.drains.store(false, std::memory_order_relaxed);
   }
@@ -2186,12 +2189,13 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   }
   partials.clear();
   const bool sample = p == kSampledPartition && deferring_.load(std::memory_order_relaxed);
-  size_t sampled_bytes = 0;
+  const auto grouped_before = part.grouped_bytes;
   for (size_t i = 0; i < chunks.size(); ++i) {
     auto& ch = chunks[i];
     const auto room = MakeRoom(p, ch.count, ch.text.size());
     if (!room) return put_back(0, i);
-    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed), sampled_bytes += DataBytes(ch);
+    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed);
+    part.grouped_bytes += DataBytes(ch);
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;
     ch.queued_bytes = 0;
@@ -2209,7 +2213,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     }
   }
   chunks.clear();
-  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows, sampled_bytes);
+  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows, part.grouped_bytes - grouped_before);
   return rows;
 }
 
@@ -2228,18 +2232,15 @@ void RadixGroupState::SampleGroups(size_t rows, size_t bytes) {
 
 bool RadixGroupState::RowsTakeTooMuch(uint64_t rows_so_far) const {
   const auto& groups = *targets_[kSampledPartition].state;
-  const double rows = double(sampled_rows_), row_bytes = double(sampled_bytes_), group_bytes = double(groups.FilledBytes());
+  const double rows = double(sampled_rows_), row_bytes = double(sampled_bytes_), group_bytes = double(BytesOfGroups(kSampledPartition));
   if (row_bytes / rows * double(*expected_rows_) <= double(cheap_bytes_)) return false;
-  if (!groups_stay_) return group_bytes < row_bytes;
-  // A table takes up to twice as much as what is in it.
-  constexpr double kTable = 2;
-  if (group_bytes * kTable < row_bytes) return true;
+  if (group_bytes < row_bytes || !groups_stay_) return group_bytes < row_bytes;
   // Later rows start fewer groups than the first ones, so this looks ahead to the end of the input. The first eighth of it
   // shows too little for that.
   if (rows_so_far < *expected_rows_ / 8) return false;
   const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
   const double more_groups = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size()));
-  return group_bytes * more_groups * kTable < row_bytes * all;
+  return group_bytes * more_groups < row_bytes * all;
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.

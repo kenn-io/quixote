@@ -563,6 +563,7 @@ class RadixGroupState {
     bool direct_materialized = false;
     std::atomic<size_t> queued_rows{0};
     size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
+    uint64_t grouped_bytes = 0;  // DataBytes of the rows that are grouped. Only for the context that drains the partition.
     // The rows queued since the last pass over this partition began, without
     // those that were deferred. Guarded by mu.
     size_t arrived_rows = 0;
@@ -652,7 +653,9 @@ class RadixGroupState {
   // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
   size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
                   Selection, size_t rows);
-  static bool MostlyNew(size_t groups, size_t rows);
+  // What the groups of a partition take, to be compared with their rows. If all groups stay, this counts the room in their table
+  // too, which takes up to twice as much as what is in it.
+  uint64_t BytesOfGroups(size_t p) const;
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
   size_t QueueBlock(StagedChunk& block, size_t p);

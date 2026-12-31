@@ -15,6 +15,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <string>
 
 using namespace quixote;
@@ -133,6 +134,46 @@ void ManyGroupsShareALongText() {
   CHECK(Group([&](size_t) { return shared; }, 4 * kRows, 6 << 20, [](size_t row) { return int64_t(row); }).waiting < 0.1);
 }
 
+// The context that groups the sample has lost its processor, here because it may not group anything. Then the other partitions
+// look at their own rows, of which they group up to 4,096 for that. Each row starts a group. If all share one long text, the groups need far less memory than the rows, and
+// if each has a short one of its own, they need more.
+void ALateSampleKeepsNoSharedTexts() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("n")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  const std::string shared(300, 's');
+  constexpr size_t kMany = 4 * kRows;
+  for (const bool share : {true, false}) {
+    const auto feed = [&](RadixGroupState& radix, size_t worker, const std::vector<int64_t>& rows, size_t drain_rows) {
+      std::vector<std::string> texts;
+      for (const auto row : rows) texts.push_back(share ? shared : Padded(row, 1));
+      const auto numbers = FixtureBatch(Schema{{{"n", Type::Int64, false, {}}}, {}}, {std::vector<Cell>(rows.begin(), rows.end())});
+      const std::array columns{MakeStrings(budget, rows.size(), 4, [&](size_t i) -> StringValue { return texts[i]; }), Columns(numbers)[0]};
+      CHECK(radix.ScatterBatch(worker, scratch, columns, 0, rows.size(), {}, drain_rows).empty());
+    };
+    std::vector<int64_t> all(kMany);
+    std::iota(all.begin(), all.end(), 0);
+    RadixGroupState usual(&resource, &resource, budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+    feed(usual, 0, all, SIZE_MAX);
+    usual.FinishWorkerFlush(0), usual.FinishWorkerFlush(1);
+    while (!usual.DrainPartitionFinal(0)) {}
+    std::vector<bool> sampled(kMany);
+    for (size_t id = 0; id < usual.targets()[0].state->size(); ++id) sampled[usual.targets()[0].state->Key(id)[1]] = true;
+
+    RadixGroupState radix(&resource, &resource, budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+    radix.Defer(kMany);
+    for (size_t first = 0; first < kMany; first += kBatchRows) {
+      std::vector<int64_t> late, others;
+      for (size_t row = first; row < first + kBatchRows; ++row) (sampled[row] ? late : others).push_back(int64_t(row));
+      feed(radix, 0, late, 0);
+      feed(radix, 1, others, 4 * others.size());
+    }
+    const auto waiting = double(radix.PendingRows()) / kMany;
+    CHECK(share ? waiting < 0.4 : waiting > 0.5);
+  }
+}
+
 // The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
 // until the end, some of which lies outside of the group.
 void MovedTextsStayTheSame() {
@@ -225,6 +266,7 @@ int main() try {
   RUN(KeysThatComeOftenStopWaiting());
   RUN(RowsWithFewBytesWaitInAnyCase());
   RUN(ManyGroupsShareALongText());
+  RUN(ALateSampleKeepsNoSharedTexts());
   RUN(MovedTextsStayTheSame());
   RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {
