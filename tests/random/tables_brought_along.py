@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compares a table that a statement brings along (`tables=`, `from_arrow`) with the same table registered in the session.
 
-    uv run --no-sync --with numpy python tests/random/tables_brought_along.py --seed 7 --seconds 60
+    uv run --no-sync python tests/random/tables_brought_along.py --seed 7 --seconds 60
 
 A registered table is converted once, as a whole. One that a statement brings along is read by all threads in parts, and each converts only the columns
 and rows that it needs. Both have to give the same rows. The tables are those of PyArrow and Polars: columns of all types, dictionaries that have a NULL

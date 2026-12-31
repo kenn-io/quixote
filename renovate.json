@@ -12,7 +12,7 @@
     "ghActionsLock": "v0.3.0"
   },
   "pep723": {
-    "managerFilePatterns": ["/^benchmarks/.+\\.py$/"]
+    "managerFilePatterns": ["/^(benchmarks|examples)/.+\\.py$/"]
   },
   "customDatasources": {
     "llvm-windows": {
@@ -25,7 +25,7 @@
     {
       "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint and the benchmarks are in none of them."],
       "matchPackageNames": ["!go.kenn.io/**"],
-      "matchFileNames": ["!benchmarks/**"],
+      "matchFileNames": ["!benchmarks/**", "!examples/**"],
       "addLabels": ["run-wheels"]
     },
     {
@@ -72,7 +72,7 @@
       "groupSlug": "adbc-validation"
     },
     {
-      "matchFileNames": ["benchmarks/**", "tests/tools/test_clickbench.py"],
+      "matchFileNames": ["benchmarks/**", "examples/**", "tests/tools/test_clickbench.py"],
       "groupName": "Benchmark engines",
       "groupSlug": "benchmark-engines"
     },

@@ -14,7 +14,8 @@ They need an installed Quixote with Parquet, and `pyarrow`, `polars` and `numpy`
 `requirements.txt` names it:
 
 ```console
-$ uv run --no-sync --with-requirements tests/random/requirements.txt python tests/random/groupings.py --seed 7 --seconds 60
+$ uv pip install -r tests/random/requirements.txt
+$ uv run --no-sync python tests/random/groupings.py --seed 7 --seconds 60
 ```
 
 The last line counts the answers that were right. If one is not, the script prints the statement, the tables in words, what it expected and what it

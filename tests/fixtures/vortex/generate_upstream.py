@@ -1,9 +1,12 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyarrow", "vortex-data==0.93.0"]
+# ///
 """Write Vortex fixtures with Vortex's own Python package, not Quixote's writer.
 
 Run from the repository root with the pinned upstream release:
 
-    uv run --no-project --with vortex-data==0.93.0 --with pyarrow \
-        python -I tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
+    uv run --no-project tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
 """
 import decimal
 import datetime
