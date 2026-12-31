@@ -422,6 +422,11 @@ run and reads that. A sort that never had more than a third of Q does not do tha
 A run takes the memory to order it in one step, and if there is not enough, a part
 of the rows goes first.
 
+A merge compares rows by a 64-bit word for each of their first four keys
+(`KeyWords`), whose order is that of the keys. It makes the words only for the row
+that is next in each run, so they need no memory. If two words are equal and can
+stand for different keys, as with long texts, it compares the values.
+
 A hash join with a spill directory decides once it has all rows of its build side.
 Until then these can go to disk at any time, so it only looks whether the answer
 is already clear. It leaves out what the stages below hold, because a sort, for example,
