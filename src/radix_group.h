@@ -3,6 +3,7 @@
 #include "grouping.h"
 #include "raw_array.h"
 #include "growth_room.h"
+#include "number_counts.h"
 #include "swiss_table.h"
 #include <algorithm>
 #include <atomic>
@@ -179,7 +180,9 @@ double ExpectedGroups(double groups, double seen, double rows);
 // joins the row that is there. Partitions drain incrementally via non-blocking try_claim into
 // per-partition GroupStates indexed by the string pool for a single text
 // key or by Acero's batched SwissTable for other keys, keeping
-// live memory O(distinct groups) with zero merge phase.
+// live memory O(distinct groups) with zero merge phase. A partition that only
+// counts the rows of each number, and gets all of them at once, has a table of
+// its own for that, see NumberCounts.
 //
 // One context at a time drains a partition, in one pass over what is queued.
 // A context that finds a partition's queue past its limit and cannot drain it
@@ -388,7 +391,7 @@ class RadixGroupState {
   // Groups what is queued for partition p once no context queues more: about
   // `max_rows` rows a call. Returns false while rows remain. The call that
   // finds none releases the partition's SwissTable lookup storage.
-  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
+  bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX, const GroupTopK* limit = nullptr);
   bool DirectDictMode() const noexcept { return direct_dict_mode_; }
   uint64_t DirectFinalizeBytes(const GroupTopK* top_k) const;
 
@@ -562,6 +565,16 @@ class RadixGroupState {
     bool sized = false;
     uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
+    // Takes the rows that waited in place of the lookup above if only the rows of each number are counted.
+    std::optional<NumberCounts> numbers;
+    uint64_t null_rows = 0;
+    // How far FinishCounts is.
+    enum class FinishStep : uint8_t { Merge, Count, Make };
+    struct {
+      FinishStep step = FinishStep::Merge;
+      size_t at = 0, least = 1, enough = SIZE_MAX;
+      NumberCounts::ByCount by_count{};
+    } finish;
     std::optional<swiss_util::TempVectorStack> temp;
     // Reusable drain scratch (owned exclusively while draining == true or at EOF/spill).
     std::pmr::vector<int64_t> drain_kbuf;
@@ -619,6 +632,8 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows);
+  void CountStagedRows(Partition& part, const StagedChunk& chunk);
+  bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
   size_t NewGroups(size_t rows) const;
   // Neighboring rows of a tile with the same keys. If they are long enough, adds the values of each run to one staged

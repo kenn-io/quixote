@@ -746,13 +746,16 @@ struct ScanProjection {
   // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
   // this about them instead.
   std::optional<std::vector<SummaryNeed>> summaries;
-  // What one context may read ahead of an ordered consumer, or 0. A scan without
-  // a filter splits row groups that take more.
+  // What one context may read ahead of an ordered consumer, or 0. A scan splits row
+  // groups that take more, as if all rows passed its filter.
   uint64_t part_bytes = 0;
   // That consumer keeps all rows. So a context never waits because it is too far ahead.
   bool keeps_rows = false;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
+  // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
+  // scan may skip those behind them.
+  uint64_t wanted_rows = UINT64_MAX;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

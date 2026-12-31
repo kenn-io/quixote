@@ -10,9 +10,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 ## Current decision
 
 Groupings use the original linear lookup in the table of each context, and
-SwissTable lookup in hash partitions. Two replacements for the linear lookup
-were tried: Acero's batched SwissTable algorithms for every grouping, and a
-fingerprint index. Both slowed common queries down, so neither was adopted.
+SwissTable lookup in hash partitions. A partition that only counts the rows of
+each number uses a third table if its rows wait until the input ends, see
+[below](#counts-of-a-number). Two replacements for the linear lookup were tried:
+Acero's batched SwissTable algorithms for every grouping, and a fingerprint
+index. Both slowed common queries down, so neither was adopted.
 Their code is no longer in the tree. Read it in
 [the last commit that has it](https://github.com/kenn-io/quixote/tree/0d38c2f70fa4e223d7ede85e8f5d948b68cf5362), where
 `QUIXOTE_EXPERIMENTAL_ACERO_GROUPING` turns the first one on and
@@ -43,6 +45,39 @@ in the initial numeric grouping implementation (provenance in
 lookup algorithms while adapting their allocation and error handling to Quixote.
 This does not require Arrow's arrays, builders, compute registry or
 thread-indexed aggregate state.
+
+### Counts of a number
+
+`SELECT UserID, count(*) ... GROUP BY UserID ORDER BY count(*) DESC LIMIT 10`
+keeps few groups, so the rows of a partition can wait until the input ends
+(`RadixGroupState::Defer`). Then one thread gets all of them at once. If the key
+is one whole number, date or time, and nothing but `count(*)` is asked for, it
+counts them in a `NumberCounts` (`src/number_counts.h`). Only `UBIGINT` does not
+have this path.
+
+SwissTable finds the number of a group, and the key and the count of the group
+lie in two arrays. At least three places of the memory are read for a row. In
+`NumberCounts` a slot holds the number and its count, so it is one place. The
+slot comes from the upper bits of the hash, the next free one follows, and at
+most three quarters of the slots are taken. Afterwards only the numbers that can
+be among the first become groups. The table takes up to twice as much memory as
+SwissTable with its arrays, so a partition does without it if memory is short.
+
+Compared with SwissTable for the same waiting rows, best times in turns:
+
+| Query | SwissTable | `NumberCounts` |
+| --- | ---: | ---: |
+| ClickBench 15, `UserID`, x86-64 with 16 threads | 108 ms | 89 ms |
+| ClickBench 35, `ClientIP`, x86-64 with 16 threads | 96 ms | 81 ms |
+| 40 million rows, 8 million numbers, Apple M2 with 8 threads | 176 ms | 134 ms |
+| 40 million rows, 20 million numbers, Apple M2 with 8 threads | 272 ms | 193 ms |
+
+It is not for other groupings:
+
+- While input still arrives, a table has to ask for memory before it grows, and
+  has to be written to disk if there is none. `GroupState` can do both.
+- A slot with more values than one gets larger, and then a free slot costs as
+  much as a taken one. SwissTable stores the values without gaps.
 
 ## Acero batch lookup
 

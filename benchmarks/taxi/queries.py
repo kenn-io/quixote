@@ -57,7 +57,8 @@ class Query:
     name: str
     about: str
     sql: str
-    timed_runs: int = 3  # After one run without a clock.
+    timed_runs: int = 3
+    warm_runs: int = 1  # Before them, without a clock.
     # A query that writes a file has {out} in its text. `check` asks the trips for what must be in it.
     check: str = ""
     sorted_by: tuple[str, ...] = ()
@@ -79,7 +80,8 @@ CLEAN_2024 = f"{CLEAN} AND {_between('2024-01', '2025-01')}"
 HALF_OF_2017 = _between("2017-01", "2017-07")
 
 # In this order: the queries that write much to disk come last, because what they write takes the
-# place of the trips in the page cache.
+# place of the trips in the page cache. They have no run without a clock, which would write as much
+# again. Their first run is little slower, and the fastest one counts.
 QUERIES = (
     Query(
         "footers",
@@ -156,6 +158,7 @@ QUERIES = (
         " quantile_cont(trip_distance, 0.95) AS far, median(tip_amount) AS tip, quantile_cont(fare_amount, 0.99) AS dear"
         f" FROM trips WHERE {CLEAN} AND {_between('2023-01', '2025-01')} GROUP BY 1 ORDER BY 1",
         timed_runs=2,
+        warm_runs=0,
         records_disk=True,
     ),
     Query(
@@ -172,6 +175,7 @@ QUERIES = (
         " tpep_dropoff_datetime, PULocationID, DOLocationID, total_amount, count(*) AS n FROM trips"
         f" WHERE {_between('2018-01', '2020-01')} GROUP BY 1, 2, 3, 4, 5, 6 HAVING count(*) > 1) d",
         timed_runs=2,
+        warm_runs=0,
         records_disk=True,
     ),
     Query(
@@ -180,6 +184,7 @@ QUERIES = (
         f"COPY (SELECT * FROM trips WHERE {HALF_OF_2017} ORDER BY PULocationID, tpep_pickup_datetime,"
         " tpep_dropoff_datetime, total_amount) TO {out} (FORMAT PARQUET)",
         timed_runs=2,
+        warm_runs=0,
         check=_file_check(HALF_OF_2017),
         sorted_by=("PULocationID", "tpep_pickup_datetime", "tpep_dropoff_datetime", "total_amount"),
         records_disk=True,

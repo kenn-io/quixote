@@ -2,6 +2,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "failing_new.h"
+#include "nobody_asks.h"
 #include "parquet/file.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -448,6 +449,7 @@ void ReferencesShareOneFooter() {
 }  // namespace
 
 int main() {
+  const NobodyAsksTheSystem quiet;
   for (const size_t count : {1, 3}) {
     RUN(ReadsFootersOnce(count));
     RUN(SeesNewFiles(count));

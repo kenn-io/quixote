@@ -14,6 +14,10 @@ class VectoredFile : public File {
  public:
   virtual void ReadPair(int64_t offset, std::span<std::byte> first,
                         size_t gap, std::span<std::byte> second) const = 0;
+  // Asks for these bytes to be in memory soon, and does not wait for them. It may do nothing.
+  virtual void Prepare(int64_t /*offset*/, int64_t /*bytes*/) const noexcept {}
+  // Whether the system by itself reads at least this many bytes ahead. Most disks have a setting of 128 KiB.
+  virtual bool ReadsAhead(int64_t /*bytes*/) const noexcept { return false; }
 };
 
 // Per-context hysteresis: a single scheduling interruption must not widen reads.
@@ -46,6 +50,7 @@ struct Page {
 class PageInput {
  public:
   static constexpr std::size_t kLookahead = 16 << 10;
+  static constexpr int64_t kReadAhead = 1 << 20;  // As long as most pages, so that the next one is on its way.
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length, uint32_t initial_probe = kLookahead);
   // All of the chunk is there already, so this never has to read.
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
@@ -89,6 +94,14 @@ class PageInput {
   size_t read_size() const { return read_bytes_ - prefix_bytes_; }
   std::span<std::byte> read_buffer();
   void WidenProbe(uint32_t chunk_limit);
+  // The range of the pending read and of up to `most` bytes after it, as far as the reader will need them too. With `all`
+  // it needs every page from here on. Without, it is taken to go on for as many bytes as it has read without a gap. It needs
+  // no row from `end_row` on, which only matters if it has the locations of the pages. Leaves out what an earlier call returned.
+  std::pair<int64_t, int64_t> Expected(int64_t most, bool all, int64_t end_row);
+  // Whether the reader has needed every page of the chunk. If so, it will probably need all of the next chunk of this column.
+  bool NeededAll() const { return in_a_row_ && !skipped_ && !remaining_ && locations_.empty(); }
+  void ExpectAll() { expects_all_ = true; }
+  bool expects_all() const { return expects_all_; }
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
@@ -112,6 +125,11 @@ class PageInput {
   MutableBuffer pending_;
   Page page_;
   bool put_off_ = false;
+  bool skips_ = false;      // Whether the last Prepare was allowed to skip pages.
+  int64_t in_a_row_ = 0;    // Bytes of data pages that were read since one was skipped.
+  bool skipped_ = false;    // Whether one was.
+  bool expects_all_ = false;
+  int64_t expected_ = 0;    // Where the last range of Expected ended.
   // A dictionary that was put off, and the data page to go back to after it.
   std::optional<Position> dictionary_, data_page_;
   // A signed 32-bit Parquet page body plus the bounded header and lookahead
