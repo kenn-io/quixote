@@ -1,0 +1,77 @@
+# A subquery that finds a row by its key is one join, which fails if it finds a second row.
+statement ok
+CREATE TABLE prices AS SELECT * FROM (VALUES (1, 'a', 10, '7'), (2, 'a', 20, '8'), (2, 'b', 3, '9'), (3, 'c', 30, 'x'), (4, 'd', 5, '1'), (4, 'd', 5, '2'), (NULL, 'e', 6, '3'), (NULL, 'f', 7, '4'), (5, NULL, NULL, '5')) AS v(item, shop, price, code)
+
+statement ok
+CREATE TABLE sold AS SELECT * FROM (VALUES (1, 1), (2, 2), (3, 4), (4, 9), (5, NULL), (6, 1), (7, 5)) AS v(id, item)
+
+# Nobody asks for the items 2 and 4, which are there twice. A missing item has no price, and neither has one that is not there.
+query
+SELECT id, (SELECT price FROM prices p WHERE p.item = s.item) AS price, (SELECT shop FROM prices p WHERE p.item = s.item) IS NULL AS nowhere FROM sold s WHERE item NOT IN (2, 4) OR item IS NULL ORDER BY id
+----
+id int64  price int64  nowhere boolean
+1         10           false
+4         NULL         true
+5         NULL         true
+6         10           false
+7         NULL         true
+
+statement error Invalid
+SELECT id, (SELECT price FROM prices p WHERE p.item = s.item) AS price FROM sold s WHERE item = 4
+----
+scalar subquery returned more than one row
+
+# Only one of the two prices passes the condition above, or both do. Each time the second row is there.
+statement error Invalid
+SELECT id FROM sold s WHERE item = 2 AND (SELECT price FROM prices p WHERE p.item = s.item) > 15
+----
+scalar subquery returned more than one row
+
+statement error Invalid
+SELECT id FROM (SELECT id, (SELECT price FROM prices p WHERE p.item = s.item) AS price FROM sold s WHERE item = 2) t WHERE price > (SELECT max(price) - 15 FROM prices)
+----
+scalar subquery returned more than one row
+
+# The condition inside of the subquery leaves one of them.
+query
+SELECT id, (SELECT price FROM prices p WHERE p.item = s.item AND price > 15) AS price FROM sold s WHERE item = 2
+----
+id int64  price int64
+2         20
+
+# Equal values are one with DISTINCT, for each key. The prices of item 2 differ.
+query
+SELECT id, (SELECT DISTINCT price FROM prices p WHERE p.item = s.item) AS price FROM sold s WHERE item <> 2 OR item IS NULL ORDER BY id
+----
+id int64  price int64
+1         10
+3         5
+4         NULL
+5         NULL
+6         10
+7         NULL
+
+statement error Invalid
+SELECT id, (SELECT DISTINCT price FROM prices p WHERE p.item = s.item) AS price FROM sold s
+----
+scalar subquery returned more than one row
+
+# The code of item 3 is no number, but nobody asks for it, also if there are more rows than prices. DuckDB converts it anyway.
+skipif duckdb
+query
+SELECT count(*) AS n, count(code) AS found, sum(code) AS codes FROM (SELECT (SELECT code::INTEGER FROM prices p WHERE p.item = s.item AND price > 5) AS code FROM sold s CROSS JOIN range(10))
+----
+n int64  found int64  codes int64
+70       30           220
+
+# Two keys find one row, or none.
+query
+SELECT s.id, (SELECT price FROM prices p WHERE p.item = s.item AND p.shop = t.shop) AS price FROM sold s CROSS JOIN (VALUES ('a'), ('b')) AS t(shop) WHERE item <= 2 ORDER BY id, t.shop
+----
+id int64  price int64
+1         10
+1         NULL
+2         20
+2         3
+6         10
+6         NULL
