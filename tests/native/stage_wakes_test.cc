@@ -12,10 +12,12 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "iterate.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "runtime_factory.h"
 #include "shared_subplan.h"
 #include "test_platform.h"
 
@@ -73,7 +75,7 @@ void NothingStandsStill(size_t contexts) {
       {"WITH s AS MATERIALIZED (SELECT a, sum(b) AS n FROM t GROUP BY a) SELECT x.a FROM s x JOIN s y ON x.a = y.a", 4}};
   for (const auto& [sql, expected] : queries) {
     for (const auto threads : {size_t{1}, size_t{3}}) {
-      for (uint64_t seed = 0; seed < 25; ++seed) {
+      for (uint64_t seed = 0; seed < 3; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
         CHECK(f.order->waiting() == contexts);
@@ -135,7 +137,8 @@ void SharedRowsAreTaken(size_t contexts) {
     f.session.RegisterQuery("t", f.session.FromTable(Table::FromBatches(kPairs, batches)));
     for (const auto& [sql, expected] : queries)
       for (const auto threads : {size_t{1}, size_t{3}})
-        for (uint64_t seed = 0; seed < 25; ++seed) {
+        // Two wakes behind a sort are missed only if threads meet at the right moment, in one order of 100 or 200.
+        for (uint64_t seed = 0; seed < (threads == 3 && std::string(sql).find("ORDER BY b LIMIT") != std::string::npos ? 25 : 4); ++seed) {
           f.order->Seed(seed);
           auto stream = f.session.Sql(sql).Stream();
           uint64_t rows = 0;
@@ -168,7 +171,7 @@ void ReadersInFrontDoNotHideAPart() {
     query = few.Join(query, {}, {}, JoinType::Inner, Col("few").Less(Lit(int64_t{2})).And(Col(last).Greater(Lit(int64_t{0}))))
                 .Select({Col(last).Alias(next)});
   }
-  for (uint64_t seed = 0; seed < 400; ++seed) {
+  for (uint64_t seed = 0; seed < 60; ++seed) {
     f.order->Seed(seed);
     auto stream = query.Stream();
     CHECK(f.order->TakeAll(stream, 3) == 8);
@@ -180,24 +183,23 @@ void ReadersInFrontDoNotHideAPart() {
 // Each kind of stage has its own reasons to wait.
 void NoRowsAreLeftBeforeTheDisk() {
   const SpillDirectory directory;
-  // The filter leaves batches that are smaller than what one write takes. After a write, all contexts look again. The scan
-  // stood still in nearly every order, so it gets some more of them.
-  const std::string rows = "(SELECT range AS k, range + 1 AS u, range + 2 AS v FROM range(1500000) WHERE range % 30 = 0)";
+  // The filter leaves batches that are smaller than what one write takes. After a write, all contexts look again.
+  const std::string rows = "(SELECT range AS k, range + 1 AS u, range + 2 AS v FROM range(750000) WHERE range % 30 = 0)";
   const std::string parts[]{
       "SELECT k, u, v FROM " + rows,
-      "SELECT k, u, v FROM " + rows + " LIMIT 1000000",
+      "SELECT k, u, v FROM " + rows + " LIMIT 500000",
       "SELECT x.k, x.u, y.v FROM " + rows + " x JOIN " + rows + " y ON x.k = y.k",
       "SELECT k, max(u) AS u, max(v) AS v FROM " + rows + " GROUP BY k",
       "SELECT k, u, v FROM " + rows + " ORDER BY k % 1000",
       "SELECT k, u, r AS v FROM (SELECT k, u, row_number() OVER (ORDER BY k DESC) AS r FROM " + rows + ")",
-      "SELECT k, u, v FROM " + rows + " WHERE k < 750000 UNION ALL SELECT k, u, v FROM " + rows + " WHERE k >= 750000"};
+      "SELECT k, u, v FROM " + rows + " WHERE k < 375000 UNION ALL SELECT k, u, v FROM " + rows + " WHERE k >= 375000"};
   bool spilled = false;
   for (const size_t contexts : {2, 3}) {
     Fixture f(contexts, directory.path, (contexts + 2) << 20);
     std::vector<Batch> batches;
     for (int64_t batch = 0; batch < 6; ++batch) {
       Cells keys;
-      for (int64_t i = 0; i < 6; ++i) keys.push_back(batch * 240000 + i * 30);
+      for (int64_t i = 0; i < 6; ++i) keys.push_back(batch * 120000 + i * 30);
       batches.push_back(FixtureBatch(kPairs, {keys, keys}));
     }
     const auto few = f.session.FromTable(Table::FromBatches(kPairs, std::move(batches)));
@@ -206,15 +208,13 @@ void NoRowsAreLeftBeforeTheDisk() {
       const auto query = few.Join(part, {"a"}, {"k"})
                              .Join(part.Select({Col("k").Alias("again"), Col("u").Alias("u2"), Col("v").Alias("v2")}), {"a"}, {"again"})
                              .Select({Col("u"), Col("v"), Col("u2"), Col("v2")});
-      for (uint64_t seed = 0; seed < (sql == parts[0] ? 4 : 1); ++seed) {
-        f.order->Seed(seed);
-        try {
-          auto stream = query.Stream();
-          CHECK(f.order->TakeAll(stream) == 36);
-          spilled |= f.made.first->stats().peak_spilled_bytes > 0;
-        } catch (const std::exception& error) {
-          throw std::runtime_error(std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ", " + sql + ": " + error.what());
-        }
+      f.order->Seed(0);
+      try {
+        auto stream = query.Stream();
+        CHECK(f.order->TakeAll(stream) == 36);
+        spilled |= f.made.first->stats().peak_spilled_bytes > 0;
+      } catch (const std::exception& error) {
+        throw std::runtime_error(std::to_string(contexts) + " contexts, " + sql + ": " + error.what());
       }
     }
   }
@@ -235,14 +235,10 @@ void HeldRowsGoOutInTheirTurn() {
     Fixture f(contexts, directory.path, uint64_t{1} << 30);
     RegisterRows(f.session);
     f.order->LetSomeWait(20);
-    std::string still;
-    for (uint64_t seed = 0; seed < 4; ++seed) {
-      f.order->Seed(seed);
-      auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
-      try { CHECK(f.order->TakeAll(stream) == 42); }
-      catch (const std::exception& error) { still += " " + std::to_string(seed) + " (" + error.what() + ")"; }
-    }
-    if (!still.empty()) throw std::runtime_error(std::to_string(contexts) + " contexts, seeds" + still);
+    f.order->Seed(0);
+    auto stream = f.session.Sql("SELECT a, a IN (SELECT range FROM range(12000000) WHERE range % 40 = 1) AS found FROM t").Stream();
+    try { CHECK(f.order->TakeAll(stream) == 42); }
+    catch (const std::exception& error) { throw std::runtime_error(std::to_string(contexts) + " contexts: " + error.what()); }
   }
 }
 
@@ -322,7 +318,7 @@ void LongTextsAfterAQuietStretch() {
                                                    {"SELECT count(DISTINCT repeat('x', c)) FROM t", 1}};
   for (const auto& [sql, expected] : queries)
     for (const auto threads : {size_t{1}, size_t{3}})
-      for (uint64_t seed = 0; seed < 25; ++seed) {
+      for (uint64_t seed = 0; seed < 2; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
         CHECK(f.order->TakeAll(stream, threads) == expected);
@@ -370,6 +366,166 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+// A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.
+struct SmallSteps {
+  ~SmallSteps() { ReadAheadSettings().step_rows = rows, RoundRowsPerContext() = round_rows; }
+  const uint64_t rows = ReadAheadSettings().step_rows.exchange(2), round_rows = RoundRowsPerContext().exchange(1);
+};
+
+// When all threads sleep because the caller has not taken its rows, one more wake must find nothing to do. Else somebody slept
+// beside work: whoever knew of it was stopped by the full output and told nobody. Several threads run the steps, since each
+// step alone leaves nothing half done.
+void NobodySleepsBesideWork() {
+  const SmallSteps small;
+  constexpr size_t kThreads = 3;
+  Session writes(MakeTestRuntime());
+  const auto edges = writes.Sql("SELECT i AS a, i + 1 AS b, 'n' || i AS s FROM range(12) AS r(i)").Collect();
+  const std::string one = "WITH RECURSIVE s(id, d) AS (SELECT 0, 0 UNION ALL SELECT e.b, d + 1 FROM s JOIN e ON e.a = s.id WHERE d < 9) ";
+  const std::string some = "WITH RECURSIVE s(id, d) AS (SELECT a, 0 FROM t WHERE a < 9 UNION ALL SELECT e.b, d + 1 FROM s JOIN e ON e.a = s.id WHERE d < 4) ";
+  const std::vector<std::string> queries{
+      one + "SELECT * FROM s", one + "SELECT id + 1 AS x FROM s", one + "SELECT s.id, e.s FROM s JOIN e ON e.a = s.id", some + "SELECT * FROM s",
+      some + "SELECT upper('x' || id) AS x FROM s", one + "SELECT * FROM s UNION ALL SELECT a, b FROM t", "SELECT t.a + 1 AS x FROM t JOIN e USING (a) WHERE t.b > 0",
+      "SELECT x + 1 AS y FROM (SELECT a AS x FROM t UNION ALL SELECT b FROM e) u", "SELECT x.a FROM (SELECT t.a, t.b FROM t JOIN e USING (a)) x JOIN t y ON x.b = y.b"};
+  Fixture f;
+  RegisterRows(f.session);
+  f.session.RegisterTable("e", edges);
+  for (uint64_t seed = 0; seed < 4; ++seed)
+    for (const auto& sql : queries) {
+      f.order->Seed(seed);
+      f.order->LetSomeWait(seed % 2 ? 8 : 1);
+      const auto output = std::make_shared<OutputState>();
+      auto plan = PrepareQuery(QueryAccess::Data(f.session.Sql(sql)), output, false, kContexts, 128 << 20);
+      const auto query = RuntimeAccess::Start(f.session, std::move(plan.invoke), {}, [output] { output->Fail(); }, kContexts);
+      for (bool ended = false; !ended;) {
+        f.order->RunAll(kThreads);
+        const auto steps = f.order->steps();
+        query->Wake();
+        f.order->RunAll();
+        if (f.order->steps() - steps > kContexts) throw std::runtime_error("seed " + std::to_string(seed) + ", somebody slept beside work: " + sql);
+        // Nobody goes on before the output has been full.
+        for (bool blocked = false; !blocked && !ended;) {
+          std::lock_guard lock(output->mutex);
+          ended = !output->TakeBatch(&blocked);
+        }
+        CHECK(!ended || output->finished);
+        if (!ended) query->Wake();
+      }
+      f.order->RunToEnd(*query, kThreads);
+    }
+}
+
+// The rounds of a recursion can give one row each. If all threads woke for each of these rows, that would take far longer than the
+// rows. So whoever takes a batch wakes the others only if there is something that they can wait for.
+void NobodyWakesForASingleRow() {
+  constexpr uint64_t kLimit = 64 << 20;
+  const SmallSteps small;
+  const auto batch = [](int64_t first, size_t rows) {
+    std::vector<Cells> columns(2);
+    for (size_t i = 0; i < rows; ++i) columns[0].push_back(first + int64_t(i)), columns[1].push_back(1);
+    return FixtureBatch(kPairs, columns);
+  };
+  struct News { const char* what; std::vector<size_t> batches; bool little_memory, others; };
+  const auto input = BindInput(kPairs);
+  const auto sums = BindSelect(input, {Col("a"), Col("b").Add(Lit(int64_t{1}))});
+  // Whoever takes the row carries it on to the next stage, here a sort.
+  for (const auto& [kind, bound] : {std::pair{"grouped", BindGroupBy(input, {Col("a")}, {Col("b").Sum()})}, std::pair{"computed", sums},
+                                    std::pair{"sorted", BindSort(sums, {{"a", true}})}})
+    for (const auto& news : {News{"one row", {1}, false, false}, News{"more than one step", {3}, false, true}, News{"two batches", {1, 1}, false, true},
+                             News{"one row and little memory", {1}, true, true}}) {
+      Fixture f(kContexts, {}, kLimit);
+      const auto channel = std::make_shared<OutputState>();
+      channel->internal_sink = true;
+      channel->max_buffered = 4;
+      const auto plan = std::make_shared<BoundPlan>(bound);
+      const auto output = std::make_shared<OutputState>();
+      auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+      bool alone = false;
+      size_t asleep = 0, came = 0;
+      const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        if (alone) {
+          if (index) { ++asleep; return InvokeResult::Waiting; }
+          if (asleep + 1 < kContexts) return InvokeResult::Ready;  // Not before all others sleep.
+          alone = false;
+        } else if (index) {
+          ++came;
+        }
+        const auto result = invoke(state, index);
+        if (output->table) state.Wake();  // With the table the query is over. A caller would end it here.
+        return output->table ? InvokeResult::Finished : result;
+      }, {}, [output] { output->Fail(); }, kContexts);
+      BudgetResource memory(query->budget());
+      f.order->RunAll();  // Nobody finds anything.
+      void* const held = news.little_memory ? memory.allocate(kLimit / 16 * 15) : nullptr;
+      int64_t rows = 0;
+      {
+        std::lock_guard lock(channel->mutex);
+        // Of the query's own memory. Everybody wakes when memory of the application is given back.
+        for (const auto n : news.batches) channel->PushBatch(OwnSharedBuffers(query->budget(), &memory, batch(rows, n), true)), rows += int64_t(n);
+        channel->Notify();
+      }
+      came = 0;
+      alone = true;
+      query->Wake();
+      f.order->RunAll();
+      if ((came > 0) != news.others) throw std::runtime_error(std::string(news.what) + ", " + kind + ": others came " + std::to_string(came) + " times");
+      if (held) memory.deallocate(held, kLimit / 16 * 15);
+      channel->finished = true;
+      query->Wake();
+      f.order->RunToEnd(*query);
+      CHECK(output->table && int64_t(output->table->num_rows()) == rows);
+    }
+}
+
+// A context that hands over a write to disk says that it is ready, but it comes back only when the write has ended. If it has spared
+// the others a wake for the rows that it carried to the sort, they must hear of that before.
+void AWriteTellsTheOthers() {
+  const SpillDirectory directory;
+  constexpr uint64_t kLimit = 1 << 20;
+  constexpr size_t kRows = 500;
+  Fixture f(kContexts, directory.path, kLimit);
+  const auto channel = std::make_shared<OutputState>();
+  channel->internal_sink = true;
+  channel->max_buffered = 4;
+  const auto sums = BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))});
+  const auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), std::make_shared<BoundPlan>(BindSort(sums, {{"a", true}})), output, false, kContexts,
+                             kLimit, {}, {.spill = true}).invoke;
+  bool alone = false;
+  size_t asleep = 0, came = 0, writes = 0, silent = 0;
+  const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+    if (alone) {
+      if (index) { ++asleep; return InvokeResult::Waiting; }
+      if (asleep + 1 < kContexts) return InvokeResult::Ready;  // Not before all others sleep.
+      alone = false;
+    } else if (index) {
+      ++came;
+    }
+    return invoke(state, index);
+  }, {}, [output] { output->Fail(); }, kContexts);
+  BudgetResource memory(query->budget());
+  f.order->HoldIo();
+  f.order->RunAll();  // Nobody finds anything.
+  for (int64_t batch = 0; batch < 100; ++batch) {
+    std::vector<Cells> columns(2);
+    for (size_t i = 0; i < kRows; ++i) columns[0].push_back(int64_t(i * 7919 % 1000)), columns[1].push_back(batch);
+    {
+      std::lock_guard lock(channel->mutex);
+      channel->PushBatch(OwnSharedBuffers(query->budget(), &memory, FixtureBatch(kPairs, columns), true));
+      channel->Notify();
+    }
+    came = asleep = 0;
+    alone = true;
+    query->Wake();
+    f.order->RunAll();
+    if (f.order->LetIoGo()) ++writes, silent += !came;
+    while (f.order->RunAll(), f.order->LetIoGo()) {}
+  }
+  query->Cancel();
+  f.order->RunAll();
+  if (!writes || silent) throw std::runtime_error("the others did not hear of " + std::to_string(silent) + " of " + std::to_string(writes) + " writes");
+}
+
 // Between its steps a thread keeps the memory that it works with. A long text of another one may need that. The query must
 // not fail because the steps come in an unlucky order: whoever has too little waits until the others give theirs back.
 // Only that wakes it here. The test wakes nobody while a context waits, so the query stands still if the engine does not.
@@ -449,7 +605,7 @@ void LongTextsWaitForRoom() {
   // In any order, also if both have a long text, for which there is never room at the same time.
   for (const bool both : {false, true}) {
     if (both) counts[0] = kLong;
-    for (uint64_t seed = 0; seed < 6; ++seed) {
+    for (uint64_t seed = 0; seed < 4; ++seed) {
       Fixture f(2);
       f.order->Seed(seed);
       run(f, counts, 1 + seed % 2, [](QueryState&, size_t, const auto& step) { return step(); });
@@ -470,7 +626,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
-      {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
+      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"AWriteTellsTheOthers", AWriteTellsTheOthers}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }

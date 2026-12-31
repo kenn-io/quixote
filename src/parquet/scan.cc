@@ -854,7 +854,16 @@ class State final : public ScanState {
   std::vector<std::shared_ptr<const BoundExpr>> negations_;
   bool BindNegations();
   bool preserve_storage_;
-  const uint64_t end_row_;  // no range from here on is read
+  // No range from here on is read. It moves to the front once enough rows are known that pass the filter.
+  std::atomic<uint64_t> end_row_;
+  const uint64_t wanted_rows_;  // At least one, also for LIMIT 0, so that one batch always stays in `found_`.
+  // Batches of rows before end_row_, by their place: where each one ends, and how many of its rows pass.
+  struct Found { uint64_t end, rows; };
+  std::mutex found_mutex_;
+  std::pmr::vector<Found> found_{&resource_};
+  uint64_t found_rows_ = 0;
+  void CountFound(uint64_t end, uint64_t rows);
+  bool PastEnd(const Context& context) const;
   bool parts_ahead_ = false;  // the boundaries are there only to keep more contexts busy
   // Of the parts whose page index a filter could use so far, and what that left of them.
   std::atomic<uint64_t> indexed_rows_{0}, rows_left_{0};
@@ -1873,7 +1882,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     : plan_(plan),
       predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
       selected_(&resource_), output_columns_(&resource_), string_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_), threads_(contexts),
-      preserve_storage_(projection.preserve_storage), end_row_(projection.end_row) {
+      preserve_storage_(projection.preserve_storage), end_row_(projection.end_row), wanted_rows_(std::max<uint64_t>(projection.wanted_rows, 1)) {
   // The grouped build finishes before the probe opens. Reuse compact rows only
   // when both scans apply exactly the same key test to the same file version.
   if (plan.reuse) {
@@ -2323,6 +2332,30 @@ State::Part State::NextPart(bool larger) const {
   return part;
 }
 
+// Whether the next rows of this context are not needed any more. Once that is so, it stays so.
+bool State::PastEnd(const Context& context) const {
+  return wanted_rows_ != UINT64_MAX &&
+      plan_.metadata.groups[context.group].ordinal + context.row >= end_row_.load(std::memory_order_relaxed);
+}
+
+// Of the batch before `end`, this many rows pass the filter. Their other columns have not been read yet. What comes behind as
+// many rows as the consumer takes is not needed, whatever is still found before it.
+void State::CountFound(uint64_t end, uint64_t rows) {
+  if (wanted_rows_ == UINT64_MAX || !rows) return;
+  std::lock_guard lock(found_mutex_);
+  if (end > end_row_.load(std::memory_order_relaxed)) return;
+  try {
+    found_.insert(std::ranges::upper_bound(found_, end, {}, &Found::end), {end, rows});
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return;  // Without the memory to count them, the scan only reads more.
+  }
+  found_rows_ += rows;
+  if (found_rows_ < wanted_rows_) return;
+  for (; found_rows_ - found_.back().rows >= wanted_rows_; found_.pop_back()) found_rows_ -= found_.back().rows;
+  end_row_.store(found_.back().end, std::memory_order_relaxed);
+}
+
 bool State::Claim(Context& context, const Part& part) {
   auto ticket = part.ticket;
   if (!next_ticket_.compare_exchange_strong(ticket, part.next, std::memory_order_seq_cst, std::memory_order_relaxed)) return false;
@@ -2421,7 +2454,8 @@ std::optional<uint64_t> State::NextOrdinal(size_t index) const {
   auto range = RangeAt(ticket);
   while (range && range->begin == range->end) range = RangeAt(++ticket);
   if (!range) return no_more_rows;
-  return plan_.metadata.groups[range->group].ordinal + range->begin;
+  const auto ordinal = plan_.metadata.groups[range->group].ordinal + range->begin;
+  return wanted_rows_ != UINT64_MAX && ordinal >= end_row_.load(std::memory_order_relaxed) ? no_more_rows : ordinal;
 }
 
 // A file without rows has nothing to claim, but may have got some. The first context at the
@@ -3230,6 +3264,19 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
 #endif
   }
+  if (PastEnd(context)) {
+    // Enough rows are known before these. A read that has just ended may have left out some columns.
+    context.reading = false;
+#if defined(__APPLE__)
+    context.range_read = false;
+    context.group_buffer = {};
+    context.group_bytes = 0;
+#endif
+    context.filter_rows = 0;
+    context.matches = {};
+    const auto begin = std::exchange(context.row, context.end);
+    return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - begin), plan_.metadata.groups[context.group].ordinal + begin};
+  }
   if (context.reading) {
 #if defined(__APPLE__)
     if (context.range_read) {
@@ -3553,6 +3600,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       // Choose the rows before anything is read. Their columns are read when the caller asks for them.
       const auto visible = SelectVisible(context, first_row, count);
       context.row += count;
+      CountFound(first_row + count, visible.size());
       context.unread = !visible.empty();
       if (context.unread) return {ScanStatus::Ready, {}, count, first_row, visible};
       for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
@@ -3586,6 +3634,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (!deferred) {
       context.row += count;
+      CountFound(first_row + count, count);
       // Only whole groups certify disjoint interiors for grouped sums. With hidden rows, a group can
       // begin or end without a slice that could say so.
       const bool whole = !context.split && !hidden_;
@@ -3602,6 +3651,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
           ? prefix->rows : SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
                                       *work.selection, work.filter_profile, prefix).size();
       context.matches = std::span(*work.selection).first(matches);
+      if (!late_search_) CountFound(first_row + count, matches);
     }
     context.filter_rows = count;
     context.filter_offset = 0;
@@ -3716,6 +3766,7 @@ void State::FilterSearch(Context& context, uint32_t count) {
     return !text || !string_filters_.back().Matches(*text);
   });
   context.matches = context.matches.subspan(kept.base() - selected.begin());
+  CountFound(plan_.metadata.groups[context.group].ordinal + context.row + count, selected.end() - kept.base());
 }
 
 // Find the predicates that read one string column and nothing else. The column
@@ -4240,13 +4291,13 @@ void State::ReadHostPages(Context& context) {
   }
   if (room) FetchRanges(query, context, std::move(wanted), urgent, needed, room);
   for (auto& column : context.columns) {
-    if (query.IsTerminal()) return;
+    if (query.IsTerminal() || PastEnd(context)) return;
     if (column.input.pending()) context.host->Read(column.input.read_offset(), column.input.read_buffer());
   }
 }
 
 void State::ReadPending(Context& context) {
-  if (context.io_query->IsTerminal()) return;
+  if (context.io_query->IsTerminal() || PastEnd(context)) return;
   if (context.host) return ReadHostPages(context);
   context.OpenForRead();
   uint32_t chunk_limit = 0;
@@ -4270,7 +4321,7 @@ void State::ReadPending(Context& context) {
   else if (context.vectored && allow_gap) pair_end = context.columns.size();
   else if (context.vectored && context.pair_filters) pair_end = eager_columns_;
   for (size_t a = 0; a < context.columns.size(); ++a) {
-    if (context.io_query->IsTerminal()) return;
+    if (context.io_query->IsTerminal() || PastEnd(context)) return;
     auto& input = context.columns[a].input;
     if (!input.pending()) continue;
     if (context.blocking_io.preferred()) {

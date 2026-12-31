@@ -84,6 +84,26 @@ Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other ki
   return {std::move(values), std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name)};
 }
 
+// How many parts a UNION ALL of the file with itself has, if each context may read `ahead` bytes ahead.
+int64_t PartsOfUnion(const std::string& path, uint64_t ahead, bool stream, const std::function<Query(Query)>& above) {
+  ReadAheadSettings().ahead_bytes = ahead;
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  const auto one = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  const auto query = above(one.UnionAll(one));
+  const ExecutionOptions options{.max_contexts = 4, .profile = true};
+  std::optional<QueryProfile> profile;
+  if (stream) {
+    auto batches = query.Stream(options);
+    while (batches.Next()) {}
+    profile = batches.profile();
+  } else {
+    profile = query.Collect(options).profile();
+  }
+  return std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name);
+}
+
 // The rows that a stream over the file gives with these stages above the scan, and how many parts it had.
 Outcome Stages(const std::string& path, uint64_t ahead, const std::function<Query(Query)>& above, size_t contexts = 4) {
   ReadAheadSettings().ahead_bytes = ahead;
@@ -363,6 +383,11 @@ int main() {
     const auto [read, found] = Read(one_group, ahead, 1, Other::None, 4, 10, stream);
     CHECK(read == values && found == parts);
   }
+  // The same with a UNION ALL that is collected, but only if nothing is made of its rows on the way.
+  const auto same = [](Query query) { return query; };
+  CHECK(PartsOfUnion(one_group, kGroupBytes, false, same) == 2 * 4);
+  CHECK(PartsOfUnion(one_group, kGroupBytes, true, same) == 2 * 6);
+  CHECK(PartsOfUnion(one_group, kGroupBytes, false, [](Query query) { return query.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}); }) == 2 * 6);
   PartsWithAFilter(path, values, small, large);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);

@@ -424,9 +424,10 @@ files are unsupported.
 - A condition on a converted column counts as one on the column, also if a view or a subquery
   converts it: `ts::DATE = DATE '2024-05-05'`, `date_trunc('month', ts) >= DATE '2024-01-01'`,
   `year(ts) = 2024`, or `n * 10 + 3 > 73`. The conversion has to keep or reverse the order, and
-  its result has to fit the type for every value that the column's type can have. So `n + 1`
-  counts if `n` is an `INTEGER`, but not if it is a `BIGINT`. Timestamps with a time zone do not
-  count.
+  its result has to fit the type for every value. For `n + 1` of an `INTEGER` that is always so.
+  For a `BIGINT`, as in `epoch_ms(seconds * 1000)`, the smallest and largest value in the files
+  decide. If a row group has no such statistics, or a value would overflow, every row is
+  converted. Timestamps with a time zone do not count.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
