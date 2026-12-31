@@ -27,7 +27,7 @@ ADBC, or C++. Your agents can also query the same tables in
 series that catches many mistakes before it reads a row.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/COMMIT/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/75dda29ccfc0b3d0aa03655a770cd5576433e7cf/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
 </p>
 
 > **Alpha software.** Quixote `0.8.0` can change its Python, C++, SQL, and
@@ -68,8 +68,8 @@ See the [SQL](https://quixote.sh/sql/), [Python](https://quixote.sh/python/),
 ## Sancho for agents
 
 Sancho queries the same sessions and tables as SQL. Quixote checks names, types,
-missing values, and time rules before reading a row, so no row can read future
-data unless you mark the column `hindsight`.
+missing values, and time rules before it reads a row. No row can use data that
+was not known yet, unless you mark the column with `hindsight`.
 
 Here a trade at `14:31` asks for the latest five-minute bar `through ts`. That
 bar finishes at `14:35`, so Quixote refuses the program at check time:
@@ -101,7 +101,7 @@ schemas. Read the [Sancho guide](https://quixote.sh/sancho/).
 ## Benchmarks
 
 <p align="center">
-  <img src="https://quixote.sh/assets/totals-on-the-server-light.svg" width="728" alt="Total time on the 64-core server in warm sessions for TPC-H SF 100 and ClickBench, across Quixote SQL 0.6.0, DuckDB, ClickHouse local, DataFusion, and Polars plans on Parquet V1 and V2 files.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/75dda29ccfc0b3d0aa03655a770cd5576433e7cf/docs/user/assets/totals-on-the-server-light.svg" width="728" alt="Total time on the 64-core server in warm sessions for TPC-H SF 100 and ClickBench, across Quixote SQL 0.6.0, DuckDB, ClickHouse local, DataFusion, and Polars plans on Parquet V1 and V2 files.">
 </p>
 
 Quixote times in the chart are from `0.6.0`. V1 and V2 are the same rows in two
@@ -112,8 +112,8 @@ threads, while Quixote leads at 64 threads and on the mini-PC.
 
 See [benchmarks](https://quixote.sh/benchmarks/),
 [per-query tables and settings](https://quixote.sh/benchmarks-details/), and
-[corrections](https://quixote.sh/benchmarks/#corrections) (including our
-December 2026 DuckDB fix).
+[corrections](https://quixote.sh/benchmarks/#corrections): until 22 December
+2026 the DuckDB times that we showed were too high.
 
 ## Quickstart
 
@@ -157,8 +157,8 @@ SDK on Linux and macOS, or read the full docs as
 
 Coding agents write most of Quixote under
 [AGENTS.md](https://github.com/kenn-io/quixote/blob/main/AGENTS.md), which
-requires a failing test before each fix and checked, quiet benchmarks. A
-maintainer decides what is built and released; an agent merges changes that pass
+asks for a failing test before each fix and for benchmarks on a quiet machine. A
+maintainer decides what is built and released. An agent merges changes that pass
 every check and an automated review. Read
 [Built by coding agents](https://quixote.sh/built-by-agents/) or browse the
 [open issues](https://github.com/kenn-io/quixote/issues).
