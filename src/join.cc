@@ -2003,6 +2003,8 @@ class BuildStore {
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
 
+  // Whether no build row has another one with the same key.
+  bool HasUniqueKeys() const { return !keyless_ && next_.empty() && !integer_.AdjacentDuplicates(); }
   uint32_t Next(uint32_t row) const {
     if (keyless_) return row + 1 < rows_.size() ? row + 1 : missing;
     if (!next_.empty()) return next_[row];
@@ -2182,6 +2184,34 @@ class BuildStore {
     return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, 0, std::move(offsets).Freeze(), sizeof(Offset)};
   }
 
+  // The values of 4 or 8 bytes in `rows` of one build batch, and null where that is `missing`.
+  static Column GatherWithNulls(const std::shared_ptr<QueryBudget>& budget, const Field& field, const PayloadView& view,
+                                std::span<const uint32_t> rows) {
+    auto values = MutableBuffer::Allocate(budget, rows.size() * (ValueBitWidth(field.type) / 8));
+    auto validity = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
+    auto* const valid = validity.data();
+    const auto gather = [&]<class T>() {
+      auto* const to = values.data();
+      const auto* const from = view.data + view.offset * sizeof(T);
+      for (size_t begin = 0; begin < rows.size(); begin += 64) {
+        const auto n = std::min<size_t>(64, rows.size() - begin);
+        uint64_t word = 0;
+        for (size_t i = 0; i < n; ++i) {
+          const auto row = rows[begin + i];
+          // Reads the first row in place of none, so that nothing here depends on what is hard to foresee.
+          const bool present = row != missing && (!view.valid || bits::GetBit(view.valid, view.offset + row));
+          const T value = swiss_util::SafeLoadAs<T>(from + size_t(present ? row : 0) * sizeof(T)) & (present ? ~T{0} : T{0});
+          std::memcpy(to + (begin + i) * sizeof(T), &value, sizeof(T));
+          word |= uint64_t{present} << i;
+        }
+        std::memcpy(valid + begin / 8, &word, (n + 7) / 8);
+      }
+    };
+    if (ValueBitWidth(field.type) == 64) gather.template operator()<uint64_t>();
+    else gather.template operator()<uint32_t>();
+    return {std::move(values).Freeze(), field.nullable ? std::move(validity).Freeze() : Buffer()};
+  }
+
   // Appends output columns schema.fields[out...], which all read the build
   // side: `build_column(out)` is the build column of output column `out`.
   // `offsets` is scratch with one entry for each pair. Returns false if the
@@ -2192,17 +2222,22 @@ class BuildStore {
                           std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns,
                           const QueryState* query, uint64_t room = UINT64_MAX, bool tested = false) const {
     if (out == schema.fields.size()) return true;
-    const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
-    bool same_batch = first_batch != missing;
+    // Most small sides are a single batch. In `offsets` are the rows there then, and `missing` where a row has no partner.
+    const auto some = std::ranges::find_if(pairs, [](const Pair& pair) { return pair.right != missing; });
+    const auto first_batch = some == pairs.end() ? 0 : rows_[some->right].batch;
+    size_t present = 0;
+    bool same_batch = some != pairs.end();
     if (same_batch) {
       const auto start = rows_.start(first_batch);
-      const auto count = batches_[first_batch].num_rows();
+      const uint64_t count = batches_[first_batch].num_rows();
       for (size_t i = 0; i < pairs.size(); ++i) {
-        offsets[i] = pairs[i].right - start;
-        if (offsets[i] >= count) { same_batch = false; break; }
+        const auto right = pairs[i].right;
+        offsets[i] = right == missing ? missing : right - start;
+        present += right != missing;
+        same_batch &= right == missing || offsets[i] < count;
       }
     }
-    if (same_batch) {
+    if (same_batch && present == pairs.size()) {
       const auto data = Columns(batches_[first_batch]);
       const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
           [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
@@ -2216,15 +2251,17 @@ class BuildStore {
       }
       return true;
     }
-    // If most rows have no partner, a column begins as all null, and only the others are written.
-    size_t present = 0;
-    for (uint32_t i = 0; i < pairs.size(); ++i) {
-      offsets[present] = i;
-      present += pairs[i].right != missing;
-    }
-    const bool few = present < pairs.size() / 2;
-    const auto partners = std::span<const uint32_t>(offsets).first(present);
     const auto nright = plan_.right.plan->schema.fields.size();
+    // If most rows have no partner, a column begins as all null, and only the others are written. `offsets` has their places then.
+    const bool few = present < pairs.size() / 2;
+    if (few) {
+      size_t places = 0;
+      for (uint32_t i = 0; i < pairs.size(); ++i) {
+        offsets[places] = i;
+        places += pairs[i].right != missing;
+      }
+    }
+    const auto partners = std::span<const uint32_t>(offsets).first(present);
     for (; out < schema.fields.size(); ++out) {
       if (tested && !tested_[out]) {
         columns.emplace_back();
@@ -2262,6 +2299,13 @@ class BuildStore {
       const auto bitmap = (pairs.size() + 7) / 8;
       const uint8_t narrow = widths_.empty() ? 0 : widths_[c];
       const auto width = narrow ? narrow : ValueBitWidth(field.type) / 8;
+      if (same_batch && !few && !narrow && (width == 4 || width == 8)) {
+        const auto& view = views_[size_t(first_batch) * nright + c];
+        if (view.data) {
+          columns.push_back(GatherWithNulls(budget, field, view, offsets));
+          continue;
+        }
+      }
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);
       auto* data = values.data();
       if (few || !width) std::memset(data, 0, width ? width * pairs.size() : bitmap);
@@ -4653,6 +4697,7 @@ class JoinState {
   // row `lane` if it had one already, or else nothing.
   template <bool keep_left>
   void ExpandPairs(ProbeContext& p) {
+    const bool unique = store_->HasUniqueKeys();
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.next != missing) {
         p.result.push_back({p.begin + p.lane, p.next});
@@ -4681,6 +4726,8 @@ class JoinState {
         const auto stop = static_cast<uint32_t>(std::min<size_t>(end, at + room));
         if (!word) {
           for (; lane < stop; ++lane) pairs[n++] = {first + lane, missing};
+        } else if (unique) {
+          for (; lane < stop; ++lane) pairs[n++] = {first + lane, p.lookup.groups[lane]};
         } else {
           while (lane < stop) {
             const auto right = p.lookup.groups[lane];
@@ -4696,7 +4743,7 @@ class JoinState {
           word &= word - 1;
           const auto right = p.lookup.groups[lane];
           pairs[n++] = {first + lane, right};
-          next = store_->Next(right);
+          if (!unique) next = store_->Next(right);
         }
         p.lane += (next != missing ? lane : word ? lane + 1 : end) - at;
       }
