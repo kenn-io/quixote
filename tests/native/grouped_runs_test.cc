@@ -592,6 +592,40 @@ void DecimalRunsBeyond64Bits() {
   }
   CHECK(groups == 32 && all == Int128{999'999'999'999'999'999} * 32 + 992);
 }
+// Rows of a partition whose table gets no room wait in its queue, and are counted there. What a context has reserved for its own
+// table is no room for a partition.
+void RowsWithoutRoomWait() {
+  constexpr int64_t rows = 60'000;
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < rows; ++i) {
+    columns[0].push_back(i * 7919);
+    columns[1].push_back(i % 5);
+    columns[2].push_back(i);
+    columns[3].push_back(i % 7);
+  }
+  const auto input = FixtureBatch(kSchema, columns);
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows(), Col("v").Sum()});
+  // `kept` bytes stay free, and context 1 needs `own` for its table.
+  const auto full = [&](uint64_t kept, uint64_t own) {
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    // The queues are short, so partitions group their rows while more come in.
+    RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+    radix.KeepFree(kept, 0);
+    radix.KeepRoomForOwn(1, own);
+    CHECK(!radix.Full());
+    const auto left = radix.ScatterBatch(0, scratch, Columns(input), 0, rows, {}, rows).size();
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    // Each row has a key of its own. It is in a table, or it waits, or it is for the table of the context.
+    CHECK(groups + radix.PendingRows() + left == rows);
+    return radix.Full();
+  };
+  constexpr uint64_t limit = 256 << 20;
+  CHECK(!full(1 << 20, 0) && !full(1 << 20, limit / 2));
+  CHECK(full(limit, 0));
+  CHECK(full(1 << 20, limit - (2 << 20)));
+}
 }  // namespace
 
 int main() {
@@ -613,6 +647,7 @@ int main() {
     RUN(QuantilesAcrossRuns());
     RUN(EqualRanksKeepTheFirstOfARun());
     RUN(RowsOfARunAreHandedBack());
+    RUN(RowsWithoutRoomWait());
     RUN(ErrorsAreThoseOfSingleRows());
     RUN(ASearchTakesNoMemory());
     RUN(ShortestRunsInEveryBatch());
