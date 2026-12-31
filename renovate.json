@@ -1,11 +1,90 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "A person updates what no manager here reads. third_party/ and src/vendor/ hold edited or generated copies, whose hashes are in third_party/provenance.json. cmake/Vortex.cmake checks a commit and a header hash. The oneTBB of ci.yml is the oldest that the TBB executor accepts. Published times name the engine versions in benchmarks/. The guide in docs/development.md names a ccache and a mold that were qualified. To find the new hash of the LLVM for Windows, Renovate would download 4 GB."
+  ],
   "addLabels": ["dependencies"],
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
   "timezone": "America/New_York",
+  "osvVulnerabilityAlerts": true,
   "prCreation": "not-pending",
-  "enabledManagers": ["custom.regex", "dockerfile"],
+  "constraints": {
+    "ghActionsLock": "v0.3.0"
+  },
   "packageRules": [
+    {
+      "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint, the one kenn-io dependency, is in none of them."],
+      "matchPackageNames": ["!go.kenn.io/**"],
+      "addLabels": ["run-wheels"]
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions"
+    },
+    {
+      "description": ["AGENTS.md names the Go that docs.yml installs."],
+      "matchPackageNames": ["actions/go-versions"],
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions"
+    },
+    {
+      "matchManagers": ["pep621"],
+      "groupName": "Python dependencies",
+      "groupSlug": "python-dependencies"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["pypi"],
+      "groupName": "Python dependencies",
+      "groupSlug": "python-dependencies"
+    },
+    {
+      "matchPackageNames": ["ccache/ccache", "cmake", "ninja", "rui314/mold"],
+      "groupName": "C++ build tools",
+      "groupSlug": "cpp-build-tools"
+    },
+    {
+      "description": ["Each uv release lists the Python builds that it can install, so a new Python can need a new uv."],
+      "matchPackageNames": ["astral-sh/uv", "python"],
+      "groupName": "uv and Python",
+      "groupSlug": "uv-python"
+    },
+    {
+      "description": ["python.org gives the day of a release. Docker Hub gives the day of the last image build, which restarts the 7-day wait."],
+      "matchManagers": ["pyenv"],
+      "overrideDatasource": "python-version"
+    },
+    {
+      "description": ["Every Python stays on its minor version. The wheels are built and tested for a fixed list of them."],
+      "matchDatasources": ["python-version"],
+      "versioning": "regex:^(?<compatibility>3\\.\\d+)\\.(?<patch>\\d+)$"
+    },
+    {
+      "description": ["The oldest supported Python changes only on purpose."],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    },
+    {
+      "description": ["CMakeLists.txt asks for this exact version, and third_party/provenance.json has the hash of its license."],
+      "matchPackageNames": ["nanobind"],
+      "enabled": false
+    },
+    {
+      "description": ["tzdata 2026.6 holds the IANA rules 2026f, the same as src/time_zones.inc. Update the two together."],
+      "matchPackageNames": ["tzdata"],
+      "enabled": false
+    },
+    {
+      "description": ["The ADBC validation suite has no releases, and new tests in it can need new entries in validation/tests/quixote.py."],
+      "matchPackageNames": ["https://github.com/adbc-drivers/validation"],
+      "enabled": false
+    },
+    {
+      "description": ["The Linux SDK is built on Ubuntu 24.04, which sets the GCC and glibc that its users need."],
+      "matchDepTypes": ["github-runner"],
+      "enabled": false
+    },
     {
       "matchManagers": ["dockerfile"],
       "groupName": "Docker images",
@@ -20,6 +99,72 @@
     {
       "matchPackageNames": ["archlinux"],
       "versioning": "regex:^base-(?<minor>\\d{8})\\.(?<patch>\\d+)\\.(?<build>\\d+)$"
+    },
+    {
+      "description": ["Group kenn-io releases. The shared release-age preset lets them skip the wait and the weekly window."],
+      "matchPackageNames": ["kenn-io/**", "github.com/kenn-io/**", "go.kenn.io/**"],
+      "groupName": "kenn-io dependencies",
+      "groupSlug": "kenn-io-dependencies"
+    }
+  ],
+  "customManagers": [
+    {
+      "description": ["ccache and mold, each with the hash of its archive on the next line."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/"],
+      "matchStrings": [
+        "github\\.com/(?<packageName>ccache/ccache|rui314/mold)/releases/download/(?<currentValue>v[\\d.]+)/(?<depName>ccache|mold)-[\\d.]+-(?<depType>\\S+) -o prefix/\\w+/archive\\n(?<indentation> +)printf '%s  %s\\\\n' (?<currentDigest>[a-f0-9]{64}) "
+      ],
+      "autoReplaceStringTemplate": "github.com/{{{packageName}}}/releases/download/{{{newValue}}}/{{{depName}}}-{{{replace '^v' '' newValue}}}-{{{depType}}} -o prefix/{{{depName}}}/archive\n{{{indentation}}}printf '%s  %s\\n' {{{newDigest}}} ",
+      "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "description": ["The same two in the matrix of wheels.yml, without the mold for ARM: newer ones need a newer glibc than the image of the wheels has."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/wheels\\.yml$/"],
+      "matchStrings": [
+        "(?<depName>ccache|mold)-archive: (?<currentValue>v[\\d.]+)/\\w+-[\\d.]+-(?<depType>(?:darwin|linux|windows|x86_64)\\S+)\\n(?<indentation> +)\\w+-sha: (?<currentDigest>[a-f0-9]{64})"
+      ],
+      "autoReplaceStringTemplate": "{{{depName}}}-archive: {{{newValue}}}/{{{depName}}}-{{{replace '^v' '' newValue}}}-{{{depType}}}\n{{{indentation}}}{{{depName}}}-sha: {{{newDigest}}}",
+      "packageNameTemplate": "{{#if (equals depName 'mold')}}rui314/mold{{else}}ccache/ccache{{/if}}",
+      "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "description": ["Packages that workflows and the development guide install by name."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^docs/development\\.md$/"],
+      "matchStrings": [" (?<depName>[a-z][a-z0-9-]*)==(?<currentValue>\\d[\\d.]*)"],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "description": ["The Python that uv installs, also for the tests of each wheel."],
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.yml$/", "/^vercel\\.json$/"],
+      "matchStrings": ["\\b(?<currentValue>3\\.1\\d\\.\\d+)\\b"],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^docs/development\\.md$/"],
+      "matchStrings": ["(?:--no-bin |--python |cpython-)(?<currentValue>3\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^AGENTS\\.md$/"],
+      "matchStrings": ["Bash and Go (?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "go",
+      "packageNameTemplate": "actions/go-versions",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)(-\\d+)?$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^scripts/check-frontmatter\\.sh$/"],
+      "matchStrings": ["(?<depName>go\\.kenn\\.io/kit)/cmd/kennlint@(?<currentValue>v\\S+)"],
+      "datasourceTemplate": "go"
     }
   ]
 }
