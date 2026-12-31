@@ -188,8 +188,8 @@ struct Holder {
     }
   }
 };
-uint64_t WrittenBeside(const std::filesystem::path& disk, Holder holder) {
-  Driver driver{.disk = disk};
+uint64_t WrittenBeside(const std::filesystem::path& disk, Holder holder, int64_t rows = 28'000, Keys keys = Keys::Far) {
+  Driver driver{.disk = disk, .rows = rows, .keys = keys};
   driver.before_step = [&driver, holder = std::make_shared<Holder>(std::move(holder))](const auto& budget, OutputState& right) { (*holder)(driver, budget, right); };
   return driver.Run();
 }
@@ -198,6 +198,9 @@ void WhatIsReleasedDoesNotCount(const std::filesystem::path& disk) {
   // Nobody knows that it will be free. Or it is not, so that there is no room for the index after all.
   CHECK(WrittenBeside(disk, {.says_so = false}));
   CHECK(WrittenBeside(disk, {.lets_go = false}));
+  // This index is so small that it would fit into what is left. But the others have more than half already.
+  CHECK(WrittenBeside(disk, {.bytes = 9 << 18, .says_so = false, .lets_go = false}, 10'000, Keys::Close));
+  CHECK(!WrittenBeside(disk, {.bytes = 7 << 18, .says_so = false, .lets_go = false}, 10'000, Keys::Close));
   // So little is left that the rows go to disk while they still can.
   CHECK(WrittenBeside(disk, {.bytes = 15 << 18}));
 }
