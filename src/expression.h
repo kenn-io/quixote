@@ -749,6 +749,8 @@ struct ScanProjection {
   // What one context may read ahead of an ordered consumer, or 0. A scan without
   // a filter splits row groups that take more.
   uint64_t part_bytes = 0;
+  // That consumer keeps all rows. So a context never waits because it is too far ahead.
+  bool keeps_rows = false;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
 };

@@ -126,27 +126,32 @@ void OrderedRunAhead() {
   CHECK(values(any.Take()) == (std::vector<Cell>{1}) && any.empty());
 }
 
-// One context finishes many batches before the first one is there. It gets more slots for them as long as
-// there is memory, and the batches still leave in order.
+// One context finishes many batches before the first one is there, as with a large row group. It gets more slots for them as
+// long as there is memory, and the batches still leave in order. Then it takes the slots that are free again.
 void OrderedSlotsGrow() {
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   auto ledger = std::make_shared<MemoryLedger>();
-  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 10), small_budget = std::make_shared<QueryBudget>(ledger, 4096);
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20), small_budget = std::make_shared<QueryBudget>(ledger, 4096);
   BudgetResource resource(budget), little(small_budget);
   OrderedBatches window(3, 2, &resource);
   window.Reserve(0, 0, 1);
   std::set<size_t> slots{0};
-  for (int64_t ordinal = 1; ordinal <= 40; ++ordinal) {
+  for (int64_t ordinal = 1; ordinal <= 1000; ++ordinal) {
     const auto slot = window.SlotAhead(1);
     CHECK(slot % 3 == 1 && slots.insert(slot).second);
     window.Reserve(slot, ordinal, 1);
     window.Publish(slot, FixtureBatch(schema, {{ordinal}}), 5);
   }
-  CHECK(window.waiting_bytes() == 200 && !window.front_ready());
+  CHECK(window.waiting_bytes() == 5000 && !window.front_ready());
   window.Publish(0, FixtureBatch(schema, {{0}}));
-  for (int64_t ordinal = 0; ordinal <= 40; ++ordinal)
+  for (int64_t ordinal = 0; ordinal <= 1000; ++ordinal) {
     CHECK(Values(Table::FromBatches(schema, {*window.Take()})) == (std::vector<Cell>{ordinal}));
-  CHECK(window.empty() && window.waiting_bytes() == 0);
+    if (ordinal % 3 != 1) continue;
+    const auto slot = window.SlotAhead(1);
+    CHECK(slots.contains(slot) && window.available(slot));
+    window.Reserve(slot, 1001 + ordinal / 3, 1);
+  }
+  CHECK(window.count() == 334 && window.waiting_bytes() == 0);
 
   // Without memory for more slots, those that it has still work.
   OrderedBatches tight(3, 2, &little);

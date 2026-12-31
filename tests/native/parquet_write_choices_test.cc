@@ -713,7 +713,9 @@ void SmallBudgets(Files& files) {
   fits(8, 15 * K, numbers, {.compression = kPlain, .row_group_rows = 4096, .page_rows = 257});
   std::string sixteen = "i";
   for (int c = 1; c < 16; ++c) sixteen += ", i + " + std::to_string(c);
-  fits(32, 15 * K, files.Make(1, {}, sixteen), {.compression = kPlain, .row_group_rows = 1, .page_rows = 1});
+  // Each thread that can encode takes some memory before the first row. So their number must not depend on the CPUs alone.
+  for (const size_t threads : {32, 256})
+    fits(threads, 15 * K, files.Make(1, {}, sixteen), {.compression = kPlain, .row_group_rows = 1, .page_rows = 1});
   // The values of a page alone are larger than the limit, but not as deltas.
   for (const std::string type : {"BIGINT", "INTEGER"})
     for (const bool nullable : {false, true}) {
