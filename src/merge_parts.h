@@ -90,10 +90,10 @@ struct MergeHead {
 };
 
 // Appends rows in their order until one of the heads ends, or until there are `most` rows or `bytes` bytes. `room` says
-// whether the list can take one more. The number of a head stands for its batch. Returns the bytes of the rows.
+// whether the list can take one more. The number of a head stands for its batch.
 template <std::size_t most_heads, class Room>
-uint64_t MergeRows(std::span<MergeHead> heads, const KeyWords& words, uint64_t most, uint64_t bytes, const Room& room, std::pmr::vector<SortRow>& rows) {
-  if (heads.empty()) return 0;
+void MergeRows(std::span<MergeHead> heads, const KeyWords& words, uint64_t most, uint64_t bytes, const Room& room, std::pmr::vector<SortRow>& rows) {
+  if (heads.empty()) return;
   // Rows with equal keys follow their places in the input, or the order in which the runs came.
   const auto before = [&](std::size_t a, std::size_t b) {
     return words.Before(heads[a].row, heads[b].row, heads[a].places ? heads[a].place() < heads[b].place() : a < b);
@@ -111,7 +111,6 @@ uint64_t MergeRows(std::span<MergeHead> heads, const KeyWords& words, uint64_t m
     words.Read(head.row);
     least.Next(before);
   }
-  return taken;
 }
 
 // The last merge of a sort on disk, by several contexts. Borders between rows divide all runs into parts. A context takes
@@ -146,7 +145,10 @@ class MergeParts {
   // Divides the runs. False if fewer than two contexts can work with so many bytes. `largest` is that of the largest block.
   bool Plan(std::span<const Run> runs, std::size_t contexts, uint64_t bytes, uint64_t largest);
   // How many runs two contexts can merge with so much memory.
-  static uint64_t MostRuns(uint64_t bytes, uint64_t largest, uint64_t piece) { return bytes / 2 > 2 * piece ? (bytes / 2 - 2 * piece) / (2 * largest) : 0; }
+  static uint64_t MostRuns(const Schema& spill_schema, uint64_t bytes, uint64_t largest, uint64_t piece) {
+    const auto each = Overhead(spill_schema);
+    return bytes / 2 > 2 * (piece + each) ? (bytes / 2 - 2 * (piece + each)) / (2 * (largest + each)) : 0;
+  }
   // What it takes at most, from Plan() on.
   uint64_t bytes() const { return workers_.size() * each_ + most_waiting_; }
   std::size_t contexts() const { return workers_.size(); }
@@ -161,6 +163,8 @@ class MergeParts {
 
  private:
   static constexpr std::size_t kNone = SIZE_MAX;
+  // About what a batch takes beside its rows. With many columns or short blocks that can be more than the rows.
+  static uint64_t Overhead(const Schema& schema) { return 1024 + 256 * schema.fields.size(); }
   // The first row of a block.
   struct Border { uint32_t run, block; };
   // Where a part goes on in a run.

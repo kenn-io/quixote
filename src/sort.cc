@@ -726,7 +726,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_numbers_(resource_.get()),
@@ -1969,11 +1969,10 @@ class SortState {
     return spill_ordinals_ ? std::exchange(next_row_ordinal_, next_row_ordinal_ + rows) : next_batch_number_++;
   }
 
-  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows) const { return SliceBatch(batch, start, rows, plan_->schema); }
-  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows, const Schema& schema) const {
+  Batch SliceBatch(const Batch& batch, uint64_t start, uint64_t rows) const {
     std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
     for (auto& column : columns) column.offset += start;
-    return MakeSinkBatch(budget_, schema, rows, columns);
+    return MakeSinkBatch(budget_, plan_->schema, rows, columns);
   }
 
   // Whether the rest of the rows goes through a heap, after those that the sort has. That can take many times as long as to
@@ -2340,24 +2339,7 @@ class SortState {
   }
 
   uint64_t FrameBudget() const {
-    return std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
-  }
-
-  // A merge has a block of each run in memory, for each of its contexts. So with little memory, blocks are shorter than the
-  // pieces that the sort copies at once.
-  uint64_t BlockBytes() const {
-    return std::min(FrameBudget(), std::max<uint64_t>(8 * 1024, budget_->state()->limit / 256));
-  }
-
-  // How many rows from `start` on make a block. Not cut within a byte of a bitmap, which would have to be shifted.
-  uint64_t RowsOfBlock(const Batch& batch, uint64_t start) const {
-    const auto size = external_->sizes(batch);
-    const auto rows = batch.num_rows() - start, most = BlockBytes();
-    uint64_t count = 0;
-    if (external_->sizes.same()) count = most / size(0);
-    else for (uint64_t bytes = 0; count < rows && (bytes += size(start + count)) <= most;) ++count;
-    if (count >= rows) return rows;
-    return count > 8 ? count / 8 * 8 : std::max<uint64_t>(count, 1);
+    return std::min<uint64_t>(piece_bytes_, budget_->state()->limit / 32);
   }
 
   InvokeResult WriteFrame(QueryState& query, Batch batch) {
@@ -2367,26 +2349,15 @@ class SortState {
         if (contexts_ > 1) external_->index.emplace(resource_.get());
       }
       auto& file = *external_->destination;
-      // Without memory to cut the piece, it is one block.
-      std::pmr::vector<Batch> blocks(resource_.get());
-      if (external_->index && !GetsMemory([&] {
-            for (uint64_t row = 0, rows; row < batch.num_rows(); row += rows) {
-              rows = RowsOfBlock(batch, row);
-              if (rows == batch.num_rows()) break;
-              blocks.push_back(SliceBatch(batch, row, rows, external_->spill_schema));
-            }
-          })) blocks.clear();
-      for (const auto& block : blocks.empty() ? std::span(&batch, 1) : std::span<const Batch>(blocks)) {
-        const auto start = file.size();
-        SpillWriter::Write(file, block, budget_);
-        external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
-        if (!external_->index) continue;
-        const auto columns = Columns(block);
-        KeyBytes::Made key;
-        external_->keys.Make(columns, 0, key);
-        const auto place = spill_ordinals_ ? Load<uint64_t>(columns.back(), 0) : 0;
-        if (!GetsMemory([&] { external_->index->Add(start, block.num_rows(), key, place); })) external_->index.reset();
-      }
+      const auto start = file.size();
+      SpillWriter::Write(file, batch, budget_);
+      external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
+      if (!external_->index) return;
+      const auto columns = Columns(batch);
+      KeyBytes::Made key;
+      external_->keys.Make(columns, 0, key);
+      const auto place = spill_ordinals_ ? Load<uint64_t>(columns.back(), 0) : 0;
+      if (!GetsMemory([&] { external_->index->Add(start, batch.num_rows(), key, place); })) external_->index.reset();
     });
     return InvokeResult::Ready;
   }
@@ -2481,7 +2452,7 @@ class SortState {
   size_t RunsForParts() const {
     const auto& ext = *external_;
     if (contexts_ < 2 || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
-    return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(MergeBytes(), ext.largest_frame, FrameBudget()));
+    return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(ext.spill_schema, MergeBytes(), ext.largest_frame, FrameBudget()));
   }
 
   // Lets several contexts do the last merge, if there are enough blocks and memory for them. It is tried once.
@@ -2779,7 +2750,7 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
-  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_;
+  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
   SortClaims claims_;

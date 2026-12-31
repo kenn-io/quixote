@@ -117,13 +117,14 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   }
   // A context has a block of each run and makes one piece. While it does that, its part waits in memory, and so does the piece
   // that goes out. The larger a part, the fewer blocks are read twice: at the border, that is one of each run.
-  const uint64_t heads = runs.size() * largest;
-  each_ = heads + 2 * sort_.piece;
+  const auto overhead = Overhead(sort_.spill_schema);
+  const uint64_t heads = runs.size() * (largest + overhead), piece = sort_.piece + overhead;
+  each_ = heads + 2 * piece;
   contexts = std::min<uint64_t>(contexts, bytes / (each_ + heads));
   if (contexts < 2) return false;
   const auto part_bytes = std::min(4 * heads, bytes / contexts - each_);
   // With few blocks, rather read some twice than let contexts wait.
-  const auto usual = std::max<uint64_t>(1, all_bytes / blocks);
+  const auto usual = all_bytes / blocks + overhead;
   const uint64_t size = std::max<uint64_t>((runs.size() + 1) / 2, std::min(part_bytes / usual, blocks / (2 * contexts)));
   if (blocks < 2 * size) return false;
   runs_.assign(runs.begin(), runs.end());
@@ -146,7 +147,7 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   }
   if (parts() < 2) return false;
   contexts = std::min(contexts, parts());
-  most_waiting_ = std::min(bytes - contexts * each_, 2 * contexts * std::max(part_bytes, sort_.piece));
+  most_waiting_ = std::min(bytes - contexts * each_, 2 * contexts * std::max(part_bytes, piece));
   workers_.reserve(contexts);
   for (std::size_t i = 0; i < contexts; ++i) {
     auto& worker = workers_.emplace_back(std::make_shared<BudgetResource>(sort_.budget));
@@ -240,7 +241,7 @@ std::optional<Batch> MergeParts::Merge(Worker& worker, uint64_t& bytes) const {
     worker.rows.reserve(std::max<std::size_t>(256, 2 * worker.rows.capacity()));
     return true;
   };
-  bytes = MergeRows<most_runs>(worker.heads, sort_.words, 32768, sort_.piece, room, worker.rows);
+  MergeRows<most_runs>(worker.heads, sort_.words, 32768, sort_.piece, room, worker.rows);
   auto merged = MaterializeRows(sort_.budget, worker.resource.get(), sort_.plan.schema, worker.batches, worker.rows, sort_.narrow);
   for (std::size_t i = 0; i < worker.heads.size(); ++i) {
     const auto run = worker.runs[i];
@@ -251,6 +252,7 @@ std::optional<Batch> MergeParts::Merge(Worker& worker, uint64_t& bytes) const {
     ++cursor.block, cursor.row = 0;
   }
   worker.batches.clear();
+  bytes = OwnedBytes(merged, *sort_.budget) + Overhead(sort_.plan.schema);
   return merged;
 }
 

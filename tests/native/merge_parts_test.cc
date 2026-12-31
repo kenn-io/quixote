@@ -32,7 +32,7 @@ struct Directory {
 
 // The tables have few rows, so all sizes are small.
 struct SmallSteps {
-  SmallSteps() { sort_step_rows = {.order = 700, .output = 300, .heaps = 2048, .spill_heap = 2048, .free = 1 << 10}; }
+  explicit SmallSteps(size_t piece = 2 << 10) { sort_step_rows = {.order = 700, .output = 300, .heaps = 2048, .spill_heap = 2048, .free = 1 << 10, .piece = piece}; }
   ~SmallSteps() { sort_step_rows = {}; }
 };
 
@@ -70,8 +70,8 @@ struct Outcome { std::vector<std::string> rows; uint64_t written = 0, most = 0; 
 
 // Runs a query. For a stream, `seed` decides in which order the steps come, and between two batches the reader lets everything
 // run that can. A table is made by threads.
-Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk) {
-  const SmallSteps small;
+Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk, size_t piece = 2 << 10) {
+  const SmallSteps small(piece);
   auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
   if (collect) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
   else order->Seed(seed);
@@ -144,8 +144,8 @@ void RandomSorts(const std::filesystem::path& disk) {
 // Whoever takes one batch at a time and does nothing in between must not make all parts wait in memory.
 void ASlowReader(const std::filesystem::path& disk) {
   const std::string sql = "SELECT i, a, i * 3 AS c, i * 5 AS d FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
-  for (const uint64_t memory : {1 << 20, 2 << 20}) {
-    const auto got = OnDisk(sql, 6, memory, 1, false, disk);
+  for (const uint64_t memory : {2 << 20, 4 << 20}) {
+    const auto got = OnDisk(sql, 6, memory, 1, false, disk, 16 << 10);
     std::cout << "  " << (memory >> 10) << " KiB: at most " << (got.most >> 10) << " KiB in use, " << (got.written >> 10) << " KiB written" << std::endl;
     CHECK(got.divided && got.rows.size() == 150'000 && got.written > 150'000 * 16);
     CHECK(got.most < memory * 3 / 4);  // The merge has half, and the batches of the reader come on top.
@@ -155,8 +155,8 @@ void ASlowReader(const std::filesystem::path& disk) {
 // Equal keys can be cut anywhere: no part gets much more than its share, and the contexts divide the work.
 void AllKeysEqual(const std::filesystem::path& disk) {
   const std::string sql = "SELECT i, a, i * 3 AS c FROM " + From(100'000, "i, 7 AS a") + " ORDER BY a";
-  const auto got = OnDisk(sql, 6, 1 << 20, 5, false, disk);
-  CHECK(got.divided && got.most < 768 << 10 && got.rows == InMemory(sql));
+  const auto got = OnDisk(sql, 6, 2 << 20, 5, false, disk, 16 << 10);
+  CHECK(got.divided && got.most < 1536 << 10 && got.rows == InMemory(sql));
 }
 }  // namespace
 

@@ -42,6 +42,8 @@ struct SortStepRows {
   std::size_t spill_heap = 16384;
   // The bytes for each context that a sort leaves free while it takes in rows, if it can write to disk.
   std::size_t free = 16 << 20;
+  // The most bytes that a sort copies and writes to disk at once. That is a block of a run.
+  std::size_t piece = 256 << 10;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
