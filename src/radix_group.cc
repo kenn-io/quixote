@@ -430,6 +430,13 @@ size_t RadixGroupState::TableLimit(const BoundPlan& plan, size_t contexts, size_
   return std::max(UsualLimit(contexts), static_cast<size_t>(fits));
 }
 
+namespace {
+// What the buffers of all contexts and the first lookups of the partitions take.
+uint64_t FirstBytes(uint64_t contexts, uint64_t partitions, uint64_t chunk_rows, uint64_t row_bytes) {
+  return contexts * partitions * chunk_rows * row_bytes + partitions * (32ULL << 10);
+}
+}  // namespace
+
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
     const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes,
     std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries) {
@@ -437,11 +444,7 @@ std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
   const size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts * 8), 16, 128);
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
-      // Staging buffers across all workers + initial SwissTable/TempVectorStack overhead.
-      const uint64_t staging = static_cast<uint64_t>(contexts) * p * chunk * layout.row_stride;
-      const uint64_t per_part = static_cast<uint64_t>(p) * (32ULL << 10);
-      const uint64_t total = staging + per_part;
-      if (headroom_bytes >= total * 4) return std::pair{p, chunk};
+      if (headroom_bytes >= FirstBytes(contexts, p, chunk, layout.row_stride) * 4) return std::pair{p, chunk};
     }
   }
   return std::nullopt;
@@ -2306,32 +2309,37 @@ bool RadixGroupState::DrainQueue(size_t p, size_t max_rows) {
   return true;
 }
 
-void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen) {
+void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen, uint64_t headroom_bytes) try {
+  const auto further = std::min<size_t>(256, std::bit_ceil(4 * workers_.size()));
+  if (headroom_bytes / 4 < FirstBytes(workers_.size(), num_partitions_ + further, chunk_rows_, layout_.row_stride)) return;
   constexpr size_t kSample = 8192;
   std::pmr::vector<uint64_t> sample(table_resource_);
   for (size_t id = 0, step = std::max<size_t>(1, seen.size() / kSample); id < seen.size(); id += step) sample.push_back(seen.RadixKeyHash(id, keys));
   std::ranges::sort(sample);
-  std::pmr::vector<size_t> crowded(table_resource_);
+  std::pmr::vector<std::atomic<bool>> crowded(num_partitions_, crowded_.get_allocator());
   size_t in_crowds = 0;
   for (size_t first = 0, next = 0; first < sample.size(); first = next) {
     while (next < sample.size() && sample[next] == sample[first]) ++next;
     if ((next - first) * workers_.size() <= sample.size()) continue;
-    crowded.push_back(sample[first] >> part_shift_);
+    crowded[sample[first] >> part_shift_].store(true, std::memory_order_relaxed);
     in_crowds += next - first;
   }
   if (in_crowds > sample.size() - sample.size() / 4) return;
-  dividing_keys_ = keys;
-  const auto further = std::min<size_t>(256, std::bit_ceil(4 * workers_.size()));
-  further_shift_ = 64 - static_cast<unsigned>(std::countr_zero(further));
   // The groups of a target point into it, so it could not move later.
-  std::pmr::vector<GroupContext>(num_partitions_ + further + 1, targets_.get_allocator()).swap(targets_);
-  std::pmr::vector<std::atomic<bool>>(num_partitions_, crowded_.get_allocator()).swap(crowded_);
-  for (const auto p : crowded) crowded_[p].store(true, std::memory_order_relaxed);
-  while (partitions_.size() < targets_.size()) partitions_.emplace_back(table_resource_);
+  std::pmr::vector<GroupContext> targets(num_partitions_ + further + 1, targets_.get_allocator());
+  while (partitions_.size() < targets.size()) partitions_.emplace_back(table_resource_);
   for (auto& w : workers_) {
-    while (w.staging.size() < targets_.size()) w.staging.emplace_back(table_resource_);
-    w.own_part.resize(targets_.size());
+    while (w.staging.size() < targets.size()) w.staging.emplace_back(table_resource_);
+    w.own_part.resize(targets.size());
   }
+  // Nothing fails from here on.
+  targets_.swap(targets);
+  crowded_.swap(crowded);
+  further_shift_ = 64 - static_cast<unsigned>(std::countr_zero(further));
+  dividing_keys_ = keys;
+} catch (const EngineError& error) {
+  // Without memory for the further partitions, all keys choose the partition of a tuple. Those that are there already stay empty.
+  if (error.code() != ErrorCode::ResourceLimit) throw;
 }
 
 bool RadixGroupState::LookedUp() {

@@ -594,8 +594,9 @@ struct GroupSpill {
 // the tuples of a partition once they are distinct. The next stage then adds up
 // a few counts in place of every tuple. So one prefix can spread over several
 // partitions. If none does, which is the usual case, the next stage has nothing
-// left to do: see OutputState::keys_once and RadixGroupState::DivideByPrefix. Null is a key in both stages; two null suffixes still represent
-// just one distinct tuple, which COUNT(b) leaves out.
+// left to do: see OutputState::keys_once and RadixGroupState::DivideByPrefix.
+// Null is a key in both stages; two null suffixes still represent just one
+// distinct tuple, which COUNT(b) leaves out.
 bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
   if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit || distinct.single_row ||
       !count.aggregate || !count.predicates.empty() || count.keys.empty() ||
@@ -2048,7 +2049,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
-            if (prefix_ && !rows_wait) radix_->DivideByPrefix(prefix_->keys.size(), g);
+            if (prefix_ && !rows_wait) radix_->DivideByPrefix(prefix_->keys.size(), g, headroom);
             if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt);
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();

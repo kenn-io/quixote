@@ -395,14 +395,15 @@ class RadixGroupState {
   // that most tuples start a prefix, which leaves little to add up.
   bool CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows = 32768);
   // Before the first row: all tuples with the same first keys come to one partition, so that CountPrefixes can count all of them there.
-  // `seen` has the tuples of the first rows of one context. Does nothing if a few prefixes have most of these.
+  // `seen` has the tuples of the first rows of one context. Does nothing if a few prefixes have most of these, or if there is too little
+  // memory for the further partitions, of which `headroom_bytes` are free as for ChooseConfig.
   //
   // A prefix can have so many tuples that the one context of its partition would work much longer than the others. Such a partition is
   // crowded: further rows for it go to further partitions, which all keys choose. It is crowded from the start if a prefix has more of
   // `seen` than the share of one context, and else as soon as rows reach it faster than one context can group them. Then a tuple can be
   // in the crowded partition and in a further one. So once all workers are flushed, all contexts together look up the tuples of the
   // crowded partitions in the further ones, and those that are there too count only there. JoinCounts adds up what both have counted.
-  void DivideByPrefix(size_t keys, const GroupState& seen);
+  void DivideByPrefix(size_t keys, const GroupState& seen, uint64_t headroom_bytes);
   // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
   bool LookedUp();
   // Under the lock: a step, or SIZE_MAX if there is none for now.
