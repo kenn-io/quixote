@@ -2808,6 +2808,14 @@ class SortState {
     return true;
   }
 
+  // The rows of the last merge go to the next stage, which needs some memory for its own batches. A merge that only just fits
+  // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
+  bool LeavesNothingAbove() const {
+    return budget_->state()->StaysShort([&] {
+      return budget_->state()->Available() < std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
+    });
+  }
+
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
   bool RoomForRow() {
     return order_.rows.size() < order_.rows.capacity() || GetsMemory([&] { order_.rows.reserve(2 * order_.rows.capacity()); });
@@ -2837,6 +2845,7 @@ class SortState {
             }
             run.eof = !run.head;
             run.row = 0;
+            if (external_->final_merge && !external_->emitted && LeavesNothingAbove()) MergeFewer(have + 1);
           });
           return InvokeResult::Ready;
         }

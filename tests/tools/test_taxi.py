@@ -122,14 +122,14 @@ def test_run_measures_every_query_and_stops_at_a_wrong_answer(
     assert not (results / "taxi.json").exists()
 
 
-def test_total_is_the_sum_of_the_medians() -> None:
+def test_total_is_the_sum_of_the_fastest_runs() -> None:
     runs = {
-        query.name: [benchdb_runner.Run(time=time, cpu=2 * time, memory=5, disk=7) for time in (1.0, 9.0, 2.0)]
+        query.name: [benchdb_runner.Run(time=time, cpu=2 * time, memory=5, disk=7) for time in (2.0, 9.0, 1.0)]
         for query in QUERIES
     }
     records = {record["tags"]["name"]: record["stats"]["data"] for record in benchdb_runner.records(runs)}
-    assert records["taxi-time-total"] == [2.0 * len(QUERIES)]
-    assert records["taxi-cpu-total"] == [4.0 * len(QUERIES)]
+    assert records["taxi-time-total"] == [1.0 * len(QUERIES)]
+    assert records["taxi-cpu-total"] == [2.0 * len(QUERIES)]
     assert records["taxi-disk-total"] == [7 * len(QUERIES)]
 
 

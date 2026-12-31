@@ -395,7 +395,7 @@ class Pusher {
           });
         };
         if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.saves});
-        else if (auto expr = right_free && !join.asof ? in(true) : std::nullopt)
+        else if (auto expr = right_free && !join.asof && !join.one_partner ? in(true) : std::nullopt)
           right.push_back({std::move(*expr), condition.saves});
       }
       // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
