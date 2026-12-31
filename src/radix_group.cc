@@ -228,6 +228,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
       default: layout.foldable = false;
     }
   }
+  const auto& number = *plan.keys.front();
+  layout.counts_of_number = K == 1 && layout.mergeable && layout.keys.front().kind == KeyKind::Fixed64 && HasLane(number.type) &&
+      !number.type.is_floating() && number.type.id() != TypeId::Decimal128 &&
+      std::ranges::all_of(layout.aggs, [](const auto& agg) { return agg.kind == AggKind::CountRows; });
   return layout;
 }
 
@@ -1057,6 +1061,55 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
   return 0;
 }
 
+// Hands over a tile of a grouping that only counts the rows of one whole number. A row needs so little work here that a loop
+// for each step of it, as in ScatterBatch, takes most of the time. So this is one loop for all steps. It leaves the same rows
+// in the partitions.
+template <class T>
+void RadixGroupState::ScatterNumber(WorkerState& w, const Vector& v, size_t rows, Selection selection, const auto& batch_row) {
+  constexpr uint64_t kPresent = uint64_t{1} << 32, kRepeat = uint64_t{1} << (8 * kRepeatOffset);
+  static_assert(kLaneBlock <= kMaxRepeats + 1);  // A run ends with its block, so its length fits.
+  const size_t stride = layout_.row_stride, offset = layout_.keys.front().offset;
+  LaneBlock lanes;
+  for (size_t first = 0; first < rows; first += kLaneBlock) {
+    const LaneRows block{first, std::min<uint64_t>(kLaneBlock, rows - first), selection ? selection->data() + first : nullptr};
+    LoadLanes(v, block, lanes);
+    const auto valid = [&](size_t i) { return !v.validity || IsValid(v, selection ? uint64_t{(*selection)[first + i]} : first + i); };
+    for (size_t i = 0; i < block.count;) {
+      const size_t begin = i;
+      const bool present = valid(i);
+      const T key = present ? static_cast<T>(lanes[i]) : T{0};
+      while (++i < block.count && valid(i) == present && (!present || static_cast<T>(lanes[i]) == key)) {}
+      const uint64_t hash = MixRadixHash64(RadixStepHash(0, RadixNumericLaneHash(key, present)));
+      const size_t p = static_cast<uint8_t>(hash >> part_shift_);
+      if (w.own_part[p]) [[unlikely]] {
+        for (size_t r = begin; r < i; ++r) w.own_rows.push_back(batch_row(first + r));
+        continue;
+      }
+      // The first word of the staged row: hash, validity, repeats.
+      const uint64_t head = static_cast<uint32_t>(hash) | (present ? kPresent : 0) | (i - begin - 1) * kRepeat;
+      const uint32_t tag = static_cast<uint32_t>(hash >> 32) & 0xffff0000u;
+      uint32_t& entry = w.recent[(hash >> 20) & (kRecentSlots - 1)];
+      auto& st = w.staging[p];
+      const size_t place = entry & 0xffff;
+      if (place && place <= st.count && (entry & 0xffff0000u) == tag) {
+        auto* staged = st.rows.data() + (place - 1) * stride;
+        const uint64_t there = LoadWord(staged);
+        const size_t repeats = static_cast<uint8_t>(staged[kRepeatOffset]) + (i - begin);
+        if (!((there ^ head) & (kRepeat - 1)) && LoadSlot<T>(staged + offset) == key && repeats <= kMaxRepeats) {
+          staged[kRepeatOffset] = static_cast<std::byte>(repeats);
+          continue;
+        }
+      }
+      if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+      auto* to = st.rows.data() + size_t{st.count} * stride;
+      std::memcpy(to, &head, sizeof(head));
+      std::memcpy(to + offset, &key, sizeof(key));
+      if (++st.count == chunk_rows_) FlushChunkToPartition(w, p);
+      else entry = tag | st.count;
+    }
+  }
+}
+
 std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
                                                         std::span<const Column> input, uint64_t begin,
                                                         uint64_t count, Selection selection,
@@ -1099,6 +1152,20 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     auto batch_row = [&](size_t r) -> uint32_t {
       return selection ? (*selection)[tile_start + r] : static_cast<uint32_t>(tile_start + r);
     };
+
+    const auto evaluate = [&](const BoundExpr& expr) {
+      if (expr.op == Op::Column) return ColumnVector(expr.type, input[expr.column], eval_begin);
+      scratch.next = 0;
+      const auto v = Evaluate(scratch, expr, input, eval_begin, eval_count, tile_sel);
+      if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
+        ThrowFailure(scratch, expr, input, eval_begin, eval_count, *err);
+      return v;
+    };
+    if (layout_.counts_of_number) {
+      const auto v = evaluate(*plan_.keys.front());
+      WithSlotType(layout_.keys.front().bytes, [&](auto lane) { ScatterNumber<decltype(lane)>(w, v, tile_n, tile_sel, batch_row); });
+      continue;
+    }
 
     std::byte* rows_base = w.tile_rows.data();
     // From here on, `n` staged rows of the tile, each for the row `row_at` or for the run that starts there.
@@ -1215,15 +1282,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         // Fixed64 key: fast direct ColumnVector path when expr is a plain non-floating non-decimal column.
         const bool is_float = expr.type.is_floating();
         const bool is_dec = expr.type.id() == TypeId::Decimal128;
-        Vector v;
-        if (expr.op == Op::Column) {
-          v = ColumnVector(expr.type, input[expr.column], eval_begin);
-        } else {
-          scratch.next = 0;
-          v = Evaluate(scratch, expr, input, eval_begin, eval_count, tile_sel);
-          if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
-            ThrowFailure(scratch, expr, input, eval_begin, eval_count, *err);
-        }
+        const auto v = evaluate(expr);
         if (!is_float && !is_dec && HasLane(expr.type)) {
           LoadTile(v, tile_sel, n, w.tile_lanes);
           WithSlotType(slot.bytes, [&](auto lane) {
