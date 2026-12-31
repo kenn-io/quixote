@@ -2193,7 +2193,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
-      source.leaves.push_back({plan->slots[leaf], type_order});
+      source.leaves.push_back({plan->slots[leaf], type_order, encodings[l].fixed_length()});
     }
   }
   if (!left_out.empty()) {
@@ -2682,13 +2682,13 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
     extent.plain += plain;
     // The encoded size says little about the decoded one: a dictionary has each value once.
     const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
-    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
+    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY || leaf.fixed_length : type.has_byte_offsets();
     double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
     double most = 0, text_bytes = plain;
     if (!text) {
       decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
-    } else if (const auto each = (*sources_)[c].encoding.fixed_length()) {
-      text_bytes = values * each;
+    } else if (leaf.fixed_length) {
+      text_bytes = values * leaf.fixed_length;
     } else if (chunk.string_bytes) {
       text_bytes = static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
     } else if (!chunk.literal_strings) {

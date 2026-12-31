@@ -14,6 +14,7 @@
 #include "chosen_order.h"
 #include "group_look.h"
 #include "parquet_answers.h"
+#include "parquet_field_ids.h"
 #include "parquet_pages.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
@@ -361,6 +362,37 @@ void RepeatedTextsNeedMemory() {
   }
 }
 
+// Bytes of a fixed length have no lengths in the file, also inside a struct. If a query needs the whole struct, it reads them there.
+void FixedBytesInAStructNeedMemory() {
+  const Looks looks(true);
+  // The rows share 50 values, so the file is small.
+  const auto file = [](size_t width) {
+    std::vector<int64_t> keys, numbers;
+    PageColumn bytes{PageType("b", format::Type::FIXED_LEN_BYTE_ARRAY), {}, Coding::Dictionary};
+    bytes.type.__set_type_length(static_cast<int32_t>(width));
+    for (int64_t r = 0; r < kRows; ++r) keys.push_back(r * 7919 % 8000), numbers.push_back(r), bytes.values.push_back(std::string(width, static_cast<char>(r % 50)));
+    return WithFooter(*MakeFile({Integers("k", keys), Integers("x", numbers), std::move(bytes)}, {.group_rows = 3000, .page_rows = 100}), [](format::FileMetaData& footer) {
+      format::SchemaElement group;
+      group.__set_name("st");
+      group.__set_num_children(1);
+      group.__set_repetition_type(format::FieldRepetitionType::REQUIRED);
+      footer.schema.insert(footer.schema.begin() + 3, group);
+      for (auto& row_group : footer.row_groups) row_group.columns[2].meta_data.__set_path_in_schema({"st", "b"});
+    });
+  };
+  const auto groupings = [&](size_t width, uint64_t limit) {
+    Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
+    session.RegisterQuery("t", ScanParquet(session, std::vector{InMemory(file(width))}));
+    const auto answer = session.Sql("SELECT k, count(DISTINCT x) AS n, count(st) AS c, min(st.b) AS b FROM t GROUP BY k").Collect({.profile = true});
+    CHECK(answer.num_rows() == 8000);
+    return Groupings(*answer.profile());
+  };
+  CHECK(groupings(300, 512 << 20) == 2);
+  // One step keeps 10,000 bytes for each of 8,000 groups, and that fits from about 300 MiB on. The first of two steps keeps them for
+  // each of 24,000 rows.
+  CHECK(groupings(10000, 360 << 20) == 1);
+}
+
 // Counts the reads, and fails at one that the test chooses.
 struct WatchedFile final : parquet_scan::File {
   explicit WatchedFile(const std::string& path) : file(parquet_scan::OpenFile(path)) {}
@@ -667,6 +699,7 @@ int main() {
     RUN(WhatNobodySawNeedsMemory(folder));
     RUN(SharedRowsHaveNoLengths(folder, tables));
     RUN(RepeatedTextsNeedMemory());
+    RUN(FixedBytesInAStructNeedMemory());
     RUN(NoQueryFailsBecauseOfALook(folder, tables));
     RUN(ProfilesKnowTheStepsOfEachBranch(folder, tables));
     RUN(NobodyLooksForNoRows(folder));

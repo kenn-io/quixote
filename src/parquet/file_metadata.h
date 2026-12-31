@@ -97,7 +97,7 @@ class FooterColumns {
   // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
   // file does not have has no leaves.
   struct Source {
-    struct Leaf { size_t slot; bool type_order; };
+    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; };  // The last one as in ValueEncoding.
     Type type;
     std::vector<Leaf> leaves;
     ValueEncoding encoding{0, false};  // Of a column that is not nested.
