@@ -122,6 +122,11 @@ void ManyGroupsTakeTwoSteps(const Folder& folder, const Tables& tables) {
     // They also rule out a quarter of the rows here, or all others.
     RowsForGroupLook() = 10000;
     CHECK(plan("each", "rows WHERE r >= 6000").find("in one or two steps") != std::string::npos && plan("each", "rows WHERE r < 6000").find("in one or two steps") == std::string::npos);
+    // Here the filter leaves so few rows that it does not matter how many groups there are. Then the statistics decide, if there are any.
+    const auto few_rows = [&](const std::string& table) {
+      return Groupings(*session.Sql("SELECT number, count(DISTINCT x) AS xs, count(*) AS n FROM " + table + " WHERE a % 50 = 7 GROUP BY number").Collect({.profile = true}).profile());
+    };
+    CHECK(few_rows("rows") == (disk.empty() ? 1 : 2) && few_rows("memory") == 1);
     // The file has a small dictionary for this one. The other is in order, and takes even less.
     CHECK(plan("side").find("-> group [") != std::string::npos && plan("mostly").find("-> group in one or two steps [") != std::string::npos);
   }
