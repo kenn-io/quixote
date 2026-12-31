@@ -1368,11 +1368,12 @@ class TableChecker {
     constexpr std::size_t kMostNodes = 100;  // As in LookUp().
     // Whoever writes a function or a table with parameters does not know what its names stand for, so there nothing is refused.
     if (node.place.use || !IsWritten(a) || !IsWritten(b) || left.nodes > kMostNodes || right.nodes > kMostNodes) return;
-    // A line above can give a column another name. What the program has asked about it does not make it another value.
+    // A line above can give a column another name. What the program has asked about it does not make it another value. Two definitions with one
+    // calculation are two values, as two `let` are.
     const auto described = [&](const Value* value) {
       while (value->op == Op::Own && renames_.contains(value->step)) value = std::get<ValuePtr>(out_.steps[value->step]).get();
       std::string out;
-      if (Reads(*value, std::string::npos).second) Describe(*value, out, false);
+      if ((value->parts.empty() || a.text == b.text) && Reads(*value, std::string::npos).second) Describe(*value, out, false);
       return out;
     };
     const auto one = described(&left);
@@ -1393,7 +1394,10 @@ class TableChecker {
       hint = "a name by itself is that of the current row, as in " + example;
     } else {
       const bool equal = sign == "==" || sign == "<=" || sign == ">=" || sign == "from" || sign == "through";
-      hint = sign == "same as" || (equal && !left.type.optional) ? "so this is always true" : equal ? "this only says whether the value is there. For that write `" + name + " is present`" : "so this is never true";
+      if (equal && node.kind == Node::Kind::Between && !node.lower_word.empty() && !node.upper_word.empty())
+        hint = "so this `" + std::string(sign) + "` leaves nothing out";  // The other bound can.
+      else
+        hint = sign == "same as" || (equal && !left.type.optional) ? "so this is always true" : equal ? "this only says whether the value is there. For that write `" + name + " is present`" : "so this is never true";
     }
     Refuse(node.place, "both sides are the same value", hint);
   }

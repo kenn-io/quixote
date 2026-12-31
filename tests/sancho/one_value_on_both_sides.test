@@ -176,10 +176,21 @@ input trades
   venue : text
 
 table r: each row of trades
-  let twice = size * 2
   y = 1 if size from 3 through size else 2
 ----
-line 10, column 17: both sides are the same value
+line 9, column 17: both sides are the same value
+    so this `through` leaves nothing out
+
+program error Invalid
+input trades
+  key id : int
+  size : int
+  define twice = size * 2
+
+table r: each row of trades
+  y = 1 if twice through twice else 2
+----
+line 7, column 18: both sides are the same value
     so this is always true
 
 # Where a value can be missing, this said whether it is there. There are words for that.
@@ -268,11 +279,14 @@ let high = 5
 input trades
   key id : int
   size : int
+  define half = size / 2
+  define again = size / 2
 
 table r: each row of trades where low == high
   let one = size * 2
   let two = size * 2
-  y = 1 if one == two and size + 1 > size + 1 else 2
+  let other = again
+  y = 1 if one == two and half != again and other != half and size + 1 > size + 1 else 2
 ----
 id int64  y int64
 1         2
