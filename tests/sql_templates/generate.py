@@ -37,7 +37,7 @@ MARK = "# Written by tests/sql_templates/generate.py from the template "
 
 SQL_NAMES = {"int8": "TINYINT", "int16": "SMALLINT", "int32": "INTEGER", "int64": "BIGINT", "uint8": "UTINYINT", "uint16": "USMALLINT", "uint32": "UINTEGER", "uint64": "UBIGINT",
              "float32": "FLOAT", "float64": "DOUBLE", "boolean": "BOOLEAN", "utf8": "VARCHAR", "binary": "BLOB", "date32": "DATE", "timestamp(s)": "TIMESTAMP_S",
-             "timestamp(ms)": "TIMESTAMP_MS", "timestamp(us)": "TIMESTAMP", "timestamp(ns)": "TIMESTAMP_NS", "timestamp(us, UTC)": "TIMESTAMPTZ", "time64(us)": "TIME"}
+             "timestamp(ms)": "TIMESTAMP_MS", "timestamp(us)": "TIMESTAMP", "timestamp(ns)": "TIMESTAMP_NS", "timestamp(us, UTC)": "TIMESTAMPTZ", "time64(us)": "TIME", "duration(us)": "INTERVAL"}
 
 
 def sql_name(kind):

@@ -26,6 +26,7 @@ VALUES = {
     pa.float32(): [-1.5, 7.0, None, float("inf"), 2.0**-149], pa.float64(): [-0.1, 7.0, None, float("-inf"), 1e300],
     pa.date32(): [dt.date(1677, 12, 1), dt.date(1970, 1, 1), None, dt.date(2262, 1, 1)], times("ms"): [-1, 0, None, 10**12], times("us"): [-1, 0, None, 10**15], times("ns"): [-1, 0, None, 10**18],
     pa.timestamp("ms", "UTC"): [-1, 0, None, 10**12], pa.timestamp("us", "UTC"): [-1, 0, None, 10**15],
+    pa.duration("s"): [-1, 0, None, 10**9], pa.duration("ms"): [-1500, 7, None, 10**12], pa.duration("us"): [-1500, 7, None, 10**15], pa.duration("ns"): [-1500, 7, None, 10**18],
     pa.time32("ms"): [0, 1, None, 86_399_999], pa.time64("us"): [0, 1, None, 86_399_999_999], pa.time64("ns"): [0, 1, None, 86_399_999_999_999],
     pa.decimal128(5, 2): [Decimal("-1.25"), 0, None, Decimal("999.99")], pa.decimal128(12, 2): [Decimal("-1.25"), 0, None, Decimal("9999999999.99")], pa.decimal128(12, 3): [Decimal("0.125"), None],
     pa.string(): ["", "a", None], pa.large_string(): ["", "b", None], pa.binary(): [b"", b"\xff", None], pa.bool_(): [True, None, False],
@@ -93,6 +94,8 @@ def test_every_pair_of_types(session, tmp_path, form):
             expected = rows(session.sql(f"SELECT x FROM '{paths[0]}' UNION ALL SELECT x FROM '{paths[1]}'")).column("x")
         except TypeError:
             expected = None
+        if pa.int64() in (one, other) and any(map(pa.types.is_duration, (one, other))):
+            expected = pa.array(VALUES[one] + VALUES[other], pa.int64())  # A file does not say that its numbers are lengths of time.
         try:
             got = rows(session.scan_parquet(paths, columns=["x"], union_by_name=True)).column("x")
         except ValueError as error:
@@ -113,11 +116,13 @@ def test_every_pair_of_types(session, tmp_path, form):
                 found = rows(session.sql(query.format(read(paths, union_by_name="true")))).column("x")
                 wanted = [x for x in got.to_pylist() if x is not None and {"<": x < value, "=": x == value, ">=": x >= value}[operator]]
                 assert sorted(found.to_pylist()) == sorted(wanted), (one, other, operator, value)
-    # Numbers but for UINT64 beside a type with a sign, dates beside timestamps, timestamps, times, and decimals and texts.
-    assert joined == (10 * 9 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 2 + 2
+    # Numbers but for UINT64 beside a type with a sign, dates beside timestamps, timestamps, times, lengths of time, also beside BIGINT,
+    # and decimals and texts.
+    assert joined == (10 * 9 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 4 * 3 + 2 * 4 + 2 + 2
 
 
 @pytest.mark.parametrize("kinds", [(pa.int64(), pa.uint64(), pa.float64()), (pa.uint64(), pa.int8(), pa.float32()), (pa.int8(), pa.uint8(), pa.uint32()), (pa.date32(), times("ns"), pa.timestamp("ms", "UTC")),
+                                   (pa.duration("s"), pa.duration("ns"), pa.duration("ms")), (pa.duration("ms"), pa.int64(), pa.duration("ms")), (pa.nulls(1).type, pa.duration("us"), pa.duration("s")),
                                    (pa.nulls(1).type, pa.int16(), pa.float32()), (pa.string(), pa.nulls(1).type, pa.large_string())], ids=str)
 def test_the_order_of_the_files_does_not_matter(session, tmp_path, kinds):
     paths = [tmp_path / f"{i}.parquet" for i in range(3)]
@@ -125,6 +130,72 @@ def test_the_order_of_the_files_does_not_matter(session, tmp_path, kinds):
         pq.write_table(pa.table({"i": [i], "x": pa.nulls(1) if pa.types.is_null(kind) else pa.array(["7" if pa.types.is_large_string(kind) or pa.types.is_string(kind) else 7], kind)}), path)
     answers = {str((result.schema.field("x").type, sorted(zip(result["i"].to_pylist(), ticks(result["x"]))))) for order in itertools.permutations(paths) for result in [rows(session.scan_parquet(list(order), union_by_name=True))]}
     assert len(answers) == 1, answers
+
+
+def test_lengths_of_time(session, tmp_path):
+    """Each file is compared in the unit of all, and its row groups are left out in its own one."""
+    ends = [-1500, -1, 0, 1, 1499, 1500, 1501, 86_400_000]
+    lengths = {unit: [end * 1000 // per for end in ends if end * 1000 % per == 0] for unit, per in (("s", 10**6), ("ms", 1000), ("us", 1))}
+    paths = []
+    for unit, values in lengths.items():
+        paths.append(str(tmp_path / f"{unit}.parquet"))
+        pq.write_table(pa.table({"x": pa.array(values, pa.duration(unit)), "k": [unit] * len(values)}), paths[-1], row_group_size=1)
+    known = [(unit, value * per) for unit, per in (("s", 10**6), ("ms", 1000), ("us", 1)) for value in lengths[unit]]
+    source = read(paths, union_by_name="true")
+    for text, micros in (("1.5 seconds", 1_500_000), ("0.0005 seconds", 500), ("1 day", 86_400_000_000), ("-1.5 seconds", -1_500_000)):
+        for operator, holds in (("=", lambda x: x == micros), ("<", lambda x: x < micros), (">=", lambda x: x >= micros)):  # noqa: B023
+            found = rows(session.sql(f"SELECT k, x FROM {source} WHERE x {operator} '{text}'"))
+            assert found["x"].type == pa.duration("us") and sorted(zip(found["k"].to_pylist(), ticks(found["x"]))) == sorted(row for row in known if holds(row[1])), (operator, text)
+    assert ticks(rows(session.sql(f"SELECT sum(x) AS s FROM {source}"))["s"]) == [sum(x for _, x in known)]
+    # Without the option, only the column fails. Beside a file with numbers, two units have no type at all.
+    numbers = tmp_path / "n.parquet"
+    pq.write_table(pa.table({"x": [5], "k": ["n"]}), numbers)
+    for order in itertools.permutations([*paths[1:], str(numbers)]):
+        for options in ({}, {"union_by_name": "true"}):
+            assert rows(session.sql(f"SELECT count(*) AS n FROM {read(order, **options)}")).to_pylist() == [{"n": 17}]
+            with pytest.raises(ValueError, match=r"cannot read the column 'x' of these Parquet files together: it is duration.* and duration.*Read these files apart"):
+                session.sql(f"SELECT x FROM {read(order, **options)}")
+    far = write(tmp_path, far={"x": pa.array([10**12], pa.duration("s"))}, near={"x": pa.array([1], pa.duration("ns"))})
+    with pytest.raises(ValueError, match=r"outside of the range of its type duration\(ns\), in file .*far.parquet"):
+        rows(session.scan_parquet(far, union_by_name=True))
+
+
+@pytest.mark.parametrize("options", [{}, {"union_by_name": "true"}], ids=["plain", "union_by_name"])
+def test_conditions_on_a_field_of_a_struct(session, tmp_path, options):
+    """The scan reads the field alone, from files that have the struct in another place and under a name in other letters."""
+    shops = [None if i == 5 else {"size": None if i == 2 else i, "note": f"n{i}", "at": {"x": i / 2}} for i in range(12)]
+    parts = [{"k": range(4), "shop": shops[:4], "fee": [0.5] * 4}, {"fee": [1] * 4, "Shop": shops[4:8], "k": range(4, 8)}, {"extra": ["e"] * 4, "k": range(8, 12), "SHOP": shops[8:], "fee": [2.5] * 4}]
+    paths = []
+    for i, part in enumerate(parts):
+        paths.append(str(tmp_path / f"{i}.parquet"))
+        pq.write_table(pa.table(part), paths[-1], row_group_size=1)
+    source = read(paths, **options)
+    known = [(i, *((shop["size"], shop["note"], shop["at"]["x"]) if shop else (None, None, None))) for i, shop in enumerate(shops)]
+    conditions = {"shop.size > 2": lambda k, size, note, x: size is not None and size > 2, "shop.size = 9 OR shop.at.x < 1": lambda k, size, note, x: size == 9 or (x is not None and x < 1),
+                  "shop.note IN ('n1', 'n6', 'n10')": lambda k, size, note, x: note in ("n1", "n6", "n10"), "shop.size IS NULL": lambda k, size, note, x: size is None, "shop IS NULL": lambda k, size, note, x: note is None,
+                  "shop.at.x BETWEEN 1.5 AND 4 AND k <> 7": lambda k, size, note, x: x is not None and 1.5 <= x <= 4 and k != 7}
+    for condition, holds in conditions.items():
+        result = session.sql(f"SELECT k, shop.size AS size, shop.note AS note, shop.at.x AS x FROM {source} WHERE {condition} ORDER BY k").collect(profile=True)
+        assert [tuple(row.values()) for row in pa.table(result).to_pylist()] == [row for row in known if holds(*row)], condition
+        if condition == "shop.size > 2":
+            assert sum(op["row_groups_pruned"] for op in result.profile.operators if op["name"] == "ParquetScan") >= 2
+        assert rows(session.sql(f"SELECT count(*) AS n, sum(shop.size) AS s FROM {source} WHERE {condition}")).to_pylist() == [
+            {"n": sum(holds(*row) for row in known), "s": sum(row[1] or 0 for row in known if holds(*row)) if any(holds(*row) and row[1] is not None for row in known) else None}], condition
+    fees = f"SELECT sum(fee) AS s FROM {source} WHERE shop.size >= 6"
+    if options:
+        assert rows(session.sql(fees)).to_pylist() == [{"s": 1 + 1 + 4 * 2.5}]
+        assert rows(session.sql(f"SELECT extra, shop.note AS note FROM {source} WHERE shop.at.x = 5 OR shop.at.x = 0 ORDER BY note")).to_pylist() == [{"extra": None, "note": "n0"}, {"extra": "e", "note": "n10"}]
+    else:
+        with pytest.raises(ValueError, match="cannot read the column 'fee'"):
+            session.sql(fees)
+    # A struct with another field, and a file without it. Neither can be read, and the other columns can.
+    odd = write(tmp_path, odd={"k": [20], "shop": [{"size": 1.5, "note": "o", "at": {"x": 0.0}}]}, none={"k": [30]})
+    for path, error, text in ((odd[0], ValueError, "it is struct<size: int64.* and struct<size: float64"), (odd[1], (ValueError, NotImplementedError), "has it and .*none.parquet' does not")):
+        more = read([paths[0], path], **options)
+        assert rows(session.sql(f"SELECT count(*) AS n, max(k) AS k FROM {more}")).to_pylist() == [{"n": 5, "k": 20 if path == odd[0] else 30}]
+        for query in (f"SELECT k FROM {more} WHERE shop.size > 2", f"SELECT shop.note FROM {more}"):
+            with pytest.raises(error, match=f"cannot read the column 'shop' of these Parquet files together: .*{text}"):
+                session.sql(query)
 
 
 def test_only_a_query_that_reads_the_column_fails(session, tmp_path):
@@ -230,7 +301,7 @@ def test_every_pair_of_files_with_such_names(session, tmp_path, kinds):
         found = dict.fromkeys(names[0] + names[1]) if apart else dict.fromkeys((names[0] or names[1])[:1])
         expected = {name: [own.get(name) if apart else next(iter(own.values()), None) for own in cells] for name in found}
         every = rows(session.scan_parquet(paths, union_by_name=True).sort("k"))
-        assert every.to_pydict() == {"k": [0, 1], **expected}, names
+        assert every.schema.names == ["k", *expected] and every.to_pydict() == {"k": [0, 1], **expected}, names
         for name, values in expected.items():
             assert rows(session.scan_parquet(paths, columns=["k", name], union_by_name=True).sort("k")).to_pydict() == {"k": [0, 1], name: values}, (names, name)
             if not apart:

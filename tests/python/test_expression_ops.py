@@ -102,7 +102,7 @@ REFUSED = [
     (lambda: s.like(p, escape="\x00"), ValueError, "ESCAPE"), (lambda: qe.Type.timestamp("minutes"), ValueError, ""), (lambda: qe.lit(dt.datetime(2020, 1, 1, tzinfo=zoneinfo.ZoneInfo("Europe/Paris"))), (TypeError, ValueError), ""),
     # SQL casts many of these. In Python the types have to fit.
     *((lambda e=e: e, TypeError, "") for e in (
-        i & True, b | 1, ~i, i.is_in(["a"]), y.is_in([""]), qe.coalesce(qe.list_(i), qe.struct_(a=i)), b - True, i != True, day - END_OF_MONTH, i - D(1), x + m, y == "", t == y, qe.if_else(True, y, ""), -u, b.abs(), t.date_trunc("day") + 1, day.hour(), qe.lit_uint64(1) + i, qe.coalesce(qe.lit_uint64(1), 1),
+        i & True, b | 1, ~i, i.is_in(["a"]), y.is_in([""]), qe.coalesce(qe.list_(i), qe.struct_(a=i)), b - True, i != True, day + END_OF_MONTH, i - D(1), x + m, y == "", t == y, qe.if_else(True, y, ""), -u, b.abs(), t.date_trunc("day") + 1, day.hour(), qe.lit_uint64(1) + i, qe.coalesce(qe.lit_uint64(1), 1),
         qe.greatest(i, s), s.strpos(123), s.chr(), i.ascii(), i.initcap(), i.translate("a", "b"), s.translate(1, "b"), s.translate("a", 1), y.upper(), t == dt.datetime(2020, 1, 1, tzinfo=dt.UTC), qe.coalesce(D("1.10"), D("1.1")),
         *(getattr(s, name)() for name in ("sqrt", "ln", "log10", "log2", "exp", "sign", "trunc")), s.power(2), s.int_divide(2))),
     (lambda: day.date_trunc("minute"), ValueError, ""), (lambda: t.date_trunc("millennium"), ValueError, "invalid date_trunc unit: millennium"),

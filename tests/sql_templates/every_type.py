@@ -44,6 +44,7 @@ KINDS = {
     **{f"timestamp_{unit}": (pa.timestamp(unit), *moment(pa.timestamp(unit), 2**32 if unit == "s" else 2**48)) for unit in ("s", "ms", "us", "ns")},
     "timestamptz": (pa.timestamp("us", "UTC"), *moment(pa.timestamp("us", "UTC"), 2**48)),
     "time": (pa.time64("us"), lambda random: pa.scalar(random.choice([0, 1, 86_399_999_999]), pa.time64("us")), lambda random: pa.scalar(random.randrange(86_400_000_000), pa.time64("us")), None),
+    "interval": (pa.duration("us"), *moment(pa.duration("us"), 2**48)),
     "varchar": (pa.string(), lambda random: random.choice(["", "a", "é", "a text of more than twelve bytes", "a text of more than twelve letters"]), lambda random: "".join(random.choice("abé日") for _ in range(random.randrange(20))), None),
     "blob": (pa.binary(), lambda random: random.choice([b"", b"\0", b"\x80", b"\xff\0", b"more than twelve bytes"]), lambda random: random.randbytes(random.randrange(20)), None)}
 

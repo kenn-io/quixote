@@ -64,6 +64,7 @@ QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile
 // A column of a table, whatever its files call it.
 struct ParquetColumn {
   std::string name;
+  // The unit of a Duration has to be the one that a file notes, as nothing is converted. A file that notes none has this one.
   Type type;
   bool nullable = true;
   // What finds the column in a file: its field ID, and after it those of the fields inside it, depth first,

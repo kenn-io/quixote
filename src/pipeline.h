@@ -212,6 +212,10 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+  // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
+  // when all of these are.
+  std::shared_ptr<const std::atomic<size_t>> joined;
+  std::shared_ptr<ReaderCounts> reader_counts;  // the same for all branches of a union that run at the same time
   // The channels that the stage before this one reads. Set during planning. This one can live longer than the query.
   std::array<std::weak_ptr<const OutputState>, 2> below;
   std::shared_ptr<const BudgetResource> held_state;
@@ -247,6 +251,9 @@ struct ReadAheadLimits {
   std::atomic<bool> beside_others{true};
 };
 ReadAheadLimits& ReadAheadSettings();
+// The context of the query that runs on this thread, for a stage that calls it `index`. A branch of a union numbers those that
+// come to it by itself, but the runtime has to know which one starts a read.
+std::size_t RunningContext(std::size_t index);
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 

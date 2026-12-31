@@ -307,7 +307,7 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
   lists, structs and maps yet, so a query that reads one of them fails.
 - a column with several types gets the one that `UNION ALL` gives it: the wider integer,
   `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
-  times, or a timestamp for a date beside one.
+  times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
 - a column that has no values in a file, and so no type, gets the type that it has in the others.
 - numbers never change without a word. If a file has 9007199254740993 and the column is a
   `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
@@ -334,6 +334,16 @@ with one null element each retain their meaning. Select a top-level column
 by name to read its children together. A filter on a sibling scalar column
 can skip whole row groups before reading those children.
 
+A query that needs one field of a struct, as in `SELECT sum(shop.size) FROM 'visits.parquet'`,
+reads this field and not the rest of the struct. This is also so for a field of
+a struct in a struct, such as `shop.address.city`, and for a field that is a list
+or a map. Two cases still read the whole struct:
+
+- The query asks for a field of the structs in a list or a map.
+- Only a step after a join, a window function, a `UNION ALL` or a `LIMIT` takes the field out.
+  Take it out in a subquery below that step:
+  `SELECT sum(v.size) FROM (SELECT town, shop.size AS size FROM 'visits.parquet') v JOIN towns ON v.town = towns.id`.
+
 The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow
 schema metadata preserves LargeList, LargeUtf8, LargeBinary and the sorted
@@ -341,10 +351,10 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as INTERVAL.
-SQL reads the other columns, and a query that needs such a column fails and names
-it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
-name the columns that you want. In Python and C++, pass the columns to read to the scan.
+A file can also have columns of a type that is not in this table, such as the
+INTERVAL of Parquet with its months. SQL reads the other columns, and a query that needs such
+a column fails and names it. `SELECT *` needs all of them. Leave some out with
+`SELECT * EXCLUDE (name)`, or name the columns that you want. In Python and C++, pass the columns to read to the scan.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
@@ -358,6 +368,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
+| Duration, the `INTERVAL` of SQL | INT64, if the Arrow schema in the file says so, as in files from PyArrow, Polars and pandas. Without that schema, as for other readers, it is a number, and so it is if only some files of a table have one | INT64, with the Arrow schema beside it. The unit is kept |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |
@@ -401,6 +412,8 @@ files are unsupported.
   only nulls or only NaNs, and some very long values have no maximum (see below).
   Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- All of this is the same for a field of a struct that the scan reads alone, as in
+  `WHERE shop.size = 42`. Lists, maps and whole structs have no bounds.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
   A dictionary without any value that passes the filter still lets the scan skip its pages.
 - Bounds of a text also decide conditions on its beginning, such as

@@ -89,9 +89,20 @@ class ScanOwner {
 // Ready slice must fit it; page boundaries may produce a smaller slice. Column
 // views remain valid until the next Next call on that context. Output buffers
 // are immutable and can escape through Project's owning batch.
+// With little memory not all contexts read a file at once, see State::MayRead() in parquet/scan.cc. The number of contexts that
+// read, and what those of them still take that have not returned rows yet. How many rest, and how often there was room for
+// one of these.
+struct ReaderCounts {
+  std::atomic<uint32_t> readers{0}, resting{0}, room{0};
+  std::atomic<uint64_t> starting{0};
+};
+
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // For a scan with ScanPlan::CountsReaders(). Several scans that run at the same time count their readers together, so that
+  // only the first one of all of them starts without room. Comes before the first Next.
+  virtual void ShareCounts(std::shared_ptr<ReaderCounts>) {}
   // For a scan with ScanPlan::ReadsHostFiles(). Comes before the first Next.
   virtual void SetOwner(const ScanOwner&) {}
   // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
@@ -205,6 +216,14 @@ inline std::vector<size_t> PlacesOfOthers(const UnreadColumns* unread, size_t co
   return places;
 }
 
+// A field of a struct in a column. `path` has its place in the struct, then its place in that field if this is a struct too, and
+// so on. It does not go through a list or a map.
+struct FieldPath {
+  size_t column;
+  std::vector<size_t> path;
+  bool operator==(const FieldPath&) const = default;
+};
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -215,6 +234,8 @@ class ScanPlan {
   virtual const char* ProfileName() const { return "Scan"; }
   // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
   virtual bool ReadsHostFiles() const { return false; }
+  // Whether not more contexts read than there is memory for.
+  virtual bool CountsReaders() const { return false; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
@@ -296,6 +317,10 @@ class ScanPlan {
   };
   virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
+  // The same scan with one more column for each of these fields, behind its own ones. So a query can read a field without the
+  // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
+  // in it. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
   // Build a scan over the same schema that delivers exactly the rows at the
   // strictly increasing global source positions, in position order.
   virtual std::shared_ptr<ScanPlan> FetchPositions(

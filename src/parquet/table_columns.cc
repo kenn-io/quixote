@@ -16,7 +16,8 @@ ArrowFieldHint HintFor(const Field& field) {
   CheckStack();
   ArrowFieldHint hint{field.name, field.type.id()};
   for (const auto* child : FieldsInside(field.type)) hint.children.push_back(HintFor(*child));
-  if (field.type.id() == TypeId::kMap) hint.children = {{"entries", {}, false, std::move(hint.children)}};
+  if (field.type.is_duration()) hint.unit = field.type.unit();
+  if (field.type.id() == TypeId::kMap) hint.children = {{"entries", {}, false, {}, std::move(hint.children)}};
   return hint;
 }
 

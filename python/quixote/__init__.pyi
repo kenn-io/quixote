@@ -9,7 +9,7 @@ from typing import Any, Final, Literal, Never, TypeAlias, TypedDict, overload
 __version__: str
 _ScanPath: TypeAlias = str | _PathLike[str]
 _Bytes: TypeAlias = int | str
-_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _time | _Decimal
+_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _time | _timedelta | _Decimal
 _Operand: TypeAlias = Expr | _Scalar
 _Boolean: TypeAlias = Expr | bool
 _Selection: TypeAlias = str | _Operand
@@ -45,6 +45,7 @@ class TypeId(_Enum):
     Int32 = 4
     TIME32 = 23
     TIME64 = 24
+    DURATION = 25
 
 class Type:
     int8: Final[Type]
@@ -98,6 +99,8 @@ class Type:
     def timestamp(unit: Literal["s", "ms", "us", "ns"], tz: str | None = None) -> Type: ...
     @staticmethod
     def time(unit: Literal["s", "ms", "us", "ns"]) -> Type: ...
+    @staticmethod
+    def duration(unit: Literal["s", "ms", "us", "ns"]) -> Type: ...
     @property
     def unit(self) -> Literal["s", "ms", "us", "ns"] | None: ...
     @property
@@ -474,7 +477,8 @@ class Query:
                     end: int | _timedelta | tuple[int, str] | None, on: str | None = None,
                     by: str | Sequence[str] | None = None, closed: Literal["both", "left", "right", "none"] = "both",
                     left_on: str | None = None, right_on: str | None = None,
-                    left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None) -> Query: ...
+                    left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None,
+                    valid_at_start: bool | int | _timedelta | tuple[int, str] = False) -> Query: ...
     def fill_gaps(self, on: str, by: str | Sequence[str] | None = None, *, every: int | _timedelta | tuple[int, str],
                   carry: str | Sequence[str] | None = None, zero: str | Sequence[str] | None = None,
                   within: int | _timedelta | tuple[int, str] | None = None) -> Query: ...

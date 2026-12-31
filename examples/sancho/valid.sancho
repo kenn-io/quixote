@@ -1,0 +1,18 @@
+input trades
+  series sym : text
+  time ts : instant
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+
+table result: each row of trades where ts > 2026-03-02T14:35Z
+  let came = quotes of sym from ts - 30 s through ts
+  let near = quotes of sym valid from ts - 30 s through ts
+  n_came     = count(came)
+  n          = count(near)
+  first_came = first(came.bid)
+  first      = first(near.bid)
+  low_came   = min(came.bid)
+  low        = min(near.bid)
