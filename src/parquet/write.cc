@@ -1377,9 +1377,10 @@ class Writer final : public QuerySink {
       } while (group.rows < options_.row_group_rows && (!sealed_ || HasRoomForGroup()));
       const bool full = group.rows == options_.row_group_rows || (eof_ && group.rows);
       if (full) ++sealed_;
-      if (full || consumed || eof_) {
+      wake |= full || eof_;
+      if (wake || consumed) {
         lock.unlock();
-        if (wake || full || eof_) query.Wake();
+        if (wake) query.Wake();
         return InvokeResult::Ready;
       }
     }
