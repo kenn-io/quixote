@@ -3,7 +3,7 @@ min_version = "2026.11.16"
 [settings]
 locked = true
 lockfile = true
-lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64", "windows-arm64"]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64", "windows-x64", "windows-arm64"]
 
 # The versions are exact because the tools below build the wheels and the SDKs.
 [tools]
@@ -21,6 +21,7 @@ version = "4.14.2"
 [tools."github:ccache/ccache".platforms]
 linux-x64 = { asset_pattern = "ccache-*-linux-x86_64-glibc.tar.xz" }
 linux-arm64 = { asset_pattern = "ccache-*-linux-aarch64-musl-static.tar.xz" }
+macos-x64 = { asset_pattern = "ccache-*-darwin.tar.gz" }
 macos-arm64 = { asset_pattern = "ccache-*-darwin.tar.gz" }
 windows-x64 = { asset_pattern = "ccache-*-windows-x86_64.zip" }
 windows-arm64 = { asset_pattern = "ccache-*-windows-aarch64.zip" }
@@ -48,4 +49,5 @@ version = "latest"
 [tasks.check-frontmatter]
 description = "Check the frontmatter of changed Markdown; takes a base commit"
 tools = { "go:go.kenn.io/kit/cmd/kennlint" = "0.71.0" }
-run = "bash scripts/check-frontmatter.sh"
+shell = "bash -c"
+run = "scripts/check-frontmatter.sh"

@@ -25,6 +25,12 @@ checksum_source = "mise-versions"
 url = "https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-macos-universal.tar.gz"
 url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/682699600"
 
+[tools.cmake."platforms.macos-x64"]
+checksum = "sha256:679e77a96b9ef9484cc6c1445255fc4f84206b48a65420efbedf16bdab55fbff"
+checksum_source = "mise-versions"
+url = "https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-macos-universal.tar.gz"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/682699600"
+
 [tools.cmake."platforms.windows-arm64"]
 checksum = "sha256:b0b54ebdd3e7b9f5ad733d865541d6e0a3b774182e4318b26890221432835359"
 checksum_source = "mise-versions"
@@ -74,6 +80,12 @@ specifiers = ["4.14.2"]
 asset_pattern = "ccache-*-darwin.tar.gz"
 
 [tools."github:ccache/ccache"."platforms.macos-arm64"]
+checksum = "sha256:cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc"
+checksum_source = "mise-versions"
+url = "https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-darwin.tar.gz"
+url_api = "https://api.github.com/repos/ccache/ccache/releases/assets/653389938"
+
+[tools."github:ccache/ccache"."platforms.macos-x64"]
 checksum = "sha256:cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc"
 checksum_source = "mise-versions"
 url = "https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-darwin.tar.gz"
@@ -179,6 +191,10 @@ url = "https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz"
 checksum = "sha256:fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
 url = "https://dl.google.com/go/go1.27.5.darwin-arm64.tar.gz"
 
+[tools.go."platforms.macos-x64"]
+checksum = "sha256:830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
+url = "https://dl.google.com/go/go1.27.5.darwin-amd64.tar.gz"
+
 [tools.go."platforms.windows-arm64"]
 checksum = "sha256:b7e41817ec8dac63a69df507c489b0ea4d958e7fd14fd16e2cf3656b14abf2ef"
 url = "https://dl.google.com/go/go1.27.5.windows-arm64.zip"
@@ -221,6 +237,12 @@ url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linu
 url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318865358"
 
 [tools.ninja."platforms.macos-arm64"]
+checksum = "sha256:c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
+checksum_source = "mise-versions"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318863524"
+
+[tools.ninja."platforms.macos-x64"]
 checksum = "sha256:c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
 checksum_source = "mise-versions"
 url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
