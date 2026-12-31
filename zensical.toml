@@ -30,7 +30,7 @@ nav = [
     { "Coming from SQL" = "sancho/from-sql.md" },
     { "Time series and windows" = "sancho/time.md" },
     { "Built-in functions" = "sancho/functions.md" },
-    { "Functions and templates" = "sancho/reuse.md" },
+    { "User-defined functions" = "sancho/reuse.md" },
     { "Language reference" = "sancho/reference.md" },
     { "Errors and diagnostics" = "sancho/errors.md" },
   ]},

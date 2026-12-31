@@ -630,10 +630,48 @@ status)`:
 --8<-- "examples/sancho/from_sql/13_share_group.txt"
 ```
 
+To compute each group's share of the total across all groups, aggregate the groups in one table and divide by `sum(total within all)` in a second table:
+
+<div class="qx-grid qx-rosetta" markdown>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**SQL**
+
+</div>
+
+```sql
+--8<-- "examples/sancho/from_sql/20_share_of_groups.sql"
+```
+
+</div>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+**Sancho**
+
+</div>
+
+```sancho
+--8<-- "examples/sancho/from_sql/20_share_of_groups.sancho"
+```
+
+</div>
+
+</div>
+
+```text
+--8<-- "examples/sancho/from_sql/20_share_of_groups.txt"
+```
+
 ## Top n for each group
 
 `sort by ...` followed by `first n rows for each ...` replaces `QUALIFY
-row_number() OVER (PARTITION BY ... ORDER BY ...) <= n`.
+row_number() OVER (PARTITION BY ... ORDER BY ...) <= n`. In a table with a `time`, `first n rows` needs `hindsight table` (unless `for each` includes the `time` column).
 
 <div class="qx-grid qx-rosetta" markdown>
 

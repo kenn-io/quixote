@@ -115,4 +115,4 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `'x' is already defined in this table` | Pick a different column name. |
 | `'sym' is already a column of this table` | Keys, series, and time columns stay automatically; remove the extra line. |
 | `'sym' has a role in 'trades', so it is always kept` | Remove it from `keep all except …`. |
-| `a tab` | Indent with two or three spaces instead of tabs. |
+| `Sancho error at line 2, column 1: a tab` (hint: `indent with spaces`) | Indent with two or three spaces instead of tabs. |

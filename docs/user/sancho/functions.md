@@ -2,7 +2,7 @@
 type: Reference
 title: "Built-in functions"
 description: "Every built-in function of Sancho with types, missing-value rules, tested examples, and SQL equivalents."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T13:30:00Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:55:00Z" }
 ---
 
 # Built-in functions
@@ -439,7 +439,7 @@ Returns the smallest or largest of two or more values in one row, converted to t
 
 ## Texts
 
-All text functions work on values of one row, count Unicode characters from 1, and return `missing` if any argument is `missing`. None uses wildcards or regular expressions; for pattern matching use [`like`](reference.md#conditions).
+All text functions work on values of one row, count Unicode characters from 1, and return `missing` if any argument is `missing`. An empty text `""` is a present value, not `missing`. Matching (`starts_with`, `ends_with`, `contains`, `==`, and `like`) is case-sensitive; apply [`lower`](#lower) to both sides for case-insensitive matching. None uses wildcards or regular expressions; for pattern matching use [`like`](reference.md#conditions).
 
 <a id="length"></a>
 <a id="trim"></a>

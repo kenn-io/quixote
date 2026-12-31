@@ -35,7 +35,7 @@ A complete program, and its result on the tables of
   are no quoted names, so a column with a space in its name needs a view.
 - These words cannot be names: `and or not if else otherwise is in like from after before
   through where within all of as true false missing present this`. Any other word can be
-  the name of a column, also `known`, `rows` or the name of a function or a table: `last = max(ts)` is fine.
+  the name of a column—including `at`, `known`, `rows`, a table name such as `orders`, or a function name such as `weekday` or `last` (`last = max(ts)` is fine).
 
 ## Inputs
 
@@ -77,7 +77,7 @@ is rounded or converted from text.
 | Role | Meaning | Rules |
 | --- | --- | --- |
 | `series` | The rows with the same value belong together, such as the trades of one symbol. | One or more columns. Values can be missing. |
-| `time` | Orders the rows of a series, and says when each one was known. | One column without `?`, of the type `instant`, or `date in "America/New_York"` for data by day. A date without a place has no end, so it cannot be the time. |
+| `time` | Orders the rows of a series, and says when each one was known. | One column without `?`, of the type `instant`, or `date in "America/New_York"` for data by day. A date without a place has no end, so it cannot be the time. An input with a `time` can leave out `series`; without one, all rows form one sequence in time order. |
 | `key` | No two rows have the same values here, so `t[k]` finds one row. | One or more columns, without `?`. Two rows with one key are an error only if a lookup asks for it. |
 
 A role stands in front of a column, or on a line of its own below it. Such a line can name
@@ -194,8 +194,15 @@ A lookup never changes the number of rows. The other table is an input or a tabl
 - **`k`** is a value with the type of the series, often the column of the same name. If `T` has
   several series, write all of them in their order: `last(quotes of (sym, venue) through ts)`. A
   fixed value is fine too: `last(quotes of (sym, "NYSE") through ts)`.
-- **The cut** says until when, and also from when. [All cuts](time.md#look-back) are `from`, `after`, `before`,
-  `through`, `at` and `known by`. In a table with a time, a lookup into another one with a time needs an end.
+- **The cut** says which times count (in a table with a time, a lookup into another timed table needs an upper bound; see [Look back](time.md#look-back)):
+
+  | Cut | Included |
+  | --- | --- |
+  | `through ts` | up to and including `ts` |
+  | `before ts` | strictly before `ts` (without `ts`) |
+  | `known by ts` | known at or before `ts` (includes rows known at exactly `ts`) |
+  | `at ts` | equal to `ts` |
+  | `from a` / `after a` | lower bound, with (`from`) or without (`after`) `a` |
 - If several rows have the last time, the one that comes last in the data is taken.
 - **A column of the row** always has a type with `?`, because there may be no such row. Ask with `row is present`.
 - **In a table of groups, a row from `let` belongs to the whole group.** With `let q = last(…)`, `sum(size) * q.bid` works and
@@ -367,6 +374,8 @@ another order.
 | `x is missing`, `x is present` | Also for a row: `quote is present`. |
 | `not`, `and`, `or` | |
 
+- **A `bool` column is a condition by itself:** write `where ok` or `count(where ok)`.
+- **`==`, `like`, `starts_with`, `ends_with`, and `contains` are case-sensitive.** Compare `lower(x)` for case-insensitive matching.
 - **A comparison with a missing value is missing,** and so are `in` and `like`. `where` keeps only what is
   true, so such a row is dropped. `same as`, `is missing` and `is present` are never missing.
 - `and` and `or` need only one side if that settles it: `false and x` is false, `true or x` is true.
@@ -378,7 +387,7 @@ another order.
 ## Missing values
 
 A type with `?` can have missing values, and one without never has. Sancho works that out for every
-column before it reads any data.
+column before it reads any data. An empty text `""` is a value, not `missing`: `count(note)` counts it and `note is present` is `true`.
 
 - **`x otherwise y`** (SQL `COALESCE` / `IFNULL`) is `y` where `x` is missing. If `y` cannot be missing, neither can the result.
 - **Beside a sum, a product, a minus sign or a `not`, `otherwise` needs brackets,** because it could be
