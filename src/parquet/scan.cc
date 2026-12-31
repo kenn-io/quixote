@@ -528,6 +528,8 @@ struct Partition {
   Partition(std::string path, std::optional<LocalFile::Version> version, std::shared_ptr<File> file, FileMetadata&& metadata)
       : path(std::move(path)), version(version), file(std::move(file)), layout(std::move(metadata)),
         empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })) {}
+  Partition(const Partition& other, FileLayout layout)
+      : path(other.path), version(other.version), file(other.file), layout(std::move(layout)), empty(other.empty) {}
   // Whether the path still leads to the file that was planned. Any other kind of file never changes.
   void CheckVersion() const { if (version) CheckPath(path, *version, *layout.columns); }
   std::string path;  // Only for errors if there is a `file`.
@@ -980,6 +982,26 @@ struct BoundMetadata {
     }
   }
 
+  // The same with a column for each field, see ScanPlan::WithFields.
+  BoundMetadata(const BoundMetadata& all, std::span<const FieldPath> fields) : data(all.data) {
+    const auto& schema = all.data.schema;
+    const auto refer = [&](RowGroup& group, const FileLayout& layout) {
+      group.footer = layout.columns.get();
+      for (size_t c = schema.fields.size(); c < layout.schema.fields.size() && !group.indexed; ++c)
+        group.indexed = group.Indexes(c).offsets.length > 0;
+    };
+    if (all.parts.empty()) {
+      static_cast<FileLayout&>(data) = parquet_scan::WithFields(all.data, fields, schema);
+      for (auto& group : data.groups) refer(group, data);
+      return;
+    }
+    for (const auto& field : fields) data.schema.fields.push_back(ColumnOf(field, schema));
+    parts.reserve(all.parts.size());
+    for (const auto& part : all.parts)
+      parts.push_back(std::make_unique<Partition>(*part, parquet_scan::WithFields(part->layout, fields, schema)));
+    for (auto& group : data.groups) refer(group, parts[group.file_index]->layout);
+  }
+
   FileMetadata data;
   std::vector<std::unique_ptr<Partition>> parts;
 };
@@ -1017,6 +1039,10 @@ class Plan final : public ScanPlan {
     if (const auto* local = dynamic_cast<const LocalFile*>(file.get()))
       path = PathText(std::filesystem::absolute(PathFromText(std::string(local->path()))));
   }
+
+  Plan(const Plan& other, std::shared_ptr<const BoundMetadata> bound)
+      : file(other.file), path(other.path), range_rows(other.range_rows), bound(std::move(bound)),
+        reads_host_files(other.reads_host_files), metadata(this->bound->data), hidden(other.hidden) {}
 
   const FileLayout& Layout(const RowGroup& group) const {
     return file ? static_cast<const FileLayout&>(metadata) : bound->parts[group.file_index]->layout;
@@ -1580,6 +1606,10 @@ class Plan final : public ScanPlan {
           out.columns[c].null_count = nulls;
         });
     return out;
+  }
+  std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath> fields) const override {
+    if (positions || coverage || reuse) return {};
+    return std::make_shared<Plan>(*this, std::make_shared<const BoundMetadata>(*bound, fields));
   }
   std::shared_ptr<ScanPlan> FetchPositions(
       std::shared_ptr<const std::pmr::vector<uint64_t>> requested) const override {
@@ -2803,7 +2833,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.columns.push_back({made_up ? PageInput(budget_, 0, made_up->Pages(budget_, group.index, context.begin, rows))
                                          : PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
-              layout.schema.fields[c].nullable && !counted,
+              counted ? int16_t{0} : layout.Definition(c),
               rows, column.codec, counted ? made_up->encoding() : layout.encodings[c], cache, cache && plan_.save_pages)});
       context.columns.back().reader.SetSource(plan_.schema().fields[c].name, path);
       if (made_up) {

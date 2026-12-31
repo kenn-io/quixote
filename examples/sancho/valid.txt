@@ -1,0 +1,5 @@
+sym   ts                   n_came  n    first_came  first   low_came  low
+text  instant              int     int  float?      float?  float?    float?
+AAPL  2026-03-02 14:35:20  1       2    180.75      180.25  180.75    180.25
+AAPL  2026-03-02 14:36:10  0       1    missing     180.75  missing   180.75
+MSFT  2026-03-02 14:35:30  1       2    420.5       420.0   420.5     420.0

@@ -2,6 +2,7 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
+#include "list_apply.h"
 #include "list_join.h"
 #include "list_reduce.h"
 #include "list_search.h"
@@ -263,6 +264,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
+    if (!first && failed->op == Op::ListApply) ThrowElementFailure(scratch, *failed, batch, begin, count, row);
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
@@ -562,6 +564,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
     return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListApply) return ApplyToLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);

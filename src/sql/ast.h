@@ -107,6 +107,9 @@ enum class ExprKind : uint8_t {
   Call,
   Subscript,
   Tuple,
+  // The name that a lambda or a list comprehension gives an element, or the place of the element. Set by the parser, so nobody
+  // takes it for a column. `param_index` tells it apart from those of others around it: see Parser::MakeListApply.
+  Element,
 };
 
 // The arguments of an expression. Deep ones are destroyed in a loop.

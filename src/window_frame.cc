@@ -137,6 +137,34 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
   return std::make_shared<const BoundFrame>(bound);
 }
 
+Int128 ExactBounds::Up(Int128 distance) const { return DivideRounding(distance, unit, true); }
+
+ExactBounds ReadExactly(std::initializer_list<const FrameBound*> bounds, const Type& time) {
+  // Two of these can be subtracted. No time lies as far away.
+  constexpr auto limit = kInt128Max / 4;
+  const bool number = time.integer_bits() || time.id() == TypeId::Decimal128;
+  int scale = time.id() == TypeId::Decimal128 ? time.scale() : 0;
+  if (number)
+    for (const auto* bound : bounds)
+      if (bound->offset)
+        if (const auto& type = ExprAccess::Get(*bound->offset).type; type.id() == TypeId::Decimal128) scale = std::max(scale, type.scale());
+  ExactBounds out{{}, number ? DecimalPower(scale - (time.id() == TypeId::Decimal128 ? time.scale() : 0)) : TickNanos(time)};
+  for (const auto* bound : bounds) {
+    if (!bound->offset) {
+      out.distances.emplace_back();
+      continue;
+    }
+    const auto& literal = ExprAccess::Get(*bound->offset);
+    const bool decimal = literal.type.id() == TypeId::Decimal128;
+    const Int128 value = decimal ? literal.decimal : IntegerOffset(literal);
+    const auto distance = !bound->unit.empty() ? ReadInterval(literal.value, bound->unit, time).nanos
+        : number ? SaturatingMultiply(value, DecimalPower(scale - (decimal ? literal.type.scale() : 0)))
+                 : SaturatingMultiply(value, Int128{86'400'000'000'000});  // Of dates.
+    out.distances.push_back(std::clamp(distance, -limit, limit));
+  }
+  return out;
+}
+
 std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order) {
   Decay decay{std::bit_cast<double>(static_cast<int64_t>(mean.decimal)), mean.value != 0, {}};
   if (mean.right) {

@@ -117,10 +117,11 @@ class WindowJoin final : public SeriesProbe {
           ranges[i] = {last.begin, last.begin};
           continue;
         }
-        const auto begin = aggregates_.start ? Edge(all, rows, times[i] + *aggregates_.start, aggregates_.include_start, last.begin)
-                                             : rows.begin;
-        const auto end = aggregates_.end ? Edge(all, rows, times[i] + *aggregates_.end, !aggregates_.include_end, last.end)
-                                         : rows.end;
+        auto begin = aggregates_.start ? Edge(all, rows, times[i] + *aggregates_.start, aggregates_.include_start, last.begin)
+                                       : rows.begin;
+        auto end = aggregates_.end ? Edge(all, rows, times[i] + *aggregates_.end, !aggregates_.include_end, last.end)
+                                   : rows.end;
+        if (aggregates_.valid_at_start && begin > rows.begin && ValidAtStart(all, rows, begin, times[i])) end = std::max(end, begin--);
         ranges[i] = last = {begin, std::max(begin, end)};
       }
       if (!work.hints.empty()) work.hints[series] = last;
@@ -180,6 +181,12 @@ class WindowJoin final : public SeriesProbe {
     stretches.swap(together);
   }
 
+  // Whether the row before the first one of a range is the one that was valid at its start.
+  bool ValidAtStart(const int64_t* all, SeriesIndex::Range rows, uint32_t begin, Int128 time) const {
+    const bool there = aggregates_.include_start && !aggregates_.between_units && begin < rows.end && all[begin] == time + *aggregates_.start;
+    return !there && (!aggregates_.oldest || all[begin - 1] >= time + *aggregates_.oldest);
+  }
+
   // The first position after `time`, or the first one at it if `at` is set.
   static uint32_t Edge(const int64_t* all, SeriesIndex::Range rows, Int128 time, bool at, size_t hint) {
     if (time < INT64_MIN) return rows.begin;
@@ -212,6 +219,7 @@ std::optional<Int128> Distance(const FrameEdge& edge) {
 struct Limit {
   std::optional<Int128> distance;
   bool included;
+  bool between_units = false;
 };
 // A limit in the unit of the time. One that lies between two units excludes neither of them.
 Limit BindLimit(const FrameBound& bound, bool included, bool start, const Type& type) {
@@ -220,7 +228,7 @@ Limit BindLimit(const FrameBound& bound, bool included, bool start, const Type& 
   both.start = both.end = bound;
   const auto edges = BindFrame(both, {&type, 1});
   const auto up = Distance(edges->start), down = Distance(edges->end);
-  return {start ? up : down, included || up != down};
+  return {start ? up : down, included || up != down, up != down};
 }
 }  // namespace
 
@@ -289,6 +297,21 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   result.aggregates.end = end.distance;
   result.aggregates.include_start = start.included;
   result.aggregates.include_end = end.included;
+  if (range.valid_at_start) {
+    if (!start.distance) throw EngineError(ErrorCode::Invalid, "a range without a start has no row that is valid at it: it takes in all rows before its end");
+    // The bounds as they were given. Rounded to the unit of the time, two of them between the same units would change places.
+    const auto exact = ReadExactly({&range.start, &range.end, &range.valid_for}, type);
+    const auto &from = exact.distances[0], &to = exact.distances[1], &age = exact.distances[2];
+    // Nothing is valid in a range that ends before it starts.
+    result.aggregates.valid_at_start = !to || *to >= *from;
+    result.aggregates.between_units = start.between_units;
+    // The end leaves out all rows at its time. If the range has no length, that is the time of its start, and the last row before that is valid.
+    if (to == from && !range.include_end) result.aggregates.include_start = result.aggregates.between_units = true;
+    if (BindLimit(range.valid_for, true, false, type).distance) {
+      if (*age < 0) throw EngineError(ErrorCode::Invalid, "a row is valid for a length of time that is not negative");
+      result.aggregates.oldest = exact.Up(*from - *age);
+    }
+  }
 
   // If the values are computed by a projection, this picks its columns there, and is no stage of its own.
   const bool fused = !source.aggregate && !source.ExtendsRows() && !source.single_row && source.order.empty() &&

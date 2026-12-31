@@ -35,6 +35,7 @@ input quotes
 table spans(T, wait = 5 min): each group of T by sym, time start = floor(ts, wait) split when ts - prior(ts) > wait
   where bid is present and not open or bid is missing
   let recent = last up to 3 rows of this
+  let still = quotes of sym valid from ts - 1 h through ts for up to 2 h
   gap : duration = 1 ns + 1 us + 1 ms + 1 s
   step : period = 1 day
   keep all except bid
@@ -79,6 +80,10 @@ def show(program: str) -> str:
     ("hindsight table u: each group of t by sym, day = date(at, Z)\n  hindsight then = first(t of (a, b) at at known by at + 5min).x\n  hindsight = 1",
      "hindsight<hindsight> row<table> table<u>: row<each group of> t row<by> sym, column<day> = function<date>(at, Z)\n"
      "  hindsight<hindsight> column<then> = function<first>(t word<of> (a, b) time<at> at time<known by> at + length<5min>).x\n  column<hindsight> = 1"),
+    # `valid` is a word only between rows and the beginning of a cut.
+    ("table u: each row of t\n  let valid = q of k valid from valid through at for up to 4 min\n  x = first(valid.for)",
+     "row<table> table<u>: row<each row of> t\n  word<let> column<valid> = q word<of> k time<valid from> valid time<through> at time<for up to> length<4 min>\n"
+     "  column<x> = function<first>(valid.for)"),
     # A line that is indented by four spaces belongs to the one above.
     ("table u: each row of t\n  x = mean(price,\n    weight: size) otherwise 0  -- not this",
      "row<table> table<u>: row<each row of> t\n  column<x> = function<mean>(price,\n    option<weight>: size) missing<otherwise> 0  -- not this"),
