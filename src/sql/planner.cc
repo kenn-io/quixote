@@ -5978,18 +5978,21 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-bool IsStandaloneExpr(const ExprAst& ast, bool no_columns) {
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns, int64_t own_elements) {
   if (no_columns && IsCurrentDateOrTimestamp(ast)) return true;
-  if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star || ast.kind == ExprKind::Element ||
+  if (ast.kind == ExprKind::Element) return ast.param_index / 2 >= own_elements;
+  if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
       ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast) || ContainsUnnest(ast))) return false;
+  // The functions over lists inside of this one have higher numbers.
+  if (ast.kind == ExprKind::Call && ast.text == "__list_apply") own_elements = std::min(own_elements, ast.param_index);
   for (const auto& a : ast.args) {
-    if (!IsStandaloneExpr(a, no_columns)) return false;
+    if (!IsStandaloneExpr(a, no_columns, own_elements)) return false;
   }
-  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns)) return false;
+  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns, own_elements)) return false;
   return true;
 }
 

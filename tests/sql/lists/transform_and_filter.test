@@ -248,6 +248,28 @@ SELECT list_transform(NULL, lambda x: x + 1) IS NULL AS a, [x FOR x IN []] AS b,
 a boolean  b list<item: int32>  c list<item: int32>  n int64
 true       []                   [NULL, NULL]         0
 
+# The values that have no type take it from what they meet.
+query
+SELECT [NULL FOR x IN [1, 2]]::DATE[] AS a, list_filter([NULL, NULL], lambda x, i: i > 1)::DATE[] AS b, [{'d': NULL, 'x': x} FOR x IN [1]]::STRUCT(d DATE, x BIGINT)[] AS c,
+       [x FOR x IN [{'d': NULL, 'n': 1}]]::STRUCT(d DATE, n BIGINT)[] AS d, [x.d FOR x IN [{'d': NULL}]]::DATE[] AS e, [x FOR x IN [[], [NULL]]]::DATE[][] AS f, [[] FOR x IN [1]]::DATE[][] AS g
+----
+a list<item: date32>  b list<item: date32>  c list<item: struct<d: date32, x: int64>>  d list<item: struct<d: date32, n: int64>>  e list<item: date32>  f list<item: list<item: date32>>  g list<item: list<item: date32>>
+[NULL, NULL]          [NULL]                [{d: NULL, x: 1}]                          [{d: NULL, n: 1}]                          [NULL]                [[], [NULL]]                      [[]]
+
+query
+SELECT CASE WHEN id = 4 THEN [DATE '2026-01-01'] ELSE [NULL FOR x IN l] END AS a, coalesce([x FOR x IN [NULL]][1], 'a') AS b, [NULL FOR x IN l] || ['b'] AS c FROM posts WHERE id IN (1, 4) ORDER BY id
+----
+a list<item: date32>  b utf8  c list<item: utf8>
+[NULL, NULL, NULL]    a       [NULL, NULL, NULL, "b"]
+[2026-01-01]          a       [NULL, "b"]
+
+# With the elements of its own list a value can be a constant.
+query
+SELECT count(*) AS n FROM range(len([[x + y FOR y IN [x, 1]] FOR x IN [1, 2]]))
+----
+n int64
+2
+
 # FOR can be the name of a column or a field.
 query
 SELECT [t.for] AS a, [1, t.for + 1] AS b, [s.for FOR s IN [{'for': 3}]] AS c, [t.for + x FOR x IN [t.for]] AS d FROM (SELECT 1 AS "for") t

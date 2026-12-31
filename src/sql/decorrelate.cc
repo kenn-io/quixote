@@ -1719,6 +1719,20 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       const auto list = CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(known), try_cast);
       return known == type ? list.ListElement(node.value) : cast(list.ListElement(node.value));
     }
+    case detail::Op::ListApply: {
+      if (!type.is_list()) return cast(expr);
+      auto typed = node;
+      typed.right = detail::ExprAccess::Node(CastUntyped(detail::ExprAccess::Make(*node.right), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
+      return cast(detail::ExprAccess::Make(std::move(typed)));
+    }
+    case detail::Op::CastPart: {
+      // An element of a list that keeps its type. So its parts without a type are cast, though they are NULL.
+      const auto known = ResolveUntyped(from, untyped, type);
+      auto typed = detail::ExprAccess::Get(detail::ExprAccess::SqlCast(expr, known, try_cast));
+      typed.value |= detail::kCastOnlyNulls;
+      const auto value = detail::ExprAccess::Make(std::move(typed));
+      return known == type ? value : cast(value);
+    }
     case detail::Op::StructField: {
       const auto [known, field] = CastField(node, from, untyped, type, try_cast);
       return known == type ? field : cast(field);
@@ -4782,6 +4796,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         element.whole = list.whole;
         const PlannerState::ElementScope scope(st, ast.param_index, std::move(element));
         auto value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        auto untyped = ShapeOf(value).untyped;
         if (value.is_untyped_null) value = DefaultUntypedNull(st, std::move(value), Type::Int32);
         bool has_param = list.has_param || value.has_param;
         std::optional<Expr> condition;
@@ -4792,7 +4807,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         st.whole_parts = value.whole;  // The list and the condition are only read.
         return {detail::ExprAccess::ListApply(list.expr, id, value.expr, std::move(condition)),
-                list.type.offset_width() == 8 ? Type::LargeList(value.type) : Type::List(value.type), false, nullptr, {}, has_param};
+                list.type.offset_width() == 8 ? Type::LargeList(value.type) : Type::List(value.type), false, nullptr, {}, has_param,
+                UntypedPart("", std::move(untyped))};
       }();
       if (fn == "unnest" || fn == "unlist") return BindUnnestCall(st, ast, cols, group_env, windows);
       if (fn == "list_length" || fn == "array_length" || fn == "len" || fn == "cardinality") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {

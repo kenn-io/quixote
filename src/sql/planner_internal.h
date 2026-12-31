@@ -570,7 +570,8 @@ bool ContainsSubquery(const ExprAst& ast);
 bool IsCurrentDateOrTimestamp(const ExprAst& ast);
 // Whether an expression has a value of its own, without columns, subqueries or aggregates. Where no
 // column can be in scope, `no_columns`, CURRENT_DATE and CURRENT_TIMESTAMP have one too.
-bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
+// `own_elements` is the lowest number of a function over a list inside of the whole expression, whose elements it can read.
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_elements = INT64_MAX);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
