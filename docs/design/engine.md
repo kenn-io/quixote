@@ -405,6 +405,23 @@ cancellation every 4096 comparisons, and each invocation checks cancellation
 before doing more work. Parallel and external sorting require separate workload evidence. No sort
 performance target is claimed here.
 
+With a spill directory, a sort stays in memory as long as its rows fit. It knows
+what it takes to order them: 32 bytes for each. While it uses less than a third of
+Q, there is nothing to decide. After that it takes more rows only if that and a
+reserve are free. The reserve is 16 MiB for each context, or Q/16, or twice the
+most that the stages below have taken so far, whichever is largest. It takes the
+memory for its index while the rows come in, so that a scan does not count on it.
+What is missing then, several sorts of a query add up (`BudgetState::sorts_need`).
+Once any stage of the query has written to disk, a third of Q is the limit again.
+
+A stage above can need the memory while the sort still has all its rows, and it
+does not ask before: a list that is full asks for twice its size at once. So
+before each batch of output the sort looks whether twice what the query has taken
+since the first one is still free. If not, it writes the rows that are left as one
+run and reads that. A sort that never had more than a third of Q does not do that.
+A run takes the memory to order it in one step, and if there is not enough, a part
+of the rows goes first.
+
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
 rotation. Sources and functions of the application can wait without end, so they run
 on [threads of their own](../runtime.md#threads-for-code-that-waits) and not on those.

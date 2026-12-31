@@ -49,7 +49,7 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept, bool check, bool cut) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check, bool cut) {
   // The first also checks that all of the schema is there.
   if (NeedsNormalize(schema) || (cut && std::any_of(schema->children, schema->children + schema->n_children, [](const auto* c) { return c->n_children != 0; }))) {
     // Convert columns the engine stores in another layout; the caller keeps its

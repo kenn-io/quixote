@@ -621,9 +621,12 @@ bool IsForeign(const Batch& batch, const QueryBudget& budget) {
   return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });
 }
 void RequireCanonicalBatch(const Batch& batch) {
-  for (const auto& column : Columns(batch))
+  for (const auto& column : Columns(batch)) {
+    if (Dictionary(column))
+      throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
     if (column.value_width)
       throw EngineError(ErrorCode::Internal, "private decimal storage cannot be published");
+  }
 }
 
 TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table input,

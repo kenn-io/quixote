@@ -139,8 +139,10 @@ std::string Show(const TableCore& table) {
 }  // namespace
 
 std::string CoreAsJson(std::string_view program) {
+  quixote::sancho::Uses uses;
+  const quixote::sancho::UsesScope scope(uses);
   try {
-    return "\"core\": " + List<TableCore>(Check(Parse(program)), [](const TableCore& table) { return Show(table); });
+    return "\"core\": " + List<TableCore>(Check(Parse(program, uses)), [](const TableCore& table) { return Show(table); });
   } catch (const quixote::EngineError& error) {
     return "\"refused\": " + Json(error.what());
   }

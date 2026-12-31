@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -108,8 +109,12 @@ void DistinctTable::InsertBatch(std::span<const int64_t> keys,
   // grouped set we compare the tuples ourselves. Until the first null key
   // arrives, every stored lane and every incoming lane is present.
   if (width_ > 1 && valid_.empty()) {
-    if (std::memchr(valid.data(), 0, valid.size())) valid_.resize(keys_.size(), 1);
-    else valid = {};
+    if (std::memchr(valid.data(), 0, valid.size())) {
+      valid_.reserve(keys_.capacity());
+      valid_.resize(keys_.size(), 1);
+    } else {
+      valid = {};
+    }
   }
 
   struct Input {
@@ -208,6 +213,29 @@ uint64_t DistinctTable::TupleHash64(size_t row) const noexcept {
     h = DistinctStepHash(h, lane);
   }
   return MixDistinctHash64(h);
+}
+
+uint64_t DistinctTable::GrowthBytes(size_t rows, bool tight) const {
+  ArrayGrowth arrays;
+  uint64_t bytes = swiss_ ? swiss_->GrowthBytes(rows) : 0;
+  arrays.Add(keys_, rows * width_, tight);
+  if (width_ == 1 || !valid_.empty()) {
+    arrays.Add(valid_, rows * width_, tight);
+  } else {
+    // The first missing key makes this array as long as that of the keys, which can grow with the same rows.
+    const size_t need = keys_.size() + rows * width_, room = keys_.capacity();
+    bytes += need <= room ? room : tight ? std::max(need, keys_.size() + keys_.size() / 8) : 3 * std::max(need, room);
+  }
+  return bytes + arrays.more + arrays.moved;
+}
+
+void DistinctTable::ReserveMore(size_t rows) {
+  if (pool_only_) return;
+  const size_t need = size() + rows;
+  if (need * width_ <= keys_.capacity()) return;
+  const size_t next = std::max(need, size() + size() / 8) * width_;
+  keys_.reserve(next);
+  if (width_ == 1 || !valid_.empty()) valid_.reserve(next);
 }
 
 void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t count) {
@@ -602,6 +630,18 @@ void SummarizeDistinctTable(std::pmr::memory_resource* resource, DistinctTable& 
 }
 }  // namespace
 
+uint64_t GroupDistinctSummary::BytesPerGroup(size_t key_count, std::span<const DistinctReduction> reductions) {
+  uint64_t arrays = 9 * key_count + sizeof(uint64_t), largest = sizeof(uint64_t) * std::max<size_t>(key_count, 1);
+  if (!std::ranges::all_of(reductions, [](const auto& r) { return r.reduction->op == Op::Count; })) {
+    arrays += reductions.size() * (sizeof(Accumulator) + sizeof(DecimalSum));
+    largest = std::max<uint64_t>(largest, reductions.size() * std::max(sizeof(Accumulator), sizeof(DecimalSum)));
+  }
+  // An array ends below twice of what it needs, and while the last one of them moves, the one before stands beside it. A
+  // lookup has five bytes for each slot and four for a hash, and a new one is half empty.
+  constexpr uint64_t lookup = 32;
+  return 2 * arrays + largest + lookup;
+}
+
 bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& table,
                            std::span<const DistinctReduction> reductions,
                            std::span<Accumulator> accumulators, std::span<DecimalSum> decimals, size_t max_rows) {
@@ -727,10 +767,10 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * op.layout.row_stride;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
-      // small share of the memory.
+      // Each operand makes its own, often at the same time. More than usual are only for speed, so these and the rows that
+      // wait in them may take just a small share of the memory.
       const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
-      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 * operands_.size() : (staging + per_part) * 3)) {
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 : (staging + per_part) * 3) * operands_.size()) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
@@ -1542,11 +1582,6 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
-  // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
-  // growing in large steps where the larger ones do.
-  const auto& memory = *budget_->state();
-  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.Used()),
-                  op.num_partitions * (op.more_partitions ? 2 : 1));
 
   const size_t K = key_count_;
   const size_t width = K + 1;
@@ -1630,6 +1665,81 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   tbl.InsertBatch(kbuf, vbuf, hbuf);
 }
 
+uint64_t DistinctState::FreeBytes() const {
+  const auto& memory = *budget_->state();
+  return memory.limit - std::min<uint64_t>(memory.limit, memory.Used());
+}
+
+std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, size_t rows) {
+  auto& op = operands_[d];
+  auto& table = op.partitions[p].table;
+  if (!table) table.emplace(table_resource_, op.layout.tuple_types, key_count_);
+  const auto free = FreeBytes();
+  // More partitions than usual have smaller tables, which take fewer bytes for a value. With half the share, they stop
+  // growing in large steps where the larger ones do.
+  table->ShareMemory(free, op.num_partitions * (op.more_partitions ? 2 : 1));
+  const bool tight = room_ && GrowsTight(op, *table, free);
+  const auto bytes = asks_ ? table->GrowthBytes(rows, tight) : 0;
+  auto room = bytes ? room_->Take(*budget_->state(), bytes) : std::optional<GrowthRoom::Taken>(std::in_place);
+  if (room && tight) table->ReserveMore(rows);
+  return room;
+}
+
+uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
+  uint64_t bytes = 0;
+  for (size_t d = 0; d < operands_.size(); ++d) {
+    const auto& op = operands_[d];
+    const auto& own = workers_[worker].ops[d];
+    // If another context makes partitions, all tuples move to these first.
+    const uint64_t moves = own.local ? own.local->size() * op.layout.row_stride : 0;
+    if (!op.partitioned.load(std::memory_order_acquire)) {
+      bytes += own.local ? std::max(moves, own.local->GrowthBytes(rows, false)) : 0;
+      continue;
+    }
+    // A chunk for each partition, and then as many as the rows fill.
+    size_t missing = op.num_partitions - own.staging.size();
+    for (const auto& chunk : own.staging) missing += chunk.rows.empty();
+    bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
+  }
+  return bytes;
+}
+
+DistinctState::FinalWork DistinctState::WorkToFinish() const {
+  const auto free = FreeBytes();
+  FinalWork work;
+  for (size_t d = 0; d < operands_.size(); ++d) {
+    const auto& op = operands_[d];
+    uint64_t own = 0;
+    for (const auto& w : workers_) {
+      const auto& local = w.ops[d].local;
+      if (!local) continue;
+      own += local->size();
+      if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
+    }
+    if (!op.num_partitions) {
+      // The first context gets what the others have.
+      const auto& first = workers_[0].ops[d].local;
+      const auto more = own - (first ? first->size() : 0);
+      work.tuples += own;
+      work.tasks.push_back({first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own});
+      continue;
+    }
+    for (size_t p = 0; p < op.num_partitions; ++p) {
+      const auto& part = op.partitions[p];
+      uint64_t rows = part.queued_rows.load(std::memory_order_relaxed) + (own + op.num_partitions - 1) / op.num_partitions;
+      for (const auto& w : workers_) if (!w.ops[d].staging.empty()) rows += w.ops[d].staging[p].count;
+      work.tuples += rows + (part.table ? part.table->size() : 0);
+      if (part.table) {
+        work.tasks.push_back({part.table->GrowthBytes(rows, GrowsTight(op, *part.table, free)), part.table->size() + rows});
+      } else if (rows) {
+        rows = std::max<uint64_t>(rows, kSharedTaskRows);  // With those of the partitions after it.
+        work.tasks.push_back({DistinctTable::BytesFor(rows, key_count_ + 1), rows});
+      }
+    }
+  }
+  return work;
+}
+
 void DistinctState::DrainPartitionLoop(size_t d, size_t p) {
   auto& op = operands_[d];
   auto& part = op.partitions[p];
@@ -1640,6 +1750,7 @@ void DistinctState::DrainPartitionLoop(size_t d, size_t p) {
 
   while (true) {
     chunks.clear();
+    if (Full()) return;
     {
       std::lock_guard lock(part.mu);
       if (part.queue.empty()) return;
@@ -1650,7 +1761,23 @@ void DistinctState::DrainPartitionLoop(size_t d, size_t p) {
     for (const auto& ch : chunks) popped += ch.queued_bytes;
     if (popped) op.queued_bytes.fetch_sub(popped, std::memory_order_relaxed);
 
-    for (auto& ch : chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      auto& ch = chunks[i];
+      const auto room = MakeRoom(d, p, ch.count);
+      if (!room) {
+        // What is left waits again, until it goes to disk.
+        size_t rows = 0, bytes = 0;
+        std::lock_guard lock(part.mu);
+        for (auto& left : std::span(chunks).subspan(i)) {
+          rows += left.count;
+          bytes += left.queued_bytes;
+          part.queue.push_back(std::move(left));
+        }
+        op.queued_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        part.queued_rows.fetch_add(rows, std::memory_order_relaxed);
+        chunks.clear();
+        return;
+      }
       IngestStagedChunk(d, p, ch, kbuf, vbuf, hbuf);
       ch.count = 0;
       ch.queued_bytes = 0;
@@ -1750,6 +1877,8 @@ bool DistinctState::MergeFinalStep(const FinalTask& task, FinalCursor& cursor, s
       while (cursor.source < part.queue.size()) {
         auto& chunk = part.queue[cursor.source];
         if (rows && rows + chunk.count > max_rows) return false;
+        [[maybe_unused]] const auto room = MakeRoom(task.operand, task.partition, chunk.count);
+        assert(room);  // Nobody asks any more.
         IngestStagedChunk(task.operand, task.partition, chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf);
         rows += chunk.count;
         chunk = StagedChunk(table_resource_);
@@ -1888,6 +2017,7 @@ DistinctTable* DistinctState::NextSpillTable(size_t d, size_t& drain_rows) {
 }
 
 void DistinctState::ResetAfterSpill() {
+  if (room_) KeepFree(room_->kept());
   for (auto& op : operands_) {
     op.partitions.clear();
     op.partitioned.store(false, std::memory_order_relaxed);

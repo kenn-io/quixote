@@ -171,7 +171,7 @@ struct PythonStream {
     stream->private_data = nullptr;
   }
 };
-class PythonSource final : public BatchSource, public detail::UncheckedReads {
+class PythonSource final : public BatchSource, public detail::QueryReads {
  public:
   explicit PythonSource(std::shared_ptr<CallbackError> error) : error_(std::move(error)) {}
   const Schema& schema() const override { return inner->schema(); }
@@ -181,8 +181,11 @@ class PythonSource final : public BatchSource, public detail::UncheckedReads {
   }
   void RequestCancel() noexcept override { inner->RequestCancel(); }
   const std::shared_ptr<CallbackError>& error() const { return error_; }
-  void LeaveCheckToReader() noexcept override {
-    if (auto* unchecked = dynamic_cast<detail::UncheckedReads*>(inner.get())) unchecked->LeaveCheckToReader();
+  std::optional<Batch> NextForQuery(detail::SourceRead& read) override {
+    try {
+      if (auto* special = dynamic_cast<detail::QueryReads*>(inner.get())) return special->NextForQuery(read);
+      return inner->Next();
+    } catch (...) { error_->Rethrow(); throw; }
   }
   std::shared_ptr<BatchSource> inner;
  private:

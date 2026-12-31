@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MIT
+// With a disk, a sort stays in memory as long as its rows fit. It can still go to disk while it gives them out. So a query that
+// works with less memory works with more, and from some limit on it writes nothing.
+#include <algorithm>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "array_fixture.h"
+#include "check.h"
+#include "chosen_order.h"
+#include "expression.h"
+#include "pipeline.h"
+#include "query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+#include "show_row.h"
+#include "sort.h"
+#include "test_platform.h"
+#include "utf8.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-sort-memory");
+};
+
+// What each context leaves free. The usual 16 MiB are more than these queries have, and then a sort uses a third at most.
+struct Free {
+  explicit Free(size_t bytes) { sort_step_rows.free = bytes; }
+  ~Free() { sort_step_rows = {}; }
+};
+
+class Queries {
+ public:
+  Queries() {
+    sort_step_rows.output = 500;  // So the tables have batches of this size.
+    main_.RegisterTable("t", main_.Sql("SELECT i, i * 7919 % 3001 AS k, i * 104729 % 60013 AS x, i % 11 AS y FROM range(20000) AS q(i) ORDER BY i").Collect());
+    sort_step_rows.output = 1 << 20;
+    main_.RegisterTable("one", main_.Sql("SELECT i, i * 7919 % 3001 AS k, i * 104729 % 60013 AS x FROM range(20000) AS q(i) ORDER BY i").Collect());
+    sort_step_rows.output = 3;
+    main_.RegisterTable("w", main_.Sql("SELECT i, i * 37 % 60 AS k, repeat(chr(CAST(97 + i % 26 AS INTEGER)), CAST(200 + i % 6 * 30000 AS INTEGER)) AS p FROM range(60) AS q(i) ORDER BY i").Collect());
+    sort_step_rows = {};
+  }
+  void Register(Session& session) {
+    for (const auto* name : {"t", "one", "w"}) session.RegisterTable(name, main_.Sql(std::string("FROM ") + name).Collect());
+  }
+  struct Outcome { RowSums rows; uint64_t written; };
+  Outcome Run(const std::string& sql, size_t contexts, uint64_t limit, const std::filesystem::path& disk) {
+    const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
+    order->Seed(limit);
+    Outcome out{};
+    {
+      Session session(runtime, limit);
+      Register(session);
+      auto stream = session.Sql(sql).Stream();
+      for (;;) {
+        order->RunAll();
+        CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+        const auto batch = stream.Next();
+        if (!batch) break;
+        out.rows.Add(*batch);
+      }
+    }
+    const auto stats = runtime->stats();
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && std::filesystem::is_empty(disk));
+    out.written = stats.total_spilled_bytes;
+    return out;
+  }
+ private:
+  Session main_{Runtime::Make({1, 1, 256 << 20}), 64 << 20};
+};
+
+// In KiB: a limit that is enough with the disk, one that is enough without it, and one at which a sort with a third of the
+// memory writes to disk. Up to 2441 that goes by the number of rows. Above, it goes by the memory they take, and that is less
+// with a library that lets vectors grow by half.
+struct Case { std::string sql; uint64_t least, fits, thirds; };
+
+// The columns are computed, so they count against the limit. Those of a table do not, only the index for its rows does.
+const std::string made = "(SELECT i + 0 AS i, k + 0 AS k, x + 0 AS x, y + 0 AS y FROM t)";
+const std::vector<Case> cases{
+    {"SELECT k, x, i, y FROM " + made + " AS a ORDER BY k, x", 200, 1600, 2400},
+    {"SELECT k, x, i, y FROM t ORDER BY k, x", 200, 900, 2300},
+    {"SELECT k, x, i FROM one ORDER BY k, x", 200, 900, 2300},  // in one batch, which is longer than some runs
+    // Few values for each key, which the sort numbers.
+    {"SELECT y, k, i FROM (SELECT y + 0 AS y, k % 5 AS k, i + 0 AS i FROM t) AS a ORDER BY k, y", 200, 1500, 2400},
+    {"SELECT i, row_number() OVER (PARTITION BY k ORDER BY x) AS n FROM " + made + " AS a", 250, 1500, 2200},
+    // The window keeps all rows, while the sort before it still has them.
+    {"SELECT i, x, max(x) OVER () AS m, lag(k) OVER (ORDER BY x, i) AS n FROM " + made + " AS a", 200, 1500, 2200},
+    // Two sorts, one above the other and side by side.
+    {"SELECT row_number() OVER (ORDER BY x, i) AS a, row_number() OVER (ORDER BY k, i) AS b, i FROM " + made + " AS a", 250, 3050, 3300},
+    {"SELECT i, row_number() OVER (ORDER BY x, i) AS a FROM " + made + " AS a UNION ALL SELECT i, row_number() OVER (ORDER BY k, i) FROM " + made + " AS b", 250, 1300, 2300},
+    // A sort above a grouping, and a grouping above a sort.
+    {"SELECT x, s FROM (SELECT x, sum(i) AS s FROM t GROUP BY x) AS a ORDER BY s, x", 200, 4500, 0},
+    {"SELECT x, max(n) AS m FROM (SELECT x, row_number() OVER (PARTITION BY k ORDER BY i) AS n FROM " + made + " AS a) AS b GROUP BY x", 300, 6000, 0},
+    // Texts of up to 150 KB, 4.4 MB in all. In the second one the window keeps half of them.
+    {"SELECT k, i, p FROM (SELECT k + 0 AS k, i + 0 AS i, p || i AS p FROM w) AS a ORDER BY k", 900, 7000, 12000},
+    {"SELECT k, i, max(p) OVER (PARTITION BY i % 2) AS m FROM (SELECT k + 0 AS k, i + 0 AS i, p || i AS p FROM w) AS a", 3600, 15000, 0},
+};
+
+void MoreMemoryNeverFails(Queries& queries, const std::filesystem::path& disk) {
+  for (const auto& [sql, least, fits, thirds] : cases) {
+    const auto expected = queries.Run(sql, 1, 64 << 20, disk);
+    CHECK(!expected.written);
+    // With the usual 16 MiB for each context these limits are too small for more than a third.
+    CHECK(!thirds || (thirds > fits && queries.Run(sql, 1, thirds << 10, disk).written));
+    for (const size_t contexts : {1, 4}) {
+      const Free free(contexts == 1 ? 4 << 10 : 32 << 10);
+      for (auto kib = fits * 2; kib >= least; kib = kib * 9 / 10) {
+        try {
+          const auto got = queries.Run(sql, contexts, kib << 10, disk);
+          if (!got.rows.SameRows(expected.rows) || (sql.find("OVER") == sql.npos && got.rows.ordered != expected.rows.ordered) || (kib >= fits && got.written)) {
+            std::cerr << sql << "\n" << contexts << " contexts, " << kib << " KiB: " << got.written << " bytes written\n";
+            CHECK(false);
+          }
+        } catch (const EngineError& error) {
+          std::cerr << sql << "\n" << contexts << " contexts, " << kib << " KiB: " << error.what() << "\n";
+          CHECK(false);
+        }
+      }
+    }
+  }
+}
+// A sort that the test drives step by step, with a limit of 1 MiB. Its rows take 288 KiB, and as much and a third more to order them.
+constexpr int64_t kBatches = 24, kBatchRows = 500, kRows = kBatches * kBatchRows;
+struct Driver {
+  std::filesystem::path disk;
+  bool ordered = true;       // Batches in another order say where their rows belong. Then the runs hold the places.
+  int64_t long_texts = 0;    // Then a batch has two rows with texts of this many bytes.
+  int64_t caller_texts = 0;  // Then the texts belong to the caller. Two of them, next to each other in the output, have this many bytes.
+  uint64_t limit = 1 << 20;
+  int64_t batches = kBatches;
+  std::mt19937 random{};
+  std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
+  int64_t given = 0, got = 0;  // batches in, rows out
+  uint64_t most_held = 0;      // what the stage said that it holds
+  bool failed = false;         // whether the memory was not enough for a sort without rows
+
+  uint64_t Run() {
+    const auto third = long_texts || caller_texts ? Type::Utf8 : Type::Int64;
+    const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
+    const int64_t rows = long_texts ? 2 : kBatchRows, all = batches * rows;
+    const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : 50); };  // Two long rows of a batch are equal.
+    const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
+    Session session(runtime, limit);
+    const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    channel->ordered_output = ordered;
+    std::vector<int64_t> order(batches);
+    std::iota(order.begin(), order.end(), 0);
+    if (!ordered) std::ranges::shuffle(order, random);
+    const auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false);
+    int64_t last = -1;
+    const auto batch = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first) {
+      std::vector<Column> columns;
+      const auto numbers = [&](const auto& number) {
+        auto values = MutableBuffer::Allocate(budget, rows * sizeof(int64_t));
+        for (int64_t row = 0; row < rows; ++row) reinterpret_cast<int64_t*>(values.data())[row] = number(first + row);
+        columns.push_back({std::move(values).Freeze(), {}});
+      };
+      numbers(key);
+      numbers([](int64_t i) { return i; });
+      const std::string text(long_texts, 'x');
+      if (caller_texts) {
+        const std::string large(caller_texts, 'x');
+        columns.push_back(MakeStrings(caller, rows, 4, [&](size_t row) {
+          const auto i = first + int64_t(row);
+          return StringValue(std::string_view(large).substr(0, i == all - 1 || i == all - 51 ? large.size() : 1));
+        }));
+      } else if (long_texts) columns.push_back(MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(text); }));
+      else numbers([](int64_t i) { return i * 3; });
+      return MakeSinkBatch(budget, schema, rows, columns);
+    };
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+      const auto& budget = query.budget();
+      before_step(*budget);
+      if (!channel->batch && !channel->finished && Room(*budget) > uint64_t(32 << 10) + 4 * long_texts) {
+        if (given == batches) channel->finished = true;
+        else {
+          const auto first = order[given++] * rows;
+          channel->PushBatch(batch(budget, first), first);
+          channel->has_batch = true;
+        }
+      }
+      const auto result = invoke(query, index);
+      most_held = std::max(most_held, output->Held());
+      if (const auto out = output->TakeBatch()) {
+        const auto number = [&](size_t c, uint64_t row) { return reinterpret_cast<const int64_t*>(Columns(*out)[c].values.data())[Columns(*out)[c].offset + row]; };
+        for (uint64_t row = 0; row < out->num_rows(); ++row, ++got) {
+          const auto k = number(0, row), i = number(1, row);
+          CHECK(k == key(i) && k * all + i > last);  // Equal keys in the order of the input.
+          last = k * all + i;
+        }
+      }
+      return result == InvokeResult::Finished ? result : InvokeResult::Ready;
+    });
+    try {
+      query->Wait();
+    } catch (const EngineError& error) {
+      if (all || error.code() != ErrorCode::ResourceLimit) throw;
+      failed = true;
+    }
+    CHECK(got == all);
+    invoke = nullptr;
+    before_step = {};  // With all that it holds.
+    const auto stats = runtime->stats();
+    CHECK(stats.working_live_bytes == 0 && std::filesystem::is_empty(disk));
+    return stats.total_spilled_bytes;
+  }
+  static uint64_t Room(const QueryBudget& budget) { return budget.state()->limit - std::min(budget.state()->limit, budget.state()->Used()); }
+};
+constexpr uint64_t kRowBytes = uint64_t{kRows} * 24;
+
+// Between two steps of the sort, somebody else in the query takes most of the free memory for a while. That can be at any
+// moment: after the sort has decided to stay in memory, or while it gives out its rows.
+void OthersTakeMemoryAtAnyMoment(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  size_t nothing = 0, some = 0, all = 0;
+  for (unsigned seed = 0; seed < 400; ++seed) {
+    Driver sort{.disk = disk, .ordered = seed % 2 != 0, .random = std::mt19937(seed)};
+    sort.before_step = [&, taken = std::make_shared<MutableBuffer>(), held_for = size_t{0}, tight = false](QueryBudget& budget) mutable {
+      const bool early = sort.given < kBatches / 2;
+      if (held_for && (!--held_for || (tight && !early))) *taken = {}, held_for = 0;
+      if (held_for || sort.random() % 24) return;
+      // What is left is enough for one batch and its index, and later for a merge of a few runs.
+      const uint64_t left = early ? 40 << 10 : 220 << 10, room = Driver::Room(budget);
+      if (room > left) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), room - left), held_for = 1 + sort.random() % 30, tight = early;
+    };
+    const auto written = sort.Run();
+    ++(!written ? nothing : written < kRowBytes ? some : all);
+  }
+  CHECK(nothing && some && all);
+}
+
+// What a sort learns from the rest of the query.
+void ASortHeedsTheOthers(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  Driver alone{.disk = disk};
+  CHECK(!alone.Run() && alone.most_held >= kRowBytes);  // A sort above it hears that these rows are not its own.
+  // Another sort needs half of the memory soon. While rows come in, that is a reason to write what there is, and after the
+  // first rows are out, to write the others.
+  Driver input{.disk = disk};
+  input.before_step = [&](QueryBudget& budget) { budget.state()->sorts_need = input.given < kBatches - 1 ? 512 << 10 : 0; };
+  CHECK(input.Run() >= kRowBytes / 2);
+  Driver output{.disk = disk};
+  output.before_step = [&](QueryBudget& budget) { if (output.got) budget.state()->sorts_need = 512 << 10; };
+  const auto rest = output.Run();
+  CHECK(rest && rest < kRowBytes);
+  // The stages below took a third of the memory once and can do so again.
+  Driver below{.disk = disk};
+  below.before_step = [&, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+    if (below.given == 2 && !taken->size()) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), 340 << 10);
+    if (below.given == 4) *taken = {};
+  };
+  CHECK(below.Run() >= kRowBytes);
+  // Somebody takes the memory for the order after the last batch. Then all rows go to disk after all.
+  Driver late{.disk = disk};
+  late.before_step = [&, taken = std::make_shared<MutableBuffer>(), steps = 0](QueryBudget& budget) mutable {
+    if (late.given < kBatches) return;
+    if (!steps++) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), Driver::Room(budget) - (60 << 10));
+    if (steps == 30) *taken = {};
+  };
+  CHECK(late.Run() >= kRowBytes);
+  // Once any stage has written, a sort makes do with a third.
+  Driver after{.disk = disk, .before_step = [](QueryBudget& budget) { budget.state()->on_disk = true; }};
+  CHECK(after.Run() >= kRowBytes);
+  // If others have more than that, each batch makes a run. When many sorts merge at the same time, each has room for two runs
+  // only, and writes its rows more often.
+  const auto written = [&](uint64_t sorts) {
+    Driver merges{.disk = disk};
+    merges.before_step = [sorts, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+      if (!taken->size()) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), 360 << 10);
+      budget.state()->sorts_on_disk = sorts;
+    };
+    return merges.Run();
+  };
+  CHECK(written(64) > written(1) * 3 / 2);
+}
+
+// Without rows there is nothing to write that would give memory back.
+void NoRowsAndNoMemory(const std::filesystem::path& disk) {
+  Driver sort{.disk = disk, .batches = 0};
+  sort.before_step = [taken = std::make_shared<MutableBuffer>(), steps = 0](QueryBudget& budget) mutable {
+    if (steps++ == 1) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), Driver::Room(budget) / 64 * 64);
+  };
+  CHECK(!sort.Run() && sort.failed);
+}
+
+// Texts of the caller take memory only in the output, and from disk twice: as read and as a copy.
+void LongTextsOfTheCaller(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  // There is room for one after the other, but not for both, and not for one of them twice.
+  Driver alone{.disk = disk, .caller_texts = 520 << 10};
+  CHECK(!alone.Run());
+  // The rows hold so much of the memory that there is no room for one, but without them there is for two.
+  Driver beside{.disk = disk, .caller_texts = 280 << 10, .limit = 640 << 10};
+  const auto rest = beside.Run();
+  CHECK(rest >= 560 << 10 && rest < (560 << 10) + kRowBytes / 2);  // Many rows were out before.
+}
+
+// Rows that are longer than a block of a run go to disk one by one, each with its place in the input.
+void LongRowsKeepTheirPlaces(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  for (unsigned seed = 0; seed < 20; ++seed) {
+    Driver sort{.disk = disk, .ordered = false, .long_texts = 40'000, .random = std::mt19937(seed)};
+    CHECK(sort.Run() > 48 * 40'000);
+  }
+}
+// A sorted table stands beside the rows that it is made of. The sort knows how large it will be.
+void ATableOfTheRows(Queries& queries, const std::filesystem::path& disk) {
+  const std::string sql = "SELECT k, x, i, y FROM " + made + " AS a ORDER BY k, x";
+  const auto expected = queries.Run(sql, 1, 64 << 20, disk);
+  for (const size_t contexts : {1, 4}) {
+    const Free free(contexts == 1 ? 4 << 10 : 32 << 10);
+    bool wrote = false;
+    for (uint64_t kib = 4000; kib >= 1100; kib = kib * 19 / 20) {
+      const auto runtime = MakeTestRuntime({contexts, 1, 256 << 20, disk});
+      Session session(runtime, kib << 10);
+      queries.Register(session);
+      RowSums got;
+      {
+        const auto table = session.Sql(sql).Collect();
+        for (const auto& batch : table.batches()) got.Add(batch);
+      }
+      CHECK(got.SameRows(expected.rows) && got.ordered == expected.rows.ordered);
+      const auto written = runtime->stats().total_spilled_bytes;
+      CHECK(kib < 2400 || !written);
+      wrote |= written != 0;
+    }
+    CHECK(wrote);
+  }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Directory disk;
+  Queries queries;
+  if (argc > 3) {
+    const Free free(32 << 10);
+    std::cout << queries.Run(cases[std::stoul(argv[1])].sql, std::stoul(argv[2]), std::stoul(argv[3]) << 10, disk.path).written << std::endl;
+    return 0;
+  }
+  if (argc > 1) {
+    size_t at = 0;
+    for (const auto& [sql, least, fits, thirds] : cases) {
+      for (const size_t contexts : {1, 4}) {
+        std::cout << at << " " << contexts << ":";
+        uint64_t from = 0, works = 0;
+        for (uint64_t kib = 20000; kib >= 100; kib = kib * 19 / 20) {
+          int fails[2]{}; uint64_t written[2]{};
+          for (const int side : {0, 1}) {
+            const Free some(side ? size_t{32} << 10 : size_t{1} << 30);
+            for (int i = 0; i < 3; ++i) try { written[side] = queries.Run(sql, contexts, (kib << 10) + i, disk.path).written >> 10; } catch (const EngineError&) { ++fails[side]; }
+          }
+          if (!from && written[1]) from = kib;
+          if (!works && fails[0]) works = kib;
+          if (fails[1] > fails[0]) std::cout << " " << kib << "(F" << fails[1] << " " << fails[0] << ")";
+          else if (written[1] > written[0] + written[0] / 10 + 1 && !fails[0]) std::cout << " " << kib << "[" << written[0] << ">" << written[1] << "]";
+        }
+        std::cout << "  writes from " << from << ", old fails from " << works << std::endl;
+      }
+      ++at;
+    }
+    return 0;
+  }
+  RUN(ASortHeedsTheOthers(disk.path));
+  RUN(OthersTakeMemoryAtAnyMoment(disk.path));
+  RUN(NoRowsAndNoMemory(disk.path));
+  RUN(LongTextsOfTheCaller(disk.path));
+  RUN(LongRowsKeepTheirPlaces(disk.path));
+  RUN(ATableOfTheRows(queries, disk.path));
+  RUN(MoreMemoryNeverFails(queries, disk.path));
+}

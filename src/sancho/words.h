@@ -20,8 +20,8 @@ inline constexpr auto kTypes = std::to_array<std::string_view>({"bool", "int", "
 inline constexpr auto kTypesLater = std::to_array<std::string_view>({"period"});
 
 // At the beginning of a program's lines.
-inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "hindsight"});
-inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"function", "use"});
+inline constexpr auto kDeclarations = std::to_array<std::string_view>({"input", "table", "let", "parameter", "function", "hindsight"});
+inline constexpr auto kDeclarationsLater = std::to_array<std::string_view>({"use"});
 
 // At the beginning of a line inside of a declaration.
 inline constexpr auto kRoles = std::to_array<std::string_view>({"key", "series", "time"});

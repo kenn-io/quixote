@@ -41,7 +41,7 @@ void WriteSchema(const Schema& schema, ArrowSchema* out);
 // drops it later. Without `check`, nobody has looked at the offsets of the columns and at nulls where there must be none.
 // What is inside of nested columns is always checked. That can take long for a few rows of a large array: with `cut`, for
 // which there has to be a schema, only the items and fields of these rows are looked at, and their lists get offsets of their own.
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* owner = nullptr,
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* owner = nullptr,
                 bool check = true, bool cut = false);
 // ImportStream and ImportArray without the columns that cannot be read, which go to `unread`.
 std::shared_ptr<BatchSource> ImportReadable(ArrowArrayStream* stream, UnreadColumns& unread);

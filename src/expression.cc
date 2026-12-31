@@ -1020,9 +1020,7 @@ bool CanOverflow(const BoundExpr& e);
 uint64_t SaturatingNodes(const BoundExpr& e);
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
-  if (!e.type.integer_bits()) return false;
-  const auto [least, most] = IntegerBounds(e);
-  return least >= -(Int128{1} << 16) && most <= Int128{1} << 16;
+  return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
 }
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
@@ -2507,6 +2505,10 @@ std::shared_ptr<const BoundExpr> ReplaceColumns(const std::shared_ptr<const Boun
   return copy;
 }
 
+Int128 LargestInteger(const BoundExpr& e) {
+  const auto [least, most] = IntegerBounds(e);
+  return std::max(-least, most);
+}
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   return e.can_overflow || (e.left && MayOverflow(*e.left)) || (e.right && MayOverflow(*e.right)) ||
@@ -3889,16 +3891,19 @@ void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
     if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
 }
 
-void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
   if (!plan.aggregate) return;
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
   for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
-  for (const auto& value : plan.values) reads(*value);
-  for (const auto& key : plan.keys) {
-    if (key->op != Op::Column || !key->type.has_byte_offsets() || needs_text[key->column]) continue;
-    projection.coded_text.push_back(projection.outputs[key->column]);
-    needs_text[key->column] = true;  // Listed once.
-  }
+  const auto counted = [&](const BoundExpr& value) { return distinct && IsDistinctAggregate(value.op) && value.left->op == Op::Column; };
+  for (const auto& value : plan.values) if (!counted(*value)) reads(*value);
+  const auto add = [&](const BoundExpr& column) {
+    if (column.op != Op::Column || !column.type.has_byte_offsets() || needs_text[column.column]) return;
+    projection.coded_text.push_back(projection.outputs[column.column]);
+    needs_text[column.column] = true;  // Listed once.
+  };
+  for (const auto& key : plan.keys) add(*key);
+  for (const auto& value : plan.values) if (counted(*value)) add(*value->left);
 }
 }  // namespace quixote::detail

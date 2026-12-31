@@ -4,6 +4,20 @@
 #include "string_ops.h"
 
 namespace quixote::detail {
+// Narrow can compare an encoded group key with a literal without evaluating a string expression.
+struct TextComparison {
+  size_t column;
+  std::string_view literal;
+  static std::optional<TextComparison> Bind(const BoundExpr& e) {
+    if (e.op != Op::Equal && e.op != Op::NotEqual) return {};
+    auto* field = e.left.get();
+    auto* literal = e.right.get();
+    if (field->op == Op::Literal) std::swap(field, literal);
+    if (field->op != Op::Column || !field->type.has_byte_offsets() || literal->op != Op::Literal) return {};
+    return TextComparison{field->column, literal->text};
+  }
+};
+
 struct StringPredicate {
   const BoundExpr* expr = nullptr;
   size_t column = 0;

@@ -19,6 +19,7 @@
 #include "grouping.h"
 #include "group_choice.h"
 #include "distinct_group.h"
+#include "distinct_steps.h"
 #include "radix_group.h"
 #include "spill.h"
 #include "state_lock.h"
@@ -35,6 +36,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <list>
 #include <limits>
 #include <unordered_map>
@@ -496,7 +498,7 @@ struct GroupSpill {
   std::pmr::vector<NumericPartitions> numeric;
   // How many rows wait there, and what one of their frames takes. See NumericMemoryPressure, which leaves `kept_free` bytes.
   uint64_t numeric_rows = 0, numeric_frame_bytes = 0, kept_free = 0;
-  // What each context can add to these frames with its next batch.
+  // What each context can add with its next batch, to these frames or to its groups beside the sets of distinct aggregates.
   std::pmr::vector<uint64_t> next_growth;
   uint64_t GrowthToCome() const { return std::accumulate(next_growth.begin(), next_growth.end(), uint64_t{0}); }
   std::pmr::vector<Files> distinct_files;
@@ -784,6 +786,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (const auto* list : {&plan->keys, &plan->values, &plan->predicates})
         for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = 1; });
     }
+    if (input_->source && !input_->source_replay && !filters && plan->aggregate) {
+      // A source gives the same columns to the filter and the grouping. Keep only keys whose
+      // conditions Narrow can evaluate on a dictionary.
+      ScanProjection keys;
+      keys.outputs.resize(input_->schema.fields.size());
+      std::iota(keys.outputs.begin(), keys.outputs.end(), size_t{0});
+      ProjectCodedText(*plan, keys, true);
+      for (const auto& predicate : plan->predicates) {
+        if (TextComparison::Bind(*predicate)) continue;
+        if ((predicate->op == Op::IsNull || predicate->op == Op::IsNotNull) && predicate->left->op == Op::Column) continue;
+        VisitColumnRefs(*predicate, [&](size_t c) { std::erase(keys.coded_text, c); });
+      }
+      for (const auto c : keys.coded_text) source_keys_.push_back({c});
+    }
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -855,6 +871,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
           distinct_plan_->operands, contexts, input_rows_);
+      // For texts and wide decimals the old share stays, as nobody adds up what they take.
+      if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
     }
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -1544,7 +1562,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             if (++finished_inputs_ == locals_.size()) eof_ = true;
-            if (radix_) radix_->KeepRoomForOwn(index, 0);  // No more rows come for its own table.
+            // No more rows come for its own table.
+            if (radix_) radix_->KeepRoomForOwn(index, 0);
+            else if (distinct_ && spill_) spill_->next_growth[index] = 0;
             if (radix_ && FewStillRead()) radix_->InputEnds();
           }
           if (eof_ && !active_) wake_all = true;
@@ -1791,7 +1811,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return InvokeResult::Ready;
     }
     const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
-    const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows) : 0;
+    const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
+                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     bool wake_all = false;
@@ -1828,15 +1849,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // A batch that began before the partitions says nothing about them. They can still take all their first frames.
           if (numeric) spill_->next_growth[index] = next_growth;
           pressure = NumericMemoryPressure();
-        } else if (has_distinct_ && DistinctMemoryPressure()) {
+        } else if (has_distinct_ && SetsMustSpill(index, next_growth)) {
           pressure = true;
         } else if (radix_) {
           pressure = spill_->deferred_bitmaps[index] || RadixMemoryPressure();
         } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
              (&groups_[index].state->plan != plan_.get() ||
-              (groups_.size() > 1 ? GroupMemoryPressure(*groups_[index].state, true, false,
-                                                        spill_->context_memory[index].size())
+              // Beside sets that ask for their room, SetsMustSpill decides for the groups too.
+              (groups_.size() > 1 ? !(distinct_ && distinct_->Asks()) &&
+                                        GroupMemoryPressure(*groups_[index].state, true, false,
+                                                            spill_->context_memory[index].size())
                                   : InputTableMustSpill()))))) {
           pressure = true;
         }
@@ -2493,7 +2516,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Each by itself: texts of the same length can share their offsets.
       for (const auto* buffer : {&column.values, &column.offsets, &column.validity})
         if (const void* const at = buffer->data(); std::exchange(*last++, at) != at) bytes += buffer->capacity();
-      if (column.children)
+      if (const void* const at = column.children.get(); std::exchange(*last++, at) != at && column.children)
         for (const auto& child : column.children->columns) bytes += BackingBytes(child);
     }
     return bytes;
@@ -2512,9 +2535,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::list<SourceRows::Received> next;
     std::exception_ptr error;
     try {
-      source.last_buffers.resize(ahead ? 3 * input_->schema.fields.size() : 0);
+      source.last_buffers.resize(ahead ? 4 * input_->schema.fields.size() : 0);
       auto& batch = next.emplace_back().batch;
-      batch = ReadSource(*input_->source, query, passes_on_);
+      SourceRead read{budget_, source_keys_, passes_on_};
+      batch = ReadSource(*input_->source, query, &read);
+      next.front().bound = read.bound;
       if (batch && batch->schema() != input_->schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Cancelled || !output_->stopped) error = std::current_exception();
@@ -2528,17 +2553,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       quick = (std::chrono::steady_clock::now() - began).count() < limits.quick_call && ReleaseScope::Empty();
       next.front().bytes = BatchBytes(*next.front().batch, source.last_buffers);
     }
+    const bool last = error || !next.front().batch;
     bool more = false, wake = false;
     {
       StateLock lock(*this);
       if (error) {
         // Somebody has to need this call first. Until then, rows of the calls before it are on their way to the caller.
         if (!came_in_vain_ || !source.received.empty()) source.error = std::exchange(error, nullptr);
-      } else if (auto& [batch, bytes] = next.front(); !batch) {
+      } else if (auto& received = next.front(); !received.batch) {
         source.ended = wake = true;
       } else {
-        source.rows += std::max<uint64_t>(batch->num_rows(), 1);  // A source can give empty ones for ever.
-        source.bytes += bytes;
+        source.rows += std::max<uint64_t>(received.batch->num_rows(), 1);  // A source can give empty ones for ever.
+        source.bytes += received.bytes;
         source.received.splice(source.received.end(), next);
         // Never further ahead than the query has got, which may want only the first rows.
         more = quick && !eof_ && !query.IsTerminal() && !output_->stopped &&
@@ -2550,6 +2576,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       reading_ = more || error;
       if (std::exchange(came_in_vain_, false)) wake = true;
     }
+    // No other call comes then. After a batch, another thread can be in the next one already.
+    if (last) source_keys_.clear();
     if (error) std::rethrow_exception(error);
     if (wake) query.Wake();
     source.calls_ahead = ReadsAhead() && (query.OthersWork() || !limits.beside_others);
@@ -2570,6 +2598,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       unbound_ = false;
+      bool bound = false;
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2607,6 +2636,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         auto& source = *source_;
         if (!source.received.empty()) {
           current_.swap(source.received.front().batch);
+          bound = source.received.front().bound;
           const auto rows = std::max<uint64_t>(current_->num_rows(), 1);
           source.rows -= rows;
           source.used_rows += rows;
@@ -2631,7 +2661,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         RequireCanonicalBatch(*current_);
       } else if (current_ && input_->table && (!spillable || !replay_)) {
         unbound_ = true;
-      } else if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
+      } else if (current_ && !bound && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
         current_ = ImportBatch(budget_, resource_.get(), *current_, !passes_on_);
       }
     }
@@ -2878,6 +2908,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto& column = Columns(input)[c];
       const auto& type = input_->schema.fields[c].type;
       if (type.is_nested()) bytes += ColumnRangeBytes(type, column, begin, count);
+      // A dictionary key needs no space for the text of each row in the expression scratch.
+      else if (Dictionary(column)) bytes += count * sizeof(uint32_t);
       else bytes += StringOffset(column, column.offset + begin + count) - StringOffset(column, column.offset + begin);
     }
     return bytes;
@@ -3576,8 +3608,77 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
   }
 
+  // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
+  // `set_growth` is what the context can take for the sets with the next one.
+  bool SetsMustSpill(size_t index, uint64_t set_growth) {
+    if (distinct_->Full()) return true;
+    std::optional<size_t> more = 0;
+    if (!groups_.empty() && groups_[index].state && groups_[index].state->size()) more = groups_[index].state->GrowthBytes(spill_->input_rows);
+    spill_->next_growth[index] = more.value_or(0) + set_growth;
+    if (!DistinctMemoryPressure()) return false;
+    // If the sets ask before they grow, they can have all but what stays free, and what all contexts can take without asking
+    // with their next batches.
+    return !more || !distinct_->Asks() || !distinct_->KeepRoomForNextBatches(spill_->GrowthToCome());
+  }
+
+  // How many contexts can add up the sets at the same time with the memory that is left, if there are so many groups in all.
+  // Each of them lets a set grow, makes a summary of it, and adds that to its own table, which can get all groups of the
+  // others by that.
+  size_t ContextsToAddUp(uint64_t groups) const {
+    const auto work = distinct_->WorkToFinish();
+    // The largest tasks at the same time, and nobody knows which contexts come first.
+    std::vector<uint64_t> tasks;
+    for (const auto& task : work.tasks) tasks.push_back(task.bytes + (groups_.empty() ? 0 : std::min(groups, task.tuples) * distinct_->SummaryBytes()));
+    std::ranges::sort(tasks, std::greater());
+    std::vector<std::pair<uint64_t, uint64_t>> tables(locals_.size());  // What each takes for all groups, and what it has.
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      const auto& state = groups_[i].state;
+      const auto more = std::min(groups - std::min<uint64_t>(groups, state ? state->size() : 0), work.tuples);
+      const auto arrays = state ? state->GrowthBytes(more) : std::nullopt;
+      tables[i] = {arrays ? *arrays : 2 * more * GroupRowBytes(), spill_->context_memory[i].size()};
+    }
+    std::ranges::sort(tables, std::greater());
+    // All of them together add no more groups than there are tuples. Each array doubles, with the one before beside it.
+    uint64_t needed = work.chunk_bytes + distinct_->KeptFree() / 2, grown = 0, doubled = groups_.empty() ? 0 : 3 * work.tuples * GroupRowBytes();
+    const auto free = GroupHeadroom();
+    for (size_t n = 0; n < std::min(tables.size(), tasks.size()); ++n) {
+      needed += tasks[n];
+      grown += tables[n].first;
+      doubled += tables[n].second / 4 * 9;
+      if (needed + std::min(grown, doubled) > free) return n;
+    }
+    return tables.size();
+  }
+
+  // The same without the number of groups. To count them takes a while if there are many, so only if it matters.
+  size_t ContextsToAddUp(const QueryState& query) const {
+    std::vector<const GroupState*> states;
+    uint64_t most = 0, sum = 0;
+    for (const auto& group : groups_) {
+      if (!group.state) continue;
+      states.push_back(&*group.state);
+      sum += group.state->size();
+      most = std::max<uint64_t>(most, group.state->size());
+    }
+    const auto fewest = ContextsToAddUp(sum);
+    if (most == sum || fewest == locals_.size() || ContextsToAddUp(most) == fewest) return fewest;
+    return ContextsToAddUp(DifferentGroups(states, GroupHeadroom() / 8, resource_.get(), [&] { return query.IsTerminal(); }));
+  }
+
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
+    if (spill_ && !std::exchange(distinct->finalize_started, true)) {
+      // From here on nothing asks for room.
+      const auto contexts = distinct->Asks() ? ContextsToAddUp(query) : locals_.size();
+      distinct->StopAsking();
+      distinct->LetAddUp(contexts);
+      if (!contexts) {
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+    }
     auto& claim = distinct->FinalClaim(index);
     if (!distinct->AllEofWorkersFlushed()) {
       if (claim == SIZE_MAX && (claim = distinct->ClaimEofWorker()) == SIZE_MAX) return InvokeResult::Waiting;
@@ -3591,7 +3692,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       return InvokeResult::Ready;
     }
-    if (claim == SIZE_MAX && (claim = distinct->ClaimFinalTask()) == SIZE_MAX) return InvokeResult::Waiting;
+    if (claim == SIZE_MAX && (claim = distinct->ClaimFinalTask(index)) == SIZE_MAX) return InvokeResult::Waiting;
     ProfileScope phase(output_->op, "Distinct.Drain", ProfilePhase::Probe);
     lock.unlock();
     auto& local = locals_[index];
@@ -5428,11 +5529,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // A shared batch keeps all columns: BoundRows looks at the texts in every one again before each step.
   bool unbound_ = false;
   std::pmr::vector<uint8_t> needed_columns_{resource_.get()};
+  std::pmr::vector<SourceKey> source_keys_{resource_.get()};
   // What a source of the application has given and the steps have not used yet.
   struct SourceRows {
     struct Received {
       std::optional<Batch> batch;
       uint64_t bytes = 0;
+      bool bound = false;
     };
     std::list<Received> received;
     std::exception_ptr error;  // Comes after them.
@@ -6906,6 +7009,20 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
   }
 }
 
+void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input) {
+  for (size_t at = plans.size(); at-- > 0;) {
+    const auto steps = DistinctInTwoSteps(*plans[at], input);
+    if (steps.empty()) continue;
+    plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
+    plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), steps.begin(), steps.end());
+    for (size_t p = at; p-- > 0;) {
+      auto above = std::make_shared<BoundPlan>(*plans[p]);
+      above->upstream = plans[p + 1];
+      plans[p] = above;
+    }
+  }
+}
+
 // Whether a stage hands on some of its input rows as they are, with other columns perhaps. A call of the application
 // computes such a column. An unnest makes several rows of one, in the order of the elements.
 bool KeepsRows(const BoundPlan& plan) {
@@ -6923,6 +7040,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   LimitBeforeSelect(plans, input->schema);
   for (size_t at = 0; at + 2 < plans.size(); ++at) TopKBeforeSelect(plans, *input, at);
   for (size_t at = plans.size(); at-- > 0;) ExtremesBeforeSelect(plans, input->schema, at);
+  if (spill_enabled) SplitDistinctCounts(plans, *input);
   plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it. An
@@ -7222,6 +7340,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   if (!plan->upstream) {
     std::vector plans{std::move(plan)};
     ExtremesBeforeSelect(plans, input->schema, 0);
+    if (spill_enabled) SplitDistinctCounts(plans, *input);
     plan = std::move(plans.front());
   }
   // A single stage sizes the memory reservation of its query. A round has none of its own.

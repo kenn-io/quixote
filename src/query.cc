@@ -3,6 +3,7 @@
 #include "composed_reductions.h"
 #include "iterate.h"
 #include "kernels_ext.h"
+#include "distinct_steps.h"
 #include "host_function.h"
 #include "list_unnest.h"
 #include "shared_subplan.h"
@@ -785,6 +786,20 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
     return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
+Query detail::QueryAccess::GroupByMany(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates) {
+  return Query(QueryData::Derive(query.data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
+    auto out = BindGroupBy(plan, keys, aggregates);
+    if (out.aggregate || !out.upstream) {
+      out.many_groups = out.aggregate;
+      return out;
+    }
+    // A projection computes the results from the groups.
+    auto groups = std::make_shared<BoundPlan>(*out.upstream);
+    groups->many_groups = groups->aggregate;
+    out.upstream = std::move(groups);
+    return out;
+  }));
+}
 Query detail::QueryAccess::Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                                   std::vector<FramedExpressions> calls) {
   return Query(QueryData::Derive(query.data_, [partitions = std::move(partitions), order = std::move(order),
@@ -940,7 +955,9 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
-    text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
+    if (!detail::DistinctInTwoSteps(stage, *part.input).empty())
+      text_ += " -> group in two steps [";
+    else text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
     // A group lists its keys, then the values it computes for each group.

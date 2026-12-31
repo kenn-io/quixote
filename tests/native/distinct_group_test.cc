@@ -319,8 +319,49 @@ void PackedRowsCountAsAllThatWereRead() {
 }
 }
 
+// Partitions that get no room keep their rows in the queues. All of them go to disk, and after that the next rows start with
+// the same room as the first ones. What the groups beside them need is no room for them either.
+void SetsWithoutRoomGoToDiskAndStartAgain() {
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  const Schema frames{{{"partial", Type::Binary(), false}}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  constexpr int64_t rows = 120'000;  // So many that partitions begin to add what waits.
+  std::vector<Cell> values;
+  for (int64_t i = 0; i < rows; ++i) values.push_back(i * 7919);
+  const auto input = FixtureBatch(schema, {values});
+  constexpr uint64_t limit = 32 << 20, kept = 1 << 20;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  BudgetResource resource(budget);
+  DistinctState state(&resource, budget, *plan, operands, 2);
+  KernelScratch scratch(&resource);
+  const auto fills = [&](bool full) {
+    CHECK(!state.Full());
+    state.IngestBatch(0, scratch, Columns(input), 0, rows, {});
+    CHECK(state.Full() == full && state.WorkToFinish().tuples == rows);
+    size_t written = 0;
+    while (const auto frame = state.PopSpillKeyFrame(0, frames, 4096, 1 << 20)) written += frame->num_rows();
+    CHECK(written == rows);
+    state.ResetAfterSpill();
+  };
+  state.KeepFree(limit);  // There is no room for anything.
+  fills(true);
+  fills(true);
+  state.KeepFree(kept);
+  fills(false);
+  const auto most = limit - kept - budget->state()->Used();
+  CHECK(state.KeepRoomForNextBatches(most) && state.KeepRoomForNextBatches(most));  // Not twice at the same time.
+  fills(true);
+  fills(false);  // They went to disk as well.
+  CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
+}
+
 int main() {
   PackedRowsCountAsAllThatWereRead();
+  SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();
   PartitionsFitTheCache();
   LocalFlushChecksRowTextLimit();

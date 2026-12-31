@@ -188,7 +188,7 @@ Empty tables are enough, so an editor or an agent can check a query before touch
 ## What is missing
 
 Sancho does not replace SQL. Today it has no unions, no joins that return several
-matches for one row, no sessions, and no functions of your own. `median`,
+matches for one row, and no sessions. `median`,
 quantiles, and `rank` are missing too. Both languages read the same tables in the same
 session, so you can use SQL wherever you need those.
 

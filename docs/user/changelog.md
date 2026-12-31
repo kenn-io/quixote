@@ -8,6 +8,63 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.7.2
+
+<small>2026-12-31</small>
+
+Repairs a query that could wait forever. Groupings with a spill directory stay in memory as long as they fit, and several kinds of joins take
+a small part of the time. Nothing in your code has to change. **Update if you use a spill directory.**
+
+### A query that could wait forever { #fixed-072 }
+
+**0.6.0, 0.7.0 and 0.7.1 can stop in the middle of a query,** without an answer or an error, until you cancel it. It happens by chance, more
+often with many threads. No answer was wrong (#1292). All of this has to come together:
+
+- The runtime has a spill directory.
+- The result of `IN (SELECT ...)` or `NOT IN (SELECT ...)` is used as a value: in the select list, in a `CASE` or beside an `OR`. In Python, also a
+  filtered frame over files that one query joins twice.
+- The subquery reads files with a `WHERE` and does nothing else.
+
+If you cannot update, write `SELECT DISTINCT` in the subquery. The answer is the same.
+
+### Faster { #faster-072 }
+
+Each change was measured against the code right before it, mostly on workstations that others used too.
+
+- **Groupings with a spill directory** went to disk from a quarter of the memory limit on. Now they stay in memory if they fit. ClickBench query 33 with
+  16 threads and the default limits of a machine with 32 GB takes 1.6 instead of 4.5 seconds, and no longer writes 3.8 GiB (#1246).
+- **Groupings that have to go to disk** no longer take up to twice as long because of a few MiB less. To count 4 million different numbers with
+  4 threads and 28 MiB takes 0.68 instead of 1.17 seconds (#1291).
+- **Joins with a range,** such as `q.sym = t.sym AND q.ts <= t.ts AND q.ts > t.ts - INTERVAL '5' SECOND`, look the range up. A million rows with
+  a million others and 1,000 keys take 0.09 instead of 8.7 seconds with 4 threads (#1286). Lookups over a range of time in Sancho do not gain from
+  this yet ([which ones are slow](https://quixote.sh/sancho/reference/#many-rows)).
+- **`window_join` with left rows in any order.** 2,000 rows with windows over half of a million others take 12 ms instead of 2.7 seconds with one
+  thread (#1288).
+- **An inner join with an empty side** ends at once if nothing in it can fail: 0.6 instead of 28 ms for `u.id < m.id` over a Parquet file with 4 million
+  rows and 4 threads (#1241).
+- **A table behind a `LATERAL` subquery** that reads nothing outside can be joined to it first: less than 1 instead of 164 ms with two tables of 4,000
+  rows, one of 100 and 4 threads (#1245).
+- **`EXISTS` and other semi joins on disk** no longer take minutes or hours if a key comes in many rows. 100,000 rows against 300,000 with 31 keys take
+  0.03 instead of 4.1 seconds with 8 threads and 8 MiB (#1304).
+- **Grouping by a `CASE`** whose conditions share a part, such as `lower(url)`, takes 14 to 32 % less time (#1252).
+
+### New in SQL
+
+- **`round_even(x, n)`,** also as `roundbankers`, rounds a number exactly in the middle to the even digit: `round_even(2.5, 0)` is 2 (#1295).
+
+### What can disappoint { #disappoint-072 }
+
+- **Known problem: with a spill directory, sorts, joins and `count(DISTINCT)` go to disk long before the limit,** and then take 4 to 13 times as long.
+  If your data fit into memory, leave the directory out (#1297).
+- **Still slow: semi, anti and left joins with a further condition on one table,** such as `b ANTI JOIN a ON a.k = b.k AND b.y > 990`, if a key comes
+  in very many rows. For a semi join, filter that table before the join.
+  For the others that would change the answer (#1307).
+- **Groupings on disk whose keys count upwards,** as `range % 1000000` does, can take up to half as long again (#1291).
+- **Groupings that now stay in memory** have a higher peak, such as 4.0 instead of 3.3 GiB for ClickBench query 18. One text as large as a quarter of
+  the memory limit can make them fail if it comes late. Very many groups need up to 1 % more instructions (#1246).
+- **The matches of a row can come in another order** after a join, if the query does not ask for one (#1286).
+- **The last digits of a `sum` or `avg` over `DOUBLE` in `window_join`** can differ from 0.7.1 if the left rows are not in the order of time (#1288).
+
 ## 0.7.1
 
 <small>2026-12-30</small>

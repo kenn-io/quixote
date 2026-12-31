@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // What the planner learns from a few rows of tables in memory: how many rows a condition leaves, and which numbers the keys of a
 // join are. Seen in how many rows the joins keep and give. The answers of joins are in tests/sql.
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "plans.h"
@@ -79,6 +82,25 @@ void ValuesThatNobodySaw(const std::shared_ptr<Runtime>& runtime) {
   }
 }
 
+// Whoever stores days as numbers makes dates of them in a view. A condition on such a date says as much about the column as one on
+// the column itself. A series tells its first and last number, so the number of rows is exact here.
+void ColumnsWithAConstantAdded(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  for (const auto& [condition, rows] : std::vector<std::pair<std::string, double>>{
+           {"DATE '1970-01-01' + n BETWEEN DATE '1970-01-11' AND DATE '1970-01-20'", 10}, {"DATE '1970-01-01' + n >= DATE '1970-01-11'", 90},
+           {"DATE '1970-01-11' > DATE '1970-01-01' + n", 10}, {"DATE '2000-01-01' + n = DATE '2000-01-11'", 1}, {"DATE '2000-01-01' + n < DATE '1999-01-01'", 0},
+           {"n + 5 < 25", 20}, {"94 < 5 + n", 10}, {"n - 5 BETWEEN 0 AND 9", 10}, {"n + 5 >= 20 AND n < 30", 15}, {"n BETWEEN 10 AND 19", 10},
+           // A bound that is no number of 64 bits, a sum that falls when the column grows, and a date in milliseconds: the usual guess.
+           {"n - 9223372036854775807 < 9223372036854775807", 33}, {"5 - n < 0", 33}, {"'1970-01-01'::DATE64 + n >= '1970-01-11'::DATE64", 33},
+           {"'1970-01-01'::DATE64 + n BETWEEN '1970-01-11'::DATE64 AND '1970-01-20'::DATE64", 25}, {"'1970-01-01'::DATE64 + n = '1970-01-11'::DATE64", 10}})
+    if (const auto guess = sql::EstimateQueryStats(session.Sql("SELECT * FROM range(100) AS r(n) WHERE " + condition)).rows; std::abs(guess - rows) > 1e-6)
+      throw std::runtime_error(condition + ": " + std::to_string(guess) + " rows");
+  // So a join stores the 8 rows, and not the 20 that are all in the range.
+  const std::string days = "(SELECT DATE '1970-01-01' + range AS day FROM range(";
+  Check(session, {{.sql = "SELECT count(*) AS n FROM " + days + "20)) AS a WHERE day BETWEEN DATE '1970-01-01' AND DATE '2030-01-01'"
+                          " AND EXISTS (SELECT 1 FROM " + days + "8)) AS b WHERE a.day = b.day)", .built = std::vector<uint64_t>{8}, .rows = Strings{"8"}}});
+}
+
 // A join of consecutive numbers has an array with a place for each, which is quick to make. So it keeps that side even if the other
 // one has fewer rows.
 void ConsecutiveKeys(const std::shared_ptr<Runtime>& runtime) {
@@ -134,6 +156,7 @@ int main() {
   RUN(ConditionsOnTables(runtime));
   RUN(TheSameRowsEachTime(runtime));
   RUN(ValuesThatNobodySaw(runtime));
+  RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
   RUN(FilesAsBefore(runtime, dir.generic_string()));

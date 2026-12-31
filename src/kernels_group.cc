@@ -95,13 +95,15 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
   }
 }
 
-// The table of a key for the dictionary of `column`, or null if there is no memory for it.
-EntryStrings* EntriesOf(GroupScratch& scratch, size_t key, const Column& column) {
+// The table of a key for the dictionary of `column`, or null if it would take much of the memory that is left. Each
+// context has one.
+EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
   auto& all = scratch.entries;
   while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
   auto& known = all[key];
   if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
   known.dictionary.reset();
+  if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
   try {
     known.ids.assign(column.children->length, 0);
   } catch (const EngineError& error) {
@@ -113,9 +115,9 @@ EntryStrings* EntriesOf(GroupScratch& scratch, size_t key, const Column& column)
 }
 
 // Interns the strings of text key `key` into every `stride`-th entry of `ids` and `valid`.
-void InternStrings(GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
+void InternStrings(const KernelScratch& scratch, GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
                    Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
-  auto* known = Dictionary(column) ? EntriesOf(groups.scratch, key, column) : nullptr;
+  auto* known = Dictionary(column) ? EntriesOf(scratch, groups.scratch, key, column) : nullptr;
   if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
   const StringColumnView texts(*Dictionary(column));
   const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
@@ -283,7 +285,7 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
     work.valid.resize(rows);
     const auto& expr = *plan.keys[0];
     if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-      InternStrings(groups, 0, input[expr.column], begin, rows, selection, 1,
+      InternStrings(scratch, groups, 0, input[expr.column], begin, rows, selection, 1,
                     work.keys.data(), work.valid.data());
     } else {
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -315,7 +317,7 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
     for (std::size_t c = 0; c < keys; ++c) {
       const auto& expr = *plan.keys[c];
       if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-        InternStrings(groups, c, input[expr.column], begin, rows, selection, keys,
+        InternStrings(scratch, groups, c, input[expr.column], begin, rows, selection, keys,
                       work.keys.data() + c, work.valid.data() + c);
         for (std::size_t r = 0; r < rows; ++r)
           work.hashes[r] = HashGroupKey(work.hashes[r], work.keys[r * keys + c], work.valid[r * keys + c]);

@@ -864,9 +864,9 @@ void DistinctFinalTaskClaimAndResume() {
     distinct.MarkWorkerFlushedEof();
   }
   CHECK(distinct.AllEofWorkersFlushed());
-  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+  CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   distinct.PrepareFinalTasks();
-  distinct.FinalClaim(1) = distinct.ClaimFinalTask();
+  distinct.FinalClaim(1) = distinct.ClaimFinalTask(1);
   CHECK(distinct.FinalClaim(1) != SIZE_MAX);
   // The owner merges five tuples, reduces seven distinct pairs and folds
   // five groups. A second claimant must never receive the unfinished task.
@@ -878,10 +878,10 @@ void DistinctFinalTaskClaimAndResume() {
     CHECK(target.size() <= before + 2);
     ++turns;
     if (done) break;
-    CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+    CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   }
   CHECK(turns >= 9 && distinct.MarkFinalTaskDone());
-  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+  CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   const auto result = ReduceGroups(budget, &resource, *storage, target, 0, target.size());
   CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
         (Rows{{1, 2, 0}, {2, 2, 0}, {3, 1, 0}, {4, 1, 0}, {5, 1, 0}}));

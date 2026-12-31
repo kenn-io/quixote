@@ -21,10 +21,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <functional>
 #include <map>
 #include <memory_resource>
 #include <optional>
 #include "group_hash.h"
+#include "growth_room.h"
 #include "swiss_table.h"
 
 namespace quixote::detail {
@@ -377,11 +379,9 @@ class GroupState {
   // encodes in at most `max_bytes`: at least one group, and none from `end` on.
   size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
-  // What it takes to add `rows` groups to the arrays of a partition: so many bytes `more` than now, and while the largest
-  // array moves to its new place also its old one, `moved`. Without the bytes of texts. With `tight` the arrays grow as
-  // ReserveMore lets them.
-  struct Growth { size_t more = 0, moved = 0; };
-  Growth GrowthOfPartition(size_t rows, bool tight) const;
+  // What it takes to add `rows` groups to the arrays of a partition, without the bytes of texts. With `tight` the arrays grow
+  // as ReserveMore lets them.
+  ArrayGrowth GrowthOfPartition(size_t rows, bool tight) const;
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
   // Makes room for that many more groups, growing by an eighth and not to twice the
@@ -525,6 +525,12 @@ class GroupState {
   // First find the cutoff, then compact in source order in bounded steps.
   size_t top_cursor_ = 0, top_output_ = SIZE_MAX;
 };
+
+// How many groups these states have together, or a little more. Many of them can have the same ones, so of a sample of the keys
+// each counts once. The sample takes at most `room` bytes from `resource`. If that is too little, or `stop` says that nobody
+// waits for the answer any more, it is the sum of them all. Never less than the largest state has, and never more than the sum.
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop);
 // Keep the downstream predicate in place. For sparse HAVING results the
 // group publisher can avoid constructing rows that the next stage discards.
 struct SumFilter {

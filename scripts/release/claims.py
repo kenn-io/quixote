@@ -45,6 +45,7 @@ def texts_and_times() -> None:
     sql("a time in a zone", "SELECT TIMESTAMPTZ '2024-07-01 12:00Z' AT TIME ZONE 'America/New_York' AS x")
     sql("time_bucket with an origin", "SELECT time_bucket(INTERVAL 7 DAY, DATE '2024-01-03', DATE '2024-01-02') AS x")
     sql("days from a column", "SELECT DATE '2024-01-01' + n * INTERVAL 1 DAY AS x FROM (VALUES (3)) AS t(n)")
+    sql("round_even", "SELECT round_even(2.5, 0) AS a, roundbankers(45, -1) AS b, round(2.5, 0) AS c")
 
 
 def queries() -> None:
@@ -60,6 +61,9 @@ def queries() -> None:
         "a column of the outer row": "SELECT x.k, u.s AS s FROM t AS x WHERE x.k < u.k",
     }.items():
         sql(f"LATERAL, {name}", f"SELECT count(*) AS n FROM t AS u, LATERAL ({inner}) AS v WHERE v.s = 'a7'", t=table)
+    # A join with an empty side reads the other table to its end if something in it can fail.
+    sql("an empty side of a join, a failing row", "SELECT u.k FROM t AS u JOIN (SELECT k FROM t WHERE k < 0) AS m ON u.k = m.k WHERE 100 // u.k > 3", t=table)
+    sql("count(DISTINCT) beside other aggregates", "SELECT s, count(DISTINCT k) AS d, count(*) AS n, avg(k) AS a FROM t GROUP BY s ORDER BY s LIMIT 2", t=table)
     one = pa.table({"id": [1], "v": [1]})
     sql("a subquery in FROM reads the outer row", """SELECT u.id FROM u WHERE EXISTS (SELECT (SELECT max(id) FROM x)
         FROM (WITH w AS (SELECT id FROM x) SELECT * FROM w UNION SELECT * FROM w) a CROSS JOIN LATERAL (SELECT 1 WHERE u.v = 1) l)""", u=one, x=one)

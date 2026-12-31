@@ -26,8 +26,8 @@ A complete program, and its result on the tables of
 ## Lines and names
 
 - A program is a list of declarations: `input` and `table`, and
-  [`let` and `parameter`](#values-for-the-whole-program) for values that all tables can use.
-  Each can use only what stands above it. The last `table` is the result. A program needs
+  [`let` and `parameter`](#values-for-the-whole-program) for values that all tables can use, and
+  [`function`](#functions-of-your-own) for calculations. Each can use only what stands above it. The last `table` is the result. A program needs
   at least one. `hindsight table` marks a table that [uses later data](time.md#look-at-what-came-later).
 - A declaration begins in the first column. Its lines are indented by two or three
   spaces. A line that is indented by four or more continues the line above. Tabs are
@@ -241,7 +241,8 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 - **A condition without `==`** compares each row with all rows of the other table. For two large tables that takes long.
 - **Slow in this release:** over a range of time, some functions go through the whole series for each row. These are `arg_min`,
   `arg_max`, and any that also use the current row inside, as in `sum(near.price - price)` or `count(near where near.price > price)`.
-  With 20,000 rows in one series that takes seconds. `sum`, `min`, `max`, `first` and `last` of the other table alone take
+  With 20,000 rows in one series that takes seconds. The same as a [join with a range in SQL](../sql.md#joins-and-common-table-expressions)
+  takes milliseconds. `sum`, `min`, `max`, `first` and `last` of the other table alone take
   milliseconds, and so does `arg_max(last 5 min of price, size)` along the rows of one table.
 - `count(own)` counts the rows, `exists(own)` asks whether there is one, and `count(own where own.size > 100)` counts some of
   them. All others take a column: `sum(own.size)`, `max(own.price * own.size)`.
@@ -391,7 +392,7 @@ column before it reads any data.
 
 ## Functions
 
-The [functions](functions.md) have a page of their own.
+The [functions](functions.md) have a page of their own. You can [add your own](#functions-of-your-own).
 
 ## Values for the whole program
 
@@ -417,6 +418,40 @@ the module `datetime`. A value is never read as text of the program, so nobody c
   for 5.
 - ADBC cannot give values yet.
 
+## Functions of your own
+
+`function name(a, b) = value` in the first column gives a calculation a name. A use stands for the value with its arguments in the
+places of `a` and `b`, as if in brackets:
+
+```sancho
+--8<-- "examples/sancho/own_functions.sancho"
+```
+
+```text
+--8<-- "examples/sancho/own_functions.txt"
+```
+
+- **It works wherever its value would.** `vwap` above goes over rows of another table in `fills`, and over the rows of a group in `result`.
+- **The body names only its parameters,** values for the whole program above it, and functions above it. A column or a table has to
+  come from where the function is used. So `price` in a body is never the column of a table by accident.
+- **An argument is one value, or rows that have a name.** With `function vwap(r) = sum(r.price * r.size) / sum(r.size)` and
+  `let near = quotes of sym through ts`, write `vwap(near)`. A window belongs into the body, or around one value: `vwap(last 20 rows of price, size)`
+  is refused.
+- **A parameter can be a size,** as in `function smooth(x, n) = mean(last n rows of x)`. Its argument is then the same for all rows.
+- **Types are checked where it is used.** `function change(x) = x - prior(x)` works for prices and for times. A function that looks ahead
+  needs `hindsight` in each table that uses it.
+- A function cannot use itself.
+
+A mistake in a body has two places, and the message names both: first the body, and then the use.
+
+```sancho
+--8<-- "examples/sancho/two_places.sancho"
+```
+
+```text
+--8<-- "examples/sancho/two_places.txt"
+```
+
 ## Run a program
 
 | From | Call | Gives |
@@ -433,6 +468,7 @@ that is empty if `sancho` would accept the program. Each mistake has these field
 | `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
 | `line`, `column`, `end_line`, `end_column` | the place, counted from 1 in characters. The end is behind the last character. |
 | `message`, `hint` | what is wrong, and what to write. The hint can be empty. |
+| `uses` | If the place is in a [function of the program](#functions-of-your-own), a list of where that is used: first the function itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
 
 It gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
 ([example](index.md#find-mistakes-before-there-are-data)).
@@ -463,6 +499,7 @@ line of the program.
 | `this is a row, and one value is needed` | Write a column behind it: `last(…).mid`. |
 | `'quote' is a row` | Write a column of it: `quote.mid`. |
 | `'price' has many values in a group` | Use `max(price)` or `min(price)`, or put `price` behind `by`. |
+| `there is no 'price' in the function `f`` | Make it a parameter: `function f(x, price) = …`. |
 | `` `keep` is for a table of rows `` | In a group, write a function: `price = max(price)`. |
 | `this condition can be missing, and then neither side is right` | Ask `x is present` first, or write `(condition) otherwise false`. |
 | `` `otherwise` can be read in two ways here `` | Put brackets around the one that you mean. The second line shows both. |
@@ -511,7 +548,7 @@ line of the program.
 
 These belong to the language, and the message for them ends with `is not supported yet`:
 
-- **Declarations:** `function`, `use`, and tables with parameters
+- **Declarations:** `use`, and tables with parameters
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`, `define`, `measure`
 - **Functions:** `median`, `quantile`, `std`, `corr`, `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
@@ -542,7 +579,8 @@ the later trades in it too, so beside a single trade it tells the future.
 program  = declaration { declaration } ;                  at least one table
 declaration = input | table
          | "let" name "=" value nl
-         | "parameter" name ":" type [ "=" value ] nl ;
+         | "parameter" name ":" type [ "=" value ] nl
+         | "function" name "(" name { "," name } ")" "=" value nl ;
 
 input    = "input" name nl { inputline nl } ;
 inputline = [ role ] name ":" type | role name { "," name } | "known" value ;

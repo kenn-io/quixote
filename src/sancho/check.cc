@@ -654,7 +654,7 @@ class TableChecker {
 
   // How a program writes a name or a column of a row, or nothing for all else.
   static std::string Written(const Node& node) {
-    if (node.kind == Node::Kind::Name) return node.text;
+    if (node.kind == Node::Kind::Name || node.kind == Node::Kind::Constant) return node.text;
     const auto of = node.kind == Node::Kind::Column ? Written(*node.parts[0]) : "";
     return of.empty() ? "" : of + "." + node.text;
   }
@@ -903,6 +903,7 @@ class TableChecker {
       case Node::Kind::Bool: return Literal(Kind::Bool, node.text);
       case Node::Kind::Missing: return Make({.op = Op::Missing, .type = {Kind::Missing, true}});
       case Node::Kind::Name: return Named(node.text, node.place);
+      case Node::Kind::Constant: return OfProgram(node.text, node.place);
       case Node::Kind::Column: return OfRow(node);
       case Node::Kind::Minus: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
         const auto& of = *node.parts[0];

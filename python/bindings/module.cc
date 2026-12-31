@@ -973,6 +973,17 @@ void Bind(nb::module_& module) {
         one["end_column"] = mistake.end_column;
         one["message"] = mistake.message;
         one["hint"] = mistake.hint;
+        nb::list uses;
+        for (const auto& use : mistake.uses) {
+          nb::dict at;
+          at["function"] = use.function;
+          at["line"] = use.line;
+          at["column"] = use.column;
+          at["end_line"] = use.end_line;
+          at["end_column"] = use.end_column;
+          uses.append(at);
+        }
+        one["uses"] = uses;
         out.append(one);
       }
       return out;
@@ -980,7 +991,8 @@ void Bind(nb::module_& module) {
        "EXPERIMENTAL: the mistakes for which sancho() would refuse a program, for an editor or an agent.\n"
        "The list is empty if it would not, and for now has only the first mistake. The words that are\n"
        "wrong stand from line and column to before end_line and end_column. All count from 1, and\n"
-       "columns count characters. hint is what to write instead, or empty. kind is one of three:\n"
+       "columns count characters. hint is what to write instead, or empty. If the words stand in a function\n"
+       "of the program, uses has where that is used, from the inside to a table. kind is one of three:\n"
        "invalid, type for a column or a parameter whose data do not fit the type in the program, and\n"
        "not_supported for what the language has and Quixote has not yet.")
     .def("execute", [](PySession& self, std::string_view script, nb::handle values, nb::handle tables, nb::handle memory,

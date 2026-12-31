@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "interchange/internal.h"
 #include "pipeline.h"
+#include "string_ops_view.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "c_producer.h"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <thread>
@@ -271,6 +273,7 @@ void Streams() {
 struct LentStream {
   ArrowSchema* schema;
   std::vector<ArrowArray*> arrays;
+  std::function<void()> at_end{};  // Called instead of giving another array.
   size_t next = 0;
   ArrowArrayStream Open() {
     next = 0;
@@ -279,11 +282,297 @@ struct LentStream {
               auto& self = *static_cast<LentStream*>(s->private_data);
               *out = {};
               if (self.next < self.arrays.size()) *out = *self.arrays[self.next++];
+              else if (self.at_end) self.at_end();
               return 0;
             },
             [](ArrowArrayStream*) -> const char* { return nullptr; }, [](ArrowArrayStream* s) { s->release = nullptr; }, this};
   }
 };
+
+// The two batches share the offsets and bytes of a dictionary. The third starts one entry later.
+// Even at odd addresses, grouping can borrow the numbers and the strings for the lifetime of the batch.
+void ArrowGroupKeys() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1, 3, 6}, codes[] = {9, 9, 1, -1, 0};
+  alignas(int32_t) std::byte ends[sizeof(offsets) + 1], numbers[sizeof(codes) + 1];
+  std::memcpy(ends + 1, offsets, sizeof(offsets));
+  std::memcpy(numbers + 1, codes, sizeof(codes));
+  const uint8_t valid = 0b10111;
+  const void *strings[] = {nullptr, ends + 1, "abbccc"}, *indices[] = {&valid, numbers + 1}, *root[] = {nullptr};
+  ArrowArray entries{2, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray column{4, 1, 1, 2, 0, indices, nullptr, &entries, free_array, nullptr};
+  ArrowArray* children[] = {&column};
+  ArrowArray rows{3, 0, 1, 1, 1, root, children, nullptr, free_array, nullptr};
+  auto later_entries = entries, later_column = column, later = rows;
+  later_entries.offset = 1;
+  later_column.dictionary = &later_entries;
+  ArrowArray* changed[] = {&later_column};
+  later.children = changed;
+  // Counts the releases of each batch.
+  std::array<int, 3> released{};
+  std::array<ArrowArray, 3> counted{rows, rows, later};
+  for (size_t i = 0; i < counted.size(); ++i) {
+    counted[i].private_data = &released[i];
+    counted[i].release = [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; };
+  }
+  LentStream stream{&schema, {&counted[0], &counted[1], &counted[2]}};
+  auto input = stream.Open();
+  auto source = ImportStream(&input);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  const auto next = [&] {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    auto batch = dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+    CHECK(batch && read.bound && batch->num_rows() == 3);
+    return *batch;
+  };
+  std::optional<Batch> first = next(), second = next();
+  const auto& a = Columns(*first)[0];
+  CHECK(Dictionary(a) && a.children == Columns(*second)[0].children);
+  CHECK(a.values.data() + a.offset * 4 == numbers + 1 + 2 * 4);
+  CHECK(Dictionary(a)->offsets.data() == ends + 1);
+  std::optional<Batch> third = next();
+  const auto& b = Columns(*third)[0];
+  CHECK(Dictionary(b) && b.children != a.children);
+  CHECK(!source->Next());
+  source.reset();
+  const StringColumnView before(a), after(b);
+  CHECK(before.Get(0) == "bb" && !before.Get(1) && before.Get(2) == "a");
+  CHECK(after.Get(0) == "ccc" && !after.Get(1) && after.Get(2) == "bb");
+  ArrowSchema out_schema{};
+  ArrowArray out{};
+  bool rejected = false;
+  try { ExportArray(*first, &out_schema, &out); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
+  CHECK(rejected && !out_schema.release && !out.release);
+  // The second batch still reads the dictionary of the first. The reader keeps that of the last one.
+  CHECK(released == (std::array{0, 0, 0}));
+  first.reset();
+  CHECK(released == (std::array{0, 0, 0}));
+  second.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  third.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  wanted = {0};
+  CHECK(released == (std::array{1, 1, 1}));
+
+  // An unreferenced descending offset in the dictionary is ignored, while a referenced one fails.
+  const int32_t broken_offsets[] = {0, 1, 5, 2, 6}, ok_codes[] = {0}, bad_codes[] = {2};
+  const void *broken_strings[] = {nullptr, broken_offsets, "abcdef"}, *ok_idx[] = {nullptr, ok_codes},
+             *bad_idx[] = {nullptr, bad_codes};
+  ArrowArray broken_entries{4, 0, 0, 3, 0, broken_strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray ok_col{1, 0, 0, 2, 0, ok_idx, nullptr, &broken_entries, free_array, nullptr};
+  ArrowArray bad_col{1, 0, 0, 2, 0, bad_idx, nullptr, &broken_entries, free_array, nullptr};
+  ArrowArray *ok_children[] = {&ok_col}, *bad_children[] = {&bad_col};
+  ArrowArray ok_rows{1, 0, 0, 1, 1, root, ok_children, nullptr, free_array, nullptr};
+  ArrowArray bad_rows{1, 0, 0, 1, 1, root, bad_children, nullptr, free_array, nullptr};
+  LentStream broken_stream{&schema, {&ok_rows, &bad_rows}};
+  auto broken_in = broken_stream.Open();
+  auto broken_src = ImportStream(&broken_in);
+  SourceKey broken_key{0};
+  {
+    SourceRead read{budget, std::span(&broken_key, 1)};
+    auto batch = dynamic_cast<QueryReads&>(*broken_src).NextForQuery(read);
+    CHECK(batch && read.bound && StringColumnView(Columns(*batch)[0]).Get(0) == "a");
+  }
+  bool bad_offset = false;
+  try {
+    SourceRead read{budget, std::span(&broken_key, 1)};
+    (void)dynamic_cast<QueryReads&>(*broken_src).NextForQuery(read);
+  } catch (const EngineError& error) { bad_offset = error.code() == ErrorCode::Invalid; }
+  CHECK(bad_offset);
+
+  // Empty-string-only dictionaries with a non-null data pointer still share across batches.
+  const int32_t empty_offsets[] = {0, 0, 0};
+  const void *empty_strings[] = {nullptr, empty_offsets, ""};
+  ArrowArray empty_entries{2, 0, 0, 3, 0, empty_strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray empty_col{1, 0, 0, 2, 0, ok_idx, nullptr, &empty_entries, free_array, nullptr};
+  ArrowArray* empty_children[] = {&empty_col};
+  ArrowArray empty_rows{1, 0, 0, 1, 1, root, empty_children, nullptr, free_array, nullptr};
+  LentStream empty_stream{&schema, {&empty_rows, &empty_rows}};
+  auto empty_in = empty_stream.Open();
+  auto empty_src = ImportStream(&empty_in);
+  SourceKey empty_key{0};
+  SourceRead empty_r1{budget, std::span(&empty_key, 1)}, empty_r2{budget, std::span(&empty_key, 1)};
+  const auto e1 = dynamic_cast<QueryReads&>(*empty_src).NextForQuery(empty_r1);
+  const auto e2 = dynamic_cast<QueryReads&>(*empty_src).NextForQuery(empty_r2);
+  CHECK(e1 && e2 && Columns(*e1)[0].children == Columns(*e2)[0].children);
+  CHECK(StringColumnView(Columns(*e1)[0]).Get(0) == "");
+
+  // Non-nullable dictionary keys (when neither field nor dictionary is nullable) reject nulls in either place.
+  ArrowSchema req_key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* req_fields[] = {&req_key};
+  ArrowSchema req_schema{"+s", "", nullptr, 0, 1, req_fields, nullptr, free_schema, nullptr};
+  const uint8_t one_null = 0b01;
+  const int32_t two_codes[] = {0, 1};
+  const void *null_idx_bufs[] = {&one_null, two_codes}, *all_idx_bufs[] = {nullptr, two_codes};
+  const void *null_dict_bufs[] = {&one_null, offsets, "abbccc"};
+  ArrowArray null_dict_entries{2, 1, 0, 3, 0, null_dict_bufs, nullptr, nullptr, free_array, nullptr};
+  ArrowArray null_idx_col{2, 1, 0, 2, 0, null_idx_bufs, nullptr, &entries, free_array, nullptr};
+  ArrowArray null_val_col{2, 0, 0, 2, 0, all_idx_bufs, nullptr, &null_dict_entries, free_array, nullptr};
+  ArrowArray *null_idx_ch[] = {&null_idx_col}, *null_val_ch[] = {&null_val_col};
+  ArrowArray null_idx_rows{2, 0, 0, 1, 1, root, null_idx_ch, nullptr, free_array, nullptr};
+  ArrowArray null_val_rows{2, 0, 0, 1, 1, root, null_val_ch, nullptr, free_array, nullptr};
+  for (ArrowArray* bad_batch : {&null_idx_rows, &null_val_rows}) {
+    LentStream req_stream{&req_schema, {bad_batch}};
+    auto req_in = req_stream.Open();
+    auto req_src = ImportStream(&req_in);
+    SourceKey req_k{0};
+    bool threw = false;
+    try {
+      SourceRead read{budget, std::span(&req_k, 1)};
+      (void)dynamic_cast<QueryReads&>(*req_src).NextForQuery(read);
+    } catch (const EngineError& error) { threw = error.code() == ErrorCode::Invalid; }
+    CHECK(threw);
+  }
+
+  // End-to-end filtered grouping over the shared-and-changed dictionary stream.
+  LentStream query_stream{&schema, {&rows, &rows, &later}};
+  auto query_in = query_stream.Open();
+  const auto runtime = MakeTestRuntime({2, 1, 1 << 24});
+  Session session(runtime, 1 << 22);
+  const auto grouped = session.FromSource(ImportStream(&query_in))
+                           .Filter(Col("key").NotEqual(Lit("a")))
+                           .GroupBy({Col("key")}, {CountRows().Alias("n")})
+                           .Sort({{"key"}})
+                           .Collect();
+  std::vector<std::string> group_keys;
+  for (const auto& batch : grouped.batches()) {
+    const StringColumnView col(Columns(batch)[0]);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto value = col.Get(r);
+      CHECK(value.has_value());
+      group_keys.emplace_back(*value);
+    }
+  }
+  CHECK(group_keys == (std::vector<std::string>{"bb", "ccc"}));
+  CHECK(Values(grouped, 1) == (std::vector<Cell>{int64_t{3}, int64_t{1}}));
+}
+
+// A dictionary takes work for each of its entries, so it is only used once enough rows have come with it.
+void LargeDictionariesNeedRows() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  constexpr int kEntries = 100;  // 32 of them for each row, so three rows.
+  std::array<int32_t, kEntries + 1> offsets, other_offsets;
+  std::iota(offsets.begin(), offsets.end(), 0);
+  other_offsets = offsets;
+  const std::string bytes(kEntries, 'x');
+  const int32_t code = 7;
+  const void *root[] = {nullptr}, *numbers[] = {nullptr, &code};
+  const void *strings[] = {nullptr, offsets.data(), bytes.data()}, *other_strings[] = {nullptr, other_offsets.data(), bytes.data()};
+  ArrowArray entries{kEntries, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, other_entries = entries;
+  other_entries.buffers = other_strings;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, other_column = column;
+  other_column.dictionary = &other_entries;
+  ArrowArray *children[] = {&column}, *other_children[] = {&other_column};
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr, free_array, nullptr}, other_row = row;
+  other_row.children = other_children;
+  LentStream stream{&schema, {&row, &row, &row, &row, &other_row, &row, &row, &row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  std::vector<bool> used;
+  for (size_t i = 0; i < stream.arrays.size(); ++i) {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    const auto batch = dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+    CHECK(batch && StringColumnView(Columns(*batch)[0]).Get(0) == "x");
+    used.push_back(Dictionary(Columns(*batch)[0]) != nullptr);
+  }
+  CHECK(used == (std::vector<bool>{false, false, true, true, false, false, false, true}));
+}
+
+// A dictionary without entries, as in a batch of NULLs, cannot be used. It still replaces the one before.
+void AnEmptyDictionaryReplacesTheLast() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1}, code = 0;
+  const uint8_t null = 0;
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "a"};
+  const void *numbers[] = {nullptr, &code}, *nulls[] = {&null, &code};
+  ArrowArray entries{1, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, none = entries;
+  none.length = 0;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr};
+  ArrowArray null_column{1, 1, 0, 2, 0, nulls, nullptr, &none, free_array, nullptr};
+  ArrowArray *children[] = {&column}, *null_children[] = {&null_column};
+  int released = 0;
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr,
+                 [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; }, &released};
+  ArrowArray null_row{1, 0, 0, 1, 1, root, null_children, nullptr, free_array, nullptr};
+  LentStream stream{&schema, {&row, &null_row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  const auto next = [&] {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    return dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+  };
+  CHECK(Dictionary(Columns(*next())[0]) && released == 0);
+  const auto batch = next();
+  CHECK(batch && !Dictionary(Columns(*batch)[0]) && !StringColumnView(Columns(*batch)[0]).Get(0));
+  CHECK(released == 1);
+}
+
+// The reader keeps the batch that a dictionary came with. It lets go of it however the query ends.
+void KeptDictionariesAreReleased() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1, 3}, codes[] = {0, 1, 0}, bad_codes[] = {0, 1, 2};
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "abb"};
+  const void *numbers[] = {nullptr, codes}, *bad_numbers[] = {nullptr, bad_codes};
+  ArrowArray entries{2, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray column{3, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, bad_column = column;
+  bad_column.buffers = bad_numbers;
+  ArrowArray *children[] = {&column}, *bad_children[] = {&bad_column};
+  enum class End { Read, Limit, Damage, Cancel };
+  for (const auto end : {End::Read, End::Limit, End::Damage, End::Cancel}) {
+    std::array<std::atomic<int>, 3> released{};
+    std::array<ArrowArray, 3> batches;
+    for (size_t i = 0; i < batches.size(); ++i)
+      batches[i] = {3, 0, 0, 1, 1, root, end == End::Damage && i == 2 ? bad_children : children, nullptr,
+                    [](ArrowArray* a) { ++*static_cast<std::atomic<int>*>(a->private_data); a->release = nullptr; }, &released[i]};
+    LentStream stream{&schema, {&batches[0], &batches[1], &batches[2]}};
+    auto input = stream.Open();
+    const auto runtime = MakeTestRuntime({2, 1, 1 << 24});
+    {
+      Session session(runtime, 1 << 22);
+      if (end == End::Cancel) stream.at_end = [&] { session.Cancel(); };
+      const auto groups = session.FromSource(ImportStream(&input)).GroupBy({Col("key")}, {CountRows().Alias("n")});
+      std::optional<ErrorCode> failed;
+      try {
+        if (end == End::Limit) CHECK(groups.Limit(1).Collect().num_rows() == 1);
+        else CHECK(Values(groups.Sort({{"key"}}).Collect(), 1) == (std::vector<Cell>{int64_t{6}, int64_t{3}}));
+      } catch (const EngineError& error) { failed = error.code(); }
+      CHECK(failed == (end == End::Damage ? std::optional(ErrorCode::Invalid) : end == End::Cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+    }
+    runtime->Close();
+    CHECK(stream.next >= 1);
+    for (size_t i = 0; i < batches.size(); ++i) CHECK(released[i] == (i < stream.next ? 1 : 0));
+  }
+}
 
 // A query that hands all columns on leaves the check of a stream to its threads, each for the rows that it takes. Every
 // wrong offset has to be found, also where the rows of two threads meet, and every null where there must be none.
@@ -2210,7 +2499,7 @@ int main() {
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
-        RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
+        RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(AnEmptyDictionaryReplacesTheLast()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

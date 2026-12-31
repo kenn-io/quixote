@@ -29,6 +29,9 @@ $ build/dev/sqltest --stress build/generated-sancho
 The first one computes the answers in `tests/sancho` again. The second one writes random programs with the answers of the interpreter, and
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
+In about a third of the random programs, some calculations stand in functions: values of columns, keys of groups and the delay of an input.
+`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series.
+
 ## No program looks ahead
 
 The checker refuses a program unless it can prove that no row uses later data ([the rule and its proof](../../docs/design/sancho.md#what-a-row-may-know)).
