@@ -68,6 +68,18 @@ def test_the_row_that_was_valid_at_the_start(session):
         around_valid(None)
 
 
+@pytest.mark.parametrize("unit, start, end, age, found", [
+    ("ms", -500, -500, None, 1), ("ms", -1500, -1499, None, 1), ("ms", -1499, -1500, None, None),  # In microseconds: none is a whole unit.
+    ("s", -19_500_000, 0, 2_500_000, 1), ("s", -19_500_000, 0, 2_499_999, None), ("ms", -13_500, 0, 20_500, 1), ("ms", -13_500, 0, 20_499, None)])
+def test_the_valid_row_with_bounds_finer_than_the_time(session, unit, start, end, age, found):
+    at = {"ms": 34 if age else 10, "s": 22}[unit]
+    left = session.from_arrow(pa.table({"ts": pa.array([at], pa.timestamp(unit))}))
+    right = session.from_arrow(pa.table({"ts": pa.array([0], pa.timestamp(unit)), "x": [1]}))
+    query = left.window_join(right, qe.col("x").sum().alias("x"), on="ts", start=timedelta(microseconds=start), end=timedelta(microseconds=end),
+                             closed="left" if age else "both", valid_at_start=True if age is None else timedelta(microseconds=age))
+    assert query.collect().to_arrow()["x"].to_pylist() == [found]
+
+
 def test_functions_of_two_columns(session):
     size, price, venue = qe.col("size"), qe.col("price"), qe.col("venue")
     query = session.from_arrow(NEWS).window_join(

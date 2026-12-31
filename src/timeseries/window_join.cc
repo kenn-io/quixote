@@ -299,14 +299,17 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   result.aggregates.include_end = end.included;
   if (range.valid_at_start) {
     if (!start.distance) throw EngineError(ErrorCode::Invalid, "a range without a start has no row that is valid at it: it takes in all rows before its end");
+    // The bounds as they were given. Rounded to the unit of the time, two of them between the same units would change places.
+    const auto exact = ReadExactly({&range.start, &range.end, &range.valid_for}, type);
+    const auto &from = exact.distances[0], &to = exact.distances[1], &age = exact.distances[2];
     // Nothing is valid in a range that ends before it starts.
-    result.aggregates.valid_at_start = !end.distance || *end.distance >= *start.distance;
+    result.aggregates.valid_at_start = !to || *to >= *from;
     result.aggregates.between_units = start.between_units;
     // The end leaves out all rows at its time. If the range has no length, that is the time of its start, and the last row before that is valid.
-    if (end.distance == start.distance && !end.included) result.aggregates.include_start = result.aggregates.between_units = true;
-    if (const auto age = BindLimit(range.valid_for, true, false, type).distance) {
+    if (to == from && !range.include_end) result.aggregates.include_start = result.aggregates.between_units = true;
+    if (BindLimit(range.valid_for, true, false, type).distance) {
       if (*age < 0) throw EngineError(ErrorCode::Invalid, "a row is valid for a length of time that is not negative");
-      result.aggregates.oldest = *start.distance - *age;
+      result.aggregates.oldest = exact.Up(*from - *age);
     }
   }
 
