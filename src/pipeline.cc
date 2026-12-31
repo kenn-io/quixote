@@ -8,6 +8,7 @@
 #include "stored_rows.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/window_join.h"
+#include "column_range.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -5918,6 +5919,28 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   return projection;
 }
 
+// Conditions on conversions that could fail for other values than those of the file. Whether any has become one on the column itself.
+static bool ConvertWithinBounds(const ScanPlan& scan, BoundPlan& plan) {
+  std::vector<bool> wanted(scan.schema().fields.size());
+  bool any = false;
+  for (const auto& condition : plan.predicates)
+    if (!IsNonThrowingScanExpr(*condition)) VisitColumnRefs(*condition, [&](size_t c) { any = wanted[c] = true; });
+  const auto known = any ? scan.EstimateScan({}, wanted) : std::nullopt;
+  if (!known) return false;
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    const auto& column = known->columns.at(c);
+    return column.has_total_bounds ? std::optional(std::pair(column.total_min_int, column.total_max_int)) : std::nullopt;
+  };
+  any = false;
+  for (auto& condition : plan.predicates) {
+    if (IsNonThrowingScanExpr(*condition)) continue;
+    auto on_column = OnColumn(condition, bounds);
+    any = any || on_column != condition;
+    condition = std::move(on_column);
+  }
+  return any;
+}
+
 // A condition that holds for every row needs no look at the rows, and the simple ones come first.
 static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std::shared_ptr<const BoundPlan> plan) {
   if (plan->predicates.empty()) return plan;
@@ -5929,10 +5952,11 @@ static std::shared_ptr<const BoundPlan> SettleConditions(const Input& input, std
     return ordered;
   }
   auto rest = std::make_shared<BoundPlan>(*plan);
+  const bool fitting = ConvertWithinBounds(*input.scan, *rest);
   SplitScanConjunctions(*rest);
   const auto count = rest->predicates.size();
   input.scan->DropSettled(rest->predicates);
-  if (rest->predicates.size() < count) return rest;
+  if (fitting || rest->predicates.size() < count) return rest;
   return plan;
 }
 

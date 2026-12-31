@@ -4,7 +4,8 @@
 //
 // The new condition has to be exactly equal to the old one, with the same errors. So a conversion counts only if it is on the list in
 // Conversion::Of(), and if each of its steps has a result for every value that can come there, starting with all values of the column's
-// type: none may fail, and none may give NULL. Holds() is the only question that decides this. Everything else stays as it was.
+// type, or with those between the bounds that a file has for it: none may fail, and none may give NULL. Holds() is the only question that
+// decides this. Everything else stays as it was.
 //
 // There are two exceptions, kCalendar, for times that no calendar has: the days of a time in seconds or milliseconds that a DATE cannot
 // have, and the first year, day or other step of date_trunc() in a type, which begins before the first value. For such a time the
@@ -110,7 +111,7 @@ std::optional<Values> AllOf(const Type& type) {
 class Conversion {
  public:
   // Nothing if it can go up and down, or fail.
-  static std::optional<Conversion> Of(const BoundExpr& e);
+  static std::optional<Conversion> Of(const BoundExpr& e, const ColumnBounds* bounds = nullptr);
 
   // The same as a range of the column, or nothing if the values are too far away to tell.
   std::optional<ExprPtr> Between(std::optional<Wide> least, std::optional<Wide> most) const;
@@ -169,7 +170,7 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Bey
   return !type || beyond == Beyond::kCalendar || Holds(*type);
 }
 
-std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
+std::optional<Conversion> Conversion::Of(const BoundExpr& e, const ColumnBounds* bounds) {
   CheckStack();
   if (e.op == Op::Column) {
     const auto all = AllOf(e.type);
@@ -177,12 +178,13 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
     Conversion found;
     found.column_ = std::make_shared<BoundExpr>(e);
     found.results_ = *all;
+    if (const auto known = bounds ? (*bounds)(e.column) : std::nullopt) found.results_ = {known->first, known->second};
     return found;
   }
   if (!e.left) return {};
   const auto constant = [](const auto& operand) { return operand && operand->op == Op::Literal; };
   // The conversion of an operand, if the other one is a constant.
-  const auto of = [&](const auto& operand, const auto& other) { return operand && constant(other) ? Of(*operand) : std::nullopt; };
+  const auto of = [&](const auto& operand, const auto& other) { return operand && constant(other) ? Of(*operand, bounds) : std::nullopt; };
   const bool turned = constant(e.left);
   switch (e.op) {
     case Op::Cast: {
@@ -190,10 +192,12 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
       const bool to_day = IsTime(from) && to == Type::Date32;
       // An integer is compared with a UBIGINT as a decimal.
       const bool numbers = from.integer_bits() && (to.integer_bits() || (to.id() == TypeId::Decimal128 && to.scale() == 0));
-      if (!numbers && !(IsDateOrTime(from) && IsDateOrTime(to))) return {};
-      auto found = Of(*e.left);
+      // A length is added to the ticks of a time.
+      const bool ticks = (IsTime(from) && to == Type::Int64) || (from == Type::Int64 && IsTime(to));
+      if (!numbers && !ticks && !(IsDateOrTime(from) && IsDateOrTime(to))) return {};
+      auto found = Of(*e.left, bounds);
       if (!found) return {};
-      if (numbers) return found->Holds(to) ? found : std::nullopt;
+      if (numbers || ticks) return found->Holds(to) ? found : std::nullopt;
       const auto a = NanosPerTick(from), b = NanosPerTick(to);
       if (a == b) return found;
       const auto beyond = to_day && !(e.value & kCastTries) ? Beyond::kCalendar : Beyond::kNone;
@@ -201,7 +205,7 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
     }
     case Op::DateTrunc: case Op::Year: {
       if (!IsDateOrTime(e.left->type) || (e.op == Op::DateTrunc && e.type != e.left->type)) return {};
-      auto found = Of(*e.left);
+      auto found = Of(*e.left, bounds);
       const bool year = e.op == Op::Year;
       const bool done = found && found->Do(year ? Kind::Year : Kind::Truncate, NanosPerTick(e.left->type), e.type, year ? Beyond::kNone : Beyond::kCalendar,
                                            year ? DateUnit::Year : static_cast<DateUnit>(e.value));
@@ -223,7 +227,7 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e) {
       return found->Do(Kind::Times, ticks, Type::Int64) && found->Do(Kind::Add, LiteralNumber(*e.left), e.type) ? found : std::nullopt;
     }
     case Op::Negate: {
-      auto found = e.type.integer_bits() ? Of(*e.left) : std::nullopt;
+      auto found = e.type.integer_bits() ? Of(*e.left, bounds) : std::nullopt;
       return found && found->Do(Kind::Times, -1, e.type) ? found : std::nullopt;
     }
     case Op::Add: case Op::Subtract: case Op::Multiply: {
@@ -314,14 +318,13 @@ std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optio
   between->otherwise = literal(range.most);
   return between;
 }
-}  // namespace
 
-ExprPtr OnColumn(ExprPtr condition) {
+ExprPtr OnColumn(ExprPtr condition, const ColumnBounds* bounds) {
   const auto& e = *condition;
   const auto constant = [](const auto& operand, const auto& value) { return operand && operand->op == Op::Literal && operand->type == value->type; };
   // The conversion that is compared. Most conditions read a column as it is.
-  const auto of = [](const auto& value) {
-    auto found = value->op == Op::Column || value->op == Op::Literal ? std::nullopt : Conversion::Of(*value);
+  const auto of = [&](const auto& value) {
+    auto found = value->op == Op::Column || value->op == Op::Literal ? std::nullopt : Conversion::Of(*value, bounds);
     return found && found->converts() ? found : std::nullopt;
   };
   switch (e.op) {
@@ -368,5 +371,19 @@ ExprPtr OnColumn(ExprPtr condition) {
     }
     default: return condition;
   }
+}
+}  // namespace
+
+ExprPtr OnColumn(ExprPtr condition) { return OnColumn(std::move(condition), nullptr); }
+
+ExprPtr OnColumn(const ExprPtr& condition, const ColumnBounds& bounds) {
+  CheckStack();
+  if (condition->op != Op::And && condition->op != Op::Or && condition->op != Op::Not) return OnColumn(condition, &bounds);
+  const auto left = OnColumn(condition->left, bounds), right = condition->right ? OnColumn(condition->right, bounds) : nullptr;
+  if (left == condition->left && right == condition->right) return condition;
+  auto copy = std::make_shared<BoundExpr>(*condition);
+  copy->left = left;
+  copy->right = right;
+  return copy;
 }
 }  // namespace quixote::detail
