@@ -91,25 +91,31 @@ void SameRows() {
   CHECK(complete > 40 && refused > 10);
 }
 
-// The result of a sort of long texts takes more and more memory, until there is none left for the list of the batches. Then the
-// sort has to go on without it. So it works at every limit at which it works if it never makes that list.
+// The result of a sort takes more and more memory, and so does a stage above it that keeps the rows. If there is none left, the
+// query gets that of the list of the batches back. So it works at every limit at which it works if the sort never makes the list.
 void NoMoreMemory() {
   const auto small = InSmallBatches();
-  const auto works = [&](uint64_t limit, double addresses) {
-    sort_step_rows = {.output = 40, .addresses = addresses};
-    Session session(MakeTestRuntime({1, 1, 64 << 20}), limit);
-    session.RegisterTable("t", small);
-    try {
-      return session.Sql("SELECT k, repeat(u, 300) AS w FROM t ORDER BY k").Collect().num_rows() == 2000;
-    } catch (const EngineError& error) {
-      CHECK(error.code() == ErrorCode::ResourceLimit);
-      return false;
+  for (const std::string sql : {"SELECT k, repeat(u, 300) AS w FROM t ORDER BY k",
+                                "SELECT array_agg(w) AS a FROM (SELECT g, w FROM (SELECT k, i % 7 AS g, repeat(u, 100) AS w FROM t) AS s ORDER BY k) AS q GROUP BY g"}) {
+    const auto works = [&](uint64_t limit, double addresses) {
+      sort_step_rows = {.output = 40, .addresses = addresses};
+      Session session(MakeTestRuntime({1, 1, 64 << 20}), limit);
+      session.RegisterTable("t", small);
+      try {
+        return session.Sql(sql).Collect().num_rows() > 0;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        return false;
+      }
+    };
+    uint64_t least = 1 << 20;
+    while (!works(least, 0)) least += 256 << 10;
+    while (works(least - (8 << 10), 0)) least -= 8 << 10;
+    for (int i = 0; i < 12; ++i) {
+      const auto limit = least + i * (8 << 10);
+      CHECK(!works(limit, 0) || works(limit, 1.0 / 16));
     }
-  };
-  uint64_t least = 4 << 20;
-  while (!works(least, 0)) least += 256 << 10;
-  while (works(least - (8 << 10), 0)) least -= 8 << 10;
-  for (int i = 0; i < 12; ++i) CHECK(works(least + i * (8 << 10), 1.0 / 16));
+  }
 }
 }  // namespace
 

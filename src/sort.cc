@@ -635,6 +635,42 @@ struct ColumnSources {
 };
 bool HasSources(const Type& type) { return !type.is_nested() && type != Type::Boolean; }
 ColumnSources SourcesOf(const Type& type, std::span<const Batch> batches, std::size_t c, std::pmr::memory_resource* resource);
+using SourceList = std::pmr::vector<ColumnSources>;  // Of all columns.
+
+// The list that all output batches share. It only saves time, so the query gets its memory back when it runs out, whichever stage
+// needs it. Who reads the list at that moment finishes its batch, and the last one frees it.
+class SharedSources {
+ public:
+  explicit SharedSources(std::shared_ptr<BudgetState> budget) : budget_(std::move(budget)) {}
+  SharedSources(const SharedSources&) = delete;
+  SharedSources& operator=(const SharedSources&) = delete;
+  ~SharedSources() { Drop(); }
+  void Set(std::shared_ptr<const SourceList> list) {
+    Drop();
+    list_ = std::move(list);
+    budget_->AddSpare(this, [](void* self) noexcept { static_cast<SharedSources*>(self)->Free(); });
+    offered_ = true;
+  }
+  std::shared_ptr<const SourceList> Get() const {
+    std::lock_guard lock(mutex_);
+    return list_;
+  }
+  // Not while others call Set() or this.
+  void Drop() noexcept {
+    if (std::exchange(offered_, false)) budget_->RemoveSpare(this);
+    Free();
+  }
+ private:
+  void Free() noexcept {
+    std::shared_ptr<const SourceList> last;  // Goes after the lock.
+    std::lock_guard lock(mutex_);
+    last.swap(list_);
+  }
+  const std::shared_ptr<BudgetState> budget_;
+  mutable std::mutex mutex_;  // Nobody asks for memory while holding it.
+  std::shared_ptr<const SourceList> list_;
+  bool offered_ = false;
+};
 
 // Gather directly from either the radix index or the comparison sort's
 // wider row positions. Choose the layout once per output chunk. `sources` has all columns, or it is null. Then this looks at all
@@ -642,7 +678,7 @@ ColumnSources SourcesOf(const Type& type, std::span<const Batch> batches, std::s
 template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 const Rows& rows, bool preserve_narrow_decimals, const std::pmr::vector<ColumnSources>* sources = nullptr);
+                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources = nullptr);
 
 // Whether all of these bits are set. A column can have a null mask although nothing in it is null.
 bool AllBitsSet(const uint8_t* bits, uint64_t begin, uint64_t count) {
@@ -798,7 +834,7 @@ class SortState {
         collected_(collected_resource_.get()),
         emit_collected_(collected_resource_.get()),
         emit_ring_(resource_.get()),
-        emit_resources_(resource_.get()), sources_(resource_.get()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
+        emit_resources_(resource_.get()), sources_(budget_->state()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
     if (heap_) position_ = plan_->row_offset;
@@ -982,11 +1018,13 @@ class SortState {
       const auto chunk = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
       const auto count = std::min(chunk, emit_output_rows_ - position_);
       std::optional<Batch> batch;
+      const bool with_sources = sources_.Get() != nullptr;
       try {
         batch.emplace(MaterializeRange(resource_.get(), position_, count));
       } catch (const EngineError& error) {
-        if (error.code() == ErrorCode::ResourceLimit && !sources_.empty()) {
-          ForgetSources();
+        // The query has asked for the list of the batches, but this batch had it in use. Now it is free.
+        if (error.code() == ErrorCode::ResourceLimit && with_sources) {
+          sources_.Drop();
           return InvokeResult::Ready;
         }
         // A wide imported column can fit in the row index but exceed the
@@ -1180,24 +1218,22 @@ class SortState {
   }
 
   // Finds the values of all batches once for all output batches. Without this, each of those looks at all input batches again, and
-  // with more of these than output rows, it has to look up each row by itself. That took five times as long. If the memory runs
-  // out later, this goes first.
+  // with more of these than output rows, it has to look up each row by itself. That took five times as long.
   void FindSources() {
-    ForgetSources();
     const auto& fields = plan_->schema.fields;
     const auto columns = std::ranges::count_if(fields, [](const Field& field) { return HasSources(field.type); });
     if (double(batches_.size() * columns * sizeof(StringGatherSource)) > double(budget_->state()->Room()) * addresses_) return;
     try {
-      sources_.reserve(fields.size());
+      auto all = std::allocate_shared<SourceList>(ResourceAllocator<SourceList>(resource_), resource_.get());
+      all->reserve(fields.size());
       for (std::size_t c = 0; c < fields.size(); ++c)
-        sources_.push_back(HasSources(fields[c].type) ? SourcesOf(fields[c].type, batches_, c, resource_.get())
-                                                      : ColumnSources(resource_.get()));
+        all->push_back(HasSources(fields[c].type) ? SourcesOf(fields[c].type, batches_, c, resource_.get())
+                                                  : ColumnSources(resource_.get()));
+      sources_.Set(std::move(all));
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
-      ForgetSources();
     }
   }
-  void ForgetSources() { std::pmr::vector<ColumnSources>(resource_.get()).swap(sources_); }
 
   EmitMode StartEmit(QueryState& query) {
     const auto rows = keys_ ? keys_->size() : order_.rows.size();
@@ -1205,8 +1241,8 @@ class SortState {
     const std::size_t remaining = emit_output_rows_ > position_ ? emit_output_rows_ - position_ : 0;
     // A sort above this one must not take these rows for its own.
     if (external_ && remaining) output_->Hold(resource_, claims_.has());
+    sources_.Drop();
     if (remaining > emit_chunk_rows_ && !(external_ && external_->final_merge)) FindSources();
-    else ForgetSources();
     used_before_output_ = budget_->state()->Used();
     output_bytes_ = EstimateEmitChunkBytes(remaining);
     auto& chunk_rows = external_ ? external_->output_chunk_rows : emit_chunk_rows_;
@@ -1283,7 +1319,7 @@ class SortState {
     std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
     std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
-    ForgetSources();
+    sources_.Drop();
     batches_.clear();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
@@ -1315,9 +1351,9 @@ class SortState {
   }
 
   Batch MaterializeRange(std::pmr::memory_resource* resource, std::size_t begin, std::size_t count) {
+    const auto sources = sources_.Get();
     return WithRows(begin, count, [&](const auto& rows) {
-      return GatherRows(budget_, resource, plan_->schema, batches_, rows, output_->internal_sink && !collect_,
-                        sources_.empty() ? nullptr : &sources_);
+      return GatherRows(budget_, resource, plan_->schema, batches_, rows, output_->internal_sink && !collect_, sources.get());
     });
   }
 
@@ -1366,7 +1402,7 @@ class SortState {
     external_->flush = true;
     run_batches_ = batches_.size();
     position_ = emit_output_rows_ = 0;
-    ForgetSources();
+    sources_.Drop();
     emit_mode_.store(EmitMode::Pending, std::memory_order_release);
   }
 
@@ -1582,7 +1618,7 @@ class SortState {
     std::pmr::vector<std::optional<Batch>>(collected_resource_.get()).swap(emit_collected_);
     std::pmr::vector<EmitSlot>(resource_.get()).swap(emit_ring_);
     std::pmr::vector<std::shared_ptr<BudgetResource>>(resource_.get()).swap(emit_resources_);
-    ForgetSources();
+    sources_.Drop();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     emit_mode_.store(EmitMode::Serial, std::memory_order_release);
     query.Wake();
@@ -3004,7 +3040,7 @@ class SortState {
   std::pmr::vector<std::optional<Batch>> emit_collected_;
   std::pmr::vector<EmitSlot> emit_ring_;
   std::pmr::vector<std::shared_ptr<BudgetResource>> emit_resources_;
-  std::pmr::vector<ColumnSources> sources_;  // Of batches_, while the rows go out. Empty if there is no memory for that.
+  SharedSources sources_;  // Of batches_, while the rows go out. Nothing if there is no memory for that.
   std::size_t emit_workers_ = 0, emit_chunk_rows_;
   std::size_t emit_start_pos_ = 0, emit_output_rows_ = 0, emit_total_chunks_ = 0;
   std::size_t emit_next_chunk_ = 0, emit_done_chunks_ = 0, emit_rewind_chunk_ = SIZE_MAX;
@@ -5130,7 +5166,7 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
 template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 const Rows& rows, bool preserve_narrow_decimals, const std::pmr::vector<ColumnSources>* sources) {
+                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources) {
   const auto count = rows.size();
   std::pmr::vector<Column> columns(resource);
   columns.reserve(schema.fields.size());
