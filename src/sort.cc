@@ -300,6 +300,7 @@ struct ExternalSort {
   uint64_t remainder_ordinal = 0;
   size_t merge_count = 0, run_position = 0, output_chunk_rows = 0;
   size_t run_writers = 0;  // How many contexts write the next run together.
+  bool together = false;   // Whether they order it together.
   size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
@@ -1015,7 +1016,7 @@ class SortState {
       if (sorted_) ranks_.reset();
     } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
       if (!keys_) keys_.emplace(resource_.get(), order_keys_, RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
-      const bool parallel = contexts_ > 1 && (input_finished_ || (external_ && external_->flush));
+      const bool parallel = contexts_ > 1 && (input_finished_ || (external_ && external_->flush && external_->together));
       const auto status = keys_->Step(order_.rows, parallel);
       if (keys_->has_index()) claims_.Needs(0);
       if (status == KeyOrder::Status::Parallel) {
@@ -1923,11 +1924,14 @@ class SortState {
 
   // What the stages below hold, apart from the batches that wait for this one.
   uint64_t Below() const {
-    const auto used = budget_->state()->Used(), known = claims_.AllHave() + IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + input_->channel->Held();
+    const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + (keys_ ? keys_->bytes() : 0);
+    const auto used = budget_->state()->Used(), known = claims_.AllHave() + index + input_->channel->Held();
     return used > known ? used - known : 0;
   }
   // They can take as much again as they once did, and also twice that.
   uint64_t BelowCanTake(uint64_t below) const { return 2 * std::max(most_below_, below) - below; }
+  // What has to stay free while several contexts make a run. The stages below go on meanwhile, also in the contexts that help.
+  uint64_t KeptForRun() const { return std::max(std::min(kept_free_, budget_->state()->limit / 8), input_finished_ ? 0 : BelowCanTake(Below())); }
 
   // How many rows of the next batch the sort can take. The batches of a table can be longer than any index. The codes and the
   // index of a dictionary sort take up to 96 bytes for a row while they grow and at the end, and any other index up to 32.
@@ -1946,6 +1950,7 @@ class SortState {
   void BeginRun() {
     FinishIndex();
     external_->flush = true;
+    external_->together = false;
     if (heap_) return;
     run_batches_ = batches_.size();
     if (ranks_ && !GetsMemory([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
@@ -1961,6 +1966,7 @@ class SortState {
       if (run_batches_ == 1) return;  // OrderStep asks once more, and fails if there is still nothing.
       run_batches_ = (run_batches_ + 1) / 2;
     }
+    external_->together = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) >= KeptForRun();
   }
 
   // The batches that are ordered now.
@@ -2450,13 +2456,12 @@ class SortState {
   }
 
   // How many contexts can write a run of so many rows at the same time. Each has a copy of the rows of a block and its bytes.
-  // The stages below go on meanwhile, and need some of what is free.
   size_t RunWriters(uint64_t rows) {
     if (!HasRoomForParts()) return 1;
     const uint64_t each = 2 * FrameBudget() + FrameBudget() / 4 + 1024 * external_->spill_schema.fields.size();
     claims_.Needs(contexts_ * each);  // The others hear of it before this one looks.
     const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed());
-    const auto kept = std::max(std::min(kept_free_, budget_->state()->limit / 8), input_finished_ ? 0 : BelowCanTake(Below()));
+    const auto kept = KeptForRun();
     const auto writers = std::min<uint64_t>({contexts_, (free - std::min(free, kept)) / each, rows / RowsOfStretch()});
     claims_.Needs(writers > 1 ? writers * each : 0);
     return writers;

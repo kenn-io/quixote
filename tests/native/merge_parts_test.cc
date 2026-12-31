@@ -67,7 +67,7 @@ std::vector<std::string> InMemory(const std::string& sql) {
   return std::move(rows.rows);
 }
 
-struct Outcome { std::vector<std::string> rows; Type type; uint64_t written = 0, most = 0; size_t files = 0; bool divided = false, failed = false; };
+struct Outcome { std::vector<std::string> rows; Type type; uint64_t written = 0, most = 0; size_t files = 0; bool divided = false, failed = false; std::string error; };
 
 // How many files this process has open. Zero where nobody says.
 size_t OpenFiles() {
@@ -82,6 +82,7 @@ size_t OpenFiles() {
 // Runs a query. For a stream, `seed` decides in which order the steps come, and between two batches the reader lets everything
 // run that can. A table is made by threads.
 Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk, size_t piece = 2 << 10) {
+  Numbers();  // They need steps of another size.
   const SmallSteps small(piece);
   auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
   if (collect) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
@@ -114,6 +115,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       out.failed = true;
+      out.error = error.what();
     }
     if (!collect) order->RunAll();
   }
@@ -199,9 +201,20 @@ void OneContextWithLittleMemory(const std::filesystem::path& disk) {
 void FewOpenFiles(const std::filesystem::path& disk) {
   const std::string sql = "SELECT i, a FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
   for (const size_t contexts : {1, 6}) {
-    const auto got = OnDisk(sql, contexts, 512 << 10, 3, false, disk, 1 << 10);
-    std::cout << "  " << contexts << " contexts: " << got.files << " files, " << (got.written >> 10) << " KiB written" << std::endl;
+    const auto got = OnDisk(sql, contexts, 512 << 10, 3, false, disk, 8 << 10);
+    std::cout << "  " << contexts << " contexts: " << got.files << " files, " << (got.written >> 10) << " KiB written" << (got.failed ? ", " + got.error : "") << std::endl;
     CHECK(got.rows.size() == 150'000 && got.written > 4 << 20 && got.files <= 4);
+  }
+}
+
+// The contexts that order a run together also go on with the stages before the sort. These still have to get their memory, where
+// it is enough if one context orders the run.
+void RoomForTheStagesBefore(const std::filesystem::path& disk) {
+  const std::string sql = "SELECT i, a FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
+  for (const uint64_t kib : {800, 920, 980}) {
+    const auto got = OnDisk(sql, 6, kib << 10, 6, false, disk, (kib << 10) / 32);  // An order of the steps in which some contexts wait for long.
+    if (got.failed) std::cout << "  " << got.error << std::endl;
+    CHECK(got.rows.size() == 150'000 && got.written);
   }
 }
 }  // namespace
@@ -214,4 +227,5 @@ int main() {
   RUN(LengthsOfTime(disk.path));
   RUN(OneContextWithLittleMemory(disk.path));
   RUN(FewOpenFiles(disk.path));
+  RUN(RoomForTheStagesBefore(disk.path));
 }

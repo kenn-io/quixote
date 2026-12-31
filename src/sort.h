@@ -295,6 +295,11 @@ class KeyOrder {
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
   std::size_t slices() const { return active_; }
+  // What its index takes, with the room to move it.
+  uint64_t bytes() const {
+    const uint64_t rows = std::max(count_, reserved_);
+    return rows * ((!!entries_ + !!scratch_) * sizeof(Entry) + (!!compact_ + !!compact_scratch_) * sizeof(uint64_t));
+  }
   // Whether it has all the memory that it takes.
   bool has_index() const { return compact_scratch_ || scratch_; }
   bool RunSlice(std::size_t slice);
