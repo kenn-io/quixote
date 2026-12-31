@@ -203,6 +203,7 @@ A lookup never changes the number of rows. The other table is an input or a tabl
   | `known by ts` | known at or before `ts` (includes rows known at exactly `ts`) |
   | `at ts` | equal to `ts` |
   | `from a` / `after a` | lower bound, with (`from`) or without (`after`) `a` |
+  | `valid from a` | for [many rows](#many-rows): also the last row up to `a`, which was [still valid](time.md#what-was-still-valid) then |
 - If several rows have the last time, the one that comes last in the data is taken.
 - **A column of the row** has a type with `?` until a condition has said that the row is there (`where q is present` removes `?`).
 - **In a table of groups, a row from `let` belongs to the whole group.** With `let q = last(…)`, `sum(size) * q.bid` works and
