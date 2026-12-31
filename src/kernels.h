@@ -288,5 +288,5 @@ Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const B
                    const GroupState& tuples, size_t begin, size_t count, uint64_t coded_text_mask = 0);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
     const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr,
-    uint64_t coded_text_mask = 0);
+    uint64_t coded_text_mask = 0, uint64_t counted_text_mask = 0);
 }  // namespace quixote::detail
