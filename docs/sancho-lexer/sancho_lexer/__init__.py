@@ -225,6 +225,10 @@ def _expression(line: _Line, start: int, inside: str):
             line.mark(RESERVED[word], i)
         elif word == "known" and after.text == "by":
             line.mark(TIME, i, 2)
+        elif word == "valid" and after.text in ("from", "after") and line.ends_value(i - 1):
+            line.mark(TIME, i)
+        elif word == "for" and after.text == "up" and line.ends_value(i - 1):
+            line.mark(TIME, i, 3)
         elif word == "same" and after.text == "as":
             line.mark(Operator.Word, i, 2)
         elif word == "at" and line.ends_value(i - 1):

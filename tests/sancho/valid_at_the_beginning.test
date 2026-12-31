@@ -1,0 +1,326 @@
+# `valid from A through B`: the rows of a cut, and the one that was still valid when it begins, such as a quote that holds until the next one.
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES
+  ('AB', TIMESTAMPTZ '2026-01-05 09:40:00+00', 'N', 8.0::DOUBLE, 5::BIGINT), ('AB', TIMESTAMPTZ '2026-01-05 09:58:00+00', 'Q', 10.0, 3),
+  ('AB', TIMESTAMPTZ '2026-01-05 10:01:30+00', 'N', 12.0, 4), ('AB', TIMESTAMPTZ '2026-01-05 10:05:00+00', 'Q', 14.0, 6),
+  ('AB', TIMESTAMPTZ '2026-01-05 10:05:00+00', 'N', NULL, 7), ('CD', TIMESTAMPTZ '2026-01-05 09:59:00+00', 'N', 50.0, 1)) AS t(sym, ts, venue, bid, size)
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  (1, 'AB', TIMESTAMPTZ '2026-01-05 10:02:00+00', 'N', 11.0::DOUBLE), (2, 'AB', TIMESTAMPTZ '2026-01-05 10:04:00+00', 'Q', 11.0),
+  (3, 'AB', TIMESTAMPTZ '2026-01-05 10:07:00+00', 'N', 11.0), (4, 'AB', TIMESTAMPTZ '2026-01-05 10:08:00+00', 'N', 11.0),
+  (5, 'AB', TIMESTAMPTZ '2026-01-05 09:30:00+00', 'N', 11.0), (6, 'CD', TIMESTAMPTZ '2026-01-05 12:00:00+00', 'N', 11.0), (7, 'EF', TIMESTAMPTZ '2026-01-05 10:00:00+00', 'N', 11.0)) AS t(id, sym, ts, venue, price)
+
+# Trade 1 has one quote in its two minutes and one from before. At 10:02, where the window of trade 2 begins, the quote of 10:01:30 is valid, and none comes
+# after it. Both quotes of 10:05 stand exactly at the beginning for trade 3, so none is added. For trade 4 only the last of them is valid, and it has no bid.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float?
+  size : int
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  let came = quotes of sym from ts - 2 min through ts
+  let near = quotes of sym valid from ts - 2 min through ts
+  n     = count(came)
+  count = count(near)
+  first = first(near.bid)
+  low   = min(near.bid)
+  high  = max(near.bid)
+  mean  = mean(near.bid)
+  size  = sum(near.size)
+  since = first(near.ts)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   n int64  count int64  first float64?  low float64?  high float64?  mean float64?  size int64  since timestamp(ns, UTC)?
+5         AB        2026-01-05 09:30:00+00  0        0            NULL            NULL          NULL           NULL           0           NULL
+1         AB        2026-01-05 10:02:00+00  1        2            10.0            10.0          12.0           11.0           7           2026-01-05 09:58:00+00
+2         AB        2026-01-05 10:04:00+00  0        1            12.0            12.0          12.0           12.0           4           2026-01-05 10:01:30+00
+3         AB        2026-01-05 10:07:00+00  2        2            14.0            14.0          14.0           14.0           13          2026-01-05 10:05:00+00
+4         AB        2026-01-05 10:08:00+00  0        1            NULL            NULL          NULL           NULL           7           2026-01-05 10:05:00+00
+6         CD        2026-01-05 12:00:00+00  0        1            50.0            50.0          50.0           50.0           1           2026-01-05 09:59:00+00
+7         EF        2026-01-05 10:00:00+00  0        0            NULL            NULL          NULL           NULL           0           NULL
+
+# A condition on the rows says first which rows there are: the quote of N from 09:40 is valid for trade 1, although Q quoted after it. So does a value that has to
+# be the same as one of the trade. A condition in the function chooses afterwards. With `after`, the last quote that stands at the beginning is the valid one.
+program
+let most = 1 h
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float?
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  venue : text
+  price : float
+
+table result: each row of trades where sym == "AB"
+  let of_n = quotes of sym as q valid from ts - 2 min through ts where q.venue == "N"
+  let mine = quotes of sym as q valid from ts - 2 min through ts where q.venue == venue and q.bid is present
+  let near = quotes of sym valid from ts - 2 min through ts
+  let late = quotes of sym valid after ts - 2 min before ts
+  let new  = quotes of sym valid from ts - 2 min through ts for up to 2 min
+  let hour = quotes of sym valid from ts - 2 min through ts for up to most
+  n_first = first(of_n.bid)
+  my_first = first(mine.bid)
+  chosen = first(near.bid where near.venue == "N")
+  above  = count(near where near.bid > price)
+  n_late = count(late)
+  n_new  = count(new)
+  n_hour = count(hour)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   n_first float64?  my_first float64?  chosen float64?  above int64  n_late int64  n_new int64  n_hour int64
+5         AB        2026-01-05 09:30:00+00  NULL           NULL           NULL             0            0           0          0
+1         AB        2026-01-05 10:02:00+00  8.0            8.0            12.0             1            2           2          2
+2         AB        2026-01-05 10:04:00+00  12.0           10.0           12.0             1            1           1          1
+3         AB        2026-01-05 10:07:00+00  NULL           12.0           NULL             1            1           2          2
+4         AB        2026-01-05 10:08:00+00  NULL           12.0           NULL             0            1           1          1
+
+# Bounds that are no fixed distance from one time, rows that are known later, and days.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float?
+  known ts + 1 min
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table days: each group of quotes by sym, day = date(ts, "UTC")
+  bid = max(bid)
+
+table result: each row of trades where sym == "AB"
+  let bar  = quotes of sym valid from floor(ts, 5 min) through ts
+  let seen = quotes of sym valid from ts - 2 min through ts known by ts
+  let past = quotes of sym valid from ts - 30 s through ts known by ts - 3 min
+  let day  = days of sym valid from date(ts, "UTC") + 1 day through date(ts, "UTC") + 3 day
+  hindsight of_bar = first(bar.bid)
+  of_seen = max(seen.bid)
+  of_past = max(past.bid)
+  hindsight of_day = max(day.bid)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   of_bar float64?  of_seen float64?  of_past float64?  of_day float64?
+5         AB        2026-01-05 09:30:00+00  NULL          NULL           NULL           14.0
+1         AB        2026-01-05 10:02:00+00  10.0          10.0           10.0           14.0
+2         AB        2026-01-05 10:04:00+00  10.0          12.0           10.0           14.0
+3         AB        2026-01-05 10:07:00+00  14.0          14.0           12.0           14.0
+4         AB        2026-01-05 10:08:00+00  14.0          NULL           12.0           14.0
+
+# Nothing is valid in a cut that ends before it begins, also if it is no fixed distance from one time. Of several rows with one time the last one in the order
+# of the table is valid, and here a table makes this order itself.
+statement ok
+CREATE TABLE levels AS SELECT * FROM (VALUES ('AB', TIMESTAMPTZ '2026-01-05 10:00:00+00', 3::BIGINT), ('AB', TIMESTAMPTZ '2026-01-05 10:00:00+00', 9), ('AB', TIMESTAMPTZ '2026-01-05 10:00:00+00', 5)) AS t(sym, ts, level)
+
+program
+input levels
+  series sym : text
+  time ts : instant
+  level : int
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table upwards: each row of levels
+  keep all
+  sort by level
+
+table result: each row of trades where id < 4
+  let none = levels of sym valid from ts through ts - 1 s
+  let ends = levels of sym valid from ts through floor(ts, 5 min)
+  let last_one = levels of sym valid from ts - 1 min through ts
+  let highest = upwards of sym valid from ts - 1 min through ts
+  let by_bar = upwards of sym valid from floor(ts, 1 min) through ts
+  n    = count(none)
+  m    = count(ends)
+  last = sum(last_one.level)
+  high = sum(highest.level)
+  bar  = sum(by_bar.level)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)   n int64  m int64  last int64  high int64  bar int64
+1         AB        2026-01-05 10:02:00+00  0        0        5           9           9
+2         AB        2026-01-05 10:04:00+00  0        0        5           9           9
+3         AB        2026-01-05 10:07:00+00  0        0        5           9           9
+
+# `before` leaves out the rows of its time, also the valid one of a cut that begins there. For a day that is the one of the same day, which nobody knows yet.
+statement ok
+CREATE TABLE closes AS SELECT * FROM (VALUES ('AB', DATE '2026-01-02', 20.0::DOUBLE), ('AB', DATE '2026-01-05', 50.0)) AS t(sym, day, close)
+
+program
+input levels
+  series sym : text
+  time ts : instant
+  level : int
+
+input closes
+  series sym : text
+  time day : date in "UTC"
+  close : float
+
+table result: each row of levels where level == 3
+  let day = date(ts, "UTC")
+  let before_it = closes of sym valid from day before day
+  let earlier = levels of sym valid from ts before ts
+  let bar = levels of sym valid from floor(ts, 1 min) before ts
+  let now = levels of sym valid from ts through ts
+  close   = max(before_it.close)
+  n_earlier = count(earlier)
+  n_bar = count(bar)
+  n_now = count(now)
+----
+sym utf8  ts timestamp(ns, UTC)   close float64?  n_earlier int64  n_bar int64  n_now int64
+AB        2026-01-05 10:00:00+00  20.0            0                0            3
+
+# What `valid` cannot say.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let near = quotes of sym valid through ts
+  y = count(near)
+----
+line 14, column 28: `valid` stands before the beginning of a time: it adds the row that was valid then
+    write for example `quotes of sym valid from ts - 5 min through ts`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  y = last(quotes of sym valid from ts - 1 h through ts).bid
+----
+line 14, column 12: `valid` is for many rows, and `last` takes one
+    `last(quotes of sym through ts)` is the one that is valid at its end
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let near = quotes as q valid from ts - 1 h through ts where q.bid > 1
+  y = count(near)
+----
+line 14, column 14: `valid` is about the rows of one series, and these are of all
+    write `quotes of sym valid from …`
+
+program error NotImplemented
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let near = quotes of sym as q valid from ts - 1 h through ts where q.bid > price
+  y = min(near.bid)
+----
+line 14, column 76: a condition that compares with the current row, beside `valid`, is not supported yet
+    put it into the function, as in `min(near.bid where near.bid > price)`: it then chooses among the rows that are there
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let near = quotes of sym from ts - 1 h through ts for up to 1 h
+  y = count(near)
+----
+line 14, column 53: `for up to` says how long a row is valid
+    write `valid` before `from`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  y = trades[1] valid from ts through ts
+----
+line 14, column 17: `valid` is for many rows, and this is one
+    a row that is found by its key has no other one before it
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let near = quotes of sym valid from ts - 1 h through ts for up to 5
+  y = count(near)
+----
+line 14, column 69: how long a row is valid is a length of time, and this is int
+    write for example `for up to 1 h`

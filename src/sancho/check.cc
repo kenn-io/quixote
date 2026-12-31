@@ -404,7 +404,7 @@ class TableChecker {
     detail::ChargePlanWork();
     if (node.kind == Node::Kind::Field) return stays(node.text);
     const auto all = [&](const NodePtr& part) { return !part || Fields(*part, stays); };
-    return std::ranges::all_of(node.parts, all) && all(node.lower) && all(node.upper) && all(node.known) && all(node.condition);
+    return std::ranges::all_of(node.parts, all) && all(node.lower) && all(node.upper) && all(node.known) && all(node.valid_for) && all(node.condition);
   }
 
   // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
@@ -998,6 +998,7 @@ class TableChecker {
     const auto& rows = *node.parts[0];
     const auto place = Above(rows);
     if (!above_[place].time) NotYet(rows.place, "a lookup into a table without a time", HowToOrder(above_[place]));
+    if (rows.valid) Refuse(rows.place, "`valid` is for many rows, and `last` takes one", "`last(" + Example(above_[place], &rows, true) + ")` is the one that is valid at its end");
     if (rows.condition) NotYet(rows.condition->place, "`where` for a single row of another table");
     if (rows.parts.empty()) NotYet(rows.place, "a row of a whole table", "take a value of its rows: `last((" + Example(above_[place], &rows) + ")." + above_[place].columns.back().name + ")`");
     NeedSeries(rows, above_[place]);
@@ -1068,9 +1069,37 @@ class TableChecker {
     auto where = Condition(*node.condition, asked);
     alias_ = outer;
     if (out_.steps.size() != step + 1) NotYet(node.condition->place, "a lookup in a condition about other rows");
+    if (node.valid) ChoosesFirst(*where, step, node.condition->place);
     std::get<Lookup>(out_.steps[step]).where = std::move(where);
     for (const auto& fact : asked.yes) there_[step].insert(fact);
     return step;
+  }
+
+  // Whether a value reads the row of this step, and whether it reads the current one.
+  static std::pair<bool, bool> Reads(const Value& value, std::size_t step) {
+    detail::CheckStack();
+    if (value.op == Op::Found) return {value.step == step, value.step != step};
+    std::pair out{false, value.op == Op::Source || value.op == Op::Key || value.op == Op::Own || Aggregates(value) || LooksAlong(value)};
+    for (const auto& part : value.parts) {
+      const auto [other, current] = Reads(*part, step);
+      out = {out.first || other, out.second || current};
+    }
+    return out;
+  }
+  // The valid row is the last one of those that a condition lets through. So this has to choose before anybody looks for it, and it can compare with
+  // the current row only what a join looks for.
+  static void ChoosesFirst(const Value& condition, std::size_t step, Place place) {
+    detail::CheckStack();
+    if (condition.op == Op::And) {
+      for (const auto& part : condition.parts) ChoosesFirst(*part, step, place);
+      return;
+    }
+    if (const auto [other, current] = Reads(condition, step); !other || !current) return;
+    if (condition.op == Op::Equal && condition.parts[0]->type.kind != Kind::Float && condition.parts[0]->type.kind != Kind::Decimal) {
+      const auto a = Reads(*condition.parts[0], step), b = Reads(*condition.parts[1], step);
+      if (a.first != a.second && b.first != b.second && a.first != b.first) return;
+    }
+    NotYet(place, "a condition that compares with the current row, beside `valid`,", "put it into the function, as in `min(near.bid where near.bid > price)`: it then chooses among the rows that are there");
   }
 
   // The rows whose columns the arguments of an aggregate name. An aggregate inside of them has its own.
@@ -1123,7 +1152,7 @@ class TableChecker {
       if (value && nodes <= kMostNodes) Describe(*value, text);
       text += ';';
     };
-    for (const auto n : {lookup.table, std::size_t{lookup.by_key}, std::size_t{lookup.many}, std::size_t{lookup.of_member}, std::size_t{lookup.from}, std::size_t{lookup.through}}) text += std::to_string(n) + ',';
+    for (const auto n : {lookup.table, std::size_t{lookup.by_key}, std::size_t{lookup.many}, std::size_t{lookup.of_member}, std::size_t{lookup.from}, std::size_t{lookup.through}, std::size_t{lookup.valid}, static_cast<std::size_t>(lookup.valid_for.value_or(0))}) text += std::to_string(n) + ',';
     for (const auto& key : lookup.keys) add(key);
     for (const auto* bound : {&lookup.lower, &lookup.upper, &lookup.known}) add(*bound);
     const auto step = out_.steps.size();
@@ -1194,6 +1223,16 @@ class TableChecker {
     if (rows.known && !other.clock) Refuse(rows.known->place, "nothing says when a row of '" + other.name + "' is known", "it needs a time that is one, and not only an order");
     out.known = moment(rows.known, {Kind::Instant});
     out.example = Example(other, &rows);
+    if (!rows.valid) return;
+    // A row is valid until the next one of its series comes.
+    if (rows.parts.empty() && !other.series.empty())
+      Refuse(rows.place, "`valid` is about the rows of one series, and these are of all", "write `" + other.name + " of " + (other.series.size() == 1 ? other.columns[other.series[0]].name : "(…)") + " valid from …`");
+    out.valid = true;
+    if (!rows.valid_for) return;
+    if (time.type.kind == Kind::Date) NotYet(rows.valid_for->place, "a limit for rows of days");
+    if (const auto kind = Bind(*rows.valid_for)->type.kind; kind != Kind::Duration)
+      Refuse(rows.valid_for->place, "how long a row is valid is a length of time, and this is " + Name(kind), "write for example `for up to 1 h`");
+    out.valid_for = Size(*rows.valid_for, Kind::Duration);
   }
 
   static ValuePtr Finished(ValuePtr value, Place place) {
@@ -1838,7 +1877,7 @@ class Meaning {
       if (node.along->size) Settle(node.along->size);
       for (auto& peer : node.along->peers) Settle(peer);
     }
-    for (auto* bound : {&node.upper, &node.lower, &node.known})
+    for (auto* bound : {&node.upper, &node.lower, &node.known, &node.valid_for})
       if (*bound) Settle(*bound);
     if (!node.condition) return;
     if (!node.alias.empty()) aliases_.push_back(node.alias);

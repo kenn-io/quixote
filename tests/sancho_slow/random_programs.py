@@ -32,6 +32,7 @@ from generate import MARK, File, insert  # noqa: E402
 from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_names, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
+from sancho_slow.random_valid import valid_programs  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
 # and which of them a `max` gives is nobody's promise.
@@ -162,6 +163,15 @@ def missing(*values):
     return "?" * any(kind.endswith("?") for _, kind in values)
 
 
+def with_the_valid_row(random, cut, share=0.4):
+    """The same cut, often with the row that was valid when it begins, and sometimes with a limit for how long a row is valid."""
+    if not cut.startswith((" from ", " after ")) or random.random() > share:
+        return cut
+    limit = f" for up to {random.choice([*SHORT, *WIDTHS])}" if random.random() < 0.4 else ""
+    head, known, by = cut.partition(" known by ")
+    return f" valid{head}{limit}{known}{by}" if random.random() < 0.5 else f" valid{cut}{limit}"
+
+
 class Lines:
     """The lines of one table. `scope` has the type of each name that they can read, and `made` of each column of the result."""
     def __init__(self, random, source, inputs, widths=WIDTHS):
@@ -269,7 +279,12 @@ class Lines:
         keys = [self.names(bare(columns.get(key, "none"))) for key in table.series]
         if keys and all(keys) and chance() < 0.6:
             keys = [self.key(columns[key], there) for key, there in zip(table.series, keys)]
-            rows = f"{table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{cut}"
+            chosen, cut = "", with_the_valid_row(self.random, cut)
+            if chance() < 0.4:  # What the row of the other table has by itself, or what has to be the same as here.
+                name, own = pick(sorted(columns.items()))
+                other = pick([text for text, _ in self.names(bare(own))] or ["missing"])
+                chosen = f" where o.{name} {'==' if other != 'missing' else 'is not'} {other}" if chance() < 0.4 and other != "missing" else f" where o.{name} is present"
+            rows = f"{table.name} of {keys[0] if len(keys) == 1 else f'({", ".join(keys)})'}{' as o' * bool(chosen)}{cut}{chosen}"
         else:
             same = [(name, there) for name, own in columns.items() if bare(own) in ("int", "text", "decimal", "bool") and (there := self.names(bare(own)))]
             conditions = [f"o.{name} == {pick(there)[0]}" for name, there in self.random.sample(same, min(len(same), pick([0, 1, 1, 2])))]
@@ -739,6 +754,9 @@ def make_early_or_late(random, inputs, input_lines):
             if table.name == "marked":
                 conditions.append("o.later is present")
             rows = f"{name} as o{cut} where {pick([' and ', ' or ']).join(random.sample(conditions, pick([1, 2])))}"
+        else:
+            name, key, cut = re.fullmatch(r"(\w+) of (\S+)(.*)", rows).groups()
+            rows = f"{name} of {key}{with_the_valid_row(random, cut)}"
         text.append(f"  let many = {rows}")
         column, by = pick(sorted(table.columns)), pick(sorted(table.columns))
         chosen = f"{pick(['arg_min', 'arg_max'])}(many.{column}, many.{by})"
@@ -1131,13 +1149,13 @@ def write_file(sqltest, path, seed, count, counts):
             print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
         wrong.update(found)
 
-    late, days, anywhere, chains, places, definitions, made, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "tables", "steady"))
-    many = 21 * count if anywhere or places else count
-    if days or places or steady:
+    late, days, anywhere, chains, places, definitions, made, valid, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady"))
+    many = 21 * count if anywhere or places or valid else count
+    if days or places or valid or steady:
         if days:
             place, inputs, programs = random_days.day_programs(random, many)
         else:
-            inputs, programs = (every_place.place_programs if places else steady_programs)(random, many)
+            inputs, programs = (every_place.place_programs if places else valid_programs if valid else steady_programs)(random, many)
         for table in inputs:
             file.statement(f"CREATE {table.create}")
             file.insert(table.name, zip(*table.values.values()))
@@ -1230,7 +1248,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "tables", "steady"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady"]  # Of the files.
 
 
 def main():
