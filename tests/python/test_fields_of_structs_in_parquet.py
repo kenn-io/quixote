@@ -2,6 +2,7 @@
 its bounds. The answers are in tests/sql/expressions/fields_of_structs.test, and what files can say about fields is in
 tests/native/parquet_levels_test.cc."""
 import os
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -139,6 +140,31 @@ def test_files_that_say_different_things_about_nulls(session, tmp_path):
         scan = session.scan_parquet(paths[::order]).select(field)
         assert sorted(pa.table(scan.collect())["a"].to_pylist(), key=str) == sorted(expected, key=str)
     assert pa.table(session.scan_parquet(paths).filter(qe.col("s").struct_field("a").is_null()).collect()).num_rows == expected.count(None)
+
+
+@pytest.mark.parametrize("writer", ["arrow", "duckdb", "quixote"])
+def test_nulls_of_the_struct_count_as_nulls_of_the_field(session, tmp_path, writer):
+    # Field a is never NULL itself, and b is once. The footer counts the rows in which the struct is NULL for both, so an answer
+    # from the footer alone is right too.
+    path = tmp_path / "nulls.parquet"
+    kind = pa.struct([pa.field("a", pa.int64(), nullable=writer == "duckdb"), pa.field("b", pa.int64())])
+    rows = [{"a": i, "b": None if i == 1 else i} if i % 5 < 3 else None for i in range(100)]
+    table = pa.table({"id": range(100), "s": pa.array(rows, kind)})
+    if writer == "arrow":
+        pq.write_table(table, path, row_group_size=10)
+    elif writer == "duckdb":
+        with duckdb.connect() as db:
+            db.register("source_rows", table)
+            db.sql(f"COPY source_rows TO '{path}' (FORMAT parquet)")
+    else:
+        session.from_arrow(table).sink_parquet(path, row_group_rows=10, page_rows=5)
+    rows, read, _ = ask(session, f"SELECT count(*) AS n, count(s) AS s, count(s.a) AS a, count(s.b) AS b, min(s.a) AS low, max(s.b) AS high FROM '{path}'")
+    assert rows == [{"n": 100, "s": 60, "a": 60, "b": 59, "low": 0, "high": 97}]
+    rows, read, _ = ask(session, f"SELECT count(s.a) AS a, count(s.b) AS b FROM '{path}'")
+    assert rows == [{"a": 60, "b": 59}] and read == 0
+    for condition, count in [("s.a IS NULL", 40), ("s.b IS NULL", 41), ("s.a IS NOT NULL", 60), ("s.a >= 0", 60), ("s.a IS DISTINCT FROM 2", 99), ("NOT s.b < 50", 30)]:
+        assert ask(session, f"SELECT count(*) AS n FROM '{path}' WHERE {condition}")[0] == [{"n": count}], condition
+    assert ask(session, f"SELECT id FROM '{path}' ORDER BY s.a NULLS FIRST, id LIMIT 3")[0] == [{"id": 3}, {"id": 4}, {"id": 8}]
 
 
 def test_a_column_with_the_name_of_the_field(session, tmp_path):
