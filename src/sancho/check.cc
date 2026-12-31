@@ -1488,6 +1488,7 @@ class TableChecker {
       if (!texts.empty()) Refuse(node.place, "`otherwise` can be read in two ways here", "write " + texts);
     }
     auto values = InOneType({Bind(*node.parts[0]), Bind(*node.parts[1])}, node.place);
+    if (values[0]->type.kind == Kind::Bool) true_or_false_.insert(&node);  // Also if it is of no use here.
     if (needless_ && node.place.use == table_.use) {
       if (values[0]->type.optional) needless_->needed.insert(Needless::Of(node.place));
       else needless_->needless.try_emplace(Needless::Of(node.place), node.place, "`otherwise`");
@@ -1495,7 +1496,6 @@ class TableChecker {
     if (!values[0]->type.optional && node.accepted) return values[0];
     if (!values[0]->type.optional) Refuse(node.place, "this is never missing, so `otherwise` has nothing to do", "leave it out");
     const auto type = values[0]->type.With(values[1]->type.optional);
-    if (type.kind == Kind::Bool) true_or_false_.insert(&node);
     return Make({.op = Op::Otherwise, .type = type, .parts = std::move(values)});
   }
 
