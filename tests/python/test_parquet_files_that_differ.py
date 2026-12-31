@@ -117,6 +117,16 @@ def test_every_pair_of_types(session, tmp_path, form):
     assert joined == (10 * 9 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 2 + 2
 
 
+@pytest.mark.parametrize("kinds", [(pa.int64(), pa.uint64(), pa.float64()), (pa.uint64(), pa.int8(), pa.float32()), (pa.int8(), pa.uint8(), pa.uint32()), (pa.date32(), times("ns"), pa.timestamp("ms", "UTC")),
+                                   (pa.nulls(1).type, pa.int16(), pa.float32()), (pa.string(), pa.nulls(1).type, pa.large_string())], ids=str)
+def test_the_order_of_the_files_does_not_matter(session, tmp_path, kinds):
+    paths = [tmp_path / f"{i}.parquet" for i in range(3)]
+    for i, (path, kind) in enumerate(zip(paths, kinds)):
+        pq.write_table(pa.table({"i": [i], "x": pa.nulls(1) if pa.types.is_null(kind) else pa.array(["7" if pa.types.is_large_string(kind) or pa.types.is_string(kind) else 7], kind)}), path)
+    answers = {str((result.schema.field("x").type, sorted(zip(result["i"].to_pylist(), ticks(result["x"]))))) for order in itertools.permutations(paths) for result in [rows(session.scan_parquet(list(order), union_by_name=True))]}
+    assert len(answers) == 1, answers
+
+
 def test_only_a_query_that_reads_the_column_fails(session, tmp_path):
     a, b = paths = write(tmp_path, a={"fare": [1.5, 2.5], "riders": [1, 2]}, b={"fare": [3.5], "riders": [1.0]})
     session.register("trips", paths)
@@ -178,6 +188,9 @@ def test_names_that_differ_in_letter_case(session, tmp_path):
     both = write(tmp_path, c={"x": [1]}, d={"X": [20], "x": [2]}, e={"x": [3], "X": [30]})
     result = rows(session.scan_parquet(both, union_by_name=True))
     assert result.schema.names == ["x", "X"] and [column.to_pylist() for column in result.columns] == [[1, 2, 3], [None, 20, 30]]
+    # One column is never two of them.
+    apart = write(tmp_path, f={"Ab": [1], "aB": [10]}, g={"AB": [2]})
+    assert rows(session.scan_parquet(apart, union_by_name=True)).to_pylist() == [{"Ab": 1, "aB": 10}, {"Ab": 2, "aB": None}]
 
 
 @pytest.mark.parametrize("form", ["dictionary", "plain", "delta"])
@@ -187,6 +200,14 @@ def test_a_number_never_changes(session, tmp_path, form):
         a, b = tmp_path / f"a{number}.parquet", tmp_path / f"b{number}.parquet"
         pq.write_table(pa.table({"g": [1, 1, 2, 2], "x": [5, 6, value, None]}), a, row_group_size=2, **FORMS[form])
         pq.write_table(pa.table({"g": [3], "x": [0.5]}), b)
+        # Rounded, the number would be this one, and a condition would leave out its row group or its page without a word.
+        rounded = f"{value - 1 if value > 0 else value + 1}::DOUBLE"
+        beyond = f"x {'>' if value > 0 else '<'} {rounded}" if abs(value) < 2**60 else f"x > {2**63 - 2048}::DOUBLE"
+        paged = tmp_path / f"c{number}.parquet"
+        pq.write_table(pa.table({"g": [1, 1, 2, 2], "x": [5, 6, value, None]}), paged, write_page_index=True, write_batch_size=2, data_page_size=1, **FORMS[form])
+        for path in (a, paged):
+            with pytest.raises(ValueError, match="does not hold exactly"):
+                rows(session.sql(f"SELECT count(*) FROM {read([path, b], union_by_name='true')} WHERE {beyond}"))
         source = read([a, b], union_by_name="true")
         for query in ("SELECT x", "SELECT min(x)", "SELECT max(x)", "SELECT count(DISTINCT x)", f"SELECT x FROM {source} WHERE x = {value}"):
             with pytest.raises(ValueError, match="has an integer in file .*a.*that float64, its type in other files, does not hold exactly"):

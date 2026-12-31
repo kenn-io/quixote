@@ -73,6 +73,8 @@ std::vector<Column> MatchByName(std::span<const FileMetadata> files) {
 
 TimeUnit FinerUnit(TimeUnit a, TimeUnit b) { return TicksPerSecond(a) >= TicksPerSecond(b) ? a : b; }
 
+bool IsNumber(const Type& type) { return type.integer_bits() || type.is_floating(); }
+
 // The type for the numbers and times of both, as UNION ALL has it. Nothing if a value could change on the way there, but for a
 // BIGINT in a DOUBLE and for a time in a finer unit. The reader checks each of those. Nothing either if the reader cannot do it.
 std::optional<Type> CommonType(const Type& a, const Type& b) {
@@ -85,8 +87,7 @@ std::optional<Type> CommonType(const Type& a, const Type& b) {
       if (type.integer_bits() >= with_sign.integer_bits() && type.integer_bits() > bits) return type;
     return {};
   }
-  const auto number = [](const Type& type) { return type.integer_bits() || type.is_floating(); };
-  if (number(a) && number(b)) return Type::Float64;
+  if (IsNumber(a) && IsNumber(b)) return Type::Float64;
   if (a.id() == TypeId::Decimal128 && b.id() == TypeId::Decimal128 && a.scale() == b.scale()) return a.precision() > b.precision() ? a : b;
   if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp)
     return Type::Timestamp(FinerUnit(a.unit(), b.unit()), a.timezone().empty() ? b.timezone() : a.timezone());
@@ -94,6 +95,19 @@ std::optional<Type> CommonType(const Type& a, const Type& b) {
   if (a == Type::Date32 && b.id() == TypeId::Timestamp) return b;
   if (b == Type::Date32 && a.id() == TypeId::Timestamp) return a;
   return {};
+}
+
+// The same for all parts, whatever their order is.
+std::optional<Type> CommonType(std::span<const Part> parts) {
+  std::vector<Type> types;
+  for (const auto& part : parts) if (!part.only_nulls) types.push_back(part.field->type);
+  if (types.empty()) return parts.front().field->type;
+  // One DOUBLE makes all of them DOUBLE. Two integers alone can have no type.
+  if (std::ranges::all_of(types, IsNumber) && std::ranges::any_of(types, &Type::is_floating))
+    for (auto& type : types) if (type.integer_bits()) type = Type::Float64;
+  std::optional<Type> common = types.front();
+  for (const auto& type : types) if (common) common = CommonType(*common, type);
+  return common;
 }
 
 std::string Quoted(std::string_view name) { return "'" + std::string(name) + "'"; }
@@ -116,39 +130,23 @@ CommonColumns CompareFiles(std::span<const FileMetadata> files, std::span<const 
       continue;
     }
     const auto start = "cannot read the column " + Quoted(name) + " of these Parquet files together: ";
-    // What all files up to one have, and the first one with this type.
-    const Part* first = nullptr;
-    std::optional<Type> type;
-    bool nullable = parts.size() < files.size(), fits = true;
-    for (const auto& part : parts) {
-      nullable |= part.field->nullable;
-      if (union_by_name && part.only_nulls) continue;
-      if (!first) {
-        first = &part, type = part.field->type;
-        continue;
-      }
-      const auto both = union_by_name ? CommonType(*type, part.field->type) : TypeForBoth(*type, part.field->type);
-      if (both) {
-        if (*both != *type && *both == part.field->type) first = &part;
-        type = both;
-        continue;
-      }
-      // What the option would do.
-      std::optional<Type> all;
-      for (const auto& other : parts) {
-        if (other.only_nulls) continue;
-        all = all ? CommonType(*all, other.field->type) : other.field->type;
-        if (!all) break;
-      }
-      leave_out(first->field->type.ToString() + " or " + part.field->type.ToString(),
-                start + "it is " + type_in(*first) + " and " + type_in(part) +
-                    (all && !union_by_name ? option + all->ToString() : ". Read these files apart and cast the column in one of them"),
-                ErrorCode::Invalid);
-      fits = false;
-      break;
+    const auto all = CommonType(parts);
+    auto type = union_by_name ? all : std::optional(parts.front().field->type);
+    if (!union_by_name) for (const auto& part : parts) if (type) type = TypeForBoth(*type, part.field->type);
+    const bool nullable = parts.size() < files.size() || std::ranges::any_of(parts, [](const Part& part) { return part.field->nullable; });
+    if (!type) {
+      // Two files that cannot be read together. With the option these are two without any type for both.
+      const auto apart = [&](const Part& a, const Part& b) {
+        return union_by_name ? !a.only_nulls && !b.only_nulls && !CommonType(a.field->type, b.field->type) : !TypeForBoth(a.field->type, b.field->type);
+      };
+      const auto first = std::ranges::find_if(parts, [&](const Part& a) { return std::ranges::any_of(parts, [&](const Part& b) { return apart(a, b); }); });
+      const auto other = std::ranges::find_if(parts, [&](const Part& b) { return first != parts.end() && apart(*first, b); });
+      const auto &a = first == parts.end() ? parts.front() : *first, &b = first == parts.end() ? parts.back() : *other;
+      leave_out(a.field->type.ToString() + " or " + b.field->type.ToString(),
+                start + "it is " + type_in(a) + " and " + type_in(b) +
+                    (all && !union_by_name ? option + all->ToString() : ". Read these files apart and cast the column in one of them"), ErrorCode::Invalid);
+      continue;
     }
-    if (!fits) continue;
-    if (!type) type = parts.front().field->type;  // Without a value in any file.
     if (parts.size() < files.size()) {
       size_t without = 0;
       while (without < parts.size() && parts[without].file == without) ++without;

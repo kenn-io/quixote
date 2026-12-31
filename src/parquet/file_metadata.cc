@@ -884,7 +884,6 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
         auto* const to = dest.converted.data() + 2 * i * converted;
         s.lower = ConvertBound(type, encoding, *s.lower, to);
         s.upper = ConvertBound(type, encoding, *s.upper, to + converted);
-        if (!s.lower || !s.upper) return false;
       }
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;
