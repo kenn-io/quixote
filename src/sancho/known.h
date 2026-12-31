@@ -7,5 +7,6 @@
 
 namespace quixote::sancho {
 // Finds the status of a table that is finished but for that, or refuses it. `above` are all tables that it can read.
-void Settle(TableCore& table, const Core& above);
+// A mark for later data that nothing needs is refused. With `needless` it is dropped, and its place goes there.
+void Settle(TableCore& table, const Core& above, std::vector<Place>* needless = nullptr);
 }  // namespace quixote::sancho

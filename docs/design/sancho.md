@@ -82,9 +82,9 @@ else.
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
 | `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
-| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
-| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
-| `corr(x, y)` | missing if one side does not vary |
+| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion. `q` is the same for all rows, and 0.5 for a median |
+| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value, and exactly 0 if all are the same |
+| `corr(x, y)` | over the rows that have both. Missing for one row, and if one side does not vary |
 | `left`, `right`, `substring` | count characters from 1. What lies outside of the text is left out |
 | `replace(x, a, b)` | leaves the text as it is if `a` is empty |
 | `length`, `lower`, `upper` | go by code points, one for one: `ß` stays `ß` |
@@ -211,6 +211,11 @@ has found belongs to the whole group, so it has no name there. **If the same nam
 another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
 what `sum(volume)` adds up.
 
+In front of a dot stands a row, so there values and columns play no part. The name is a row of a
+condition around it, then a row or rows that a line above has found, then the source itself, then
+a row that the source defines, then a table of the program with one row. A row that a table
+defines under the name of the table itself is refused where somebody reads it.
+
 ### Functions of a program
 
 `function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the
@@ -240,6 +245,23 @@ for types, missing values or later data either.
   it is computed from the members each time, so `m` for a group of groups is right where a mean of means is not.
 - `m(where C)` adds `C` to the condition of each aggregate in `E` that goes over the rows of `T`.
 - **`T` hands a definition on** to a table with `keep all`, or through `keep only`, if every column that `E` names is there and is the one of `T`.
+
+### Tables with parameters
+
+`table f(A, b, c = E): H L` is a pattern: a header `H` and lines `L` in which the parameters stand for tables or for values. `table t = f(X, y)`
+means the table `t: H L` with `X` in the places of `A`, and the trees of `y` and `E` in those of `b` and `c`, as if in brackets. It is written out before
+anything else is looked at, like a function. So it needs no rule for types, missing values or later data.
+
+- **What is given for a value is settled first,** as a value of a row of the table that `H` goes along. Nothing in `L` can change that.
+- **A name in `H` and `L` is** a parameter, a line above in `L`, a column of the source, or a value, a function or a table of the program above the pattern. What
+  stands below the pattern has no meaning in it, also if it stands above `t`.
+- **If the source is a parameter, a name that is both something of it and something above is refused.** Of it are its columns and definitions, and above are values
+  and tables. The text of the pattern does not show the columns. So a new column in the input stops the program and does not change its result.
+- **What `X` and `t` are called plays no part in `L`.** `A.x` is the `x` of the table that is given, whatever else is called `x`, and only a parameter in front of a dot,
+  `of`, `as` or `[` stands for a table.
+- The definitions of the pattern are those of `t`, so in them `f` is another name for `t`. A value that reads columns of the source means nothing there.
+- The pattern itself is not checked further than that each parameter is used, and only for tables or only for values.
+- An `otherwise` or a mark for later data can be right for one table and of no use for another one. It is refused if no table needs it.
 
 ## Looking at other rows
 
@@ -321,8 +343,12 @@ that of the last symbol. In a table without a time it is the last one after a `s
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
 - **A sum of floats depends on the order in which it is added up,** and threads add up in another
   order each time. Mostly only the last digits differ from run to run. Where large numbers cancel
-  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean.
-  This is the one place where the same data do not always give the same result.
+  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean,
+  a `std` and a `corr`. This is the one place where the same data do not always give the same result.
+- `median`, `quantile`, `std` and `corr` round ints and decimals to floats first. So two ints above
+  2^53 can be one value for them. A NaN or an infinity among the values makes `std` and `corr` NaN,
+  also where the other side does not vary. The squares behind them have to fit a float too: numbers
+  that differ by less than about 1e-162 count as the same.
 
 ### Errors
 
@@ -608,10 +634,12 @@ For every program that is accepted, on all data on which it runs without an erro
 | A lookup finds a missing key by a missing key | never matched it, as a join in SQL does | Groups put missing keys together. A lookup in the table of groups would not find this group |
 | `NaN` equals itself | followed IEEE 754 | Sorting and grouping need an order |
 | `x / 0` is missing | given infinity, or an error | One row with an infinity makes a mean over all rows infinite, and one row without volume should not end a program |
+| `corr` is missing where a side does not vary | been `NaN`, as in SQL | It is a division by 0, and `NaN` would be the largest of all correlations |
 | A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |
 | Definitions and measures are no columns | been columns that are computed only if needed | `keep all` would bring all of them into the result, and a measure has no value for one row |
+| In a table with parameters, a name that is a value above and a column of the given table is refused | let the column win, as in other tables | Whoever reads the text does not see the columns, and a new one would change the result |
 | A decimal column and a float column do not mix | converted one of them | The program says which digits it is ready to lose |
 | `otherwise` beside a sum needs brackets | had a strength of its own | `price - fee otherwise 0` has two readings. Both fit by their types, and they differ where a fee is missing |
 | `20 rows` means 20 rows, or missing | taken what is there | A mean of three values looks like one of 20 |
@@ -626,5 +654,5 @@ for every program. They cost more time. Comparing an int column with a float col
 today. It could be allowed later, by the exact value, and would break no program.
 
 **Later.** These parts have a design and are not on this page: files that share functions and tables;
-tables with parameters; sessions; a table made from several tables or from pairs of rows; and a row
+sessions; a table made from several tables or from pairs of rows; and a row
 for each point in time.

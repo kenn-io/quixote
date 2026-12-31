@@ -4,23 +4,56 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <type_traits>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 namespace quixote::detail::parquet_gzip {
 namespace {
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
 
-constexpr auto crc_table = [] {
-  std::array<uint32_t, 256> table{};
-  for (unsigned i = 0; i < table.size(); ++i) {
+// Eight tables take in eight bytes at once.
+constexpr auto crc_tables = [] {
+  std::array<std::array<uint32_t, 256>, 8> tables{};
+  for (unsigned i = 0; i < 256; ++i) {
     uint32_t crc = i;
     for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
-    table[i] = crc;
+    tables[0][i] = crc;
   }
-  return table;
+  for (unsigned t = 1; t < 8; ++t)
+    for (unsigned i = 0; i < 256; ++i) tables[t][i] = (tables[t - 1][i] >> 8) ^ tables[0][tables[t - 1][i] & 255];
+  return tables;
 }();
 
+uint64_t Load8(const std::byte* p) {
+  uint64_t value;
+  std::memcpy(&value, p, 8);
+  return value;
+}
+
 uint32_t UpdateCrc(uint32_t crc, std::span<const std::byte> bytes) {
-  for (auto byte : bytes) crc = crc_table[(crc ^ uint8_t(byte)) & 255] ^ (crc >> 8);
+  auto* p = bytes.data();
+  auto size = bytes.size();
+#if defined(QUIXOTE_HAS_CRC_PCLMUL)
+  if (size >= 64 && __builtin_cpu_supports("pclmul")) {
+    std::byte rest[16];
+    FoldCrcPclmul(crc, p, size, rest);
+    crc = UpdateCrc(0, rest);
+    p += size / 16 * 16;
+    size %= 16;
+  }
+#endif
+  for (; size >= 8; size -= 8, p += 8) {
+#if defined(__ARM_FEATURE_CRC32)
+    crc = __crc32d(crc, Load8(p));
+#else
+    const auto next = Load8(p) ^ crc;
+    crc = 0;
+    for (unsigned i = 0; i < 8; ++i) crc ^= crc_tables[7 - i][(next >> (8 * i)) & 255];
+#endif
+  }
+  for (; size; --size, ++p) crc = crc_tables[0][(crc ^ uint8_t(*p)) & 255] ^ (crc >> 8);
   return crc;
 }
 
@@ -36,6 +69,15 @@ uint32_t Little(std::span<const std::byte>& input, unsigned count) {
   uint32_t value = 0;
   for (unsigned i = 0; i < count; ++i) value |= uint32_t(bytes[i]) << (8 * i);
   return value;
+}
+
+constexpr unsigned Reverse(unsigned code, unsigned width) {
+  unsigned reversed = 0;
+  for (unsigned i = 0; i < width; ++i) {
+    reversed = (reversed << 1) | (code & 1);
+    code >>= 1;
+  }
+  return reversed;
 }
 
 // RFC 1951 section 3.2.5. Indices are the symbol minus 257 for lengths,
@@ -59,64 +101,113 @@ constexpr auto fixed_lengths = [] {
 }();
 }  // namespace
 
-void Decoder::Tree::Build(std::span<const uint8_t> lengths, bool code_lengths) {
-  counts.fill(0);
-  max_bits = 0;
+template <unsigned kFirstBits, unsigned kCodes, unsigned kMostBits>
+template <class Meaning>
+void Decoder::Table<kFirstBits, kCodes, kMostBits>::Build(std::span<const uint8_t> lengths, bool may_have_gaps, const Meaning& meaning) {
+  std::array<unsigned, 16> counts{}, next{};
+  unsigned max_bits = 0;
   for (unsigned width : lengths) {
-    if (width) ++counts[width];
+    ++counts[width];
     max_bits = std::max(max_bits, width);
   }
+  counts[0] = 0;
   // Each unassigned prefix branches in two at the next depth.
   int free = 1;
-  std::array<unsigned, 16> offsets{};
   for (unsigned width = 1; width <= max_bits; ++width) {
     free = 2 * free - counts[width];
     if (free < 0) Invalid("oversubscribed DEFLATE Huffman tree");
-    offsets[width] = offsets[width - 1] + counts[width - 1];
+    next[width] = 2 * (next[width - 1] + counts[width - 1]);
   }
   // A singleton data tree has a one-bit code. An unused distance tree can
-  // be empty. Symbol() rejects a reference to its missing codes.
-  if (free && (code_lengths || max_bits > 1)) Invalid("incomplete DEFLATE Huffman tree");
-  for (unsigned i = 0; i < lengths.size(); ++i)
-    if (auto width = lengths[i]) symbols[offsets[width]++] = i;
+  // be empty. A code that is missing there has an entry of kind 0.
+  if (free && (!may_have_gaps || max_bits > 1)) Invalid("incomplete DEFLATE Huffman tree");
+  std::fill_n(codes.begin(), kFirst, Code{});
+  const unsigned more_bits = max_bits > kFirstBits ? max_bits - kFirstBits : 0;
+  size_t end = kFirst;
+  for (unsigned i = 0; i < lengths.size(); ++i) {
+    const unsigned width = lengths[i];
+    if (!width) continue;
+    // Huffman codes arrive MSB first within the LSB-packed bit stream.
+    const auto code = Reverse(next[width]++, width);
+    auto entry = meaning(i);
+    if (width <= kFirstBits) {
+      entry.bits = static_cast<uint8_t>(width);
+      for (size_t at = code; at < kFirst; at += size_t{1} << width) codes[at] = entry;
+      continue;
+    }
+    auto& first = codes[code & (kFirst - 1)];
+    if (!first.kind) {
+      first = {static_cast<uint16_t>(end), kFirstBits, static_cast<uint8_t>(Code::kMore | more_bits)};
+      end += size_t{1} << more_bits;
+    }
+    entry.bits = static_cast<uint8_t>(width - kFirstBits);
+    for (size_t at = code >> kFirstBits; at < size_t{1} << more_bits; at += size_t{1} << entry.bits) codes[first.value + at] = entry;
+  }
+}
+
+void Decoder::Fill() {
+  while (bit_count_ < 56 && !input_.empty()) {
+    bits_ |= uint64_t{uint8_t(input_.front())} << bit_count_;
+    bit_count_ += 8;
+    input_ = input_.subspan(1);
+  }
+}
+
+// Whole bytes that no code has used. What comes next begins at a byte.
+void Decoder::ReturnBytes() {
+  const auto count = bit_count_ / 8;
+  input_ = {input_.data() - count, input_.size() + count};
+  bits_ = bit_count_ = 0;
 }
 
 unsigned Decoder::Bits(unsigned count) {
-  while (bit_count_ < count) {
-    bits_ |= Little(input_, 1) << bit_count_;
-    bit_count_ += 8;
-  }
-  const unsigned value = bits_ & ((1u << count) - 1);
+  if (bit_count_ < count) Fill();
+  if (bit_count_ < count) Invalid("truncated Gzip page");
+  const auto value = static_cast<unsigned>(bits_ & ((uint64_t{1} << count) - 1));
   bits_ >>= count;
   bit_count_ -= count;
   return value;
 }
 
-unsigned Decoder::Symbol(const Tree& tree) {
-  // Huffman codes arrive MSB first within the LSB-packed bit stream.
-  unsigned code = 0, first = 0, offset = 0;
-  for (unsigned width = 1; width <= tree.max_bits; ++width) {
-    code = 2 * code + Bits(1);
-    unsigned count = tree.counts[width];
-    if (code < first + count) return tree.symbols[offset + code - first];
-    first = 2 * (first + count);
-    offset += count;
+template <class T>
+Decoder::Code Decoder::Next(const T& table) {
+  if (bit_count_ < 15) Fill();
+  auto code = table.codes[bits_ & (T::kFirst - 1)];
+  if (code.kind & Code::kMore) {
+    Bits(code.bits);
+    code = table.codes[code.value + (bits_ & ((1u << (code.kind & Code::kCount)) - 1))];
   }
-  Invalid("invalid DEFLATE Huffman code");
+  if (!code.kind) Invalid("invalid DEFLATE Huffman code");
+  Bits(code.bits);
+  return code;
 }
 
-void Decoder::DynamicTrees() {
+void Decoder::BuildTables(std::span<const uint8_t> literals, std::span<const uint8_t> distances) {
+  literals_.Build(literals, true, [](unsigned i) -> Code {
+    if (i < 256) return {static_cast<uint16_t>(i), 0, Code::kLiteral};
+    if (i == 256) return {0, 0, Code::kEnd};
+    if (i - 257 >= length_base.size()) return {};
+    return {static_cast<uint16_t>(length_base[i - 257]), 0, static_cast<uint8_t>(Code::kBase | length_bits[i - 257])};
+  });
+  distances_.Build(distances, true, [](unsigned i) -> Code {
+    if (i >= distance_base.size()) return {};
+    return {static_cast<uint16_t>(distance_base[i]), 0, static_cast<uint8_t>(Code::kBase | distance_bits[i])};
+  });
+}
+
+void Decoder::DynamicTables() {
   const unsigned literals = 257 + Bits(5);
   const unsigned distances = 1 + Bits(5);
   const unsigned widths = 4 + Bits(4);
-  if (literals > 286) Invalid("invalid DEFLATE literal count");
+  if (literals > 286 || distances > distance_base.size()) Invalid("invalid DEFLATE code count");
   constexpr unsigned order[]{16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
   std::array<uint8_t, 19> alphabet{};
   for (unsigned i = 0; i < widths; ++i) alphabet[order[i]] = Bits(3);
-  literals_.Build(alphabet, true);
-  std::array<uint8_t, 286 + 32> lengths;
+  Table<7, 19, 7> table;
+  table.Build(alphabet, false, [](unsigned i) { return Code{static_cast<uint16_t>(i), 0, Code::kLiteral}; });
+  std::array<uint8_t, 286 + 30> lengths;
   for (unsigned i = 0; i < literals + distances;) {
-    unsigned value = Symbol(literals_), repeat = 1;
+    unsigned value = Next(table).value, repeat = 1;
     if (value == 16) {
       if (!i) Invalid("missing previous DEFLATE code length");
       value = lengths[i - 1];
@@ -130,14 +221,13 @@ void Decoder::DynamicTrees() {
     i += repeat;
   }
   if (!lengths[256]) Invalid("missing DEFLATE end-of-block code");
-  literals_.Build(std::span(lengths).first(literals));
-  distances_.Build(std::span(lengths).subspan(literals, distances));
+  BuildTables(std::span(lengths).first(literals), std::span(lengths).subspan(literals, distances));
 }
 
 void Decoder::Begin(std::span<const std::byte> input, std::span<std::byte> output) {
   input_ = input;
   output_ = output;
-  produced_ = remaining_ = 0;
+  produced_ = stored_ = 0;
   phase_ = Phase::Member;
 }
 
@@ -163,22 +253,20 @@ void Decoder::BlockHeader() {
   final_ = Bits(1);
   switch (Bits(2)) {
     case 0: {
-      bits_ = bit_count_ = 0;
-      remaining_ = Little(input_, 2);
-      if (Little(input_, 2) != (remaining_ ^ 65535)) Invalid("invalid DEFLATE stored length");
-      if (remaining_ > output_.size() - produced_) Invalid("DEFLATE stored block exceeds page");
-      distance_ = 0;
+      ReturnBytes();
+      stored_ = Little(input_, 2);
+      if (Little(input_, 2) != (stored_ ^ 65535)) Invalid("invalid DEFLATE stored length");
+      if (stored_ > output_.size() - produced_) Invalid("DEFLATE stored block exceeds page");
       phase_ = Phase::Stored;
       return;
     }
     case 1: {
-      literals_.Build(fixed_lengths);
       std::array<uint8_t, 32> distances;
       distances.fill(5);
-      distances_.Build(distances);
+      BuildTables(fixed_lengths, distances);
       break;
     }
-    case 2: DynamicTrees(); break;
+    case 2: DynamicTables(); break;
     default: Invalid("reserved DEFLATE block type");
   }
   phase_ = Phase::Codes;
@@ -188,47 +276,128 @@ void Decoder::EndBlock() {
   phase_ = final_ ? Phase::Trailer : Phase::Block;
 }
 
+// One literal or copy, or the end of the block, with a look at every byte that it needs.
 void Decoder::Token() {
-  const unsigned symbol = Symbol(literals_);
-  if (symbol < 256) {
+  const auto code = Next(literals_);
+  if (code.kind & Code::kLiteral) {
     if (produced_ == output_.size()) Invalid("DEFLATE literal exceeds page");
-    output_[produced_++] = std::byte(symbol);
-    crc_ = UpdateCrc(crc_, output_.subspan(produced_ - 1, 1));
-  } else if (symbol == 256) {
+    output_[produced_++] = std::byte(code.value);
+  } else if (code.kind & Code::kEnd) {
     EndBlock();
   } else {
-    if (symbol > 285) Invalid("reserved DEFLATE length code");
-    remaining_ = length_base[symbol - 257] + Bits(length_bits[symbol - 257]);
-    const auto dist = Symbol(distances_);
-    if (dist >= distance_base.size()) Invalid("reserved DEFLATE distance code");
-    distance_ = distance_base[dist] + Bits(distance_bits[dist]);
-    if (distance_ > produced_ - member_start_ || remaining_ > output_.size() - produced_)
-      Invalid("invalid DEFLATE back-reference");
+    const size_t length = code.value + Bits(code.kind & Code::kCount);
+    const auto far = Next(distances_);
+    const size_t distance = far.value + Bits(far.kind & Code::kCount);
+    if (distance > produced_ - member_start_ || length > output_.size() - produced_) Invalid("invalid DEFLATE back-reference");
+    for (size_t i = 0; i < length; ++i, ++produced_) output_[produced_] = output_[produced_ - distance];
   }
 }
 
-void Decoder::Copy(size_t count) {
-  auto dest = output_.subspan(produced_, count);
-  if (distance_) {
-    for (size_t i = 0; i < count; ++i) dest[i] = output_[produced_ - distance_ + i];
-  } else {
-    const auto bytes = Take(input_, count);
-    std::memcpy(dest.data(), bytes.data(), count);
-  }
-  crc_ = UpdateCrc(crc_, dest);
-  produced_ += count;
-  remaining_ -= count;
+// Writes the next `count` bytes, and the rest of the last copy, or fewer if the block ends.
+void Decoder::Tokens(size_t count) {
+  // One turn of the loop loads 8 bytes twice, the second time from up to 7 bytes further on. It writes at most three
+  // literals and a copy, which goes up to 15 bytes too far.
+  constexpr size_t kInput = 7 + 8, kRoom = 3 + 258 + 15;
+  const auto stop = produced_ + std::min(count, output_.size() - produced_);
+  do {
+    if (input_.size() < kInput || output_.size() - produced_ < kRoom) {
+      Token();  // Also with a full output, since the end of the block has to come.
+      continue;
+    }
+    const auto* in = input_.data();
+    const auto* const last_in = in + input_.size() - kInput;
+    auto* out = output_.data() + produced_;
+    auto* const last_out = output_.data() + std::min(stop - 1, output_.size() - kRoom);
+    const auto* const member = output_.data() + member_start_;
+    auto bits = bits_;
+    auto bit_count = bit_count_;
+    // At least 56 bits are there afterwards. A length and a distance with all that belongs to them take 48.
+    const auto fill = [&] {
+      bits |= Load8(in) << bit_count;
+      in += (63 - bit_count) / 8;
+      bit_count |= 56;
+    };
+    const auto take = [&](unsigned width) {
+      const auto value = static_cast<unsigned>(bits & ((uint64_t{1} << width) - 1));
+      bits >>= width;
+      bit_count -= width;
+      return value;
+    };
+    const auto first = [&](const auto& table) { return table.codes[bits & (std::remove_cvref_t<decltype(table)>::kFirst - 1)]; };
+    const auto rest = [&](const auto& table, Code code) {
+      take(code.bits);
+      return table.codes[code.value + (bits & ((1u << (code.kind & Code::kCount)) - 1))];
+    };
+    bool ended = false;
+    while (in <= last_in && out <= last_out) {
+      fill();
+      auto code = first(literals_);
+      if (code.kind & Code::kLiteral) {
+        take(code.bits);
+        *out++ = std::byte(code.value);
+        code = first(literals_);
+        if (code.kind & Code::kLiteral) {
+          take(code.bits);
+          *out++ = std::byte(code.value);
+          code = first(literals_);
+          if (code.kind & Code::kLiteral) {
+            take(code.bits);
+            *out++ = std::byte(code.value);
+            continue;
+          }
+        }
+        fill();
+      }
+      if (code.kind & Code::kMore) {
+        code = rest(literals_, code);
+        if (code.kind & Code::kLiteral) {
+          take(code.bits);
+          *out++ = std::byte(code.value);
+          continue;
+        }
+      }
+      if (!(code.kind & Code::kBase)) {
+        if (!code.kind) Invalid("invalid DEFLATE Huffman code");
+        take(code.bits);
+        ended = true;
+        break;
+      }
+      take(code.bits);
+      const size_t length = code.value + take(code.kind & Code::kCount);
+      auto far = first(distances_);
+      if (far.kind & Code::kMore) far = rest(distances_, far);
+      if (!far.kind) Invalid("invalid DEFLATE Huffman code");
+      take(far.bits);
+      const size_t distance = far.value + take(far.kind & Code::kCount);
+      if (distance > static_cast<size_t>(out - member)) Invalid("invalid DEFLATE back-reference");
+      auto* const end = out + length;
+      if (distance >= 16) {
+        for (; out < end; out += 16) std::memcpy(out, out - distance, 16);
+      } else if (distance >= 8) {
+        for (; out < end; out += 8) std::memcpy(out, out - distance, 8);
+      } else {
+        // The bytes repeat after the distance, and so after a multiple of it that has room for 8.
+        const size_t step = (7 + distance) / distance * distance;
+        for (size_t i = 0; i < step; ++i) out[i] = (out - distance)[i];
+        for (out += step; out < end; out += 8) std::memcpy(out, out - step, 8);
+      }
+      out = end;
+    }
+    input_ = {in, input_.data() + input_.size()};
+    produced_ = out - output_.data();
+    bits_ = bits & ((uint64_t{1} << bit_count) - 1);
+    bit_count_ = bit_count;
+    if (ended) EndBlock();
+  } while (produced_ < stop && phase_ == Phase::Codes);
 }
 
 bool Decoder::Advance(size_t& quantum) {
+  // The checksum reads the bytes while they are near.
+  constexpr size_t kNear = 32768;
   while (quantum && phase_ != Phase::Done) {
-    if (remaining_) {
-      const auto count = std::min(remaining_, quantum);
-      Copy(count);
-      quantum -= count;
-      continue;
-    }
     --quantum;  // Charge empty blocks and members as well as emitted bytes.
+    const auto charge = [&](size_t cost) { quantum -= std::min(quantum, cost); };
+    const auto before = produced_;
     switch (phase_) {
       case Phase::Member: MemberHeader(); break;
       case Phase::NameComment:
@@ -243,23 +412,40 @@ bool Decoder::Advance(size_t& quantum) {
           }
           const auto field = Take(input_, size);
           if (flags_ & 2) header_crc_ = UpdateCrc(header_crc_, field);
-          quantum -= size - 1;
+          charge(size - 1);
         } else {
           if ((flags_ & 2) && Little(input_, 2) != (~header_crc_ & 65535))
             Invalid("Gzip header CRC mismatch");
           phase_ = Phase::Block;
         }
         break;
-      case Phase::Block: BlockHeader(); break;
-      case Phase::Stored: EndBlock(); break;
-      case Phase::Codes: Token(); break;
+      case Phase::Block:
+        BlockHeader();
+        if (phase_ == Phase::Codes) charge(1024);  // It takes about as long to build the tables.
+        break;
+      case Phase::Stored: {
+        const auto bytes = Take(input_, std::min({stored_, quantum + 1, kNear}));
+        std::ranges::copy(bytes, output_.begin() + produced_);
+        produced_ += bytes.size();
+        stored_ -= bytes.size();
+        if (!stored_) EndBlock();
+        break;
+      }
+      case Phase::Codes:
+        Tokens(std::min(quantum + 1, kNear));
+        break;
       case Phase::Trailer:
+        ReturnBytes();
         if (Little(input_, 4) != ~crc_) Invalid("Gzip CRC32 mismatch");
         if (Little(input_, 4) != uint32_t(produced_ - member_start_)) Invalid("Gzip ISIZE mismatch");
         if (input_.empty() && produced_ != output_.size()) Invalid("Gzip size disagrees with Parquet page");
         phase_ = input_.empty() ? Phase::Done : Phase::Member;
         break;
       case Phase::Done: break;
+    }
+    if (const auto written = produced_ - before) {
+      crc_ = UpdateCrc(crc_, output_.subspan(before, written));
+      charge(written - 1);
     }
   }
   return phase_ == Phase::Done;
@@ -270,15 +456,6 @@ using Bytes = std::pmr::vector<std::byte>;
 
 void AppendLittle(Bytes& out, uint32_t value, unsigned bytes) {
   for (unsigned i = 0; i < bytes; ++i) out.push_back(std::byte(value >> (8 * i)));
-}
-
-constexpr unsigned Reverse(unsigned code, unsigned width) {
-  unsigned reversed = 0;
-  for (unsigned i = 0; i < width; ++i) {
-    reversed = (reversed << 1) | (code & 1);
-    code >>= 1;
-  }
-  return reversed;
 }
 
 constexpr auto fixed_codes = [] {

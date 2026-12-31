@@ -3457,10 +3457,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           : static_cast<std::pmr::memory_resource*>(resource_.get());
       const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
       const size_t test_q = PartitionHooks().queue_bytes, test_rows = PartitionHooks().chunk_rows;
+      const size_t q_bytes = test_q ? test_q : max_q;
+      const uint64_t direct_bytes = RadixGroupState::DirectDictBytes(*plan_, dicts, groups_.size(), cfg->first, q_bytes);
+      const bool allow_direct = direct_bytes > 0 && direct_bytes * 2 <= headroom;
       radix_ = std::allocate_shared<RadixGroupState>(
           ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
-          groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q,
-          2 * GroupRowBytes(), std::move(dicts));
+          groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, q_bytes,
+          2 * GroupRowBytes(), std::move(dicts), allow_direct);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       return;
@@ -3915,7 +3918,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed))
         free = std::min(free, cap);
       // Rows that waited have no text, and the groups that a partition drops make room for the next one.
-      const auto needed = radix->Deferring() ? OnePartitionEach(radix->LongestQueue())
+      const auto needed = radix->DirectDictMode() ? radix->DirectFinalizeBytes(GroupLimit())
+                          : radix->Deferring() ? OnePartitionEach(radix->LongestQueue())
                           : radix->Asks() && BeyondShare() ? radix->BytesToFinish() + radix->KeptFree() / 2
                                                            : 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes();
       radix->StopAsking();

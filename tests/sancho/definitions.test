@@ -658,7 +658,7 @@ table r: each row of trades
   a = 1
 ----
 line 6, column 15: 'price' has many values here
-    a measure is one value of many rows, such as `max(price)`
+    one value of many rows is for example `max(price)`
 
 program error Invalid
 input trades

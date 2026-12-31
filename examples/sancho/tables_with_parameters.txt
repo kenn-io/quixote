@@ -1,0 +1,4 @@
+sym   start                open    close   change  widest_spread
+text  instant              float   float   float   float?
+AAPL  2026-03-02 14:00:00  180.25  180.75  0.5     0.25
+MSFT  2026-03-02 14:00:00  420.25  420.75  0.5     0.5

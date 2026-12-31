@@ -18,6 +18,7 @@
 #include "quixote/adbc.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "sancho/syntax.h"
 #include "scan.h"
 #include "small_stack.h"
 #include "sql/ast.h"
@@ -509,6 +510,9 @@ void SanchoTest(std::span<const size_t> sizes = kSizes) {
       {"definitions that pass on a value", [&](size_t n) { return defined(n, "define", "x + 1", "", "table r: each row of t\n  y = d"); }, 5000},
       {"measures that build on one another", [&](size_t n) { return defined(n, "measure", "sum(x)", " + 1", "table r: each group of t by s\n  y = d"); }, 60},
       {"measures with more and more conditions", [&](size_t n) { return defined(n, "measure", "sum(x)", "(where x > 0)", "table r: each row of t\n  let near = t of s through ts\n  y = near.d"); }, 60, 200},
+      {"tables that are made from one another", [&](size_t n) { return input + "table f(T): each row of T\n  keep all\n\n" + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + " = f(t" + (i ? std::to_string(i - 1) : "") + ")\n"; }); }, 700},
+      {"a deep value for a parameter", [&](size_t n) { return input + "table f(T, v): each row of T\n  y = v\n\ntable r = f(t, " + Repeat("- ", n) + "x)\n"; }, 60},
+      {"a deep value in a table with parameters", [&](size_t n) { return input + "table f(T, v): each row of T\n  y = " + Repeat("(", n) + "v" + Repeat(" ^ 2)", n) + "\n\ntable r = f(t, x)\n"; }, 60},
       {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
@@ -678,6 +682,18 @@ void DestroyStatementTest() {
   }
 }
 
+// The same for a program in Sancho, whose tree the parser and the checker hand on by moving it.
+void DestroyProgramTest() {
+  const auto plus = Repeat(" + 1", 900);
+  sancho::Uses uses;
+  auto parsed = std::make_unique<sancho::Program>(sancho::Parse(
+      "let many = 1" + plus + "\n\ninput t\n  ts : instant\n  x : float\n  define a = x" + plus + "\n\n" +
+      "table f(T, v = x" + plus + "): each row of T where x > 1" + Repeat(" and x > 1", 900) + "\n  y = " + Repeat("not ", 450) + "v > 1\n\n" +
+      "table r = f(t, " + Repeat("(", 400) + "x" + Repeat(" ^ 2)", 400) + ")\n\n" +
+      "table s: each row of t\n  y = max(history of x where x > 1" + Repeat(" or x > 2", 900) + ")\n  z = " + Repeat("1 if x > 2 else ", 450) + "2\n", uses));
+  OnSmallStack([&] { parsed.reset(); }, detail::kFrameScale * 32 * 1024);
+}
+
 void StackLeftTest() {
   // A system may round the size up or put its own data on the stack.
   const size_t left = detail::StackLeft();
@@ -727,6 +743,7 @@ int main() {
   OnSmallStack(StackLeftTest);
   OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
   OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
+  OnSmallStack(DestroyProgramTest, 16 * kSmallStack);
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
 #ifdef __OPTIMIZE__

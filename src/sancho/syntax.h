@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // The text of a Sancho program as a tree.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -14,6 +16,7 @@
 
 #include "quixote/error.h"
 #include "quixote/runtime.h"
+#include "stack_guard.h"
 
 namespace quixote::sancho {
 // Counted from 1, the column in characters. `length` of them, on one line, are what a message is about.
@@ -69,7 +72,9 @@ std::string Message(Place place, const std::string& message, const std::string& 
 using Places = std::map<std::string, std::size_t, std::less<>>;
 
 struct Node;
-using NodePtr = std::unique_ptr<Node>;
+// Each node has one owner. It is no unique_ptr, because that would free a deep tree by one call for each level. An error at the end of the stack
+// frees the program there on Windows.
+using NodePtr = detail::TreePtr<Node>;
 
 // One way to read an `otherwise` that lacks brackets. It makes sense if one of `parts` can be missing.
 struct Reading {
@@ -96,7 +101,9 @@ struct Node {
     Date,        // `text` is the number of days since 1970.
     Instant,     // `text` is the number of nanoseconds since 1970.
     TimeOfDay,   // `text` is the number of nanoseconds since midnight.
-    Name,        // `text`
+    Name,        // `text`. What it means depends on where it stands, and only Sight::Of() and what comes before it there decide that.
+    Table,       // `text` is a table, in front of a dot, and nothing else that has this name. A parameter stands for it.
+    Source,      // The same for the table that the text is about, so this is its current row: `T` in `each row of T`, or in a definition the table that has it.
     Constant,    // `text` is a value for the whole program, also where a column has the same name.
     Parameter,   // `text`, only in the body of a function
     Field,       // `text` is a column of the rows that a definition is about: those of the table that has it, or that the table here goes along.
@@ -203,6 +210,7 @@ struct GroupKey {
   NodePtr value = {};  // Null for a column of the source.
 };
 
+struct Pattern;
 struct Table {
   enum class Kind : uint8_t { Rows, Groups, OneGroup };
   std::string name;
@@ -215,6 +223,33 @@ struct Table {
   bool hindsight = false;
   std::vector<Line> lines = {};
   std::vector<Definition> definitions = {};
+  // Of `table minutes = bars(trades, 1 min)`: what is made, and what each of its parameters gets, or null for a default. Such a table has
+  // nothing else until it is written out. Then `use` is the number of this use among the Uses, which all places in its text have.
+  std::shared_ptr<const Pattern> pattern = {};
+  Place pattern_place = {};
+  std::vector<NodePtr> given = {};
+  std::uint32_t use = 0;
+};
+
+// A table with parameters, such as `table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)`.
+struct Pattern {
+  struct Parameter {
+    std::string name;
+    Place place;
+    NodePtr value = {};  // Its default, or null.
+    bool table = false;  // Whether it stands for a table, and else for a value.
+  };
+  std::string name;
+  Place place;
+  std::vector<Parameter> parameters;
+  Table body;
+  // What stood above it. The body knows no other tables and values of the program.
+  std::set<std::string, std::less<>> tables, constants;
+  std::set<std::string, std::less<>> columns = {};  // Its columns and definitions that whoever reads the body sees in it.
+  const Parameter* Find(std::string_view parameter) const {
+    const auto at = std::ranges::find(parameters, parameter, &Parameter::name);
+    return at == parameters.end() ? nullptr : &*at;
+  }
 };
 
 // A name for a value in the whole program below it: a `let` in the first column, or a parameter, which has a type.
@@ -238,14 +273,18 @@ Program Parse(std::string_view text, Uses& uses);
 class WrittenOut {
  public:
   using At = std::function<NodePtr(const Node&, WrittenOut&)>;
-  // `accepted` says that the body has been checked where it stands.
-  WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at);
+  // `accepted` says that the body has been checked where it stands. `tables` has the names of tables that stand for others in it, or is null. Only what is
+  // a table for sure gets another name: a Table, a Source, Rows or a ByKey.
+  using Names = std::map<std::string, std::string, std::less<>>;
+  WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at, const Names* tables = nullptr);
   // For the aggregates over the rows that the body is about: one more condition, and the name of these rows. Both can be null.
   NodePtr Body(const Node& body, const Node* also = nullptr, const Node* over = nullptr);
   // A copy of what the caller has written. That keeps its place.
   NodePtr Given(const Node& node);
   // A place in the body, as one of this use.
   Place Moved(Place place);
+  // The number of this use.
+  std::uint32_t use() const { return use_; }
 
  private:
   NodePtr Copy(const Node& node, bool given);
@@ -255,11 +294,16 @@ class WrittenOut {
   const std::size_t most_levels_;
   const bool accepted_;
   const At at_;
+  const Names* const tables_;
   const Node *also_ = nullptr, *over_ = nullptr;
   std::size_t written_ = 0;
   std::unordered_map<std::uint32_t, std::uint32_t> moved_;
   std::unordered_map<const Node*, const Node*> copies_;
 };
+// The names of the tables that its parameters stand for. An argument that is null has its default.
+WrittenOut::Names TablesOf(const Pattern& pattern, const std::vector<NodePtr>& arguments);
+// The table that a use of a Pattern makes. `arguments` has one for each parameter. For a value its names have been settled.
+Table WriteTable(const Table& use, const std::vector<NodePtr>& arguments, Uses& uses);
 // How deep a tree can be on this thread.
 std::size_t MostLevels();
 // Sets the levels below a node whose parts are in place. Refuses it if there are more than so many.
