@@ -488,11 +488,15 @@ void FloatsThatOurWriterWrites() {
       const auto rows = session.Sql("SELECT i, (" + value + ")::" + type + " AS x FROM range(3000) r(i)").Collect();
       const std::string sql = "SELECT min(x)::DOUBLE AS a, max(x)::DOUBLE AS b, count(x) AS c, count(*) AS d FROM t";
       session.RegisterQuery("t", session.FromTable(rows));
-      const auto want = Rows(session.Sql(sql).Collect());
+      auto want = Rows(session.Sql(sql).Collect());
       SetFiles(session, "t", {Own(session, "SELECT x FROM t ORDER BY i", {.row_group_rows = 1000, .page_rows = 100})});
       const auto asked = Ask(session, sql);
-      if (Rows(asked.table) != want || (asked.groups_skipped == 3) != answered || (asked.groups_skipped == 0) == answered)
-        throw std::runtime_error(std::string(type) + ", " + name + ": " + Rows(asked.table)[0] + ", not " + want[0] + ", and " + std::to_string(asked.groups_skipped) + " row groups are not read");
+      auto got = Rows(asked.table);
+      // Two zeros are equal, and which of them comes out depends on the threads. With one kind in the column it has to be that one.
+      if (name == "both zeros")
+        for (auto* rows : {&want, &got}) if (rows->front().starts_with('-')) rows->front().erase(0, 1);
+      if (got != want || (asked.groups_skipped == 3) != answered || (asked.groups_skipped == 0) == answered)
+        throw std::runtime_error(std::string(type) + ", " + name + ": " + got[0] + ", not " + want[0] + ", and " + std::to_string(asked.groups_skipped) + " row groups are not read");
     }
 }
 
