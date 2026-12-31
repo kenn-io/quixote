@@ -125,7 +125,13 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
       entries = dict.entries->length;
       const size_t word_count = static_cast<size_t>((entries + 63) / 64);
       const uint64_t bytes = static_cast<uint64_t>(word_count) * sizeof(uint64_t);
-      if (budget->state()->Available() < bytes * 4) {
+      auto& hooks = DictFilterHooks();
+      uint64_t available = budget->state()->Available();
+      if (const uint64_t cap = hooks.cache_budget_cap.load(std::memory_order_relaxed)) {
+        available = std::min<uint64_t>(available, cap);
+      }
+      if (available < bytes * 4) {
+        hooks.cache_refusals.fetch_add(1, std::memory_order_relaxed);
         state.store(2, std::memory_order_release);
         init_state.store(3, std::memory_order_release);
         return false;
@@ -143,6 +149,8 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
           std::lock_guard lock(error_mu);
           error = std::current_exception();
           has_error.store(true, std::memory_order_release);
+        } else {
+          hooks.cache_refusals.fetch_add(1, std::memory_order_relaxed);
         }
         state.store(2, std::memory_order_release);
         init_state.store(3, std::memory_order_release);
@@ -191,6 +199,8 @@ bool DictFilterCache::EnsureReady(const QueryState& query, const Dictionary& dic
         std::lock_guard lock(error_mu);
         if (!error) error = std::current_exception();
         has_error.store(true, std::memory_order_release);
+      } else {
+        DictFilterHooks().cache_refusals.fetch_add(1, std::memory_order_relaxed);
       }
       state.store(2, std::memory_order_release);
       if (e.code() != ErrorCode::ResourceLimit) throw;
@@ -834,8 +844,11 @@ class State final : public ScanState {
     // Otherwise materialize only the active rows in bounded blocks (never touches unused entries).
     const StringColumnView view(col);
     const uint8_t width = dict_col->offset_width;
-    constexpr size_t kLazyBlock = 4096;
-    constexpr uint64_t kLazyBytes = 256 * 1024;
+    auto& hooks = DictFilterHooks();
+    const size_t hook_rows = hooks.lazy_block_rows.load(std::memory_order_relaxed);
+    const uint64_t hook_bytes = hooks.lazy_block_bytes.load(std::memory_order_relaxed);
+    const size_t kLazyBlock = hook_rows ? hook_rows : 4096;
+    const uint64_t kLazyBytes = hook_bytes ? hook_bytes : 256 * 1024;
     const size_t total = all ? static_cast<size_t>(count) : active;
     uint32_t* out = selection.data();
     std::pmr::monotonic_buffer_resource local_mem;
@@ -852,6 +865,7 @@ class State final : public ScanState {
         bytes += sz;
         ++n;
       }
+      hooks.lazy_blocks.fetch_add(1, std::memory_order_relaxed);
       const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) {
         return view.Get(all ? (off + i) : out[off + i]);
       });
@@ -912,8 +926,11 @@ class State final : public ScanState {
     if (std::ranges::none_of(flatten, std::identity{})) {
       return SelectRows(scratch, filter_plan, slice, 0, count, selection, filter_profile);
     }
-    constexpr size_t kRecoverBlock = 4096;
-    constexpr uint64_t kRecoverBytes = 256 * 1024;
+    auto& hooks = DictFilterHooks();
+    const size_t hook_rows = hooks.lazy_block_rows.load(std::memory_order_relaxed);
+    const uint64_t hook_bytes = hooks.lazy_block_bytes.load(std::memory_order_relaxed);
+    const size_t kRecoverBlock = hook_rows ? hook_rows : 4096;
+    const uint64_t kRecoverBytes = hook_bytes ? hook_bytes : 256 * 1024;
     std::pmr::monotonic_buffer_resource local_mem;
     std::pmr::vector<uint32_t> sub(&local_mem);
     std::vector<Column> block(slice.size());
@@ -945,6 +962,7 @@ class State final : public ScanState {
           block[slot].offset += off;
         }
       }
+      hooks.error_recovery_blocks.fetch_add(1, std::memory_order_relaxed);
       const auto matched = SelectRows(scratch, filter_plan, block, 0, n, sub, filter_profile);
       for (const uint32_t r : matched) out[kept++] = static_cast<uint32_t>(off + r);
       off += n;
@@ -1213,6 +1231,11 @@ class Plan final : public ScanPlan {
   const std::shared_ptr<const TableInMemory> table_;
 };
 }  // namespace
+
+DictFilterTestHooks& DictFilterHooks() {
+  static DictFilterTestHooks hooks;
+  return hooks;
+}
 
 Query ScanTable(const Session& session, std::shared_ptr<const TableInMemory> table) {
   return QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<Plan>(std::move(table))));
