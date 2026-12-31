@@ -981,7 +981,7 @@ class SortState {
       if (sorted_) ranks_.reset();
     } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
       if (!keys_) keys_.emplace(resource_.get(), order_keys_, RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
-      const bool parallel = contexts_ > 1 && input_finished_ && (!external_ || !external_->flush);
+      const bool parallel = contexts_ > 1 && (input_finished_ || (external_ && external_->flush));
       const auto status = keys_->Step(order_.rows, parallel);
       if (keys_->has_index()) claims_.Needs(0);
       if (status == KeyOrder::Status::Parallel) {
@@ -4004,7 +4004,7 @@ void KeyOrder::AllocateIndex() {
   position_bits_ = row_bits_ + std::bit_width(batches_.size() - 1);
   const auto key_bits = first.bits + first.has_nulls + first.shift;
   // No later pass may need another word or a depth-first traversal.
-  const bool compact = split_ && first.packed == keys_.size() && position_bits_ < 64 && position_bits_ + key_bits <= 64;
+  const bool compact = split_ && !reserved_ && first.packed == keys_.size() && position_bits_ < 64 && position_bits_ + key_bits <= 64;
   std::pmr::polymorphic_allocator<Entry> wide(resource_);
   std::pmr::polymorphic_allocator<uint64_t> narrow(resource_);
   if (!split_) {
@@ -4015,7 +4015,7 @@ void KeyOrder::AllocateIndex() {
     if (compact) {
       compact_ = narrow.allocate(count_);
       compact_scratch_ = narrow.allocate(count_);
-    } else {
+    } else if (!reserved_) {
       entries_ = wide.allocate(count_);
       scratch_ = wide.allocate(count_);
     }
