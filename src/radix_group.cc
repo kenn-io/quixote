@@ -2183,7 +2183,60 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   if (targets_[p].state) targets_[p].state->DropLookup();
 }
 
-bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
+void RadixGroupState::CountStagedRows(Partition& part, const StagedChunk& chunk) {
+  constexpr size_t kAhead = 16;
+  const size_t stride = layout_.row_stride, offset = layout_.keys.front().offset;
+  const std::byte* rows = chunk.rows.data();
+  auto& counts = *part.numbers;
+  counts.Expect(chunk.count);
+  WithSlotType(layout_.keys.front().bytes, [&](auto lane) {
+    for (size_t r = 0; r < chunk.count; ++r) {
+      const auto* row = rows + r * stride;
+      if (r + kAhead < chunk.count) counts.Prefetch(LoadSlot<uint32_t>(row + kAhead * stride));
+      const uint64_t count = uint64_t{static_cast<uint8_t>(row[kRepeatOffset])} + 1;
+      if (GetValidBit(row, 0)) counts.Add(LoadSlot<uint32_t>(row), LoadSlot<decltype(lane)>(row + offset), count);
+      else part.null_rows += count;
+    }
+  });
+}
+
+// Makes groups of the numbers. If the query keeps only those with the most rows, the others need not become groups.
+void RadixGroupState::FinishCounts(size_t p, const GroupTopK* limit) {
+  auto& part = partitions_[p];
+  auto& counts = *part.numbers;
+  // What the contexts had grouped before there were partitions.
+  const auto& before = *targets_[p].state;
+  counts.Expect(before.size());
+  for (size_t id = 0; id < before.size(); ++id) {
+    const uint64_t count = layout_.aggs.empty() ? 1 : before.accumulators()[id * layout_.aggs.size()].count;
+    if (before.Valid(id)[0]) counts.Add(NumberCounts::Hash(before.Key(id)[0]), before.Key(id)[0], count);
+    else part.null_rows += count;
+  }
+  // The least count that a kept group can have, and how many with that count are enough.
+  size_t least = 1, enough = SIZE_MAX, kept = counts.size();
+  if (limit && limit->column && limit->descending && !limit->having) {
+    const auto numbers = counts.NumbersByCount();
+    least = numbers.size() - 1;
+    for (kept = numbers[least]; least > 1 && kept < limit->rows; kept += numbers[least]) --least;
+    if (!limit->keep_ties && kept > limit->rows) {
+      enough = numbers[least] - (kept - limit->rows);
+      kept = limit->rows;
+    }
+  }
+  targets_[p].state.reset();
+  targets_[p].Init(table_resource_, plan_);
+  auto& state = *targets_[p].state;
+  state.Reserve(kept + 1);
+  if (part.null_rows) state.AppendCountedGroup(0, false, part.null_rows);
+  counts.Each(least, [&](int64_t number, uint64_t count) {
+    if (count == least && !enough) return;
+    enough -= count == least;
+    state.AppendCountedGroup(number, true, count);
+  });
+  part.numbers.reset();
+}
+
+bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const GroupTopK* limit) {
   auto& part = partitions_[p];
   if (direct_dict_mode_) {
     if (!direct_distinct_mode_) {
@@ -2256,8 +2309,11 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
     // All rows of the partition are here, so the arrays and the lookup need not grow step by step.
     if (deferring_.load(std::memory_order_relaxed)) {
-      if (!std::exchange(part.sized, true)) {
-        const size_t groups = targets_[p].state->size() + NewGroups(queued);
+      const size_t here = targets_[p].state->size(), groups = here + NewGroups(queued);
+      // The groups that contexts handed over come first.
+      if (layout_.counts_of_number && here <= queued) {
+        if (chunk && !part.numbers) part.numbers.emplace(table_resource_, groups);
+      } else if (!part.numbers && !std::exchange(part.sized, true)) {
         targets_[p].state->Reserve(groups);
         if (part.swiss) {
           part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
@@ -2275,7 +2331,8 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
       rows += partial->num_rows();
     } else {
       queued_bytes_.fetch_sub(chunk->queued_bytes, std::memory_order_relaxed);
-      IngestStagedChunk(p, *chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
+      if (part.numbers) CountStagedRows(part, *chunk);
+      else IngestStagedChunk(p, *chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
       rows += chunk->count;
     }
   }
@@ -2284,6 +2341,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     if (!part.partial_batches.empty() || !part.queue.empty()) return false;
     part.queued_rows.store(0, std::memory_order_relaxed);
   }
+  if (part.numbers) FinishCounts(p, limit);
   DropPartitionLookup(p);
   return true;
 }
@@ -2363,7 +2421,7 @@ bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
     size_t emitted = 0;
     auto emit_group = [&](uint32_t code, bool valid, uint64_t cnt) {
       if (!emitted) EnsurePartitionInitialized(p);
-      targets_[p].state->AppendDirectDictGroup(code, valid, cnt);
+      targets_[p].state->AppendCountedGroup(code, valid, cnt);
       ++emitted;
     };
     if (!part.direct_spill_null_done) {
@@ -2742,12 +2800,12 @@ void RadixGroupState::MaterializeDirectPartition(size_t p) {
     EnsurePartitionInitialized(p);
     auto& state = *targets_[p].state;
     state.Reserve(set_count);
-    if (null_cnt) state.AppendDirectDictGroup(0, false, 0);
+    if (null_cnt) state.AppendCountedGroup(0, false, 0);
     for (size_t wi = word_begin; wi < word_end; ++wi) {
       uint64_t w = direct_global_bits_[wi].load(std::memory_order_relaxed);
       while (w) {
         const unsigned bit = static_cast<unsigned>(std::countr_zero(w));
-        state.AppendDirectDictGroup(static_cast<uint32_t>(wi * 64 + bit), true, 0);
+        state.AppendCountedGroup(static_cast<uint32_t>(wi * 64 + bit), true, 0);
         w &= w - 1;
       }
     }
@@ -2777,11 +2835,11 @@ void RadixGroupState::MaterializeDirectPartition(size_t p) {
     EnsurePartitionInitialized(p);
     auto& state = *targets_[p].state;
     state.Reserve(nonzero);
-    if (null_cnt) state.AppendDirectDictGroup(0, false, null_cnt);
+    if (null_cnt) state.AppendCountedGroup(0, false, null_cnt);
     if (has_counts || has_low) {
       for (uint32_t i = 0; i < local_len; ++i) {
         const uint64_t c = count_at(i);
-        if (c) state.AppendDirectDictGroup(base + i, true, c);
+        if (c) state.AppendCountedGroup(base + i, true, c);
       }
     }
   }

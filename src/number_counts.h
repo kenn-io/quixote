@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <memory_resource>
+#include <vector>
+
+#include "grouping.h"
+
+namespace quixote::detail {
+
+// How often each number of a partition occurs, for a partition whose rows are all there. A number lies beside its count, so
+// a row reads one place of the memory. SwissTable reads three: its own block, and the number and the count of the group it
+// finds there. docs/design/group-index.md says when each of them is used.
+class NumberCounts {
+ public:
+  // The place of a number comes from the upper bits of its hash.
+  static uint32_t Hash(int64_t number) {
+    return static_cast<uint32_t>(MixRadixHash64(RadixStepHash(0, RadixNumericLaneHash(number, true))));
+  }
+
+  // Too small a guess of how many numbers come costs time only.
+  NumberCounts(std::pmr::memory_resource* resource, size_t numbers) : slots_(SlotsFor(numbers), resource) {}
+
+  // Makes room for so many more numbers. Call it before they come.
+  void Expect(size_t numbers) {
+    const size_t size = SlotsFor(numbers_ + numbers);
+    if (size <= slots_.size()) return;
+    std::pmr::vector<Slot> last(size, slots_.get_allocator());
+    last.swap(slots_);
+    numbers_ = 0;
+    for (const auto& slot : last) if (slot.count) Add(Hash(slot.number), slot.number, slot.count);
+  }
+
+  void Prefetch(uint32_t hash) const { __builtin_prefetch(slots_.data() + Place(hash), 1); }
+
+  // `count` is not zero.
+  void Add(uint32_t hash, int64_t number, uint64_t count) {
+    size_t at = Place(hash);
+    while (slots_[at].count && slots_[at].number != number) at = (at + 1) & (slots_.size() - 1);
+    numbers_ += !slots_[at].count;
+    slots_[at].number = number;
+    slots_[at].count += count;
+  }
+
+  size_t size() const { return numbers_; }
+
+  // Calls `take` with each number that occurs at least so many times, and with its count.
+  void Each(uint64_t least, auto take) const {
+    for (const auto& slot : slots_) if (slot.count >= least) take(slot.number, slot.count);
+  }
+
+  // How many numbers have each count. The last place is for all counts from there on.
+  static constexpr size_t kCounts = 256;
+  std::array<size_t, kCounts> NumbersByCount() const {
+    // Most counts are small, so neighbors add to different arrays: the next one need not wait for the last. A free slot
+    // counts too, because a test for it would often guess wrong.
+    std::array<std::array<size_t, kCounts>, 4> parts{};
+    for (size_t at = 0; at < slots_.size(); ++at) ++parts[at % 4][std::min<uint64_t>(slots_[at].count, kCounts - 1)];
+    for (size_t i = 0; i < kCounts; ++i) parts[0][i] += parts[1][i] + parts[2][i] + parts[3][i];
+    parts[0][0] = 0;
+    return parts[0];
+  }
+
+ private:
+  struct Slot { int64_t number = 0; uint64_t count = 0; };  // It is free if the count is zero.
+
+  // At most three quarters of the slots are taken.
+  static size_t SlotsFor(size_t numbers) { return std::bit_ceil(std::max<size_t>(1024, numbers + numbers / 3 + 1)); }
+  size_t Place(uint32_t hash) const { return hash >> (32 - std::countr_zero(slots_.size())); }
+
+  std::pmr::vector<Slot> slots_;
+  size_t numbers_ = 0;
+};
+
+}  // namespace quixote::detail
