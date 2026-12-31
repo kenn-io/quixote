@@ -539,9 +539,10 @@ def a_program(random):
     if not grouped and not any(marks) and chance() < 0.03 and (free := [line for line in lines if line.kind == "line"]):
         all_marks = {free[0]}
         wrong.append("no table that is made with `")
-    # At the end a table can choose from its rows, by what its lines say.
+    # At the end a table can choose from its rows, by what its lines say. It cannot do that by later data.
+    ahead = any(getattr(value, "ahead", False) for use in uses for value in use.arguments.values())
     said = [line for line in lines if line.kind in ("line", "let")]
-    having = make.condition([lambda: Own(pick(said)), *value_of(visible)]) if said and not any(marks) and not wrong and chance() < 0.2 else None
+    having = make.condition([lambda: Own(pick(said)), *value_of(visible)]) if said and not ahead and not wrong and chance() < 0.2 else None
     if all_marks and keeps_all:
         keeps_all = False
 
