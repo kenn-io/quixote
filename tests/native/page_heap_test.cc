@@ -349,7 +349,7 @@ struct Machine {
 
 // No more is kept than the system has free, whether it runs short between two ticks or while a query frees much.
 void KeptMemoryYieldsToTheSystem() {
-  constexpr std::size_t large = 32 * MiB;
+  constexpr std::size_t large = 32 * MiB, guards = 6 * kGuard;
   auto heap = PageHeap::Make(Manual(256 * MiB));
   Machine machine(*heap, 512 * MiB);
   std::vector<std::byte*> blocks;
@@ -357,13 +357,13 @@ void KeptMemoryYieldsToTheSystem() {
   for (int i = 0; i < 4; ++i) heap->Free(blocks[i], large);
   CHECK(heap->kept() >= 4 * large && !heap->Tick() && heap->kept() >= 4 * large);  // As much is free as is kept, and more.
   machine.memory = 100 * MiB;
-  CHECK(!heap->Tick() && heap->kept() <= 64 * MiB && heap->kept() >= 48 * MiB);
+  CHECK(!heap->Tick() && heap->kept() <= 2 * large + guards && heap->kept() >= 48 * MiB);
   for (int i = 0; i < 4 && heap->kept() > 50 * MiB + PageHeap::kPage; ++i) heap->Tick();
   CHECK(heap->kept() >= 50 * MiB && heap->kept() <= 50 * MiB + PageHeap::kPage);  // Half of what the two have together.
   // Without a tick: it asks after 64 MiB at the latest, and not for each block.
   machine.memory = 60 * MiB, machine.asked = 0;
   for (int i = 4; i < 6; ++i) heap->Free(blocks[i], large);
-  CHECK(machine.asked == 1 && heap->kept() <= 80 * MiB);
+  CHECK(machine.asked == 1 && heap->kept() <= 80 * MiB + guards);
   for (int i = 0; i < 30; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(kBlock).data), kBlock);
   CHECK(machine.asked == 1);
   // If the system does not say how much it has, nothing changes.
