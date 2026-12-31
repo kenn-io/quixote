@@ -3718,6 +3718,56 @@ void PartitionCountsItsTuplesInSteps() {
   }
 }
 
+// What it takes to finish the partitions is known before, also if a frequent key sends most tuples to further partitions. At the end some
+// rows still wait, for which the arrays and the lookups may have to grow. That depends on how many there are.
+void FurtherPartitionsCountUntilTheEnd() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  const auto tuples = BindGroupBy(BindInput(schema), {Col("k"), Col("x")}, {});
+  constexpr size_t kBatch = 1000, kPartitions = 16;
+  size_t seen_at_the_end = 0;
+  for (size_t batches = 20; batches < 120; batches += 4) {
+    const auto ledger = std::make_shared<MemoryLedger>();
+    const auto budget = std::make_shared<QueryBudget>(ledger, 256 << 20);
+    BudgetResource resource(budget);
+    RadixGroupState radix(&resource, &resource, budget, tuples, 1, kPartitions, 64, 64 << 10);
+    {
+      GroupState seen(&resource, tuples, &resource);
+      for (int64_t i = 0; i < 1000; ++i) {
+        const std::array<int64_t, 2> key{i % 2 ? 7 : i, i};
+        const std::array<uint8_t, 2> valid{1, 1};
+        seen.FindOrInsert(key, valid, HashGroupKey(HashGroupKey(0, key[0], 1), key[1], 1));
+      }
+      radix.DivideByPrefix(1, seen, 256 << 20);
+    }
+    CHECK(radix.targets().size() > kPartitions);
+    PartitionHooks().crowd_groups = 100;
+    KernelScratch scratch(&resource);
+    for (size_t batch = 0; batch < batches; ++batch) {
+      std::vector<Cell> k, x;
+      for (int64_t i = 0; i < int64_t{kBatch}; ++i) k.push_back(i % 10 ? 7 : i), x.push_back(int64_t(batch * kBatch) + i);
+      CHECK(radix.ScatterBatch(0, scratch, Columns(FixtureBatch(schema, {k, x})), 0, kBatch, {}, SIZE_MAX).empty());
+    }
+    PartitionHooks().crowd_groups = 0;
+    radix.FinishWorkerFlush(0);
+    const auto before = ledger->stats().working_live_bytes, to_come = radix.BytesToFinish();
+    const auto peak_before = ledger->stats().peak_working_bytes;
+    while (!radix.LookedUp()) while (!radix.RunLookup(radix.ClaimLookup(), SIZE_MAX).done) {}
+    size_t groups = 0;
+    for (size_t p = 0; p < radix.targets().size(); ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      if (const auto& state = radix.targets()[p].state) groups += state->size();
+    }
+    CHECK(groups == batches * kBatch && PartitionHooks().crowded_partitions);
+    // Only a new peak shows what the end took.
+    const auto peak = ledger->stats().peak_working_bytes;
+    if (peak == peak_before) continue;
+    ++seen_at_the_end;
+    if (peak > before + to_come) throw std::runtime_error("the end took " + std::to_string(peak - before) + " bytes and not " + std::to_string(to_come));
+  }
+  CHECK(seen_at_the_end);
+}
+
 // A Float64 cell as SortedTextRows writes it: its bits.
 std::string FloatCell(double value) { return "F:" + std::to_string(std::bit_cast<int64_t>(value)); }
 
@@ -5370,6 +5420,7 @@ int main(int argc, char** argv) {
       RUN(GrowthBytesCoverTheNextBatch());
       RUN(RepeatedKeysShareAStagedRow());
       RUN(PartitionCountsItsTuplesInSteps());
+      RUN(FurtherPartitionsCountUntilTheEnd());
       RUN(StagedRowsCompareWholeKeys());
       RUN(RowsWithTwoValidityBytesAreNotMerged());
       RUN(StagedRowsSplitBeforeTheyOverflow());
