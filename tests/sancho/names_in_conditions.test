@@ -1,0 +1,1008 @@
+# In a condition about rows of another table a name by itself is that of the current row. Whoever forgets the name of the rows gets a message
+# that says so, also where both tables have the column: there the program would count all rows or none.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', 10::BIGINT, true), ('A', TIMESTAMPTZ '2026-01-05 14:30:04+00', 300, false)) AS t(sym, ts, size, open)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 100::BIGINT, 1.5::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00', 200, 2.5),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:03+00', 400, 3.5)) AS t(sym, ts, size, bid)
+
+# What only one of them has can stand by itself, and so can `size` in a comparison with the rows. The name of the table says it for sure.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  above  = count(near where near.size > size)
+  named  = count(near where near.bid > 2 and trades.size > 100)
+  theirs = exists(quotes of sym as q through ts where q.size > 350)
+  own    = count(near where not open and near.bid > 1)
+----
+sym utf8  ts timestamp(ns, UTC)   above int64  named int64  theirs boolean  own int64
+A         2026-01-05 14:30:02+00  2            0            false           0
+A         2026-01-05 14:30:04+00  1            2            true            3
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = exists(quotes of sym through ts where bid > 2)
+----
+line 14, column 45: there is no 'bid' here
+    'quotes' has it: name the rows, as in `quotes of sym as o … where o.bid …`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = count(quotes of sym as q where bid > 2)
+----
+line 14, column 38: there is no 'bid' here
+    'quotes' has it: write `q.bid`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(near.size where bid > 2)
+----
+line 15, column 27: there is no 'bid' here
+    'quotes' has it: write `near.bid`
+
+# Both have it, and the comparison says nothing about the rows.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = mean((quotes of sym through ts).bid where size > 2)
+----
+line 14, column 49: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    name the rows, as in `quotes of sym as o … where o.size …`, or write `trades.size` for the current row
+
+# Each comparison counts by itself.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where near.bid > 2 and size > 100)
+----
+line 15, column 41: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let big = quotes of sym as q through ts where not size < 100
+  n = count(big)
+----
+line 14, column 53: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `q.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  size = size + 1
+  n = count(quotes of sym as q through ts where size > 100)
+----
+line 15, column 49: 'size' is that of the line above here, and 'quotes' has 'size' as well
+    write `q.size` for its rows, or give that line another name
+
+program error Invalid
+let bid = 7
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where bid > 100)
+----
+line 17, column 24: 'bid' is a value of the program here, and 'quotes' has 'bid' as well
+    write `near.bid` for its rows, or give that value another name
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each group of trades by sym
+  n = count(quotes of sym as q where size > 1)
+----
+line 14, column 38: 'size' is that of the rows of the group here, and 'quotes' has 'size' as well
+    write `q.size` for its rows
+
+# The same in a definition, where it stands.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table more: each row of trades
+  keep all
+
+  define n = count(quotes of sym as q through ts where size > 100)
+
+table result: each row of trades
+  keep size
+----
+line 16, column 56: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `q.size` for its rows, or `more.size` for the current row
+
+# And in the condition of a measure.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table both: each row of quotes
+  keep all
+
+  measure shares = sum(size)
+
+table result: each row of trades
+  let near = both of sym through ts
+  n = near.shares(where size > 100)
+----
+line 20, column 25: 'size' is that of the current row here, and 'both' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# A `where` in a place that has none.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts where near.bid > 2
+  n = count(near)
+----
+line 14, column 39: unexpected 'where'
+    give the rows a name to choose from them, as in `quotes of sym as q through ts where q.price > 1`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = size where size > 2
+----
+line 14, column 12: unexpected 'where'
+    write `price if size > 1 else missing` for this value alone, or `where size > 1` as a line of its own for the whole row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each group of trades by sym
+  n = max(size) where size > 2
+----
+line 14, column 17: unexpected 'where'
+    a condition for a function stands inside of its brackets, as in `max(price where size > 1)`
+
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = last(quotes of sym as q through ts where q.bid > 2).size
+----
+line 14, column 54: `where` for a single row of another table is not supported yet
+    write `last((quotes … where …).bid)` for the last value of the rows that you choose
+
+# `this` is the row itself, and somebody who counts can forget it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = count(history of where open)
+----
+line 14, column 24: expected a value, found 'where'
+    `this` is the rows themselves, as in `count(history of this where size > 1)` or `count(this within sym)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = count(last 20 rows where open)
+----
+line 14, column 26: expected 'of', found 'where'
+    write for example `count(last 20 rows of this)`, where `this` is the rows themselves
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = count(within sym)
+----
+line 14, column 13: expected a value, found 'within'
+    `this` is the rows themselves, as in `count(history of this where size > 1)` or `count(this within sym)`
+
+# So for an argument by itself: all rows would be equally large, and the first one would win.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = arg_max(near.bid, size)
+----
+line 15, column 25: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = exists(near where size > 100)
+----
+line 15, column 25: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# The other table can be the source itself.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  n = count(trades of sym as t before ts where t.size > 1 and not open)
+----
+line 14, column 67: 'open' is that of the current row here, and 'trades' has 'open' as well
+    write `t.open` for its rows, or `trades.open` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each group of trades by size
+  n = count(quotes as q where size > 1)
+----
+line 14, column 31: 'size' is the key of the group here, and 'quotes' has 'size' as well
+    write `q.size` for its rows, or give that key another name
+
+# A function is written out first.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+function many(rows, x) = count(rows where x > 100)
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = many(near, size)
+----
+line 17, column 18: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# In a table with parameters, the current row is that of the parameter.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table near(T, Q): each row of T
+  let q = Q of sym through ts
+  n = count(q where size > 100)
+
+table result = near(trades, quotes)
+----
+line 15, column 21: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    in `near`, used in line 17, column 16
+    write `q.size` for its rows, or `T.size` for the current row
+
+# What is given to a function or to a table with parameters is a value of the current row, and says so. In a function over the rows of this
+# table a name is that of those rows, and the rows of a group are its own.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+function many(rows, x) = count(rows where x > 100)
+
+table more(T, Q, least): each row of T
+  let q = Q of sym through ts
+  larger = count(q where q.size > least)
+  theirs = many(q, q.size)
+  sofar  = count(history of this where size > 100)
+
+table result = more(trades, quotes, size * 10)
+----
+sym utf8  ts timestamp(ns, UTC)   larger int64  theirs int64  sofar int64
+A         2026-01-05 14:30:02+00  1             1             0
+A         2026-01-05 14:30:04+00  0             2             1
+
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table every: each row of trades
+  keep all
+
+  measure large = count(where size > 100)
+
+table result: each group of every by sym
+  size  = sum(size)
+  n     = count(where every.size > 100)
+  over  = large
+----
+sym utf8  size int64  n int64  over int64
+A         310         1        1
+
+# A comparison counts by itself wherever it stands in a condition, or in a value about the rows.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where (near.bid > 2 and size > 100) otherwise false)
+----
+line 15, column 42: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where (near.bid > 2 otherwise size > 100))
+----
+line 15, column 48: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where (near.bid > 2 if near.bid is present else size > 100))
+----
+line 15, column 66: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(near.bid if size > 100 else 0)
+----
+line 15, column 23: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = last(near.bid > 2 and size > 100)
+----
+line 15, column 29: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# A name can be a whole condition.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2
+
+table result: each row of trades
+  let near = marked of sym through ts
+  n = count(near where (near.open if open else near.size > 100))
+----
+line 19, column 38: 'open' is that of the current row here, and 'marked' has 'open' as well
+    write `near.open` for its rows, or `trades.open` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2
+
+table result: each row of trades
+  let near = marked of sym through ts
+  n = sum(near.bid * (1 if open else 2))
+----
+line 19, column 28: 'open' is that of the current row here, and 'marked' has 'open' as well
+    write `near.open` for its rows, or `trades.open` for the current row
+
+# What chooses the rows, and what a window looks at, is none of their columns. So no message says that.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table more: each row of trades
+  keep all
+
+  define n = sum((quotes of bid through ts).size)
+
+table result: each row of more
+  keep size
+----
+there is no 'bid' in 'more' above
+    more has
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = count(near where near.bid > max(history of bid))
+----
+line 15, column 50: there is no 'bid' here
+    trades has
+
+# The same in a value that is no condition as a whole, and in a value of the current row that stands there.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float?
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = last(near.bid > 2 otherwise size > 100)
+----
+line 15, column 35: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(near.bid * (1 if size > 100 else 2))
+----
+line 15, column 28: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `near.size` for its rows, or `trades.size` for the current row
+
+# A name can stand for what is missing about the rows, but not the other way round.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool?
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open = bid > 2 if size > 100 else missing
+
+table result: each row of trades
+  let near = marked of sym through ts
+  n = count(near where open otherwise near.open)
+----
+line 19, column 24: 'open' is that of the current row here, and 'marked' has 'open' as well
+    write `near.open` for its rows, or `trades.open` for the current row
+
+# A window along the rows of another table is none, whatever stands around it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let near = quotes of sym through ts
+  n = sum(abs(history of near.bid) where bid > 0)
+----
+line 15, column 42: there is no 'bid' here
+    'quotes' has it: write `near.bid`
+
+# What a function compares inside is its own matter, and a name stays a name where it stands for a definition.
+program
+function larger(x, y) = x if x > y else y
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+  define large = size > 100
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+  define large = size > 100
+
+table more: each row of trades
+  keep all
+
+  define alike = count(quotes of sym as q through ts where q.large == large)
+
+table result: each row of more
+  same  = alike
+  above = count(quotes of sym as q through ts where q.size > larger(size, 150))
+----
+sym utf8  ts timestamp(ns, UTC)   same int64  above int64
+A         2026-01-05 14:30:02+00  1           1
+A         2026-01-05 14:30:04+00  2           1
+
+# An argument in a definition.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table more: each row of trades
+  keep all
+
+  define best = arg_max((quotes of sym through ts).bid, size)
+
+table result: each row of trades
+  keep size
+----
+line 16, column 57: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    name the rows, as in `quotes of sym as o … where o.size …`, or write `more.size` for the current row
+
+# Two names can be for the same rows. The message has the one that stands there.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table result: each row of trades
+  let one = quotes of sym through ts
+  let two = quotes of sym through ts
+  n = count(two where size > 100)
+----
+line 16, column 23: 'size' is that of the current row here, and 'quotes' has 'size' as well
+    write `two.size` for its rows, or `trades.size` for the current row
+
+# Rows are the same under each of their names, and also without one.
+program
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table more: each row of trades
+  keep all
+
+  define largest = arg_max((quotes of sym through ts).bid, (quotes of sym through ts).size - size)
+
+table result: each row of more
+  let one = quotes of sym through ts
+  let two = quotes of sym through ts
+  larger = count(two where two.size > size)
+  total  = sum((quotes of sym through ts).bid * size)
+  above  = count(one where one.bid * 100 > float(size if more.size > 100 else 2 * size))
+  best   = largest
+----
+sym utf8  ts timestamp(ns, UTC)   larger int64  total float64  above int64  best float64?
+A         2026-01-05 14:30:02+00  2             40.0         2            2.5
+A         2026-01-05 14:30:04+00  1             2250.0       1            3.5
+
+# In place of what is missing about the rows there can be a value of the current row. What looks along the rows of this table has names of its own, and the
+# share of a quantile is the same for all rows in any case.
+program
+let level = 0.5
+
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+  open : bool
+
+input quotes
+  series sym : text
+  time ts : instant
+  size : int
+  bid : float
+
+table marked: each row of quotes
+  keep all
+  open  = bid > 2 if size > 100 else missing
+  level = size
+
+table result: each row of trades
+  let near = marked of sym through ts
+  either = count(near where near.open otherwise open)
+  known  = count(near where near.open if near.open is present else open)
+  large  = count(near where max(history of size) > 100)
+  middle = quantile(near.size, level)
+----
+sym utf8  ts timestamp(ns, UTC)   either int64  known int64  large int64  middle float64?
+A         2026-01-05 14:30:02+00  2             2            0            150.0
+A         2026-01-05 14:30:04+00  2             2            3            200.0

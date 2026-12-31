@@ -3,7 +3,7 @@
 divide it, texts with any number of digits, constants and parameters. The answers come from the integers of Python."""
 import datetime
 import re
-from decimal import Decimal
+from decimal import Context, Decimal
 
 import pytest
 
@@ -14,6 +14,7 @@ pa = pytest.importorskip("pyarrow")
 NANOS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 PRECISION = {"s": 0, "ms": 3, "us": 6, "ns": 9}  # INTERVAL(9) has nanoseconds
 NAMES = {"s": "seconds", "ms": "milliseconds", "us": "microseconds"}
+CONTEXT = Context(prec=60)
 MOST = 2**63 - 1
 ENDS = [0, 1, -1, 7, -1500, MOST, MOST - 1, -MOST, -MOST - 1]
 TICKS = [0, 1, -1, 2, 3, -3, 7, 25, -25, 2**31, 2**53 + 1, -(2**53) - 1, 2**60 + 1, 2**62 - 1, MOST, -MOST, -MOST - 1]
@@ -88,6 +89,32 @@ def test_every_number(session, unit, number, operator):
         for text in texts:
             with pytest.raises(ValueError, match="does not fit|overflow"):
                 calculate([(1, numbers[1], None), row], [text])
+
+
+def test_products_around_every_width(session):
+    """A product can need more bits than any number has, and to round it can carry over the last one of them."""
+    products = {}
+    for width in (63, 64, 127, 128):
+        for tenths in range(-20, 21):
+            top = 10 * 2**width + tenths
+            if ticks := next((ticks for ticks in range(1, 1000) if top % ticks == 0 and top // ticks < 10**38), None):
+                products[width, tenths] = (ticks, top // ticks)
+    # 2^128 less a half is rounded to 2^128, and 2^63 less a half to one more than fits.
+    assert {(128, -5), (64, -5), (63, -5), (63, -15), (63, 5)} <= products.keys() and len(products) > 80
+    quotients = [(ticks, max(1, ticks * 10**37 // 2**width + more)) for ticks in (1, 7, MOST) for width in (62, 63, 64, 127, 128) for more in (-1, 0, 1)]
+    checks = [("*", ticks, factor, 1, nearest(ticks * factor, 10)) for ticks, factor in products.values()] + [("/", ticks, factor, 37, nearest(ticks * 10**37, factor)) for ticks, factor in quotients]
+    fitting = 0
+    for operator, ticks, factor, scale, result in checks:
+        for sign, other in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            session.register("t", pa.table({"x": pa.array([sign * ticks], pa.duration("us")), "y": pa.array([(Decimal(other * factor)).scaleb(-scale, CONTEXT)], pa.decimal128(38, scale))}))
+            query = session.sql(f"SELECT x {operator} y AS v FROM t")
+            if -MOST - 1 <= sign * other * result <= MOST:
+                assert pa.table(query.collect())["v"].cast(pa.int64()).to_pylist() == [sign * other * result], (operator, sign * ticks, other * factor)
+                fitting += 1
+            else:
+                with pytest.raises(ValueError, match="does not fit"):
+                    query.collect()
+    assert fitting > 50
 
 
 @pytest.mark.parametrize("zero", ["0", "0.0", "0::UBIGINT", "0::DOUBLE"])
