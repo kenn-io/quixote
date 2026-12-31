@@ -59,7 +59,7 @@ is rounded or converted from text.
 | `date` | DATE | `date32` |
 | `date in "America/New_York"` | DATE. These are days of that place. | `date32` |
 | `time_of_day` | TIME | `time64[ns]` |
-| `duration` | none: declare the number, and write `size * 1 s` | none in the final result (allowed in `let` and intermediate tables; divide by a unit, as in `gap / 1 s`, for the final output) |
+| `duration` | INTERVAL, which is `duration` in Arrow, of any unit. For a number write `size * 1 s`. | `duration[ns]` |
 
 - **A BIGINT is an `int`,** and no `float`, because not every one has the same value there.
   Beside a `float` it can be used as it is, as in `price * size`.

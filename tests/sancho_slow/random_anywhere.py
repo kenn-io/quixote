@@ -121,7 +121,7 @@ class Anywhere:
         with self.among({others or "": columns}):
             after = ")"
             exact = self.exact[id(columns)] if kind == "float" else []
-            name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["count", "sum", "sum", "sum"] if kind in ("int", "decimal", "duration") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
+            name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["count", "sum", "mean", "mean"] if kind == "duration" else ["count", "sum", "sum", "sum"] if kind in ("int", "decimal") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
             if kind in ("bool", "float") and self.one_in(4):
                 before, self.adding = self.adding, False
                 small, some = ([f"{others}.{column}" if others else column for column in numbers] for numbers in self.numbers[id(columns)])
@@ -189,7 +189,7 @@ def a_program(random, inputs, input_lines) -> str:
     pick = random.choice
     source = pick(inputs)
     here = Anywhere(random, inputs, source)
-    kind = pick(COMMON)
+    kind = pick([*COMMON, "duration"])
     keys = [name for name, own in source.columns.items() if bare(own) in ("text", "int", "bool")]
     place = pick(["column"] * 4 + ["where", "having", "sort by", "key", "header"])
     groups = place in ("having", "key") or random.random() < 0.3

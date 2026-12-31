@@ -1,0 +1,108 @@
+# A length of time can come from a table and go into a result. INTERVAL in SQL and `duration` in Arrow are such columns, of any unit.
+statement ok
+CREATE TABLE trips AS SELECT id, zone, pickup, dropoff, dropoff - pickup AS took FROM (VALUES
+  (1::BIGINT, 'N', TIMESTAMPTZ '2026-01-05 08:00:00+00', TIMESTAMPTZ '2026-01-05 08:10:00+00'),
+  (2, 'N', TIMESTAMPTZ '2026-01-05 08:05:00+00', TIMESTAMPTZ '2026-01-05 08:25:00.000001+00'),
+  (3, 'S', TIMESTAMPTZ '2026-01-05 09:00:00+00', TIMESTAMPTZ '2026-01-05 09:00:30+00'),
+  (4, 'S', TIMESTAMPTZ '2026-01-05 09:01:00+00', NULL)) AS t(id, zone, pickup, dropoff)
+
+program
+input trips
+  key id : int
+  pickup : instant
+  took : duration?
+
+table result: each row of trips
+  took  = took
+  extra = took - 10 min
+  ends  = pickup + took
+  long  = took > 15 min
+  mins  = took / 1 min
+----
+id int64  took duration(ns)?  extra duration(ns)?  ends timestamp(ns, UTC)?       long boolean?  mins float64?
+1         00:10:00            00:00:00             2026-01-05 08:10:00+00         false          10.0
+2         00:20:00.000001     00:10:00.000001      2026-01-05 08:25:00.000001+00  true           20.000000016666668
+3         00:00:30            -00:09:30            2026-01-05 09:00:30+00         false          0.5
+4         NULL                NULL                 NULL                           NULL           NULL
+
+# The mean is exact, and rounded once to whole nanoseconds.
+program
+input trips
+  zone : text
+  took : duration?
+
+table result: each group of trips by zone
+  typical = mean(took)
+  longest = max(took)
+  total   = sum(took)
+  n       = count(took)
+----
+zone utf8  typical duration(ns)?  longest duration(ns)?  total duration(ns)  n int64
+N          00:15:00.0000005       00:20:00.000001        00:30:00.000001     2
+S          00:00:30               00:00:30               00:00:30            1
+
+# Along the rows, beside those of another table, and through a table in between.
+program
+input trips
+  series zone : text
+  time pickup : instant
+  took : duration?
+
+table gaps: each row of trips
+  keep all
+  gap = pickup - prior(pickup)
+
+table result: each row of gaps
+  let past = gaps of zone through pickup
+  keep gap
+  rolling = mean(history of gap)
+  joined  = mean(past.gap)
+  of_n    = mean((gaps of "N" through pickup).took)
+----
+zone utf8  pickup timestamp(ns, UTC)  gap duration(ns)?  rolling duration(ns)?  joined duration(ns)?  of_n duration(ns)?
+N          2026-01-05 08:00:00+00     NULL               NULL                   NULL                  00:10:00
+N          2026-01-05 08:05:00+00     00:05:00           00:05:00               00:05:00              00:15:00.0000005
+S          2026-01-05 09:00:00+00     NULL               NULL                   NULL                  00:15:00.0000005
+S          2026-01-05 09:01:00+00     00:01:00           00:01:00               00:01:00              00:15:00.0000005
+
+# A half goes to the even one.
+program
+input trips
+  key id : int
+
+table result: one group of trips
+  up   = mean(id * 1 ns where id <= 2)
+  down = mean(id * 1 ns where id == 2 or id == 3)
+----
+up duration(ns)?    down duration(ns)?
+00:00:00.000000002  00:00:00.000000002
+
+program error Type
+input trips
+  took : int?
+
+table result: each row of trips
+  keep took
+----
+line 2, column 3: trips.took is a duration(us) in the data, which is no int
+    write `took : duration`
+
+program error Type
+input trips
+  id : duration
+
+table result: each row of trips
+  keep id
+----
+line 2, column 3: trips.id is a int64 in the data, which is no duration
+    write `id : int`, and for example `id * 1 s` where the length is needed
+
+program error NotImplemented
+input trips
+  took : duration?
+
+table result: one group of trips
+  middle = median(took)
+----
+line 5, column 12: `median` of lengths of time is not supported yet
+    it takes numbers, such as `gap / 1 s`

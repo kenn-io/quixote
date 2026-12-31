@@ -462,8 +462,6 @@ std::map<std::string, Value> NamedParams(nb::handle values) {
     // A moment in any time zone.
     const auto datetime = nb::module_::import_("datetime");
     if (nb::isinstance(value, datetime.attr("datetime")) && !value.attr("tzinfo").is_none()) value = value.attr("astimezone")(datetime.attr("timezone").attr("utc"));
-    if (nb::isinstance(value, datetime.attr("timedelta")))
-      throw nb::type_error("the value of a parameter is no timedelta yet: declare a number, such as `parameter minutes : int`, and write `minutes * 1 min` in the program");
     params.insert_or_assign(nb::cast<std::string>(key), Param(value).value_or(Value::Null(Type::Boolean)));
   }
   return params;

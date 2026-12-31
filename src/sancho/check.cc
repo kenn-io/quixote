@@ -143,23 +143,19 @@ void CheckRole(const ColumnRole& role, const InputColumn& of, std::vector<bool>&
   }
 }
 
-Type TypeOf(const TypeName& type, bool column = false) {
+Type TypeOf(const TypeName& type) {
   constexpr std::array kinds{Kind::Bool, Kind::Int, Kind::Decimal, Kind::Float, Kind::Text, Kind::Instant, Kind::Duration, Kind::Date, Kind::TimeOfDay};
   const auto kind = std::ranges::find(kinds, type.name, [](Kind k) { return Name(k); });
   if (kind == kinds.end()) {
     if (words::Has(words::kTypesLater, type.name)) NotYet(type.place, "the type " + type.name);
-    Refuse(type.place, "there is no type '" + type.name + "'", std::string("the types are bool, int, decimal(p, s), float, text, instant, date, date in \"America/New_York\", time_of_day") + (column ? "" : ", duration"));
+    Refuse(type.place, "there is no type '" + type.name + "'", "the types are bool, int, decimal(p, s), float, text, instant, date, date in \"America/New_York\", time_of_day, duration");
   }
   return {*kind, type.optional, type.precision, type.scale, type.zone.empty() ? "" : ZoneName(type.zone, type.zone_place)};
 }
 
 TableCore CheckInput(const Input& input) {
   TableCore out{.kind = TableCore::Kind::Input, .name = input.name, .place = input.place};
-  for (const auto& c : input.columns) {
-    out.Add({c.name, TypeOf(c.type, true), c.place, {}});
-    if (out.columns.back().type.kind == Kind::Duration)
-      Refuse(c.type.place, "a table has no lengths of time, but numbers", "write `" + c.name + " : int`, and for example `" + c.name + " * 1 s` where the length is needed");
-  }
+  for (const auto& c : input.columns) out.Add({c.name, TypeOf(c.type), c.place, {}});
   std::vector<bool> key(input.columns.size()), series(input.columns.size());
   for (const auto& role : input.roles) CheckRole(role, input.columns[role.column], key, series, out);
   if (input.known) {
@@ -1884,12 +1880,12 @@ class TableChecker {
       const auto of = parts[0]->type;
       for (std::size_t i = 0; i < (of_floats ? parts.size() : op == Op::Sum || op == Op::Mean ? 1 : 0); ++i) {
         const auto kind = parts[i]->type.kind;
-        if (op != Op::Sum && kind == Kind::Duration) NotYet(node.place, "`" + name + "` of lengths of time", "it takes numbers, such as `gap / 1 s`");
+        if (op != Op::Sum && op != Op::Mean && kind == Kind::Duration) NotYet(node.place, "`" + name + "` of lengths of time", "it takes numbers, such as `gap / 1 s`");
         if (!Number(kind) && kind != Kind::Duration)
           Refuse(node.parts[i]->place, "`" + name + "` is for numbers, and this is " + Name(kind), kind == Kind::Bool ? "`count(where …)` counts the rows for which it is true" : "");
         if (of_floats) parts[i] = ToFloat(std::move(parts[i]), node.parts[i]->place);
       }
-      type = op == Op::Mean || of_floats ? Type{Kind::Float} : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
+      type = of_floats || (op == Op::Mean && of.kind != Kind::Duration) ? Type{Kind::Float} : op == Op::Mean ? of.With(false) : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
     }
     // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
@@ -1965,8 +1961,8 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
       std::array<char, 32> text;
       return std::string(text.data(), std::to_chars(text.data(), text.data() + text.size(), number).ptr);
     }
-    case Kind::Instant: {
-      if (have.id() != TypeId::Timestamp || have.timezone().empty()) return {};
+    case Kind::Instant: case Kind::Duration: {
+      if (type.kind == Kind::Duration ? !have.is_duration() : have.id() != TypeId::Timestamp || have.timezone().empty()) return {};
       int64_t ticks = value.as_int64();
       const int64_t units = have.unit() == TimeUnit::Second ? 1'000'000'000 : have.unit() == TimeUnit::Milli ? 1'000'000 : have.unit() == TimeUnit::Micro ? 1'000 : 1;
       return __builtin_mul_overflow(ticks, units, &ticks) ? std::nullopt : std::optional(std::to_string(ticks));
@@ -1977,7 +1973,7 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
       const int64_t units = have.unit() == TimeUnit::Second ? 1'000'000'000 : have.unit() == TimeUnit::Milli ? 1'000'000 : have.unit() == TimeUnit::Micro ? 1'000 : 1;
       return std::to_string(value.as_int64() * units);
     }
-    case Kind::Duration: case Kind::Period: case Kind::Missing: break;
+    case Kind::Period: case Kind::Missing: break;
   }
   return {};
 }
@@ -2276,7 +2272,6 @@ Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Val
   (void)constants.Above(std::size_t(-1));
   for (const auto& column : core.back().columns)
     if (column.type.kind == Kind::Period) Refuse(column.place, "'" + column.name + "' is a number of days or months, and a result has none");
-    else if (column.type.kind == Kind::Duration) Refuse(column.place, "'" + column.name + "' is a length of time, and a result has none", "divide it by a unit, as in `" + column.name + " / 1 s`, for a number");
   return core;
 }
 }  // namespace quixote::sancho
