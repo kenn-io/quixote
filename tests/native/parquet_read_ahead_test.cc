@@ -220,18 +220,16 @@ void StopsAfterADictionaryWithoutAMatch(Fixture& f) {
 }
 
 // The limit ends on the second page of the second row group. The scan knows that from the start, or behind a filter once
-// enough rows have passed it.
+// enough rows have passed it. From then on, it asks for no more than what it reads.
 void AsksForTheRowsOfALimit(Fixture& f) {
   constexpr uint64_t rows = kGroup + kPage * 3 / 2;
-  constexpr auto needed = 2 * int64_t(kPage * 8 + 100);
   const auto filtered = [](const Query& scan) { return scan.Filter(Col("other").GreaterEqual(Lit(int64_t{0}))).Select({Col("value")}); };
   for (const bool filter : {false, true}) {
     CHECK(f.Run([&](const Query& scan) { return (filter ? filtered(scan) : scan.Select({Col("value")})).Limit(rows); }).num_rows() == rows);
-    // Nobody has read the index without a filter, so what follows is as much as the pages before.
-    if (!filter) CHECK(Length(Inside(f.file->asked, f.Chunk(1, 1))) <= 2 * needed + int64_t(PageInput::kLookahead));
+    const auto asked = Inside(f.file->asked, f.Chunk(1, 1)), read = Inside(f.file->read, f.Chunk(1, 1));
+    CHECK(Length(read) >= 2 * int64_t(kPage) * 8 && asked.empty() != kAsks);
+    if (kAsks && !filter) CHECK(std::ranges::max(asked, {}, &Range::end).end <= std::ranges::max(read, {}, &Range::end).end);
     CHECK(Inside(f.file->asked, {f.Chunk(2, 0).begin, f.file->size()}).empty());
-    // The first row group is needed as a whole.
-    CHECK(f.file->asked.empty() != kAsks);
   }
   // A sort and an aggregate below the limit need all.
   for (const auto& all : std::vector<std::function<Query(const Query&)>>{[&](const Query& scan) { return filtered(scan).Sort({{"value"}}).Limit(3); },

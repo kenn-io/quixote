@@ -4339,19 +4339,18 @@ void State::ReadPending(Context& context) {
   if (context.vectored && context.blocking_io.preferred() && !context.SystemReadsAhead()) {
     int64_t end_row = context.end;
     if (const auto& pages = context.selection; pages && context.interval < pages->ranges.size()) end_row = pages->ranges[context.interval].second;
-    // A limit can end inside this row group.
-    const auto first_row = plan_.metadata.groups[context.group].ordinal, limit = std::max(end_row_.load(std::memory_order_relaxed), first_row) - first_row;
-    const bool ends_early = limit < static_cast<uint64_t>(end_row);
-    if (ends_early) end_row = static_cast<int64_t>(limit);
+    // If a limit ends in this row group, only the pages tell where. Then it asks for no more than what it reads now.
+    const bool ends_early = end_row_.load(std::memory_order_relaxed) < plan_.metadata.groups[context.group].ordinal + static_cast<uint64_t>(end_row);
+    const auto ahead = ends_early ? 0 : PageInput::kReadAhead;
     for (size_t slot = 0; slot < context.columns.size(); ++slot) {
       if (context.io_query->IsTerminal()) return;
       auto& [input, reader] = context.columns[slot];
       if (!input.pending()) continue;
       // A column that is read after the filter may need only a few pages, and one without an index does not tell where the
-      // rows are that a limit or the index of another one has ruled out.
+      // rows are that the index of another one has ruled out.
       const bool all = (slot < eager_columns_ || input.expects_all()) && reader.NeedsAllPages() &&
-          !((context.selection || ends_early) && input.locations().empty());
-      if (const auto [offset, bytes] = input.Expected(PageInput::kReadAhead, all, end_row); bytes)
+          !(context.selection && input.locations().empty());
+      if (const auto [offset, bytes] = input.Expected(ahead, all, end_row); bytes)
         context.vectored->Prepare(offset, bytes);
     }
   }
