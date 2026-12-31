@@ -187,8 +187,13 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 
 std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
-  if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
-  if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  const bool wide = expr.op == Op::WideTicks;
+  if (wide && expr.value == static_cast<int64_t>(Op::Divide) && !expr.right->type.is_duration())
+    return "invalid division of a length of time: division by zero, or the result does not fit into " + expr.type.ToString();
+  if (wide && expr.value != static_cast<int64_t>(Op::Modulo) && expr.value != static_cast<int64_t>(Op::IntDivide))
+    return "a time or a length of time does not fit into " + expr.type.ToString();
+  if (expr.op == Op::Modulo || (wide && expr.value == static_cast<int64_t>(Op::Modulo))) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::IntDivide || wide) return "invalid integer division: division by zero or operand overflow";
   if (!expr.part_casts.empty()) {
     const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
     if (std::ranges::count_if(expr.part_casts, converts) == 1)
@@ -198,7 +203,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
   if (expr.op == Op::ListReduce)
-    return expr.type.integer_bits() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
+    return expr.type.integer_bits() || expr.type.is_duration() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -217,6 +222,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow && !expr.text.empty()) return "a time or a length of time does not fit into " + expr.text;
   if (expr.can_overflow) {
     const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
     return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
@@ -577,6 +583,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   Vector left;
   if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
     left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (expr.op == Op::Cast && KeepsLanes(expr)) return left;
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its

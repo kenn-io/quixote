@@ -4604,7 +4604,7 @@ bool CanStandFor(const Type& from, const Type& to) {
   if (from.is_binary() || to.is_binary()) return from.is_binary() && to.is_binary();
   if (from.is_text() || to.is_text()) return true;
   const auto temporal = [](const Type& type) { return type.is_date() || type.is_time() || type.id() == TypeId::Timestamp; };
-  if (temporal(from) != temporal(to)) return false;
+  if (temporal(from) != temporal(to) || from.is_duration() != to.is_duration()) return false;
   return !temporal(from) || from.is_time() == to.is_time() || (from.id() == TypeId::Timestamp && from.timezone().empty());
 }
 

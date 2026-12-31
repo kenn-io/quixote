@@ -89,9 +89,20 @@ class ScanOwner {
 // Ready slice must fit it; page boundaries may produce a smaller slice. Column
 // views remain valid until the next Next call on that context. Output buffers
 // are immutable and can escape through Project's owning batch.
+// With little memory not all contexts read a file at once, see State::MayRead() in parquet/scan.cc. The number of contexts that
+// read, and what those of them still take that have not returned rows yet. How many rest, and how often there was room for
+// one of these.
+struct ReaderCounts {
+  std::atomic<uint32_t> readers{0}, resting{0}, room{0};
+  std::atomic<uint64_t> starting{0};
+};
+
 class ScanState {
  public:
   virtual ~ScanState() = default;
+  // For a scan with ScanPlan::CountsReaders(). Several scans that run at the same time count their readers together, so that
+  // only the first one of all of them starts without room. Comes before the first Next.
+  virtual void ShareCounts(std::shared_ptr<ReaderCounts>) {}
   // For a scan with ScanPlan::ReadsHostFiles(). Comes before the first Next.
   virtual void SetOwner(const ScanOwner&) {}
   // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
@@ -222,6 +233,8 @@ class ScanPlan {
   virtual const char* ProfileName() const { return "Scan"; }
   // Whether the application reads any of the files. Then a stage tells its ScanState when to stop.
   virtual bool ReadsHostFiles() const { return false; }
+  // Whether not more contexts read than there is memory for.
+  virtual bool CountsReaders() const { return false; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>

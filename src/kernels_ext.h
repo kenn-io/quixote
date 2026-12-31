@@ -55,6 +55,8 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether a cast changes the type of a time only, and none of the stored numbers.
+bool KeepsLanes(const BoundExpr& cast);
 // Whether the operator computes many rows at once. All others go row by row.
 bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
@@ -228,7 +230,8 @@ inline bool FitsResult(const Accumulator& a, const Type& type) {
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
-inline constexpr const char* kIntegerSumOverflow = "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it";
+inline constexpr const char* kIntegerSumOverflow = "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. "
+                                                   "For lengths of time, add up their seconds, as in sum(epoch(x))";
 [[noreturn]] void ThrowSumOverflow(const Place& sum);
 
 // The first row, or with `errors` all rows, where an operator with `can_overflow` leaves its type.

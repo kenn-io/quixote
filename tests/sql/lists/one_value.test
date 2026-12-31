@@ -121,6 +121,22 @@ SELECT list_max([DATE '2026-01-02', DATE '2025-01-01']) AS a, list_min([TIMESTAM
 a date32    b timestamp(us)      c boolean  d binary  e float32  f uint64              g int64               h time64(us)
 2026-01-02  2026-01-02 10:00:00  true       0x61      1.5        18446744073709551615  -9223372036854775807  10:00:00
 
+# Lengths of time.
+query
+SELECT list_avg([b - a FOR a, i IN times IF i = 1]) AS one, list_avg([x - times[1] FOR x IN times]) AS mean, list_max([x - times[1] FOR x IN times]) AS longest, list_count([x - b FOR x IN times]) AS n, array_to_string([x - times[1] FOR x IN times], ', ') AS text
+FROM (SELECT [TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2026-01-01 12:30:00', NULL] AS times, TIMESTAMP '2026-01-02 10:00:00' AS b) t
+----
+one duration(us)  mean duration(us)  longest duration(us)  n int64  text utf8
+1 day             01:15:00           02:30:00              2        00:00:00, 02:30:00
+
+# DuckDB has no sum of them.
+skipif duckdb
+query
+SELECT list_sum([x - TIMESTAMP '2026-01-01' FOR x IN [TIMESTAMP '2026-01-02 06:00:00', TIMESTAMP '2026-01-03']]) AS s, list_sum([]::INTERVAL[]) AS e
+----
+s duration(us)   e duration(us)
+3 days 06:00:00  NULL
+
 # A NaN is the greatest number.
 query
 SELECT list_max(['nan'::DOUBLE, 1, 'inf'::DOUBLE]) AS a, list_min([1, 'nan'::DOUBLE, NULL]) AS b, list_min(['nan'::DOUBLE]) AS c, list_min(['inf'::DOUBLE, NULL]) AS d, list_max(['-inf'::DOUBLE, NULL]) AS e, list_sum(['inf'::DOUBLE, '-inf'::DOUBLE]) AS f
@@ -237,7 +253,7 @@ a int64  b int64
 statement error Type
 SELECT list_sum(t) FROM posts
 ----
-list_sum requires a list of numbers, got
+list_sum requires a list of numbers or lengths of time, got
 
 statement error Type
 SELECT list_max(id) FROM posts

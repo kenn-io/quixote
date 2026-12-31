@@ -16,7 +16,7 @@ namespace {
 using Term = RangeTerms::Term;
 
 bool HasOrderedNumbers(const Type& type) {
-  return type.integer_bits() || type.is_floating() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
+  return type.integer_bits() || type.is_floating() || type.is_date() || type.has_unit() ||
          type.id() == TypeId::Decimal128;
 }
 

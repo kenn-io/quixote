@@ -54,7 +54,7 @@ class TopKCutoff {
 
   // Only the Parquet reader takes a cutoff, and it refuses a decimal of up to 18 digits that needs more than 64 bits.
   static bool Supports(Type type) {
-    return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
+    return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.has_unit() ||
         (type.id() == TypeId::Decimal128 && type.precision() <= 18);
   }
 

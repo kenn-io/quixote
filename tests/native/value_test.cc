@@ -118,6 +118,8 @@ void EachTypeReadsAsItsOwnKind() {
       temporal(Type::Date64(), 86400000, "1970-01-02"),
       temporal(Type::TimestampUs(), -1, "1969-12-31 23:59:59.999999"),
       temporal(Type::Time(TimeUnit::Second), 61, "00:01:01"),
+      temporal(Type::Duration(TimeUnit::Micro), -5400000001, "-01:30:00.000001"),
+      temporal(Type::Duration(TimeUnit::Second), INT64_MIN, "-106751991167300 days -15:30:08"),
       decimal(Type::Decimal128(10, 2), -1, static_cast<uint64_t>(-5), "-0.05"),
       decimal(Type::Decimal128(38, 0), 1, 1, "18446744073709551617"),
       {Value::Null(Type::Int64), {}, {}, {}, {}, {}, {}, "NULL"},

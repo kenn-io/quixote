@@ -252,8 +252,10 @@ class ListReduction {
           total.Add(narrow);
         }
         if (!valid) return;
-        if (op_ == Op::Avg) return SetFloat(row, total.Average(valid, item_.scale()));
-        if (Int128 sum; total.Get(expr_.type, sum)) SetNumber(row, sum);
+        // The sum and the average of lengths of time are lengths too.
+        const bool lengths = item_.is_duration();
+        if (op_ == Op::Avg) return lengths ? SetNumber(row, total.WholeAverage(valid)) : SetFloat(row, total.Average(valid, item_.scale()));
+        if (Int128 sum; total.Get(lengths ? Type(Type::Int64) : expr_.type, sum)) SetNumber(row, sum);
         else Fail(row);
       }
     });

@@ -14,7 +14,7 @@ using namespace nested_rows;
 
 namespace {
 const std::vector<Type> kTypes{
-    Type::Boolean, Type::Int8, Type::UInt16, Type::Int32, Type::UInt32, Type::Int64, Type::UInt64, Type::Date32,
+    Type::Boolean, Type::Int8, Type::UInt16, Type::Int32, Type::UInt32, Type::Int64, Type::UInt64, Type::Date32, Type::Duration(TimeUnit::Milli),
     Type::Decimal128(9, 2), Type::Decimal128(38, 3), Type::Utf8, Type::LargeUtf8(), Type::Binary(), Type::List(Type::Int32),
     Type::Struct({{"x", Type::Int64}, {"y", Type::Utf8}})};
 
