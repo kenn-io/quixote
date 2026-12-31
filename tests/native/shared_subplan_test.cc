@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
@@ -148,10 +149,6 @@ void PartsThatDoNotFitAreComputedAgain() {
   };
   const std::string twice = "WITH f AS (SELECT x.*, y.a AS n FROM t x JOIN t y USING (id)) ";
   const std::string sorted = "SELECT count(*) AS x FROM f p JOIN f q ON p.id = q.id AND p.a <= q.b";
-  struct Same : FunctionEvaluator {
-    Batch Evaluate(const Batch& arguments) override { return arguments; }
-    void RequestCancel() noexcept override {}
-  };
   // How often a query does this step, or nothing if only the decision matters.
   struct Case { const char* what; std::string sql; uint64_t mib; bool disk; const char* step; size_t times; std::vector<size_t> apart; };
   for (const auto& [what, sql, mib, disk, step, count, apart] : std::initializer_list<Case>{
@@ -164,7 +161,6 @@ void PartsThatDoNotFitAreComputedAgain() {
            {"a join in it holds as many rows", twice + four, 8, false, nullptr, 0, {}},
            {"a reader keeps the rows anyway", f + sorted, 8, false, nullptr, 0, {}},
            {"a source is read once, so all of its rows would be held", "WITH f AS (SELECT source.*, s.n FROM source JOIN s USING (k)) " + four, 8, false, "HashJoin", 2, {}},
-           {"a function of the application is called once for each row", "WITH f AS (SELECT t.k, a AS id, acme_same(id) AS b, s.n FROM t JOIN s USING (k)) " + four + " JOIN (SELECT k, max(b) AS o FROM f GROUP BY k) v ON p.k = v.k", 8, false, nullptr, 0, {}},
            {"four readers", readers(4), 8, false, "HashJoin", 7, {4}},
            {"five readers", readers(5), 8, false, nullptr, 0, {}}}) {
     Session session(MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30, .spill_directory = disk ? directory.path : std::filesystem::path()}), mib << 20);
@@ -175,7 +171,6 @@ void PartsThatDoNotFitAreComputedAgain() {
       for (const auto c : request.columns) names += (names.empty() ? "" : ", ") + t.schema().fields[c].name;
       return std::make_shared<BatchesSource>(rows.Sql("SELECT " + names + " FROM t").Collect());
     }, {.estimated_rows = 100000}));
-    session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
     const auto query = session.Sql(sql);
     std::vector<size_t> times;
     for (const auto& part : PartsNotHeld(QueryAccess::Data(query), mib << 20)) times.push_back(part.times);
@@ -189,6 +184,21 @@ void PartsThatDoNotFitAreComputedAgain() {
   Session session(MakeTestRuntime({.cpu_threads = 2}), 8 << 20);
   session.RegisterTable("t", t);
   session.RegisterTable("s", s);
+  // A function of the application can give another value each time, so all readers get the values of the same calls.
+  struct Same : FunctionEvaluator {
+    explicit Same(std::atomic<uint64_t>& values) : values(values) {}
+    Batch Evaluate(const Batch& arguments) override { values += arguments.num_rows(); return arguments; }
+    void RequestCancel() noexcept override {}
+    std::atomic<uint64_t>& values;
+  };
+  std::atomic<uint64_t> values{0};
+  session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Same>(values); }});
+  for (const auto* part : {"WITH f AS (SELECT t.k, acme_same(id) AS id, s.n FROM t JOIN s USING (k)) ",
+                           "WITH g AS (SELECT k, acme_same(id) AS id FROM t), f AS (SELECT g.*, s.n FROM g JOIN s USING (k)) "}) {
+    values = 0;
+    const auto result = session.Sql(part + four).Collect();
+    CHECK(values == 100000 && Values(result) == Values(rows.Sql(f + four).Collect()));
+  }
   // EXPLAIN ANALYZE says what its own run did, which can have another limit than the session.
   const auto says_so = [&](const char* statement, ExecutionOptions options) {
     return plans::ShowRows(*session.Execute(statement + f + four, {}, options).table).front().find("computed 2 times") != std::string::npos;
