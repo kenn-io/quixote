@@ -1089,6 +1089,8 @@ def with_two_values(sqltest, path, programs, head):
                 lines = programs[at].split("\n")
                 line, begin = lines[int(found[1]) - 1], int(found[2]) - 1
                 side = RIGHT_SIDE.match(line, begin)
+                if not side:  # `x in (x, 1)` and `x from x` are few, and stay refused.
+                    continue
                 end = side.end()
                 while line[end:end + 1] and line[end] in "([":  # The rest of a call, or all that stands in brackets.
                     depth, end = 1, end + 1
@@ -1162,7 +1164,7 @@ def names_that_meet(sqltest, path, random, count):
     listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
     tests = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
     found = {str(first): random_names.difference(a, b, words) for (first, _, words), a, b in zip(programs, tests[::2], tests[1::2], strict=True)}
-    refused = sum("refused" in test for test in tests[1::2])
+    refused = sum("refused" in test and random_names.WITH_ITSELF not in test["refused"] for test in tests[1::2])
     if refused > count / 10:
         found["any program"] = f"{refused} of {count} programs are refused although their names cannot meet, so this tests little"
     return {program: difference for program, difference in found.items() if difference}

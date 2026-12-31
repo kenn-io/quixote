@@ -42,7 +42,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `this condition can be missing, and then neither side is right` | An `if` condition cannot be missing. Ask `x is present` first, or write `(condition) otherwise false`. |
 | `` `otherwise` can be read in two ways here `` | Add parentheses around the part you mean; the second line shows both readings. |
 | `this is never missing, so `otherwise` has nothing to do` | Remove `otherwise`. |
-| `both sides are the same value` | `size > size` says the same for every row. In a window both are of the row in the window, so look back with rows that have a name: `let near = trades of sym through ts`, and `count(near where near.size > size)`. |
+| `both sides are the same value` | `size > size` says nothing, also if one side has another name by `let`. In a window both are of the row in the window. To compare that row with the current one, give the rows a name: `let near = trades of sym after ts - 30 s through ts`, and `count(near where near.size > size)`. For whether a value is there write `price is present`. |
 | `comparisons cannot be chained` | Write `x from a before b` instead of `a <= x < b`. |
 | `'=' defines a name` | Compare with `==`. |
 | `nothing equals missing` | Ask `x is missing` or use `same as`. |

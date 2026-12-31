@@ -15,7 +15,7 @@ table r: each row of trades
   larger = count(last 30 s of size where size > size)
 ----
 line 9, column 47: both sides are the same value
-    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym through ts` above, and `near.size > size`
+    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym after ts - 30 s through ts` above, and `near.size > size`
 
 # As the message says.
 program
@@ -27,13 +27,57 @@ input trades
   venue : text
 
 table r: each row of trades
-  let near = trades of sym from ts - 30 s through ts
+  let near = trades of sym after ts - 30 s through ts
   larger = count(near where near.size > size)
 ----
 id int64  sym utf8  ts timestamp(ns, UTC)   larger int64
 1         a         2026-01-05 14:30:00+00  0
 2         a         2026-01-05 14:30:01+00  0
 3         a         2026-01-05 14:30:02+00  1
+
+# Another name for the value makes no difference, and neither does the way to compare. The message keeps the window.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  mine   = size
+  larger = count(next 90 s of size where size after mine)
+----
+line 10, column 47: both sides are the same value
+    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym after ts through ts + 90 s` above, and `near.size after size`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  larger = count(history of this where size from size)
+----
+line 9, column 45: both sides are the same value
+    both are of the same row in the window. To compare that row with the current one, write `let near = trades of sym through ts` above, and `near.size from size`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  larger = count(last 20 rows of size where size in (3, size))
+----
+line 9, column 50: both sides are the same value
+    both are of the same row in the window. Only rows around a time have a name, so that they can be compared with the current one: `let near = trades of sym after ts - 5 min through ts` above, and `near.size == size`
 
 # Of the rows of another table, in a function and in a lookup.
 program error Invalid
@@ -165,6 +209,63 @@ line 9, column 19: both sides are the same value
     in `p`, used in line 11, column 11
     so this is the same for all rows
 
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  y = 1 if count(history of this) > count(history of this) else 2
+----
+line 9, column 35: both sides are the same value
+    so this is the same for all rows
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let twice = size * 2
+  y = 1 if twice from size before 2 * size else 2
+  z = 1 if twice >= size * 2 else 2
+----
+line 11, column 18: both sides are the same value
+    so this is the same for all rows
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  size : int
+  venue : text
+
+table r: each row of trades
+  let twice = size * 2
+  y = 1 if size from 3 through size else 2
+----
+line 10, column 18: both sides are the same value
+    so this is the same for all rows
+
+# Where a value can be missing, this said whether it is there. There are words for that.
+program error Invalid
+input quotes
+  time ts : instant
+  bid : float?
+
+table r: each row of quotes where bid == bid
+  y = 1
+----
+line 5, column 39: both sides are the same value
+    this only says whether the value is there. For that write `bid is present`
+
 # What a function or a table with parameters gets can be the same value twice. Whoever wrote the comparison did not know that.
 program
 input trades
@@ -175,18 +276,20 @@ input trades
   venue : text
 
 function larger(a, b) = a if a > b else b
+function further(a, b, c) = 1 if a + 1 > b + 1 or abs(a) < abs(b) or a after c or a in (b, c) else 2
 
 table p(T, a, b): each row of T
   x = larger(a, a)
-  y = 1 if a >= b else 2
+  u = further(a, a, a)
+  y = 1 if a * 2 >= b * 2 else 2
   z = larger(size, 6)
 
 table r = p(trades, size, size)
 ----
-id int64  sym utf8  ts timestamp(ns, UTC)   x int64  y int64  z int64
-1         a         2026-01-05 14:30:00+00  5        1        6
-2         a         2026-01-05 14:30:01+00  9        1        9
-3         a         2026-01-05 14:30:02+00  7        1        7
+id int64  sym utf8  ts timestamp(ns, UTC)   x int64  u int64  y int64  z int64
+1         a         2026-01-05 14:30:00+00  5        1        1        6
+2         a         2026-01-05 14:30:01+00  9        1        1        9
+3         a         2026-01-05 14:30:02+00  7        1        1        7
 
 # A table with one row, by itself, is that row. A `let` gives it another name.
 program
