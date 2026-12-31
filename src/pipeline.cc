@@ -6165,17 +6165,15 @@ struct UnionWork {
 class OpenBranches;
 
 thread_local std::size_t running_context = SIZE_MAX;  // See RunningContext().
-thread_local bool have_seats = false;                 // See HaveSeats().
 class Seated {
  public:
-  Seated(std::size_t context, bool in_branch) : before_(std::exchange(running_context, context)), had_seats_(have_seats) { have_seats |= in_branch; }
-  ~Seated() { running_context = before_, have_seats = had_seats_; }
+  explicit Seated(std::size_t context) : before_(std::exchange(running_context, context)) {}
+  ~Seated() { running_context = before_; }
   Seated(const Seated&) = delete;
   Seated& operator=(const Seated&) = delete;
 
  private:
   const std::size_t before_;
-  const bool had_seats_;
 };
 
 // A subtree occupies a contiguous range ending at its consumer. This lets a
@@ -7830,7 +7828,6 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 }  // namespace
 
 std::size_t RunningContext(std::size_t index) { return running_context == SIZE_MAX ? index : running_context; }
-bool HaveSeats() noexcept { return have_seats; }
 bool RunsAStep() { return running_context != SIZE_MAX; }
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
@@ -7970,7 +7967,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         stage.output->kept_for = query.budget().get();
       const auto begun = query.BegunIO(index);
       auto result = [&] {
-        const Seated seated(index, !visits.empty());
+        const Seated seated(index);
         const UseOfRows use(query, stage);
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();

@@ -83,13 +83,11 @@ InvokeResult Iteration::Invoke(QueryState& query, size_t context) {
       {
         // Nobody but the contexts of the round can wait for what happens in it, except for memory that it gives back. So if less
         // than half of that is free, all others wake as well. The parts that the round asks for are news for all, see below.
+        // A context has its own number here also in a branch of a union, since no other branch is open beside a recursion.
         const auto contexts = round_->invocations.size();
-        const auto few = [&] {
-          const auto& memory = query.budget()->state();
-          return contexts < contexts_ && !HaveSeats() && memory->Available() >= memory->limit / 2;
-        };
+        const auto& memory = query.budget()->state();
         std::optional<QueryState::Team> team;
-        if (few()) team.emplace(query, contexts);
+        if (contexts < contexts_ && memory->Available() >= memory->limit / 2) team.emplace(query, contexts);
         result = invoke(query, context);
       }
       WakeForParts(query);

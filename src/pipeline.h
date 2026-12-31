@@ -256,8 +256,6 @@ ReadAheadLimits& ReadAheadSettings();
 // The context of the query that runs on this thread, for a stage that calls it `index`. A branch of a union numbers those that
 // come to it by itself, but the runtime has to know which one starts a read.
 std::size_t RunningContext(std::size_t index);
-// Whether the contexts here have such numbers, because they work on branches of a union at the same time.
-bool HaveSeats() noexcept;
 // Whether this thread runs a step of a query now. A read that is done runs on another one.
 bool RunsAStep();
 // What an ordered scan may read ahead, in bytes.
