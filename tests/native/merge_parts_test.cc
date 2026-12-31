@@ -6,6 +6,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "array_fixture.h"
@@ -66,7 +67,7 @@ std::vector<std::string> InMemory(const std::string& sql) {
   return std::move(rows.rows);
 }
 
-struct Outcome { std::vector<std::string> rows; uint64_t written = 0, most = 0; size_t files = 0; bool divided = false, failed = false; };
+struct Outcome { std::vector<std::string> rows; Type type; uint64_t written = 0, most = 0; size_t files = 0; bool divided = false, failed = false; };
 
 // How many files this process has open. Zero where nobody says.
 size_t OpenFiles() {
@@ -106,6 +107,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
           if (rows.rows.empty()) out.files = OpenFiles() - std::min(files, OpenFiles());
           const auto batch = stream.Next();
           if (!batch) break;
+          out.type = batch->schema().fields.back().type;
           rows.Add(*batch);
         }
       }
@@ -170,6 +172,22 @@ void AllKeysEqual(const std::filesystem::path& disk) {
   const auto got = OnDisk(sql, 6, 2 << 20, 5, false, disk, 6 << 10);
   CHECK(got.divided && got.most < 1 << 20 && got.rows == InMemory(sql));
 }
+
+// Lengths of time have four units. Their order is the one of the numbers in them, also of negative ones.
+void LengthsOfTime(const std::filesystem::path& disk) {
+  const std::vector<std::tuple<TimeUnit, std::string, std::string>> units{{TimeUnit::Second, "TIMESTAMP_S", "SECOND"}, {TimeUnit::Milli, "TIMESTAMP_MS", "MILLISECOND"},
+                                                                          {TimeUnit::Micro, "TIMESTAMP", "MICROSECOND"}, {TimeUnit::Nano, "TIMESTAMP_NS", "MICROSECOND"}};
+  for (const auto& [unit, type, step] : units) {
+    // Each number but NULL is there more than once.
+    const auto from = From(40'000, "i, CASE WHEN i % 11 > 0 THEN i * 7919 % 10007 - 5000 END AS n");
+    const auto lengths = "SELECT i, (TIMESTAMP '1970-01-01' + n * INTERVAL 1 " + step + ")::" + type + " - " + type + " '1970-01-01' AS length FROM " + from + " ORDER BY ";
+    for (const std::string order : {" NULLS LAST", " DESC NULLS FIRST"}) {
+      const auto got = OnDisk(lengths + "length" + order, 4, 900 << 10, 1, false, disk);
+      CHECK(got.divided && got.type == Type::Duration(unit) && got.rows == InMemory(lengths + "n" + order));
+    }
+  }
+}
+
 // With so little memory that a block has to be shorter than usual, one context merges, and there are no lists of blocks. As-of
 // joins with two sorts in 350 KiB failed when they had those.
 void OneContextWithLittleMemory(const std::filesystem::path& disk) {
@@ -193,6 +211,7 @@ int main() {
   RUN(RandomSorts(disk.path));
   RUN(ASlowReader(disk.path));
   RUN(AllKeysEqual(disk.path));
+  RUN(LengthsOfTime(disk.path));
   RUN(OneContextWithLittleMemory(disk.path));
   RUN(FewOpenFiles(disk.path));
 }
