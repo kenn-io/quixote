@@ -133,6 +133,7 @@ class Replacement {
       auto copy = std::make_shared<BoundExpr>(*field);
       copy->column = 0;
       copy->left = Column(field->left, column);
+      copy->type = copy->left->type.fields().front().type;
       return copy;
     }
     return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, field->nullable, column});

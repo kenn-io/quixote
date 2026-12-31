@@ -15,6 +15,7 @@
 #include <ranges>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace quixote::detail {
 Type Narrowed(const Type& type, const Parts& parts) {
@@ -174,8 +175,12 @@ class Retyping {
       return {copy->left == expr->left ? expr : ExprPtr(std::move(copy)), {}};
     }
     switch (expr->op) {
-      case Op::Column: parts = columns_[expr->column]; break;
-      case Op::CastPart: parts = expr->column < parts_.size() ? parts_[expr->column] : Parts{}; break;
+      case Op::Column: case Op::CastPart: {
+        const auto& known = expr->op == Op::Column ? columns_ : parts_;
+        if (expr->op == Op::Column || expr->column < known.size()) parts = known[expr->column];
+        copy->type = Narrowed(expr->type, parts);
+        break;
+      }
       case Op::StructField: case Op::ListElement: case Op::Slice: {
         const auto& left = In(expr->left);
         if (left.parts.all) return Plain(expr);
@@ -183,10 +188,13 @@ class Retyping {
         if (expr->op == Op::StructField) {
           copy->column = static_cast<size_t>(std::ranges::find(left.parts.places, expr->column) - left.parts.places.begin());
           parts = left.parts.parts.at(copy->column);
+          copy->type = left.expr->type.fields()[copy->column].type;
         } else if (expr->op == Op::ListElement) {
           parts = left.parts.parts.at(0);
+          copy->type = left.expr->type.value_field().type;
         } else {
           parts = left.parts;
+          copy->type = left.expr->type;
           copy->right = Whole(expr->right);
           copy->otherwise = Whole(expr->otherwise);
         }
@@ -208,12 +216,12 @@ class Retyping {
           parts = result.parts;
         }
         if (!parts.all) parts = OnlyPart(0, std::move(parts));
+        copy->type = Narrowed(expr->type, parts);
         break;
       }
       default: return Plain(expr);
     }
     if (parts.all && copy->left == expr->left && copy->fields == expr->fields && copy->part_casts == expr->part_casts) return {expr, {}};
-    copy->type = Narrowed(expr->type, parts);
     return {std::move(copy), std::move(parts)};
   }
   // An operation that reads all of its operands.
@@ -437,8 +445,26 @@ class PartsReader {
       const auto same = OfBoth(*both, needs);
       Collect(both->left, same);
       Collect(both->right, same);
+    } else if (child.input->iterate) {
+      KeepWhole(child);
     } else if (child.input->shared) {
       AddNeeds(shared_.at(child.input->shared.get()).needs, needs);
+    }
+  }
+  // Nothing inside of a recursion changes here. So what it reads of a part that others read too stays as it is.
+  void KeepWhole(const JoinChild& child) {
+    CheckStack();
+    const auto& input = *child.input;
+    if (!kept_.insert(&input).second) return;
+    // It has shared parts of its own besides these.
+    if (const auto found = shared_.find(input.shared.get()); found != shared_.end()) found->second.needs.assign(child.input->schema.fields.size(), Parts{});
+    if (input.join) KeepWhole(input.join->left), KeepWhole(input.join->right);
+    if (input.set_op) KeepWhole(input.set_op->left), KeepWhole(input.set_op->right);
+    if (const auto* recursion = input.iterate.get()) {
+      KeepWhole(recursion->seed);
+      KeepWhole(recursion->round.root);
+      for (const auto* parts : {&recursion->inputs, &recursion->round.producers})
+        for (const auto& part : *parts) KeepWhole({part.input, part.plan});
     }
   }
 
@@ -580,6 +606,7 @@ class PartsReader {
   }
 
   std::unordered_map<const SharedResult*, Shared> shared_;
+  std::unordered_set<const Input*> kept_;
   using Key = std::pair<const Input*, const BoundPlan*>;
   std::map<std::tuple<const Input*, const BoundPlan*, size_t>, bool> scanned_;
   std::map<Key, std::vector<Needs>> collected_;
