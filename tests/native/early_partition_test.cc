@@ -336,14 +336,15 @@ void RowsThatAScanDropsDoNotCount() {
   CHECK(!partitions(enough / 2) && partitions(enough * 2));
 }
 
-// The last `readers` contexts have all rows, each with a key of its own. The others have nothing to read.
+// The last `readers` contexts have all rows, two with each key, one after the other. The others have nothing to read.
 struct LastReaders : ScanPlan {
   static constexpr uint64_t kSliceRows = 128;
   const uint64_t contexts, readers, slices;
   LastReaders(uint64_t contexts, uint64_t readers, uint64_t slices) : contexts(contexts), readers(readers), slices(slices) {}
   Schema fields{{{"k", Type::Int64, false, {}}}, {}};
   const Schema& schema() const override { return fields; }
-  std::optional<uint64_t> EstimatedRows() const override { return slices * kSliceRows; }
+  // If the plan knew that, all rows would wait. So they would if each had a key of its own.
+  std::optional<uint64_t> EstimatedRows() const override { return {}; }
   struct State : ScanState {
     const LastReaders& plan;
     uint64_t slice = 0, done = 0;
@@ -357,7 +358,7 @@ struct LastReaders : ScanPlan {
       if (slice == plan.slices) return {ScanStatus::Finished, {}, 0, 0};
       const auto first = slice++ * kSliceRows;
       std::vector<Cell> keys;
-      for (uint64_t row = first; row < first + kSliceRows; ++row) keys.push_back(int64_t(row) * 1'000'003);
+      for (uint64_t row = first; row < first + kSliceRows; ++row) keys.push_back(int64_t(row / 2) * 1'000'003);
       auto& output = outputs[context];
       output = FixtureBatch(plan.fields, {keys});
       return {ScanStatus::Ready, Columns(*output), kSliceRows, first};
@@ -368,9 +369,9 @@ struct LastReaders : ScanPlan {
                                   std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
 };
 
-// How many rows are left for the step after the input, and how many contexts had some of them. The order of their steps comes
-// from the seed.
-std::pair<uint64_t, int> LeftForTheEnd(uint64_t contexts, uint64_t readers, uint64_t slices, uint64_t seed) {
+// How many rows are left for the step after the input, as shares of those that reach the partitions, and how many contexts had
+// some of them. The order of their steps comes from the seed.
+std::pair<double, int> LeftForTheEnd(uint64_t contexts, uint64_t readers, uint64_t slices, uint64_t seed) {
   auto& hooks = PartitionHooks();
   PartitionedGroupingActivationGroups() = 64;
   hooks.chunk_rows = 4;
@@ -382,26 +383,26 @@ std::pair<uint64_t, int> LeftForTheEnd(uint64_t contexts, uint64_t readers, uint
     order->Seed(seed);
     session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LastReaders>(contexts, readers, slices))));
     auto stream = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k").Stream();
-    CHECK(order->TakeAll(stream) == slices * LastReaders::kSliceRows);
+    CHECK(order->TakeAll(stream) == slices * LastReaders::kSliceRows / 2);
   }
   hooks.chunk_rows = hooks.queue_bytes = 0;
   PartitionedGroupingActivationGroups() = 0;
-  return {hooks.rows_at_end, std::popcount(hooks.contexts_at_end.load())};
+  return {double(hooks.rows_at_end) / double(slices * LastReaders::kSliceRows / 2), std::popcount(hooks.contexts_at_end.load())};
 }
 
 // The last reader does not group what it queues once the others are done. All contexts do that after the input. A partition
 // that still has groups of the reader from before is grouped at once, and that takes less than half of the rows.
 void AllContextsGroupTheRowsOfTheLastReader() {
   for (uint64_t seed = 0; seed < 5; ++seed) {
-    const auto [rows, contexts] = LeftForTheEnd(4, 1, 16, seed);
-    CHECK(rows > 16 * LastReaders::kSliceRows / 2 && contexts > 1);
+    const auto [rows, contexts] = LeftForTheEnd(4, 1, 32, seed);
+    CHECK(rows > 0.5 && contexts > 1);
   }
 }
 
 // A quarter of the contexts may read while rows begin to wait, but not more than 16. Each of them can still have many rows.
 void RowsOfManyReadersDoNotWait() {
-  CHECK(LeftForTheEnd(64, 16, 32, 0).first > 32 * LastReaders::kSliceRows / 2);
-  CHECK(LeftForTheEnd(68, 17, 34, 0).first < 34 * LastReaders::kSliceRows / 8);
+  CHECK(LeftForTheEnd(64, 16, 64, 0).first > 0.5);
+  CHECK(LeftForTheEnd(68, 17, 68, 0).first < 0.125);
 }
 
 // A context joins neighbors with the same key before their row reaches a partition. So with two rows for each group, one
@@ -421,15 +422,20 @@ void RowsWaitIfFewOfThemShareAGroup() {
   PartitionedGroupingActivationGroups() = 256;
   hooks.chunk_rows = 16;
   hooks.queue_bytes = 1 << 10;
-  for (uint64_t seed = 0; seed < 5; ++seed) {
-    hooks.rows_at_end = 0;
-    auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
-    Session session(runtime, 384 << 20);
-    order->Seed(seed);
-    auto stream = session.FromTable(table).GroupBy({Col("k")}, {CountRows().Alias("n")}).Sort({{"n", true}}).Limit(5)
-        .Stream({.max_contexts = 2});
-    CHECK(order->TakeAll(stream) == 5);
-    CHECK(hooks.rows_at_end > kRows / 2 / 4 * 3);
+  // That goes for a query that keeps five groups and for one that keeps all. If any five will do, no others are made, so
+  // there is nothing to wait for.
+  enum class Keeps { Best, All, Any };
+  for (const auto keeps : {Keeps::Best, Keeps::All, Keeps::Any}) {
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      hooks.rows_at_end = 0;
+      auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+      Session session(runtime, 384 << 20);
+      order->Seed(seed);
+      const auto groups = session.FromTable(table).GroupBy({Col("k")}, {CountRows().Alias("n")});
+      auto stream = (keeps == Keeps::All ? groups : (keeps == Keeps::Any ? groups : groups.Sort({{"n", true}})).Limit(5)).Stream({.max_contexts = 2});
+      CHECK(order->TakeAll(stream) == (keeps == Keeps::All ? kRows / 2 : 5));
+      CHECK(keeps == Keeps::Any ? hooks.rows_at_end == 0 : hooks.rows_at_end > kRows / 2 / 4 * 3);
+    }
   }
   hooks.chunk_rows = hooks.queue_bytes = 0;
   PartitionedGroupingActivationGroups() = 0;

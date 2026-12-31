@@ -2021,11 +2021,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const auto groups = static_cast<double>(input_rows_) * static_cast<double>(g.size()) / static_cast<double>(std::max<uint64_t>(seen, g.size()));
           if (cfg && input_rows_known_ && RadixGroupState::TablesNeedLess(*plan_, g, groups_.size(), *cfg, static_cast<uint64_t>(groups),
                                                                          GroupRowBytes(), headroom)) cfg.reset();
-          // Rows wait for the end if the query keeps few groups and there is memory for all rows. If almost every row
-          // starts a group, they take less than their groups, so without a spill directory they wait in any case. With
-          // one they wait in the form in which they go to disk.
-          const bool all_fit = GroupLimit() && cfg && RowsCanWait(cfg->first, g);
-          const bool rows_wait = all_fit || (mostly_new && !spillable && GroupLimit() && cfg);
+          // Rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
+          // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
+          // which they go to disk. If any groups will do, only a few are made.
+          const bool all_fit = cfg && !Page() && RowsCanWait(cfg->first, g);
+          const bool rows_wait = all_fit || (mostly_new && !spillable && cfg && !Page());
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
@@ -2053,7 +2053,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
-            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt);
+            // With so few bytes it does not matter if the rows take twice as much as their groups.
+            constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
+            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, GroupsStay() ? kCheapBytes : UINT64_MAX);
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);
@@ -3962,7 +3964,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const uint64_t cap = NumericPartitionHooks().replay_budget_cap.load(std::memory_order_relaxed);
       // The groups that a partition drops make room for the next one.
       const auto needed = radix->DirectDictMode() ? radix->DirectFinalizeBytes(GroupLimit())
-                          : radix->Deferring() ? OnePartitionEach(radix->LargestPartition(WaitingGroupBytes()))
+                          : radix->Deferring() ? GroupsStay() ? radix->GroupsToCome(WaitingGroupBytes())
+                                                              : OnePartitionEach(radix->LargestPartition(WaitingGroupBytes()))
                           : radix->Asks() && BeyondShare() ? radix->BytesToFinish() + radix->KeptFree() / 2
                                                            : 2 * radix->PendingRows() * GroupRowBytes() + radix->PendingBytes();
       radix->StopAsking();
@@ -4375,22 +4378,26 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t OnePartitionEach(uint64_t partition_bytes) const { return partition_bytes * groups_.size() / 4 * 5; }
   // What a group of waiting rows takes at most, without its text. Each text has an entry in a pool, and a place in its lookup.
   size_t WaitingGroupBytes() const {
-    constexpr size_t kText = 32;
-    return GroupRowBytes() + kText * std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
+    constexpr size_t kText = 32, kWide = kText + sizeof(Int128);  // A wide number is stored like a text.
+    size_t bytes = GroupRowBytes();
+    for (const auto& key : plan_->keys) if (InternedGroupKey(key->type)) bytes += key->type.has_byte_offsets() ? kText : kWide;
+    return bytes;
   }
+  // Whether a partition can keep most of its groups, or something of each, until all partitions are grouped. Else a limit
+  // drops them, and the next partition gets their memory. With a second sort key all groups can tie, and the moments of a
+  // variance stay in any case.
+  bool GroupsStay() const { return !GroupLimit() || GroupLimit()->keep_ties || moment_bytes_per_group_; }
   // Whether the whole input can wait and be grouped in three quarters of the memory that is left. A filter can only make
-  // it fewer rows. All partitions are grouped before the first one is handed on. So this holds only if each gives its
-  // memory back once the limit has dropped its groups. With a second sort key all groups can tie and stay, and the
-  // moments of a variance stay in any case. Wide numbers as keys have not been tried. `groups` are those that a context
-  // has so far.
+  // it fewer rows. All partitions are grouped before the first one is handed on. If the groups stay, they take the place of
+  // the rows partition by partition, and each row can have a group of its own. `groups` are those that a context has so far.
   bool RowsCanWait(size_t partitions, const GroupState& groups) const {
-    if (GroupLimit()->keep_ties || moment_bytes_per_group_ || std::ranges::any_of(plan_->keys, [](const auto& key) {
-          return InternedGroupKey(key->type) && !key->type.has_byte_offsets();
-        })) return false;
     const auto text = groups.AverageKeyText();
     const auto bytes = input_rows_known_ ? RadixGroupState::DeferredBytes(*plan_, input_rows_, text) : std::nullopt;
     const auto room = budget_->state()->Available() / 4 * 3;
-    return bytes && *bytes <= room && OnePartitionEach(input_rows_ / partitions * (WaitingGroupBytes() + text)) <= room - *bytes;
+    const auto group = WaitingGroupBytes() + text;
+    if (!bytes || *bytes > room || input_rows_ > UINT64_MAX / 8 / group / groups_.size()) return false;
+    if (GroupsStay()) return *bytes <= room / 3 * 2 && input_rows_ * group <= room;
+    return OnePartitionEach(input_rows_ / partitions * group) <= room - *bytes;
   }
 
   // How long a text can be if copies of it have to fit into what KeptFree leaves. Zero if there is too little memory for each

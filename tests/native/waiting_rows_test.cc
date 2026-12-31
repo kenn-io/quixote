@@ -30,7 +30,7 @@ struct Outcome {
 
 // Groups rows with the texts that `text` gives by a text and a number, and keeps the ten groups with the most rows.
 Outcome Group(const std::function<std::string(size_t row)>& text, size_t expected_rows, size_t memory = 64 << 20,
-              const std::function<int64_t(size_t row)>& number = [](size_t) { return 0; }) {
+              const std::function<int64_t(size_t row)>& number = [](size_t) { return 0; }, uint64_t cheap_bytes = UINT64_MAX) {
   constexpr GroupTopK kMost{.column = 2, .rows = 10, .descending = true, .nulls_first = false};
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("n")}, {CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), memory);
@@ -38,7 +38,7 @@ Outcome Group(const std::function<std::string(size_t row)>& text, size_t expecte
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
   RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
-  radix.Defer(expected_rows);
+  radix.Defer(expected_rows, cheap_bytes);
   std::map<std::pair<std::string, int64_t>, uint64_t> expected;
   for (size_t first = 0; first < kRows; first += kBatchRows) {
     std::vector<Cell> numbers;
@@ -99,6 +99,18 @@ void RowsThatGetLongerStopWaiting() {
   CHECK(Group(text, kRows, 6 << 20).waiting < 0.4);
 }
 
+// In the first quarter each key comes twice, which takes less memory than the groups. In the end it comes eight times. The rows
+// must stop waiting before that, unless they take few bytes, or a key comes only twice in the end.
+void KeysThatComeOftenStopWaiting() {
+  const auto waiting = [](size_t keys, uint64_t cheap_bytes) {
+    return Group([&](size_t row) { return Padded(row % keys, 1); }, kRows, 64 << 20, [](size_t) { return 0; }, cheap_bytes).waiting;
+  };
+  CHECK(waiting(kRows / 8, UINT64_MAX) > 0.6);
+  CHECK(waiting(kRows / 8, 64 << 10) < 0.2);
+  CHECK(waiting(kRows / 8, 64 << 20) > 0.6);
+  CHECK(waiting(kRows / 2, 64 << 10) > 0.6);
+}
+
 // Each row starts a group, but all share one long text. The sample must notice that after a few rows: as many as show how
 // short ones go on would take 16 MB.
 void ManyGroupsShareALongText() {
@@ -150,6 +162,7 @@ int main() try {
   RUN(APartitionGivesItsTextsBack());
   RUN(LongTextsDoNotWaitTwice());
   RUN(RowsThatGetLongerStopWaiting());
+  RUN(KeysThatComeOftenStopWaiting());
   RUN(ManyGroupsShareALongText());
   RUN(MovedGroupsStayTheSame());
 } catch (const std::exception& e) {

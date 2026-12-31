@@ -193,17 +193,17 @@ double ExpectedGroups(double groups, double seen, double rows);
 // To group rows early saves memory only if many of them share a group: a
 // group in its table takes more than a queued row. It also takes more time. A
 // table that gets all its rows at once has its size from the beginning, and is
-// in the cache until its groups are handed on. So where the pipeline keeps few
-// groups of each partition, Defer leaves the rows in their queues until the
-// input ends. Then each context groups one partition at a time, and only those
-// tables take memory. One partition drains all the same, as a sample. If its
-// rows take more memory than its groups, the others drain from then on too: a
-// long text that repeats is better kept once. If there is memory for all rows,
-// only the first quarter of the input decides that: whoever gives up later has
-// used most of that memory and gains nothing. Rows beyond those that were
-// expected decide again, since nobody knows how many follow, and so do texts
-// that take half of the memory. A partition that gets far more rows than the sampled one is
-// looked at itself: if its latest rows repeat groups, it drains alone.
+// in the cache until its last row. So Defer leaves the rows in their queues until
+// the input ends, and then each context groups one partition at a time. If the
+// query keeps few groups of each partition, only those tables take memory. One
+// partition drains all the same, as a sample. If its rows take more memory than
+// its groups, the others drain from then on too: a long text that repeats is
+// better kept once. If there is memory for all rows, only the first quarter of
+// the input decides that: whoever gives up later has used most of that memory
+// and gains nothing. Rows beyond those that were expected decide again, since
+// nobody knows how many follow, and so do texts that take half of the memory. A
+// partition that gets far more rows than the sampled one is looked at itself: if
+// its latest rows repeat groups, it drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -292,14 +292,17 @@ class RadixGroupState {
 
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. `input_rows` is how many are expected at most, if there is memory for
-  // all of them.
-  void Defer(std::optional<uint64_t> input_rows = {});
+  // all of them. If they will take more than `cheap_bytes`, they do not wait
+  // where a key comes often: they would take far more memory than their groups.
+  void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = UINT64_MAX);
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   // `text` is the average of their keys.
   static std::optional<uint64_t> DeferredBytes(const BoundPlan& plan, uint64_t rows, size_t text);
   // The most that the rows of one partition need to be grouped, if a group takes `group_bytes` beside its text.
   uint64_t LargestPartition(size_t group_bytes) const;
+  // How much more the groups of all waiting rows take than these do now, going by the sample.
+  uint64_t GroupsToCome(size_t group_bytes) const;
   // After a limit has dropped groups of a partition: gives back the memory that they had.
   void ReleaseDropped(size_t p);
 
@@ -606,6 +609,7 @@ class RadixGroupState {
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   void SampleGroups(size_t rows, size_t bytes);
+  bool TooManyRowsForEach(uint64_t rows_so_far) const;
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -676,6 +680,7 @@ class RadixGroupState {
   std::atomic<double> groups_per_row_{1};
   // See Defer. Changes only before rows wait.
   std::optional<uint64_t> expected_rows_;
+  uint64_t cheap_bytes_ = UINT64_MAX;
   // How much of the input has come since rows wait.
   std::atomic<uint64_t> input_rows_{0};
   std::pmr::vector<GroupContext> targets_;
