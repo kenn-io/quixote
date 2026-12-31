@@ -483,14 +483,19 @@ bool ReadsFile(const Input& input) {
   return input.scan && !IsInMemory(input);
 }
 
-// Whether nobody misses an error if this is not run at all: it only reads tables and files, and no condition in it can fail.
-// A subquery that is joined to it can have two rows for one value, which has to be an error.
-bool CanGo(const JoinChild& part) {
+// Whether nobody misses an error if this is not run at all. A value that nobody reads is none. But a condition that somebody
+// wrote has to be tested, so neither it nor anything that is computed below it may fail. `tested` says that one is above.
+// It also has to read nothing but tables and files: a subquery that is joined can have two rows for one value.
+bool CanGo(const JoinChild& part, bool tested = false) {
   CheckStack();
-  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get())
-    if (std::ranges::any_of(stage->predicates, [](const auto& own) { return CanFailOnAnyRow(*own); })) return false;
+  const auto can_fail = [](const auto& expr) { return CanFailOnAnyRow(*expr); };
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
+    if (tested && (stage->aggregate || std::ranges::any_of(stage->values, can_fail))) return false;
+    if (std::ranges::any_of(stage->predicates, can_fail)) return false;
+    tested = tested || !stage->predicates.empty();
+  }
   const auto& input = *part.input;
-  return IsUnionAll(input) ? CanGo(input.set_op->left) && CanGo(input.set_op->right) : input.scan || input.table;
+  return IsUnionAll(input) ? CanGo(input.set_op->left, tested) && CanGo(input.set_op->right, tested) : input.scan || input.table;
 }
 
 bool ReadsColumns(const BoundExpr& expr) {

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <string>
 #include <tuple>
+#include <vector>
 
 using namespace quixote;
 
@@ -91,8 +92,15 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(fails("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day = 5"));
   // So also if its constant says that nobody wants its rows, and in a step before it.
   const std::string bad = "SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5", other = " UNION ALL SELECT 2, day FROM year1) t WHERE k = 2";
-  for (const auto& branch : {bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b"})
+  // The condition can also be about a value that a step before it computes, and that one can fail.
+  const std::string cast = "SELECT day, shop, CAST(amount AS INTEGER) AS n FROM year0";
+  for (const auto& branch : std::vector<std::string>{bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b",
+                             "SELECT day FROM (" + cast + " LIMIT 1000) b WHERE n = 5", "SELECT day FROM (SELECT * FROM (" + cast + " UNION ALL " + cast + ") c LIMIT 1000) b WHERE n = 5",
+                             "SELECT shop AS day FROM year0 GROUP BY shop HAVING sum(CAST(amount AS INTEGER)) > 0", "SELECT * FROM (SELECT max(n) AS day FROM (" + cast + ") c GROUP BY shop) b WHERE day > 0"})
     CHECK(fails("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other));
+  // Nobody asks for these values, so the branch goes with them.
+  for (const auto& branch : std::vector<std::string>{"SELECT day FROM (" + cast + " LIMIT 1000) b WHERE shop = 1", "SELECT max(n) AS day FROM (" + cast + ") b GROUP BY shop"})
+    CHECK(read("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other) == Expected(10, 100));
   CHECK(read("SELECT count(*) FROM (SELECT 1 AS k, day FROM (SELECT * FROM year0 WHERE shop = 1 LIMIT 5) a" + other) == Expected(10, 100));
 }
 
