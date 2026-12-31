@@ -31,6 +31,8 @@ struct GroupLook {
   uint64_t piece_rows = 0, all_rows = 0, end = 0;  // No position reaches `end`. A file can have rows that are hidden, and these count only there.
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
+// The columns of the input that these values need, and those that the filters need.
+std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& values, bool filters = true);
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
 std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys);
 // Whether a query with this memory limit can look. With little memory it needs all of it for its own work.
@@ -58,9 +60,13 @@ struct StageChoices {
     return spill && stage.many_groups;
   }
 };
+// What the texts beside the keys take at most in two steps, for all rows of the input that the statistics leave: the operands of
+// count(DISTINCT), min() and max(). Nothing if nobody can know.
+std::optional<double> TextsBesideKeys(const BoundPlan& grouping, const Input& input);
 struct LookAt {
   std::shared_ptr<const GroupLook> look;
   TwoStepCosts costs;
+  std::optional<double> texts;  // See TextsBesideKeys.
   bool many;  // BoundPlan::many_groups
   uint64_t uses = 1;  // Several parts of a query can read the same grouping, and need other aggregates of it. All take the same way.
 };

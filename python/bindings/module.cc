@@ -1447,8 +1447,10 @@ void Bind(nb::module_& module) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);
   module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
+    if (then_expr.is_none() || else_expr.is_none())
+      throw nb::type_error("if_else() cannot tell which type None has: write qe.lit_null(type), such as qe.lit_null(qe.Type.float64)");
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
-  }, "cond"_a, "then_expr"_a, "else_expr"_a);
+  }, "cond"_a, "then_expr"_a.none(), "else_expr"_a.none());
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
   module.def("lit_int8", &LitInt8, "value"_a);
   module.def("lit_int16", &LitInt16, "value"_a);

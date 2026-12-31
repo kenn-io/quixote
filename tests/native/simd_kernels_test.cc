@@ -133,6 +133,8 @@ template <class T> void CheckFilters() {
   GuardPage data, bits, indices;
   constexpr T low = std::numeric_limits<T>::min(), high = std::numeric_limits<T>::max();
   constexpr std::array<T, 8> values{0, low, high, -1, 9, 1, 7, -13};
+  // Each eight rows begin at another value, so that no two groups of a mask are the same.
+  const auto place = [](unsigned i) { return (i + i / 8) % 8; };
   for (unsigned n = 0; n <= 257; ++n) {
     for (unsigned skew : {0U, unsigned(sizeof(T)-1)}) {
       auto* output = indices.end - n * 4 - (skew ? 3 : 0);
@@ -143,7 +145,7 @@ template <class T> void CheckFilters() {
       };
       auto* input = data.end - n * sizeof(T) - skew;
       for (unsigned i = 0; i < n; ++i)
-        std::memcpy(input + i * sizeof(T), &values[i % 8], sizeof(T));
+        std::memcpy(input + i * sizeof(T), &values[place(i)], sizeof(T));
       for (unsigned offset = 0; offset < 16; ++offset) {
         auto bytes = (offset + n + 7) / 8;
         auto* valid = reinterpret_cast<uint8_t*>(bits.end) - bytes;
@@ -154,7 +156,7 @@ template <class T> void CheckFilters() {
               auto actual = SelectInt64(input, n, 0, less, output, pattern < 0 ? nullptr : valid, offset);
               unsigned expected = 0;
               for (unsigned i = 0; i < n; ++i) {
-                const auto v = values[i % 8];
+                const auto v = values[place(i)];
                 if ((less ? v < 0 : v == 0) && (pattern < 0 || ((pattern >> ((offset+i)%8)) & 1))) {
                   CHECK(expected < actual && index_at(expected) == i);
                   ++expected;
@@ -168,7 +170,7 @@ template <class T> void CheckFilters() {
             auto actual = SelectRanges({&column,1}, n, output);
             unsigned expected = 0;
             for (unsigned i = 0; i < n; ++i) {
-              auto v = values[i % 8];
+              auto v = values[place(i)];
               if (lo <= v && v <= hi && (pattern < 0 || ((pattern >> ((offset+i)%8)) & 1))) {
                 CHECK(expected < actual && index_at(expected) == i);
                 ++expected;

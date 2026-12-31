@@ -78,6 +78,8 @@ struct ColumnRange {
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   int64_t data_pages = 0;  // Zero if the footer does not tell.
   int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
+  // The chunk begins with a dictionary, and the footer says that every data page has the numbers of its entries.
+  bool all_coded = false;
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
@@ -97,7 +99,7 @@ class FooterColumns {
   // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
   // file does not have has no leaves.
   struct Source {
-    struct Leaf { size_t slot; bool type_order; };
+    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; };  // The last one as in ValueEncoding.
     Type type;
     std::vector<Leaf> leaves;
     ValueEncoding encoding{0, false};  // Of a column that is not nested.
@@ -139,7 +141,8 @@ class FooterColumns {
   struct Extent {
     double compressed = 0, plain = 0, pages = 1;
     double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
-    double text = 0;                       // Of the texts alone. If that is not known, the same as `plain`.
+    double text = 0;                       // Of the texts alone. If that is not certain, the same as `plain`.
+    bool text_certain = true;
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
@@ -267,6 +270,15 @@ Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
+// Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,
+// and never what it has.
+struct FloatEntries {
+  bool nan = false, zero = false, minus_zero = false;
+};
+// The same for REAL and DOUBLE, as the bits of the numbers. Statistics leave out NaN, which is the greatest value here, and may name
+// either zero. So the bounds count only with a proof that there is no NaN, and for a bound of zero that the column has one kind of it.
+// The footer can say the first. The entries of a dictionary that all pages use can show both.
+std::optional<std::pair<Int128, Int128>> ExtremeFloats(const ColumnRange&, ValueEncoding, Type, const FloatEntries* entries);
 // The same for text and binary values.
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange&, Type);
 // The statistics of one row group. Each look at them decodes a part of the footer, so this keeps the first few.

@@ -66,11 +66,16 @@ uint64_t RangeMaskAvx2(const RangeColumn& col, const std::byte* data, unsigned c
     for (unsigned i = 0; i + 8 <= count; i += 8) mask |= (255 ^ outside(i)) << i;
   } else {
     const auto lo = _mm256_set1_epi64x(col.lower), hi = _mm256_set1_epi64x(col.upper);
-    for (unsigned i = 0; i + 4 <= count; i += 4) {
+    auto outside = [&](unsigned i) -> uint64_t {
       const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i * 8));
-      const auto outside = _mm256_or_si256(_mm256_cmpgt_epi64(lo, v), _mm256_cmpgt_epi64(v, hi));
-      mask |= uint64_t(15 ^ _mm256_movemask_pd(_mm256_castsi256_pd(outside))) << i;
+      const auto out = _mm256_or_si256(_mm256_cmpgt_epi64(lo, v), _mm256_cmpgt_epi64(v, hi));
+      return _mm256_movemask_pd(_mm256_castsi256_pd(out));
+    };
+    if (count == 64) {
+      auto quarter = [&](unsigned i) { return outside(i) | outside(i + 4) << 4 | outside(i + 8) << 8 | outside(i + 12) << 12; };
+      return ~(quarter(0) | quarter(16) << 16 | quarter(32) << 32 | quarter(48) << 48);
     }
+    for (unsigned i = 0; i + 4 <= count; i += 4) mask |= (15 ^ outside(i)) << i;
   }
   return mask;
 }
