@@ -239,6 +239,10 @@ Without `last`, it is all rows. An aggregate makes one value of them, and `let` 
 - **`trades as t where t.sym == sym`** are the rows for which a condition is true. `t.sym` is a column of `trades`, and
   `sym` one of the current row. A cut stands before the `where`: `trades as t before ts where t.price > price`. A time that
   is compared in the condition does not count as a cut.
+- **In a condition about these rows, a name by itself is that of the current row.** Write `t.size` for theirs. If both tables have a
+  `size` and a comparison says nothing about the rows, as in `count(near where size > 100)`, the program is refused, because it would
+  count all of them or none. Write `near.size`, or `trades.size` if you mean the current row. An argument by itself is refused in the
+  same way, as in `arg_max(near.bid, size)`.
 - **`prior` and windows go along the rows of their own table only,** and not along `t`. For the price before a row of `trades`, make a
   table with `former = prior(price)` first, and read `t.former` here.
 - **A condition without `==`** compares each row with all rows of the other table. For two large tables that takes long.
@@ -334,7 +338,8 @@ another order.
   `price * (1 - 0.25)` is refused, because the brackets give a decimal. Write
   `price * float(1 - 0.25)`.
 - If a side is missing, the result is missing.
-- `x ^ y` is a `float`, and missing where there is none, as for `0 ^ -1`.
+- `x ^ y` is a `float`, and missing where there is none, as for `0 ^ -1`. So the result has a `?`, unless
+  `y` is a whole number from 0 on that is written out, as in `size ^ 2`.
 - Texts have no operators but comparisons and `like`. [`concat`](functions.md#texts) joins them.
 
 **With times:**
@@ -603,6 +608,7 @@ line of the program.
 | `integer overflow: a result of * does not fit into an int` | Calculate with `float(x)`, or with `decimal(x, 38, 0)`. |
 | `an aggregate inside of another one` | Make a table for the inner one, and a second table on top of it. |
 | `'price' can be the column of trades or the 'price' above` | Write `trades.price`, or give the line above another name. |
+| `'size' is that of the current row here, and 'quotes' has 'size' as well` | A condition about rows of `quotes` says nothing about them. Write `near.size` for theirs, or `trades.size` for the current row. |
 | `there is no 'prise' here` | The second line lists the names that are there. An `input` has only the columns that it lists, and a table those that it keeps or defines. |
 | `there is no table 'trade' above` | A table can use only what stands above it. |
 | `there is no table 'typo'` | The session has no such table. Register it, or pass it in `tables`. |

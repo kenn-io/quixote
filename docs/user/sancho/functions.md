@@ -83,7 +83,7 @@ left them. `arg_min` and `arg_max` choose in the same way if several rows have t
 | `abs(x)` | the type of `x` |
 | `sign(x)` | -1, 0 or 1 as an `int` |
 | `floor(x)`, `ceil(x)`, `round(x)` | an `int`. Halves go away from 0: `round(2.5)` is 3 and `round(-2.5)` is -3. |
-| `round(x, 2)` | the type of `x`, with so many digits after the point |
+| `round(x, 2)` | the type of `x`, with so many digits after the point. The 2 can be a `let` or a parameter of the program. |
 | `mod(a, b)` | the remainder, with the sign of `b`: `mod(-7, 3)` is 2. `?` for `b == 0`. |
 | `sqrt(x)` | `float?`, missing below 0 |
 | `ln(x)`, `log10(x)` | `float?`, missing for 0 and below |

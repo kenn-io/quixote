@@ -66,7 +66,7 @@ struct Value {
   enum class Op : uint8_t {
     Literal,  // `text`
     Given,    // `text`, the value of a parameter. It counts as any value of its type, so that a program is right or wrong whatever is given.
-              // Only a length of time in a cut, or the size of a window, goes by what is given.
+              // Only a length of time in a cut, the size of a window, or the digits of a `round` go by what is given.
     Missing,
     Source,   // Column `index` of the source row, or in an aggregate and a group key of a member of the group.
     Key,      // The group key in place `index`, outside of an aggregate.
@@ -78,7 +78,7 @@ struct Value {
     // A float, and missing if the second part is 0. Of two floats, or of ints and decimals: those are written as whole numbers of one unit, such as
     // 0.01, and rounded to floats first.
     Divide,
-    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole.
+    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole. So never to a whole one from 0 on.
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Like,  // Missing if a part is. NaN is the largest number, and equals itself.
     Same,     // As Equal, but always true or false: missing is the same as missing.
     In,       // Whether the first part equals one of the others. If none does and one is missing, it is missing.

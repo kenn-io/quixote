@@ -216,6 +216,61 @@ struct Sight {
   }
 };
 
+// The rows of another table that a condition chooses from, or that a function goes over. There a name by itself is that of the current row, and a
+// column of the rows has their name in front. Whoever means the rows and leaves that out would get an error about the wrong table, or no error at
+// all where both have the column.
+struct ChosenRows {
+  // What a name by itself is where the condition stands, and how else to write it. Empty if it is nothing there.
+  struct Meant {
+    std::string is, instead;
+  };
+  const TableCore& table;
+  std::string name;  // What the program calls them, or empty.
+  std::string of;    // Without a name: whose rows they are, such as " of sym".
+
+  static Meant Here(Sight::Is is, const Sight& sight, const TableCore& source, const std::string& name) {
+    if (is == Sight::Is::Value) return {"a value of the program", "give that value another name"};
+    if (is != Sight::Is::OfSource) return {};
+    const auto own = sight.KnowsItsTable() ? source.name : sight.pattern ? sight.pattern->body.source : "";
+    return {"that of the current row", own.empty() ? "" : "`" + own + "." + name + "` for the current row"};
+  }
+
+  // Refuses a name that only the rows have. If both have it, the program is right only where the rest of the comparison or the argument is about
+  // the rows. Else that is the same for all of them.
+  void Need(const Node& node, const std::function<Meant(const Node&)>& here) const {
+    detail::CheckStack();
+    if (node.kind == Node::Kind::And || node.kind == Node::Kind::Or || node.kind == Node::Kind::Not) {
+      for (const auto& part : node.parts) Need(*part, here);
+      return;
+    }
+    std::vector<const Node*> names;
+    const bool about = Names(node, names);
+    for (const auto* at : names) {
+      if (!table.Find(at->text) && !DefinedIn(table, at->text)) continue;
+      const auto meant = here(*at);
+      if (!meant.is.empty() && about) continue;
+      const auto theirs = name.empty() ? "name the rows, as in `" + table.name + of + " as o … where o." + at->text + " …`" : "write `" + name + "." + at->text + "`";
+      if (meant.is.empty()) Refuse(at->place, "there is no '" + at->text + "' here", "'" + table.name + "' has it: " + theirs);
+      Refuse(at->place, "'" + at->text + "' is " + meant.is + " here, and '" + table.name + "' has '" + at->text + "' as well",
+             theirs + (name.empty() ? "" : " for its rows") + (meant.instead.empty() ? "" : name.empty() && meant.instead.starts_with('`') ? ", or write " + meant.instead : ", or " + meant.instead));
+    }
+  }
+
+ private:
+  // Collects the names by themselves. Whether a column of the rows is there, too.
+  bool Names(const Node& node, std::vector<const Node*>& names) const {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.kind == Node::Kind::Name) names.push_back(&node);
+    if (node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey) return false;
+    if (node.kind == Node::Kind::Call && (node.along || words::Has(words::kFunctionsOfRows, node.text) || node.text == "exists")) return false;
+    if (node.kind == Node::Kind::Column && node.parts[0]->kind == Node::Kind::Name) return node.parts[0]->text == name;
+    bool about = false;
+    for (const auto& part : node.parts) about |= Names(*part, names);
+    return about;
+  }
+};
+
 // What stands in the text of a table with parameters and was of no use, or of use, for one table that is made with it: marks for later data,
 // and each `otherwise`.
 struct Needless {
@@ -227,6 +282,38 @@ struct Needless {
 
 class TableChecker {
  public:
+  // How a program writes a name or a column of a row, or nothing for all else.
+  static std::string Written(const Node& node) {
+    if (node.kind == Node::Kind::Name || node.kind == Node::Kind::Constant || node.kind == Node::Kind::Table || node.kind == Node::Kind::Source) return node.text;
+    const auto of = node.kind == Node::Kind::Column ? Written(*node.parts[0]) : "";
+    return of.empty() ? "" : of + "." + node.text;
+  }
+  // For a message: what chooses the series or the key of `other`, in the words of `rows` as far as they are such names.
+  static std::vector<std::string> Keys(const TableCore& other, const Node* rows) {
+    std::vector<std::string> keys;
+    if (rows) for (const auto& part : rows->parts) keys.push_back(Written(*part));
+    const bool by_key = rows && rows->kind == Node::Kind::ByKey;
+    if ((!by_key && keys.size() != other.series.size()) || std::ranges::find(keys, "") != keys.end()) {
+      keys.clear();
+      for (const auto s : by_key ? other.keys : other.series) keys.push_back(other.columns[s].name);
+    }
+    return keys;
+  }
+  // The rows of another table, written out where they are used and without a name.
+  static ChosenRows Unnamed(const TableCore& other, const Node& rows) {
+    std::string of;
+    const auto keys = Keys(other, &rows);
+    for (const auto& key : keys) of += (of.empty() ? "" : ", ") + key;
+    return {other, {}, keys.size() > 1 ? " of (" + of + ")" : keys.empty() ? "" : " of " + of};
+  }
+  static const Node* RowsIn(const Node& node) {
+    detail::CheckStack();
+    if (node.kind == Node::Kind::Rows) return &node;
+    for (const auto& part : node.parts)
+      if (part->kind != Node::Kind::Call)
+        if (const auto* rows = RowsIn(*part)) return rows;
+    return nullptr;
+  }
   static bool IsFunction(const std::string& name) { return FindFunction(name) || words::Has(words::kFunctionsOfRows, name) || name == "exists" || name == "prior" || name == "next"; }
   using Constants = std::map<std::string, ValuePtr>;
   TableChecker(const Table& table, const Core& above, const std::map<std::string, std::size_t>& places, const Constants& constants, Uses& uses, Sight sight = {}, Needless* needless = nullptr)
@@ -917,22 +1004,10 @@ class TableChecker {
     return table->second;
   }
 
-  // How a program writes a name or a column of a row, or nothing for all else.
-  static std::string Written(const Node& node) {
-    if (node.kind == Node::Kind::Name || node.kind == Node::Kind::Constant || node.kind == Node::Kind::Table || node.kind == Node::Kind::Source) return node.text;
-    const auto of = node.kind == Node::Kind::Column ? Written(*node.parts[0]) : "";
-    return of.empty() ? "" : of + "." + node.text;
-  }
-
   // For a message: how to get a row of `other`, in the words of the program, so that it can be copied. `rows` is what stands there now.
   std::string Example(const TableCore& other, const Node* rows = nullptr, bool many = false) const {
-    std::vector<std::string> keys;
-    if (rows) for (const auto& part : rows->parts) keys.push_back(Written(*part));
+    const auto keys = Keys(other, rows);
     const bool by_key = rows && rows->kind == Node::Kind::ByKey;
-    if ((!by_key && keys.size() != other.series.size()) || std::ranges::find(keys, "") != keys.end()) {
-      keys.clear();
-      for (const auto s : by_key ? other.keys : other.series) keys.push_back(other.columns[s].name);
-    }
     std::string of;
     for (const auto& key : keys) of += (of.empty() ? "" : ", ") + key;
     const auto time = source_.time ? source_.columns[*source_.time].name : other.time ? other.columns[*other.time].name : "ts";
@@ -993,12 +1068,13 @@ class TableChecker {
     if (node.kind != Node::Kind::Call || node.parts.size() != 1 || node.parts[0]->kind != Node::Kind::Rows) return {};
     if (node.text != "last" && node.text != "first" && node.text != "single") return {};  // An aggregate of them is a value.
     if (node.text != "last") NotYet(node.place, "`" + node.text + "` of rows of another table");
-    if (node.condition) NotYet(node.condition->place, "`where` for rows of another table");
+    const auto choose = [&](const TableCore& other) { return "write `last((" + other.name + " … where …)." + other.columns.back().name + ")` for the last value of the rows that you choose"; };
+    if (node.condition) NotYet(node.condition->place, "`where` for a single row of another table", choose(above_[Above(*node.parts[0])]));
     if (node.along) Refuse(node.place, "these are rows of another table, and a window goes along this one");
     const auto& rows = *node.parts[0];
     const auto place = Above(rows);
     if (!above_[place].time) NotYet(rows.place, "a lookup into a table without a time", HowToOrder(above_[place]));
-    if (rows.condition) NotYet(rows.condition->place, "`where` for a single row of another table");
+    if (rows.condition) NotYet(rows.condition->place, "`where` for a single row of another table", choose(above_[place]));
     if (rows.parts.empty()) NotYet(rows.place, "a row of a whole table", "take a value of its rows: `last((" + Example(above_[place], &rows) + ")." + above_[place].columns.back().name + ")`");
     NeedSeries(rows, above_[place]);
     Lookup out{.table = place, .of_member = scope_ != Scope::Line, .place = node.place};
@@ -1064,6 +1140,7 @@ class TableChecker {
     out_.steps.emplace_back(std::move(out));
     if (node.place.use == table_.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || (node.alias == source_.name && sight_.KnowsItsTable()))) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
     const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step});
+    NeedRows({above_[place], node.alias, {}}, *node.condition);
     Asked asked;
     auto where = Condition(*node.condition, asked);
     alias_ = outer;
@@ -1071,6 +1148,27 @@ class TableChecker {
     std::get<Lookup>(out_.steps[step]).where = std::move(where);
     for (const auto& fact : asked.yes) there_[step].insert(fact);
     return step;
+  }
+
+  // Refuses a condition or an argument that leaves out the name of the rows that it is about.
+  void NeedRows(const ChosenRows& rows, const Node& about) const {
+    rows.Need(about, [&](const Node& name) -> ChosenRows::Meant {
+      if (rows_.contains(name.text) || many_.contains(name.text)) return {"a row above", ""};
+      if (equations_.contains(name.text)) return {"that of the line above", "give that line another name"};
+      if (IsOwn(name.text)) return {"the key of the group", "give that key another name"};
+      const auto is = sight_.Of(name.text, name.place, source_, false, constants_, places_);
+      if (is == Sight::Is::OfSource && Grouped()) return {"that of the rows of the group", ""};
+      return ChosenRows::Here(is, sight_, source_, name.text);
+    });
+  }
+  // The same for a function that goes over the rows of step `step`. Without `values` its arguments are the rows themselves.
+  void NeedRows(const Node& call, std::size_t step, bool values) const {
+    const auto named = std::ranges::find(many_, step, [](const auto& rows) { return rows.second; });
+    const auto* rows = named == many_.end() ? RowsIn(call) : nullptr;
+    const auto chosen = rows ? Unnamed(Seen(step), *rows) : ChosenRows{Seen(step), named == many_.end() ? "" : named->first, {}};
+    if (values)
+      for (const auto& part : call.parts) NeedRows(chosen, *part);
+    if (call.condition) NeedRows(chosen, *call.condition);
   }
 
   // The rows whose columns the arguments of an aggregate name. An aggregate inside of them has its own.
@@ -1373,8 +1471,12 @@ class TableChecker {
       if (!Number(kind))
         Refuse(node.place, "`" + node.text + "` is for numbers, and one side is " + Name(kind), kind == Kind::Text ? "texts are joined by `concat(a, b)`" : "");
     }
-    if (node.text == "^")
-      return Make({.op = Op::Power, .type = {Kind::Float, true}, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});
+    if (node.text == "^") {
+      // To a whole power from 0 on there is always a value.
+      const bool always = right->op == Op::Literal && NearestFloat(right->text) >= 0 && NearestFloat(right->text) == std::trunc(NearestFloat(right->text));
+      const Type type{Kind::Float, left->type.optional || !always};
+      return Make({.op = Op::Power, .type = type, .parts = {ToFloat(std::move(left), node.parts[0]->place), ToFloat(std::move(right), node.parts[1]->place)}});
+    }
     const bool divides = node.text == "/";
     const auto any = [&](Kind kind) { return left->type.kind == kind || right->type.kind == kind; };
     const bool nonzero = right->op == Op::Literal && NearestFloat(right->text) != 0;
@@ -1607,6 +1709,7 @@ class TableChecker {
 
   // The same over rows of another table. The current row stays as it is.
   ValuePtr Over(const Node& node, Op op, std::size_t rows, bool values) {
+    NeedRows(node, rows, values);
     const auto outer = std::exchange(walking_, rows);
     Facts there;
     if (const auto facts = there_.find(rows); facts != there_.end()) there = facts->second;
@@ -1819,6 +1922,8 @@ class Meaning {
     for (auto* bound : {&node.upper, &node.lower, &node.known})
       if (*bound) Settle(*bound);
     if (!node.condition) return;
+    if (const auto* rows = TableChecker::RowsIn(node))
+      if (const auto other = places_.find(rows->text); other != places_.end()) NeedRows(node.alias.empty() ? TableChecker::Unnamed(above_[other->second], *rows) : ChosenRows{above_[other->second], node.alias, {}}, *node.condition);
     if (!node.alias.empty()) aliases_.push_back(node.alias);
     Settle(node.condition);
     if (!node.alias.empty()) aliases_.pop_back();
@@ -1826,6 +1931,9 @@ class Meaning {
 
  private:
   bool IsAlias(const std::string& name) const { return std::ranges::find(aliases_, name) != aliases_.end(); }
+  void NeedRows(const ChosenRows& rows, const Node& condition) const {
+    rows.Need(condition, [&](const Node& name) { return ChosenRows::Here(sight_.Of(name.text, name.place, table_, false, constants_, places_), sight_, table_, name.text); });
+  }
 
   // A name by itself is never that of a row in a condition. That one has a dot behind it. With `its` it is that of a column or a definition of
   // the table and of nothing else.
