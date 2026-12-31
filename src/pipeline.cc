@@ -7097,22 +7097,30 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
                    key.descending, key.nulls_first, keep_ties, having};
 }
 
-// A limit that follows a grouping directly, or after a projection of its
+// A limit that follows a grouping directly, or after projections of its
 // groups, takes groups in no particular order. A second grouping can stand
 // between them, as in COUNT(DISTINCT). If its keys lead the keys of the first,
 // each of its groups needs only the first one's groups with the same leading keys.
 std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto end) {
   if (input.keys.empty() || next == end) return {};
   // A dropped row must not hide an error. A sum of wide decimals can pass 38
-  // digits, which 2^64 values of at most 18 digits cannot. A sum of integers can
-  // leave 64 bits, too. But nobody asks for the total of a group that is left out,
-  // and to read all rows for it would make these queries many times slower.
-  const auto can_skip = [](const BoundPlan& group) {
+  // digits, which 2^64 values of at most 18 digits cannot, nor a total of
+  // integers in 128 bits. A sum of integers can leave 64 bits, too. But nobody
+  // asks for the total of a group that is left out, and to read all rows for it
+  // would make these queries many times slower.
+  const auto short_decimals = [](const BoundExpr& value) { return value.left->type.id() != TypeId::Decimal128 || value.left->type.precision() <= 18; };
+  // A second grouping can add up the sums of the first.
+  const auto adds_short_decimals = [&](const BoundPlan& group, const BoundExpr& value) {
+    const auto& part = *value.left;
+    if (&group == &input || part.op != Op::Column || part.column < input.keys.size()) return false;
+    const auto& sum = *input.values[part.column - input.keys.size()];
+    return sum.op == Op::Sum && short_decimals(sum);
+  };
+  const auto can_skip = [&](const BoundPlan& group) {
     return std::ranges::all_of(group.keys, [](const auto& key) {
       return !key->type.is_nested() && GroupChoice::CanSkip(*key);
-    }) && std::ranges::all_of(group.values, [](const auto& value) {
-      return !value->left || (GroupChoice::CanSkip(*value->left) &&
-                              (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() <= 18));
+    }) && std::ranges::all_of(group.values, [&](const auto& value) {
+      return !value->left || (GroupChoice::CanSkip(*value->left) && (short_decimals(*value) || value->exact_sum || adds_short_decimals(group, *value)));
     });
   };
   auto keys = input.keys.size();
@@ -7130,7 +7138,7 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
     return !stage.aggregate && !stage.ExtendsRows() && !stage.single_row && stage.order.empty() && stage.predicates.empty() &&
            stage.distinct == BoundPlan::Distinct::None;
   };
-  if (streams(**next) && !(*next)->row_limit) {
+  while (streams(**next) && !(*next)->row_limit) {
     // Nor must a dropped group.
     if (!std::ranges::all_of((*next)->values, [](const auto& e) { return GroupChoice::CanSkip(*e); }) || ++next == end)
       return {};

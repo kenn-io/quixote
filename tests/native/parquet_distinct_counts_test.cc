@@ -47,6 +47,15 @@ class Tables {
     return two;
   }
 
+  // How many rows the first of two groupings gives.
+  uint64_t PairsForLimit(const std::string& sql) {
+    const auto profile = *session_.Sql(sql).Collect({.profile = true}).profile();
+    std::vector<uint64_t> rows;
+    for (const auto& step : profile.operators) if (step.name == "GroupBy") rows.push_back(step.rows_out);
+    CHECK(rows.size() == 2);
+    return *std::ranges::max_element(rows);
+  }
+
   // What the query says if it fails, and where. The lines after the first one quote it.
   std::string Error(const std::string& sql, const std::string& table) {
     try { Run(sql, table); } catch (const EngineError& error) { return std::string(error.what()).substr(0, std::string_view(error.what()).find('\n')); }
@@ -119,6 +128,8 @@ void LargeNumbersAddUp(const Folder& folder) {
     CHECK(two_steps("sum(v) AS sv", "GROUP BY k HAVING sum(v) > 0 AND avg(v) < 1e18"));
     CHECK(tables.TwoSteps("SELECT k, count(DISTINCT x) AS xs, sum(v) AS sv, avg(u) AS au FROM {} GROUP BY k ORDER BY sv DESC, k LIMIT 9"));
     CHECK(tables.TwoSteps("SELECT k, count(DISTINCT x) AS xs, avg(v) AS av FROM {} GROUP BY k ORDER BY av, k LIMIT 9"));
+    // A LIMIT needs only a few groups, so the first step can drop the rows of the others.
+    for (const std::string values : {"count(*)", "sum(near)", "avg(near)", "avg(v)", "avg(u)", "avg(d)", "sum(some)", "avg(some)"}) CHECK(tables.PairsForLimit("SELECT k, count(DISTINCT x) AS xs, " + values + " AS s FROM file GROUP BY k LIMIT 2") < 20);
     // Only the whole sum has to fit, and the error is that of one step, also if a condition drops the group.
     for (const std::string sum : {"sum(u)", "sum(abs(v))", "sum(-abs(v))", "sum(CASE WHEN k = 7 THEN abs(v) END)"})
       for (const std::string rest : {"", " HAVING count(*) < 0", " ORDER BY k LIMIT 2"}) {
