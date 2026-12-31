@@ -138,7 +138,7 @@ SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a LEFT JOIN b ON a.k
 invalid cast: a string cannot be converted to int32
 
 query
-SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a LEFT JOIN b ON a.k = b.k AND CASE WHEN b.short IS NULL THEN a.x > b.x ELSE false END
+SELECT count(*) AS n, count(b.id) AS j, sum(b.id)::BIGINT AS q, sum(length(a.long))::BIGINT AS l FROM a LEFT JOIN b ON a.k = b.k AND CASE WHEN b.short IS NULL THEN a.x > b.x ELSE false END
 ----
-n int64  l int64
-3000     100830
+n int64  j int64  q int64  l int64
+3000     657      658197   100830
