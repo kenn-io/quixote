@@ -1864,9 +1864,7 @@ void RuntimeAccess::CheckOpen(const Session& session) {
 }
 void RuntimeAccess::LetQueriesGrow(const Session& session) noexcept { session.state_->default_limit = true; }
 uint64_t RuntimeAccess::MostMemory(const SessionBinding& binding, std::optional<uint64_t> override) {
-  // Half: with more, a second and a third query would find less than the quarter that each begins with, and the system would
-  // have less memory to keep files in.
-  return !override && binding.session->default_limit ? binding.runtime->memory_limit() / 2 : 0;
+  return !override && binding.session->default_limit ? binding.runtime->memory_limit() / 16 * kMostSixteenths : 0;
 }
 std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
   return session.state_->catalog;

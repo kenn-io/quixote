@@ -52,6 +52,8 @@ struct Machine {
 };
 
 constexpr uint64_t kMiB = 1 << 20;
+// What a query gets at most of the memory of its runtime.
+constexpr uint64_t Most(uint64_t limit) { return limit / 16 * kMostSixteenths; }
 const std::string kGroups = "SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u";
 struct Rows {
   Rows(size_t threads, uint64_t limit, bool disk = true, size_t rows = 200'000)
@@ -83,7 +85,7 @@ struct Rows {
 };
 
 // Each kind goes to disk with a quarter of so many MiB, and stays in memory with half. Without a directory it fails with a quarter
-// of `alone`, and half is enough.
+// of `alone`, and half is enough. So it does not matter here whether a query can get half or more.
 struct Kind { std::string name, sql; uint64_t disk, alone; };
 const std::vector<Kind> kKinds{{"groups", kGroups, 64, 64},
                                {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t", 192, 96},
@@ -91,7 +93,7 @@ const std::vector<Kind> kKinds{{"groups", kGroups, 64, 64},
                                {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u", 64, 40},
                                {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t", 80, 32}};
 
-void ItGetsHalfBeforeItGoesToDisk() {
+void ItGetsMoreBeforeItGoesToDisk() {
   const Machine machine;
   for (const auto& kind : kKinds) {
     const auto fail = [&](const std::string& what) { throw std::runtime_error(kind.name + ": " + what); };
@@ -104,17 +106,17 @@ void ItGetsHalfBeforeItGoesToDisk() {
     if (Machine::asked != before) fail("a set limit asks the system");
     const auto usual = rows.Run(rows.usual, kind.sql);
     if (!usual.sums || !usual.sums->SameRows(*set.sums)) fail("other rows");
-    if (usual.written || usual.reserved <= limit / 4 || usual.reserved > limit / 2) fail(std::to_string(usual.written) + " bytes on disk with a limit of " + std::to_string(usual.reserved));
+    if (usual.written || usual.reserved <= limit / 4 || usual.reserved > Most(limit)) fail(std::to_string(usual.written) + " bytes on disk with a limit of " + std::to_string(usual.reserved));
   }
 }
 
-void ItGetsHalfBeforeItFails() {
+void ItGetsMoreBeforeItFails() {
   const Machine machine;
   for (const auto& kind : kKinds) {
     const Rows rows(4, kind.alone * kMiB, false);
     if (rows.Run(rows.set, kind.sql).sums) throw std::runtime_error(kind.name + ": a quarter is enough");
     const auto usual = rows.Run(rows.usual, kind.sql);
-    if (!usual.sums || usual.reserved > kind.alone * kMiB / 2) throw std::runtime_error(kind.name + ": half is not enough");
+    if (!usual.sums || usual.reserved > Most(kind.alone * kMiB)) throw std::runtime_error(kind.name + ": more is not enough");
   }
 }
 
@@ -143,7 +145,7 @@ void WhoGetsNoMore() {
   RuntimeAccess::LetQueriesGrow(session);
   session.RegisterQuery("t", session.FromSource(std::make_shared<BatchesSource>(rows.usual.Sql("SELECT v, u FROM t").Collect())));
   CHECK(reserved(rows, session, kGroups) == quarter);
-  // Results that the application keeps take a third of the memory, so half and a quarter for the next query do not fit any more.
+  // Results that the application keeps take a third of the memory, so there is less for a query that grows.
   std::optional<Table> kept = rows.set.Sql("SELECT v, u FROM t").Collect();
   const auto held = rows.runtime->stats().held_bytes;
   CHECK(held > 0 && rows.usual.Sql(kGroups).Collect({.profile = true}).profile()->peak_reserved_bytes <= limit - limit / 4 - held);
@@ -155,8 +157,8 @@ RowSums Sums(const Table& table) {
   return sums;
 }
 
-// After any number of steps of a large query, three others arrive. The second and the third one begin at once, as if the first had
-// not grown, and have their quarter. Only the fourth can wait, for one of them to end. All of them end, with the same rows.
+// After any number of steps of a large query, three others arrive. The next one always begins at once, as if the first had not
+// grown, and has its quarter. The others do if there is one for them, or wait for one of these to end. All end, with the same rows.
 void OthersComeAtAnyTime() {
   const Machine machine;
   constexpr uint64_t limit = 32 * kMiB, quarter = limit / 4;
@@ -191,7 +193,7 @@ void OthersComeAtAnyTime() {
       const auto all = runtime->stats().active_reserved_bytes;
       if (!ended) {
         // Nobody has less than a quarter, and together they have no more than there is.
-        if (first < quarter || first > limit / 2 || all != first + (first > quarter ? 2 : 3) * quarter)
+        if (first < quarter || first > Most(limit) || all != first + std::min<uint64_t>(3, (limit - first) / quarter) * quarter || all < first + quarter)
           throw std::runtime_error("after " + std::to_string(steps) + " steps one query has " + std::to_string(first / kMiB) + " MiB, and with the others it is " + std::to_string(all / kMiB));
         ++(first > quarter ? grown : not_yet);
       }
@@ -223,7 +225,7 @@ void FourProcessesDoNotTakeTooMuch() {
   for (int i = 0; i < 4; ++i) {
     ledgers.push_back(std::make_shared<MemoryLedger>());
     ledgers.back()->memory_limit = limit;
-    budgets.push_back(std::make_shared<QueryBudget>(ledgers.back(), quarter, std::nullopt, nullptr, limit / 2));
+    budgets.push_back(std::make_shared<QueryBudget>(ledgers.back(), quarter, std::nullopt, nullptr, Most(limit)));
   }
   std::vector<std::vector<MutableBuffer>> used(4);
   const auto in_use = [&] { uint64_t all = 0; for (const auto& ledger : ledgers) all += ledger->Working(); return all; };
@@ -240,15 +242,15 @@ void FourProcessesDoNotTakeTooMuch() {
     if (in_use() > memory) throw std::runtime_error("together they use " + std::to_string(in_use() / kMiB) + " of " + std::to_string(memory / kMiB) + " MiB");
   }
   // Each has its quarter in any case, and together they have used what was left for them.
-  for (const auto& budget : budgets) CHECK(budget->state()->limit >= quarter && budget->state()->limit <= limit / 2);
+  for (const auto& budget : budgets) CHECK(budget->state()->limit >= quarter && budget->state()->limit <= Most(limit));
   CHECK(in_use() >= limit);
 }
 }  // namespace
 
 int main() {
   try {
-    RUN(ItGetsHalfBeforeItGoesToDisk());
-    RUN(ItGetsHalfBeforeItFails());
+    RUN(ItGetsMoreBeforeItGoesToDisk());
+    RUN(ItGetsMoreBeforeItFails());
     RUN(WhoGetsNoMore());
     RUN(OthersComeAtAnyTime());
     RUN(FourProcessesDoNotTakeTooMuch());

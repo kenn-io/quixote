@@ -144,11 +144,12 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run, also while a stream waits. A query that is alone can get
+  up to three quarters
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
-that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
-`runtime.memory_limit`, as long as no other query waits, a quarter stays free for the next one,
+that writes a file or a table asks for more before it goes to disk or fails. It gets up to three
+quarters of `runtime.memory_limit`, as long as no other query waits, a quarter stays free for the next one,
 and the machine has that much memory left. A stream stays at a quarter, and so does a query that
 reads from your own code. `result.profile.memory_limit` says what a query had in the end.
 
@@ -156,7 +157,7 @@ A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a
 `query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
 `query_memory_limit=runtime.memory_limit // 4`.
 
-With these defaults, three or four large queries reserve all the memory that queries can
+With these defaults, two to four large queries reserve all the memory that queries can
 have. The next query waits until one of them ends, even if it only looks up one row. If
 small queries run beside large ones, give the large ones a session with a lower limit:
 

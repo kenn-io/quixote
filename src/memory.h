@@ -109,6 +109,11 @@ class MetadataCharge {
   uint64_t bytes_;
 };
 
+// How much of the runtime's memory a query gets at most that is alone and of which nobody has set the limit, in sixteenths. It
+// begins with four, and as many always stay free for the next query, so twelve are the most that can have a use. With eight, a
+// second and a third one find a quarter beside it.
+constexpr uint64_t kMostSixteenths = 12;
+
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState();

@@ -605,10 +605,10 @@ minimum progress capacity before starting it; otherwise fail the request.
 
 If nobody has set the limit of a query, its budget is the usual quarter of R, and that can
 rise (`BudgetState::AskForMore`). The query asks where a stage would go to disk, and before
-an allocation would fail. It gets R/16 at a time, up to R/2, if no query waits for admission,
+an allocation would fail. It gets R/16 at a time, up to `kMostSixteenths`, if no query waits for admission,
 if R/4 stays unreserved after that, and if the system says that the memory is there, and as
 much again for three more processes: these do not know of each other, and what one takes shows
-only when it uses it. So a second and a third query begin as if the first had not grown.
+only when it uses it. So a second query always begins as if the first had not grown.
 Memory is never taken back, because a stage that has decided to stay in memory cannot always
 go to disk later. That is why a query must come to its end by itself to get more. A stream can
 stay open for ever, and code of the application can start another query and wait for it.

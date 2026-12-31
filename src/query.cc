@@ -1157,7 +1157,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual);
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options));
   return SinkExecution(std::move(execution));
 }
 

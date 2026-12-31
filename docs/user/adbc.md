@@ -69,7 +69,7 @@ on memory is a number of bytes: `"64 MiB"`, as in Python, is an error here.
 quixote.adbc.connect(db_kwargs={"quixote.memory_limit": str(64 * 1024 * 1024)})
 ```
 
-This gives each query 16 MiB, a quarter, and up to half to a statement such as `INSERT` or
+This gives each query 16 MiB, a quarter, and up to 48 MiB to a statement such as `INSERT` or
 `CREATE TABLE ... AS` that is [alone](python.md#runtimes-sessions-and-limits). Read resolved values with
 `AdbcDatabaseGetOption` or `AdbcDatabaseGetOptionInt`.
 
