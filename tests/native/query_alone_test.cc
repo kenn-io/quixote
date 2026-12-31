@@ -85,7 +85,8 @@ struct Rows {
     CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
     return out;
   }
-  std::shared_ptr<Runtime> Make(const RuntimeOptions& options, bool in_order) {
+  std::shared_ptr<Runtime> Make(RuntimeOptions options, bool in_order) {
+    options.kept_memory_limit = 0;  // Kept memory asks the system too, and here only the queries count.
     if (!in_order) return MakeTestRuntime(options);
     const auto [made, by] = ChosenOrder::Make(options);
     order = by;
