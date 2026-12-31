@@ -1,0 +1,144 @@
+# A join that tests a condition over both tables copies the columns that the condition reads, and the others only for the pairs that stay. So here are
+# columns of all kinds that only one of the two steps needs, and enough rows for several batches, on disk as well.
+statement ok
+CREATE TABLE a AS SELECT i AS id, (i * 7919 % 500)::INTEGER AS k, (i * 31 % 97)::SMALLINT AS x, CASE WHEN i % 5 > 0 THEN i % 89 END AS maybe, i % 3 = 0 AS yes,
+  CASE WHEN i % 11 > 0 THEN 'a' || i END AS short, repeat('long text ', i % 7) || i AS long, {'x': i % 13, 'name': 'n' || (i % 17)} AS pair, [i, NULL, i + 1] AS list FROM range(3000) AS r(i)
+
+statement ok
+CREATE TABLE b AS SELECT i AS id, (i * 104729 % 500)::INTEGER AS k, (i * 17 % 101)::BIGINT AS x, CASE WHEN i % 4 > 0 THEN i % 83 END AS maybe, i % 2 = 0 AS yes,
+  CASE WHEN i % 9 > 0 THEN 'b' || i END AS short, repeat('another one ', i % 5) || i AS long, {'x': i % 11, 'name': 'n' || (i % 19)} AS pair, [i % 6, i] AS list FROM range(2000) AS r(i)
+
+# All columns are only in the result.
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS i, sum(b.id)::BIGINT AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m, count(a.short) AS s, count(b.short) AS t, sum(a.pair.x)::BIGINT AS u, sum(b.pair.x)::BIGINT AS v, sum(a.list[3])::BIGINT AS w, sum(b.list[1])::BIGINT AS z, count(*) FILTER (WHERE a.yes) AS y
+FROM a JOIN b ON a.k = b.k AND a.x < b.x
+----
+n int64  i int64  j int64  l int64  m int64  s int64  t int64  u int64  v int64  w int64  z int64  y int64
+6167     9251650  6166650  207208   169326   5594     5498     36899    30806    9257817  15738    2046
+
+# All kinds are in the condition.
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS i, sum(b.id)::BIGINT AS j FROM a JOIN b ON a.k = b.k AND a.long < b.long || 'x' AND a.pair.x >= b.pair.x AND a.yes <> b.yes AND coalesce(a.maybe, 0) <> coalesce(b.maybe, 1) AND a.list[1] > b.list[2]
+----
+n int64  i int64  j int64
+317      603834   252574
+
+# A column is in both, in one of them, or in none.
+query
+SELECT a.id AS i, b.id AS j, a.short AS s, b.short AS t, a.pair AS u, b.list AS v FROM a JOIN b ON a.k = b.k AND a.pair.name = b.pair.name AND a.x > b.x + 60 ORDER BY i, j LIMIT 4
+----
+i int64  j int64  s utf8  t utf8  u struct<x: int64, name: utf8>  v list<item: int64>
+287      357      a287    b357    {x: 1, name: "n15"}             [3, 357]
+484      1224     NULL    NULL    {x: 3, name: "n8"}              [0, 1224]
+503      333      a503    NULL    {x: 9, name: "n10"}             [3, 333]
+575      1325     a575    b1325   {x: 3, name: "n14"}             [5, 1325]
+
+# Rows without a partner.
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(a.id)::BIGINT AS p, sum(b.id)::BIGINT AS q, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m, sum(a.pair.x)::BIGINT AS u, sum(b.list[2])::BIGINT AS v FROM a LEFT JOIN b ON a.k = b.k AND a.x > b.x + 70
+----
+n int64  i int64  j int64  p int64  q int64  l int64  m int64  u int64  v int64
+3051     3051     432      4575568  425819   102466   11850    18262    425819
+
+# The condition reads one side only.
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a LEFT JOIN b ON a.k = b.k AND a.x > 90
+----
+n int64  i int64  j int64  l int64  m int64
+3558     3558     744      119592   20275
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a LEFT JOIN b ON a.k = b.k AND b.short > 'b19'
+----
+n int64  i int64  j int64  l int64  m int64
+5388     5388     5322     181133   143790
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(a.id)::BIGINT AS p, sum(b.id)::BIGINT AS q, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m, sum(a.pair.x)::BIGINT AS u, sum(b.list[2])::BIGINT AS v FROM a RIGHT JOIN b ON a.k = b.k AND a.x > b.x + 70
+----
+n int64  i int64  j int64  p int64  q int64  l int64  m int64  u int64  v int64
+2089     432      2089     647129   2087107  14380    57320    2589     2087107
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a RIGHT JOIN b ON a.k = b.k AND a.x > 90
+----
+n int64  i int64  j int64  l int64  m int64
+2060     744      2060     25016    56535
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a RIGHT JOIN b ON a.k = b.k AND b.short > 'b19'
+----
+n int64  i int64  j int64  l int64  m int64
+6435     5322     6435     178885   174715
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(a.id)::BIGINT AS p, sum(b.id)::BIGINT AS q, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m, sum(a.pair.x)::BIGINT AS u, sum(b.list[2])::BIGINT AS v FROM a FULL JOIN b ON a.k = b.k AND a.x > b.x + 70
+----
+n int64  i int64  j int64  p int64  q int64  l int64  m int64  u int64  v int64
+4708     3051     2089     4575568  2087107  102466   57320    18262    2087107
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a FULL JOIN b ON a.k = b.k AND a.x > 90
+----
+n int64  i int64  j int64  l int64  m int64
+4874     3558     2060     119592   56535
+
+query
+SELECT count(*) AS n, count(a.id) AS i, count(b.id) AS j, sum(length(a.long))::BIGINT AS l, sum(length(b.long))::BIGINT AS m FROM a FULL JOIN b ON a.k = b.k AND b.short > 'b19'
+----
+n int64  i int64  j int64  l int64  m int64
+6501     5388     6435     181133   174715
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS i, sum(length(long))::BIGINT AS l, sum(pair.x)::BIGINT AS u FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.k = b.k AND a.x > b.x + 70)
+----
+n int64  i int64  l int64  u int64
+381      570061   12744    2312
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS i, sum(length(long))::BIGINT AS l, sum(pair.x)::BIGINT AS u FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.k = b.k AND a.long > b.long)
+----
+n int64  i int64  l int64  u int64
+353      524132   1281     2117
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS i, sum(length(long))::BIGINT AS l, sum(pair.x)::BIGINT AS u FROM b WHERE EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.x > b.x + 70)
+----
+n int64  i int64  l int64  u int64
+343      337712   9420     1728
+
+# Without a key.
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS i, sum(length(b.long))::BIGINT AS l FROM a JOIN b ON a.x > b.x + 90 AND a.id < 200
+----
+n int64  i int64  l int64
+900      85280    24681
+
+# A condition that can fail does so for a pair that has the key, and for no other. Another part of it can leave the pair out.
+query
+SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a JOIN b ON a.k = b.k AND a.id < 1500 AND b.id < 1500 AND (9223372036854775807 - 3000) + a.id > b.id
+----
+n int64  l int64
+4500     149520
+
+statement error Invalid
+SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a JOIN b ON a.k = b.k AND 9223372036854775807 - 2990 + a.id > b.id
+----
+integer overflow
+
+# Both parts fail for the first pair, and the first one says why.
+statement error Invalid
+SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a JOIN b ON a.k = b.k AND 9223372036854775807 + a.x + b.x > 0 AND CAST(b.long AS INTEGER) > a.id
+----
+integer overflow
+
+statement error Invalid
+SELECT count(*) AS n, sum(length(a.long))::BIGINT AS l FROM a LEFT JOIN b ON a.k = b.k AND CAST(b.short AS INTEGER) > a.id
+----
+invalid cast: a string cannot be converted to int32
+
+query
+SELECT count(*) AS n, count(b.id) AS j, sum(b.id)::BIGINT AS q, sum(length(a.long))::BIGINT AS l FROM a LEFT JOIN b ON a.k = b.k AND CASE WHEN b.short IS NULL THEN a.x > b.x ELSE false END
+----
+n int64  j int64  q int64  l int64
+3000     657      658197   100830

@@ -217,3 +217,20 @@ def test_errors(session):
         back.window_join(trades, volume, on="ts", by="sym", start=qe.col("back"), end=0)
     since = back.window_join(trades, volume, on="ts", by="sym", start=qe.col("ts") - qe.col("back"), end=0).collect().to_arrow()
     assert since["volume"].to_pylist() == [151, 7, None] and since.column_names == ["id", "sym", "ts", "back", "volume"]
+
+
+def test_an_aggregate_does_not_read_the_left_row(session):
+    news, trades = session.from_arrow(NEWS.append_column("limit", pa.array([2.5, 2.5, 2.5]))), session.from_arrow(TRADES)
+    price, limit = qe.col("price"), qe.col("limit")
+
+    def join(aggregate):
+        return news.window_join(trades, aggregate.alias("x"), on="ts", by="sym", start=-5 * MINUTE, end=0)
+    for aggregate in ((price - limit).avg(), qe.if_else(price <= limit, qe.col("size"), 0).sum(), price.avg() - (price - limit).max()):
+        with pytest.raises(ValueError, match=r"'limit' is a column of the left rows, .* as in bid.avg\(\) - limit\. For a value of both sides"):
+            join(aggregate)
+    with pytest.raises(ValueError, match="unknown field: nobody"):
+        join(qe.col("nobody").sum())
+    assert join(price.avg() - limit).to_arrow()["x"].to_pylist() == [-0.5, 2.5, None]
+    # Both sides have an id then, and that of the other side counts.
+    ids = session.from_arrow(TRADES.append_column("id", pa.array([10, 20, 30, 40, 50])))
+    assert news.window_join(ids, qe.col("id").sum().alias("x"), on="ts", by="sym", start=-5 * MINUTE, end=0).to_arrow()["x"].to_pylist() == [80, 20, None]

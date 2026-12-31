@@ -1,0 +1,137 @@
+# Counts, least and greatest values above a UNION ALL. Of whole files the metadata know them, also if the statement asks for
+# more than that, or if one of the branches has to be read.
+
+statement ok
+CREATE TABLE y1 AS SELECT * FROM (VALUES (1, 10, 'pear', DATE '2021-01-05', 1.5, 2.0::DOUBLE), (2, NULL, 'apple', DATE '2021-12-31', 9.25, 'nan'::DOUBLE), (3, 7, NULL, NULL, -3.5, 4.0)) AS v(id, n, name, day, price, x)
+
+statement ok
+CREATE TABLE y2 AS SELECT * FROM (VALUES (4, NULL::INTEGER, 'fig', DATE '2022-02-01', 0.0, 8.5::DOUBLE), (5, NULL, 'quince', DATE '2022-02-02', 1.0, -1.0)) AS v(id, n, name, day, price, x)
+
+statement ok
+CREATE TABLE y3 AS SELECT * FROM y1 WHERE id > 100
+
+query
+SELECT count(*) AS rows, count(n) AS n, min(id) AS a, max(id) AS b, min(name) AS c, max(name) AS d, min(day) AS e, max(day) AS f, min(price) AS g, max(price) AS h FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2 UNION ALL SELECT * FROM y3) t
+----
+rows int64  n int64  a int64  b int64  c utf8  d utf8  e date32    f date32    g decimal128(3, 2)  h decimal128(3, 2)
+5           2        1        5        apple   quince  2021-01-05  2022-02-02  -3.50               9.25
+
+# A sum needs the rows, and so does a value that can be NaN. The other columns do not come with them.
+query
+SELECT sum(id)::BIGINT AS s, count(name) AS n, min(day) AS a, max(day) AS b, count(*) AS rows, max(x) AS x, min(x) AS y, avg(price) AS p FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t
+----
+s int64  n int64  a date32    b date32    rows int64  x float64  y float64  p float64
+15       4        2021-01-05  2022-02-02  5           nan        -1.0       1.65
+
+query
+SELECT count(n) AS n, max(n) AS a, sum(n)::BIGINT AS s, max(id) AS b FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t
+----
+n int64  a int64  s int64  b int64
+2        10       17       5
+
+# No rows, only NULLs, and both beside each other.
+query
+SELECT count(*) AS rows, count(id) AS n, min(id) AS a, max(name) AS b FROM (SELECT * FROM y3 UNION ALL SELECT * FROM y3) t
+----
+rows int64  n int64  a int64  b utf8
+0           0        NULL     NULL
+
+query
+SELECT count(*) AS rows, count(n) AS n, min(n) AS a, max(n) AS b, sum(id)::BIGINT AS s FROM (SELECT * FROM y2 UNION ALL SELECT * FROM y3) t
+----
+rows int64  n int64  a int64  b int64  s int64
+2           0        NULL     NULL     9
+
+# Each branch computes a value in its own way: one that rises, one that falls, constants, and one that needs each row.
+query
+SELECT min(v) AS a, max(v) AS b, count(v) AS n FROM (SELECT id::BIGINT AS v FROM y1 UNION ALL SELECT -id::BIGINT FROM y2 UNION ALL SELECT 40 FROM y1 UNION ALL SELECT -99 FROM y3 UNION ALL SELECT NULL FROM y1) t
+----
+a int64  b int64  n int64
+-5       40       8
+
+query
+SELECT min(v) AS a, max(v) AS b, count(v) AS n, count(*) AS rows FROM (SELECT id AS v FROM y1 UNION ALL SELECT id * id FROM y2 UNION ALL SELECT n FROM y1) t
+----
+a int64  b int64  n int64  rows int64
+1        25       7        8
+
+query
+SELECT year, min(part) AS a, max(part) AS b FROM (SELECT min(year) AS year, max(part) AS part FROM (SELECT 2021 AS year, 'first' AS part FROM y1 UNION ALL SELECT 2022, 'second' FROM y2 UNION ALL SELECT 1900, 'zero' FROM y3) t) u GROUP BY year
+----
+year int64  a utf8  b utf8
+2021        second  second
+
+# Values that fall where the column rises. A SMALLINT cannot overflow here, so nobody has to look at the rows.
+statement ok
+CREATE TABLE small AS SELECT id::SMALLINT AS k FROM y1 UNION ALL SELECT NULL
+
+query
+SELECT min(v) AS a, max(v) AS b, count(v) AS n, min(d) AS c, max(d) AS e FROM (SELECT 10 - k::BIGINT AS v, DATE '2024-03-01' - k::INTEGER AS d FROM small UNION ALL SELECT k::BIGINT * -7, DATE '2024-01-01' + k::INTEGER FROM small) t
+----
+a int64  b int64  n int64  c date32    e date32
+-21      9        6        2024-01-02  2024-02-29
+
+query
+SELECT min(-v) AS a, max(5 - v) AS b, sum(w)::BIGINT AS s FROM (SELECT k::BIGINT AS v, k::INTEGER AS w FROM small UNION ALL SELECT 2 * k::BIGINT, 1 FROM small) t
+----
+a int64  b int64  s int64
+-6       4        10
+
+# The same type in the end, but not in each branch. The total asks for a computed value too.
+query
+SELECT min(v) AS a, max(v) AS b, max(v + 1) AS c, count(v + 1) AS n FROM (SELECT id::SMALLINT AS v FROM y1 UNION ALL SELECT id::INTEGER FROM y2) t
+----
+a int32  b int32  c int64  n int64
+1        5        6        5
+
+query
+SELECT min(v) AS a, max(v) AS b, count(v) AS n FROM (SELECT id AS v FROM y1 UNION ALL SELECT price FROM y2 UNION ALL SELECT x FROM y2) t
+----
+a float64  b float64  n int64
+-1.0       8.5        7
+
+# With conditions, below and above.
+query
+SELECT count(*) AS rows, min(day) AS a, max(name) AS b FROM (SELECT * FROM y1 WHERE id >= 1 UNION ALL SELECT * FROM y2 WHERE id = 4 UNION ALL SELECT * FROM y2 WHERE id > 77) t
+----
+rows int64  a date32    b utf8
+4           2021-01-05  pear
+
+query
+SELECT count(*) AS rows, min(day) AS a, max(name) AS b, count(DISTINCT day) AS d FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t WHERE id > 1
+----
+rows int64  a date32    b utf8  d int64
+4           2021-12-31  quince  3
+
+query
+SELECT count(*) FILTER (WHERE id > 1) AS f, max(id) FILTER (WHERE name IS NOT NULL) AS a, max(id) AS b, count(name) AS n FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t
+----
+f int64  a int64  b int64  n int64
+4        5        5        4
+
+# A union in a union, a branch that is not a file, and a total that others read.
+query
+SELECT count(*) AS rows, min(v) AS a, max(w) AS b FROM (SELECT v, w FROM (SELECT id AS v, name AS w FROM y1 UNION ALL SELECT id + 10, name FROM y2) a WHERE v <> 2 UNION ALL SELECT w, v FROM (SELECT name AS v, id AS w FROM y2 UNION ALL SELECT 'zzz', 0 FROM y1) b UNION ALL (SELECT id, name FROM y1 ORDER BY id LIMIT 1) UNION ALL SELECT max(id), min(name) FROM y2) t
+----
+rows int64  a int64  b utf8
+11          0        zzz
+
+query
+SELECT id, last, names FROM y1, (SELECT max(day) AS last, count(name) AS names FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t) u WHERE day < last ORDER BY id
+----
+id int64  last date32  names int64
+1         2022-02-02   4
+2         2022-02-02   4
+
+query
+SELECT a - b AS days, (SELECT count(day) FROM (SELECT day FROM y1 UNION ALL SELECT day FROM y2) t) AS n FROM (SELECT max(day) AS a, min(day) AS b FROM (SELECT * FROM y1 UNION ALL SELECT * FROM y2) t HAVING count(*) > 4) u
+----
+days int64  n int64
+393         4
+
+# The least value is there, but the sum does not fit. DuckDB has 128 bits for it.
+skipif duckdb
+statement error Invalid
+SELECT min(id) AS a, sum(big) AS s FROM (SELECT id, 9223372036854775807 AS big FROM y1 UNION ALL SELECT id, 1 FROM y2) t
+----
+a sum of integers does not fit into 64 bits

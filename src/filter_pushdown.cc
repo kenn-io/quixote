@@ -5,6 +5,7 @@
 #include "query.h"
 #include "scan_predicate.h"
 #include "some_rows.h"
+#include "sql/cardinality.h"
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
@@ -170,6 +171,19 @@ class Pusher {
   explicit Pusher(bool overflows) : overflows_(overflows) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
+  // What conditions on the rows of a stage say about the rows that pass its own conditions.
+  WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
+    WaitingConditions below{{}, conditions.values};
+    if (!LetsThrough(stage)) return below;
+    for (const auto& condition : conditions.exprs) {
+      bool all = true;
+      VisitColumnRefs(*condition, [&](size_t c) { all = all && (c >= WaitingConditions::kFirstValue || !stage.order.empty() || ColumnBelow(stage, c)); });
+      auto moved = Below(stage, {condition, 0});
+      below.Add(*condition, moved ? std::move(moved->expr) : nullptr, all ? WaitingConditions::Copy::Complete : WaitingConditions::Copy::Weaker);
+    }
+    return below;
+  }
+
   // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
   JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
     const auto found = wanted_.find(result);
@@ -276,20 +290,24 @@ class Pusher {
     return std::ranges::any_of(keys, [](const auto& key) { return key->type.has_byte_offsets(); }) ? 48 : 4;
   }
 
+  // The column of the rows that a stage reads which it hands on as this one, or none if it computes it.
+  static std::optional<size_t> ColumnBelow(const BoundPlan& stage, size_t c) {
+    const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
+    const auto& columns = stage.aggregate ? stage.keys : stage.values;
+    // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
+    // and shows one of them.
+    if (c >= columns.size() || columns[c]->op != Op::Column) return {};
+    if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
+    return columns[c]->column;
+  }
+
   // The condition on the rows that the stage reads. None if it says something else there.
   static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
     if (!stage.order.empty()) return condition;
     const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
-    const auto& columns = stage.aggregate ? stage.keys : stage.values;
-    auto expr = Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
-      // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
-      // and shows one of them.
-      if (c >= columns.size() || columns[c]->op != Op::Column) return {};
-      if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
-      return columns[c]->column;
-    });
+    auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); });
     if (!expr) return {};
-    return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
+    return Condition{std::move(*expr), groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves};
   }
 
   // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
@@ -740,6 +758,83 @@ class UnionFilter {
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
 };
 }  // namespace
+
+WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> stages, WaitingConditions conditions) {
+  const Pusher pusher(false);
+  for (const auto& stage : stages) {
+    if (conditions.empty()) break;
+    // The stage's own conditions come first, and nothing here copies them.
+    WaitingConditions own;
+    for (const auto& predicate : stage->predicates) own.Add(*predicate, nullptr, WaitingConditions::Copy::Weaker);
+    conditions = own.closed ? WaitingConditions{} : pusher.Through(*stage, conditions);
+  }
+  return conditions;
+}
+
+WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later, const std::shared_ptr<OnlyRow>& row) {
+  WaitingConditions out{{}, later.values};
+  const bool every_pair = join.type == JoinType::Inner || join.type == JoinType::Cross;
+  // The other joins give right rows that have no left one, which are more if a left row is missing. One that adds up a range of
+  // time can fail.
+  if ((!every_pair && join.type != JoinType::Left && join.type != JoinType::LeftSemi && join.type != JoinType::LeftAnti) ||
+      (join.asof && join.asof->aggregates)) return out;
+  const size_t left_columns = join.left.plan->schema.fields.size();
+  // `output` tells whether the condition reads the rows that the join gives, and not all columns of both sides.
+  const auto add = [&](const ExprPtr& condition, bool output) {
+    if (out.closed) return;
+    bool all = true, reads_value = false;
+    const auto place = [&](size_t c) -> std::optional<size_t> {
+      if (c >= WaitingConditions::kFirstValue) return c;
+      if (output && !join.output_columns.empty()) c = join.output_columns.at(c);
+      if (c < left_columns) return c;
+      if (!row) return {};
+      c -= left_columns;
+      auto value = std::ranges::find_if(out.values, [&](const auto& v) { return v.row == row && v.column == c; });
+      if (value == out.values.end()) {
+        row->Want(c);
+        value = out.values.insert(value, {row, c});
+      }
+      return WaitingConditions::kFirstValue + (value - out.values.begin());
+    };
+    VisitColumnRefs(*condition, [&](size_t c) {
+      const auto at = place(c);
+      all = all && at;
+      reads_value = reads_value || (at && *at >= WaitingConditions::kFirstValue);
+    });
+    // One that reads the rows alone is tested where the planner wanted it.
+    auto moved = all && reads_value ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
+    if (moved && !FailsOnlyByValues(moved)) moved = nullptr;
+    out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
+  };
+  // For a condition that says nothing about the left rows of the join, but can fail.
+  const auto pass = [&](const std::vector<ExprPtr>& conditions) {
+    for (const auto& condition : conditions) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
+  };
+  const auto add_all = [&](const std::vector<ExprPtr>& conditions, bool output) {
+    Conditions parts;
+    for (const auto& condition : conditions) AddConjuncts(condition, parts);
+    for (const auto& part : parts) add(part.expr, output);
+  };
+  if (join.filter && every_pair) add_all(join.filter->predicates, false);
+  else if (join.filter) pass(join.filter->predicates);
+  if (Computes(above)) add_all(above.predicates, true);
+  else pass(above.predicates);
+  for (const auto& condition : Pusher(false).Through(above, later).exprs) add(condition, true);
+  return out;
+}
+
+bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
+  // To test a row in the scan took 68 instructions with one condition, and to give it to a join and to test it there 170.
+  constexpr double kMostLeft = 0.6;
+  if (IsInMemory(input)) {
+    auto all = own;
+    const auto before = own.empty() ? std::nullopt : CountInSample(input, own);
+    all.insert(all.end(), conditions.begin(), conditions.end());
+    const auto after = CountInSample(input, all);
+    return !after || static_cast<double>(after->passed) <= kMostLeft * static_cast<double>(before ? before->passed : after->all);
+  }
+  return !input.scan || sql::EstimateShare(*input.scan, own, conditions) <= kMostLeft;
+}
 
 void MoveFiltersIntoUnions(JoinChild& root, std::vector<SharedProducer>& producers) {
   if (!UnionFilter::Has(root) && std::ranges::none_of(producers, [](const auto& p) { return UnionFilter::Has({p.input, p.plan}); })) return;

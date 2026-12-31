@@ -48,6 +48,15 @@ struct ScanSummary {
   std::pmr::vector<Column> extremes;  // Two rows for each output: its least and its greatest value, or two NULLs.
   std::pmr::vector<uint64_t> present;  // For each output, how many values are not NULL.
 };
+// What metadata say of all values of a column.
+struct ColumnTotals {
+  uint64_t present = 0;  // How many are not NULL.
+  std::shared_ptr<const BoundExpr> least, greatest;  // Constants, or null if there is no value.
+};
+struct ScanTotals {
+  uint64_t rows = 0;
+  std::vector<std::optional<ColumnTotals>> columns;  // For each that was asked for. Nothing if the metadata do not tell.
+};
 struct ScanResult {
   ScanStatus status;
   // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
@@ -306,9 +315,10 @@ class ScanPlan {
   virtual CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // The first position from this one on whose row is not hidden. It can be behind the last one.
   virtual uint64_t NextVisible(uint64_t position) const { return position; }
-  // How many bytes the texts of a column, or in a nested one, take in the rows that the metadata do not rule out for these conditions. If a file does
-  // not say so, it is what the column takes there without compression. That is less only if texts repeat. Nothing without metadata.
-  virtual std::optional<double> TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
+  // How many bytes the texts of a column, or in a nested one, take at most in the rows that the metadata do not rule out for these conditions.
+  // It can be more, and is not `certain`, if a file has a text that repeats only once and does not say so, or does not have the column.
+  struct TextSize { double bytes = 0; bool certain = false; };
+  virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
@@ -346,6 +356,9 @@ class ScanPlan {
       const std::vector<bool>& /*wanted*/) const {
     return {};
   }
+  // What the metadata alone say of all rows, so that a query need not read them. It fails like a scan if a file is no longer
+  // the one that was planned. Nothing if that cannot be told, or if the metadata do not describe the rows of a query.
+  virtual std::optional<ScanTotals> Totals(std::span<const std::pair<size_t, SummaryNeed>> /*columns*/) const { return {}; }
   // Whether the rows are in memory, like those of a table.
   virtual bool IsInMemory() const { return false; }
   // So many rows from each of `begins`, which increase. A piece can come in several batches, and each says to which one it

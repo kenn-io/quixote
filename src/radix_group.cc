@@ -2407,7 +2407,14 @@ bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
   std::pmr::vector<uint32_t> hbuf(table_resource_);
   std::pmr::vector<uint32_t> gids(table_resource_);
   size_t drained = 0;
-  while (!part.queue.empty() && (drained == 0 || drained < max_rows)) {
+  // These rows go to disk because memory is short, and other partitions are still there. So the table takes only as many of them
+  // as fit. The caller writes it and comes back for the rest. Each context has a table like this.
+  const auto fits = [&](const StagedChunk& next) {
+    const auto arrays = targets_[p].state->GrowthOfPartition(next.count, false);
+    const auto lookup = part.swiss ? part.swiss->GrowthBytes(next.count) : 0;
+    return arrays.more + arrays.moved + lookup + next.text.size() <= FreeBytes() / (2 * workers_.size());
+  };
+  while (!part.queue.empty() && (drained == 0 || (drained < max_rows && fits(part.queue.back())))) {
     StagedChunk ch = std::move(part.queue.back());
     part.queue.pop_back();
     if (ch.queued_bytes) queued_bytes_.fetch_sub(ch.queued_bytes, std::memory_order_relaxed);

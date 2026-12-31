@@ -15,8 +15,8 @@ struct Input;
 // It has to run after everything that reasons about the plan. `input` is what the stages below read.
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input);
 struct TwoStepCosts {
-  // About what each row takes at most, if several threads share the work and no two rows have the same keys and x. The texts of the
-  // keys come on top. Nothing for texts in x, in min() or in max(): nobody knows how long they are.
+  // About what each row takes at most, if several threads share the work and no two rows have the same keys and x. The bytes of
+  // texts come on top. Nothing for lists, structs and maps: nobody knows how long they are.
   std::optional<uint64_t> row_bytes;
   // With fewer groups for each row, one step is faster. Each other aggregate has to be put together again for every pair.
   double least_groups;
