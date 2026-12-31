@@ -201,6 +201,8 @@ struct OutputState {
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;
+  // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
+  bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
