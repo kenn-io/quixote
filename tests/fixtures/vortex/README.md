@@ -15,5 +15,6 @@ share a mistake cannot validate each other, so `vortex_wrapper_test` reads them.
 Regenerate from the repository root:
 
 ```sh
-uv run --no-project tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
+uv run --locked --only-group vortex \
+  python -I tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
 ```
