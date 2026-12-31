@@ -3,7 +3,7 @@
 // one thread, whatever the order of the steps. With little memory a column can have a simpler encoding, as with one thread, and the
 // rows are the same. Or the write ends in the memory error.
 //
-//   parquet_write_groups_test      a sample of the orders, limits and requests, in about four seconds
+//   parquet_write_groups_test      a sample of the orders, limits and requests, in a few seconds
 //   parquet_write_groups_test all  many more orders and limits, and every request
 #include <algorithm>
 #include <filesystem>
@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -32,12 +33,12 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
-// The memory of a query that says no to `times` requests from number `first` on.
-struct Refused { size_t first = SIZE_MAX, times = 0; };
+// The memory of a query that says no to `times` requests from number `first` on, and to number `again`.
+struct Refused { size_t first = SIZE_MAX, times = 0, again = SIZE_MAX; };
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
-    if (++asked >= refused.first && asked - refused.first < refused.times) {
+    if (++asked == refused.again || (asked >= refused.first && asked - refused.first < refused.times)) {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
@@ -86,6 +87,9 @@ struct Outcome {
   std::string bytes;    // of the file, if it is complete
   std::optional<ErrorCode> error;
   size_t asked = 0, steps = 0, groups = 0;  // `groups` is the most at once.
+  // How many groups began beside one other at most, as long as three or more were usual: one that goes to the file can still
+  // be there when the next one begins.
+  size_t alone = 0;
   uint64_t spilled = 0;
 };
 
@@ -94,7 +98,7 @@ struct Setting {
   uint64_t seed = 0, limit = 64 << 20;
   Refused refused = {};
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
-  uint32_t group_rows = 500;
+  uint32_t group_rows = 500, page_rows = 128;
   std::filesystem::path disk = {};  // For a sort that does not fit.
 };
 
@@ -110,7 +114,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
     session.RegisterTable("t", Rows());
     ParquetWriteOptions options;
     options.row_group_rows = setting.group_rows;
-    options.page_rows = std::min(setting.group_rows, 128u);
+    options.page_rows = std::min(setting.group_rows, setting.page_rows);
     try {
       auto write = parquet_write::StartWrite(session.Sql(sql), file, options, {.memory_limit = setting.limit, .profile = true}, nullptr, [&](QueryBudget& budget) {
         if (state) return;
@@ -128,11 +132,17 @@ Outcome Write(const std::string& sql, const Setting& setting) {
       }
       const auto profile = write.Finish();
       for (const auto& step : profile->operators) out.spilled += step.spill_bytes_written;
-      std::map<uint64_t, int> at;
+      std::vector<std::pair<uint64_t, uint64_t>> spans;
       for (const auto& span : profile->spans)
-        if (std::string_view(span.name) == "ParquetWrite.RowGroup") ++at[span.start_ns], --at[span.end_ns];
-      int now = 0;
-      for (const auto& [time, change] : at) out.groups = std::max<size_t>(out.groups, now += change);
+        if (std::string_view(span.name) == "ParquetWrite.RowGroup") spans.emplace_back(span.start_ns, span.end_ns);
+      std::ranges::sort(spans);
+      std::vector<uint64_t> open;
+      for (const auto& [start, end] : spans) {
+        std::erase_if(open, [&](uint64_t other) { return other <= start; });
+        open.push_back(end);
+        out.groups = std::max(out.groups, open.size());
+        out.alone += open.size() < 3;
+      }
       CHECK(file->finished);
       out.bytes = std::move(file->bytes);
     } catch (const EngineError& error) {
@@ -246,6 +256,44 @@ void LastColumns() {
   }
 }
 
+// After a refused request there is one group at a time, until 16 have gone well. Several refusals at once count as one. Another one
+// before the 16 are complete begins them anew. If it comes when there are many groups again, it takes 32. With more threads, more
+// of these groups have begun before the refusal.
+void BackToManyGroups() {
+  const auto& sql = kSources[0];
+  // In small pages, so that many encoders are at work. A single one has nothing to give back.
+  const auto write = [&](size_t threads, uint64_t seed, Refused refused) {
+    return Setting{.threads = threads, .seed = seed, .refused = refused, .group_rows = 100, .page_rows = 20};
+  };
+  const auto expected = Write(sql, write(1, 0, {})).bytes;
+  const struct { size_t threads, once, twice; } cases[]{{4, 16, 45}, {16, 7, 28}};
+  for (const auto& c : cases) {
+    size_t once = 0, anew = 0, twice = 0;
+    for (uint64_t seed = 0; seed < (all ? 20 : 1); ++seed) {
+      const auto usual = Write(sql, write(c.threads, seed, {}));
+      CHECK(!usual.error && usual.groups > 3 && usual.alone < 4);
+      for (const size_t times : {1, 3}) for (const size_t later : {0, 60, 70, 80, 300, 400, 500}) {
+        const auto again = later ? usual.asked * (50 * times + later) / 1000 : SIZE_MAX;
+        Outcome got;
+        // If the stage before cannot do without the memory, the write ends in the error.
+        if (!Same(sql, write(c.threads, seed, {usual.asked * 50 * times / 1000, times, again}), expected, {ErrorCode::ResourceLimit}, &got)) continue;
+        const auto near = [&](size_t groups) { return got.alone + 3 >= groups && got.alone <= groups + 3; };
+        if (got.alone == usual.alone) continue;  // The query did without the memory.
+        if (near(c.once)) {
+          ++once;
+        } else if (later < 100) {
+          CHECK(later && got.alone > c.once && got.alone < c.once + 17);
+          ++anew;
+        } else {
+          CHECK(near(c.twice));
+          ++twice;
+        }
+      }
+    }
+    CHECK(once && anew && twice);
+  }
+}
+
 // Rows cannot be given back. So a further group must not begin if the stages before the writer, or the encoders of the groups that
 // are there, could need its memory. Each of these queries fails if the writer counts too little.
 void RoomForTheRows() {
@@ -330,6 +378,7 @@ int main(int argc, char**) {
   RUN(SameBytes());
   RUN(RefusedRequests());
   RUN(LastColumns());
+  RUN(BackToManyGroups());
   RUN(RoomForTheRows());
   RUN(RoomForTheFooter());
   RUN(WideTable());
