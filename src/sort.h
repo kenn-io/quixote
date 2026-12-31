@@ -8,12 +8,15 @@
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
+#include <optional>
 #include <ranges>
 #include <span>
+#include <utility>
 #include <vector>
 #include "batch.h"
 
 namespace quixote::detail {
+struct BoundPlan;
 struct SortRow { std::size_t batch; uint64_t row; };
 
 // NaN is the largest value and equals itself; -0.0 equals 0.0 (see FloatCompare).
@@ -39,6 +42,8 @@ struct SortStepRows {
   std::size_t spill_heap = 16384;
   // The bytes for each context that a sort leaves free while it takes in rows, if it can write to disk.
   std::size_t free = 16 << 20;
+  // The most bytes that a sort copies and writes to disk at once. That is a block of a run.
+  std::size_t piece = 256 << 10;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -56,6 +61,116 @@ std::atomic<uint64_t>& HeapsBytes();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);
+
+// How the rows of several batches compare, for a merge. Of each row that it looks at it makes a word for each of the first
+// keys. The order of two words is that of the keys. Two that are equal do not always mean equal keys: one can stand for a null,
+// a longer text or a decimal beyond 64 bits. Then, and for further keys, it compares the values.
+class KeyWords {
+ public:
+  static constexpr std::size_t most = 4;
+  // One key of a batch. The addresses stay valid as long as the batch does.
+  struct Source {
+    enum class Load : uint8_t { Bool, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Decimal, Text, LongText } load;
+    const std::byte* values = nullptr;
+    const std::byte* offsets = nullptr;
+    const uint8_t* valid = nullptr;  // Null if the batch has no nulls here.
+    uint64_t offset = 0;
+  };
+  struct Row {
+    std::span<const Column> columns;
+    uint64_t row = 0;
+    std::array<uint64_t, most> words{};
+    std::array<Source, most> sources{};
+  };
+  // Keeps the plan, whose order it follows.
+  explicit KeyWords(const BoundPlan& plan);
+  // For the first row of a batch, or one in another batch.
+  void Open(Row& row, const Batch& batch, uint64_t number) const;
+  // After `row.row` has changed.
+  void Read(Row& row) const {
+    for (std::size_t k = 0; k < count_; ++k) row.words[k] = Word(keys_[k], row.sources[k], row.row);
+  }
+  // `earlier` decides if all keys are equal.
+  bool Before(const Row& a, const Row& b, bool earlier) const {
+    for (std::size_t k = 0; k < count_; ++k) {
+      if (a.words[k] != b.words[k]) return a.words[k] < b.words[k];
+      if (IsOpen(keys_[k], a.words[k])) return BeforeByValue(k, a, b, earlier);
+    }
+    return count_ == keys() ? earlier : BeforeByValue(count_, a, b, earlier);
+  }
+
+ private:
+  struct Key { std::size_t column; uint64_t null, flip; bool text; };
+  static uint64_t Word(const Key& key, const Source& source, uint64_t row);
+  // Whether rows with this word can still differ in this key.
+  static bool IsOpen(const Key& key, uint64_t word);
+  bool BeforeByValue(std::size_t key, const Row& a, const Row& b, bool earlier) const;
+  std::size_t keys() const;
+  const BoundPlan& plan_;
+  std::array<Key, most> keys_{};
+  std::size_t count_ = 0;
+};
+// Where the values of a key are, and the word of one that is not null, as an ascending key orders it.
+KeyWords::Source SourceOf(const Type& type, const Column& column);
+uint64_t WordOf(const KeyWords::Source& source, uint64_t row);
+
+// The first of several rows, again and again, while the row that was first moves on. `before(a, b)` is a total order of
+// their numbers, and the least row costs one comparison for each doubling of their count.
+template <std::size_t most>
+class LeastRow {
+ public:
+  template <class Before>
+  void Begin(std::size_t count, const Before& before) {
+    count_ = count;
+    std::array<std::size_t, 2 * most> least;
+    for (std::size_t i = 0; i < count; ++i) least[count + i] = i;
+    for (std::size_t node = count; node-- > 1;) {
+      auto a = least[2 * node], b = least[2 * node + 1];
+      if (before(b, a)) std::swap(a, b);
+      least[node] = a, later_[node] = b;
+    }
+    least_ = count > 1 ? least[1] : 0;
+  }
+  std::size_t operator*() const { return least_; }
+  // The row that was first has changed.
+  template <class Before>
+  void Next(const Before& before) {
+    for (auto node = (count_ + least_) / 2; node; node /= 2)
+      if (before(later_[node], least_)) std::swap(later_[node], least_);
+  }
+
+ private:
+  std::array<std::size_t, most> later_{};  // Of the two that meet at each node, the one that comes later.
+  std::size_t count_ = 0, least_ = 0;
+};
+
+// About how many bytes a row takes in a block on disk. For most types that is the same for all rows.
+class RowSizes {
+ public:
+  explicit RowSizes(const Schema& schema);
+  class Of {
+   public:
+    uint64_t operator()(uint64_t row) const { return sizes_->varying_.empty() ? fixed_ : fixed_ + sizes_->Varying(columns_, row); }
+   private:
+    friend class RowSizes;
+    const RowSizes* sizes_;
+    std::span<const Column> columns_;
+    uint64_t fixed_;
+  };
+  // Of the rows of one batch, which can have one more column with their places.
+  Of operator()(const Batch& batch) const;
+  // Of every row, if none can be longer than others. Then without a place.
+  std::optional<uint64_t> same() const { return varying_.empty() ? std::optional(fixed_) : std::nullopt; }
+
+ private:
+  uint64_t Varying(std::span<const Column> columns, uint64_t row) const;
+  uint64_t fixed_;
+  std::size_t fields_;
+  std::vector<std::pair<std::size_t, Type>> varying_;
+};
+
+// Whether a row comes before another one by the values of their keys. `earlier` decides if all are equal.
+bool RowBefore(const BoundPlan& plan, std::span<const Column> a, uint64_t left, std::span<const Column> b, uint64_t right, bool earlier);
 
 // One context owns both indexes. Every step sorts one small run or emits at
 // most one merge quantum; neither a full sort nor a full merge holds a worker.
@@ -164,7 +279,7 @@ class KeyOrder {
   // On Parallel, run each slice in any order until it returns true, before
   // the next Step. Each call visits at most about quantum rows.
   Status Step(std::pmr::vector<SortRow>& input_index, bool parallel = false);
-  // Takes the index for so many rows and as much again to move them, before the first step. All steps are serial then.
+  // Takes the index for so many rows and as much again to move them, before the first step.
   void Reserve(std::size_t count);
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
@@ -172,8 +287,7 @@ class KeyOrder {
   // Forgets all but the first `count` rows, from Sorted on.
   void Keep(std::size_t count);
   Entry operator[](std::size_t i) const { return compact_ ? Decode(compact_[i]) : entries_[i]; }
-  // Select the representation once per output chunk. Spill runs are
-  // always serial and use the wide index.
+  // Select the representation once per output chunk. An index that was reserved is wide, as in the runs of a sort on disk.
   bool compact() const { return compact_ != nullptr; }
   std::span<const Entry> wide_rows() const { return {entries_, count_}; }
   auto compact_rows(std::size_t begin, std::size_t count) const {
@@ -181,6 +295,11 @@ class KeyOrder {
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
   std::size_t slices() const { return active_; }
+  // What its index takes, with the room to move it.
+  uint64_t bytes() const {
+    const uint64_t rows = std::max(count_, reserved_);
+    return rows * ((!!entries_ + !!scratch_) * sizeof(Entry) + (!!compact_ + !!compact_scratch_) * sizeof(uint64_t));
+  }
   // Whether it has all the memory that it takes.
   bool has_index() const { return compact_scratch_ || scratch_; }
   bool RunSlice(std::size_t slice);

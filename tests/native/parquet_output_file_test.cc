@@ -20,12 +20,14 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include "nested_copy.h"
@@ -593,8 +595,57 @@ void FromAThreadOfTheRuntime() {
   try { (void)rows.Collect({.memory_limit = 4 << 20}); } catch (const HostError&) { failed = true; }
   CHECK(failed && file->abandons == 1 && !file->writes);
 }
+
+// Code of the application can wait for another query. So a query that writes to a file of the application gets no more memory than
+// its quarter, and one that writes to a path does.
+void AnOwnFileGivesNoMoreMemory(const std::filesystem::path& dir) {
+  struct Machine {  // It has enough memory.
+    Machine() { detail::AvailableMemoryForTests() = []() noexcept { return std::optional(uint64_t{1} << 40); }; }
+    ~Machine() { detail::AvailableMemoryForTests() = nullptr; }
+  } const machine;
+  for (const bool own : {false, true}) {
+    const auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::absolute(dir) / "disk"});
+    Session session(runtime, 16 << 20);
+    detail::RuntimeAccess::LetQueriesGrow(session);
+    const auto query = session.Sql("SELECT range * 7046029 % 1000000007 AS x, count(*) AS n FROM range(400000) GROUP BY 1");
+    if (own) CHECK(WriteParquet(query, std::make_shared<MemoryOutput>()).rows == 400000);
+    else WriteParquet(query, (dir / "grown.parquet").string());
+    CHECK((runtime->stats().peak_reserved_bytes == 16 << 20) == own);
+  }
+}
 }  // namespace
 
+// A length of time is a number in the file, in whole seconds as well. Parquet has no seconds only for times.
+void LimitsOfLengths(Session& session, const std::filesystem::path& dir) {
+  const auto path = (dir / "lengths.parquet").string();
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano}) {
+    const auto type = Type::Duration(unit);
+    for (const auto& [low, high] : {std::pair<int64_t, int64_t>{-1500, 1000}, {INT64_MIN, INT64_MAX}, {1, 999}}) {
+      session.RegisterQuery("ends", session.Sql("SELECT ? AS n UNION ALL SELECT ? UNION ALL SELECT 7", {Value::Int64(low), Value::Int64(high)}).Select({Col("n").Cast(type).Alias("x")}));
+      const auto query = session.Sql("SELECT x, [x] AS l, {'a': x} AS st FROM ends");
+      const auto written = Write(query);
+      const auto file = Footer(written.bytes, written.info.footer_bytes);
+      WriteParquet(query, path, {.overwrite = true});
+      session.RegisterQuery("written", ScanParquet(session, path));
+      CHECK(written.info.columns.size() == 3);
+      for (size_t c = 0; c < 3; ++c) {
+        const auto& info = written.info.columns[c];
+        CHECK(info.type == type && info.min_exact && info.max_exact && info.min->type() == type);
+        CHECK(info.min->as_int64() == low && info.max->as_int64() == high);
+        // As the file has them, and as a scan of it finds them.
+        const auto& statistics = file.row_groups[0].columns[c].meta_data.statistics;
+        const auto number = [](const std::string& bytes) {
+          int64_t value = 0;
+          CHECK(bytes.size() == sizeof(value));
+          std::memcpy(&value, bytes.data(), sizeof(value));
+          return value;
+        };
+        CHECK(number(statistics.min_value) == low && number(statistics.max_value) == high);
+      }
+      CHECK(Text(session, "SELECT CAST(count(*) AS VARCHAR) FROM written WHERE x = '" + written.info.columns[0].min->ToString() + "' OR st.a = '" + written.info.columns[2].max->ToString() + "'") == "2");
+    }
+  }
+}
 int main() {
   char pattern[] = "quixote-output-XXXXXX";
   CHECK(mkdtemp(pattern));
@@ -610,6 +661,7 @@ int main() {
     RUN(LimitsOfNothing(session));
     RUN(LimitsOfDecimals(session));
     RUN(LimitsOfConvertedTypes(session));
+    RUN(LimitsOfLengths(session, dir));
     RUN(PartsOfColumns(session));
     RUN(WrongOptions(session));
     RUN(FailingCalls(session));
@@ -618,6 +670,7 @@ int main() {
   RUN(FinishComesAfterEverythingElse());
   RUN(Cancels(runtime));
   RUN(FromAThreadOfTheRuntime());
+  RUN(AnOwnFileGivesNoMoreMemory(dir));
   for (const size_t threads : {1, 4}) RUN(SlowFile(threads));
   const auto stats = runtime->stats();
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);

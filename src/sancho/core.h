@@ -66,7 +66,7 @@ struct Value {
   enum class Op : uint8_t {
     Literal,  // `text`
     Given,    // `text`, the value of a parameter. It counts as any value of its type, so that a program is right or wrong whatever is given.
-              // Only a length of time in a cut, or the size of a window, goes by what is given.
+              // Only a length of time in a cut, the size of a window, the share of a quantile, or the digits of a `round` go by what is given.
     Missing,
     Source,   // Column `index` of the source row, or in an aggregate and a group key of a member of the group.
     Key,      // The group key in place `index`, outside of an aggregate.
@@ -78,7 +78,7 @@ struct Value {
     // A float, and missing if the second part is 0. Of two floats, or of ints and decimals: those are written as whole numbers of one unit, such as
     // 0.01, and rounded to floats first.
     Divide,
-    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole.
+    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole. So never to a whole one from 0 on.
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Like,  // Missing if a part is. NaN is the largest number, and equals itself.
     Same,     // As Equal, but always true or false: missing is the same as missing.
     In,       // Whether the first part equals one of the others. If none does and one is missing, it is missing.
@@ -89,7 +89,13 @@ struct Value {
     // Over the members of the group for which the part is there. A Count without a part counts them all. Without any, a Count and a Sum
     // are 0, and the others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
     // for the least and the greatest parts[1], and of several the first one. Both parts have to be there.
-    Count, Sum, Mean, Min, Max, First, Last, ArgMin, ArgMax,
+    // The parts of a Quantile, a Std and a Corr are floats, and so is the result. A Quantile has the share of the values below it in `text`, from
+    // 0 to 1, and lies between two values in proportion. A Std is that of a sample. It is missing for one row, and a Corr also where a part is the
+    // same in all rows.
+    // A TimeMean is one of floats, too, and only over rows of another table that is cut at an end. There the row that is valid at the start always
+    // belongs to them. Each value counts from the time of its row, or the start, until the next row, or the end, and no longer than a row is valid. The
+    // time of a missing one does not count. If no time does, it is the value of the last row if that is still valid at the end.
+    Count, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, TimeMean, ArgMin, ArgMax,
     Prior, Next,  // The part, for the row that stands `index` places before or behind this one in its series.
   };
   Op op;
@@ -125,6 +131,9 @@ struct Lookup {
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
+  // Of many: the last row up to `lower` belongs to them, too, of those that the other bounds and `where` let through. None does if `upper` is before `lower`.
+  bool valid = false;
+  std::optional<int64_t> valid_for = {};  // How many nanoseconds before `lower` it can be at most.
   ValuePtr known = {};                  // The row has to be known by then.
   Place place = {};                     // For messages, with the usual form of such a lookup in the words of the program.
   std::string example = {};

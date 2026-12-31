@@ -56,6 +56,9 @@ QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_th
   }
 }
 ProfileSlot* QueryProfiler::Operator(std::string name, std::string detail) {
+  // Of a query that prepares a part of its plan while it runs. Admit() has charged only what was there before.
+  if (auto& lease = result_.lease_; lease.working_ && !lease.Reserve(sizeof(OperatorProfile) + StringBytes(name) + StringBytes(detail)))
+    throw EngineError(ErrorCode::ResourceLimit, "operator profile exceeds query budget");
   const auto id = static_cast<uint32_t>(slots_.size());
   auto& slot = slots_.emplace_back(std::make_unique<ProfileSlot>(*this, OperatorProfile{
       .id = id, .name = std::move(name), .detail = std::move(detail), .start_ns = UINT64_MAX}));
@@ -162,6 +165,7 @@ void QueryProfiler::Admit(const std::shared_ptr<QueryBudget>& budget) {
   const auto blocks = (limit + block_size - 1) / block_size;
   // The shared control block and object also survive EOF. Charge their exact
   // allocation now so publishing a full or memory-limited snapshot cannot fail.
+  result_.memory_limit = state->limit;
   snapshot_resource_ = std::make_shared<BudgetResource>(budget);
   snapshot_ = std::allocate_shared<QueryProfile>(ResourceAllocator<QueryProfile>(snapshot_resource_));
   lease.working_ = state;

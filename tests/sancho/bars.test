@@ -158,16 +158,6 @@ program error Invalid
 input trades
   time ts : instant
 
-table result: one group of trades
-  span = max(ts) - min(ts)
-----
-line 5, column 3: 'span' is a length of time, and a result has none
-    divide it by a unit, as in `span / 1 s`, for a number
-
-program error Invalid
-input trades
-  time ts : instant
-
 table result: each group of trades by start = floor(ts, 0 s)
   n = count()
 ----
@@ -182,16 +172,6 @@ table result: each group of trades by start = floor(ts, 1 day)
 ----
 line 4, column 47: where a day begins depends on the time zone
     write `floor(ts, 1 day, "America/New_York")`, or `floor(ts, 24 h)` for whole days since 1970
-
-program error Invalid
-input trades
-  size : duration
-
-table result: each row of trades
-  keep size
-----
-line 2, column 10: a table has no lengths of time, but numbers
-    write `size : int`, and for example `size * 1 s` where the length is needed
 
 # A length of time has all its digits, and is a whole number of nanoseconds.
 program

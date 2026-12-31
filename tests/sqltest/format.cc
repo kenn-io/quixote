@@ -195,6 +195,18 @@ class Parser {
         comment = 0;
         continue;
       }
+      if (word == "file") {
+        if (words.size() != 2) Fail("write it like this: `file library/bars.sancho`");
+        if (!differs.empty() || limit) Fail("a file stands by itself");
+        Lines body;
+        for (; at_ < lines_.size() && lines_[at_] != "----"; ++at_) body.push_back(Fill(at_));
+        if (at_++ == lines_.size()) Fail("a line ---- is missing behind the file");
+        auto files = files_ ? *files_ : std::map<std::string, std::string>();
+        files.insert_or_assign(words[1], Join(body, "\n"));
+        files_ = std::make_shared<const std::map<std::string, std::string>>(std::move(files));
+        comment = 0;
+        continue;
+      }
       Record record;
       record.first = std::exchange(comment, 0), record.line = line_, record.duckdb_differs = std::exchange(differs, {});
       record.limit = std::exchange(limit, 0);
@@ -202,7 +214,7 @@ class Parser {
       if (word == "statement") Statement(words, record);
       else if (word == "query") Query(words, record);
       else if (word == "program") Program(words, record);
-      else Fail("a test begins with `statement`, `query` or `program`, and not with `" + word + "`. An empty line ends a test, so SQL cannot have one");
+      else Fail("a test begins with `statement`, `query`, `program` or `file`, and not with `" + word + "`. An empty line ends a test, so SQL cannot have one");
       std::string names;
       for (const auto& [name, value] : variables_) names += (names.empty() ? "" : ", ") + name + " = " + value;
       record.loop = names;
@@ -289,6 +301,7 @@ class Parser {
   // A program always says in which order its rows come.
   void Program(const Lines& words, Record& record) {
     record.program = true;
+    record.files = files_;
     if (!record.duckdb_differs.empty()) Fail("DuckDB never runs a program, so leave out `skipif duckdb`");
     if (words.size() > 1 && words[1] == "error") {
       Error(words, record);
@@ -338,6 +351,7 @@ class Parser {
   std::size_t at_ = 0, line_ = 1;
   std::map<std::string, std::string> variables_;
   std::set<std::string> used_;
+  std::shared_ptr<const std::map<std::string, std::string>> files_;  // Those above, for the programs below.
 };
 }  // namespace
 

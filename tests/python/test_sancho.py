@@ -95,8 +95,8 @@ def test_the_result_is_a_query_like_any_other(session):
 def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
     with pytest.raises(ValueError, match="line 2, column 7: there is no table 'trades'"):
         session.sancho(PROGRAM)
-    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `median`"):
-        session.sancho(PROGRAM.replace("count()", "median(above)"), tables={"trades": TRADES, "quotes": QUOTES})
+    with pytest.raises(NotImplementedError, match="line 18, column 12: the function `rank`"):
+        session.sancho(PROGRAM.replace("count()", "rank(above)"), tables={"trades": TRADES, "quotes": QUOTES})
     with pytest.raises(TypeError, match="which is no float"):
         session.sancho(PROGRAM, tables={"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"])), "quotes": QUOTES})
     with pytest.raises(ValueError, match="line 18, column 512: an expression is more than 500 levels deep"):
@@ -140,10 +140,22 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     with pytest.raises(error, match="line 2, column 11: ") as raised:
         session.sancho(GIVEN.format(kind), params={"value": value})
     assert message in str(raised.value)
-    with pytest.raises(TypeError, match="declare a number, such as `parameter minutes : int`, and write `minutes \\* 1 min`"):
-        session.sancho(GIVEN.format("duration"), params={"value": datetime.timedelta(minutes=5)})
+    with pytest.raises(TypeError, match="which is no duration"):
+        session.sancho(GIVEN.format("duration"), params={"value": 5})
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
+
+
+def test_lengths_of_time_come_and_go_as_timedelta(session):
+    second = datetime.timedelta(seconds=1)
+    tables = {"t": pa.table({"gap": pa.array([second, None, 4 * second], pa.duration("ms"))})}
+    program = "parameter least : duration\n\ninput t\n  gap : duration?\n\ntable r: each row of t where gap >= least\n  twice = gap * 2\n"
+    table = pa.table(session.sancho(program, params={"least": 2 * second}, tables=tables).collect())
+    assert table.schema.field("twice").type == pa.duration("ns") and table["twice"].to_pylist() == [8 * second]
+    # Milliseconds of 300 years have no place in nanoseconds.
+    tables = {"t": pa.table({"gap": pa.array([300 * 366 * 86400 * 1000], pa.duration("ms"))})}
+    with pytest.raises(ValueError, match="Sancho error at line 4, column 3"):
+        session.sancho(program, params={"least": second}, tables=tables).collect()
 
 
 def test_a_caller_sets_the_width_of_a_bar_and_the_length_of_a_window(session):
@@ -176,24 +188,24 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     assert session.check_sancho(PROGRAM, tables=tables) == []
     # Columns count characters, and not bytes.
     assert session.check_sancho('input trades\n  sym : text\n\ntable result: each group of trades by sym\n  above = max("é" + 1.0)\n') == [
-        {"kind": "invalid", "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`",
+        {"kind": "invalid", "file": None, "line": 5, "column": 19, "end_line": 5, "end_column": 20, "message": "`+` is for numbers, and one side is text", "hint": "texts are joined by `concat(a, b)`",
          "uses": []}]
     inside = "function f(x) = x + 1\nfunction g(x) = 2 * f(x)\n\ninput t\n  sym : text\n\ntable r: each row of t\n  v = g(sym)\n"
     mistake, = session.check_sancho(inside)
     assert (mistake["line"], mistake["column"]) == (1, 19)
-    assert mistake["uses"] == [{"function": "f", "line": 2, "column": 21, "end_line": 2, "end_column": 22},
-                               {"function": "g", "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
+    assert mistake["uses"] == [{"function": "f", "file": None, "line": 2, "column": 21, "end_line": 2, "end_column": 22},
+                               {"function": "g", "file": None, "line": 8, "column": 7, "end_line": 8, "end_column": 8}]
     defined = "input t\n  sym : text\n  x : float\n  define y = concat(sym, x)\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(defined)  # It is found where it stands, also without a use.
     assert (mistake["line"], mistake["column"], mistake["uses"]) == (4, 26, [])
     ahead = "input t\n  series sym : text\n  time ts : instant\n  x : float\n  define y = last(t of sym through ts + 1 h).x\n\ntable r: each row of t\n  v = y\n"
     mistake, = session.check_sancho(ahead)
-    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "y", "file": None, "line": 8, "column": 7, "end_line": 8, "end_column": 8}])
     made = "input t\n  sym : text\n\ntable f(T, v): each row of T\n  y = v + 1\n\ntable r = f(t, sym)\n"
     mistake, = session.check_sancho(made)
-    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "f", "line": 7, "column": 11, "end_line": 7, "end_column": 12}])
-    mistake, = session.check_sancho(PROGRAM.replace("count()", "median(above)"), tables=tables)
-    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `median` is not supported yet")
+    assert (mistake["line"], mistake["uses"]) == (5, [{"function": "f", "file": None, "line": 7, "column": 11, "end_line": 7, "end_column": 12}])
+    mistake, = session.check_sancho(PROGRAM.replace("count()", "rank(above)"), tables=tables)
+    assert (mistake["kind"], mistake["message"]) == ("not_supported", "the function `rank` is not supported yet")
     mistake, = session.check_sancho(PROGRAM, tables=tables | {"trades": TRADES.set_column(2, "price", pa.array(["x", "y", "z"]))})
     assert mistake["kind"] == "type" and PROGRAM.splitlines()[mistake["line"] - 1][mistake["column"] - 1:mistake["end_column"] - 1] == "price"
     assert session.check_sancho(GIVEN.format("int"), params={"value": 2}, tables={"t": pa.table({"x": [1]})}) == []

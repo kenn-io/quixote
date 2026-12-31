@@ -56,6 +56,9 @@ bool SameValues(const Type&, const Type&);
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
+  // In a mean over time the last value holds until `held_until`, which can lie after the end of the range: rows can be left out because nobody knew them by then.
+  static Query WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
+                          std::string right_time, std::vector<Expr> aggregates, TimeRange range, std::optional<FrameBound> held_until = {});
   // The rows of `seed`, then those that `step` makes from the rows added last, again and again
   // until it adds none. Columns have the seed's names and types. With `distinct`, a row that is
   // there already is not added again. `expected_rows` is an estimate of what `step` reads in a round.
@@ -67,8 +70,8 @@ struct QueryAccess {
   // The same as Filter() with each of the predicates in turn. That would copy the plan with all predicates before it for each
   // one, and keep all copies.
   static Query Filter(const Query& query, std::vector<Expr> predicates);
-  // The same as GroupBy(), and says that there are very many groups, see BoundPlan::many_groups.
-  static Query GroupByMany(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates);
+  // The same as GroupBy(), for who knows whether there are very many groups, see BoundPlan::many_groups.
+  static Query GroupBy(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates, std::optional<bool> many);
   // Window functions with frames of their own over the same partitions and order, and so one sort.
   static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
                       std::vector<FramedExpressions> calls);
@@ -107,6 +110,8 @@ struct QueryAccess {
   // False if a look at the rows would have to tell.
   static bool HasNoNulls(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
+  static const std::shared_ptr<const struct QueryData>& Share(const Query&);
+  static Query Of(std::shared_ptr<const struct QueryData>);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
                                  SinkOverlap overlap = {});
 };

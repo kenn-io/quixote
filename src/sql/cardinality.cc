@@ -145,13 +145,13 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
       col_type.id() == TypeId::Int32 || col_type.id() == TypeId::Int64 ||
       col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
       col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-      col_type.id() == TypeId::kTime64;
+      col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (!is_dec_col && !is_int_like_col) return std::nullopt;
 
   // Temporal columns only compare directly with matching temporal units (not scaled decimals).
   const bool is_temporal = col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
                            col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-                           col_type.id() == TypeId::kTime64;
+                           col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (is_temporal && lit.type != col_type) return std::nullopt;
 
   const int target_scale = is_dec_col ? col_type.scale() : 0;
@@ -753,7 +753,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
         case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
         case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
         case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
+        case TypeId::Int64: case TypeId::Timestamp: case TypeId::kDuration: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
         default: break;
       }
     }
@@ -1302,6 +1302,21 @@ QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> c
 std::atomic<uint64_t>& RowsWorthALook() {
   static std::atomic<uint64_t> rows{1000000};
   return rows;
+}
+
+double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const BoundExpr>> own,
+                     std::span<const std::shared_ptr<const BoundExpr>> conditions) {
+  std::vector<std::shared_ptr<const BoundExpr>> all(own.begin(), own.end());
+  all.insert(all.end(), conditions.begin(), conditions.end());
+  std::vector<const BoundExpr*> parts;
+  for (const auto& condition : conditions) FlattenAnd(*condition, parts);
+  // The bounds of a column do not help here. A few outliers are enough to put the 99th percentile next to the smallest value.
+  const double guess = EstimatePredicateSelectivity(parts, 0, {});
+  const std::vector<bool> no_columns(scan.schema().fields.size());
+  const auto after = scan.EstimateScan(all, no_columns);
+  if (!after) return guess;
+  const auto before = own.empty() ? after->total_rows : scan.EstimateScan(own, no_columns)->surviving_rows;
+  return guess * static_cast<double>(after->surviving_rows) / std::max(1.0, static_cast<double>(before));
 }
 
 double EstimateCardinality(const Query& query) {

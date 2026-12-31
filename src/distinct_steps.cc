@@ -15,36 +15,62 @@ ExprPtr ColumnAt(const Field& field, size_t column) {
   return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column});
 }
 
-ExprPtr Reduction(Op op, const Type& type, bool nullable, ExprPtr operand) {
+// `exact` is for sums of integers, and for sums of such sums.
+ExprPtr Reduction(Op op, const Type& type, bool nullable, ExprPtr operand, bool exact = false, Place place = {}) {
   BoundExpr out{op, type, nullable};
   out.left = std::move(operand);
-  out.exact_sum = op == Op::Sum && type.integer_bits();
+  out.exact_sum = exact;
+  out.place = place;
   return std::make_shared<const BoundExpr>(std::move(out));
 }
 
-// The most rows that the stage can read. No query reads more than 2^46. A scan knows its rows exactly or not at all, and
-// a table of the application, which only estimates them, is no scan.
+// The most rows that the stage can read. No query reads more than 2^46. A table in memory knows its rows, and a scan knows them
+// exactly or not at all. A table of the application, which only estimates them, is neither.
 uint64_t MostRows(const BoundPlan& stage, const Input& input) {
   constexpr uint64_t kMost = uint64_t{1} << 46;
   for (const auto* below = stage.upstream.get(); below; below = below->upstream.get()) if (below->unnest) return kMost;
-  return std::min(kMost, input.scan ? input.scan->EstimatedRows().value_or(kMost) : kMost);
+  return std::min(kMost, input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows().value_or(kMost) : kMost);
 }
 
-// Whether the sums of parts of the operand give the same as the sum of all rows.
-bool AddsUp(const BoundExpr& reduction, uint64_t rows) {
-  const auto& type = reduction.left->type;
+// The type of the sums of parts of the operand, if they add up to the sum of all rows.
+std::optional<Type> TypeOfParts(const BoundExpr& operand, uint64_t rows) {
+  const auto& type = operand.type;
   // A sum of `rows` numbers of 18 digits has at most 32.
-  if (type.id() == TypeId::Decimal128) return reduction.op == Op::Sum && type.precision() <= 18;
+  if (type.id() == TypeId::Decimal128) return type.precision() <= 18 ? std::optional(Type::Decimal128(38, type.scale())) : std::nullopt;
   // The order of the rows decides about the last digits of floating-point numbers.
-  if (!type.integer_bits()) return false;
-  // No part may leave 64 bits where the whole does not. The sum for an average has to be exact as a DOUBLE as well, as the
-  // average of all rows is rounded only once.
-  return LargestInteger(*reduction.left) * rows <= Int128{1} << (reduction.op == Op::Avg ? 53 : 62);
+  if (!type.integer_bits()) return {};
+  // A part can leave 64 bits where the whole does not. Then it is the exact total, see BoundExpr::exact_sum.
+  if (LargestInteger(operand) * rows > Int128{1} << 62) return Type::Decimal128(38, 0);
+  return type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
 }
 }  // namespace
 
+TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
+  uint64_t bytes = 0, parts = 0;
+  bool text = false, unknown = false;
+  // By measurement. A group has more beside a wide number than beside others, and a text has a place and a length beside its bytes.
+  const auto size = [](const Type& type) { return type.id() == TypeId::Decimal128 ? 32 : type.has_byte_offsets() ? 20 : 8; };
+  for (const auto& key : stage.keys) {
+    text |= key->type.has_byte_offsets();
+    unknown |= key->type.is_nested();
+    bytes += size(key->type);
+  }
+  for (const auto& value : stage.values) {
+    const auto& type = value->left ? value->left->type : value->type;
+    const bool pair = value->op == Op::CountDistinct, average = value->op == Op::Avg;
+    unknown |= (pair || value->op == Op::Min || value->op == Op::Max) && type.is_nested();
+    // The parts of a sum of 64 bits have 128.
+    const bool sum = average || value->op == Op::Sum, counts = value->op == Op::Count || value->op == Op::CountRows;
+    const auto part = counts ? 8 : type.integer_bits() == 64 && sum ? 16 : type.has_byte_offsets() && !pair ? 28 : size(type);
+    bytes += average ? part + 8 : part;
+    parts += pair ? 0 : average ? 2 : 1;
+  }
+  // A thread keeps a pair in a table of its own, and hands it on in a chunk. Both can be there.
+  return {unknown ? std::nullopt : std::optional(2 * bytes + 16), static_cast<double>(std::max<uint64_t>(1, parts)) / (text ? 256 : 64)};
+}
+
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
-  if (!stage.many_groups || !stage.aggregate || stage.keys.empty()) return {};
+  if (!stage.aggregate || stage.keys.empty()) return {};
   ExprPtr x;
   const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {
@@ -55,7 +81,7 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         break;
       case Op::CountRows: case Op::Count: break;
       case Op::Sum: case Op::Avg:
-        if (!AddsUp(*value, rows)) return {};
+        if (!TypeOfParts(*value->left, rows)) return {};
         break;
       case Op::Min: case Op::Max:
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
@@ -81,14 +107,19 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
     totals.values.push_back(std::move(value));
     return ColumnAt(totals.schema.fields.back(), totals.schema.fields.size() - 1);
   };
-  // The total of a part. An average reads a sum and a count that other aggregates can have as well.
-  std::vector<ExprPtr> total_of;
-  const auto total = [&](Op op, const ExprPtr& part, bool nullable) {
-    const auto same = std::ranges::find_if(parts.values, [&](const auto& other) { return other->op == part->op && BoundExprEqual(other->left, part->left); });
-    if (same != parts.values.end()) return total_of[same - parts.values.begin()];
-    parts.schema.fields.push_back({"part" + std::to_string(parts.values.size()), part->type, part->nullable, {}});
-    parts.values.push_back(part);
-    return total_of.emplace_back(add_total(Reduction(op, part->type, nullable, ColumnAt(parts.schema.fields.back(), parts.schema.fields.size() - 1))));
+  // The total of a part. An average reads a sum and a count that other aggregates can have as well. A sum fails if its total does
+  // not fit its type, and an average does not, so the same part can have two totals.
+  struct Total { size_t part; Type type; ExprPtr column; };
+  std::vector<Total> made;
+  const auto total = [&](Op op, const ExprPtr& part, const Type& type, bool nullable, bool exact, Place place = {}) {
+    const size_t at = std::ranges::find_if(parts.values, [&](const auto& other) { return SameReduction(*other, *part); }) - parts.values.begin();
+    if (at == parts.values.size()) {
+      parts.schema.fields.push_back({"part" + std::to_string(at), part->type, part->nullable, {}});
+      parts.values.push_back(part);
+    }
+    for (const auto& known : made) if (known.part == at && known.type == type) return known.column;
+    const auto column = keys + 1 + at;
+    return made.emplace_back(at, type, add_total(Reduction(op, type, nullable, ColumnAt(parts.schema.fields[column], column), exact, place))).column;
   };
   std::vector<ExprPtr> output(totals.keys);
   ExprPtr different;
@@ -100,18 +131,23 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
                                                           : Reduction(Op::CountRows, Type::Int64, false, nullptr));
         output.push_back(different);
         break;
-      case Op::CountRows: case Op::Count: output.push_back(total(Op::Sum, value, false)); break;
-      case Op::Avg: {
-        const Type wide = value->left->type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
-        BoundExpr sum{Op::Cast, Type::Float64, true}, count{Op::Cast, Type::Float64, false}, average{Op::Divide, Type::Float64, true};
-        sum.left = total(Op::Sum, Reduction(Op::Sum, wide, true, value->left), true);
-        count.left = total(Op::Sum, Reduction(Op::Count, Type::Int64, false, value->left), false);
-        average.left = std::make_shared<const BoundExpr>(std::move(sum));
-        average.right = std::make_shared<const BoundExpr>(std::move(count));
+      case Op::CountRows: case Op::Count: output.push_back(total(Op::Sum, value, Type::Int64, false, true)); break;
+      case Op::Sum: case Op::Avg: {
+        const auto type = *TypeOfParts(*value->left, rows);
+        const bool exact = value->left->type.integer_bits() && !type.integer_bits();  // Else no total leaves 64 bits.
+        const auto part = Reduction(Op::Sum, type, true, value->left, exact);
+        if (value->op == Op::Sum) {
+          output.push_back(total(Op::Sum, part, value->type, value->nullable, exact, value->place));
+          break;
+        }
+        BoundExpr average{Op::Divide, value->type, true};
+        average.value = kAverageOfSum;
+        average.left = total(Op::Sum, part, type, true, exact);
+        average.right = total(Op::Sum, Reduction(Op::Count, Type::Int64, false, value->left), Type::Int64, false, true);
         output.push_back(std::make_shared<const BoundExpr>(std::move(average)));
         break;
       }
-      default: output.push_back(total(value->op, value, value->nullable));
+      default: output.push_back(total(value->op, value, value->type, value->nullable, false));
     }
   }
 

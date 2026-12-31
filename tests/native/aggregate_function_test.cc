@@ -155,6 +155,7 @@ struct Fixture {
     static const Table input = Input();
     session.RegisterTable("t", input);
     session.RegisterTable("none", Table::FromBatches(kInput, {}));
+    session.Execute("CREATE TABLE p AS SELECT id, struct_pack(x := x, g := g) AS s FROM t");
     session.RegisterAggregate("acme_sum", Summing(host));
   }
   ~Fixture() { detail::host_group_settings = {}; }
@@ -201,6 +202,8 @@ void SameAsSum() {
       {"SELECT g % 3, id % 2, @(x) FROM t GROUP BY ROLLUP (g % 3, id % 2)"},
       {"SELECT g % 3, id % 2, @(x), grouping(g % 3) FROM t GROUP BY GROUPING SETS ((1), (2), ())"},
       {"SELECT @(x) FROM t"},
+      {"SELECT s.g, @(s.x), max(s.x) FROM p GROUP BY s.g"},
+      {"SELECT v.s.g, @(w.s.x) FILTER (WHERE v.s.x > 0), count(v.s.x) FROM p v JOIN p w ON v.id = w.id GROUP BY v.s.g"},
       {"SELECT @(x), count(*) FROM t WHERE x > 10000"},
       {"SELECT @(x), count(*), max(g) FROM none"},
       {"SELECT g, @(x) FROM none GROUP BY g"},
@@ -876,6 +879,8 @@ void Names() {
   CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("a b"); }, ErrorCode::Invalid), "letters, digits and underscores"));
+  CHECK(Has(ErrorOf([&] { scalar("list_max"); }, ErrorCode::Invalid), "built-in function with that name"));
+  scalar("list_median");  // The error for this name tells another way, but there is no such function.
   scalar("acme_f");
   CHECK(Has(ErrorOf([&] { add("ACME_F"); }, ErrorCode::Invalid), "a scalar function with that name"));
   CHECK(Has(ErrorOf([&] { scalar("Acme_Sum"); }, ErrorCode::Invalid), "an aggregate function with that name"));

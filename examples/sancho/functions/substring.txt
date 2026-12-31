@@ -1,0 +1,5 @@
+sym   part
+text  text
+AAPL  pple
+KO    oca-
+MSFT  icro

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-// For a file, the footers decide whether a condition on the keys of a grouping also runs below it.
+// For a file, the footers decide whether a condition on the keys of a grouping also runs below it. And they know some totals.
 #include "array_fixture.h"
 #include "check.h"
 #include "filter_pushdown.h"
 #include "quixote/parquet.h"
+#include "quixote/error.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -11,6 +12,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <tuple>
+#include <vector>
 
 using namespace quixote;
 
@@ -28,6 +31,128 @@ Read Run(Session& session, const std::string& sql) {
   return read;
 }
 }  // namespace
+
+// Three files for three years with 100 days each, in order, and ten row groups in each. People write a view over them and a
+// condition on it, and it has to reach the files.
+void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
+  for (int year = 0; year < 3; ++year) {
+    const auto path = (dir / ("year" + std::to_string(year) + ".parquet")).string(), first = std::to_string(100 * year);
+    WriteParquet(session.Sql("SELECT range + " + first + " AS day, range % 4 AS shop, (range * 7)::DOUBLE AS price, "
+                             "CASE WHEN range = 50 THEN 'none' ELSE '5' END AS amount FROM range(100)"), path, {.row_group_rows = 10, .page_rows = 10});
+    session.RegisterQuery("year" + std::to_string(year), ScanParquet(session, path));
+  }
+  const auto all = [](const std::string& columns, const std::string& with = " UNION ALL ") {
+    return "SELECT " + columns + " FROM year0" + with + "SELECT " + columns + " FROM year1" + with + "SELECT " + columns + " FROM year2";
+  };
+  // How many of the 30 row groups a query reads, and its answer.
+  const auto read = [&](const std::string& sql) { const auto run = Run(session, sql); return std::pair(run.groups_total - run.groups_pruned, run.result); };
+  using Expected = std::pair<uint64_t, int64_t>;
+  CHECK(read("SELECT count(*) FROM (" + all("*") + ") t WHERE day = 123") == Expected(1, 1));
+  CHECK(read("SELECT count(*) FROM (" + all("*") + ") t WHERE day >= 95 AND day < 120") == Expected(3, 25));
+  CHECK(read("SELECT count(*) FILTER (WHERE price >= 0) FROM (" + all("*") + ") t WHERE day > 40") == Expected(30, 259));  // too few to skip
+  CHECK(read("SELECT count(*) FROM (" + all("*") + ") t WHERE day > 40") == Expected(1, 259));  // All other row groups have only such rows, or none.
+  CHECK(read("SELECT count(*) FROM (" + all("*", " UNION ALL BY NAME ") + ") t WHERE day = 123") == Expected(1, 1));
+  // Through views, with other names and a condition of their own. Nobody reads the casts here.
+  session.Execute("CREATE TEMP VIEW all_sales AS " + all("day AS d, shop AS s, price AS p, CAST(price AS BIGINT) AS whole, CAST(amount AS INTEGER) AS n"));
+  session.Execute("CREATE TEMP VIEW clean AS SELECT * FROM all_sales WHERE p >= 0");
+  CHECK(read("SELECT count(*) FROM clean WHERE d BETWEEN 200 AND 209") == Expected(1, 10));
+  // Two readings of it with a condition each: 20 days with 5 rows for each shop, and 10 days.
+  CHECK(read("SELECT sum(100 * a.n + b.n) FROM (SELECT s, count(*) AS n FROM all_sales WHERE d < 20 GROUP BY s) a "
+             "JOIN (SELECT s, count(*) AS n FROM all_sales WHERE d >= 290 GROUP BY s) b USING (s)") == Expected(3, 2010));
+  // The condition on one column is all that reads it. The others keep their places.
+  CHECK(read("SELECT CAST(sum(p * 1000 + s) AS BIGINT) FROM all_sales WHERE d = 203") == Expected(1, 21003));
+  CHECK(read("SELECT CAST(max(before) AS BIGINT) FROM (SELECT lag(p) OVER (ORDER BY d) AS before FROM all_sales WHERE d >= 290)") == Expected(1, 686));
+  // A branch of its own kind does not keep the condition from the others.
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT day + 1 FROM year1 UNION ALL SELECT day FROM year2) t WHERE day = 5") == Expected(11, 1));
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 ORDER BY day LIMIT 30) UNION ALL SELECT day FROM year2) t WHERE day = 5").second == 1);
+  CHECK(read("SELECT count(*) FROM ((SELECT day FROM year0 ORDER BY day LIMIT 3) UNION ALL SELECT day FROM year1) t WHERE day = 5").second == 0);
+  // Each branch says which year it is. The scans of the other years are not there at all, and no condition is left in this one.
+  const std::string years = "(SELECT 2010 AS year, * FROM year0 UNION ALL SELECT 2011, * FROM year1 UNION ALL SELECT 2012, * FROM year2) t";
+  for (const auto& [condition, scans, rows] : std::vector<std::tuple<std::string, uint64_t, int64_t>>{
+           {"year = 2012", 1, 100}, {"year <> 2010 AND shop = 1", 2, 50}, {"year IN (2010, 2012) AND day < 3", 2, 3}, {"year >= 2010", 3, 300},
+           {"year = 2011 AND day > 1000", 1, 0}, {"year > 2012", 0, 0}, {"year = 2012 OR day = 5", 3, 101}}) {
+    // The count of all rows would not need any scan.
+    const auto run = Run(session, "SELECT count(*) FILTER (WHERE price >= 0) FROM " + years + " WHERE " + condition);
+    CHECK(run.groups_total == 10 * scans && run.result == rows);
+  }
+  // From one year into the next, five row groups of the last one and one of that before.
+  const auto across = Run(session, "SELECT count(*) FROM " + years + " WHERE (year > 2011 AND day >= 250) OR (year = 2011 AND day < 110)");
+  CHECK(across.groups_total == 20 && across.groups_pruned == 14 && across.result == 60);
+  // The first branch has none of these days, but that spares little beside a join.
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 UNION ALL SELECT a.day FROM year1 a JOIN year2 b ON a.day = b.day - 100 "
+             "JOIN year1 c ON a.day = c.day) t WHERE day >= 100") == Expected(40, 100));
+  // Any row can have this shop.
+  CHECK(read("SELECT count(*) FROM (" + all("*") + ") t WHERE shop = 1") == Expected(30, 75));
+  // Day 50 has an amount that is no number. Who does not want this day gets an answer, as with one file.
+  CHECK(read("SELECT sum(n) FROM all_sales WHERE d = 5") == Expected(1, 5));
+  CHECK(read("SELECT sum(n) FROM all_sales WHERE n = 5 AND d BETWEEN 60 AND 69") == Expected(1, 50));
+  const auto fails = [&](const std::string& sql) { try { Run(session, sql); } catch (const EngineError&) { return true; } return false; };
+  CHECK(fails("SELECT sum(n) FROM all_sales WHERE d >= 50"));
+  // A condition that can fail itself is still tested where it stands, and a branch tests its own ones first.
+  CHECK(fails("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0"));
+  CHECK(read("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0 AND d <> 50 AND d < 60") == Expected(6, 9));
+  CHECK(fails("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day = 5"));
+  // So also if its constant says that nobody wants its rows, and in a step before it.
+  const std::string bad = "SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5", other = " UNION ALL SELECT 2, day FROM year1) t WHERE k = 2";
+  // The condition can also be about a value that a step before it computes, and that one can fail.
+  const std::string cast = "SELECT day, shop, CAST(amount AS INTEGER) AS n FROM year0";
+  for (const auto& branch : std::vector<std::string>{bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b",
+                             "SELECT day FROM (" + cast + " LIMIT 1000) b WHERE n = 5", "SELECT day FROM (SELECT * FROM (" + cast + " UNION ALL " + cast + ") c LIMIT 1000) b WHERE n = 5",
+                             "SELECT shop AS day FROM year0 GROUP BY shop HAVING sum(CAST(amount AS INTEGER)) > 0", "SELECT * FROM (SELECT max(n) AS day FROM (" + cast + ") c GROUP BY shop) b WHERE day > 0"})
+    CHECK(fails("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other));
+  // Nobody asks for these values, so the branch goes with them.
+  for (const auto& branch : std::vector<std::string>{"SELECT day FROM (" + cast + " LIMIT 1000) b WHERE shop = 1", "SELECT max(n) AS day FROM (" + cast + ") b GROUP BY shop"})
+    CHECK(read("SELECT count(*) FILTER (WHERE day >= 0) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other) == Expected(10, 100));
+  CHECK(read("SELECT count(*) FILTER (WHERE day >= 0) FROM (SELECT 1 AS k, day FROM (SELECT * FROM year0 WHERE shop = 1 LIMIT 5) a" + other) == Expected(10, 100));
+}
+
+// Counts, least and greatest values above the same three files. Whoever only asks for these does not read a file at all.
+void TotalsAboveUnions(Session& session, const std::filesystem::path& dir) {
+  const std::string all = " FROM (SELECT * FROM year0 UNION ALL SELECT * FROM year1 UNION ALL SELECT * FROM year2) t";
+  // How many of the 30 row groups are in the scans that are left, and the answer.
+  const auto read = [&](const std::string& sql) { const auto run = Run(session, sql); return std::pair(run.groups_total, run.result); };
+  using Expected = std::pair<uint64_t, int64_t>;
+  CHECK(read("SELECT count(*)" + all) == Expected(0, 300));
+  CHECK(read("SELECT count(day) + min(day) + max(day) * 1000" + all) == Expected(0, 299300));
+  CHECK(read("SELECT length(max(amount))" + all) == Expected(0, 4));
+  CHECK(read("SELECT max(day)" + all + " WHERE day >= 0") == Expected(0, 299));
+  // Only the files that have to be read are left: one with a condition, one with an expression that can fail, one with a LIMIT.
+  CHECK(read("SELECT max(day) FROM (SELECT day FROM year0 UNION ALL SELECT day FROM year1 WHERE shop = 1 UNION ALL SELECT -day FROM year2) t") == Expected(20, 197));
+  CHECK(read("SELECT max(n) FROM (SELECT day AS n FROM year0 UNION ALL SELECT day * day FROM year1 UNION ALL SELECT 7 FROM year2) t") == Expected(10, 199 * 199));
+  CHECK(read("SELECT count(day) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 LIMIT 5)) t") == Expected(10, 105));
+  // Of this one, the condition of the first file fails on day 50. The one above leaves that day out, but only after it.
+  const auto cannot = [&](const std::string& sql) {
+    try { (void)session.Sql(sql).Collect(); } catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(cannot("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day <> 50"));
+  CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 WHERE shop = 1 UNION ALL SELECT day FROM year1) t WHERE 100 // (day - 50) < 5") == Expected(20, 120));
+  // A bound of a DOUBLE says nothing about NaN, but how many values there are is known.
+  CHECK(read("SELECT CAST(max(price) AS BIGINT)" + all) == Expected(30, 693));
+  CHECK(read("SELECT count(price)" + all) == Expected(0, 300));
+  // Beside something that needs the rows, nothing goes, but the column of the days is not read any more.
+  const auto bytes = [&](const std::string& sql) {
+    Session fresh(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);  // This one has pages of these files in memory.
+    for (const std::string year : {"year0", "year1", "year2"}) fresh.RegisterQuery(year, ScanParquet(fresh, (dir / (year + ".parquet")).string()));
+    const auto table = fresh.Sql(sql).Collect({.profile = true});
+    const auto profile = *table.profile();
+    uint64_t sum = 0;
+    for (const auto& op : profile.operators) sum += op.io_bytes;
+    return std::pair(sum, *Values(table).at(0));
+  };
+  for (const std::string from : {all, std::string(" FROM year1")}) {
+    const auto only = bytes("SELECT CAST(sum(price) AS BIGINT)" + from), both = bytes("SELECT CAST(sum(price) AS BIGINT) * 1000 + max(day) - min(day) + count(day)" + from);
+    CHECK(only.first > 0 && both.first == only.first && both.second == only.second * 1000 + (from == all ? 299 + 300 : 99 + 100));
+  }
+  // A file that is another one by now is an error, also if nobody would read it.
+  const auto path = (dir / "year1.parquet").string();
+  const auto fails = [&](const std::string& sql) {
+    try { (void)session.Sql(sql).Collect(); } catch (const EngineError& error) { return std::string(error.what()).find(path) != std::string::npos; }
+    return false;
+  };
+  WriteParquet(session.Sql("SELECT range AS day, 1 AS shop, 2.0 AS price, 'x' AS amount FROM range(7)"), path, {.overwrite = true});
+  CHECK(fails("SELECT count(*)" + all) && fails("SELECT max(day)" + all) && fails("SELECT max(day), sum(price)" + all));
+}
 
 int main() {
   detail::RowsWorthFiltering() = 1;
@@ -52,4 +177,6 @@ int main() {
   // The calendar is small, and with its rows the join drops those of the sales.
   const auto week = Run(session, "SELECT n FROM (SELECT week, count(*) AS n FROM sales JOIN days USING (day) GROUP BY week) WHERE week = 0");
   CHECK(week.result == 56 && week.grouped == 56);
+  ConditionsAboveUnions(session, dir);
+  TotalsAboveUnions(session, dir);
 }

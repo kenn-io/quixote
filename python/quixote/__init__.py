@@ -211,9 +211,9 @@ def from_polars(df: object) -> Query:
 
 
 def scan_parquet(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
-                 columns: Sequence[str] | None = None, binary_as_string: bool = False) -> Query:
+                 columns: Sequence[str] | None = None, binary_as_string: bool = False, union_by_name: bool = False) -> Query:
     """Scan local Parquet files, directories, or globs on the default Session."""
-    return default_session().scan_parquet(path, columns=columns, binary_as_string=binary_as_string)
+    return default_session().scan_parquet(path, columns=columns, binary_as_string=binary_as_string, union_by_name=union_by_name)
 
 
 def scan_vortex(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,

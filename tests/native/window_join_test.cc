@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <numeric>
 #include <random>
 #include <set>
@@ -60,12 +61,17 @@ std::vector<Expr> OfTwo() {
   return {v.ArgMax(ts).Alias("latest"), ts.ArgMax(v).Alias("time of largest"), ts.ArgMin(v).Alias("time of least"), v.ArgMax(square).Alias("farthest"),
           v.Add(ts).ArgMin(square).Alias("nearest and its time"), v.Max().Alias("max")};
 }
+// The mean over time, and that of the values which are not too small.
+std::vector<Expr> OverTime() {
+  const auto v = Col("v");
+  return {v.TimeMean().Alias("mean"), IfElse(v.Greater(Lit(int64_t{-5})), v, LitNull(Type::Int64)).TimeMean().Alias("of some")};
+}
 // The aggregates of every left row, one column after the other.
 Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4,
-                const std::vector<Expr>& aggregates = Everything()) {
+                const std::vector<Expr>& aggregates = Everything(), const std::string& left_time = "ts") {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
   const auto result = Source(session, left, batch_rows)
-      .WindowJoin(Source(session, right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", aggregates, std::move(range))
+      .WindowJoin(Source(session, right, batch_rows), {"sym"}, {"sym"}, left_time, "ts", aggregates, std::move(range))
       .Collect({.max_contexts = contexts});
   for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
   Rows columns;
@@ -91,6 +97,52 @@ void AroundEvents() {
   CHECK(Aggregates(events, trades, {1, {}})[0] == (V{1, 0, 0, 0, 0}));
 }
 
+// The row that was valid when a range begins, such as a quote that holds until the next one comes.
+void ValidAtStart() {
+  // Quotes of series 1 at 5, 9, 9, 12 and 14. The second one at 9 has no value.
+  const Rows quotes{{1, 1, 1, 1, 1, 2}, {5, 9, 9, 12, 14, 30}, {50, 90, {}, 120, 140, 7}};
+  const auto of = [&](V times, TimeRange range) {
+    range.valid_at_start = true;
+    const auto rows = times.size();
+    const auto all = Aggregates({V(rows, 1), times, V(rows, 0)}, quotes, std::move(range));
+    return Rows{all[0], all[1], all[4], all[5]};  // The number of rows, the sum, and the first and the last value.
+  };
+  // [ts - 2, ts]: 1 is before all quotes, and 5 has one exactly at its end. At 8 the quote of 5 is valid, and nothing comes. At 11 both
+  // quotes of 9 stand exactly at the start, so none is added. At 12 the last of them is, whose value is missing.
+  CHECK(of({1, 5, 8, 11, 12, 20}, {-2, 0}) == (Rows{{0, 1, 1, 2, 2, 1}, {{}, 50, 50, 90, 120, 140}, {{}, 50, 50, 90, {}, 140}, {{}, 50, 50, {}, 120, 140}}));
+  // (ts - 2, ts]: of the quotes at the start only the last one is valid.
+  CHECK(of({11}, {-2, 0, false, true}) == (Rows{{1}, {{}}, {{}}, {{}}}));
+  // At most 3 old at the start: at 10 the quote of 5 is, and at 20 the one of 14 is not.
+  TimeRange limited{-2, 0};
+  limited.valid_for = 3;
+  CHECK(of({8, 10, 17, 19, 20}, limited)[0] == (V{1, 3, 1, 1, 0}));
+  // A range without any length has the one row that is valid then. If its end does not count, that is the last one before: at 12 the second quote of
+  // 9, which has no value. A range that ends before it starts has none.
+  for (const bool from : {false, true}) {
+    CHECK(of({4, 12, 13}, {0, 0, from, true}) == (Rows{{0, 1, 1}, {{}, 120, 120}, {{}, 120, 120}, {{}, 120, 120}}));
+    CHECK(of({4, 12, 13}, {0, 0, from, false}) == (Rows{{0, 1, 1}, {{}, {}, 120}, {{}, {}, 120}, {{}, {}, 120}}));
+    CHECK(of({13}, {0, -1, from, true})[0] == V{0} && of({13}, {0, -1, from, false})[0] == V{0});
+  }
+  CHECK(of({13}, {0, {}})[0] == V{2} && of({20}, {0, {}})[0] == V{1});
+  // Bounds between two times are compared and subtracted as they are, and not rounded first: half a unit before 9 the quote of 5 is valid. It is 3.5
+  // old there, which is more than 3.25.
+  const auto part = [](std::string_view number) { return FrameBound(LitDecimal(number)); };
+  CHECK(of({9}, {part("-0.5"), part("-0.5")})[1] == V{50} && of({9}, {part("-0.5"), part("-0.25")})[1] == V{50} && of({9}, {part("-0.5"), part("-0.75")})[0] == V{0});
+  TimeRange aged{part("-0.5"), 0, true, false};
+  aged.valid_for = part("3.5");
+  CHECK(of({9}, aged)[1] == V{50});
+  aged.valid_for = part("3.25");
+  CHECK(of({9}, aged)[0] == V{0});
+  bool refused = false;
+  aged.valid_for = part("0.1234567890123456789");
+  try { of({9}, aged); } catch (const EngineError& e) { refused = e.code() == ErrorCode::NotImplemented; }
+  CHECK(refused);
+  const Rows ends{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}};
+  TimeRange first{0, 0}, before{-1, 0};
+  first.valid_at_start = before.valid_at_start = true;
+  CHECK(Aggregates({{1, 1}, {INT64_MIN, INT64_MAX}, {0, 0}}, ends, before)[1] == (V{1, 3}) && Aggregates({{1}, {INT64_MAX - 1}, {0}}, ends, first)[1] == V{1});
+}
+
 void ExtremeTimes() {
   const Rows right{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}}, left{{1, 1}, {INT64_MIN, INT64_MAX}, {0, 0}};
   CHECK(Aggregates(left, right, {-1, 1})[1] == (V{1, 2}));
@@ -100,9 +152,12 @@ void ExtremeTimes() {
 void AgreesWithAllPairs() {
   std::mt19937 random(11);
   const auto pick = [&](int64_t from, int64_t to) { return std::uniform_int_distribution<int64_t>(from, to)(random); };
-  for (int round = 0; round < 100; ++round) {
+  for (int round = 0; round < 180; ++round) {
     // Many rows of one to three series at once: the join takes those of a series in the order of their windows if that saves steps.
-    const bool many = round >= 80;
+    const bool many = (round >= 80 && round < 100) || round >= 160;
+    // From round 100 on an end can be a time of the left row: its value, or its time plus the value. So they come in any order, some are missing, and
+    // some ranges end before they start.
+    const int start_moment = round >= 100 ? int(pick(0, 2)) : 0, end_moment = round >= 100 ? int(pick(start_moment ? 0 : 1, 2)) : 0;
     const auto make = [&](size_t rows, int order) {
       std::vector<std::array<Cell, 3>> table(rows);
       for (auto& [sym, ts, v] : table) {
@@ -116,21 +171,74 @@ void AgreesWithAllPairs() {
       return columns;
     };
     const auto left = make(size_t(pick(1, 50)), round % 4), right = make(size_t(pick(1, 70)), round / 4 % 4);
-    const Cell from = pick(0, 4) ? Cell{pick(-8, 4)} : Cell{}, to = pick(0, 4) ? Cell{pick(from.value_or(-8), 8)} : Cell{};
+    // All distances are in quarters of a unit. In some rounds a bound can lie between two times.
+    const int64_t parts = round % 3 ? 4 : 1;
+    const Cell after = pick(0, 4) ? Cell{pick(-32, 16) / parts * parts} : Cell{};
+    const Cell until = pick(0, 4) ? Cell{(after.value_or(-32) + (pick(0, 2) ? pick(0, 40) : pick(-2, 2))) / parts * parts} : Cell{};
+    const auto bound = [](int64_t quarters) {
+      const auto hundredths = std::to_string(100 + std::abs(quarters) % 4 * 25).substr(1);
+      return quarters % 4 ? FrameBound(LitDecimal((quarters < 0 ? "-" : "") + std::to_string(std::abs(quarters) / 4) + "." + hundredths)) : FrameBound(quarters / 4);
+    };
     TimeRange range;
-    if (from) range.start = *from;
-    if (to) range.end = *to;
+    if (after) range.start = bound(*after);
+    if (until) range.end = bound(*until);
+    const auto moment = [](int kind) { return kind == 1 ? Col("v") : Col("ts").Add(Col("v")); };
+    if (start_moment) range.start = moment(start_moment);
+    if (end_moment) range.end = moment(end_moment);
+    const bool starts = start_moment || after, ends = end_moment || until;
+    // Without any distance the time of the left rows says nothing.
+    const bool timed = (!start_moment && after) || (!end_moment && until) || (!start_moment && !end_moment);
     range.include_start = pick(0, 1), range.include_end = pick(0, 1);
-    Rows expected(7), prepared(5), of_two(6);
+    range.valid_at_start = starts && pick(0, 1);
+    const Cell age = range.valid_at_start && pick(0, 1) ? Cell{pick(0, 24) / parts * parts} : Cell{};
+    if (age) range.valid_for = bound(*age);
+    Rows expected(7), prepared(5), of_two(6), over_time(2);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
-      for (size_t j = 0; j < right[0].size(); ++j) {
-        if (!left[0][i] || !left[1][i] || !right[1][j] || left[0][i] != right[0][j]) continue;
-        const auto distance = *right[1][j] - *left[1][i];
-        if (from && (range.include_start ? distance < *from : distance <= *from)) continue;
-        if (to && (range.include_end ? distance > *to : distance >= *to)) continue;
+      std::optional<std::pair<int64_t, size_t>> valid;  // The last row up to the start.
+      // The two ends, in quarters of a unit.
+      const auto edge = [&](int kind, Cell distance) -> Cell {
+        const auto ts = left[1][i], v = left[2][i];
+        if (kind) return kind == 1 ? (v ? Cell{4 * *v} : v) : ts && v ? Cell{4 * (*ts + *v)} : Cell{};
+        return ts && distance ? Cell{4 * *ts + *distance} : Cell{};
+      };
+      const auto from = edge(start_moment, after), to = edge(end_moment, until);
+      const bool there = left[0][i] && (!timed || left[1][i]) && (!starts || from) && (!ends || to);
+      for (size_t j = 0; there && j < right[0].size(); ++j) {
+        if (!right[1][j] || left[0][i] != right[0][j]) continue;
+        const auto time = 4 * *right[1][j];
+        if (from && time <= *from && !(to && (range.include_end ? time > *to : time >= *to))) valid = std::max(valid.value_or(std::pair{*right[1][j], j}), std::pair{*right[1][j], j});
+        if (from && (range.include_start ? time < *from : time <= *from)) continue;
+        if (to && (range.include_end ? time > *to : time >= *to)) continue;
         rows.emplace_back(*right[1][j], j);
       }
+      if (ends) {
+        // Each row holds from its own time or the start until the next one or the end, in quarters of a unit.
+        auto holding = rows;
+        const bool any = from && to && *to >= *from;
+        if (any && valid && std::ranges::find(rows, *valid) == rows.end()) holding.push_back(*valid);
+        std::ranges::sort(holding);
+        for (size_t c = 0; c < over_time.size(); ++c) {
+          const auto value = [&](size_t k) {
+            const auto cell = right[2][holding[k].second];
+            return c && cell && *cell <= -5 ? Cell{} : cell;
+          };
+          int64_t total = 0, length = 0;
+          const auto at = [&](size_t k) { return 4 * holding[k].first; };
+          for (size_t k = 0; k < holding.size(); ++k) {
+            const auto begin = std::max(at(k), from.value_or(at(k)));
+            const auto end = std::min(k + 1 < holding.size() ? at(k + 1) : *to, age ? at(k) + *age : *to);
+            if (value(k) && end > begin) total += *value(k) * (end - begin), length += end - begin;
+          }
+          const auto last = holding.size() - 1;
+          std::optional<double> mean;
+          if (length) mean = double(total) / double(length);
+          else if (!holding.empty() && value(last) && (!age || at(last) + *age >= *to)) mean = double(*value(last));
+          over_time[c].push_back(mean ? Cell{std::bit_cast<int64_t>(*mean + 0.0)} : Cell{});
+        }
+      }
+      // It is not there yet if it lies before the start, or at a start that does not count.
+      if (range.valid_at_start && valid && std::ranges::find(rows, *valid) == rows.end() && (!to || *to >= *from) && (!age || *from - 4 * valid->first <= *age)) rows.push_back(*valid);
       std::ranges::sort(rows);  // By time, and then in the order of the input.
       Cell sum, low, high;
       int64_t count = 0;
@@ -170,9 +278,11 @@ void AgreesWithAllPairs() {
     }
     const auto batch = [&] { return many ? size_t{50} : size_t(pick(1, 7)); };
     const SmallSteps steps(many ? 50 : size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
-    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4))) == expected);
-    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared()) == prepared);
-    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OfTwo()) == of_two);
+    const std::string left_time = timed || pick(0, 1) ? "ts" : "";
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Everything(), left_time) == expected);
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), Prepared(), left_time) == prepared);
+    CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OfTwo(), left_time) == of_two);
+    if (ends) CHECK(Aggregates(left, right, range, batch(), size_t(pick(1, 4)), OverTime(), left_time) == over_time);
   }
 }
 
@@ -200,6 +310,53 @@ void OrdersWindows() {
       CHECK(Aggregates(left, right, {-100, 0}, kRight, 1, aggregates) == expected);
       CHECK(ordered == (by_time ? 0 : size_t(series)));
     }
+}
+
+// An end that is a column of the left rows needs nothing else of them: not their time, and none of the columns that the program leaves out.
+void EndsThatAreColumns() {
+  const Rows left{{1, 1}, {{}, 100}, {5, {}}}, right{{1, 1, 1}, {4, 5, 6}, {1, 2, 3}};
+  const std::vector<Expr> count{CountRows().Alias("n")};
+  CHECK(Aggregates(left, right, {Col("v"), {}}, 2, 1, count) == (Rows{{2, 0}}) && Aggregates(left, right, {{}, Col("v")}, 2, 1, count) == (Rows{{2, 0}}));
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const auto alone = Source(session, left, 2).WindowJoin(Source(session, right, 2), {}, {}, "", "ts", count, {Col("v"), Col("v").Add(Lit(int64_t{1}))}).Select({Col("n")}).Collect();
+  CHECK(Values(alone, 0) == (V{2, 0}));
+}
+
+// Two ends that move apart make windows of any length, one inside of the other. A function adds the rows of each window and takes them away again, or goes
+// through them twice, and no more. A row that comes several times with the same ends costs nothing after the first time.
+void StepsOfWindows() {
+  struct Counter {
+    std::atomic<uint64_t> rows{0};
+    Counter() { detail::window_rows_moved = &rows; }
+    ~Counter() { detail::window_rows_moved = nullptr; }
+  } moved;
+  constexpr int64_t kLeft = 90, kRight = 600;
+  Rows right(3);
+  for (int64_t i = 0; i < kRight; ++i) right[0].push_back(1), right[1].push_back(i), right[2].push_back(i * 7 % 50);
+  const auto v = Col("v");
+  const std::vector<Expr> functions{v.Sum(), v.Max(), v.CountDistinct(), v.QuantileDisc(0.5), v.ArgMax(Col("ts")), v.TimeMean()};
+  // They come in no order. Every third window is a short one within a long one.
+  const auto windows = [&](int64_t times) {
+    Rows left(3);
+    for (int64_t i = 0; i < times * kLeft; ++i) {
+      const auto w = i * 37 % kLeft;
+      left[0].push_back(1), left[1].push_back(3 * w), left[2].push_back(w % 3 ? kRight - 1 - 2 * w : 3 * w + 2);
+    }
+    return left;
+  };
+  const auto once = windows(1);
+  uint64_t own = 0;
+  for (size_t i = 0; i < size_t(kLeft); ++i) own += uint64_t(*once[2][i] - *once[1][i] + 1);
+  for (const auto& function : functions) {
+    const auto steps = [&](const Rows& left) {
+      moved.rows = 0;
+      (void)Aggregates(left, right, {Col("ts"), v}, left[0].size(), 1, {function.Alias("x")});
+      return moved.rows.load();
+    };
+    const auto single = steps(once);
+    CHECK(single > 0 && single <= 2 * own);
+    CHECK(steps(windows(3)) == single);
+  }
 }
 
 // One value can put several aggregates together, also with the row's own columns. Each aggregate is added once.
@@ -327,6 +484,14 @@ void DistancesOfOtherUnits() {
   }
   CHECK(around(0, {1, "second"}, true, false) == (Rows{{1}, {10}, {10}}) && around({-1, "second"}, {1, "second"}, false, false) == (Rows{{1}, {10}, {10}}));
   CHECK(around({-1, "second"}, {1, "second"}, true, true) == (Rows{{3}, {9}, {11}}));
+  // No row can stand exactly at a start between two units, so the one before it is valid there. Its age counts from the start.
+  const auto valid = [&](FrameBound start, FrameBound valid_for) {
+    TimeRange range{std::move(start), 0};
+    range.valid_at_start = true, range.valid_for = std::move(valid_for);
+    return counted(Type::Timestamp(TimeUnit::Second), {10}, seconds, std::move(range));
+  };
+  CHECK(valid({-1500, "millisecond"}, {}) == (Rows{{3}, {8}, {10}}) && valid({-1, "second"}, {}) == (Rows{{2}, {9}, {10}}));
+  CHECK(valid({-1500, "millisecond"}, {1, "second"}) == (Rows{{3}, {8}, {10}}) && valid({-1500, "millisecond"}, {400, "millisecond"}) == (Rows{{2}, {9}, {10}}));
   for (const auto& [from, to, n] : std::vector<std::tuple<bool, bool, int64_t>>{{true, true, 2}, {true, false, 1}, {false, true, 1}, {false, false, 0}})
     CHECK(counted(Type::Date32, {20001}, {20000, 20001, 20002}, {{-1, "day"}, 0, from, to})[0] == V{n});
   // The first and the last nanosecond of a timestamp lie 18,446,744,073.7 seconds apart.
@@ -377,14 +542,28 @@ void Rejects() {
   CHECK(code({Col("v").ArgMin(Col("nope")).Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").ListAgg().Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
+  TimeRange without_start{{}, 0}, negative{-1, 0};
+  without_start.valid_at_start = negative.valid_at_start = true, negative.valid_for = -1;
+  // An end that is a time of the left row has the type of the time on the right, and is one of its columns. Without the time of the row there is no distance.
+  CHECK(code({CountRows().Alias("n")}, {Col("v"), Col("ts")}) == std::nullopt && code({CountRows().Alias("n")}, {Col("nope"), 0}) == ErrorCode::Invalid);
+  CHECK(code({CountRows().Alias("n")}, {0, Col("v").Cast(Type::Float64)}) == ErrorCode::Type && code({CountRows().Alias("n")}, {Col("nope").Add(Col("v")), 0}) == ErrorCode::Invalid);
+  const auto untimed = [&](TimeRange range) {
+    try { (void)Aggregates(rows, rows, std::move(range), 1, 1, {CountRows().Alias("n")}, ""); } catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(!untimed({Col("v"), {}}) && !untimed({{}, Col("v")}) && !untimed({Col("v"), Col("ts")}) && untimed({Col("v"), 0}) && untimed({-1, Col("v")}) && untimed({{}, {}}));
+  CHECK(code({CountRows().Alias("n")}, without_start) == ErrorCode::Invalid && code({CountRows().Alias("n")}, negative) == ErrorCode::Invalid);
 }
 }  // namespace
 
 int main() {
   AroundEvents();
+  ValidAtStart();
   ExtremeTimes();
   AgreesWithAllPairs();
   OrdersWindows();
+  EndsThatAreColumns();
+  StepsOfWindows();
   ComposedValues();
   PrunedFunctions();
   PreparesFewRows();

@@ -65,8 +65,10 @@ struct PairMoments {
     count += other.count;
   }
 };
+// BoundExpr::value of a Corr that is null, and not NaN, unless both numbers vary.
+inline constexpr int64_t kIfVaried = 1;
 // Null for too few pairs, of which there is at least one. A division by zero gives NaN, as in DuckDB.
-std::optional<double> Statistic(Op op, const PairMoments& moments);
+std::optional<double> Statistic(const BoundExpr& statistic, const PairMoments& moments);
 
 // Whether a row is collected at all. Its validity has been checked.
 inline bool Collects(const Vector& values, uint64_t row) {

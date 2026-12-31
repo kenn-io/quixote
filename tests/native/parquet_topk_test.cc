@@ -2,6 +2,7 @@
 // ORDER BY ... LIMIT over a Parquet file. The scan leaves out what cannot be among the best rows, and a second pass may
 // fetch their other columns. The answer has to be that of the same query over a table in memory, which does neither.
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -10,12 +11,14 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "parquet/file.h"
 #include "parquet_files.h"
 #include "pipeline.h"
@@ -221,7 +224,8 @@ void TextKeysWithBoundsOfAnyWriter(const std::string& shared) {
 }
 
 // The best rows are too much for the memory. So the sort moves them to disk while the scan goes on testing rows against
-// its bound. With 64 MiB, each context keeps its own best rows until all of them spill together.
+// its bound. It does so with a third of the memory, and the best rows alone take more, so it does not depend on what the
+// contexts have at that moment. With 64 MiB, they find the best rows together before that.
 void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t rows, int64_t limit, size_t width) {
   Folder folder;
   std::filesystem::create_directory(folder.path / "spill");
@@ -341,6 +345,49 @@ std::vector<std::string> Shown(const Table& table) {
   for (const auto& batch : table.batches())
     for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(detail::ShowRow(batch, row));
   return rows;
+}
+
+// A few rows of each row group pass the filter. Together they are soon enough to bound the scan, also if many contexts take
+// them in turns. How many rows come after that depends on the turns, so the test chooses them.
+void FewRowsBoundTheScanOfManyContexts() {
+  Folder folder;
+  Session writes(MakeTestRuntime({1, 1, 1 << 30}));
+  // Of the 128 rows of a page, two pass.
+  WriteParquet(writes.Sql("SELECT range * 7919 % 65536 AS k, range * 7919 % 65536 // 128 AS ties, range AS id, range % 64 AS g, 'text ' || (range * 31 % 65536) AS s, "
+                           "CASE WHEN range % 8192 <> 7 THEN range * 7919 % 65536 END AS n FROM range(65536)"),
+               folder / "t.parquet", {.row_group_rows = 1024, .page_rows = 128});
+  auto [runtime, order] = ChosenOrder::Make({1, 1, 1 << 30});
+  Session session(runtime);
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (const std::string by : {"k LIMIT 40", "k LIMIT 30 OFFSET 10", "k DESC LIMIT 40", "n NULLS FIRST LIMIT 40", "n DESC NULLS LAST LIMIT 40", "ties LIMIT 40",
+                               "ties, id DESC LIMIT 40", "s LIMIT 40"}) {
+    const auto query = session.Sql("SELECT * FROM t WHERE g = 7 ORDER BY " + by);
+    const auto run = [&](size_t contexts, uint64_t seed) {
+      order->Seed(seed);
+      order->LetSomeWait(seed % 2 ? 8 : 1);
+      auto collection = detail::QueryAccess::StartCollect(query, {.max_contexts = contexts, .profile = true});
+      order->RunAll();
+      if (!collection.WaitFor(std::chrono::milliseconds(0))) throw std::runtime_error(by + ": the query stands still");
+      const auto result = collection.Finish();
+      const auto profile = *result.profile();
+      return std::pair(Shown(result), Find(profile, "TopK")->rows_in);
+    };
+    const auto [rows, taken] = run(1, 0);
+    CHECK(rows.size() >= 30 && taken < 800);  // Of 1,024 that pass.
+    for (const size_t contexts : {4, 16, 32}) {
+      // Each context goes on with up to two pages that it began before the bound was as good as it is now. And the row groups
+      // come in another order, which makes fewer rows more or less than the LIMIT. A heap for each context would take about 70 to 850 more, but 30 to 340 for the text.
+      const auto most = taken + 40 + 4 * contexts;
+      // Of 400 orders, those that come nearest to it. Two are enough to find a heap for each context, whatever the key is.
+      const std::vector<uint64_t> seeds = {240, 97, 32, 133, 126, 373};
+      for (const auto seed : std::span(seeds).first(by == "k LIMIT 40" ? 6 : 2)) {
+        const auto [same, more] = run(contexts, seed);
+        if (same != rows || more > most)
+          throw std::runtime_error(by + " with " + std::to_string(contexts) + " contexts and seed " + std::to_string(seed) + ": " + (same == rows ? "the right rows, " : "other rows, ") +
+                                   std::to_string(more) + " taken, and " + std::to_string(taken) + " with one");
+      }
+    }
+  }
 }
 
 // The answers over the file `t` are those over the same rows in memory. With one context, the best row group comes first.
@@ -565,8 +612,9 @@ int main() {
   RUN(TextKeysWithBoundsOfAnyWriter(std::string(64, 'p')));
   RUN(BestRowsOnDiskSurviveTheBound(1, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
-  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 250, 64 << 10));
+  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
   RUN(ReadsOnlyGroupsThatCanWin());
+  RUN(FewRowsBoundTheScanOfManyContexts());
   RUN(NullsAfterTheBestValue());
   RUN(EqualKeysInSeveralFiles());
   RUN(AnErrorInARowThatLoses());

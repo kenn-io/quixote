@@ -1,0 +1,8 @@
+input trades
+  series sym : text
+  time   ts : instant
+  size : int
+
+table result: each group of trades by sym
+  shares       = sum(size)
+  large_shares = sum(size where size >= 200)

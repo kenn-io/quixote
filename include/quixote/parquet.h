@@ -64,6 +64,7 @@ QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile
 // A column of a table, whatever its files call it.
 struct ParquetColumn {
   std::string name;
+  // The unit of a Duration has to be the one that a file notes, as nothing is converted. A file that notes none has this one.
   Type type;
   bool nullable = true;
   // What finds the column in a file: its field ID, and after it those of the fields inside it, depth first,
@@ -95,6 +96,12 @@ struct ParquetScanOptions {
   // Read bytes as text where a file does not say what they are. Old writers left that out for texts. A query fails if it
   // reads such a text that is not valid UTF-8. In `columns`, only those with the type of a text are read so.
   bool binary_as_string = false;
+  // Without `columns`: read all columns of all files, in the order in which they appear. A column is NULL where a file does not
+  // have it, and gets the type that UNION ALL gives it if the files have several: DOUBLE for BIGINT and DOUBLE. A query fails if
+  // it reads a page with a value that this type does not have, such as 2^53 + 1, also if that row is hidden or filtered out. Without this option, a query that reads a column fails if
+  // the files do not all have it, with one type. Names that differ in upper and lower case only are one column,
+  // unless one of the files has two of them. Then each is a column of its own.
+  bool union_by_name = false;
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);

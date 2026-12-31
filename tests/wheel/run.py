@@ -95,6 +95,8 @@ def main():
         run(*python, ROOT / "examples/asof_join.py")
         run(*python, ROOT / "examples/fill_gaps.py")
         run(*python, ROOT / "examples/window_join.py")
+        run(*python, ROOT / "examples/valid_at_start.py")
+        run(*python, ROOT / "examples/mean_over_time.py")
         run(*python, ROOT / "examples/trailing_price.py")
         run(*python, ROOT / "examples/named_calculation.py")
         run(*python, ROOT / "examples/sql_recursive.py")

@@ -3,9 +3,11 @@
 #include "composed_reductions.h"
 #include "iterate.h"
 #include "kernels_ext.h"
+#include "distinct_join.h"
 #include "distinct_steps.h"
 #include "host_function.h"
 #include "list_unnest.h"
+#include "plan_work.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
 #include "sort.h"
@@ -406,6 +408,14 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
   return {usual, std::max(usual, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)))};
 }
 
+// How much memory a query may ask for once its limit is not enough. Only one that comes to its end by itself: others can wait for
+// the memory that it takes, and it must not wait for them. So neither a stream, whose caller may never take the last rows, nor one
+// that runs code of the application, which can start another query.
+uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
+  const auto most = RuntimeAccess::MostMemory(data.binding, options.memory_limit);
+  return most && !CallsApplication(data) ? most : 0;
+}
+
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
                                            bool collect, std::function<void()> on_stop = {}) {
   const auto& data = *source;
@@ -430,7 +440,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -470,9 +480,7 @@ Query Query::Distinct() const {
   return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
-  return Query(detail::QueryData::Derive(data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
-    return detail::BindGroupBy(plan, keys, aggregates);
-  }));
+  return detail::QueryAccess::GroupBy(*this, std::move(keys), std::move(aggregates), std::nullopt);
 }
 namespace {
 std::shared_ptr<const detail::QueryData> Joined(const std::shared_ptr<const detail::QueryData>& left, const std::shared_ptr<const detail::QueryData>& right,
@@ -566,28 +574,77 @@ Query Compose(const Query& query, const std::vector<Expr>& expressions, bool (*i
 }  // namespace
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
-  if (data_->binding.session != right.data_->binding.session)
+  return detail::QueryAccess::WindowJoin(*this, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(aggregates), std::move(range));
+}
+Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
+                                      std::string right_time, std::vector<Expr> aggregates, TimeRange range, std::optional<FrameBound> held_until) {
+  if (left.data_->binding.session != right.data_->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  if (detail::ComposesReductions(aggregates, detail::ReadsFrame))
-    return Compose(*this, aggregates, detail::ReadsFrame, "the aggregates of a window join require an alias", [](const std::string& name) {
+  if (detail::ComposesReductions(aggregates, detail::ReadsRange))
+    return Compose(left, aggregates, detail::ReadsRange, "the aggregates of a window join require an alias", [](const std::string& name) {
       throw EngineError(ErrorCode::Invalid, "'" + name + "' is no column of the left rows. A value of the other side has to stand inside of an aggregate");
     }, [&](std::vector<Expr> parts) {
-      return WindowJoin(std::move(right), std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range));
+      return WindowJoin(left, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(parts), std::move(range), std::move(held_until));
     });
+  const auto has = [](const Query& side, const std::string& name) {
+    const auto& fields = side.schema().fields;
+    return std::ranges::find(fields, name, &Field::name) != fields.end();
+  };
+  const auto need_right = [&](const auto& self, const detail::ExprNode& node) -> void {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.op == detail::Op::Column && !node.name.empty() && !has(right, node.name) && has(left, node.name))
+      throw EngineError(ErrorCode::Invalid, "'" + node.name + "' is a column of the left rows, and an aggregate of a window join reads those of the other side. It can stand outside, as in bid.avg() - " +
+                                                node.name + ". For a value of both sides inside of an aggregate, join the two with a condition on the time and group the pairs");
+    for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+      if (child) self(self, *child);
+    for (const auto& field : node.fields) self(self, *field.second);
+  };
+  for (const auto& aggregate : aggregates)
+    if (const auto& node = detail::ExprAccess::Get(aggregate); detail::Contains(node, detail::ReadsRange)) need_right(need_right, node);
+  // A start or an end that is a time of the left row is a column of it. If the program calculates it, it becomes one for this step.
+  std::optional<std::string> moments[2];
+  std::vector<Expr> calculated;
+  for (const size_t i : {0, 1}) {
+    auto& bound = i ? range.end : range.start;
+    if (!detail::IsMoment(bound)) continue;
+    const auto& node = detail::ExprAccess::Get(*bound.offset);
+    if (node.op == detail::Op::Column && !node.name.empty()) {
+      moments[i] = node.name;
+      continue;
+    }
+    std::string name = i ? "end of the range" : "start of the range";
+    const auto taken = [&] {
+      return std::ranges::find(left.schema().fields, name, &Field::name) != left.schema().fields.end() ||
+             std::ranges::any_of(aggregates, [&](const Expr& e) { return detail::ExprAccess::Get(e).name == name; });
+    };
+    while (taken()) name += '_';
+    calculated.push_back(std::exchange(bound.offset, Col(name))->Alias(name));
+  }
+  if (!calculated.empty()) {
+    std::vector<Expr> columns, outputs;
+    const auto own = left.schema().fields.size(), more = calculated.size();
+    for (size_t i = 0; i < own; ++i) columns.push_back(detail::ExprAccess::ColumnAt(i));
+    outputs = columns;
+    for (size_t i = 0; i < aggregates.size(); ++i) outputs.push_back(detail::ExprAccess::ColumnAt(own + more + i));
+    std::ranges::move(calculated, std::back_inserter(columns));
+    return WindowJoin(left.Select(std::move(columns)), right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time),
+                      std::move(aggregates), std::move(range), std::move(held_until)).Select(std::move(outputs));
+  }
   // A step of its own, because the planner may bind the right input again on rows that it shares.
-  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range);
+  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range, held_until);
   const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
-    return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range).plan;
+    return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range, held_until).plan;
   });
   // The results come after the columns of the left rows. The join finds the least or greatest of nested values by keys.
-  detail::NestedKeys nested(data_->plan->schema.fields.size());
+  detail::NestedKeys nested(left.data_->plan->schema.fields.size());
   nested.insert(nested.end(), inputs.nested.begin(), inputs.nested.end());
-  auto join = detail::BindWindowJoin({data_->input, data_->plan}, {read->input, read->plan}, std::move(left_keys),
-                                     left_time, std::move(inputs));
+  auto join = detail::BindWindowJoin({left.data_->input, left.data_->plan}, {read->input, read->plan}, std::move(left_keys),
+                                     std::move(left_time), moments[0], moments[1], std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   if (std::ranges::any_of(nested, [](const auto& type) { return type.has_value(); })) *plan = detail::BindNestedValues(*plan, nested);
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, read));
+  return Query(std::make_shared<detail::QueryData>(left.data_->binding, std::move(input), std::move(plan), left.data_, read));
 }
 Query Query::UnionAll(Query other) const {
   return detail::QueryAccess::SetOperation(*this, other, detail::SetKind::UnionAll);
@@ -786,17 +843,25 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
     return detail::BindWindow(plan, partitions, order, values, frame);
   }));
 }
-Query detail::QueryAccess::GroupByMany(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates) {
-  return Query(QueryData::Derive(query.data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
+Query detail::QueryAccess::GroupBy(const Query& query, std::vector<Expr> keys, std::vector<Expr> aggregates, std::optional<bool> many) {
+  return Query(QueryData::Derive(query.data_, [rows = query.data_, keys = std::move(keys), aggregates = std::move(aggregates), many](const auto& plan) {
     auto out = BindGroupBy(plan, keys, aggregates);
-    if (out.aggregate || !out.upstream) {
-      out.many_groups = out.aggregate;
-      return out;
+    // A projection may compute the results from the groups.
+    const auto& groups = out.aggregate || !out.upstream ? out : *out.upstream;
+    if (many == false || !groups.aggregate || groups.values.size() < 2 ||
+        std::ranges::none_of(groups.values, [](const auto& value) { return value->op == Op::CountDistinct; })) return out;
+    const auto mark = [&](BoundPlan& stage) {
+      // Statistics can be wrong, and then two steps take more memory than one. So the query has to be able to write to disk.
+      stage.many_groups = many.value_or(false) && RuntimeAccess::Ledger(rows->binding)->spill;
+      stage.look = MakeGroupLook(rows, keys);
+    };
+    if (&groups == &out) {
+      mark(out);
+    } else {
+      auto copy = std::make_shared<BoundPlan>(groups);
+      mark(*copy);
+      out.upstream = std::move(copy);
     }
-    // A projection computes the results from the groups.
-    auto groups = std::make_shared<BoundPlan>(*out.upstream);
-    groups->many_groups = groups->aggregate;
-    out.upstream = std::move(groups);
     return out;
   }));
 }
@@ -955,8 +1020,9 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
-    if (!detail::DistinctInTwoSteps(stage, *part.input).empty())
-      text_ += " -> group in two steps [";
+    if ((stage.look || stage.many_groups) &&
+        (!detail::DistinctInTwoSteps(stage, *part.input).empty() || !detail::GroupingsByArgument(stage, *part.input).empty()))
+      text_ += stage.look ? " -> group in one or two steps [" : " -> group in two steps [";
     else text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
@@ -1069,6 +1135,8 @@ void QueryAccess::End(ResultStream& stream) {
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
+const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
+Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
 SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
                                      SinkOverlap overlap) {
@@ -1099,7 +1167,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   ProfileSlot* writer = nullptr;
   if (execution->profiler) {
     writer = execution->profiler->Operator(overlap.profile_name, overlap.profile_detail);
-    output->op->Parent(writer);
+    if (output->op) output->op->Parent(writer);
+    else output->op_above = writer;
   }
   if (output->producer_bound) {
     auto& bound = *output->producer_bound;
@@ -1149,7 +1218,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual);
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options));
   return SinkExecution(std::move(execution));
 }
 

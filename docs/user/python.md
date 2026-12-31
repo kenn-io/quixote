@@ -74,6 +74,7 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
+  `datetime.timedelta` to a Duration in microseconds,
   `decimal.Decimal` to Decimal128, and a naive or UTC
   `datetime.datetime` to a microsecond timestamp. Use helpers such as
   `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
@@ -84,7 +85,11 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
   `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
   `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.time("us")`,
-  `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+  `qe.Type.duration("us")`, `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+- Subtract two times to get the length between them, as in
+  `trips.filter(qe.col("dropoff") - qe.col("pickup") > timedelta(minutes=5))`. It is a
+  `timedelta` in Python and a `duration` in Arrow, pandas and Polars. See
+  [lengths of time](semantics.md#lengths-of-time).
 - A cast rounds, as in SQL: 2.7 becomes 3 as an Int64. Polars, NumPy and pandas drop the
   digits and give 2. Pass `rounding="truncate"` for that. `try_cast()` gives null for a value
   that cannot be converted, where `cast()` raises an error.
@@ -144,7 +149,18 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits
+  all of it while they run, also while a stream waits. A query that is alone can get up to half
+
+**A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
+that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
+`runtime.memory_limit`, as long as no other query waits and a quarter stays free for the next one.
+The machine must also have enough free memory for three other processes with a query each, so
+beside large programs a query stays at its quarter. A stream stays at a quarter, and so does a query that
+reads from your own code. `result.profile.memory_limit` says what a query had in the end.
+
+A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or
+`query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
+`query_memory_limit=runtime.memory_limit // 4`.
 
 With these defaults, three or four large queries reserve all the memory that queries can
 have. The next query waits until one of them ends, even if it only looks up one row. If
@@ -203,7 +219,8 @@ threads. By default the runtime keeps up to a quarter of its `memory_limit` and
 at most 8 GiB.
 
 The memory goes back to the system when a query or its result needs the room,
-after about two seconds without use, and when the runtime closes. The runtime
+after about two seconds without use, and when the runtime closes. While queries
+go on, what none of them has needed for about ten seconds goes back. The runtime
 only keeps what still fits within `memory_limit` beside the memory that queries
 use and results hold, and no query fails or spills to disk because of it.
 `runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
@@ -243,6 +260,30 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 
 ```python
 --8<-- "examples/window_join.py"
+```
+
+The range can also begin or end at a time that the row has itself, such as when an order was opened:
+
+```python
+--8<-- "examples/window_ends.py"
+```
+
+An aggregate there reads the rows of the other side only. To compare each of them with the left row itself, join the pairs with a condition and group them:
+
+```python
+--8<-- "examples/rows_in_a_range.py"
+```
+
+A quote or a level holds until the next one comes. `valid_at_start=True` also takes the one that was still valid when the range begins:
+
+```python
+--8<-- "examples/valid_at_start.py"
+```
+
+`time_mean()` counts each value for as long as it holds:
+
+```python
+--8<-- "examples/mean_over_time.py"
 ```
 
 `fill_gaps` adds the rows that are missing between the times of a series:

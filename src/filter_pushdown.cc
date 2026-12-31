@@ -5,6 +5,7 @@
 #include "query.h"
 #include "scan_predicate.h"
 #include "some_rows.h"
+#include "sql/cardinality.h"
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
@@ -159,11 +160,29 @@ void AddConjuncts(const ExprPtr& expr, Conditions& out) {
   }
 }
 
+// Whether the stage tests its conditions on the rows that it reads, and computes with those that pass.
+bool Computes(const BoundPlan& stage) {
+  return !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && stage.order.empty();
+}
+
 class Pusher {
  public:
   // `overflows` tells that a value below a condition can overflow.
   explicit Pusher(bool overflows) : overflows_(overflows) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
+
+  // What conditions on the rows of a stage say about the rows that pass its own conditions.
+  WaitingConditions Through(const BoundPlan& stage, const WaitingConditions& conditions) const {
+    WaitingConditions below{{}, conditions.values};
+    if (!LetsThrough(stage)) return below;
+    for (const auto& condition : conditions.exprs) {
+      bool all = true;
+      VisitColumnRefs(*condition, [&](size_t c) { all = all && (c >= WaitingConditions::kFirstValue || !stage.order.empty() || ColumnBelow(stage, c)); });
+      auto moved = Below(stage, {condition, 0});
+      below.Add(*condition, moved ? std::move(moved->expr) : nullptr, all ? WaitingConditions::Copy::Complete : WaitingConditions::Copy::Weaker);
+    }
+    return below;
+  }
 
   // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
   JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
@@ -249,11 +268,6 @@ class Pusher {
     return out;
   }
 
-  // Whether the stage tests its conditions on the rows that it reads, and computes with those that pass.
-  static bool Computes(const BoundPlan& stage) {
-    return !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && stage.order.empty();
-  }
-
   // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
   bool LetsThrough(const BoundPlan& stage) const {
     if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return false;
@@ -276,20 +290,24 @@ class Pusher {
     return std::ranges::any_of(keys, [](const auto& key) { return key->type.has_byte_offsets(); }) ? 48 : 4;
   }
 
+  // The column of the rows that a stage reads which it hands on as this one, or none if it computes it.
+  static std::optional<size_t> ColumnBelow(const BoundPlan& stage, size_t c) {
+    const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
+    const auto& columns = stage.aggregate ? stage.keys : stage.values;
+    // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
+    // and shows one of them.
+    if (c >= columns.size() || columns[c]->op != Op::Column) return {};
+    if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
+    return columns[c]->column;
+  }
+
   // The condition on the rows that the stage reads. None if it says something else there.
   static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
     if (!stage.order.empty()) return condition;
     const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
-    const auto& columns = stage.aggregate ? stage.keys : stage.values;
-    auto expr = Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
-      // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
-      // and shows one of them.
-      if (c >= columns.size() || columns[c]->op != Op::Column) return {};
-      if (groups && (columns[c]->type.is_floating() || columns[c]->type.is_nested())) return {};
-      return columns[c]->column;
-    });
+    auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); });
     if (!expr) return {};
-    return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
+    return Condition{std::move(*expr), groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves};
   }
 
   // The same for the stage itself, which can test it before it computes its values. In place of a column it then has a
@@ -466,6 +484,368 @@ bool OverflowsBelowCondition(const JoinChild& part, bool tested) {
   return false;
 }
 }  // namespace
+
+namespace {
+const BoundPlan& Bottom(const BoundPlan& plan) {
+  const auto* stage = &plan;
+  while (stage->upstream) stage = stage->upstream.get();
+  return *stage;
+}
+
+bool IsUnionAll(const Input& input) { return input.set_op && input.set_op->kind == SetKind::UnionAll; }
+
+// Whether it is a file or a UNION ALL that reads one.
+bool ReadsFile(const Input& input) {
+  CheckStack();
+  if (IsUnionAll(input)) return ReadsFile(*input.set_op->left.input) || ReadsFile(*input.set_op->right.input);
+  return input.scan && !IsInMemory(input);
+}
+
+// Whether nobody misses an error if this is not run at all. A value that nobody reads is none. But a condition that somebody
+// wrote has to be tested, so neither it nor anything that is computed below it may fail. `tested` says that one is above.
+// It also has to read nothing but tables and files: a subquery that is joined can have two rows for one value.
+bool CanGo(const JoinChild& part, bool tested = false) {
+  CheckStack();
+  const auto can_fail = [](const auto& expr) { return CanFailOnAnyRow(*expr); };
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
+    if (tested && (stage->aggregate || std::ranges::any_of(stage->values, can_fail))) return false;
+    if (std::ranges::any_of(stage->predicates, can_fail)) return false;
+    tested = tested || !stage->predicates.empty();
+  }
+  const auto& input = *part.input;
+  return IsUnionAll(input) ? CanGo(input.set_op->left, tested) && CanGo(input.set_op->right, tested) : input.scan || input.table;
+}
+
+bool ReadsColumns(const BoundExpr& expr) {
+  bool any = false;
+  VisitColumnRefs(expr, [&](size_t) { any = true; });
+  return any;
+}
+
+// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
+bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
+
+// Whether a condition without columns holds.
+bool Holds(const ExprPtr& condition) {
+  BoundPlan test;
+  test.predicates = {condition};
+  std::pmr::monotonic_buffer_resource memory;
+  KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
+}
+
+// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
+// A part that is null passes no row, as one that is false.
+ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
+  CheckStack();
+  if (!ReadsColumns(*condition)) {
+    holds = Holds(condition);
+    return nullptr;
+  }
+  if (condition->op != Op::And && condition->op != Op::Or) return condition;
+  const bool both = condition->op == Op::And;
+  bool left_holds = false, right_holds = false;
+  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
+  if (left && right) return Both(condition->op, std::move(left), std::move(right));
+  // Here at most one of them has columns. What the other one says can be enough.
+  const bool other = left ? right_holds : left_holds;
+  if (left || right) {
+    if (other == both) return left ? left : right;
+    holds = other;
+    return nullptr;
+  }
+  holds = both ? left_holds && right_holds : left_holds || right_holds;
+  return nullptr;
+}
+
+// Moves the conditions above a UNION ALL into its branches. One that only reads constants of a branch is decided here: the
+// branch goes, or the condition does. The rows that pass any other have to be copied to come up through the union, so a
+// condition that most rows pass is faster above it. Those only move if the footers of files rule out enough of the rows.
+class UnionFilter {
+ public:
+  // Whether there is a condition right above such a union. Most plans have none.
+  static bool Has(const JoinChild& part) {
+    CheckStack();
+    if (IsUnionAll(*part.input) && !Bottom(*part.plan).predicates.empty() && (ReadsFile(*part.input) || TestsConstant(part))) return true;
+    if (const auto* join = part.input->join.get()) return Has(join->left) || Has(join->right);
+    return part.input->set_op && (Has(part.input->set_op->left) || Has(part.input->set_op->right));
+  }
+
+  JoinChild Move(const JoinChild& part) {
+    CheckStack();
+    if (!part.input->join && !part.input->set_op) return part;
+    if (auto moved = IsUnionAll(*part.input) && (ReadsFile(*part.input) || TestsConstant(part)) ? MoveDown(part) : std::nullopt) {
+      Savings rows;
+      if (Count(part, *moved, rows) && (!rows.tested || rows.spared > rows.tested / 4)) return std::move(*moved);
+    }
+    return {MoveInside(part.input), part.plan};
+  }
+
+ private:
+  // Whether a condition above the union reads a column that is a constant in the first branch. Looking at all of them would
+  // take longer than it saves if there are many.
+  static bool TestsConstant(const JoinChild& part) {
+    const auto* first = &part.input->set_op->left;
+    while (IsUnionAll(*first->input) && PassesOn(*first->plan) && !first->plan->upstream) first = &first->input->set_op->left;
+    bool any = false;
+    for (const auto& predicate : Bottom(*part.plan).predicates)
+      VisitColumnRefs(*predicate, [&](size_t c) { any = any || (c < first->plan->values.size() && IsConstant(*first->plan->values[c])); });
+    return any;
+  }
+
+  // The part with the conditions of its first stage in the branches of the union that it reads, or none if it has nothing
+  // to move.
+  std::optional<JoinChild> MoveDown(const JoinChild& part) {
+    CheckStack();
+    if (!IsUnionAll(*part.input) || !Computes(Bottom(*part.plan))) return {};
+    std::vector<ExprPtr> moved, kept;
+    for (const auto& predicate : Bottom(*part.plan).predicates) Split(predicate, moved, kept);
+    if (moved.empty()) return {};
+    BoundPlan bottom = Bottom(*part.plan);
+    bottom.predicates = std::move(kept);
+    // A column that only the conditions read does not come up through the union any more.
+    const auto [columns, narrowed] = Narrow(bottom, part.input->schema.fields.size());
+    const auto branch = [&](const JoinChild& from) {
+      auto tested = Test(from, moved, columns);
+      auto down = MoveDown(tested);
+      return down ? std::move(*down) : Move(tested);
+    };
+    const auto& both = *part.input->set_op;
+    auto left = branch(both.left), right = branch(both.right);
+    Schema schema{{}, part.input->schema.metadata};
+    for (const auto c : columns) schema.fields.push_back(part.input->schema.fields[c]);
+    return JoinChild{std::make_shared<Input>(std::move(schema), std::make_shared<const SetPlan>(std::move(left), std::move(right), both.kind)),
+                     WithBottom(part.plan, narrowed)};
+  }
+
+  // The rows of the branches that get a condition, and how many are not read any more, in those or in others.
+  struct Savings { uint64_t tested = 0, spared = 0; };
+
+  // False if that is not known.
+  static bool Count(const JoinChild& before, const JoinChild& after, Savings& rows) {
+    CheckStack();
+    const auto& input = *before.input;
+    if (after.input != before.input && !IsUnionAll(*after.input) && after.input->table) {  // The branch is gone.
+      rows.spared += RowsRead(input).value_or(0);
+      return true;
+    }
+    if (IsUnionAll(input))
+      return Count(input.set_op->left, after.input->set_op->left, rows) && Count(input.set_op->right, after.input->set_op->right, rows);
+    if (Conditions(*after.plan) == Conditions(*before.plan)) return true;
+    const auto all = RowsRead(input);
+    if (!all) return false;
+    rows.tested += *all;
+    if (!ReadsFile(input)) return true;
+    const auto left = [&](const JoinChild& part) {
+      return part.input->scan->EstimateScan(Bottom(*part.plan).predicates, std::vector<bool>(input.schema.fields.size()));
+    };
+    // Not every kind of file has footers that say it.
+    const auto now = left(before), then = left(after);
+    if (now && then) rows.spared += now->surviving_rows - std::min(now->surviving_rows, then->surviving_rows);
+    return true;
+  }
+
+  static size_t Conditions(const BoundPlan& plan) {
+    size_t all = 0;
+    for (const auto* stage = &plan; stage; stage = stage->upstream.get()) all += stage->predicates.size();
+    return all;
+  }
+
+  // The rows of the tables and files below, or none if there is something else.
+  static std::optional<uint64_t> RowsRead(const Input& input) {
+    CheckStack();
+    if (IsInMemory(input)) return RowsInMemory(input);
+    if (input.scan) return input.scan->EstimatedRows();
+    if (!input.join && !input.set_op) return {};
+    const auto left = RowsRead(input.join ? *input.join->left.input : *input.set_op->left.input);
+    const auto right = RowsRead(input.join ? *input.join->right.input : *input.set_op->right.input);
+    return left && right ? std::optional(*left + *right) : std::nullopt;
+  }
+
+  // A condition that can fail stays, since a branch would test it for rows that another condition here drops.
+  static void Split(const ExprPtr& expr, std::vector<ExprPtr>& moved, std::vector<ExprPtr>& kept) {
+    CheckStack();
+    if (expr->op == Op::And) {
+      Split(expr->left, moved, kept);
+      Split(expr->right, moved, kept);
+    } else {
+      (ReadsColumns(*expr) && !CanFailOnAnyRow(*expr) ? moved : kept).push_back(expr);
+    }
+  }
+
+  static std::shared_ptr<const BoundPlan> WithBottom(const std::shared_ptr<const BoundPlan>& plan, const std::shared_ptr<const BoundPlan>& bottom) {
+    CheckStack();
+    if (!plan->upstream) return bottom;
+    auto copy = std::make_shared<BoundPlan>(*plan);
+    copy->upstream = WithBottom(plan->upstream, bottom);
+    return copy;
+  }
+
+  // A branch with these columns and no rows. A file is not opened for it.
+  static JoinChild Nothing(const Schema& schema, const std::vector<size_t>& columns) {
+    Schema left{{}, schema.metadata};
+    for (const auto c : columns) left.fields.push_back(schema.fields[c]);
+    auto plan = std::make_shared<BoundPlan>(BindInput(left));
+    return {std::make_shared<Input>(Table::FromBatches(std::move(left), {})), std::move(plan)};
+  }
+
+  // These columns of the branch, for those of its rows that pass the conditions on its output.
+  static JoinChild Test(const JoinChild& branch, const std::vector<ExprPtr>& conditions, const std::vector<size_t>& columns) {
+    const auto& plan = *branch.plan;
+    std::shared_ptr<BoundPlan> out;
+    std::vector<ExprPtr> later;  // Those on a value that the branch computes.
+    // A scan would test them before a condition of the branch that can fail, and hide the error.
+    if (Computes(plan) && !plan.aggregate && plan.distinct == BoundPlan::Distinct::None &&
+        std::ranges::none_of(plan.predicates, [](const auto& own) { return CanFailOnAnyRow(*own); })) {
+      out = std::make_shared<BoundPlan>(plan);
+      for (const auto& condition : conditions) {
+        bool plain = true;
+        VisitColumnRefs(*condition, [&](size_t c) { plain = plain && (plan.values.at(c)->op == Op::Column || IsConstant(*plan.values.at(c))); });
+        if (!plain) {
+          later.push_back(condition);
+          continue;
+        }
+        ExprCopies copies;
+        const auto own = ReplaceColumns(condition, plan.values, false, copies);
+        bool holds = false;
+        if (auto left = Undecided(own, holds)) out->predicates.push_back(std::move(left));
+        else if (holds) continue;
+        else if (!CanGo(branch)) out->predicates.push_back(own);
+        else return Nothing(plan.schema, columns);
+      }
+    } else {
+      later = conditions;
+    }
+    if (!later.empty()) {
+      auto above = std::make_shared<BoundPlan>(BindInput(plan.schema));
+      above->predicates = std::move(later);
+      above->upstream = out ? std::move(out) : branch.plan;
+      out = std::move(above);
+    }
+    const auto values = std::move(out->values);
+    out->values.clear();
+    out->schema.fields.clear();
+    for (const auto c : columns) {
+      out->values.push_back(values[c]);
+      out->schema.fields.push_back(plan.schema.fields[c]);
+    }
+    return {branch.input, std::move(out)};
+  }
+
+  TreePtr<Input> MoveInside(const TreePtr<Input>& input) {
+    const auto known = done_.find(input.get());
+    if (known != done_.end()) return known->second.second;
+    TreePtr<Input> out = input;
+    if (const auto* join = input->join.get()) {
+      auto left = Move(join->left), right = Move(join->right);
+      if (left.input != join->left.input || right.input != join->right.input) {
+        auto plan = std::make_shared<JoinPlan>(*join);
+        plan->left = std::move(left);
+        plan->right = std::move(right);
+        out = std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan)));
+      }
+    } else if (const auto* both = input->set_op.get()) {
+      auto left = Move(both->left), right = Move(both->right);
+      if (left.input != both->left.input || right.input != both->right.input)
+        out = std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left), std::move(right), both->kind));
+    }
+    done_.emplace(input.get(), std::pair{input, out});  // Keeps the address in use.
+    return out;
+  }
+
+  // Readers that compute a part again, each for itself, have it as one input here.
+  std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
+};
+}  // namespace
+
+WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> stages, WaitingConditions conditions) {
+  const Pusher pusher(false);
+  for (const auto& stage : stages) {
+    if (conditions.empty()) break;
+    // The stage's own conditions come first, and nothing here copies them.
+    WaitingConditions own;
+    for (const auto& predicate : stage->predicates) own.Add(*predicate, nullptr, WaitingConditions::Copy::Weaker);
+    conditions = own.closed ? WaitingConditions{} : pusher.Through(*stage, conditions);
+  }
+  return conditions;
+}
+
+WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later, const std::shared_ptr<OnlyRow>& row) {
+  WaitingConditions out{{}, later.values};
+  const bool every_pair = join.type == JoinType::Inner || join.type == JoinType::Cross;
+  // The other joins give right rows that have no left one, which are more if a left row is missing. One that adds up a range of
+  // time can fail.
+  if ((!every_pair && join.type != JoinType::Left && join.type != JoinType::LeftSemi && join.type != JoinType::LeftAnti) ||
+      (join.asof && join.asof->aggregates)) return out;
+  const size_t left_columns = join.left.plan->schema.fields.size();
+  // `output` tells whether the condition reads the rows that the join gives, and not all columns of both sides.
+  const auto add = [&](const ExprPtr& condition, bool output) {
+    if (out.closed) return;
+    bool all = true, reads_value = false;
+    const auto place = [&](size_t c) -> std::optional<size_t> {
+      if (c >= WaitingConditions::kFirstValue) return c;
+      if (output && !join.output_columns.empty()) c = join.output_columns.at(c);
+      if (c < left_columns) return c;
+      if (!row) return {};
+      c -= left_columns;
+      auto value = std::ranges::find_if(out.values, [&](const auto& v) { return v.row == row && v.column == c; });
+      if (value == out.values.end()) {
+        row->Want(c);
+        value = out.values.insert(value, {row, c});
+      }
+      return WaitingConditions::kFirstValue + (value - out.values.begin());
+    };
+    VisitColumnRefs(*condition, [&](size_t c) {
+      const auto at = place(c);
+      all = all && at;
+      reads_value = reads_value || (at && *at >= WaitingConditions::kFirstValue);
+    });
+    // One that reads the rows alone is tested where the planner wanted it.
+    auto moved = all && reads_value ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
+    if (moved && !FailsOnlyByValues(moved)) moved = nullptr;
+    out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
+  };
+  // For a condition that says nothing about the left rows of the join, but can fail.
+  const auto pass = [&](const std::vector<ExprPtr>& conditions) {
+    for (const auto& condition : conditions) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
+  };
+  const auto add_all = [&](const std::vector<ExprPtr>& conditions, bool output) {
+    Conditions parts;
+    for (const auto& condition : conditions) AddConjuncts(condition, parts);
+    for (const auto& part : parts) add(part.expr, output);
+  };
+  if (join.filter && every_pair) add_all(join.filter->predicates, false);
+  else if (join.filter) pass(join.filter->predicates);
+  if (Computes(above)) add_all(above.predicates, true);
+  else pass(above.predicates);
+  for (const auto& condition : Pusher(false).Through(above, later).exprs) add(condition, true);
+  return out;
+}
+
+bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
+  // To test a row in the scan took 68 instructions with one condition, and to give it to a join and to test it there 170.
+  constexpr double kMostLeft = 0.6;
+  if (IsInMemory(input)) {
+    auto all = own;
+    const auto before = own.empty() ? std::nullopt : CountInSample(input, own);
+    all.insert(all.end(), conditions.begin(), conditions.end());
+    const auto after = CountInSample(input, all);
+    return !after || static_cast<double>(after->passed) <= kMostLeft * static_cast<double>(before ? before->passed : after->all);
+  }
+  return !input.scan || sql::EstimateShare(*input.scan, own, conditions) <= kMostLeft;
+}
+
+void MoveFiltersIntoUnions(JoinChild& root, std::vector<SharedProducer>& producers) {
+  if (!UnionFilter::Has(root) && std::ranges::none_of(producers, [](const auto& p) { return UnionFilter::Has({p.input, p.plan}); })) return;
+  UnionFilter filter;
+  root = filter.Move(root);
+  for (auto& producer : producers) {
+    auto part = filter.Move({producer.input, producer.plan});
+    producer.input = std::move(part.input);
+    producer.plan = std::move(part.plan);
+  }
+}
 
 std::atomic<uint64_t>& RowsWorthFiltering() {
   static std::atomic<uint64_t> rows{kRowsPerContext};

@@ -75,16 +75,16 @@ else.
 
 | Function | Result |
 | --- | --- |
-| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/` |
+| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/`. A whole `y` from 0 on that is written out always has one |
 | `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0`. Two decimals are first written with the same number of digits after the point, as for a sum, and one that has no room for them is an error |
 | `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
-| `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
+| `round(x, n)` | the type of `x`, and `n` is the same for all rows: a number, a `let` or a parameter. Halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
 | `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
-| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
-| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
-| `corr(x, y)` | missing if one side does not vary |
+| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion. `q` is the same for all rows, and 0.5 for a median |
+| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value, and exactly 0 if all are the same |
+| `corr(x, y)` | over the rows that have both. Missing for one row, and if one side does not vary |
 | `left`, `right`, `substring` | count characters from 1. What lies outside of the text is left out |
 | `replace(x, a, b)` | leaves the text as it is if `a` is empty |
 | `length`, `lower`, `upper` | go by code points, one for one: `ß` stays `ß` |
@@ -216,6 +216,24 @@ condition around it, then a row or rows that a line above has found, then the so
 a row that the source defines, then a table of the program with one row. A row that a table
 defines under the name of the table itself is refused where somebody reads it.
 
+### Files
+
+`use a, b from "F"` gives the text the names `a` and `b` of the file `F`. The files are one program,
+in which `F` stands above every file that uses it, and the program itself last. So "above" means the
+same as in one text, and nothing here needs a rule but for names.
+
+- What `F` declares is another thing than what any other file declares, also under the same name. A text sees
+  what it declares above and what it has taken. Everything else in `F` keeps the meaning that it has in
+  `F`: the body of a function, a definition, or a table with parameters never meets a name of the
+  text that uses it.
+- A name can be taken from the file that declares it, unless it begins with `_`. What `F` has taken
+  itself is not among its names.
+- A table with parameters of `F` can be about a table that the text which uses it has not taken. A name in an argument is a column of that table,
+  as always. If a value or a table above the use has it, too, the program is refused, because whoever reads it cannot see the column.
+- `F` cannot use itself, also not through others, and it has no `parameter`. Several files can use the same
+  one, which is then there once.
+- The names of files are only names. Who runs the program gives their texts.
+
 ### Functions of a program
 
 `function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the
@@ -289,8 +307,18 @@ unless a `sort by` says something else.
 
 - `trades of sym from ts - 5 min before ts` are all rows of a series in the cut. They are the rows
   from which `last(…)` takes one.
+- `quotes of sym valid from a through b` are the rows in the cut, and the last one up to `a`. So it adds at most
+  one row, and none if one stands exactly at `a`, or if `b` is before `a`. **All other bounds hold for that row, too:** `before b` leaves
+  out one at `b` also if `a` is the same time, and with `known by` it is the last one of those that are known by then. So no program knows more than
+  without the word, and the [rule](#the-rule) stays as it is. `for up to D` keeps the row only if it is at most `D` older than `a`. A condition on the
+  rows chooses before that. So it reads the other table alone, or asks whether one of its columns equals a value of the current row.
 - `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names
-  the row that is asked about. Everything else is the current row. The condition can be of any
+  the row that is asked about. Everything else is the current row. A comparison that names no
+  column of the rows is refused if it has a name that both tables have: it would be true for all
+  rows or for none, and whoever wrote it meant the rows. So is an argument, as in
+  `arg_max(o.price, size)`. Each comparison counts by itself, also inside of an `if`, an
+  `otherwise` or a value. Only a name can stand for what is missing about the rows, as in
+  `o.open otherwise open`. The condition can be of any
   kind. Without an equality each row is compared with all rows of the other table, which takes
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
@@ -340,11 +368,22 @@ that of the last symbol. In a table without a time it is the last one after a `s
 
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
   the first one.
+- `time_mean(q.bid)` goes over rows of another table that are cut at an end `B`, and over the row
+  that is valid at the start `A` in any case. The value of a row with the time `t` counts from
+  `max(t, A)` until the time of the next of these rows, or until `B`, and no longer than until
+  `t + D` with `for up to D`. The result is the sum of value times length by the sum of the lengths,
+  both over the values that are there. If that is 0, it is the value of the last row, if it is
+  there and not older than `D` at `B`. This is what a cut that ends a moment later tends to. Rows that
+  are not known yet are no next rows, so before one of them the value holds until `B`.
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
 - **A sum of floats depends on the order in which it is added up,** and threads add up in another
   order each time. Mostly only the last digits differ from run to run. Where large numbers cancel
-  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean.
-  This is the one place where the same data do not always give the same result.
+  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean,
+  a `std` and a `corr`. This is the one place where the same data do not always give the same result.
+- `median`, `quantile`, `std` and `corr` round ints and decimals to floats first. So two ints above
+  2^53 can be one value for them. A NaN or an infinity among the values makes `std` and `corr` NaN,
+  also where the other side does not vary. The squares behind them have to fit a float too: numbers
+  that differ by less than about 1e-162 count as the same.
 
 ### Errors
 
@@ -630,6 +669,7 @@ For every program that is accepted, on all data on which it runs without an erro
 | A lookup finds a missing key by a missing key | never matched it, as a join in SQL does | Groups put missing keys together. A lookup in the table of groups would not find this group |
 | `NaN` equals itself | followed IEEE 754 | Sorting and grouping need an order |
 | `x / 0` is missing | given infinity, or an error | One row with an infinity makes a mean over all rows infinite, and one row without volume should not end a program |
+| `corr` is missing where a side does not vary | been `NaN`, as in SQL | It is a division by 0, and `NaN` would be the largest of all correlations |
 | A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |

@@ -38,7 +38,7 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
       return true;
     }
     if (allow_int64 && (column.type == Type::Int64 || column.type == Type::Date64() ||
-                        column.type.id() == TypeId::Timestamp || column.type.id() == TypeId::kTime64)) {
+                        column.type.has_unit())) {
       width = 8;
       bound = literal.value;
       return true;
@@ -164,8 +164,7 @@ bool StringPredicate::Matches(std::string_view text) const {
   return match != negate;
 }
 
-// Whether the operator gives a part of its first operand, a text.
-static bool TakesPart(Op op) {
+bool TakesPart(Op op) {
   return op == Op::Substr || op == Op::Slice || op == Op::Left || op == Op::Right || op == Op::Trim ||
          op == Op::LTrim || op == Op::RTrim;
 }
@@ -284,7 +283,7 @@ bool IsSimple(const BoundExpr& e) {
   const auto number = [](const auto& side) {
     const auto t = side ? side->type : Type::Int64;
     return !side || ((side->op == Op::Literal || side->op == Op::Column) &&
-        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64));
+        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64 || t.is_duration()));
   };
   switch (e.op) {
     case Op::And: return IsSimple(*e.left) && IsSimple(*e.right);
@@ -413,7 +412,7 @@ std::optional<IntegerRange> BindIntegerRange(const BoundExpr& expr, std::span<co
   const auto& col = input[field->column];
   const auto& type = field->type;
   unsigned width = type.integer_bits() / 8;
-  if (type.is_date() || type.is_time() || type.id() == TypeId::Timestamp) width = ValueBitWidth(type) / 8;
+  if (type.is_date() || type.has_unit()) width = ValueBitWidth(type) / 8;
   if (type.id() == TypeId::Decimal128 && type.scale() == literal->type.scale() &&
       (expr.op != Op::Between || type.scale() == expr.otherwise->type.scale()))
     width = col.value_width;

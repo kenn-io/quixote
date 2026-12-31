@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include "file_scan_options.h"
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
@@ -38,12 +39,6 @@ struct OpenedFiles {
   virtual uint64_t bytes() const = 0;
 };
 using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
-
-// The arguments of read_<format>(path, name => value) that have a name. Only Parquet has some.
-struct FileScanOptions {
-  bool binary_as_string = false;  // See ParquetScanOptions.
-  auto operator<=>(const FileScanOptions&) const = default;
-};
 
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.

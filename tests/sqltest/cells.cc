@@ -101,6 +101,15 @@ std::string TimestampText(int64_t value, char unit, bool zoned) {
   return DateText(days) + " " + TimeText(rest, unit) + (zoned ? "+00" : "");
 }
 
+// The days of a length of time and the time beside them, both with its sign.
+std::string LengthText(int64_t value, char unit) {
+  const int64_t day = 86400 * TicksOf(unit), days = value / day, rest = value % day;
+  std::string out = days ? std::to_string(days) + (days == 1 || days == -1 ? " day" : " days") : "";
+  if (days && rest) out += " ";
+  if (rest || !days) out += (rest < 0 ? "-" : "") + TimeText(rest < 0 ? -rest : rest, unit);
+  return out;
+}
+
 std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t row, bool nested);
 
 std::string ListText(const ArrowSchema& schema, const ArrowArray& array, int64_t from, int64_t to) {
@@ -151,6 +160,7 @@ std::string CellText(const ArrowSchema& schema, const ArrowArray& array, int64_t
       }
       if (format == "tts" || format == "ttm") return TimeText(At<int32_t>(array, 1, i), format[2]);
       if (format == "ttu" || format == "ttn") return TimeText(At<int64_t>(array, 1, i), format[2]);
+      if (format[1] == 'D') return LengthText(At<int64_t>(array, 1, i), format[2]);
       if (format[1] == 's') return TimestampText(At<int64_t>(array, 1, i), format[2], format.size() > 4);
       break;
     case '+': {

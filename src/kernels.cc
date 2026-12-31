@@ -2,7 +2,10 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
+#include "list_apply.h"
 #include "list_join.h"
+#include "list_order.h"
+#include "list_reduce.h"
 #include "list_search.h"
 #include "list_series.h"
 #include "map_pack.h"
@@ -185,8 +188,13 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 
 std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
-  if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
-  if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  const bool wide = expr.op == Op::WideTicks;
+  if (wide && expr.value == static_cast<int64_t>(Op::Divide) && !expr.right->type.is_duration())
+    return "invalid division of a length of time: division by zero, or the result does not fit into " + expr.type.ToString();
+  if (wide && expr.value != static_cast<int64_t>(Op::Modulo) && expr.value != static_cast<int64_t>(Op::IntDivide))
+    return "a time or a length of time does not fit into " + expr.type.ToString();
+  if (expr.op == Op::Modulo || (wide && expr.value == static_cast<int64_t>(Op::Modulo))) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::IntDivide || wide) return "invalid integer division: division by zero or operand overflow";
   if (!expr.part_casts.empty()) {
     const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
     if (std::ranges::count_if(expr.part_casts, converts) == 1)
@@ -195,6 +203,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
+  if (expr.op == Op::ListReduce)
+    return expr.type.integer_bits() || expr.type.is_duration() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -213,6 +223,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow && !expr.text.empty()) return "a time or a length of time does not fit into " + expr.text;
   if (expr.can_overflow) {
     const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
     return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
@@ -260,10 +271,11 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
+    if (!first && failed->op == Op::ListApply) ThrowElementFailure(scratch, *failed, batch, begin, count, row);
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
-      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
@@ -559,7 +571,15 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
     return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListApply) return ApplyToLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListOrder) return OrderLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListFlatten) return FlattenLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListMeet) return MeetLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListZip) return ZipLists(scratch, slot, expr, batch, begin, count, selection);
+  // A map is stored as the list of its entries.
+  if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
+  if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))
@@ -570,6 +590,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   Vector left;
   if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
     left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (expr.op == Op::Cast && KeepsLanes(expr)) return left;
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its

@@ -1,0 +1,109 @@
+# Lengths of time in seconds, milliseconds and nanoseconds. DuckDB has microseconds only, so that all of this is another type there.
+statement ok
+CREATE TABLE t (id INTEGER, s TIMESTAMP_S, ms TIMESTAMP_MS, us TIMESTAMP, ns TIMESTAMP_NS, z TIMESTAMPTZ, d DATE, t0 TIME, t9 TIME)
+
+statement count 4
+INSERT INTO t VALUES (1, '2024-01-01 10:00:00', '2024-01-01 10:00:01.5', '2024-01-01 10:00:00.000001', '2024-01-01 10:00:00.123456789', '2024-01-01 12:00:00+01', '2024-01-01', '10:00:00', '09:59:59.999999'), (2, '1960-01-01', '1959-12-31 23:59:59.999', '1959-12-31', '1959-12-31 23:59:59.999999999', '1960-01-01 00:00:00+00', '1960-01-02', '00:00:00', '23:59:59'), (3, '1970-01-01', NULL, '1970-01-01', '1970-01-01', '1970-01-01 00:00:00+00', '1970-01-01', NULL, '00:00:00'), (4, '290000-01-01', '2024-01-01', '290000-01-01 (BC)', '1677-09-22', '2024-01-01 00:00:00+00', '5000000-01-01', '00:00:01', '00:00:01')
+
+# The result has the finer unit of the two.
+skipif duckdb
+query
+SELECT id, s::TIMESTAMP_S - lag(s::TIMESTAMP_S) OVER (ORDER BY id) AS seconds, ms - s AS millis, us - ms AS micros, ns - us AS nanos, s::TIMESTAMP_S - d AS from_date, t0::TIME(0) - t9::TIME(9) AS times FROM t WHERE id < 4 ORDER BY id
+----
+id int32  seconds duration(s)    millis duration(ms)  micros duration(us)  nanos duration(ns)  from_date duration(s)  times duration(ns)
+1         NULL                   00:00:01.5           -00:00:01.499999     00:00:00.123455789  10:00:00               00:00:00.000001
+2         -23376 days -10:00:00  -00:00:00.001        -23:59:59.999        23:59:59.999999999  -1 day                 -23:59:59
+3         3653 days              NULL                 NULL                 00:00:00            00:00:00               NULL
+
+# As above.
+skipif duckdb
+query
+SELECT id, epoch(ns - s) AS seconds, epoch(ms - s) AS s, extract(day FROM ns - d) AS days, extract(second FROM ns - s) AS sec, extract(millisecond FROM ns - s) AS millis, extract(microsecond FROM ns - s) AS micros, CAST(ns - s AS VARCHAR) AS text, z - z AS none FROM t WHERE id < 4 ORDER BY id
+----
+id int32  seconds float64  s float64  days int64  sec int64  millis int64  micros int64  text utf8            none duration(us)
+1         0.123456789      1.5        0           0          123           123456        00:00:00.123456789   00:00:00
+2         -1e-09           -0.001     -1          0          0             0             -00:00:00.000000001  00:00:00
+3         0.0              NULL       0           0          0             0             00:00:00             00:00:00
+
+# A constant that the unit of the column cannot say, and one that it can.
+skipif duckdb
+query
+SELECT id, s::TIMESTAMP_S - TIMESTAMP_S '1970-01-01' > INTERVAL '0.5 seconds' AS after, s - TIMESTAMP_S '1970-01-01' >= INTERVAL 0 SECOND AS from_then, s - TIMESTAMP_S '1970-01-01' > INTERVAL '-1.5 seconds' AS nearly, ns - s = INTERVAL 0 SECOND AS equal, ms - s < INTERVAL 1501 MILLISECOND AS less, ms - s < INTERVAL '1500001 microseconds' AS least FROM t WHERE id < 4 ORDER BY id
+----
+id int32  after boolean  from_then boolean  nearly boolean  equal boolean  less boolean  least boolean
+1         true           true               true            false          true          true
+2         false          false              false           false          true          true
+3         false          true               true            true           NULL          NULL
+
+# So many seconds are too many microseconds, which does not matter for such a comparison.
+skipif duckdb
+query
+SELECT id, s::TIMESTAMP_S - TIMESTAMP_S '1970-01-01' AS seconds, s::TIMESTAMP_S - d AS negative FROM t WHERE s::TIMESTAMP_S - TIMESTAMP_S '1970-01-01' > INTERVAL 100000 DAY OR s::TIMESTAMP_S - d < INTERVAL -100000 DAY
+----
+id int32  seconds duration(s)  negative duration(s)
+4         105200797 days       -1720292175 days
+
+# As above.
+skipif duckdb
+query
+SELECT id, us + (ns - s) AS later, s + (ms - s) AS there, ns - (s - d) AS turned, d + (s - d) = s AS back, z - INTERVAL 1 HOUR - z AS hour, z + (z - z) AS same FROM t WHERE id < 4 ORDER BY id
+----
+id int32  later timestamp(ns)            there timestamp(ms)      turned timestamp(ns)           back boolean  hour duration(us)  same timestamp(us, UTC)
+1         2024-01-01 10:00:00.123457789  2024-01-01 10:00:01.5    2024-01-01 00:00:00.123456789  true          -01:00:00          2024-01-01 11:00:00+00
+2         1959-12-30 23:59:59.999999999  1959-12-31 23:59:59.999  1960-01-01 23:59:59.999999999  true          -01:00:00          1960-01-01 00:00:00+00
+3         1970-01-01 00:00:00            NULL                     1970-01-01 00:00:00            true          -01:00:00          1970-01-01 00:00:00+00
+
+# As above.
+skipif duckdb
+query
+SELECT v, count(*) AS n FROM (SELECT ms - s AS v FROM t WHERE id < 4 UNION ALL SELECT ns - s FROM t WHERE id < 4 UNION ALL SELECT INTERVAL '-1 millisecond') GROUP BY v ORDER BY v
+----
+v duration(ns)       n int64
+-00:00:00.001        2
+-00:00:00.000000001  1
+00:00:00             1
+00:00:00.123456789   1
+00:00:01.5           1
+NULL                 1
+
+query
+SELECT x.id, y.id AS other FROM t AS x JOIN t AS y ON x.s - x.d = y.ns - y.us WHERE x.id < 4 AND y.id < 4 ORDER BY ALL
+----
+id int32  other int32
+3         3
+
+# As above.
+skipif duckdb
+query
+SELECT sum(ns - s) AS nanos, avg(ms - s) AS millis, max(s::TIMESTAMP_S - d) AS seconds, min(t0::TIME(0) - t9::TIME(9)) AS times FROM t WHERE id < 4
+----
+nanos duration(ns)  millis duration(ms)  seconds duration(s)  times duration(ns)
+00:00:00.123456788  00:00:00.75          10:00:00             -23:59:59
+
+# The first and the last timestamps are too far from each other. DuckDB counts the days by themselves.
+skipif duckdb
+statement error Invalid
+SELECT max(us) - min(us) FROM (VALUES (TIMESTAMP '294000-01-01'), (TIMESTAMP '290000-01-01 (BC)')) AS x(us)
+----
+a time or a length of time does not fit into duration(us)
+
+# DuckDB cuts nanoseconds.
+skipif duckdb
+statement error Invalid
+SELECT ns - s FROM t
+----
+a time or a length of time does not fit into duration(ns)
+
+# A timestamp without a zone is one of UTC.
+query
+SELECT id, us - z AS zoned, typeof(z - us) AS kind FROM t WHERE id < 4 ORDER BY id
+----
+id int32  zoned duration(us)  kind utf8
+1         -00:59:59.999999    INTERVAL
+2         -1 day              INTERVAL
+3         00:00:00            INTERVAL
+
+statement error Type
+SELECT d - t0 FROM t
+----
+a value of type time64(us) cannot be subtracted from one of type date32

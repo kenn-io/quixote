@@ -1,0 +1,6 @@
+sym   ts                   price   size  last_high_bid  avg_large
+text  instant              float   int   float?         float?
+AAPL  2026-03-02 14:30:10  180.25  100   missing        missing
+AAPL  2026-03-02 14:31:40  180.25  300   180.25         180.25
+AAPL  2026-03-02 14:35:20  181.25  200   180.75         180.75
+AAPL  2026-03-02 14:36:10  180.75  150   180.75         180.75

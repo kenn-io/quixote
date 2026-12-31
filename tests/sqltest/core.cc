@@ -62,6 +62,10 @@ std::string Show(const ValuePtr& value) {
     case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
     case Op::Max: op = "max"; break;
+    case Op::Quantile: op = "quantile", more = ", \"q\": " + Json(value->text); break;
+    case Op::Std: op = "std"; break;
+    case Op::Corr: op = "corr"; break;
+    case Op::TimeMean: op = "time_mean"; break;
     case Op::First: op = "first"; break;
     case Op::Last: op = "last"; break;
     case Op::ArgMin: op = "arg_min"; break;
@@ -115,14 +119,14 @@ std::string Show(const Step& step) {
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
   return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + (lookup.many ? ", \"many\": true" : "") + (lookup.where ? ", \"where\": " + Show(lookup.where) : "") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
-         ", \"cut\": [" + cut + "]}}";
+         ", \"cut\": [" + cut + "]" + (lookup.valid ? ", \"valid\": " + (lookup.valid_for ? std::to_string(*lookup.valid_for) : "true") : "") + "}}";
 }
 
 std::string Show(const TableCore& table) {
   using Kind = TableCore::Kind;
   const bool input = table.kind == Kind::Input;
   const auto* kind = input ? "input" : table.kind == Kind::Rows ? "rows" : table.kind == Kind::Groups ? "groups" : "one";
-  return "{\"name\": " + Json(table.name) + ", \"kind\": " + Json(kind) + ", \"columns\": " +
+  return "{\"name\": " + Json(Shown(table.name)) + ", \"kind\": " + Json(kind) + ", \"columns\": " +
          List<Column>(table.columns, [](const Column& column) {
            return "{\"name\": " + Json(column.name) + ", " + OfType(column.type) + (column.hindsight ? ", \"hindsight\": true" : "") + (column.value ? ", \"value\": " + Show(column.value) : "") + "}";
          }) +
@@ -138,11 +142,12 @@ std::string Show(const TableCore& table) {
 }
 }  // namespace
 
-std::string CoreAsJson(std::string_view program) {
-  quixote::sancho::Uses uses;
-  const quixote::sancho::UsesScope scope(uses);
+std::string CoreAsJson(const Record& record) {
   try {
-    return "\"core\": " + List<TableCore>(Check(Parse(program, uses), uses), [](const TableCore& table) { return Show(table); });
+    const auto files = Gather(record.sql, record.files ? *record.files : std::map<std::string, std::string>());
+    Uses uses;
+    const UsesScope scope(uses, files);
+    return "\"core\": " + List<TableCore>(Check(Parse(files, uses), uses), [](const TableCore& table) { return Show(table); });
   } catch (const quixote::EngineError& error) {
     return "\"refused\": " + Json(error.what());
   }

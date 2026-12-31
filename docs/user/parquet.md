@@ -38,8 +38,9 @@ or a path object such as `pathlib.Path`. You can also query files and globs
 directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
 `read_parquet(...)`.
 Quixote reads each footer when you build the query and schedules row groups
-across files when you run it. Selected fields must have the same names and
-types. If any file allows nulls in a field, the result allows nulls there.
+across files when you run it. The fields that a query reads must have the same names and
+types, or see [files whose columns differ](#files-whose-columns-differ). If any file allows
+nulls in a field, the result allows nulls there.
 Files of several programs can stand in one folder. Some, such as Polars, note 64-bit offsets
 for text, bytes and lists. If one file does, the result has these types too, whatever the
 order of the files.
@@ -282,6 +283,50 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
 - **Disk.** The writer keeps page indexes of more than 64 KiB in a temporary file on the local disk until the end. With
   a memory limit below 64 MiB, it does so with all of them.
 
+## Files whose columns differ
+
+A data set that grows over years often has other columns in its later files: a new one, a
+`DOUBLE` that was a `BIGINT`, or `Airport_fee` in place of `airport_fee`. In SQL this only
+matters for a query that reads such a column. `SELECT count(*) FROM 'trips/*.parquet'` always
+works. `sum(riders)` fails if `riders` has two types, and the error names both files and both
+types. Names that differ in upper and lower case only are one column, with the name that it
+has in the first file. But if any of the files has two such names, each of them is a column of
+its own.
+
+With `union_by_name` the columns of all files are read together:
+
+```sql
+SELECT year(pickup) AS year, sum(riders) AS riders
+FROM read_parquet('trips/*.parquet', union_by_name => true)
+GROUP BY year;
+```
+
+In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and in C++ set
+`ParquetScanOptions::union_by_name`. Then
+
+- a column is `NULL` in the rows of a file that does not have it. This does not work for
+  lists, structs and maps yet, so a query that reads one of them fails.
+- a column with several types gets the one that `UNION ALL` gives it: the wider integer,
+  `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
+  times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
+- a column that has no values in a file, and so no type, gets the type that it has in the others.
+- numbers never change without a word. If a file has 9007199254740993 and the column is a
+  `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
+  pages, so it can fail as well if a condition leaves out that very row.
+
+Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
+a signed integer, and lists, structs or maps with other types inside have no common type here.
+Read these files apart, and cast the column in one of them:
+
+```sql
+SELECT CAST(code AS VARCHAR) AS code FROM 'old/*.parquet'
+UNION ALL
+SELECT code FROM 'new/*.parquet';
+```
+
+`scan_parquet` without `union_by_name` needs `columns` if some of the columns differ, and fails
+without them.
+
 ## Supported files
 
 Struct, List, LargeList and Map can contain any supported scalar or nested
@@ -290,6 +335,17 @@ with one null element each retain their meaning. Select a top-level column
 by name to read its children together. A filter on a sibling scalar column
 can skip whole row groups before reading those children.
 
+A query that needs one field of a struct, as in `SELECT sum(shop.size) FROM 'visits.parquet'`,
+reads this field and not the rest of the struct. This is also so for a field of
+a struct in a struct, such as `shop.address.city`, for a field that is a list or
+a map, and if a join, a view or a `LIMIT` stands between the file and the field.
+The whole struct is read if the query needs all of it, as with `SELECT shop` or
+`GROUP BY shop`.
+
+The same goes for the structs in a list. `tags[1].name`, `[t.name FOR t IN tags IF t.n > 5]` and
+`t.name` from `unnest(tags) AS u(t)` read the fields `name` and `n` of the elements and no others,
+and `len(tags)` reads the smallest one. The structs in a map are always read whole.
+
 The writer uses standard Parquet LIST and MAP annotations. The reader also
 accepts older two-level lists and bare repeated fields. Embedded Arrow
 schema metadata preserves LargeList, LargeUtf8, LargeBinary and the sorted
@@ -297,10 +353,10 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as INTERVAL.
-SQL reads the other columns, and a query that needs such a column fails and names
-it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
-name the columns that you want. In Python and C++, pass the columns to read to the scan.
+A file can also have columns of a type that is not in this table, such as the
+INTERVAL of Parquet with its months. SQL reads the other columns, and a query that needs such
+a column fails and names it. `SELECT *` needs all of them. Leave some out with
+`SELECT * EXCLUDE (name)`, or name the columns that you want. In Python and C++, pass the columns to read to the scan.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
@@ -314,6 +370,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
+| Duration, the `INTERVAL` of SQL | INT64, if the Arrow schema in the file says so, as in files from PyArrow, Polars and pandas. Without that schema, as for other readers, it is a number, and so it is if only some files of a table have one | INT64, with the Arrow schema beside it. The unit is kept |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |
@@ -357,11 +414,19 @@ files are unsupported.
   only nulls or only NaNs, and some very long values have no maximum (see below).
   Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- All of this is the same for a field of a struct that the scan reads alone, as in
+  `WHERE shop.size = 42`. Lists, maps and whole structs have no bounds.
 - Bounds of INT96 timestamps are not used, because programs wrote them in different orders.
   A dictionary without any value that passes the filter still lets the scan skip its pages.
 - Bounds of a text also decide conditions on its beginning, such as
   `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
   the largest text have to agree on all characters before `start`.
+- A condition on a converted column counts as one on the column, also if a view or a subquery
+  converts it: `ts::DATE = DATE '2024-05-05'`, `date_trunc('month', ts) >= DATE '2024-01-01'`,
+  `year(ts) = 2024`, or `n * 10 + 3 > 73`. The conversion has to keep or reverse the order, and
+  its result has to fit the type for every value that the column's type can have. So `n + 1`
+  counts if `n` is an `INTEGER`, but not if it is a `BIGINT`. Timestamps with a time zone do not
+  count.
 - If the statistics show that a filter is true for every row that the other
   filters leave, the scan drops it. It then reads the column only if the query
   needs it elsewhere, and a damaged page in it stays unnoticed.
@@ -393,6 +458,11 @@ files are unsupported.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.
+- A comparison with the value of a subquery works like one with a constant, as in
+  `WHERE ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)`. The subquery runs first, and the
+  scan then skips what cannot match. That is also so for a table that turns out to have one row,
+  as in `FROM trips, settings WHERE ts >= settings.since`. It does not yet work for a column that
+  the condition converts, as in `ts::DATE = (SELECT ...)`, or for a table on the right side of a join.
 
 A surviving row may still require reading and decompressing a whole page.
 A large page or dictionary can exceed the query's memory budget.

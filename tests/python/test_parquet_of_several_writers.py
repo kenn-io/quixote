@@ -96,7 +96,37 @@ def test_keys_are_sorted_only_if_they_are_in_all_files(session, tmp_path):
         assert pa.table(session.scan_parquet(files).collect()).schema.field("x").type.keys_sorted == expected
 
 
+def test_lengths_of_time_are_numbers_if_one_file_does_not_name_them(session, tmp_path):
+    """Parquet has no type for them, and only the note of the writer says what the numbers are."""
+    lengths = pa.array([5, None, -7], pa.duration("us"))
+    table = pa.table({"x": lengths, "y": pa.array([[5], None, [None, 6]], pa.list_(pa.duration("us"))), "z": pa.StructArray.from_arrays([lengths], ["a"])})
+    paths = [tmp_path / f"{i}.parquet" for i in range(3)]
+    for path, note in zip(paths, (True, False, True)):
+        pq.write_table(table, path, store_schema=note)
+    numbers = [5, None, -7]
+    for order in itertools.permutations(range(3)):
+        result = pa.table(session.scan_parquet([paths[i] for i in order]).collect())
+        assert result.schema.field("x").type == pa.int64() and result["x"].to_pylist() == numbers * 3
+        assert result["y"].to_pylist() == [[5], None, [None, 6]] * 3 and result["z"].to_pylist() == [{"a": number} for number in numbers] * 3
+    session.register("t", paths)
+    assert pa.table(session.sql("SELECT count(*) AS n, min(x) AS low, sum(x) AS s FROM t WHERE x < 5").collect()).to_pylist() == [{"n": 3, "low": -7, "s": -21}]
+    # Those of two units are never read together, whatever stands between them.
+    other = tmp_path / "other.parquet"
+    pq.write_table(pa.table({"x": lengths.cast(pa.duration("ms"), safe=False), "y": table["y"], "z": table["z"]}), other)
+    for order in itertools.permutations([*paths, other]):
+        with pytest.raises(ValueError, match=r"cannot read the column 'x' of these Parquet files together: it is duration\((us|ms)\) in .* and duration\((us|ms)\) in "):
+            session.scan_parquet(list(order))
+    nested = tmp_path / "nested.parquet"
+    pq.write_table(pa.table({"x": lengths, "y": pa.array([[5], None, [None, 6]], pa.list_(pa.duration("ns"))), "z": table["z"]}), nested)
+    for order in itertools.permutations([paths[1], nested, paths[0]]):
+        with pytest.raises(ValueError, match=r"cannot read the column 'y' of these Parquet files together: it is list<.*duration\((us|ns)\)> in .* and list<.*duration\((us|ns)\)> in "):
+            session.scan_parquet(list(order))
+    noted = pa.table(session.scan_parquet([paths[0], paths[2]]).collect())
+    assert noted.schema.types == table.schema.types and noted["x"].to_pylist() == lengths.to_pylist() * 2
+
+
 @pytest.mark.parametrize(("one", "other"), [
+    (pa.array([1], pa.duration("us")), pa.array([1], pa.duration("ms"))), (pa.array([1], pa.duration("us")), pa.array([1], pa.int32())),
     (pa.array(["1"]), pa.array([1])), (pa.array(["1"]), pa.array([b"1"])), (pa.array([[1]]), pa.array([["1"]])), (pa.array([1]), pa.array([[1]])),
     (pa.array([{"a": "x"}]), pa.array([{"b": "x"}])), (pa.array([{"a": "x"}]), pa.array([{"a": "x", "b": 1}]))])
 def test_another_column_is_an_error_that_names_the_file(session, tmp_path, one, other):
@@ -104,9 +134,9 @@ def test_another_column_is_an_error_that_names_the_file(session, tmp_path, one, 
     for path, column in zip(paths, (one, other)):
         pq.write_table(pa.table({"x": column}), path)
     for files in (paths, paths[::-1]):
-        with pytest.raises(ValueError, match="incompatible Parquet type for column x") as error:
+        with pytest.raises(ValueError, match="cannot read the column 'x' of these Parquet files together") as error:
             session.scan_parquet(files)
-        assert files[1].name in str(error.value)
+        assert all(str(file) in str(error.value) for file in files)
 
 
 # The table has the type of its first rows.

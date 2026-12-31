@@ -41,7 +41,8 @@ def type_name(t):
     if pa.types.is_map(t):
         return f"map<{type_name(t.key_type)}, {type_name(t.item_type)}{', keys_sorted' if t.keys_sorted else ''}>"
     names = {pa.string(): "utf8", pa.large_string(): "large_utf8", pa.bool_(): "boolean", pa.float32(): "float32", pa.float64(): "float64",
-             pa.date32(): "date32", pa.date64(): "date64", pa.binary(): "binary", pa.large_binary(): "large_binary"}
+             pa.date32(): "date32", pa.date64(): "date64", pa.binary(): "binary", pa.large_binary(): "large_binary",
+             pa.month_day_nano_interval(): "duration(us)"}  # The intervals of DuckDB.
     return names.get(t) or re.sub(r"(\w+)\[(\w+)(?:, tz=(.*))?\]", lambda m: f"{m[1]}({m[2]}{', ' + m[3] if m[3] else ''})", str(t))
 
 
@@ -83,6 +84,15 @@ def time_text(ticks, unit):
     return f"{text}.{fraction:0{UNITS[unit]}d}".rstrip("0") if fraction else text
 
 
+def length_text(ticks, unit):
+    """The days, and the time beside them, both with the sign of the length."""
+    days, rest = divmod(abs(ticks), 86400 * 10 ** UNITS[unit])
+    parts = [f"{days} day{'s' if days > 1 else ''}"] if days else []
+    if rest or not days:
+        parts.append(time_text(rest, unit))
+    return " ".join("-" + part if ticks < 0 else part for part in parts)
+
+
 def value_text(value, nested=False):
     """A value as the test program writes it. This does not share code with it, so each checks the other."""
     t = value.type
@@ -109,6 +119,11 @@ def value_text(value, nested=False):
         return f"{date_text(days)} {time_text(rest, t.unit)}" + ("+00" if t.tz else "")
     if pa.types.is_time(t):
         return time_text(value.value, t.unit)
+    if pa.types.is_duration(t):
+        return length_text(value.value, t.unit)
+    if t == pa.month_day_nano_interval():
+        months, days, nanos = value.as_py()
+        return f"{months} months and " * bool(months) + length_text(days * 86_400_000_000 + nanos // 1000, "us")
     if pa.types.is_binary(t) or pa.types.is_large_binary(t):
         return "0x" + value.as_py().hex()
     if pa.types.is_string(t) or pa.types.is_large_string(t):
@@ -178,7 +193,8 @@ class SlowSancho(DuckDB):
             def __missing__(self, name):
                 return engine.query(f'SELECT * FROM "{name}"')
 
-        self.compare_roles(test["sql"], test["core"])
+        if not any(line.startswith("use ") for line in test["sql"].splitlines()):  # That reads one text. The random programs that are cut into files have the same core as in one text.
+            self.compare_roles(test["sql"], test["core"])
         return self.answer(test["core"], Tables())
 
     def same_names(self, ours, theirs):
@@ -204,7 +220,7 @@ class Quixote:
         return False
 
     def program(self, test):
-        return self.valid(self.session.sancho(test["sql"]))
+        return self.valid(self.session.sancho(test["sql"], files=test["files"]))
 
     def collect(self, session, sql):
         return self.valid(session.sql(sql))
@@ -251,7 +267,7 @@ class QuixoteCopies(Quixote):
         return self.collect(self.copy(), sql)
 
     def program(self, test):
-        return self.valid(self.copy().sancho(test["sql"]))
+        return self.valid(self.copy().sancho(test["sql"], files=test["files"]))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.

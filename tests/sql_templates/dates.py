@@ -95,7 +95,7 @@ def casts(file):
     file.table("bad", {"s": "VARCHAR"}, [("2024-03-01",), ("no date",)])
     refuse(file, {("Invalid", "a value does not fit timestamp(ns)"): ["CAST(d AS TIMESTAMP(9)) FROM far"], ("Invalid", "a value does not fit timestamp(us)"): ["CAST(last AS TIMESTAMP) FROM far"],
                   ("Invalid", "a value does not fit date32"): ["CAST(s AS DATE) FROM far"], ("Type", "incompatible SQL types: date32 and utf8"): ["d > s_date FROM t", "COALESCE(d, s_date) FROM t"],
-                  ("Type", "expression operand types do not match"): ["d + ts FROM t"]})
+                  ("Type", "a value of type timestamp(us) cannot be added to one of type timestamp(us)"): ["d + ts FROM t"]})
     for text in ("2023-02-29", "no date", "", "2024-03-01 garbage", "2024-03-01 25:00:00", "0000-01-01 (BC)"):
         for kind, name in {"DATE": "date32", "TIMESTAMP": "timestamp(us)", "TIME": "time64(us)"}.items():
             file.refused("Invalid", f"invalid cast: a string cannot be converted to {name}", f"SELECT CAST(s AS {kind}) FROM (SELECT '{text}' || left(s, 0) AS s FROM bad) q")
@@ -236,8 +236,8 @@ def intervals(file):
             ("CASE WHEN nr > 0 THEN ns - INTERVAL '1 month' ELSE TIMESTAMP '1970-01-01 00:00:00' END", "timestamp(ns)", "1970-01-01 00:00:00", "1969-12-01 00:00:00", "1970-02-28 00:00:00", "1677-09-30 00:00:00"),
             ("d - INTERVAL '2 months'", "date32", "5881580-05-11", "1969-11-01", "1969-11-30", "5881580-03-31"), ("ns + INTERVAL '11 months'", "timestamp(ns)", "1678-08-21 00:12:43.145224192", "1970-12-01 00:00:00", "1971-02-28 00:00:00", "1678-09-30 00:00:00"))
     refuse(file, {("Invalid", "expression overflow"): ["d + INTERVAL '1 month' FROM ends", "ns - INTERVAL '1 month' FROM ends"], ("Type", "date_diff requires compatible temporal operands"): ["date_diff('day', d, tm1) FROM t", "date_diff('day', tm1, d) FROM t"],
-                  ("NotImplemented", "use date_diff(unit, start, end)"): ["ts2 - ts FROM t", "ts - TIMESTAMP '2024-01-01 00:00:00' FROM t"], ("Invalid", "unsupported DATEDIFF unit: bogus"): ["date_diff('bogus', d, d2) FROM t"],
-                  ("Invalid", "invalid time date_diff unit: day"): ["date_diff('day', tm1, tm2) FROM t"], ("Invalid", "cannot subtract temporal value from INTERVAL"): ["INTERVAL '1 month' - d FROM t"]})
+                  ("Invalid", "unsupported DATEDIFF unit: bogus"): ["date_diff('bogus', d, d2) FROM t"],
+                  ("Invalid", "invalid time date_diff unit: day"): ["date_diff('day', tm1, tm2) FROM t"], ("Invalid", "an INTERVAL with months or years has no fixed length"): ["INTERVAL '1 month' - d FROM t"]})
 
 
 FILES = {function.__name__: function for function in (casts, now, parts, intervals)}

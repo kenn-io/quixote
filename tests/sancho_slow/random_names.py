@@ -7,12 +7,16 @@ language keeps apart get different ones. The program is written twice from the s
   nothing else: it asks for each name whether whoever reads the text there would take it for this thing. If not, it writes `T.price`, or the things get other names.
 - `Unfolded` writes the second text without any of them. No name is there twice, so there is nothing to mistake.
 
+Often the first text is in two files. The table with parameters stands in the library, with all that it reads, and the program takes some of that. What it does not
+take can have the name of anything in the program: of a value, a table, a column or a row there, and of the table that is being made.
+
 The checker has to make the same of both. Where the reader cannot know what a name means, the first text has to be refused, and with the words that this says.
 
 **Whoever adds something to the language that has a name adds it to KINDS and to `a_program`.**
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 from types import SimpleNamespace
@@ -27,7 +31,7 @@ KINDS = {  # Everything that has a name, and what else can have the same one.
     "only": "a table with one row", "pattern": "a table with parameters", "made": "a table that is made with one",
     "table parameter": "", "value parameter": "",
     "line": "a column of a table", "let": "a value in a table", "found": "a row in a table, by `let`", "many": "rows in a table, by `let`", "key": "of groups",
-    "own": "a definition at the end of a table with parameters", "alias": "a row in a condition, as in `trades as t where t.price > price`",
+    "own": "a definition at the end of a table with parameters. One that is a row is a `row`", "alias": "a row in a condition, as in `trades as t where t.price > price`",
     "below": "a `let` in the first column that stands below the text",
 }
 
@@ -62,14 +66,20 @@ def apart(*groups):
             b.apart.add(a)
 
 
-def give_names(random, things, alone):
-    """`alone` is how many of 100 things get a name that nothing else has."""
+def give_names(random, things, alone, meet=()):
+    """`alone` is how many of 100 things get a name that nothing else has. Those of each pair in `meet` get the same one, if they can have it."""
+    def free(thing):
+        called = thing.kind in ("function", "measure", "pattern") or thing.kind.endswith("parameter")
+        return [name for name in POOL if all(other.name != name for other in thing.apart) and not (called and name in FUNCTIONS)]
     for thing in things:
         thing.name = ""
+    for a, b in meet:
+        if not a.name and not b.name and a not in b.apart and (both := [name for name in free(a) if name in free(b)]):
+            a.name = b.name = random.choice(both)
     for thing in random.sample(things, len(things)):
-        called = thing.kind in ("function", "measure", "pattern") or thing.kind.endswith("parameter")
-        free = [name for name in POOL if all(other.name != name for other in thing.apart) and not (called and name in FUNCTIONS)]
-        thing.name = random.choice(free) if free and random.randrange(100) >= alone else thing.only
+        if not thing.name:
+            names = free(thing)
+            thing.name = random.choice(names) if names and random.randrange(100) >= alone else thing.only
 
 
 # --- What stands in the texts. Each has `write(to)`, where `to` is a Reader or an Unfolded.
@@ -83,6 +93,17 @@ class Text:
 
     def write(self, to):
         return self.text
+
+
+class Itself:
+    """A table with one row, by itself: that row."""
+    simple = False
+
+    def __init__(self, table):
+        self.table = table
+
+    def write(self, to):
+        return to.itself(self.table)
 
 
 class Of:
@@ -125,6 +146,9 @@ class Call:
         self.function, self.arguments, self.simple = function, arguments, all(argument.simple for argument in arguments)
 
     def write(self, to):
+        if isinstance(to, Unfolded) and to.rows:  # What the function compares stands in the text there, so it counts as in If.
+            with to.beside(to.rows[-1].table):
+                return to.call(self.function, [argument.write(to) for argument in self.arguments])
         return to.call(self.function, [argument.write(to) for argument in self.arguments])
 
 
@@ -135,6 +159,22 @@ class Joined:
 
     def write(self, to):
         return self.form.format(*(part.write(to) for part in self.parts))
+
+
+class If(Joined):
+    """If this stands in a condition about a row and does not ask about it, a name in there can be meant for that row. So one that its table has, too, is refused."""
+    def __init__(self, value, condition, other):
+        super().__init__("({} if {} else {})", value, condition, other)
+
+    def write(self, to):
+        row = to.rows[-1] if to.rows else None
+        value, condition, other = self.parts
+        if row is None or any(getattr(part, "front", None) is row for part in parts_of(condition)):
+            return super().write(to)
+        before = value.write(to)
+        with to.beside(row.table):
+            asked = condition.write(to)
+        return self.form.format(before, asked, other.write(to))
 
 
 class ColumnOf:
@@ -167,24 +207,30 @@ class Rows:
 
 class Reader:
     """What a name means to whoever reads the text at some place. `about` are the tables whose row the text can be about, `own` the lines above, `above` what the
-    program has above the text, and `given` says that the text does not know its table."""
+    program has above the text, and `given` says that the text does not know its table. `call` is how the text calls that, or nothing if it cannot."""
     def __init__(self, random, about, own=(), above=(), parameters=(), given=False, members=False, call="", refuses=None):
         self.random, self.about, self.own_ones, self.above, self.parameters = random, about, list(own), list(above), list(parameters)
         self.given, self.members, self.table_name, self.refuses, self.rows = given, members, call, refuses, []
+        self.theirs = None  # The table for whose row a name by itself can be meant, see If.
 
     def spell(self, thing):
         return thing.name
 
+    @contextlib.contextmanager
     def inside(self, alias):
-        reader = self
+        self.rows.append(alias)
+        try:
+            yield
+        finally:
+            self.rows.pop()
 
-        class Inside:
-            def __enter__(self):
-                reader.rows.append(alias)
-
-            def __exit__(self, *_):
-                reader.rows.pop()
-        return Inside()
+    @contextlib.contextmanager
+    def beside(self, table):
+        self.theirs, outer = table, self.theirs
+        try:
+            yield
+        finally:
+            self.theirs = outer
 
     def meaning(self, name, before_dot):
         """The thing that this name is, or nothing."""
@@ -204,8 +250,8 @@ class Reader:
             return self
         over = next((thing for thing in self.above if thing.name == name), None)
         its = [self.its(table, name, before_dot) for table in self.about]
-        if over and self.given and any(its):
-            raise Refused(f"'{name}' is a {'value' if over.kind == 'value' else 'table'} above and also {'defined in' if any(thing and thing.kind == 'row' for thing in its) else 'a column of'} '")
+        if over and (self.given or not self.table_name) and any(its):
+            raise Refused(f"'{name}' is a {'value' if over.kind in ('value', 'below') else 'table'} above and also {'defined in' if any(thing and thing.kind == 'row' for thing in its) else 'a column of'} '")
         if any(its):
             if any(thing is not its[0] for thing in its):
                 raise Clash
@@ -218,11 +264,18 @@ class Reader:
 
     def means(self, thing, before_dot, otherwise):
         """The name if it means this thing here, or `otherwise`. Without that the things need other names. Some texts stay as they are and have to be refused."""
+        # A table that looks into itself has any of the names. What a parameter gets is written out, so its name does not count.
+        other = self.theirs if not before_dot and thing not in self.parameters else None
+        theirs = other and (other.kind == "pattern" or any(one.name == thing.name for one in other.things))
         try:
             if self.meaning(thing.name, before_dot) is thing:
-                return thing.name
+                if not theirs:
+                    return thing.name
+                if self.refuses is not None and not self.refuses and other.kind != "pattern" and self.random.random() < 0.2:
+                    self.refuses.append(f"has '{thing.name}' as well")
+                    return thing.name
         except Refused as words:
-            if self.refuses is not None and not self.refuses and self.random.random() < 0.05:
+            if self.refuses is not None and not self.refuses and self.random.random() < (0.05 if self.given else 0.5):
                 self.refuses.append(str(words))
                 return thing.name
         if otherwise is None:
@@ -231,7 +284,7 @@ class Reader:
 
     def of_its_table(self, thing):
         """`T.price`, unless a row of a condition around it has the name of the table."""
-        if self.meaning(self.table_name, True) not in (self, *self.parameters):  # In the text of the pattern this name is a parameter.
+        if not self.table_name or self.meaning(self.table_name, True) not in (self, *self.parameters):  # In the text of the pattern this name is a parameter.
             raise Clash
         return f"{self.table_name}.{thing.name}"
 
@@ -253,12 +306,15 @@ class Reader:
             if self.meaning(thing.name, False) is not None:
                 raise Clash
             self.refuses.append(f"there is no '{thing.name}' here")
-        except Refused as words:
-            self.refuses.append(str(words))
+        except Refused as words:  # For a table that has it. One before that may not.
+            self.refuses += [str(words), f"there is no '{thing.name}' here"]
         return thing.name
 
     def table(self, thing):
         return thing.name  # In front of `of` or `as` nothing else can stand.
+
+    def itself(self, table):
+        return self.means(table, False, None)
 
     def front(self, thing):
         return self.means(thing, True, (lambda: self.of_its_table(thing)) if thing.kind == "row" else None)
@@ -270,15 +326,21 @@ class Reader:
 class Unfolded:
     """Everything by hand, with names that are there once. `stands_for` has what the parameters get, as texts, and `bodies` those of the definitions of the table."""
     def __init__(self, stands_for=None, bodies=None, row="", outer=()):
-        self.stands_for, self.bodies, self.row, self.outer = stands_for or {}, bodies or {}, row, outer
+        self.stands_for, self.bodies, self.row, self.outer, self.rows = stands_for or {}, bodies or {}, row, outer, []
 
     def spell(self, thing):
         return thing.only
 
-    def inside(self, _):
-        class Nothing:
-            __enter__ = __exit__ = lambda *_: None
-        return Nothing()
+    inside = Reader.inside
+
+    @contextlib.contextmanager
+    def beside(self, table):
+        # Only a table that looks into itself has the same names here.
+        self.row, outer = f"{self.table(table)}." if table.kind == "pattern" else self.row, self.row
+        try:
+            yield
+        finally:
+            self.row = outer
 
     def of_table(self, thing, whole, condition):
         if thing.kind in ("column", "line", "key"):
@@ -300,8 +362,11 @@ class Unfolded:
     def table(self, thing):
         return self.stands_for.get(thing, thing.only)
 
+    itself = table
+
     def front(self, thing):
-        return f"last({(self.bodies.get(thing) or thing.body).write(self)})" if thing.kind == "row" else self.table(thing)
+        body = (self.bodies.get(thing) or thing.body) if thing.kind == "row" else None
+        return self.table(thing) if body is None else body.write(self) if isinstance(body, Itself) else f"last({body.write(self)})"
 
     def call(self, function, arguments):
         a, b = (f"({argument})" for argument in arguments)
@@ -350,7 +415,7 @@ class Maker:
         if way == "sum":
             return Joined("({} " + pick("+-*") + " {})", self.expression(reads, depth + 1), self.expression(reads, depth + 1))
         if way == "if":
-            return Joined("({} if {} else {})", self.expression(reads, depth + 1), self.condition(reads), self.expression(reads, depth + 1))
+            return If(self.expression(reads, depth + 1), self.condition(reads), self.expression(reads, depth + 1))
         if way == "call" and self.functions:
             return Call(pick(self.functions), [self.expression(reads, depth + 1), self.expression(reads, depth + 1)])
         return self.atom(reads)
@@ -369,17 +434,25 @@ def simple(ways):
 
 
 def a_program(random):
-    """Its first text, its second text, and the words of which one has to be in the refusal of the first, or none."""
+    """Its first text with the library, if it has one, its second text, and the words of which one has to be in the refusal of the first, or none."""
     pick, chance = random.choice, random.random
     make = Maker(random)
     new = make.new
 
-    # The program above the text of the pattern.
+    cut = chance() < 0.6  # Whether the pattern stands in a library.
+    fixed = chance() < 0.3  # Whether it is always about the same table, and not about one that is given.
+
+    # What stands above the text of the pattern.
     early = [new("value") for _ in range(pick([0, 1, 1, 2]))]
     later_values = [new("value") for _ in range(pick([0, 1]))]  # Below the inputs, and above the pattern.
-    for _ in range(pick([0, 1])):
-        make.functions.append(new("function", form=pick(["{0} - {1}", "{0} * {1} + 1", "{0} if {0} > {1} else {1}"]), parameters=(first := new("parameter of a function"), second := new("parameter of a function"))))
-        apart(first, second, early)
+
+    def some_functions(values):
+        out = []
+        for _ in range(pick([0, 1])):
+            out.append(new("function", form=pick(["{0} - {1}", "{0} * {1} + 1", "{0} if {0} > {1} else {1}"]), parameters=(first := new("parameter of a function"), second := new("parameter of a function"))))
+            apart(first, second, values)
+        return out
+    functions = some_functions(early)
     sym, time, columns = new("column"), new("column"), [new("column"), new("column")]  # All inputs that can be given have these.
     look = new("input", things=[new("column") for _ in range(4)], timed=True)
     look_sym, look_time, *look_columns = look.things
@@ -396,6 +469,25 @@ def a_program(random):
     plain = new("input", timed=False, things=[new("column")])  # Without a time, so the only row of a table that is made from it is no later data.
     only = new("only", n=(first := new("line")), things=[first])
 
+    # With a library, the program has such things for itself, too, and it takes some of the others. Without one it sees them all.
+    source = inputs[0] if fixed else None
+    in_library = [table for table in inputs if not cut or table is source or chance() < 0.5]
+    in_program = [table for table in inputs if table not in in_library]
+    of_library = [*early, look, *in_library, plain, only, *later_values]
+    taken = {thing for thing in (*of_library, *functions) if not cut or chance() < 0.3 or thing in in_library and not fixed}
+    of_program, own_values, own_functions = [], [], []
+    if cut:
+        own_values = [new("value") for _ in range(pick([0, 1, 1, 2]))]
+        own_functions = some_functions([*own_values, *(thing for thing in taken if thing.kind == "value")])
+        own_look, own_plain = new("input", timed=True, things=look.things), new("input", timed=False, things=plain.things)
+        own_only = new("only", n=only.n, things=only.things)
+        of_program = [*own_values, own_look, *in_program, own_plain, own_only]
+    seen = [*(thing for thing in of_library if thing in taken), *of_program]
+    seen_values, seen_only = ([thing for thing in seen if thing.kind == kind] for kind in ("value", "only"))
+    seen_look = [table for table in ([look, own_look] if cut else [look]) if table in seen]
+    seen_functions = [*(function for function in functions if function in taken), *own_functions]
+    hidden = fixed and source not in seen  # The program cannot say which table the pattern is about.
+
     def value_of(among):
         return [lambda: Value(pick(among))] if among else []
 
@@ -406,7 +498,8 @@ def a_program(random):
     def count(reads, tables, now, its_columns=None, given=False):
         """`count(quotes as q through ts where q.bid > price)`: what stands in the condition can be about both rows."""
         def made():
-            table, alias = pick(tables), new("alias")
+            table = pick(tables)
+            alias = new("alias", table=second_is if table is second else table)
             row = [lambda: ColumnOf(alias, pick(its_columns or look_columns))]
             condition = Joined("({} " + pick(["<", ">", ">="]) + " {})", row[0](), make.expression([*simple(reads), *row], 1))
             if not given:  # What is given can have any name for a row, whatever the text calls so.
@@ -421,30 +514,33 @@ def a_program(random):
     now, series = Of(time), Of(sym)
     bodies = {table: {} for table in inputs}
     for table in inputs:
+        make.functions = functions if table in in_library else seen_functions
         for at, thing in enumerate(shared):
             above = shared[:at]
-            reads = [lambda: Of(pick(columns), chance() < 0.2), *value_of(early), *([lambda above=above: Of(pick([t for t in above if t.kind == "definition"]), chance() < 0.2)] if any(t.kind == "definition" for t in above) else [])]
+            reads = [lambda: Of(pick(columns), chance() < 0.2), *value_of(early if table in in_library else seen_values), *([lambda above=above: Of(pick([t for t in above if t.kind == "definition"]), chance() < 0.2)] if any(t.kind == "definition" for t in above) else [])]
             if thing.kind == "definition":
                 bodies[table][thing] = make.expression(simple(reads))
             elif thing.kind == "measure":
                 value = make.expression(simple(reads), 1)
                 bodies[table][thing] = Aggregate("sum", Joined("({} + {})", Of(columns[0]), value), make.condition(simple(reads)) if chance() < 0.4 else None)
             else:
-                bodies[table][thing] = Rows(look, series, now, pick(["through", "before"]))
+                bodies[table][thing] = Rows(look if table in in_library else pick(seen_look), series, now, pick(["through", "before"]))
+    make.functions = functions
 
     # The pattern: its parameters, its lines, and what it defines.
-    pattern, given = new("pattern"), new("table parameter")
+    pattern, given = new("pattern"), source or new("table parameter")
     second = new("table parameter") if chance() < 0.5 else None
-    second_is = (only if chance() < 0.6 or not timed else look) if second else None
+    second_is = pick(seen_only if chance() < 0.6 or not timed else seen_look) if second else None
+    second_kind = second_is.kind if second else ""
     grouped = chance() < 0.4
-    values = [new("value parameter", simple=grouped or chance() < 0.3) for _ in range(pick([0, 1, 2]))]  # Whether what it gets looks into no other table.
+    values = [new("value parameter", simple=grouped or chance() < 0.3) for _ in range(pick([1, 1, 2] if fixed else [0, 1, 2]))]  # Whether what it gets looks into no other table.
     width = new("value parameter") if chance() < 0.3 and timed and not grouped else None  # The size of a window.
-    above = [*early, *later_values, look, *inputs, plain, only]
+    above = [*early, *later_values, look, *in_library, plain, only]
     visible = [*early, *later_values]
     lines, marked = [], set()  # Each is a thing with `value`, or with `rows`.
 
     def one_row():
-        fronts = [only, *([second] if second_is is only else [])]
+        fronts = [only, *([second] if second_kind == "only" else [])]
         return [lambda: Joined("{}", ColumnOf(pick(fronts), only.n), simple=False)]
 
     def row_defined():
@@ -453,7 +549,7 @@ def a_program(random):
 
     from_source = [*of_source(["column", "definition"]), *value_of(visible), *value_of(values), *one_row()]
     looks_around = [*from_source, *row_defined()]
-    others = [look, *([second] if second_is is look else [])]
+    others = [look, *([second] if second_kind == "input" else [])]
     if timed:
         looks_around += [*count(from_source, others, now), *last(others, series, now)]
     keys = []
@@ -498,7 +594,7 @@ def a_program(random):
         line.value = Joined("max(last up to {} rows of {})", Value(width), Of(columns[0]))
     if second and second not in used:
         lines.append(line := new("line"))
-        if second_is is only:
+        if second_kind == "only":
             line.value = Joined("({} + 1)", ColumnOf(second, only.n), simple=False)
         else:
             line.value = Rows(second, series, now, "through", column=pick(look_columns)) if not grouped else None
@@ -512,18 +608,18 @@ def a_program(random):
         line.value = Joined("count()") if grouped else Text("7")
 
     # What the uses give. A default is about the given table, too.
-    of_argument = [*of_source(["column", "definition"]), *value_of(early), *one_row_of(only)]
-
     def argument_for(value, table=None):
         """Of a use for this table, or a default. The functions of the language have to work below the text, too."""
+        make.functions, values_there, tables, onlys = (seen_functions, seen_values, seen_look, seen_only) if table else (functions, early, [look], [only])
+        there = [*of_source(["column", "definition"], 0 if table and hidden else 0.2), *value_of(values_there), *one_row_of(onlys)]
         if value.simple:
-            return make.expression(simple(of_argument), 1)
-        looks = [*last([look], series, now), *count(of_argument, [look], now, given=table is not None)] if (table.timed if table else timed) else []
-        return make.expression([*of_argument, *looks], 1)
+            return make.expression(simple(there), 1)
+        looks = [*last(tables, series, now), *count(there, tables, now, given=table is not None)] if (table.timed if table else timed) else []
+        return make.expression([*there, *looks], 1)
     default = {}
     if values and not width and chance() < 0.5:
         default[values[-1]] = argument_for(values[-1])
-        if second_is is only and not values[-1].simple:  # It can use the name of a table that is given.
+        if second_kind == "only" and not values[-1].simple:  # It can use the name of a table that is given.
             default[values[-1]] = Joined("({} + {})", ColumnOf(second, only.n), default[values[-1]])
     below = [new("below") for _ in range(pick([0, 1, 2]))]
     if below and chance() < 0.05:
@@ -531,7 +627,7 @@ def a_program(random):
         line.value = Below(pick(below))
     uses = []
     for number in range(pick([1, 2, 2])):
-        table = inputs[number % len(inputs)] if number < len(inputs) else pick(inputs)
+        table = source or (inputs[number % len(inputs)] if number < len(inputs) else pick(inputs))
         arguments = {}
         for value in values:
             if value in default and (not number or chance() < 0.5):
@@ -563,11 +659,16 @@ def a_program(random):
     made_columns += [*columns] if keeps_all else []
     handed_on = [thing for thing in shared if thing.kind == "definition"] if keeps_all else []
     own_ones = []
+    make.functions = functions
     for _ in range(pick([0, 1, 2]) if made_columns else 0):
-        ways = [lambda: Of(pick(made_columns), chance() < 0.2), *value_of(visible), lambda: ColumnOf(pick([only, *([second] if second_is is only else [])]), only.n)]
+        if chance() < 0.25:
+            own_ones.append(new("row", simple=False, body=Itself(only)))
+            continue
+        ways = [lambda: Of(pick(made_columns), chance() < 0.2), *value_of(visible), lambda: ColumnOf(pick([only, *([second] if second_kind == "only" else [])]), only.n)]
         ways += [lambda: Of(pick(handed_on), chance() < 0.2)] if handed_on else []
-        before = [thing for thing in own_ones]
+        before, rows = [thing for thing in own_ones if thing.kind == "own"], [thing for thing in own_ones if thing.kind == "row"]
         ways += [lambda before=before: Of(pick(before), chance() < 0.2)] if before else []
+        ways += [lambda rows=rows: ColumnOf(pick(rows), only.n)] if rows else []
         if not grouped and timed:
             ways += count([lambda: Of(pick(made_columns)), *value_of(visible)], [look], now)
             ways += count([lambda: Of(pick(made_columns)), *value_of(visible)], [pattern], now, made_columns)  # The table looks into itself.
@@ -582,17 +683,19 @@ def a_program(random):
     for _ in range(pick([1, 2, 3])):
         line = new(pick(["line", "line", "let"]))
         there = [*made_columns, *own_ones, *own_ones, *handed_on]
-        line.value = Joined("({} + {})", Of(pick(there), chance() < 0.3) if there else Text("1"), pick([Text("1"), *(Value(value) for value in [*visible, *below])]))
+        first = pick(there) if there else None
+        first = Text("1") if first is None else ColumnOf(first, only.n) if first.kind == "row" else Of(first, chance() < 0.3)
+        line.value = Joined("({} + {})", first, pick([Text("1"), *(Value(value) for value in [*seen_values, *below])]))
         ends.append(line)
     if not any(line.kind == "line" for line in ends):
         ends.append(line := new("line"))
         line.value = Text("5")
 
     # --- What the language keeps apart.
-    parameters = [given, *([second] if second else []), *values, *([width] if width else [])]
-    functions = make.functions
-    apart(early, later_values, functions, look, inputs, plain, only, pattern, uses, below, result)
-    apart(parameters, early, later_values, functions, look, inputs, plain, only, pattern)
+    parameters = [*([] if fixed else [given]), *([second] if second else []), *values, *([width] if width else [])]
+    apart(of_library, functions, pattern)  # What one file sees, and nothing else.
+    apart(seen, seen_functions, pattern, uses, below, result)
+    apart(parameters, of_library, functions, pattern)
     for table in inputs:
         apart(table.things)
     roles = [sym, time]
@@ -605,21 +708,26 @@ def a_program(random):
             apart_from(thing, columns + [column for table in inputs for column in table.things])
     of_made = [*(line for line in lines if line.kind == "line"), *keys, *([] if grouped else roles), *([thing for table in inputs for thing in table.things] if keeps_all else [])]
     for at, thing in enumerate(own_ones):
-        apart_from(thing, [*of_made, *own_ones[:at], *own_ones[at + 1:]])
+        apart_from(thing, [*of_made, *own_ones[:at], *own_ones[at + 1:], *([pattern, *uses] if thing.kind == "row" else [])])
     apart(ends)
     for thing in ends:
         apart_from(thing, [*([] if grouped else roles), *keys, *own_ones, *definitions])
     for row in (thing for thing in shared if thing.kind == "row"):  # Else `trades.price` could be a column of the table or of the row.
         apart_from(row, [*inputs, *(uses if keeps_all else [])])
     for alias in aliases:
-        apart_from(alias, [*parameters, *lines, *keys, pattern, *inputs])
+        apart_from(alias, [*parameters, *lines, *keys, pattern, *([source] if fixed else [])])
     # A line that takes the place of a column which is kept hides it from the definitions.
     if keeps_all:
         for line in lines:
             apart_from(line, [thing for table in inputs for thing in table.things])
 
+    # What only one of the two files sees. A few of them meet for sure.
+    inside = [thing for thing in (*of_library, *functions, *lines, *own_ones, *(source.things if hidden else [])) if thing not in taken]
+    outside = [*of_program, *own_functions, *uses, *below, result]
+    meet = [(source, own_only)] if hidden and chance() < 0.5 else []
+    meet += [(pick(source.things) if hidden and chance() < 0.5 else pick(inside), pick(outside)) for _ in range(pick([0, 1, 2, 3]) if cut else 0)]
     for alone in range(0, 80, 2):
-        give_names(random, make.things_with_names, alone)
+        give_names(random, make.things_with_names, alone, meet if alone < 40 else ())
         refuses = list(wrong)
         try:
             first = first_text(random, locals())
@@ -631,8 +739,8 @@ def a_program(random):
     return first, second_text(locals()), refuses
 
 
-def one_row_of(only):
-    return [lambda: Joined("{}", ColumnOf(only, only.n), simple=False)]
+def one_row_of(tables):
+    return [lambda table=table: Joined("{}", ColumnOf(table, table.n), simple=False) for table in tables]
 
 
 def apart_from(thing, others):
@@ -688,36 +796,52 @@ def marked_lines(lines, use):
     return {line for line in ahead if line.kind == "line"}
 
 
+class InFiles(str):
+    """A program with the library that it uses."""
+    library = ""
+
+    def __str__(self):
+        return f"--- {LIBRARY}\n{self.library}\n--- the program\n{str.__str__(self)}" if self.library else str.__str__(self)
+
+
+LIBRARY = "library.sancho"
+
+
 def first_text(random, made):
     m = SimpleNamespace(**made)
     refuses = m.refuses
-    text = [f"let {value.name} = {3 + at}" for at, value in enumerate(m.early)]
-    for function in m.functions:
-        a, b = (parameter.name for parameter in function.parameters)
-        text.append(f"function {function.name}({a}, {b}) = {function.form.format(a, b)}")
-    text.append("")
-    text += input_text(m.look, m.look_sym, m.look_time)
-    for table in m.inputs:
-        text += input_text(table, m.sym, m.time if table.timed else None)
-        for at, thing in enumerate(m.shared):
-            its = SimpleNamespace(things=[thing for thing in table.things if thing not in m.shared[at:]])
-            # The program above an input is all that has come before it.
-            reader = Reader(random, [its], above=[*m.early, m.look, *m.inputs[:m.inputs.index(table)]], call=table.name)
-            body = m.bodies[table][thing].write(reader)
-            if thing.kind == "row":
-                text.append(f"  define {thing.name} = last({body})")
-            else:
-                text.append(f"  {'measure' if thing.kind == 'measure' else 'define'} {thing.name} = {body}")
+
+    def declared(values, functions, look, inputs, plain, only, number, before=()):
+        """What a file has above its tables. `before` is what it takes."""
+        text = [f"let {value.name} = {number[value]}" for value in values]
+        for function in functions:
+            a, b = (parameter.name for parameter in function.parameters)
+            text.append(f"function {function.name}({a}, {b}) = {function.form.format(a, b)}")
         text.append("")
-    text += [*input_text(m.plain, None, None), "", f"table {m.only.name}: one group of {m.plain.name}", f"  {m.only.n.name} = count()", ""]
-    text += [f"let {value.name} = {30 + at}" for at, value in enumerate(m.later_values)]
+        text += input_text(look, m.look_sym, m.look_time)
+        for table in inputs:
+            text += input_text(table, m.sym, m.time if table.timed else None)
+            for at, thing in enumerate(m.shared):
+                its = SimpleNamespace(things=[thing for thing in table.things if thing not in m.shared[at:]])
+                # The program above an input is all that has come before it.
+                reader = Reader(random, [its], above=[*before, *values, look, *inputs[:inputs.index(table)]], call=table.name)
+                body = m.bodies[table][thing].write(reader)
+                if thing.kind == "row":
+                    text.append(f"  define {thing.name} = last({body})")
+                else:
+                    text.append(f"  {'measure' if thing.kind == 'measure' else 'define'} {thing.name} = {body}")
+            text.append("")
+        return text + [*input_text(plain, None, None), "", f"table {only.name}: one group of {plain.name}", f"  {only.n.name} = count()", ""]
+    number = numbers(m)
+    text = declared(m.early, m.functions, m.look, m.in_library, m.plain, m.only, number)
+    text += [f"let {value.name} = {number[value]}" for value in m.later_values]
 
     def in_pattern(own, members=False, call=m.given.name):
-        return Reader(random, [use.of for use in m.uses], own, m.above, m.parameters, given=True, members=members, call=call, refuses=refuses)
+        return Reader(random, [use.of for use in m.uses], own, m.above, m.parameters, given=not m.fixed, members=members, call=call, refuses=refuses)
     header = [parameter.name for parameter in m.parameters if parameter not in m.default]
     condition = f" where {m.where.write(in_pattern([]))}" if m.where else ""
     # A default means something only for the tables that take it.
-    header += [f"{parameter.name} = {value.write(Reader(random, [use.of for use in m.uses if parameter not in use.arguments], above=m.above, parameters=m.parameters, given=True, call=m.given.name, refuses=refuses))}" for parameter, value in m.default.items()]
+    header += [f"{parameter.name} = {value.write(Reader(random, [use.of for use in m.uses if parameter not in use.arguments], above=m.above, parameters=m.parameters, given=not m.fixed, call=m.given.name, refuses=refuses))}" for parameter, value in m.default.items()]
     kind = f"each row of {m.given.name}"
     if m.grouped:
         kind = f"each group of {m.given.name} by " + ", ".join(f"{key.name} = {key.value.write(in_pattern([]))}" for key in m.keys)
@@ -732,15 +856,23 @@ def first_text(random, made):
     for at, thing in enumerate(m.own_ones):
         text.append(f"  define {thing.name} = {thing.body.write(DefinitionReader(random, m, at, refuses))}")
     text.append("")
-    text += [f"let {value.name} = {300 + at}" for at, value in enumerate(m.below)]
-    for number, use in enumerate(m.uses):
-        reader = Reader(random, [use.of], above=[*m.above, *m.below, *m.uses[:number]], call=use.of.name)
-        given = [(parameter, text_of) for parameter, text_of in [(m.given, use.of.name), *([(m.second, m.second_is.name)] if m.second else [])]]
+    library = ""
+    if m.cut:
+        library = "\n".join(text)
+        names = [thing.name for thing in (*m.of_library, *m.functions, m.pattern) if thing in m.taken or thing is m.pattern]
+        random.shuffle(names)
+        at = random.randrange(len(names))
+        text = [f'use {", ".join(some)} from "{LIBRARY}"' for some in (names[:at], names[at:]) if some]
+        text += declared(m.own_values, m.own_functions, m.own_look, m.in_program, m.own_plain, m.own_only, number, [thing for thing in m.seen if thing in m.taken])
+    text += [f"let {value.name} = {number[value]}" for value in m.below]
+    for at, use in enumerate(m.uses):
+        reader = Reader(random, [use.of], above=[*m.seen, *m.below, *m.uses[:at]], call="" if m.hidden else use.of.name, refuses=refuses if m.hidden else None)
+        given = [(parameter, text_of) for parameter, text_of in [*([] if m.fixed else [(m.given, use.of.name)]), *([(m.second, m.second_is.name)] if m.second else [])]]
         given += [(value, use.arguments[value].write(reader)) for value in m.values if value in use.arguments]
         given += [(m.width, use.width)] if m.width else []
         if m.default:  # It stands last in the header.
             given.sort(key=lambda one: one[0] in m.default)
-        by_place = random.randrange(1, len(given) + 1)
+        by_place = random.randrange(1, len(given) + 1) if given else 0
         tail = given[by_place:]
         random.shuffle(tail)
         text.append(f"table {use.name} = {m.pattern.name}({', '.join([one for _, one in given[:by_place]] + [f'{parameter.name}: {one}' for parameter, one in tail])})")
@@ -748,9 +880,16 @@ def first_text(random, made):
     text += ["", f"table {m.result.name}: each row of {last.name}"]
     of_last = SimpleNamespace(things=[*m.of_made, *m.handed_on, *m.own_ones])
     for at, line in enumerate(m.ends):
-        reader = Reader(random, [of_last], m.ends[:at], [*m.above, *m.below, *m.uses], call=last.name)
+        reader = Reader(random, [of_last], m.ends[:at], [*m.seen, *m.below, *m.uses], call=last.name)
         text.append(f"  {line_text(line, reader)}")
-    return "\n".join(text)
+    program = InFiles("\n".join(text))
+    program.library = library
+    return program
+
+
+def numbers(m):
+    """What each value is. No two are the same."""
+    return {value: first + at for first, values in ((3, m.early), (30, m.later_values), (50, m.own_values), (300, m.below)) for at, value in enumerate(values)}
 
 
 class DefinitionReader(Reader):
@@ -758,11 +897,11 @@ class DefinitionReader(Reader):
     def __init__(self, random, m, at, refuses):
         # `keep all` hands on the definitions, too. Without it a table of rows has the series and the time, if there is one.
         tables = [use.of if m.keeps_all else SimpleNamespace(things=[m.sym, m.time] if use.of.timed and not m.grouped else []) for use in m.uses]
-        super().__init__(random, tables, above=m.above, parameters=m.parameters, given=True, call=m.pattern.name, refuses=refuses)
+        super().__init__(random, tables, above=m.above, parameters=m.parameters, given=not m.fixed, call=m.pattern.name, refuses=refuses)
         self.its_own = [*(line for line in m.lines if line.kind == "line"), *m.keys, *m.own_ones[:at]]
 
     def meaning(self, name, before_dot):
-        if not before_dot and not any(parameter.name == name for parameter in self.parameters) and (own := next((thing for thing in self.its_own if thing.name == name), None)):
+        if not any(parameter.name == name for parameter in self.parameters) and (own := next((thing for thing in self.its_own if thing.name == name and (thing.kind == "row" or not before_dot)), None)):
             return own
         return super().meaning(name, before_dot)
 
@@ -783,22 +922,25 @@ def line_text(line, to, mark=False):
 
 def second_text(made):
     m = SimpleNamespace(**made)
-    text = [f"let {value.only} = {3 + at}" for at, value in enumerate(m.early)]
-    spelled = [f"let {value.only} = {30 + at}" for at, value in enumerate(m.later_values)] + [f"let {value.only} = {300 + at}" for at, value in enumerate(m.below)]
-    text += [*spelled, ""]
-    for table, sym, time in ((m.look, m.look_sym, m.look_time), *((table, m.sym, m.time if table.timed else None) for table in m.inputs), (m.plain, None, None)):
+    text = [*(f"let {value.only} = {number}" for value, number in numbers(m).items()), ""]
+    # The inputs of the library stand first, as in both files together.
+    inputs = [(m.look, m.look_sym, m.look_time), *((table, m.sym, m.time if table.timed else None) for table in m.in_library), (m.plain, None, None)]
+    if m.cut:
+        inputs += [(m.own_look, m.look_sym, m.look_time), *((table, m.sym, m.time if table.timed else None) for table in m.in_program), (m.own_plain, None, None)]
+    for table, sym, time in inputs:
         names = {thing: thing.name for thing in (table, *table.things)}
         for thing in names:
             thing.name = thing.only
         text += [*input_text(table, sym, time), ""]
         for thing, name in names.items():
             thing.name = name
-    text += [f"table {m.only.only}: one group of {m.plain.only}", f"  {m.only.n.only} = count()", ""]
+    for only, plain in ((m.only, m.plain), *([(m.own_only, m.own_plain)] if m.cut else [])):
+        text += [f"table {only.only}: one group of {plain.only}", f"  {only.n.only} = count()", ""]
     for number, use in enumerate(m.uses):
         bodies = m.bodies[use.of]
         plain = Unfolded({m.second: m.second_is.only} if m.second else {}, bodies)
         stands_for = {parameter: f"({(use.arguments.get(parameter) or m.default[parameter]).write(plain)})" for parameter in m.values}
-        stands_for |= {m.given: use.of.only, **({m.second: m.second_is.only} if m.second else {}), **({m.width: use.width} if m.width else {})}
+        stands_for |= {**({} if m.fixed else {m.given: use.of.only}), **({m.second: m.second_is.only} if m.second else {}), **({m.width: use.width} if m.width else {})}
         to = Unfolded(stands_for, bodies)
         kind = f"each row of {use.of.only}"
         if m.grouped:

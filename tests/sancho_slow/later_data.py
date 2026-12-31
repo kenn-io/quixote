@@ -60,7 +60,7 @@ def changed(random, table, delay: int, moment: int) -> list[tuple]:
 
 def listed(values: pa.ChunkedArray) -> list:
     """The values. Those that are times stand as nanoseconds, because Python has no smaller part of a time than a microsecond."""
-    return (values.cast(pa.int64()) if pa.types.is_timestamp(values.type) else values).to_pylist()
+    return (values.cast(pa.int64()) if pa.types.is_timestamp(values.type) or pa.types.is_duration(values.type) else values).to_pylist()
 
 
 def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay: int | None = None) -> list[tuple]:

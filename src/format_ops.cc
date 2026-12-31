@@ -140,6 +140,10 @@ class Texts {
       const auto nanos = second > 1 ? (ticks - whole * seconds.divisor) * (1'000'000'000 / seconds.divisor) : 0;
       return std::pair{whole, nanos};
     };
+    if (type_.is_duration()) {
+      LoadLanes(from_, rows, lanes_);
+      return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatTemporal(lanes_[i], type_, at); });
+    }
     if (type_.is_time()) {
       LoadLanes(from_, rows, lanes_);
       const auto day = TicksPerDay(type_);

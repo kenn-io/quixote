@@ -119,6 +119,7 @@ void TimesOfEveryType(Session& session) {
   for (const auto& [unit, name] : std::vector<std::pair<TimeUnit, std::string>>{{TimeUnit::Second, "second"}, {TimeUnit::Milli, "millisecond"}, {TimeUnit::Micro, "microsecond"}, {TimeUnit::Nano, ""}}) {
     if (!name.empty()) kinds.push_back({Type::Timestamp(unit), t.Cast(Type::Timestamp(unit)), 1, name});
     kinds.push_back({Type::Timestamp(unit, "Europe/Berlin"), times(1000).Cast(Type::Timestamp(unit, "Europe/Berlin")), unit == TimeUnit::Nano ? 1 : 1000, name.empty() ? "microsecond" : name});
+    kinds.push_back({Type::Duration(unit), times(name.empty() ? 1000 : 1).Cast(Type::Duration(unit)), 1, name.empty() ? "microsecond" : name});
     // A time of day is a part of a timestamp.
     const bool coarse = unit == TimeUnit::Second || unit == TimeUnit::Milli;
     kinds.push_back({Type::Time(unit), times(coarse ? 1 : 1000).Cast(Type::Timestamp(unit)).Cast(Type::Time(unit)), coarse || unit == TimeUnit::Nano ? 1 : 1000, coarse ? name : "microsecond"});

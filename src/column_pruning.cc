@@ -30,24 +30,6 @@ bool HasAssert(const BoundExpr& e) {
   return e.op == Op::Assert || has(e.left) || has(e.right) || has(e.otherwise) || std::ranges::any_of(e.fields, has);
 }
 
-bool WindowFunctionHasInput(Op op) {
-  return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
-}
-
-enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
-
-StageKind Classify(const BoundPlan& stage) {
-  if (stage.single_row) return StageKind::SingleRow;
-  if (stage.window) return StageKind::Window;
-  if (stage.call) return StageKind::Call;
-  if (stage.unnest) return StageKind::Unnest;
-  if (stage.host_groups) return StageKind::HostGroups;
-  if (!stage.order.empty()) return StageKind::Sort;
-  if (stage.row_limit) return StageKind::Limit;
-  if (stage.aggregate) return StageKind::Aggregate;
-  return StageKind::Project;
-}
-
 bool IsPositionalPassThrough(StageKind kind) {
   return kind == StageKind::SingleRow ||
          kind == StageKind::Sort || kind == StageKind::Limit;
@@ -241,7 +223,11 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   need_right.assign(nright, 0);
   for (auto k : join.left_keys) need_left[k] = 1;
   for (auto k : join.right_keys) need_right[k] = 1;
-  if (join.asof) need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+  if (join.asof) {
+    need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
+    for (const auto& end : {join.asof->left_start, join.asof->left_end})
+      if (end) need_left[*end] = 1;
+  }
   if (join.filter) {
     for (const auto& pred : join.filter->predicates) {
       VisitColumnRefs(*pred, [&](size_t c) {
@@ -329,6 +315,7 @@ struct Analysis {
   Demand demand;
   std::unordered_map<Needed, Found, NeededHash> found;
   std::vector<const Input*> tables;  // read by the parts that are being analyzed
+  NeededColumns* needed = nullptr;  // See NeededOf.
   size_t unions = 0;  // Below none, nothing is asked again, and nothing is kept.
 };
 
@@ -377,6 +364,9 @@ ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analy
   auto& demand = analysis.demand;
   const auto stages = FlattenStages(*child.plan);
   auto [stage_kept, cur, idle_sorts] = RequireForStages(stages, child.input->schema.fields.size(), out_needed);
+
+  if (analysis.needed)
+    for (size_t i = 0; i < stages.size(); ++i) UnionMask((*analysis.needed)[stages[i]], stage_kept[i]);
 
   ColMask input_kept;
   if (child.input->shared) {
@@ -440,6 +430,7 @@ void AnalyzeProducers(std::span<const SharedProducer> producers, Analysis& analy
 }
 
 void AnalyzeRound(const IteratePlan& plan, Analysis& analysis) {
+  if (!plan.round.root.plan) return;  // Not planned yet, see NeededOf.
   (void)AnalyzeChild(plan.round.root, ColMask(plan.round.root.plan->schema.fields.size(), 1), analysis);
   AnalyzeProducers(plan.round.producers, analysis);
   AnalyzeProducers(plan.inputs, analysis);
@@ -597,6 +588,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     out->upstream = std::move(pruned_upstream);
     out->aggregate = true;
     out->many_groups = stage.many_groups;
+    out->look = stage.look;
     out->distinct = stage.distinct;
     out->predicates.reserve(stage.predicates.size());
     for (const auto& p : stage.predicates) out->predicates.push_back(remap(p));
@@ -688,6 +680,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      for (auto* end : {&new_join->asof->left_start, &new_join->asof->left_end})
+        if (*end) *end = lmap.slots[**end];
       if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
@@ -793,12 +787,47 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
 }
 }  // namespace
 
+bool WindowFunctionHasInput(Op op) {
+  return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
+}
+
+StageKind Classify(const BoundPlan& stage) {
+  if (stage.single_row) return StageKind::SingleRow;
+  if (stage.window) return StageKind::Window;
+  if (stage.call) return StageKind::Call;
+  if (stage.unnest) return StageKind::Unnest;
+  if (stage.host_groups) return StageKind::HostGroups;
+  if (!stage.order.empty()) return StageKind::Sort;
+  if (stage.row_limit) return StageKind::Limit;
+  if (stage.aggregate) return StageKind::Aggregate;
+  return StageKind::Project;
+}
+
 bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
   if (column == key) return true;
   if (Classify(plan) != StageKind::Project) return false;
   const auto& value = *plan.values[column];
   const auto& match = *plan.values[key];
   return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
+}
+
+NeededColumns NeededOf(const JoinChild& root, const std::vector<SharedProducer>& producers) {
+  NeededColumns needed;
+  Analysis analysis;
+  analysis.unions = 1;  // Before its shared parts are found, a plan can read one part very often.
+  analysis.needed = &needed;
+  (void)AnalyzeChild(root, ColMask(root.plan->schema.fields.size(), 1), analysis);
+  AnalyzeProducers(producers, analysis);
+  return needed;
+}
+
+NarrowedStage Narrow(const BoundPlan& stage, size_t input_columns) {
+  const ColMask all(stage.schema.fields.size(), 1);
+  const auto needed = RequireForStage(stage, input_columns, all, false);
+  auto map = BuildSlots(needed.in_needed);
+  ColMask kept;
+  auto narrowed = RewriteStage(stage, nullptr, needed.in_needed, map, all, kept, false);
+  return {std::move(map.cols), std::move(narrowed)};
 }
 
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {

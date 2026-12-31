@@ -29,7 +29,7 @@ enum class Op {
   IntDivide,
   Negate,
   Cast,
-  CastPart,
+  CastPart,  // a part of the nested value in a cast, or an element of the list in a ListApply. Both are computed for all of them at once
   Avg,
   Min,
   Max,
@@ -137,6 +137,9 @@ enum class Op {
   AtTimeZone,
   DateAddInterval,
   DateDiff,
+  // The arithmetic operator `value` for times and lengths of time that is computed in more than 64 bits, as only the result has to
+  // fit into its type: for two units, which are those of the operands, or for a length and a number, a UInt64 or a Decimal128.
+  WideTicks,
   Strftime,
   Strptime,
   MakeDate,
@@ -189,6 +192,7 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  TimeMean,  // `value` is 1 inside of a window join, the only place where it can be computed.
   EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
@@ -197,6 +201,7 @@ enum class Op {
   Split,
   Series,  // the list of the values between two ends, see ExprAccess::Series
   ListConcat,  // the elements of both lists; `value` is 1 if a NULL is as good as no elements
+  ListApply,   // a new list with a value for each element, or for some of them, see ExprAccess::ListApply
   MapPack,  // of a list of keys and a list of values
   StructField,
   ListLength,
@@ -204,6 +209,12 @@ enum class Op {
   ListContains,
   ListPosition,  // of a value in a list, from 1, or of a NULL
   ListAny,       // whether a value and any element of a list are in one of the orders in `value`, see ExprAccess::ListAny
+  ListReduce,    // one value of a list, by the aggregate in `value`, see ExprAccess::ListReduce
+  ListOrder,     // the same elements in another order, or each value once, as the ListOrders in `value` say
+  ListFlatten,   // the elements of the lists in a list
+  ListMeet,      // of two lists: whether they share a value and the like, see ListsMeet
+  ListZip,       // the first elements of all lists in one struct, then the second ones; to the end of the shortest list if `value` is 1
+  MapEntries,    // a map as a list of structs
   // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
   // whole value of a column in a projection, never a part of another expression.
   EncodeKey,
@@ -221,6 +232,14 @@ constexpr int64_t kCastTries = 2;      // gives null in place of an error
 constexpr int64_t kCastTruncates = 4;  // drops the digits that the type does not keep
 constexpr int64_t kCastOnlyNulls = 8;  // a part of a list, struct or map that has no cast to its type is NULL in every row
 
+// The value of an Op::ListOrder: kListReverses or kListOnce alone, or the others together.
+enum ListOrders : int64_t { kListSorts = 1, kListDescends = 2, kListNullsFirst = 4, kListOnce = 8, kListReverses = 16 };
+// The value of an Op::ListMeet. A NULL in a list counts for nothing.
+enum ListsMeet : int64_t {
+  kFirstHasAny,  // whether the first list has any value of the second one
+  kFirstHasAll,  // or all of them
+  kListsShare,   // the values that both have, once each, in the order of the first one
+};
 inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 // Whether the value is a number of digits after the point, to which it rounds. A negative one counts those before it.
 inline bool TakesDigits(Op op) { return op == Op::Round || op == Op::RoundEven || op == Op::Trunc; }
@@ -240,6 +259,8 @@ inline bool IsDistinctAggregate(Op op) {
 }
 // Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
 bool ReadsFrame(Op op);
+// Whether a window join has this function: all that read a frame, and a mean over time.
+bool ReadsRange(Op op);
 // What window() takes.
 bool IsWindowFunction(Op op);
 // What agg() takes: an aggregate, also one of the host.
@@ -257,6 +278,10 @@ inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
 inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
+// Of a count, sum, average or variance of values of this type, or of one of them.
+Type AggregateType(Op op, const Type& value);
+// A map as a list of structs with the fields `key` and `value`, whatever a file or Arrow calls them.
+Type MapEntriesType(const Type& map);
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:
@@ -305,6 +330,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
+    case Op::WideTicks:
     case Op::Strptime:
     case Op::MakeDate:
     case Op::MakeTime:
@@ -327,6 +353,11 @@ inline bool CanFailOnARow(Op op) {
       return false;
   }
 }
+// The `value` of an Avg whose result is an Int64: the nearest integer to the exact average, and the even one of two that are as near.
+constexpr int64_t kWholeAverage = 1;
+// The `value` of a Divide of an exact sum by the number of its values: the average that an Avg over these values gives, which is
+// rounded once. `left` is a whole number or a decimal with the scale of the values.
+constexpr int64_t kAverageOfSum = 1;
 // The `value` of a FindText node.
 enum class TextPlace { Anywhere, Begin, End };
 // The `value` of a MathFunction node.
@@ -412,6 +443,11 @@ struct ExprAccess {
   // The elements of the first list and then those of the second. If one is NULL, so is the result, or else a NULL list
   // has no elements.
   static Expr ListConcat(Expr first, Expr second, bool skips_nulls);
+  // `value` for each element of the list for which `condition` is true, if there is one. In both, Element(id) stands for the
+  // element and ElementPlace(id) for its place, from 1. The id tells it apart from those of a ListApply around this one.
+  static Expr ListApply(Expr list, int64_t id, Expr value, std::optional<Expr> condition = {});
+  static Expr Element(int64_t id) { return Make({Op::CastPart, {}, 2 * id}); }
+  static Expr ElementPlace(int64_t id) { return Make({Op::CastPart, {}, 2 * id + 1}); }
   // A map of the keys in one list and the values in the other. It is NULL if a list is. A key that is NULL or there twice
   // fails, as do lists of different lengths.
   static Expr MapPack(Expr keys, Expr values) { return Make({.op = Op::MapPack, .left = keys.node_, .right = values.node_}); }
@@ -449,6 +485,15 @@ struct ExprAccess {
   // NULL and that could be, and else false, also for no list.
   enum Order : int64_t { kBefore = 1, kSame = 2, kAfter = 4 };
   static Expr ListAny(Expr list, Expr value, int64_t orders);
+  // Count, Sum, Avg, Min, Max, AnyValue or StringAgg of the elements, with the type and the value that this aggregate has for a
+  // group of rows. `separator` stands between two texts. With `empty_text`, the text of a list without elements is empty and not NULL.
+  static Expr ListReduce(Expr list, Op aggregate, std::string separator = {}, bool empty_text = false);
+  static Expr ListOrder(Expr list, int64_t orders) { return Make({Op::ListOrder, {}, orders, {}, list.node_}); }
+  static Expr ListFlatten(Expr lists) { return Make({Op::ListFlatten, {}, 0, {}, lists.node_}); }
+  static Expr ListMeet(Expr first, Expr second, ListsMeet how) { return Make({Op::ListMeet, {}, how, {}, first.node_, second.node_}); }
+  // Each list has the name that its elements get as a field.
+  static Expr ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest);
+  static Expr MapEntries(Expr map) { return Make({Op::MapEntries, {}, 0, {}, map.node_}); }
   // The seconds of the minute of a timestamp or time, where each second counts as 1,000 or 1,000,000 `parts`.
   static Expr PartsOfMinute(Expr value, int64_t parts);
   static Expr SumDistinct(Expr value);
@@ -470,6 +515,8 @@ struct ExprAccess {
                          std::vector<OrderKey> ties = {});
   // A statistic of the rows where `y`, `x` and any condition are present and true.
   static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
+  // As Corr, but null and not NaN where a side never changes, also with one row, and never beyond -1 or 1.
+  static Expr CorrIfVaried(Expr y, Expr x);
   // A call of an aggregate function of the host, over the rows where `condition`, if any, is true.
   static Expr CallAggregate(std::shared_ptr<const HostAggregate> aggregate, std::vector<Expr> arguments,
                             std::optional<Expr> condition = {});
@@ -495,9 +542,12 @@ struct BoundExpr {
   std::vector<TreePtr<const BoundExpr>> fields;
   // A cast to a nested type: how to convert the elements of a list, the keys and values
   // of a map, or what goes into each field of a struct. These read a part of the value
-  // (CastPart) and no column, so they are not among the fields.
+  // (CastPart) and no column, so they are not among the fields. For ListApply these are the condition, if there is
+  // one, and the value. They read the element, its place, and the `fields`, which are computed once for each row.
+  // `length` says whether they read the place.
   std::vector<TreePtr<const BoundExpr>> part_casts;
   // Of a sum of integers: the operand is so wide that 64 bits may not hold every total, so it is kept in 128. See AddExact.
+  // DistinctInTwoSteps makes some whose result, or whose operand, is such a total itself, as a DECIMAL(38, 0).
   bool exact_sum = false;
   // Of +, -, * and unary minus on integers: a result can leave the type, by the types and literals below it. Then it fails.
   bool can_overflow = false;
@@ -557,6 +607,7 @@ struct WindowPlan;
 struct CallPlan;
 struct UnnestPlan;
 struct HostGroupPlan;
+struct GroupLook;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -566,6 +617,8 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   // The statistics of a file promise very many groups. That is no more than a hint: it can be wrong, or get lost.
   bool many_groups = false;
+  // If there is one, the query looks at some rows and goes by that instead.
+  std::shared_ptr<const GroupLook> look;
   TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
@@ -600,6 +653,11 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
+// Whether one of two aggregates of one operand can stand for the other. The average of a length of time and that of its number are both
+// an Avg of the same column, and differ in how they round and in their type.
+inline bool SameReduction(const BoundExpr& a, const BoundExpr& b) {
+  return a.op == b.op && a.type == b.type && a.value == b.value && BoundExprEqual(a.left, b.left);
+}
 // A plan that counts, sums or averages distinct values keeps those aggregates as
 // CountDistinct, SumDistinct and AvgDistinct. This is the same plan with each
 // one as its base reduction, which is how its result is stored, merged and
@@ -611,7 +669,9 @@ using NestedKeys = std::vector<std::optional<Type>>;
 NestedKeys NestedTypes(const Schema& schema);
 // The input with keys for its nested columns, and the plan with values again for such keys.
 BoundPlan BindNestedKeys(const BoundPlan& input);
+// The sum or average of lengths of time is a number until then, and `types` has its Duration.
 BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
+std::shared_ptr<const BoundExpr> LengthFromTicks(std::shared_ptr<const BoundExpr> number, const Type& type);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);

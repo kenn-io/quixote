@@ -33,6 +33,7 @@ class SqlText : public detail::SourceText {
   Position At(size_t line, size_t column) const;
   // The error, and below it the line with a mark at the place. Of a long line, only the part around it.
   std::string Describe(uint64_t at, const std::string& message) const override;
+  bool Describes(std::string_view message) const override;
   void ReadAs(const std::string& name) const override;
 
  private:
@@ -107,6 +108,9 @@ enum class ExprKind : uint8_t {
   Call,
   Subscript,
   Tuple,
+  // The name that a lambda or a list comprehension gives an element, or the place of the element. Set by the parser, so nobody
+  // takes it for a column. `param_index` tells it apart from those of others around it: see Parser::MakeListApply.
+  Element,
 };
 
 // The arguments of an expression. Deep ones are destroyed in a loop.

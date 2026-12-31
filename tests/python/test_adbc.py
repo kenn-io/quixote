@@ -309,6 +309,20 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.adbc_prepare("SELECT 1::SMALLINT BETWEEN ? AND 10").field(0).type == pa.int64()
 
 
+def test_a_parameter_added_to_a_timestamp_is_a_length_of_time(conn):
+    import datetime
+
+    hour = datetime.timedelta(hours=1)
+    with conn.cursor() as cur:
+        for sql in ("SELECT TIMESTAMP '2024-01-10' + ?", "SELECT ? + TIMESTAMP '2024-01-10'"):
+            schema = cur.adbc_prepare(sql)
+            assert schema.field(0).type == pa.duration("us"), sql
+            cur.execute(sql, pa.record_batch([pa.array([hour, None], pa.duration("us"))], schema=schema))
+            assert cur.fetchall() == [(datetime.datetime(2024, 1, 10, 1),), (None,)], sql
+            cur.execute(sql, (None,))
+            assert cur.fetch_arrow_table().column(0).combine_chunks().equals(pa.array([None], pa.timestamp("us"))), sql
+
+
 def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
     import datetime
 
@@ -364,6 +378,20 @@ def test_adbc_view_metadata_tracks_replaced_base_table(conn):
             for col in (t["table_columns"] or [])
         ]
         assert cols == [("a", "utf8"), ("b", "float64")]
+
+
+def test_lengths_of_time(conn):
+    import datetime
+
+    lengths = pa.array([5, None, -7], pa.duration("ms"))
+    with conn.cursor() as cur:
+        cur.adbc_ingest("waits", pa.table({"i": [1, 2, 3], "x": lengths}))
+        cur.execute("SELECT x FROM waits ORDER BY i")
+        assert cur.fetch_arrow_table()["x"].combine_chunks().equals(lengths)
+        for unit in ("s", "ms", "us", "ns"):
+            second = pa.array([{"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}[unit]], pa.duration(unit))
+            cur.execute("SELECT ? AS given, x + ? AS later FROM waits WHERE x < ? AND x > INTERVAL 0 DAY", pa.record_batch([second] * 3, names=["a", "b", "c"]))
+            assert cur.fetch_arrow_table().to_pylist() == [{"given": datetime.timedelta(seconds=1), "later": datetime.timedelta(seconds=1, milliseconds=5)}]
 
 
 def test_parameters_in_rows_of_values(conn):

@@ -106,10 +106,12 @@ def deviation(values: list) -> float | None:
 
 
 def correlation(xs: list, ys: list) -> float | None:
-    if len(xs) < 2 or all(same(x, xs[0]) for x in xs) or all(same(y, ys[0]) for y in ys):
+    if len(xs) < 2:
         return None
     if special(xs) is not None or special(ys) is not None:
         return math.nan
+    if all(same(x, xs[0]) for x in xs) or all(same(y, ys[0]) for y in ys):
+        return None
     n, xs, ys = len(xs), list(map(exact, xs)), list(map(exact, ys))
     a, b = sum(xs) / n, sum(ys) / n
     both = sum((x - a) * (y - b) for x, y in zip(xs, ys))
@@ -178,6 +180,8 @@ def aggregate(name: str, steps: list[Step], options: Options, result: Type):
         return 1 + sum(before(s.args[0], mine.args[0], options.down) or name == "place" and s.place < mine.place and same(s.args[0], mine.args[0]) for s in steps)
     if not steps:
         return None
+    if name == "mean" and result.name == "duration":  # A whole number of nanoseconds. A half goes to the even one.
+        return round(Fraction(sum(line), len(line)))
     if name == "mean":
         return mean(line, [step.args[-1] for step in steps] if options.weighted else None)
     if name in ("median", "quantile"):

@@ -46,7 +46,7 @@ struct Directory {
 void TablesThatAskTogetherDoNotGetTheSameBytes() {
   constexpr uint64_t limit = 16 << 20, part = limit / 16;
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
-  const auto& state = *budget->state();
+  auto& state = *budget->state();
   {
     // Both see 16 free parts, of which two have to stay free. The first one has not allocated its eight parts yet.
     GrowthRoom room(2 * part);
@@ -83,7 +83,7 @@ void TablesThatAskTogetherDoNotGetTheSameBytes() {
 void ChangedRoomIsNeverFree() {
   constexpr uint64_t part = 1 << 20;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 * part);
-  const auto& state = *budget->state();
+  auto& state = *budget->state();
   GrowthRoom room(2 * part);
   GrowthRoom::Taken held(room, 0);
   CHECK(room.Change(state, held, 10 * part));
@@ -588,10 +588,13 @@ void ASortLeavesWaitingRowsAlone() {
   const FewRowsWait wait;
   Rows rows(2, false, 400'000);
   (void)rows.session.Execute("CREATE VIEW t AS SELECT * FROM stored");
-  // All counts are equal, so every group reaches the sort.
-  const auto result = rows.session.Sql("SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u ORDER BY n DESC, u LIMIT 10")
+  // All counts are equal, so every group reaches the sort. It keeps one row, and with it the batch that has this row. Ten rows
+  // can keep ten batches, and those are so much that it may write.
+  const auto result = rows.session.Sql("SELECT u, count(*) AS n, sum(v) AS s FROM t GROUP BY u ORDER BY n DESC, u LIMIT 1")
                           .Collect({.memory_limit = 26 << 20, .max_contexts = 2, .profile = true});
-  CHECK(result.num_rows() == 10 && NumericPartitionHooks().numeric_activations > 0 && !rows.runtime->stats().total_spilled_bytes);
+  CHECK(result.num_rows() == 1);
+  CHECK(NumericPartitionHooks().numeric_activations > 0);
+  CHECK(!rows.runtime->stats().total_spilled_bytes);
   const auto profile = result.profile();
   for (const auto& span : profile->spans) CHECK(span.name != "Sort.SpillRun");
 }

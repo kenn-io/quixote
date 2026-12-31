@@ -156,10 +156,17 @@ struct AsofOptions {
 // The times around that of a row whose rows Query::WindowJoin aggregates. An offset is a distance from the
 // row's own time, negative before it: an integer, or a pair such as {-5, "minute"}. Without an offset the
 // range has no end on that side. Months have no fixed length and are rejected.
+// An offset can also be a time of the left row, such as Col("opened"): any expression with one of its columns, of the type of the time
+// on the right. A row whose start or end is null has no range, and neither has one that ends before it starts.
 struct TimeRange {
   FrameBound start, end;
   // Whether rows exactly at the end points count.
   bool include_start = true, include_end = true;
+  // Whether the row that was valid at the start counts too: the last one before it, unless one lies exactly at the start. That is for
+  // what holds until the next row comes, such as a quote, and needs a start. No row counts that the end leaves out.
+  bool valid_at_start = false;
+  // How old that row may be at the start. Without an offset it can have any age.
+  FrameBound valid_for = {};
 };
 // What Query::FillGaps puts into the columns of the rows that it adds. All others are null.
 struct GapOptions {

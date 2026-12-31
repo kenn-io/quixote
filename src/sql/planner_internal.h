@@ -407,6 +407,15 @@ struct PlannerState {
   // literal that is made without binding its parts. Such a value is not whole unless something says so.
   std::optional<bool> whole_parts;
   void CountPart(bool whole) { whole_parts = whole_parts.value_or(true) && whole; }
+  // The elements that the lambdas around the expression at hand read, the innermost last, by ExprAst::param_index of their call.
+  std::vector<std::pair<int64_t, BoundVal>> elements;
+  struct ElementScope {
+    ElementScope(PlannerState& st, int64_t number, BoundVal element) : st(st) { st.elements.emplace_back(number, std::move(element)); }
+    ~ElementScope() { st.elements.pop_back(); }
+    ElementScope(const ElementScope&) = delete;
+    ElementScope& operator=(const ElementScope&) = delete;
+    PlannerState& st;
+  };
   // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
   bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
@@ -561,7 +570,8 @@ bool ContainsSubquery(const ExprAst& ast);
 bool IsCurrentDateOrTimestamp(const ExprAst& ast);
 // Whether an expression has a value of its own, without columns, subqueries or aggregates. Where no
 // column can be in scope, `no_columns`, CURRENT_DATE and CURRENT_TIMESTAMP have one too.
-bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
+// `own_elements` is the lowest number of a function over a list inside of the whole expression, whose elements it can read.
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_elements = INT64_MAX);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
@@ -1089,27 +1099,6 @@ std::optional<Expr> FoldNestedVal(PlannerState& st, const BoundVal& val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);
-// date_trunc(), year() or a cast to DATE of a column, compared with constants: the same as a range of the column.
-class StepComparison {
- public:
-  // Nothing if `value` is none of these, or if a constant is NULL, of another kind or too far away.
-  static std::optional<StepComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants,
-                                            const std::vector<ColumnRef>& cols, Position pos);
-  Expr Compare(std::string_view op) const;  // with the first constant
-  Expr Between() const;                     // the first constant and the second
-  Expr In() const;                          // equal to one of the constants
-
- private:
-  using Wide = __int128;
-  StepComparison(Expr column, Type type);
-  void Add(Wide first, Wide after);
-  Expr Range(std::optional<Wide> first, std::optional<Wide> after) const;
-
-  Expr column_;
-  Type type_;
-  // For each constant, the first tick of the column for which the value is not below it, and the first for which it is above.
-  std::vector<std::pair<Wide, Wide>> steps_;
-};
 Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).

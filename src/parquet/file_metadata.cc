@@ -8,6 +8,7 @@
 #include "integer.h"
 #include "kernels_ext.h"
 #include "file.h"
+#include "file_names.h"
 #include "scan_predicate.h"
 #include "table_columns.h"
 #include "temporal.h"
@@ -91,6 +92,10 @@ std::optional<TimeUnit> TimeOfDay(const format::SchemaElement& field) {
 }
 
 // With `binary_as_string`, bytes without an annotation are text. Old writers left it out.
+bool OnlyNulls(const format::SchemaElement& field) {
+  return field.type == format::Type::INT32 && field.__isset.logicalType && field.logicalType.__isset.UNKNOWN && !field.__isset.converted_type;
+}
+
 Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool binary_as_string) {
   const auto& logical = field.logicalType;
   const auto& set = logical.__isset;
@@ -153,8 +158,8 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding, bool 
     return uuid || binary_as_string ? Type(Type::Utf8) : Type::Binary();
   }
   // A column of a program that has a type for NULL alone. An untyped NULL is an INTEGER in SQL too.
-  if (field.type == format::Type::INT32 && field.__isset.logicalType && set.UNKNOWN && !field.__isset.converted_type) {
-    encoding = {4, false};
+  if (OnlyNulls(field)) {
+    encoding = {.bytes = 4, .big_endian = false, .only_nulls = true};
     return Type::Int32;
   }
   if (field.type == format::Type::BYTE_ARRAY) {
@@ -575,6 +580,43 @@ float FromHalf(Half half) {
   const uint32_t exponent = bits < 0x7C00 ? 127 - 15 : 255 - 31;
   return std::bit_cast<float>(sign | ((bits << 13) + (exponent << 23)));
 }
+
+// False if one of the integers is none of the values of a DOUBLE.
+template <class Whole>
+bool ToDoubles(std::span<const std::byte> from, std::byte* to) {
+  uint64_t largest = 0;  // or a larger one
+  const auto each = [&](const auto& visit) {
+    for (size_t i = 0; i < from.size() / sizeof(Whole); ++i) {
+      Whole value;
+      std::memcpy(&value, from.data() + i * sizeof(Whole), sizeof(Whole));
+      visit(i, value, value < 0 ? -static_cast<uint64_t>(value) : static_cast<uint64_t>(value));
+    }
+  };
+  each([&](size_t i, Whole value, uint64_t size) {
+    const auto number = static_cast<double>(value);
+    std::memcpy(to + i * sizeof(number), &number, sizeof(number));
+    largest |= size;
+  });
+  constexpr uint64_t kDigits = uint64_t{1} << 53;
+  if (largest < kDigits) return true;
+  bool exact = true;  // Zeros behind the last digit need no place.
+  each([&](size_t, Whole, uint64_t size) { exact &= size < kDigits || size >> std::countr_zero(size) < kDigits; });
+  return exact;
+}
+
+template <class Whole>
+bool ToFinerTicks(int64_t factor, std::span<const std::byte> from, std::byte* to) {
+  bool fit = true;
+  for (size_t i = 0; i < from.size() / sizeof(Whole); ++i) {
+    Whole value;
+    std::memcpy(&value, from.data() + i * sizeof(Whole), sizeof(Whole));
+    const auto ticks = Int128{value} * factor;
+    const auto stored = static_cast<int64_t>(ticks);
+    fit &= stored == ticks;
+    std::memcpy(to + i * sizeof(stored), &stored, sizeof(stored));
+  }
+  return fit;
+}
 }  // namespace
 
 void WriteUuid(const std::byte* from, std::byte* to) {
@@ -590,8 +632,14 @@ void WriteUuid(const std::byte* from, std::byte* to) {
   }
 }
 
-bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> from, std::byte* to) {
-  if (to_type.id() == TypeId::Timestamp) return ConvertInt96(to_type.unit(), from, to);
+bool ConvertNumbers(Type to_type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
+  const auto stored = encoding.stored;
+  if (stored == kInt96Bytes) return ConvertInt96(to_type.unit(), from, to);
+  if (const auto factor = encoding.factor(); factor != 1) return stored == sizeof(int32_t) ? ToFinerTicks<int32_t>(factor, from, to) : ToFinerTicks<int64_t>(factor, from, to);
+  if (encoding.integers) {
+    if (stored == sizeof(int32_t)) return encoding.no_sign ? ToDoubles<uint32_t>(from, to) : ToDoubles<int32_t>(from, to);
+    return encoding.no_sign ? ToDoubles<uint64_t>(from, to) : ToDoubles<int64_t>(from, to);
+  }
   const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
     const auto* in = from.data();
     const auto count = from.size() / sizeof(Narrow);
@@ -606,7 +654,7 @@ bool ConvertNumbers(Type to_type, uint8_t stored, std::span<const std::byte> fro
   };
   if (to_type == Type::Float32) widen(Half{}, float{});
   else if (to_type.is_floating()) stored == sizeof(Half) ? widen(Half{}, double{}) : widen(float{}, double{});
-  else if (to_type.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
+  else if (to_type.is_unsigned_integer() || encoding.no_sign) widen(uint32_t{}, uint64_t{});
   else widen(int32_t{}, int64_t{});
   return true;
 }
@@ -769,12 +817,13 @@ BoundSizes SizesOfBound(Type type, const ValueEncoding& encoding) {
   return {encoding.stored, type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
 }
 
-std::string_view ConvertBound(Type type, const ValueEncoding& encoding, std::string_view bound, char* to) {
+// Nothing for a bound that the column cannot hold. Then the file has a value that is an error, or a bound that is none of its values.
+std::optional<std::string_view> ConvertBound(Type type, const ValueEncoding& encoding, std::string_view bound, char* to) {
   const auto from = std::as_bytes(std::span(bound));
   auto* const bytes = reinterpret_cast<std::byte*>(to);
   if (encoding.uuid) WriteUuid(from.data(), bytes);
-  else ConvertNumbers(type, encoding.stored, from, bytes);
-  return {to, SizesOfBound(type, encoding).converted};
+  else if (!ConvertNumbers(type, encoding, from, bytes)) return {};
+  return std::string_view(to, SizesOfBound(type, encoding).converted);
 }
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
@@ -1202,6 +1251,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   encodings.push_back(encoding);
   if (hint && type == Type::Utf8 && (hint->kind == TypeId::kLargeUtf8 || hint->kind == TypeId::kLargeBinary)) type = Type::LargeUtf8();
   if (hint && type == Type::Binary() && hint->kind == TypeId::kLargeBinary) type = Type::LargeBinary();
+  if (hint && type == Type::Int64 && hint->kind == TypeId::kDuration) type = Type::Duration(hint->unit);
   return {f.name, type, nullable};
 }
 
@@ -1267,6 +1317,17 @@ class IdsByName {
 // The places of the columns of a table among the fields of a file, or `absent` for one that the file surely
 // does not have.
 constexpr size_t absent = SIZE_MAX;
+// Where a file has the columns that it calls so.
+std::vector<size_t> FindNames(const LeafPlan& plan, const std::vector<std::optional<std::string>>& names) {
+  std::vector<size_t> found;
+  for (const auto& name : names) {
+    const auto root = name ? plan.positions.find(*name) : plan.positions.end();
+    if (name && root == plan.positions.end()) throw EngineError(ErrorCode::Internal, "a Parquet file has other columns than before");
+    found.push_back(name ? root->second : absent);
+  }
+  return found;
+}
+
 std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table) {
   const auto missing = [](const ParquetColumn& column, const std::string& what) {
     throw EngineError(ErrorCode::Invalid, "no column '" + column.name + "' of the table: " + what);
@@ -1321,7 +1382,7 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
 
 std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema,
     const std::optional<std::vector<std::string>>& columns, bool require_all, const TableColumns* table,
-    const ParquetFieldIds* field_ids, const UnreadColumns* unread) {
+    const ParquetFieldIds* field_ids, const UnreadColumns* unread, const std::vector<std::optional<std::string>>* names) {
   auto plan = std::make_unique<LeafPlan>();
   plan->schema = std::move(schema);
   if (plan->schema.empty()) Invalid("missing Parquet schema");
@@ -1348,7 +1409,9 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
       for (const auto& node : plan->roots) ids.Set(node, node.field.name);
       plan->ids_by_name = true;
     }
-    plan->selected = FindColumns(*plan, *table);
+    plan->selected = names ? FindNames(*plan, *names) : FindColumns(*plan, *table);
+  } else if (names) {
+    plan->selected = FindNames(*plan, *names);
   } else if (columns) {
     plan->selected.reserve(columns->size());
     for (const auto& name : *columns) {
@@ -1880,6 +1943,25 @@ bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
   return true;
 }
 
+// For a type that CompareFiles() has found for this and other files: says in `encoding` how its numbers come from those of the file.
+void ReadAs(const Type& want, const Type& type, ValueEncoding& encoding) {
+  if (want == type || want.is_nested() || IsWider(want, type, encoding)) return;
+  const auto same = [](const Type& a, const Type& b) { return a.integer_bits() == b.integer_bits() || std::max(a.integer_bits(), b.integer_bits()) <= 32; };
+  // Texts and bytes with wider offsets and a time in another zone are the same in the file.
+  if (TypeForBoth(want, type) == want || (type.integer_bits() && want.integer_bits() && same(type, want))) return;
+  const auto time = [](const Type& t) { return t == Type::Date32 || t.id() == TypeId::Timestamp; };
+  const bool known = type.integer_bits() ? want == Type::Float64 || (want == Type::Int64 && type.integer_bits() < 64) : (time(type) && want.id() == TypeId::Timestamp) || (type.is_time() && want.is_time()) || (type.is_duration() && want.is_duration());
+  if (!known) throw EngineError(ErrorCode::Internal, "a Parquet column of type " + type.ToString() + " cannot be read as " + want.ToString());
+  ValueEncoding numbers{.bytes = 8, .big_endian = false, .stored = encoding.bytes, .no_sign = type.is_unsigned_integer()};
+  if (type.integer_bits()) {
+    numbers.integers = want == Type::Float64;
+  } else {
+    numbers.days = type == Type::Date32;
+    for (auto ticks = TicksPerSecond(want.unit()) / (numbers.days ? 1 : TicksPerSecond(type.unit())); ticks > 1; ticks /= 1000) ++numbers.thousandths;
+  }
+  if (numbers.factor() != 1 || type.integer_bits()) encoding = numbers;
+}
+
 // Fails unless a file holds a column as the table has it, or with a narrower type. A file can give the items of a
 // list and the keys and values of a map any name, and it has no metadata for the fields inside a column.
 class ColumnCheck {
@@ -1923,10 +2005,22 @@ class ColumnCheck {
   size_t next_ = 0, leaf_ = 0;
 };
 
+bool HasLength(const Type& type) {
+  CheckStack();
+  return type.is_duration() || std::ranges::any_of(FieldsInside(type), [](const Field* child) { return HasLength(child->type); });
+}
+
+// Lengths of time with the units that a file notes, wherever a table has some.
+void TakeUnits(ArrowFieldHint& table, const ArrowFieldHint& file) {
+  CheckStack();
+  if (table.kind == TypeId::kDuration && file.kind == TypeId::kDuration) table.unit = file.unit;
+  for (size_t i = 0; i < std::min(table.children.size(), file.children.size()); ++i) TakeUnits(table.children[i], file.children[i]);
+}
+
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
     const Share& share, const TableColumns* table, const ParquetFieldIds* field_ids, const UnreadColumns* unread,
-    bool binary_as_string) {
+    bool binary_as_string, const std::vector<std::optional<std::string>>* names) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -1964,7 +2058,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           head.push_back(CompactReader::Stop);
           auto parsed = ParseFileMetaData(head.data(), head.size());
           CheckVersion(parsed);
-          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread);
+          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, names);
           groups = ReadList(in, begin, *plan, share);
           groups_end = in.position();
           continue;
@@ -2010,7 +2104,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
   const bool ascending = plan != nullptr;
   if (!plan) {
-    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread);
+    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table, field_ids, unread, names);
     CompactReader in(groups_begin, groups_end);
     groups = ReadList(in, begin, *plan, share);
     if (in.remaining()) Invalid("invalid Parquet row group metadata");
@@ -2020,7 +2114,10 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   const auto& leaves = plan->leaves;
   const auto& selected = plan->selected;
   std::vector<ArrowFieldHint> hints;
-  if (!table) for (const auto& kv : parsed.key_value_metadata)
+  const bool of_files = table && table->of_files(), of_table = table && !of_files;  // Of files, each says itself what it has.
+  // A table says what its columns are, but not that the ticks in the file are of its unit.
+  const bool lengths = of_table && std::ranges::any_of(table->columns(), [](const auto& column) { return HasLength(column.type); });
+  if (!of_table || lengths) for (const auto& kv : parsed.key_value_metadata)
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
@@ -2043,11 +2140,19 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     std::vector<ValueEncoding> encodings;
     FieldIds ids{plan->element_ids};
     const auto column = result.schema.fields.size();
+    const auto* noted = hint == hints_by_name.end() ? nullptr : hint->second;
+    ArrowFieldHint wanted_hint;
+    if (of_table && noted) TakeUnits(wanted_hint = table->hint(column), *noted);
     Field field;
     try {
-      field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
-                           encodings, ids, binary_as_string && !table);
-      if (table) {
+      field = ResolveField(roots[index], !of_table ? noted : noted ? &wanted_hint : &table->hint(column),
+                           encodings, ids, binary_as_string && !of_table);
+      if (of_files) {
+        const auto& wanted = table->columns()[column];
+        ReadAs(wanted.type, field.type, encodings.front());
+        field.name = wanted.name;
+        if (!field.type.is_nested()) field.type = wanted.type;
+      } else if (table) {
         const auto& wanted = table->columns()[column];
         ColumnCheck(wanted, ids.found, encodings, binary_as_string).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
         field.type = wanted.type;
@@ -2088,7 +2193,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
-      source.leaves.push_back({plan->slots[leaf], type_order});
+      source.leaves.push_back({plan->slots[leaf], type_order, encodings[l].fixed_length()});
     }
   }
   if (!left_out.empty()) {
@@ -2131,7 +2236,8 @@ ColumnIndexes MakeIndexes(const Chunk& chunk, bool type_order) {
   return indexes;
 }
 
-void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order, ColumnRange& range) {
+// `no_sign` says that the file has unsigned integers, also for a column of another type.
+void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool no_sign, bool type_order, ColumnRange& range) {
   range.uncompressed_bytes = chunk.uncompressed_bytes;
   if (chunk.string_bytes) range.logical_string_bytes = *chunk.string_bytes;
   else if (chunk.literal_strings) range.logical_string_bytes = chunk.uncompressed_bytes;
@@ -2140,7 +2246,7 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order
   if (stats.null_count && *stats.null_count >= 0 && *stats.null_count <= rows)
     range.null_count = *stats.null_count;
   // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
-  const bool legacy = !type.is_unsigned_integer() &&
+  const bool legacy = !no_sign &&
       (chunk.type == format::Type::BOOLEAN || chunk.type == format::Type::INT32 || chunk.type == format::Type::INT64);
   if (type.is_floating() && stats.nan_count &&
       *stats.nan_count >= 0 && *stats.nan_count <= rows - std::max<int64_t>(range.null_count, 0))
@@ -2232,9 +2338,17 @@ void RefuseFile(ErrorCode code, std::string_view why, std::string_view file) {
   throw EngineError(code, std::move(message));
 }
 
+// For a file that does not begin or end like Parquet. If its name says what it is instead, that explains more.
+[[noreturn]] void RefuseOther(std::string_view why, std::string_view path) {
+  const auto kind = OtherKindOfFile(path);
+  if (kind.empty()) RefuseFile(ErrorCode::Invalid, why, path);
+  throw EngineError(ErrorCode::Invalid, "'" + std::string(path) + "' is not a Parquet file, but " + std::string(kind) + " by its name. " +
+                    (kind == "a Vortex file" ? "Read it with read_vortex() in SQL or scan_vortex()" : "Read it with a library such as PyArrow or Polars and register the table"));
+}
+
 Footer FooterReader::Read(const File& file) {
   const auto size = file.size();
-  if (size < 12) RefuseFile(ErrorCode::Invalid, "Parquet file is too short", file.path());
+  if (size < 12) RefuseOther("Parquet file is too short", file.path());
   std::array<std::byte, 4> header;
   std::array<std::byte, 8> trailer;
   std::vector<std::byte> end;
@@ -2253,7 +2367,7 @@ Footer FooterReader::Read(const File& file) {
   if (!std::memcmp(trailer.data() + 4, "PARE", 4))
     RefuseFile(ErrorCode::NotImplemented, "encrypted Parquet is unsupported", file.path());
   if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    RefuseFile(ErrorCode::Invalid, "invalid Parquet magic", file.path());
+    RefuseOther("invalid Parquet magic", file.path());
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
   if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
@@ -2274,6 +2388,11 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
   const auto ids_of = [&](size_t f) { return f < table_files.size() ? table_files[f].field_ids : nullptr; };
+  const auto names_of = [&](size_t f) { return f < table_files.size() ? table_files[f].names : nullptr; };
+  const auto same_names = [&](size_t a, size_t b) {
+    const auto *x = names_of(a), *y = names_of(b);
+    return x == y || (x && y && *x == *y);
+  };
   const auto named = [&](size_t f, const auto& decode) {
     try { return decode(); }
     catch (const EngineError& error) {
@@ -2291,7 +2410,8 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     FooterSchema schema;
     files.push_back(named(files.size(), [&] {
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table,
-                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get(), binary_as_string);
+                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get(), binary_as_string,
+                                  names_of(files.size()));
       return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
     }));
     GroupList groups;
@@ -2306,7 +2426,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     std::vector<int64_t> rows;
     const auto together = files.size();
     for (size_t f = together; f < footers.size() && lists.size() < most; ++f) {
-      if (ids_of(f) != ids_of(together - 1)) break;  // The same names can mean other columns.
+      if (ids_of(f) != ids_of(together - 1) || !same_names(f, together - 1)) break;  // The same names can mean other columns.
       auto list = schema.Match(footers[f], rows.emplace_back(), share);
       if (!list) break;
       lists.push_back(std::move(*list));
@@ -2330,10 +2450,125 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   return files;
 }
 
+namespace {
+size_t CountLeaves(const Type& type) {
+  CheckStack();
+  if (!type.is_nested()) return 1;
+  size_t count = 0;
+  for (const auto& field : type.fields()) count += CountLeaves(field.type);
+  return count;
+}
+
+// `field` with nothing but the way to the field at `path`.
+Field OnlyPath(const Field& field, std::span<const size_t> path) {
+  CheckStack();
+  if (path.empty()) return field;
+  return {field.name, Type::Struct({OnlyPath(field.type.fields()[path.front()], path.subspan(1))}), field.nullable, field.metadata};
+}
+}  // namespace
+
+Field ColumnOf(const FieldPath& wanted, const Schema& schema) {
+  const auto& column = schema.fields[wanted.column];
+  Field field = column;
+  for (const auto child : wanted.path) {
+    auto inner = field.type.fields()[child];
+    field = {field.name + "." + inner.name, inner.type, field.nullable || inner.nullable};
+  }
+  return field.type.is_nested() ? OnlyPath(column, wanted.path) : field;
+}
+
+FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan) {
+  FileLayout result = file;
+  FooterColumns::Sources sources;
+  for (const auto& wanted : fields) {
+    size_t first = 0;
+    const auto* type = &file.schema.fields[wanted.column].type;
+    for (const auto child : wanted.path) {
+      const auto& inner = type->fields();
+      for (size_t i = 0; i < child; ++i) first += CountLeaves(inner[i].type);
+      type = &inner[child].type;
+    }
+    auto column = ColumnOf(wanted, file.schema);
+    const auto& of_struct = file.leaves[wanted.column];
+    const auto& places = file.columns->source(wanted.column).leaves;
+    auto& leaves = result.leaves.emplace_back();
+    auto& source = sources.emplace_back(column.type);
+    if (column.type.is_nested()) {
+      ParquetSchema layout(Schema{{column}}, ParquetSchema::Use::Read);
+      for (size_t i = 0; i < layout.leaves.size(); ++i) {
+        leaves.push_back({std::move(layout.leaves[i]), of_struct[first + i].encoding});
+        source.leaves.push_back(places[first + i]);
+      }
+    } else {
+      column.type = ColumnOf(wanted, scan).type;
+      source.type = column.type;
+      source.encoding = of_struct[first].encoding;
+      leaves.push_back(of_struct[first]);
+      source.leaves.push_back(places[first]);
+    }
+    result.encodings.push_back(leaves.front().encoding);
+    result.schema.fields.push_back(std::move(column));
+  }
+  result.columns = std::make_shared<const FooterColumns>(file.columns, sources);
+  return result;
+}
+
+namespace {
+// Calls add(number) for the leaves of a type that are among these parts. `first` is the number of its first leaf.
+template <class Add>
+void ForLeaves(const Type& type, const Parts& parts, size_t first, const Add& add) {
+  CheckStack();
+  if (parts.all) {
+    for (size_t leaf = 0; leaf < CountLeaves(type); ++leaf) add(first + leaf);
+    return;
+  }
+  for (size_t place = 0, next = 0; place < type.fields().size(); ++place) {
+    const auto& inner = type.fields()[place].type;
+    if (next < parts.places.size() && parts.places[next] == place) ForLeaves(inner, parts.parts[next++], first, add);
+    first += CountLeaves(inner);
+  }
+}
+}  // namespace
+
+FileLayout WithParts(const FileLayout& file, std::span<const Parts> parts) {
+  FileLayout result = file;
+  auto sources = std::make_shared<FooterColumns::Sources>();
+  for (size_t c = 0; c < file.schema.fields.size(); ++c) {
+    auto& source = sources->emplace_back(file.columns->source(c));
+    if (parts[c].all) continue;
+    auto& field = result.schema.fields[c];
+    field.type = source.type = Narrowed(field.type, parts[c]);
+    ParquetSchema layout(Schema{{field}}, ParquetSchema::Use::Read);
+    result.leaves[c].clear();
+    source.leaves.clear();
+    ForLeaves(file.schema.fields[c].type, parts[c], 0, [&](size_t leaf) {
+      result.leaves[c].push_back({std::move(layout.leaves[result.leaves[c].size()]), file.leaves[c][leaf].encoding});
+      source.leaves.push_back(file.columns->source(c).leaves[leaf]);
+    });
+  }
+  result.columns = std::make_shared<const FooterColumns>(file.columns, std::move(sources));
+  return result;
+}
+
+FooterColumns::FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::shared_ptr<const Sources> sources)
+    : FooterColumns(all->footer_, all->footer_bytes_, std::move(sources), all->rows_, all->positions_, all->made_up_, all->ledger_, all) {}
+
+FooterColumns::FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more)
+    : FooterColumns(all->footer_, all->footer_bytes_, [&] {
+        auto sources = std::make_shared<Sources>(*all->sources_);
+        sources->insert(sources->end(), more.begin(), more.end());
+        return sources;
+      }(), all->rows_, all->positions_, [&] {
+        auto made_up = all->made_up_;
+        if (!made_up.empty()) made_up.resize(made_up.size() + more.size());
+        return made_up;
+      }(), all->ledger_, all) {}
+
 FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
-                             std::vector<uint32_t> positions, MadeUpColumns made_up, std::shared_ptr<MemoryLedger> ledger)
-    : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
+                             std::vector<uint32_t> positions, MadeUpColumns made_up, std::shared_ptr<MemoryLedger> ledger,
+                             std::shared_ptr<const FooterColumns> counted)
+    : counted_(std::move(counted)), footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
       rows_(std::move(rows)), positions_(std::move(positions)), made_up_(std::move(made_up)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
@@ -2350,12 +2585,13 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       const auto range = ReadStoredRange(source, group);
       auto* to = bounds.data() + 2 * group * converted;
       for (const auto& bound : {range.lower, range.upper}) {
+        // One without a place here gets no size, see ReadRange().
         if (bound && bound->size() == stored) ConvertBound(source.type, source.encoding, *bound, to);
         to += converted;
       }
     }
   }
-  if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
+  if (ledger_) charge_.emplace(ledger_, (counted_ ? 0 : footer_bytes_) + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
                                             made_up_.capacity() * sizeof(made_up_[0]) +
                                             converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
@@ -2396,7 +2632,8 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
     const auto* from = converted_bounds_[c].data() + 2 * group * converted;
     // A bound of another size says nothing. It must not pass for one that was converted.
     for (auto* bound : {&range.lower, &range.upper}) {
-      if (*bound && (*bound)->size() == stored) *bound = std::string_view(from, converted);
+      std::array<char, 64> again;
+      if (*bound && (*bound)->size() == stored && ConvertBound(source.type, source.encoding, **bound, again.data())) *bound = std::string_view(from, converted);
       else bound->reset(), range.exact_bounds = range.extremes = false;
       from += converted;
     }
@@ -2408,7 +2645,8 @@ ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) c
   const auto& leaf = source.leaves.front();
   const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
   auto range = MakeRange(chunk);
-  ReadStatistics(chunk, rows_[group], source.type, leaf.type_order, range);
+  ReadStatistics(chunk, rows_[group], source.type, source.type.is_unsigned_integer() || source.encoding.no_sign, leaf.type_order, range);
+  if (source.encoding.integers) range.nan_count = 0;
   if (const int64_t each = source.encoding.fixed_length()) {
     const auto values = std::max<int64_t>(chunk.num_values - std::max<int64_t>(range.null_count, 0), 0);
     range.logical_string_bytes = values > INT64_MAX / each ? -1 : values * each;
@@ -2444,22 +2682,22 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
     extent.plain += plain;
     // The encoded size says little about the decoded one: a dictionary has each value once.
     const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
-    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
+    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY || leaf.fixed_length : type.has_byte_offsets();
     double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
-    double most = 0;
+    double most = 0, text_bytes = plain;
     if (!text) {
       decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
-    } else if (const auto each = (*sources_)[c].encoding.fixed_length()) {
-      decoded += values * each;
+    } else if (leaf.fixed_length) {
+      text_bytes = values * leaf.fixed_length;
     } else if (chunk.string_bytes) {
-      decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
-    } else if (chunk.literal_strings) {
-      decoded += plain;
-    } else {
+      text_bytes = static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
+    } else if (!chunk.literal_strings) {
       // A guess, and what is certain: a text is at most as long as all that is encoded.
-      decoded += std::max(plain, values * 32);
+      decoded += std::max(0.0, values * 32 - plain);
       most = values * plain;
+      extent.text_certain = false;
     }
+    if (text) decoded += text_bytes, extent.text += text_bytes;
     extent.decoded += decoded;
     extent.most_decoded += std::max(decoded, most);
     extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
