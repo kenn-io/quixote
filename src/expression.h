@@ -746,8 +746,8 @@ struct ScanProjection {
   // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
   // this about them instead.
   std::optional<std::vector<SummaryNeed>> summaries;
-  // What one context may read ahead of an ordered consumer, or 0. A scan without
-  // a filter splits row groups that take more.
+  // What one context may read ahead of an ordered consumer, or 0. A scan splits row
+  // groups that take more, as if all rows passed its filter.
   uint64_t part_bytes = 0;
   // That consumer keeps all rows. So a context never waits because it is too far ahead.
   bool keeps_rows = false;

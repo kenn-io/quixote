@@ -152,10 +152,11 @@ hook.
 
 ## Internal design
 
-- Do not build another custom hash table for groupings. Acero's batched lookup
-  for every grouping and a fingerprint index both slowed common queries down.
-  Read `docs/design/group-index.md` before you replace the linear lookup, and
-  measure whole queries on Linux and Apple Silicon.
+- Groupings have three hash tables, each for the case where it is the fastest.
+  `docs/design/group-index.md` says which and why. Another one for a case of its
+  own is welcome if whole queries on Linux and Apple Silicon gain from it. Do not
+  replace the linear lookup of the contexts for every grouping: two attempts
+  slowed common queries down.
 - Only query/interchange APIs are public. Private Parquet, scheduling, Buffer,
   Column and Batch interfaces may change freely. Arrow C Data/C Stream lifetimes
   and query semantics are contracts; Arrow's object model and conventions are not.
