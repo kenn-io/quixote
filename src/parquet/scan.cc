@@ -663,6 +663,7 @@ class State final : public ScanState {
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
   void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
+  void ShareCounts(std::shared_ptr<ReaderCounts> counts) override { counts_ = std::move(counts); }
   void RequestCancel() noexcept override;
   bool IsReading(std::size_t index) const override {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
@@ -812,10 +813,8 @@ class State final : public ScanState {
   // One for each thread, but no more than there are parts to read. Any other one has nothing to do.
   std::pmr::vector<Context> contexts_;
   const size_t threads_;  // The memory is shared among all of them, also if they do not read.
-  // With little memory not all contexts read at once, see MayRead(). The number of contexts that read, and what those of
-  // them still take that have not returned rows yet. How many rest, and how often there was room for one of these.
-  std::atomic<uint32_t> readers_{0}, resting_{0}, room_{0};
-  std::atomic<uint64_t> starting_{0};
+  // See MayRead(). Other scans can have the same.
+  std::shared_ptr<ReaderCounts> counts_ = std::make_shared<ReaderCounts>();
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
   const HiddenRows* hidden_ = nullptr;  // Null as well if the rows were chosen by an earlier scan.
@@ -1070,6 +1069,7 @@ class Plan final : public ScanPlan {
   std::shared_ptr<const UnreadColumns> unread() const override { return metadata.unread; }
   const char* ProfileName() const override { return "ParquetScan"; }
   bool ReadsHostFiles() const override { return reads_host_files; }
+  bool CountsReaders() const override { return true; }
   size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t most) const override {
     if (!reads_host_files) return 0;
     std::vector<size_t> columns(metadata.schema.fields.size());
@@ -2046,7 +2046,7 @@ bool State::IsSurplus(const QueryState& query, std::size_t index) const {
 bool State::HasToRest(const QueryState& query, std::size_t index) const {
   if (index >= contexts_.size()) return false;
   const auto& context = contexts_[index];
-  if (context.rests) return context.rests == room_.load(std::memory_order_seq_cst);
+  if (context.rests) return context.rests == counts_->room.load(std::memory_order_seq_cst);
   // One that has read says first that it does not go on, see ReadNext().
   return !context.counted && IsSurplus(query, index);
 }
@@ -2102,46 +2102,46 @@ bool State::HasRoom(uint64_t starting, uint64_t bytes) const {
 // waits with a part in hand: the parts are taken in the order of their rows, which a stage can need.
 std::optional<State::Part> State::MayRead(Context& context, bool larger) {
   EndRead(context);
-  if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+  if (std::exchange(context.rests, std::nullopt)) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
   for (bool noted = false;;) {
-    const auto room = room_.load(std::memory_order_seq_cst);
+    const auto room = counts_->room.load(std::memory_order_seq_cst);
     const auto part = NextPart(larger);
     const auto needs = part.range ? Needs(*part.range) : 0;
     context.counted = true;
     context.starting = needs;
-    const bool first = readers_.fetch_add(1, std::memory_order_seq_cst) == 0;
-    const auto starting = starting_.fetch_add(context.starting, std::memory_order_seq_cst);
+    const bool first = counts_->readers.fetch_add(1, std::memory_order_seq_cst) == 0;
+    const auto starting = counts_->starting.fetch_add(context.starting, std::memory_order_seq_cst);
     if (first || !part.range || HasRoom(starting, needs)) {
-      if (noted) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      if (noted) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
       return part;
     }
     context.counted = false;
-    starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+    counts_->starting.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
     // If all others have ended meanwhile, nobody would wake this one.
-    if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1) continue;
+    if (counts_->readers.fetch_sub(1, std::memory_order_seq_cst) == 1) continue;
     if (noted) {
       context.rests = room;
       return {};
     }
     // Look again once the others can see that somebody rests.
-    resting_.fetch_add(1, std::memory_order_seq_cst);
+    counts_->resting.fetch_add(1, std::memory_order_seq_cst);
     noted = true;
   }
 }
 
 bool State::EndRead(Context& context) {
   if (!std::exchange(context.counted, false)) return false;
-  starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
-  return readers_.fetch_sub(1, std::memory_order_seq_cst) == 1;
+  counts_->starting.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+  return counts_->readers.fetch_sub(1, std::memory_order_seq_cst) == 1;
 }
 
 // Wakes the contexts that wait for room if one of them may go on now, or if there is nothing left for them. If nobody
 // reads, one of them goes on without room, because nobody else would wake them.
 void State::NoteRoom(QueryState& query, bool nobody_reads) {
-  if (!resting_.load(std::memory_order_seq_cst)) return;
+  if (!counts_->resting.load(std::memory_order_seq_cst)) return;
   const auto part = NextPart(query.OthersWork());
-  if (!nobody_reads && part.range && !HasRoom(starting_.load(std::memory_order_seq_cst), Needs(*part.range))) return;
-  room_.fetch_add(1, std::memory_order_seq_cst);
+  if (!nobody_reads && part.range && !HasRoom(counts_->starting.load(std::memory_order_seq_cst), Needs(*part.range))) return;
+  counts_->room.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
 }
 
@@ -2595,9 +2595,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return result;
   }
   auto& context = contexts_[index];
-  if (context.starting) starting_.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
+  if (context.starting) counts_->starting.fetch_sub(std::exchange(context.starting, 0), std::memory_order_seq_cst);
   // Somebody else in the query may have given memory back.
-  if (resting_.load(std::memory_order_relaxed)) NoteRoom(query);
+  if (counts_->resting.load(std::memory_order_relaxed)) NoteRoom(query);
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
   if (plan_.hidden && work.count_hidden) result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
@@ -2650,7 +2650,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   if (!context.active) {
     if (IsSurplus(query, index)) {
       // From here on it neither reads nor waits for room. Those that do must not count on it.
-      if (std::exchange(context.rests, std::nullopt)) resting_.fetch_sub(1, std::memory_order_seq_cst);
+      if (std::exchange(context.rests, std::nullopt)) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
       NoteRoom(query, EndRead(context));
       return {ScanStatus::Waiting, {}, 0};
     }
@@ -3784,7 +3784,7 @@ int64_t State::WindowBytes(const Context& context) const {
   const auto& state = *budget_->state();
   std::lock_guard lock(state.ledger->mutex);
   // Fewer can be allowed now than still read what they have begun.
-  const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), readers_.load(std::memory_order_relaxed));
+  const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), counts_->readers.load(std::memory_order_relaxed));
   const int64_t share = (state.reservation - state.Used()) / readers / 4;
   const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;

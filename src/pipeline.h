@@ -215,6 +215,7 @@ struct OutputState {
   // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
   // when all of these are.
   std::shared_ptr<const std::atomic<size_t>> joined;
+  std::shared_ptr<ReaderCounts> reader_counts;  // the same for all branches of a union that run at the same time
   // The channels that the stage before this one reads. Set during planning. This one can live longer than the query.
   std::array<std::weak_ptr<const OutputState>, 2> below;
   std::shared_ptr<const BudgetResource> held_state;

@@ -45,6 +45,7 @@ struct SmallScan : ScanPlan {
 
   const Schema& schema() const override { return fields; }
   std::optional<uint64_t> EstimatedRows() const override { return rows; }
+  bool CountsReaders() const override { return true; }
 
   struct State : ScanState {
     const SmallScan& plan;

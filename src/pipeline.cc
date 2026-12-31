@@ -954,6 +954,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       if (host) scan_->SetOwner(*this);
+      if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
         const auto key = projection.outputs[plan_->keys.front()->column];
         const auto& value = *plan_->values.front()->left;
@@ -6407,7 +6408,8 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
 
 // Whether a branch only reads rows and hands them on, so that several of them can be open without more memory than one scan.
 bool OnlyReads(const JoinChild& branch) {
-  if (!branch.input->table && (!branch.input->scan || branch.input->scan->ReadsHostFiles())) return false;
+  const auto* scan = branch.input->scan.get();
+  if (!branch.input->table && (!scan || scan->ReadsHostFiles() || !(scan->IsInMemory() || scan->CountsReaders()))) return false;
   for (const auto* stage = branch.plan.get(); stage; stage = stage->upstream.get())
     if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
         stage->distinct != BoundPlan::Distinct::None) return false;
@@ -6433,8 +6435,8 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
     std::shared_ptr<std::atomic<size_t>> joined;  // how many of the seats are taken
     size_t first, end;                            // its stages
   };
-  OpenBranches(std::vector<Part> parts, Schema schema, std::shared_ptr<OutputState> output, size_t contexts)
-      : parts_(std::move(parts)), schema_(std::move(schema)), output_(std::move(output)), readers_(contexts) {}
+  OpenBranches(std::vector<Part> parts, Schema schema, std::shared_ptr<OutputState> output, std::shared_ptr<const ReaderCounts> counts, size_t contexts)
+      : parts_(std::move(parts)), schema_(std::move(schema)), output_(std::move(output)), counts_(std::move(counts)), readers_(contexts) {}
 
   // Hands on what the open branches have.
   InvokeResult Invoke(QueryState& query) {
@@ -6503,6 +6505,8 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
   bool Open() {
     if (output_->stopped || next_ == parts_.size() || open_ == readers_.size()) return false;
     if (open_ && (parts_[next_].alone || parts_[next_ - 1].alone)) return false;
+    // Somebody waits for memory already.
+    if (open_ && counts_->resting.load(std::memory_order_relaxed)) return false;
     reading_.push_back(next_);
     *parts_[next_++].branch.open = true;
     ++open_;
@@ -6528,6 +6532,7 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
   std::vector<Part> parts_;
   const Schema schema_;
   const std::shared_ptr<OutputState> output_;
+  const std::shared_ptr<const ReaderCounts> counts_;
   std::vector<Reader> readers_;
   std::vector<size_t> reading_;  // the open branches that can still have rows
   size_t next_ = 0, open_ = 0;
@@ -7448,6 +7453,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     branches.reserve(leaves.size());
     std::vector<OpenBranches::Part> parts;
     parts.reserve(at_once ? leaves.size() : 0);
+    const auto counts = at_once ? std::make_shared<ReaderCounts>() : nullptr;
     for (const auto& leaf : leaves) {
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
@@ -7462,7 +7468,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const bool alone = !OnlyReads(leaf);
       auto joined = std::make_shared<std::atomic<size_t>>(0);
       const auto seats = at_once && !alone ? Seats(*leaf.input, contexts) : contexts;
-      AppendStages(stages, leaf.input, leaf.plan, child, false, seats, limit, {}, spill_enabled);
+      AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
@@ -7477,7 +7483,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         }
         stage.branches.push_back(branch.work);
         stage.build_gates.push_back(branch.open);
-        if (at_once && !alone) stage.output->joined = joined;
+        if (at_once && !alone) {
+          stage.output->joined = joined;
+          stage.output->reader_counts = counts;
+        }
       }
       if (at_once) parts.push_back({branch, alone, seats, std::move(joined), first, stages.size()});
     }
@@ -7492,7 +7501,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       branches.clear();
       for (auto& part : parts) part.branch.channel->consumer = stages.size();
       channel->ordered_output = false;
-      auto open = std::make_shared<OpenBranches>(std::move(parts), schema, channel, contexts);
+      auto open = std::make_shared<OpenBranches>(std::move(parts), schema, channel, counts, contexts);
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
     } else {
