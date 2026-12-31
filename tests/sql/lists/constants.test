@@ -1,0 +1,50 @@
+# A function over a list of constants is a constant too, so it can stand where one is needed.
+statement ok
+CREATE TABLE t AS SELECT i AS id, i * 10 AS k FROM range(6) AS r(i)
+
+query
+SELECT id, lag(id, [1, 2][2]) OVER (ORDER BY id) AS a, sum(k) OVER (ORDER BY id ROWS list_max([x - 1 FOR x IN [1, 2]]) PRECEDING)::BIGINT AS b, nth_value(k, list_position(['a', 'b'], 'b')) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c FROM t ORDER BY id
+----
+id int64  a int64  b int64  c int64
+0         NULL     0        10
+1         NULL     10       10
+2         0        30       10
+3         1        50       10
+4         2        70       10
+5         3        90       10
+
+query
+SELECT quantile_disc(id, list_min([0.5, 0.75])) AS q, string_agg(id::VARCHAR, array_to_string(['-', '-'], '')) AS s FROM (SELECT id FROM t ORDER BY id) v
+----
+q int64  s utf8
+2        0--1--2--3--4--5
+
+query
+SELECT id FROM t WHERE id IN (list_sum([1, 1])::BIGINT, len([[y + x FOR y IN [1]] FOR x IN [1, 2, 3, 4]])) OR k = list_max(list_transform([1, 5], lambda x: x * 10)) ORDER BY id
+----
+id int64
+2
+4
+5
+
+# One that reads a column is none. DuckDB takes another offset for each row.
+skipif duckdb
+statement error Invalid
+SELECT lag(id, len([x FOR x IN [id]])) OVER (ORDER BY id) FROM t
+----
+unknown column: id
+
+# Nor is one that reads the element of another function around it.
+query
+SELECT [len([y FOR y IN [1, 2] IF y > x]) FOR x IN [0, 1, 2]] AS a, [[x, 5][x] FOR x IN [1, 2]] AS b
+----
+a list<item: int64>  b list<item: int64>
+[2, 1, 0]            [1, 5]
+
+# A constant that fails does so only where it is needed.
+query
+SELECT id, CASE WHEN id < 9 THEN 1 ELSE len([1 // x FOR x IN [0]]) END AS a FROM t WHERE id < 2 ORDER BY id
+----
+id int64  a int64
+0         1
+1         1

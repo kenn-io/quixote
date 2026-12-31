@@ -1,0 +1,47 @@
+# The columns of b have no NULL until a join adds one, and a function over a list has to see that for what it reads of the row.
+statement ok
+CREATE TABLE a AS SELECT i AS id FROM range(4) AS r(i)
+
+statement ok
+CREATE TABLE b (id BIGINT NOT NULL, k BIGINT NOT NULL, t VARCHAR NOT NULL, l BIGINT[] NOT NULL)
+
+statement ok
+INSERT INTO b VALUES (1, 10, 'x', [1, 2]), (3, 30, 'y', [])
+
+query
+SELECT a.id, [x + b.k FOR x IN [1, 2]] AS r, [concat_ws(b.t, x, 'z') FOR x IN ['u']] AS s, [CASE x WHEN 1 THEN b.k ELSE b.id END FOR x IN [1, 2]] AS c, [b.k IS NULL FOR x IN [1]] AS n, [x FOR x IN [1, 2] IF b.k < 20] AS f FROM a LEFT JOIN b ON a.id = b.id ORDER BY a.id
+----
+id int64  r list<item: int64>  s list<item: utf8>  c list<item: int64>  n list<item: boolean>  f list<item: int64>
+0         [NULL, NULL]         [NULL]              [NULL, NULL]         [true]                 []
+1         [11, 12]             ["uxz"]             [10, 1]              [false]                [1, 2]
+2         [NULL, NULL]         [NULL]              [NULL, NULL]         [true]                 []
+3         [31, 32]             ["uyz"]             [30, 3]              [false]                []
+
+query
+SELECT a.id, v.r, v.s FROM a LEFT JOIN (SELECT id, [x * k FOR x IN l] AS r, list_transform(l, lambda x: k * 2) AS s FROM b) v ON a.id = v.id ORDER BY a.id
+----
+id int64  r list<item: int64>  s list<item: int64>
+0         NULL                 NULL
+1         [10, 20]             [20, 20]
+2         NULL                 NULL
+3         []                   []
+
+query
+SELECT b.id, [x + b.k FOR x IN b.l] AS r, [b.t || x FOR x IN ['!']] AS s FROM b FULL JOIN a ON a.id = b.id + 2 ORDER BY a.id, b.id
+----
+id int64  r list<item: int64>  s list<item: utf8>
+NULL      NULL                 [NULL]
+NULL      NULL                 [NULL]
+NULL      NULL                 [NULL]
+1         [11, 12]             ["x!"]
+3         []                   ["y!"]
+
+# The aggregates of a group that is not there are NULL, but a list that is made of them is a list.
+query
+SELECT a.id, (SELECT [max(b.k) FOR y IN [1, 2]] FROM b WHERE b.id = a.id) AS r, (SELECT [count(*) + y FOR y IN [1]] FROM b WHERE b.id = a.id) AS n, (SELECT [x FOR x IN list(b.k)] FROM b WHERE b.id = a.id) AS l, (SELECT [y FOR y IN [1, 2] IF max(b.k) IS NULL] FROM b WHERE b.id = a.id) AS e FROM a ORDER BY a.id
+----
+id int64  r list<item: int64>  n list<item: int64>  l list<item: int64>  e list<item: int64>
+0         [NULL, NULL]         [1]                  NULL                 [1, 2]
+1         [10, 10]             [2]                  [10]                 []
+2         [NULL, NULL]         [1]                  NULL                 [1, 2]
+3         [30, 30]             [2]                  [30]                 []

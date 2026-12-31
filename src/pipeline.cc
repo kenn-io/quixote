@@ -130,7 +130,8 @@ struct TextSize {
 };
 TextSize ComputedText(const BoundExpr& expr, size_t& nodes, TextSize& built) {
   CheckStack();
-  if (!nodes || expr.op == Op::Column) return {.times = 1};
+  // An element of a list is a part of the list, which counts as a column.
+  if (!nodes || expr.op == Op::Column || expr.op == Op::CastPart) return {.times = 1};
   --nodes;
   if (expr.op == Op::Literal) return {.bytes = static_cast<double>(expr.text.size())};
   TextSize size;
@@ -156,6 +157,12 @@ TextSize ComputedText(const BoundExpr& expr, size_t& nodes, TextSize& built) {
   add(expr.right, size);
   add(expr.otherwise, size);
   for (const auto& field : expr.fields) add(field, size);
+  if (expr.op == Op::ListApply) {
+    // What the function adds to each element. How many there are is a guess, unless the list is written out.
+    const auto of_one = ComputedText(*expr.part_casts.back(), nodes, built);
+    size.times += of_one.times;
+    size.bytes += of_one.bytes * (expr.left->op == Op::ListPack ? static_cast<double>(expr.left->fields.size()) : 10);
+  }
   return size;
 }
 

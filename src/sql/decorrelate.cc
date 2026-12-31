@@ -1191,7 +1191,8 @@ namespace {
 // evaluate once during binding so scans and SIMD range filters see literals.
 // `seen` counts the nodes. Those of the longest chain that the parser allows, 1,000 terms, are not charged: each term of
 // `a + 1 + 2 + ...` looks through all terms before it again, which allocates nothing.
-bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
+// `own` is the lowest number of a function over a list inside of the whole expression: its elements belong to it.
+bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT64_MAX) {
   detail::CheckStack();
   if (++seen > 4096) detail::ChargePlanWork();
   using Op = detail::Op;
@@ -1199,8 +1200,17 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     case Op::Literal:
     case Op::TypedNull:
       return true;
+    case Op::CastPart:
+      return n.value / 2 >= own;
     case Op::ListPack:
     case Op::ListConcat:
+    case Op::ListApply:
+    case Op::ListReduce:
+    case Op::ListLength:
+    case Op::ListElement:
+    case Op::ListContains:
+    case Op::ListPosition:
+    case Op::ListAny:
     case Op::StructPack:
     case Op::Add:
     case Op::Subtract:
@@ -1330,11 +1340,12 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen) {
     default:
       return false;
   }
-  if (n.left && !IsFoldableScalar(*n.left, seen)) return false;
-  if (n.right && !IsFoldableScalar(*n.right, seen)) return false;
-  if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen)) return false;
+  if (n.op == Op::ListApply) own = std::min(own, n.value);  // Those inside of this one have higher numbers.
+  if (n.left && !IsFoldableScalar(*n.left, seen, own)) return false;
+  if (n.right && !IsFoldableScalar(*n.right, seen, own)) return false;
+  if (n.otherwise && !IsFoldableScalar(*n.otherwise, seen, own)) return false;
   for (const auto& f : n.fields) {
-    if (!IsFoldableScalar(*f.second, seen)) return false;
+    if (!IsFoldableScalar(*f.second, seen, own)) return false;
   }
   return true;
 }
@@ -3549,7 +3560,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return element;
       }
       // An aggregate or a window function gets its argument for each row, before there are elements.
-      Fail(ast.pos, "'" + ast.text + "' is an element of a list, which an aggregate or a window function inside of the lambda cannot read. "
+      Fail(ast.pos, "'" + ast.text + "' is an element of a list, which an aggregate, a window function or a function of the host inside of the lambda cannot read. "
                     "Take the list apart with unnest for that");
 
     case ExprKind::Outer:
