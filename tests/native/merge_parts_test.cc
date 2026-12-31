@@ -145,18 +145,18 @@ void RandomSorts(const std::filesystem::path& disk) {
 void ASlowReader(const std::filesystem::path& disk) {
   const std::string sql = "SELECT i, a, i * 3 AS c, i * 5 AS d FROM " + From(150'000, "i, i * 7919 % 100003 AS a") + " ORDER BY a";
   for (const uint64_t memory : {2 << 20, 4 << 20}) {
-    const auto got = OnDisk(sql, 6, memory, 1, false, disk, 16 << 10);
+    const auto got = OnDisk(sql, 6, memory, 1, false, disk, 6 << 10);
     std::cout << "  " << (memory >> 10) << " KiB: at most " << (got.most >> 10) << " KiB in use, " << (got.written >> 10) << " KiB written" << std::endl;
     CHECK(got.divided && got.rows.size() == 150'000 && got.written > 150'000 * 16);
-    CHECK(got.most < memory * 3 / 4);  // The merge has half, and the batches of the reader come on top.
+    CHECK(got.most < memory / 2);  // The merge has a quarter, and its list of blocks comes on top.
   }
 }
 
 // Equal keys can be cut anywhere: no part gets much more than its share, and the contexts divide the work.
 void AllKeysEqual(const std::filesystem::path& disk) {
   const std::string sql = "SELECT i, a, i * 3 AS c FROM " + From(100'000, "i, 7 AS a") + " ORDER BY a";
-  const auto got = OnDisk(sql, 6, 2 << 20, 5, false, disk, 16 << 10);
-  CHECK(got.divided && got.most < 1536 << 10 && got.rows == InMemory(sql));
+  const auto got = OnDisk(sql, 6, 2 << 20, 5, false, disk, 6 << 10);
+  CHECK(got.divided && got.most < 1 << 20 && got.rows == InMemory(sql));
 }
 }  // namespace
 

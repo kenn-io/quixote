@@ -122,13 +122,14 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   each_ = heads + 2 * piece;
   contexts = std::min<uint64_t>(contexts, bytes / (each_ + heads));
   if (contexts < 2) return false;
-  const auto part_bytes = std::min(4 * heads, bytes / contexts - each_);
+  const auto part_bytes = std::min(2 * heads, bytes / contexts - each_);
   // With few blocks, rather read some twice than let contexts wait.
   const auto usual = all_bytes / blocks + overhead;
   const uint64_t size = std::max<uint64_t>((runs.size() + 1) / 2, std::min(part_bytes / usual, blocks / (2 * contexts)));
   if (blocks < 2 * size) return false;
   runs_.assign(runs.begin(), runs.end());
-  const auto step = std::max<uint64_t>(1, size / (4 * runs.size()));
+  // With many blocks, only some of them can become a border.
+  const auto step = std::max<uint64_t>(1, size / (2 * runs.size()));
   borders_.reserve(blocks / step + runs.size());
   for (uint32_t run = 0; run < runs.size(); ++run)
     for (uint32_t block = 0; block < runs[run].index->size(); block += uint32_t(step)) borders_.push_back({run, block});
@@ -147,7 +148,7 @@ bool MergeParts::Plan(std::span<const Run> runs, std::size_t contexts, uint64_t 
   }
   if (parts() < 2) return false;
   contexts = std::min(contexts, parts());
-  most_waiting_ = std::min(bytes - contexts * each_, 2 * contexts * std::max(part_bytes, piece));
+  most_waiting_ = contexts * std::max(part_bytes, piece);
   workers_.reserve(contexts);
   for (std::size_t i = 0; i < contexts; ++i) {
     auto& worker = workers_.emplace_back(std::make_shared<BudgetResource>(sort_.budget));

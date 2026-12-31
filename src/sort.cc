@@ -2442,17 +2442,19 @@ class SortState {
     ext.index.reset();
   }
 
-  // How much memory the merges of this sort may take. All sorts of the query share half of the limit for that.
-  uint64_t MergeBytes() const {
+  // How much memory the merges of this sort may take. All sorts of the query share half of the limit for that. Several contexts
+  // take what they get, so for them it is a quarter: the stages above need room for the rows as well. In three sorts on top of
+  // each other, the second one wrote twice as much to disk when the merge below it had half of the limit.
+  uint64_t MergeBytes(bool several = false) const {
     const auto& state = *budget_->state();
-    return state.limit / 2 / std::max<uint64_t>(1, state.sorts_on_disk.load());
+    return state.limit / (several ? 4 : 2) / std::max<uint64_t>(1, state.sorts_on_disk.load());
   }
 
   // How many runs one merge can take if several contexts do it, or none if they cannot. It takes memory for two of them.
   size_t RunsForParts() const {
     const auto& ext = *external_;
     if (contexts_ < 2 || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
-    return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(ext.spill_schema, MergeBytes(), ext.largest_frame, FrameBudget()));
+    return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(ext.spill_schema, MergeBytes(true), ext.largest_frame, FrameBudget()));
   }
 
   // Lets several contexts do the last merge, if there are enough blocks and memory for them. It is tried once.
@@ -2464,7 +2466,7 @@ class SortState {
       const auto& state = *budget_->state();
       // As much as all sorts of the query may take for their merges, but of what is free, and without the reserve. The others
       // hear of it before this one looks.
-      const auto most = MergeBytes();
+      const auto most = MergeBytes(true);
       claims_.Needs(most);
       const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
       parts_ = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{

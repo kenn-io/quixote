@@ -427,6 +427,16 @@ A merge compares rows by a 64-bit word for each of their first four keys
 that is next in each run, so they need no memory. If two words are equal and can
 stand for different keys, as with long texts, it compares the values.
 
+Several contexts do the last merge (`MergeParts`). When a sort writes a run, it
+notes the place of each block and the keys of its first row. Some of these rows
+are borders, which divide all runs into parts. The order of the rows is total: rows
+with equal keys follow their place in the input. So a part has a bounded number of
+blocks whatever the values are. A block in which a border lies is read twice. The
+parts go out in their order, and those that are ready too early wait in memory, up
+to a limit. All of this takes at most Q/4, because the stages above need room for
+the rows as well. If memory is refused, the later parts give theirs back and fewer
+contexts go on. One context merges at most 16 runs at once, several up to 64.
+
 A hash join with a spill directory decides once it has all rows of its build side.
 Until then these can go to disk at any time, so it only looks whether the answer
 is already clear. It leaves out what the stages below hold, because a sort, for example,
