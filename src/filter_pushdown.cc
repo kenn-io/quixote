@@ -755,8 +755,9 @@ WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> 
   const Pusher pusher(false);
   for (const auto& stage : stages) {
     if (conditions.empty()) break;
-    if (std::ranges::all_of(stage->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) conditions.exprs = pusher.Through(*stage, conditions.exprs);
-    else conditions.exprs.clear();
+    // A row that fails one of the stage's own conditions must come there.
+    const bool safe = std::ranges::all_of(stage->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+    conditions.exprs = safe ? pusher.Through(*stage, conditions.exprs) : std::vector<ExprPtr>{};
   }
   return conditions;
 }
