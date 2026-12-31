@@ -704,7 +704,7 @@ void MergedNumericExtremesAcrossTypes() {
     const Session session(Runtime::Make({1, 1, 1 << 30}), 1 << 30);
     const auto table = session.Sql(
         "SELECT i % 2 AS k, "
-        "CASE WHEN i % 4 = 0 THEN 'z' WHEN i % 4 = 2 THEN 'a' ELSE 'm' END AS t, "
+        "CASE WHEN i % 4 = 0 THEN 'zzz' WHEN i % 4 = 2 THEN 'a' WHEN i % 4 = 1 THEN 'mmmm' ELSE 'bb' END AS t, "
         "CASE WHEN i = 2 THEN -500 WHEN i = 3 THEN 500 ELSE i % 10 END AS v "
         "FROM range(512) AS r(i)").Collect();
     const auto plan = BindGroupBy(BindInput(table.schema()), {Col("k")}, {Col("t").Min(), Col("v").Min(), Col("v").Max()});
@@ -712,7 +712,7 @@ void MergedNumericExtremesAcrossTypes() {
     CHECK(out.staged < 512);
     CHECK(out.groups.size() == 2);
     CHECK(out.groups.at({0}) == (std::vector<Cell>{1, -500, 8}));
-    CHECK(out.groups.at({1}) == (std::vector<Cell>{1, 1, 500}));
+    CHECK(out.groups.at({1}) == (std::vector<Cell>{2, 1, 500}));
   }
 }
 
