@@ -230,3 +230,30 @@ id int32  a boolean  b int32
 1         true       2
 3         NULL       NULL
 5         true       6
+
+# Whether a map has a key, also with NULL as its value.
+query
+SELECT id, map_contains(m, 'a') AS a, map_contains(m, k) AS own, map_contains(m, NULL) AS none, map_contains(MAP {1: 'x', 2: NULL}, id) AS number
+FROM (VALUES (1, MAP {'a': 1, 'b': NULL}, 'b'), (2, MAP {}, 'a'), (3, NULL, 'a'), (4, MAP {'b': 2}, NULL)) AS v(id, m, k) ORDER BY id
+----
+id int64  a boolean  own boolean  none boolean  number boolean
+1         true       true         NULL          true
+2         false      false        false         true
+3         NULL       NULL         NULL          false
+4         false      NULL         NULL          false
+
+query
+SELECT map_contains(MAP {DATE '2026-01-01': 1}, '2026-01-01') AS a, map_contains(MAP {1.5: 1}, 1.50) AS b, map_contains(MAP {[1, 2]: 1}, [1, 2]) AS c, map_contains(MAP {}, 1) AS d, map_contains(MAP {'A': 1}, 'a') AS e
+----
+a boolean  b boolean  c boolean  d boolean  e boolean
+true       true       true       false      false
+
+statement error Type
+SELECT map_contains([1], 1)
+----
+MAP_CONTAINS requires a map
+
+statement error Invalid
+SELECT map_contains(MAP {'a': 1})
+----
+MAP_CONTAINS requires 2 arguments
