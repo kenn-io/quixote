@@ -39,7 +39,7 @@ Every aggregate function works over five kinds of row sets (full rules in [Table
 | A rolling window of rows or time | `last n rows of`, `last up to n rows of`, `last D of`, `next … of` | `mean(last 20 rows of price)` |
 | Everything up to this row | `history of` | `max(history of price)` |
 | A partition of the table | `within k`, `within (a, b)`, `within all` | `sum(size within sym)` |
-| Rows of another table | `let near = T of k <cut>` or `T as t where …` | `sum(near.size)` |
+| Rows of another table | `let near = T of k <cut>` or `T as t where …`; with `valid from …` also the row that was [still valid](time.md#what-was-still-valid) at the start | `sum(near.size)` |
 
 Shared rules for every function in this section (each entry notes only what differs):
 

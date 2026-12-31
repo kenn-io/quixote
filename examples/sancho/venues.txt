@@ -1,0 +1,3 @@
+sym   ts                   low     low_of_n  too_late
+text  instant              float?  float?    float?
+AAPL  2026-03-02 14:35:20  180.5   180.25    180.75

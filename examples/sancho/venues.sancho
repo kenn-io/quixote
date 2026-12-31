@@ -1,0 +1,16 @@
+input trades
+  series sym : text
+  time ts : instant
+
+input offers
+  series sym : text
+  time ts : instant
+  venue : text
+  bid : float
+
+table result: each row of trades where sym == "AAPL" and ts == 2026-03-02T14:35:20Z
+  let near = offers of sym valid from ts - 2 min through ts
+  let of_n = offers of sym as o valid from ts - 2 min through ts where o.venue == "N"
+  low       = min(near.bid)
+  low_of_n  = min(of_n.bid)
+  too_late  = min(near.bid where near.venue == "N")

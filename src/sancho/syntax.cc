@@ -86,7 +86,7 @@ void NeedSettled(const Node& body, const std::string& name) {
     const auto named = [&](const Node* r) { return r->alias == parts[0]->text && r->place.use == parts[0]->place.use; };
     if (node.kind != Node::Kind::Column || parts[0]->kind != Node::Kind::Name || std::ranges::none_of(rows, named))
       for (const auto& part : parts) self(*part, self);
-    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.over})
+    for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.valid_for, &node.over})
       if (*bound) self(**bound, self);
     if (node.along) {
       if (node.along->size) self(*node.along->size, self);
@@ -114,7 +114,7 @@ bool OverItsRows(const Node& node) {
 
 NodePtr WithDepth(Node node, std::size_t most_levels) {
   for (const auto& part : node.parts) node.depth = std::max(node.depth, part->depth + 1);
-  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition})
+  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.valid_for, &node.condition})
     if (*bound) node.depth = std::max(node.depth, (*bound)->depth + 1);
   if (node.along)
     for (const auto& peer : node.along->peers) node.depth = std::max(node.depth, peer->depth + 1);
@@ -148,7 +148,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto copy = [&](const NodePtr& part) { return part ? Copy(*part, given) : nullptr; };
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
-            .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
+            .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .valid = node.valid, .valid_for = copy(node.valid_for), .lower_word = node.lower_word,
             .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
@@ -184,7 +184,7 @@ namespace {
 bool HasField(const Node& node) {
   detail::CheckStack();
   const auto in = [](const NodePtr& part) { return part && HasField(*part); };
-  return node.kind == Node::Kind::Field || std::ranges::any_of(node.parts, in) || in(node.lower) || in(node.upper) || in(node.known) || in(node.condition) ||
+  return node.kind == Node::Kind::Field || std::ranges::any_of(node.parts, in) || in(node.lower) || in(node.upper) || in(node.known) || in(node.valid_for) || in(node.condition) ||
          (node.along && (in(node.along->size) || std::ranges::any_of(node.along->peers, in)));
 }
 }  // namespace
@@ -968,6 +968,13 @@ class Parser {
     }
     if (key && Sees("as")) Refuse(place(), "this is one row", "give it a name with `let`");
     if (Take("as")) node.alias = Name("a name for the row").first;
+    const auto valid = place();
+    if (Take("valid")) {
+      const std::string example = "write for example `" + node.text + " of sym valid from ts - 5 min through ts`";
+      if (key) Refuse(valid, "`valid` is for many rows, and this is one", "a row that is found by its key has no other one before it");
+      if (!Sees("from") && !Sees("after")) Refuse(valid, "`valid` stands before the beginning of a time: it adds the row that was valid then", example);
+      node.valid = true;
+    }
     if (Sees("from") || Sees("after")) {
       node.from = Sees("from");
       ++at_;
@@ -981,9 +988,18 @@ class Parser {
       node.at = true;
       node.upper = Sum();
     }
+    const auto limit = [&] {
+      if (node.valid_for || !Sees("for") || !Sees("up", 1)) return;
+      if (!node.valid) Refuse(place(), "`for up to` says how long a row is valid", "write `valid` before `from`");
+      at_ += 2;
+      Need("to");
+      node.valid_for = Size();
+    };
+    limit();
     if (Sees("known") && Sees("by", 1)) {
       at_ += 2;
       node.known = Sum();
+      limit();
     }
     if (!node.alias.empty() && Take("where")) node.condition = Either();
     if (node.alias.empty()) rows_end_ = at_;
@@ -1344,7 +1360,7 @@ class Body {
     if (node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey)
       Refuse(node.place, "the function `" + name_ + "` cannot look into the table '" + node.text + "'", "a function gets its values from where it is used: make them parameters");
     for (const auto& part : node.parts) Names(*part);
-    for (const auto* part : {&node.upper, &node.lower, &node.known, &node.condition})
+    for (const auto* part : {&node.upper, &node.lower, &node.known, &node.valid_for, &node.condition})
       if (*part) Names(**part);
     if (!node.along) return;
     if (node.along->size) Names(*node.along->size);
@@ -1417,7 +1433,7 @@ void ForEachNode(Node& node, const Node* above, const Visit& visit) {
   detail::CheckStack();
   visit(node, above);
   for (const auto& part : node.parts) ForEachNode(*part, &node, visit);
-  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.condition, &node.over})
+  for (const auto* bound : {&node.lower, &node.upper, &node.known, &node.valid_for, &node.condition, &node.over})
     if (*bound) ForEachNode(**bound, &node, visit);
   if (!node.along) return;
   if (node.along->size) ForEachNode(*node.along->size, &node, visit);
