@@ -399,6 +399,7 @@ class TableChecker {
       const auto value = Finished(Bind(*line.value), line.value->place);
       Define(line);
       equations_[line.name] = out_.steps.size();
+      if (!StandsIn(table_.use, *line.value)) given_.insert(out_.steps.size());
       if (line.kind == Line::Kind::Equation) out_.Add({line.name, value->type, line.place, Own(out_.steps.size(), value->type), line.hindsight});
       out_.steps.emplace_back(value);
     }
@@ -1337,9 +1338,9 @@ class TableChecker {
     for (const auto& part : value.parts) Describe(*part, out);
     out += ')';
   }
-  static void DescribeOne(const Value& value, std::string& out) {
+  static void DescribeOne(const Value& value, std::string& out, bool can_be_missing = true) {
     const auto& window = value.window;
-    for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, std::size_t{value.type.optional}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
+    for (const auto n : {std::size_t{static_cast<uint8_t>(value.op)}, std::size_t{static_cast<uint8_t>(value.type.kind)}, std::size_t{can_be_missing && value.type.optional}, static_cast<std::size_t>(value.type.precision), static_cast<std::size_t>(value.type.scale), value.index, value.step,
                          value.text.size(), std::size_t{static_cast<uint8_t>(window.kind)}, static_cast<std::size_t>(window.length), std::size_t{window.full}, window.peers, std::size_t{value.filtered}})
       out += std::to_string(n) + ',';
     out += value.type.zone + ',' + value.text + '(';
@@ -1358,10 +1359,10 @@ class TableChecker {
   bool Identify(const Value& value, std::string& out, bool& reads, std::size_t& most) const {
     detail::CheckStack();
     if (!most--) return false;
-    if (value.op == Op::Own)
+    if (value.op == Op::Own && !given_.contains(value.step))
       if (const auto* line = std::get_if<ValuePtr>(&out_.steps[value.step])) return Identify(**line, out, reads, most);
     reads = reads || value.op == Op::Source || value.op == Op::Key || value.op == Op::Own || value.op == Op::Found || Aggregates(value) || LooksAlong(value);
-    DescribeOne(value, out);
+    DescribeOne(value, out, false);  // What the program has asked about a value does not make it another one.
     for (const auto& part : value.parts)
       if (!Identify(*part, out, reads, most)) return false;
     out += ')';
@@ -1382,7 +1383,7 @@ class TableChecker {
     if (window.kind == Rows::NextTime) return of + " after " + time.name + until + " + " + length;
     return window.kind == Rows::History ? rows : of + " after " + time.name + " - " + length + until;
   }
-  // Refuses a comparison of a value of a row with itself, by `sign`. It says nothing but whether the value is there, and whoever wrote it meant two rows.
+  // Refuses a comparison of a value of a row with itself, by `sign`. It says at most whether the value is there, and whoever wrote it meant two rows.
   void NeedTwoValues(const Node& node, const Node& a, const Node& b, const Value& left, const Value& right, std::string_view sign) const {
     std::string one, other;
     bool reads = false;
@@ -1400,12 +1401,13 @@ class TableChecker {
         using Rows = Window::Kind;
         const bool exact = window_->kind == Rows::LastTime || window_->kind == Rows::NextTime || window_->kind == Rows::History;
         hint += exact ? ". To compare that row with the current one, write " : ". Only rows around a time have a name, so that they can be compared with the current one: ";
-        hint += "`let near = " + NamedRows(*window_) + "` above, and " + example;
+        hint += "`let near = " + NamedRows(*window_) + "` above, and " + example + (window_->kind == Rows::NextTime ? ". That has no other rows of the same time" : ". That also has later rows of the same time");
       }
     } else if (a.kind == Node::Kind::Column && a.parts[0]->kind == Node::Kind::Name && one.starts_with(std::to_string(static_cast<int>(Op::Found)) + ',')) {
       hint = "a name by itself is that of the current row, as in " + example;
     } else {
-      hint = left.type.optional ? "this only says whether the value is there. For that write `" + name + " is present`" : "so this is the same for all rows";
+      const bool equal = sign == "==" || sign == "<=" || sign == ">=" || sign == "from" || sign == "through";
+      hint = sign == "same as" || (equal && !left.type.optional) ? "so this is always true" : equal ? "this only says whether the value is there. For that write `" + name + " is present`" : "so this is never true";
     }
     Refuse(node.place, "both sides are the same value", hint);
   }
@@ -2035,6 +2037,7 @@ class TableChecker {
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
   const Window* window_ = nullptr;                       // The window of this table that one goes along.
+  std::set<std::size_t> given_;                          // The lines with something that was given to this table.
   std::optional<Alias> alias_;                          // The row that a condition is about.
   std::optional<std::pair<std::size_t, std::size_t>> held_;  // In a mean over time: the step of its rows, and that of the same rows with the valid one.
   const ChosenRows* chosen_ = nullptr;                  // The rows of the function or the condition around, and
