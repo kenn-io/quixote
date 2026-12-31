@@ -241,6 +241,21 @@ for types, missing values or later data either.
 - `m(where C)` adds `C` to the condition of each aggregate in `E` that goes over the rows of `T`.
 - **`T` hands a definition on** to a table with `keep all`, or through `keep only`, if every column that `E` names is there and is the one of `T`.
 
+### Tables with parameters
+
+`table f(A, b, c = E): H L` is a pattern: a header `H` and lines `L` in which the parameters stand for tables or for values. `table t = f(X, y)`
+means the table `t: H L` with `X` in the places of `A`, and the trees of `y` and `E` in those of `b` and `c`, as if in brackets. It is written out before
+anything else is looked at, like a function. So it needs no rule for types, missing values or later data.
+
+- **What is given for a value is settled first,** as a value of a row of the table that `H` goes along. Nothing in `L` can change that.
+- **A name in `H` and `L` is** a parameter, a line above in `L`, a column of the source, or a value, a function or a table of the program above the pattern. What
+  stands below the pattern has no meaning in it, also if it stands above `t`.
+- **If the source is a parameter, a name that is both a column of it and a value above is refused.** The text of the pattern does not show the column. So a new
+  column in the input stops the program and does not change its result.
+- The definitions of the pattern are those of `t`, so in them `f` is another name for `t`. A value that reads columns of the source means nothing there.
+- The pattern itself is not checked further than that each parameter is used, and only for tables or only for values.
+- An `otherwise` or a mark for later data can be right for one table and of no use for another one. It is refused if no table needs it.
+
 ## Looking at other rows
 
 ### Rows of another table
@@ -612,6 +627,7 @@ For every program that is accepted, on all data on which it runs without an erro
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |
 | Definitions and measures are no columns | been columns that are computed only if needed | `keep all` would bring all of them into the result, and a measure has no value for one row |
+| In a table with parameters, a name that is a value above and a column of the given table is refused | let the column win, as in other tables | Whoever reads the text does not see the columns, and a new one would change the result |
 | A decimal column and a float column do not mix | converted one of them | The program says which digits it is ready to lose |
 | `otherwise` beside a sum needs brackets | had a strength of its own | `price - fee otherwise 0` has two readings. Both fit by their types, and they differ where a fee is missing |
 | `20 rows` means 20 rows, or missing | taken what is there | A mean of three values looks like one of 20 |
@@ -626,5 +642,5 @@ for every program. They cost more time. Comparing an int column with a float col
 today. It could be allowed later, by the exact value, and would break no program.
 
 **Later.** These parts have a design and are not on this page: files that share functions and tables;
-tables with parameters; sessions; a table made from several tables or from pairs of rows; and a row
+sessions; a table made from several tables or from pairs of rows; and a row
 for each point in time.

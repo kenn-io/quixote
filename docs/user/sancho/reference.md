@@ -100,6 +100,7 @@ several columns, and a column can have several roles:
 | `table t: each row of s` | each row of `s` |
 | `table t: each group of s by a, b` | each combination of `a` and `b` in `s`. Rows in which a key is missing are one group. A group of which a `where` drops all rows does not appear. |
 | `table t: one group of s` | the whole of `s`, also if it has no rows |
+| `table t = bars(s, 5 min)` | what [the table `bars` with parameters](#tables-with-parameters) says |
 
 `s` is an input or a table above. A key behind `by` is a column of `s`, or a calculation with a name:
 `by sym, start = floor(ts, 5 min), large = size >= 200`. The name of a [definition](#definitions-and-measures) of `s` is enough.
@@ -492,6 +493,35 @@ stand at the end of an input or a table, and every table below can use them:
 **Which one to take:** a definition or measure if the value belongs to one table, such as what `vwap` means for `trades`. A
 [function](#functions-of-your-own) if other tables with other columns need it too. A measure can call a function.
 
+## Tables with parameters
+
+`table bars(T, width, value = price): …` describes how a table is made. `table hours = bars(trades, 1 h)` makes one:
+
+```sancho
+--8<-- "examples/sancho/tables_with_parameters.sancho"
+```
+
+```text
+--8<-- "examples/sancho/tables_with_parameters.txt"
+```
+
+- **A parameter stands for a table or for a value.** What it is, its use in the text decides: `T` above is a table and `value` a value. A number of
+  rows works too, as in `mean(last n rows of price)`. For a column of `T`, write its name, or `T.price`.
+- **What is given for a value means the columns of the table that is given,** here `ask` and `bid` of `quotes`. A line of `bars` that has the same name
+  changes nothing. It can also look along the rows, as in `price - prior(price)`, or be an aggregate for a table of groups.
+- **Give values in their order, or by name:** `bars(quotes, 1 h, value: ask - bid)`. Those with a default stand last and can be left out. A default can be a
+  column of the table that is given.
+- **The text knows only what stands above it.** If a name in it is a value above and also a column of the given table, the program is refused.
+  Nobody who reads the text could see which one is meant. Write `T.limit` for the column.
+- **It is checked for each table that is made with it.** So `price` in it needs a table with such a column. A message names the line in the text and the line that
+  makes the table. Without any table, only its grammar and its parameters are checked.
+- **An `otherwise` or a `hindsight` can be there for one table only.** It is a mistake only if no table needs it.
+- **Every table that is made needs a name of its own.** `each row of bars(trades, 1 h)` is not supported yet. The table has its lines in `bars`. For more of
+  them, write `table more: each row of hours` and `keep all`.
+- Its [definitions and measures](#definitions-and-measures) belong to each table that is made. They cannot use a parameter that is given columns.
+
+**Which one to take:** a function for a value, and a table with parameters if several tables have the same rows and lines.
+
 ## Run a program
 
 | From | Call | Gives |
@@ -508,7 +538,7 @@ that is empty if `sancho` would accept the program. Each mistake has these field
 | `kind` | `invalid`; `type`, if the data have another type; or `not_supported` |
 | `line`, `column`, `end_line`, `end_column` | the place, counted from 1 in characters. The end is behind the last character. |
 | `message`, `hint` | what is wrong, and what to write. The hint can be empty. |
-| `uses` | If the place is in a [function](#functions-of-your-own) or a [definition](#definitions-and-measures) of the program, a list of where that is used: first itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
+| `uses` | If the place is in a [function](#functions-of-your-own) or a [definition](#definitions-and-measures) of the program, or in a [table with parameters](#tables-with-parameters), a list of where that is used: first itself, then the one that uses it, and so on up to a table. Each has `function` and the four numbers of a place. Else it is empty. |
 
 It gives only the first mistake. It reads no rows, but it needs the tables with their columns. Empty ones are enough
 ([example](index.md#find-mistakes-before-there-are-data)).
@@ -541,6 +571,8 @@ line of the program.
 | `'price' has many values in a group` | Use `max(price)` or `min(price)`, or put `price` behind `by`. |
 | `there is no 'price' in the function `f`` | Make it a parameter: `function f(x, price) = …`. |
 | `'vwap' is a measure, and needs many rows` | Use it in a table of groups, or name some rows: `let near = trades of …`, and then `near.vwap`. |
+| `'limit' is a value above and also a column of 'quotes'` | In a table with parameters nobody can see which one is meant. Write `T.limit`, or give the value another name. |
+| `there is no 'price' in 'quotes' above` | The default of a parameter is no column of this table. Give another value, as in `value: bid`. |
 | `only a measure takes a condition` | Put the condition into a function: `max(near.price where near.size > 1)`. |
 | `'trades' defines it, and 'fills' hands on only what it has all columns for` | Write `keep all` in `fills`, or define it there again. |
 | `` `keep` is for a table of rows, or for measures `` | In a group, write a function: `price = max(price)`. |
@@ -591,7 +623,7 @@ line of the program.
 
 These belong to the language, and the message for them ends with `is not supported yet`:
 
-- **Declarations:** `use`, and tables with parameters
+- **Declarations:** `use`, and a [table with parameters](#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
 - **Functions:** `median`, `quantile`, `std`, `corr`, `any`, `every`, `rank`, and `distinct`, `weight:` or `down` inside of a function.
@@ -620,7 +652,7 @@ the later trades in it too, so beside a single trade it tells the future.
 
 ```text
 program  = declaration { declaration } ;                  at least one table
-declaration = input | table
+declaration = input | table | pattern | made
          | "let" name "=" value nl
          | "parameter" name ":" type [ "=" value ] nl
          | "function" name "(" name { "," name } ")" "=" value nl ;
@@ -632,6 +664,12 @@ type     = ( "bool" | "int" | "float" | "text" | "instant" | "time_of_day" | "du
          | "decimal" "(" int "," int ")" | "date" [ "in" text ] ) [ "?" ] ;
 
 definition = "define" name "=" ( value | row ) | "measure" name "=" value ;
+
+pattern  = [ "hindsight" ] "table" name "(" parameter { "," parameter } ")" ":" header
+           [ "where" value ] nl { line nl } { end nl } { definition nl } ;
+parameter = name [ "=" value ] ;
+made     = "table" name "=" name "(" given { "," given } ")" nl ;
+given    = [ name ":" ] value ;                            for a table its name
 
 table    = [ "hindsight" ] "table" name ":" header [ "where" value ] nl { line nl } { end nl } { definition nl } ;
 header   = "each" "row" "of" name

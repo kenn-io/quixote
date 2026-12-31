@@ -37,6 +37,8 @@ definitions and of the one without. Some programs lack a pair of brackets, most 
 A name in a body has one meaning, whatever has the same name where the body is used. `definitions_*.test` try that (`random_definitions.py`). Columns, rows,
 values, definitions, functions and parameters get their names from one small pool there. Each program is written a second time without definitions and with
 names that cannot meet, and the checker has to make the same core of both. **Whoever adds something that has a name adds it there.**
+`tables_*.test` do the same for tables with parameters (`random_tables.py`): the second text has each table written out by hand. They also have programs that must be
+refused, because a name in the text means nothing there or could mean two things. A mistake that makes the checker accept too much shows only in these.
 
 ## No program looks ahead
 
