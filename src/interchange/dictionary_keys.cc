@@ -2,7 +2,10 @@
 #include "dictionary_keys.h"
 #include "interchange/foreign.h"
 #include "utf8.h"
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 
 namespace quixote::detail::interop {
 namespace {
@@ -16,6 +19,48 @@ bool MonotonicOffsets(const std::byte* offsets, int64_t length) {
     wrong |= next | (next - static_cast<Bits>(LoadOffset<Offset>(offsets, i)));
   }
   return static_cast<Offset>(wrong) >= 0;
+}
+
+// Calls `visit` with a number of the type that the rows of a dictionary column have.
+template <class Visit>
+bool VisitNumbers(ArrowType type, Visit visit) {
+  switch (type) {
+    case NANOARROW_TYPE_INT8: return visit(int8_t{});
+    case NANOARROW_TYPE_UINT8: return visit(uint8_t{});
+    case NANOARROW_TYPE_INT16: return visit(int16_t{});
+    case NANOARROW_TYPE_UINT16: return visit(uint16_t{});
+    case NANOARROW_TYPE_INT32: return visit(int32_t{});
+    case NANOARROW_TYPE_UINT32: return visit(uint32_t{});
+    case NANOARROW_TYPE_INT64: return visit(int64_t{});
+    case NANOARROW_TYPE_UINT64: return visit(uint64_t{});
+    default: foreign::Malformed("expected an integer column");
+  }
+}
+
+// Whether all numbers are below `limit`. A negative one is a very large one without its sign.
+template <class Number>
+bool NumbersWithin(const std::byte* numbers, int64_t rows, uint64_t limit) {
+  using Bits = std::make_unsigned_t<Number>;
+  // The largest number that is allowed and has no sign.
+  const auto most = static_cast<Bits>(std::min<uint64_t>(limit - 1, static_cast<uint64_t>(std::numeric_limits<Number>::max())));
+  Bits wrong = 0;
+  for (int64_t i = 0; i < rows; ++i) {
+    Bits number;
+    std::memcpy(&number, numbers + i * static_cast<int64_t>(sizeof(number)), sizeof(number));
+    wrong |= static_cast<Bits>(number > most);
+  }
+  return !wrong;
+}
+
+// The same, and writes them to `out`.
+template <class Number>
+bool WidenNumbers(const std::byte* numbers, int64_t rows, uint64_t limit, uint32_t* out) {
+  for (int64_t i = 0; i < rows; ++i) {
+    std::make_unsigned_t<Number> number;
+    std::memcpy(&number, numbers + i * static_cast<int64_t>(sizeof(number)), sizeof(number));
+    out[i] = static_cast<uint32_t>(number);
+  }
+  return NumbersWithin<Number>(numbers, rows, limit);
 }
 
 auto Borrows(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<void>& owner) {
@@ -62,42 +107,36 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
   const auto borrow = Borrows(budget, owner);
   Column out;
   out.children = std::move(dictionary);
-  const bool signed32 = indices.Type() == NANOARROW_TYPE_INT32;
-  const bool unsigned32 = indices.Type() == NANOARROW_TYPE_UINT32;
-  const bool direct = (signed32 || unsigned32) && !texts.has_validity();
+  const bool direct = indices.Type() == NANOARROW_TYPE_INT32 || indices.Type() == NANOARROW_TYPE_UINT32;
   const bool nullable = indices.has_validity() || texts.has_validity();
-  MutableBuffer numbers, validity;
-  if (direct) {
-    out.offset = column.offset + skip;
-    out.values = borrow(column.buffers[1], CheckedSize(out.offset + rows, sizeof(uint32_t)));
-    if (nullable) out.validity = borrow(column.buffers[0], (out.offset + rows + 7) / 8);
-    if (offsets_checked && !nullable) {
-      const auto* data = out.values.data() + CheckedSize(out.offset, sizeof(uint32_t));
-      const auto limit = static_cast<uint64_t>(entries.length);
-      uint32_t bad = 0;
-      if (signed32 && limit <= INT32_MAX) {
-        const auto cap = static_cast<uint32_t>(limit);
-        for (int64_t i = 0; i < rows; ++i) {
-          uint32_t v;
-          std::memcpy(&v, data + i * sizeof(uint32_t), sizeof(uint32_t));
-          bad |= v >= cap;
-        }
-      } else if (signed32) {
-        for (int64_t i = 0; i < rows; ++i) {
-          int32_t v;
-          std::memcpy(&v, data + i * sizeof(int32_t), sizeof(int32_t));
-          bad |= v < 0;
-        }
-      } else {
-        for (int64_t i = 0; i < rows; ++i) {
-          uint32_t v;
-          std::memcpy(&v, data + i * sizeof(uint32_t), sizeof(uint32_t));
-          bad |= uint64_t{v} >= limit;
-        }
-      }
-      if (bad) foreign::Malformed("dictionary index out of range");
+  const auto first = column.offset + skip;
+  // Usually every number is within the dictionary, also those of the rows that are NULL. Then nothing depends on a single row.
+  if (entries.length && offsets_checked && !texts.has_validity() && (!nullable || target.nullable)) {
+    // The bitmap stays as it is, so the numbers begin at the same bit.
+    const auto lead = direct ? first : first % 8;
+    MutableBuffer numbers;
+    if (!direct) numbers = MutableBuffer::Allocate(budget, CheckedSize(lead + rows, sizeof(uint32_t)));
+    const auto limit = static_cast<uint64_t>(entries.length);
+    const bool within = VisitNumbers(indices.Type(), [&]<class Number>(Number) {
+      const auto* from = static_cast<const std::byte*>(column.buffers[1]) + CheckedSize(first, sizeof(Number));
+      return direct ? NumbersWithin<Number>(from, rows, limit)
+                    : WidenNumbers<Number>(from, rows, limit, reinterpret_cast<uint32_t*>(numbers.data()) + lead);
+    });
+    if (within) {
+      out.offset = lead;
+      out.values = direct ? borrow(column.buffers[1], CheckedSize(first + rows, sizeof(uint32_t))) : std::move(numbers).Freeze();
+      if (nullable) out.validity = borrow(static_cast<const std::byte*>(column.buffers[0]) + (first - lead) / 8, (lead + rows + 7) / 8);
       return out;
     }
+    if (!nullable) foreign::Malformed("dictionary index out of range");
+  }
+  // Row by row. A number under a NULL can be any.
+  const bool as_it_is = direct && !texts.has_validity();
+  MutableBuffer numbers, validity;
+  if (as_it_is) {
+    out.offset = first;
+    out.values = borrow(column.buffers[1], CheckedSize(first + rows, sizeof(uint32_t)));
+    if (nullable) out.validity = borrow(column.buffers[0], (first + rows + 7) / 8);
   } else {
     numbers = MutableBuffer::Allocate(budget, CheckedSize(rows, sizeof(uint32_t)));
     if (nullable) {
@@ -112,13 +151,13 @@ Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& 
     if (j < 0 || j >= entries.length) foreign::Malformed("dictionary index out of range");
     const bool present = !missing && !texts.IsNull(j);
     if (present && !offsets_checked) (void)texts.Bytes(j);  // Check unvalidated dictionary entries as conversion does.
-    if (!direct) {
+    if (!as_it_is) {
       reinterpret_cast<uint32_t*>(numbers.data())[i] = static_cast<uint32_t>(j);
       if (nullable && present) validity.data()[i / 8] |= std::byte(1u << (i % 8));
     }
     if (!present && !target.nullable) foreign::Malformed("non-nullable field contains nulls");
   }
-  if (!direct) {
+  if (!as_it_is) {
     out.values = std::move(numbers).Freeze();
     out.validity = std::move(validity).Freeze();
   }

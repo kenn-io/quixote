@@ -75,6 +75,34 @@ def test_invalid_entry_is_checked_even_when_the_rows_are_filtered(brought):
     assert runtime.stats()["working_live_bytes"] == 0
 
 
+@pytest.mark.parametrize(("index", "code"), [(pa.int8(), "b"), (pa.uint8(), "B"), (pa.int16(), "h"), (pa.uint16(), "H"),
+                                             (pa.int32(), "i"), (pa.uint32(), "I"), (pa.int64(), "q"), (pa.uint64(), "Q")])
+def test_numbers_of_every_width(brought, index, code):
+    # Rows 5 and 9 are NULL. The number under one of them does not exist, and that is no error. In another row it is one.
+    largest = 2 ** (index.bit_width - (0 if code.isupper() else 1)) - 1
+    texts = pa.array(["a", "b", "c"])
+
+    def table(numbers, missing):
+        valid = bytes(sum((row + i not in missing) << i for i in range(8)) for row in range(0, 16, 8))
+        keys = pa.Array.from_buffers(index, 16, [pa.py_buffer(valid) if missing else None, pa.py_buffer(array(code, numbers))])
+        # The slice begins in the middle of a byte of the bitmap.
+        return pa.table({"k": pa.DictionaryArray.from_arrays(keys, texts, safe=False).slice(3, 11)})
+
+    numbers = [0, 0, 0, 1, 2, largest, 0, 1, 1, 0, 2, 2, 2, 0, 0, 0]
+    wrong = [n for n in (3, largest, 0 if code.isupper() else -1) if n]
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        query = "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY k NULLS LAST"
+        for under_null in [1, *wrong]:
+            numbers[5] = under_null
+            rows = brought(table(numbers, {5, 9}))
+            assert session.sql(query, tables={"t": rows}).to_arrow().to_pydict() == {"k": ["a", "b", "c", None], "n": [2, 3, 4, 2]}
+        for number in wrong:
+            numbers[5] = number
+            for missing in (set(), {9}):
+                with pytest.raises(ValueError, match="dictionary index out of range"):
+                    session.sql(query, tables={"t": brought(table(numbers, missing))}).collect()
+
+
 def test_uint32_direct_indices_and_bounds(brought):
     ok = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0], pa.uint32()), pa.array(["a", "b"]))
     bad = pa.DictionaryArray.from_arrays(pa.array([0, 2], pa.uint32()), pa.array(["a", "b"]), safe=False)
