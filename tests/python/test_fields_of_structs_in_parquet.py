@@ -105,6 +105,20 @@ def test_the_whole_struct_is_not_read_twice(session, path):
     assert ask(session, f"SELECT count(note) AS n FROM (SELECT shop, shop.size AS note FROM '{path}' ORDER BY id LIMIT 9000) v")[1] < everything / 2
 
 
+def test_a_condition_above_several_files(session, path, shops, tmp_path):
+    # The condition moves into the branches, and there the bounds of the field count.
+    later = tmp_path / "later.parquet"
+    pq.write_table(shops, later, row_group_size=GROUP)
+    union = " UNION ALL ".join(f"SELECT id, shop.size AS size, shop.at.x AS x FROM '{p}'" for p in (path, later))
+    for condition, first, last in [("size = 42", 4200, 4300), ("x BETWEEN 1050 AND 1074.75", 4200, 4300), ("size = 42 AND id % 2 = 0", 4200, 4300)]:
+        rows, _, pruned = ask(session, f"SELECT id, size, x FROM ({union}) v WHERE {condition} ORDER BY id")
+        in_memory = session.from_arrow(shops).select("id", qe.col("shop").struct_field("size").alias("size"), qe.col("shop").struct_field("at").struct_field("x").alias("x"))
+        session.register("once", in_memory)
+        expected = pa.table(session.sql(f"SELECT id, size, x FROM (SELECT * FROM once UNION ALL SELECT * FROM once) v WHERE {condition} ORDER BY id").collect()).to_pylist()
+        assert rows == expected and rows and all(first <= row["id"] < last for row in rows)
+        assert pruned == 2 * 9, condition
+
+
 def test_a_query_united_with_itself(session, path):
     sizes = session.sql(f"SELECT shop.size AS size FROM '{path}' WHERE shop.size = 42")
     for _ in range(5):
