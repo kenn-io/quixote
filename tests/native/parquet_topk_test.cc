@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -376,7 +377,9 @@ void FewRowsBoundTheScanOfManyContexts() {
       // Each context goes on with up to two pages that it began before the bound was as good as it is now. And the row groups
       // come in another order, which makes fewer rows more or less than the LIMIT. A heap for each context would take about 70 to 850 more, but 30 to 340 for the text.
       const auto most = taken + 40 + 4 * contexts;
-      for (uint64_t seed = 0; seed < 6; ++seed) {
+      // Of 400 orders, those that come nearest to it. Two are enough to find a heap for each context, whatever the key is.
+      const std::vector<uint64_t> seeds = {240, 97, 32, 133, 126, 373};
+      for (const auto seed : std::span(seeds).first(by == "k LIMIT 40" ? 6 : 2)) {
         const auto [same, more] = run(contexts, seed);
         if (same != rows || more > most)
           throw std::runtime_error(by + " with " + std::to_string(contexts) + " contexts and seed " + std::to_string(seed) + ": " + (same == rows ? "the right rows, " : "other rows, ") +
