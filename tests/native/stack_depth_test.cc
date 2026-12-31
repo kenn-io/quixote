@@ -10,6 +10,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "check.h"
@@ -738,30 +739,38 @@ void StackOfEachThreadTest() {
 }
 }  // namespace
 
-int main() {
+// The tests of one API, or all of them.
+int main(int argc, char** argv) {
+  const std::string_view part = argc > 1 ? argv[1] : "";
+  const auto runs = [&](std::string_view name) { return part.empty() || part == name; };
+  CHECK(runs("session") || runs("sancho") || runs("adbc"));
   detail::RowsWorthFiltering() = 1;  // Else the pass leaves small tables alone.
-  OnSmallStack(StackLeftTest);
-  OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
-  OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
-  OnSmallStack(DestroyProgramTest, 16 * kSmallStack);
-  OnSmallStack(ReleaseTest);
-  OnSmallStack(ReleaseWithoutMemoryTest);
+  if (runs("session")) {
+    OnSmallStack(StackLeftTest);
+    OnSmallStack(StackOfEachThreadTest, 4 * kSmallStack);
+    OnSmallStack(DestroyStatementTest, 4 * kSmallStack * 4);
+    OnSmallStack(DestroyProgramTest, 16 * kSmallStack);
+    OnSmallStack(ReleaseTest);
+    OnSmallStack(ReleaseWithoutMemoryTest);
 #ifdef __OPTIMIZE__
-  OnSmallStack(SessionTest);
+    OnSmallStack(SessionTest);
 #else
-  // The small stack is four times as large here, but the one of a user's thread is not.
-  OnSmallStack(SessionTest, 512 * 1024);
+    // The small stack is four times as large here, but the one of a user's thread is not.
+    OnSmallStack(SessionTest, 512 * 1024);
 #endif
-  OnSmallStack(CountedDepthTest, 16 * kSmallStack);
-  OnSmallStack(LateralChainTest, kLargeFrames ? kSmallStack : 2 * kSmallStack);
-  OnSmallStack(CastChainTest);
-  OnSmallStack(NestedExpressionTest);
-  OnSmallStack(LongUnionTest);
-  OnSmallStack(LongChainTest);
-  OnSmallStack([] { SanchoTest(); });
-  // A thread can get a larger stack than it has asked for. There the limits for depth and for work come first.
-  constexpr size_t kBelowTheLimit[] = {990};
-  if (!kLargeFrames) OnSmallStack([&] { SanchoTest(kBelowTheLimit); }, 4 * kSmallStack);
-  OnSmallStack(AdbcTest);
+    OnSmallStack(CountedDepthTest, 16 * kSmallStack);
+    OnSmallStack(LateralChainTest, kLargeFrames ? kSmallStack : 2 * kSmallStack);
+    OnSmallStack(CastChainTest);
+    OnSmallStack(NestedExpressionTest);
+    OnSmallStack(LongUnionTest);
+    OnSmallStack(LongChainTest);
+  }
+  if (runs("sancho")) {
+    OnSmallStack([] { SanchoTest(); });
+    // A thread can get a larger stack than it has asked for. There the limits for depth and for work come first.
+    constexpr size_t kBelowTheLimit[] = {990};
+    if (!kLargeFrames) OnSmallStack([&] { SanchoTest(kBelowTheLimit); }, 4 * kSmallStack);
+  }
+  if (runs("adbc")) OnSmallStack(AdbcTest);
   return 0;
 }
