@@ -298,6 +298,10 @@ struct ExternalSort {
   size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
+  // Several contexts use these at once.
+  std::shared_ptr<RunWriter> writer;
+  std::shared_ptr<MergeParts> parts;
+  bool parts_begun = false;
 };
 
 // The first `equal_keys` are known to be equal.
@@ -2460,12 +2464,12 @@ class SortState {
   }
 
   InvokeResult WriteRunStep(QueryState& query, std::size_t index) {
-    if (writer_->working()) return writer_->Step(query, index);
-    if (index) return InvokeResult::Waiting;
     auto& ext = *external_;
+    if (ext.writer->working()) return ext.writer->Step(query, index);
+    if (index) return InvokeResult::Waiting;
     claims_.Needs(0);
     ForgetOrder();  // So that there is room for the list of blocks.
-    auto [blocks, largest] = writer_->End(resource_.get());
+    auto [blocks, largest] = ext.writer->End(resource_.get());
     ext.index.emplace(std::move(blocks));
     ext.largest_frame = std::max(ext.largest_frame, largest);
     writes_run_.store(false, std::memory_order_release);
@@ -2478,12 +2482,12 @@ class SortState {
     const auto end = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
     if (ext.run_position < end) {
       if (ext.run_writers > 1) {
-        if (!writer_) {
-          writer_ = std::allocate_shared<RunWriter>(ResourceAllocator<RunWriter>(resource_), resource_.get(), RunWriter::Sort{
+        if (!ext.writer) {
+          ext.writer = std::allocate_shared<RunWriter>(ResourceAllocator<RunWriter>(resource_), resource_.get(), RunWriter::Sort{
               budget_, ext.keys, spill_ordinals_, output_->op, [this](uint64_t row, uint64_t most) { return RowsOfBlock(row, most); },
               [this](uint64_t row, uint64_t rows) { return CopyForRun(row, rows); }, [this](uint64_t row) { return BorrowForRun(row); }}, contexts_);
         }
-        writer_->Begin(ext.destination, ext.run_position, end, RowsOfStretch(), std::exchange(ext.run_writers, 0));
+        ext.writer->Begin(ext.destination, ext.run_position, end, RowsOfStretch(), std::exchange(ext.run_writers, 0));
         writes_run_.store(true, std::memory_order_release);
         query.Wake();
         return InvokeResult::Ready;
@@ -2560,7 +2564,7 @@ class SortState {
   // How many runs one merge can take if several contexts do it, or none if they cannot. It takes memory for two of them.
   size_t RunsForParts() const {
     const auto& ext = *external_;
-    if (!HasRoomForParts() || parts_ || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
+    if (!HasRoomForParts() || ext.parts || std::ranges::any_of(ext.runs, [](const auto& run) { return !run.index; })) return 0;
     return std::min<uint64_t>(MergeParts::most_runs, MergeParts::MostRuns(ext.spill_schema, MergeBytes(true), ext.largest_frame, FrameBudget()));
   }
 
@@ -2576,16 +2580,16 @@ class SortState {
       const auto most = MergeBytes(true);
       claims_.Needs(most);
       const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
-      parts_ = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
+      ext.parts = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
           budget_, *plan_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
           [this](const Batch& batch) { return Give(batch); },
           [this](const Batch& batch, uint64_t begin, uint64_t rows) { return SliceBatch(batch, begin, rows); },
           [this](uint64_t bytes) { claims_.Needs(bytes); }});
-      if (!parts_->Plan(runs, contexts_, std::min(most, free - std::min(free, kept)), ext.largest_frame)) parts_.reset();
+      if (!ext.parts->Plan(runs, contexts_, std::min(most, free - std::min(free, kept)), ext.largest_frame)) ext.parts.reset();
     });
-    if (!fits) parts_.reset();
-    claims_.Needs(parts_ ? parts_->bytes() : 0);
-    if (parts_) merges_in_parts_.store(true, std::memory_order_release);
+    if (!fits) ext.parts.reset();
+    claims_.Needs(ext.parts ? ext.parts->bytes() : 0);
+    if (ext.parts) merges_in_parts_.store(true, std::memory_order_release);
   }
 
   MergeParts::Given Give(const Batch& batch) {
@@ -2604,10 +2608,11 @@ class SortState {
   }
 
   InvokeResult MergePartsStep(QueryState& query, std::size_t index) {
-    const auto state = parts_->state();
+    auto& ext = *external_;
+    const auto state = ext.parts->state();
     if (state == MergeParts::State::Working) {
-      if (!index && !std::exchange(parts_begun_, true)) query.Wake();  // The other contexts still wait for a turn.
-      return parts_->Step(query, index);
+      if (!index && !std::exchange(ext.parts_begun, true)) query.Wake();  // The other contexts still wait for a turn.
+      return ext.parts->Step(query, index);
     }
     if (index) return InvokeResult::Waiting;
     claims_.Needs(0);
@@ -2881,11 +2886,8 @@ class SortState {
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
   std::shared_ptr<ExternalSort> external_;
-  std::shared_ptr<MergeParts> parts_;
   std::atomic<bool> merges_in_parts_{false};
-  std::shared_ptr<RunWriter> writer_;
   std::atomic<bool> writes_run_{false};
-  bool parts_begun_ = false;
   std::optional<SortRanks> ranks_;
   // The keys for `keys_`, which orders the rows unless a key's type or a batch's
   // size is beyond it. `compared_` says this run fell back to comparing rows.

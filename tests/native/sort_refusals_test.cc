@@ -301,10 +301,13 @@ int main(int argc, char** argv) {
   // the merge, the first part has to go on where it was, and the others begin again.
   const Shape many{"many batches", std::vector<int64_t>(60, 400)};
   for (const bool ordered : {true, false}) {
-    const Sort sort{many, By::Numbers, {}, false, 4, ordered};
-    const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-    for (const uint64_t memory : {320 << 10, 380 << 10}) RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
-    CHECK(MergeParts::Divided() - divided > 100 && RunWriter::Shared() - shared > 100);
+    for (const uint64_t memory : {320 << 10, 380 << 10}) {
+      if (all && number++ % parts != part) continue;
+      const Sort sort{many, By::Numbers, {}, false, 4, ordered};
+      const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
+      RefuseEach(sort, memory, disk.path, all ? 0 : 40, tally), CancelEach(sort, memory, disk.path, !all);
+      CHECK(MergeParts::Divided() - divided > 50 && RunWriter::Shared() - shared > 50);
+    }
   }
   // The disk gets the space of merged runs back before the next merge, also from those that several contexts have written.
   const Shape longer{"longer batches", std::vector<int64_t>(60, 1600)};
@@ -312,5 +315,5 @@ int main(int argc, char** argv) {
   CHECK(!twice.failed && twice.written > 1500 << 10 && twice.peak < twice.written / 6 * 5);
   std::cout << MergeParts::Divided() << " merges divided, " << RunWriter::Shared() << " runs written by several contexts" << std::endl;
   std::cout << tally.runs << " runs, " << tally.failed << " with the memory error, " << tally.wrote << " to disk only because of a refusal" << std::endl;
-  CHECK(tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs);
+  CHECK(all || (tally.failed && tally.wrote && tally.failed + tally.wrote < tally.runs));
 }
