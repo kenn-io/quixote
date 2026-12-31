@@ -93,7 +93,11 @@ class Reader {
       // A trailing "ago" negates the whole interval; it is the entire remainder.
       if (any && rest.size() == 3 &&
           std::ranges::equal(rest, std::string_view("ago"), [](char a, char b) { return (a | 0x20) == (b | 0x20); })) {
-        for (auto& value : fields_) value = -value;
+        for (const auto field : {Field::Months, Field::Days, Field::Micros}) {
+          auto& value = fields_[static_cast<size_t>(field)];
+          value = -value;
+          Check(field);
+        }
         break;
       }
       if (time_of_day) Invalid();
@@ -124,7 +128,7 @@ class Reader {
     Int128 value = 0;
     for (; AtDigit(rest); rest.remove_prefix(1)) {
       value = value * 10 + (rest.front() - '0');
-      if (value > INT64_MAX) Fail(pos_, "INTERVAL is out of range");
+      if (value > -Int128{INT64_MIN}) Fail(pos_, "INTERVAL is out of range");  // One more than INT64_MAX is right behind a minus.
     }
     return value;
   }
@@ -186,9 +190,13 @@ class Reader {
     const auto at = static_cast<size_t>(field);
     present_[at] = true;
     fields_[at] += value;
+    Check(field);
+  }
+
+  void Check(Field field) const {
     // A length in seconds can have more of the parts than 64 bits count.
-    const Int128 most = Int128{INT64_MAX} * (parts_ > 1 && field == Field::Micros ? kSecond * parts_ : 1);
-    if (fields_[at] > most || fields_[at] < -most) Fail(pos_, "INTERVAL is out of range");
+    const Int128 value = fields_[static_cast<size_t>(field)], unit = parts_ > 1 && field == Field::Micros ? kSecond * parts_ : 1;
+    if (value > INT64_MAX * unit || value < INT64_MIN * unit) Fail(pos_, "INTERVAL is out of range");
   }
 
   const int64_t parts_;
