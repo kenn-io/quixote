@@ -96,9 +96,11 @@ class ScanOwner {
 struct ReaderCounts {
   std::atomic<uint32_t> readers{0}, resting{0}, room{0};
   std::atomic<uint64_t> starting{0};
-  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them.
+  // Rows of a reader that has ended can still hold its memory. They are in one of these queues, or a step works on them. One
+  // that begins between the two looks can empty the last queue, so the steps come once more at the end.
   bool InUse() const {
-    return steps.load(std::memory_order_seq_cst) || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); });
+    const auto works = [&] { return steps.load(std::memory_order_seq_cst) != 0; };
+    return works() || std::ranges::any_of(queues, [](const auto* full) { return full->load(std::memory_order_seq_cst); }) || works();
   }
   std::vector<const std::atomic<bool>*> queues;
   std::atomic<uint32_t> steps{0};

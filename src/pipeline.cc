@@ -7820,7 +7820,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   }
   for (size_t at = 0; at < stages->size(); ++at) {
     if (!(*stages)[at].parts) continue;
-    for (auto& above : std::span(*stages).subspan(at + 1)) if (above.begin <= at) above.uses.push_back((*stages)[at].output->reader_counts);
+    // Also the union itself: it takes a batch out of the queue of a branch before it puts it into its own.
+    for (auto& user : std::span(*stages).subspan(at)) if (user.begin <= at) user.uses.push_back((*stages)[at].output->reader_counts);
   }
   auto cancel = [graph = std::weak_ptr(stages)] {
     const auto stages = graph.lock();
