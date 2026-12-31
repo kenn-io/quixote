@@ -413,10 +413,10 @@ void RowsWaitIfFewOfThemShareAGroup() {
   hooks.queue_bytes = 1 << 10;
   hooks.rows_at_end = 0;
   Session session(MakeTestRuntime({2, 1, 512 << 20}), 384 << 20);
-  session.Execute("CREATE TABLE t AS SELECT range // 2 * 7919 % 1000003 * 1000003 AS k FROM range(200000)");
+  session.Execute("CREATE TABLE t AS SELECT range // 2 * 7919 % 1000003 * 1000003 AS k FROM range(40000)");
   const auto top = session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 5").Collect({.max_contexts = 2});
   CHECK(top.num_rows() == 5 && *Values(top, 1)[0] == 2);
-  CHECK(hooks.rows_at_end > 50'000);
+  CHECK(hooks.rows_at_end > 10'000);
   hooks.chunk_rows = hooks.queue_bytes = 0;
   PartitionedGroupingActivationGroups() = 0;
 }

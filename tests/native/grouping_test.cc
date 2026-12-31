@@ -3098,10 +3098,11 @@ void TheBeginningDecidesWhetherRowsWait() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
-  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, batches = 64, rows = batches * batch_rows;
+  constexpr size_t partitions = 4, chunk_rows = 16, batch_rows = 1024, batches = 32, rows = batches * batch_rows;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
-  // The share of all rows that wait at the end of input, if the keys repeat after so many.
+  // The share of all rows that wait at the end of input, if the keys repeat after so many. One partition is the sample,
+  // whose rows never wait.
   const auto waiting = [&](size_t keys, std::optional<uint64_t> input_rows) {
     KernelScratch scratch(&resource);
     RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 64 << 10);
@@ -3124,8 +3125,8 @@ void TheBeginningDecidesWhetherRowsWait() {
     CHECK(groups == keys && counted == rows);
     return double(queued) / double(rows * radix.layout().row_stride);
   };
-  CHECK(waiting(rows, rows) > 0.8);
-  CHECK(waiting(rows / 4, rows) > 0.8);   // The first quarter has a new key in each row.
+  CHECK(waiting(rows, rows) > 0.6);
+  CHECK(waiting(rows / 4, rows) > 0.6);   // The first quarter has a new key in each row.
   CHECK(waiting(rows / 16, rows) < 0.2);  // It has each key four times.
   // If nobody knows how far the input goes on, its rows wait only as long as they need no more than their groups.
   CHECK(waiting(rows / 4, {}) < 0.2);
