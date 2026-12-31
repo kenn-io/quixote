@@ -30,10 +30,6 @@ bool HasAssert(const BoundExpr& e) {
   return e.op == Op::Assert || has(e.left) || has(e.right) || has(e.otherwise) || std::ranges::any_of(e.fields, has);
 }
 
-bool WindowFunctionHasInput(Op op) {
-  return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
-}
-
 bool IsPositionalPassThrough(StageKind kind) {
   return kind == StageKind::SingleRow ||
          kind == StageKind::Sort || kind == StageKind::Limit;
@@ -782,6 +778,10 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
   return {{std::move(pruned_input), std::move(prev_plan)}, std::move(prev_kept)};
 }
 }  // namespace
+
+bool WindowFunctionHasInput(Op op) {
+  return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
+}
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;

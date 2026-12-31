@@ -10,6 +10,8 @@ namespace quixote::detail {
 // Call add columns behind them.
 enum class StageKind { SingleRow, Window, Call, HostGroups, Unnest, Sort, Limit, Aggregate, Project };
 StageKind Classify(const BoundPlan& stage);
+// Whether a window function reads the column that it names. One that only counts rows does not.
+bool WindowFunctionHasInput(Op op);
 // Prune unused columns top-down across joins, set operations, unary stages,
 // and shared producers, preserving root output schemas. What nobody reads is
 // not computed, so it cannot fail. Only scalar subqueries are still checked.

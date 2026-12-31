@@ -580,8 +580,9 @@ class FieldMover {
         auto window = std::make_shared<WindowPlan>(*old.window);
         for (auto& key : window->keys) key.column = layout.columns[key.column];
         for (auto& function : window->functions) {
-          function.column = layout.columns[function.column];
-          function.by = layout.columns[function.by];
+          // The others name a column that need not be there: the input can have none.
+          if (WindowFunctionHasInput(function.op)) function.column = layout.columns[function.column];
+          if (HasSecondColumn(function.op)) function.by = layout.columns[function.by];
         }
         stage.window = std::move(window);
         for (auto c = passed; c < fields.size(); ++c) {
