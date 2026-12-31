@@ -89,6 +89,11 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(fails("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0"));
   CHECK(read("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0 AND d <> 50 AND d < 60") == Expected(6, 9));
   CHECK(fails("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day = 5"));
+  // So also if its constant says that nobody wants its rows, and in a step before it.
+  const std::string bad = "SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5", other = " UNION ALL SELECT 2, day FROM year1) t WHERE k = 2";
+  for (const auto& branch : {bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b"})
+    CHECK(fails("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other));
+  CHECK(read("SELECT count(*) FROM (SELECT 1 AS k, day FROM (SELECT * FROM year0 WHERE shop = 1 LIMIT 5) a" + other) == Expected(10, 100));
 }
 
 int main() {

@@ -483,11 +483,14 @@ bool ReadsFile(const Input& input) {
   return input.scan && !IsInMemory(input);
 }
 
-// Whether it reads nothing but tables and files.
-bool OnlyReads(const Input& input) {
+// Whether nobody misses an error if this is not run at all: it only reads tables and files, and no condition in it can fail.
+// A subquery that is joined to it can have two rows for one value, which has to be an error.
+bool CanGo(const JoinChild& part) {
   CheckStack();
-  if (IsUnionAll(input)) return OnlyReads(*input.set_op->left.input) && OnlyReads(*input.set_op->right.input);
-  return input.scan || input.table;
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get())
+    if (std::ranges::any_of(stage->predicates, [](const auto& own) { return CanFailOnAnyRow(*own); })) return false;
+  const auto& input = *part.input;
+  return IsUnionAll(input) ? CanGo(input.set_op->left) && CanGo(input.set_op->right) : input.scan || input.table;
 }
 
 bool ReadsColumns(const BoundExpr& expr) {
@@ -685,8 +688,7 @@ class UnionFilter {
         bool holds = false;
         if (auto left = Undecided(own, holds)) out->predicates.push_back(std::move(left));
         else if (holds) continue;
-        // A subquery in the branch can still be an error, if it has two rows for one value.
-        else if (!OnlyReads(*branch.input)) out->predicates.push_back(own);
+        else if (!CanGo(branch)) out->predicates.push_back(own);
         else return Nothing(plan.schema, columns);
       }
     } else {
