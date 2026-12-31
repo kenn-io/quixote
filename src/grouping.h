@@ -395,8 +395,9 @@ class GroupState {
   size_t AverageKeyText() const;
   // What the groups take, without the room that is left in their arrays.
   uint64_t FilledBytes() const;
-  // Gives back the room of the groups that KeepTopK dropped.
-  void ShrinkToFit();
+  // Gives back the room of the groups that KeepTopK dropped. The texts of all groups lie together, so for theirs the others
+  // have to be copied. That happens only for few groups, because it is one long step.
+  void ShrinkToFit(size_t most_groups = 32768);
   // When set for text key `c`, Key(id)[c] stores a canonical uint32_t code in key_dictionaries_[c] instead of a StringPool ID.
   void SetKeyDictionaries(std::vector<std::shared_ptr<const NestedColumns>> dicts) { key_dictionaries_ = std::move(dicts); }
   const std::vector<std::shared_ptr<const NestedColumns>>& KeyDictionaries() const noexcept { return key_dictionaries_; }
@@ -407,8 +408,6 @@ class GroupState {
   std::string_view KeyText(size_t c, int64_t lane) const;
   uint64_t KeyTextHash(size_t c, int64_t lane) const;
   void AppendCountedGroup(int64_t key, bool valid, uint64_t count);
-  // Adds a group of another state of the same plan. This one must not have it.
-  void AppendGroup(const GroupState& other, size_t id);
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
@@ -461,6 +460,7 @@ class GroupState {
   KeptStrings kept_strings;  // of aggregate_storage
   const BoundPlan& plan;
  private:
+  void ReleaseTexts(size_t most_groups);
   size_t EncodePartial(size_t row, std::byte* destination, uint8_t width, bool brief) const;
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);

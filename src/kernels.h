@@ -41,6 +41,8 @@ class StringPool {
     return pool;
   }
   uint32_t tag_mask_for_test() const { return tag_mask_; }
+  // Another pool on the same resources.
+  StringPool Empty() const { return {blocks_.get_allocator().resource(), pages_.get_allocator().resource()}; }
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
