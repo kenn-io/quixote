@@ -695,7 +695,7 @@ class State final : public ScanState {
  private:
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
-  void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes);
+  void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection);
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
   // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
@@ -2051,7 +2051,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     next_ticket_ = plan.metadata.groups.size();
   else if (contexts > 1 && !selected_.empty() && !nested_selected_ &&
            !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
-    PlanRanges(contexts, keys, projection.part_bytes);
+    PlanRanges(contexts, keys, projection);
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
     ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
@@ -2219,7 +2219,8 @@ std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begi
   return {first, std::ranges::lower_bound(first, all.end(), group.ordinal + end)};
 }
 
-void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uint64_t part_bytes) {
+void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection) {
+  const auto part_bytes = projection.part_bytes;
   // A fetch reads few rows, and more readers than this only get in each other's way.
   if (plan_.positions) contexts = std::min<size_t>(contexts, 32);
   const auto& groups = plan_.metadata.groups;
@@ -2228,7 +2229,8 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
     for (uint64_t i = 1; i < count; ++i)
       boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
   };
-  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions) {
+  const bool reads_all = predicates_.empty() && keys.empty() && !plan_.positions;
+  if (groups.size() > contexts / 2 && reads_all) {
     if (!part_bytes) return;
     parts_ahead_ = true;
     // All contexts have a row group to read, but few of these fit in memory at once.
@@ -2256,7 +2258,10 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
   for (size_t g = 0; g < groups.size(); ++g) {
     const auto& group = groups[GroupAt(g)];
     if (!survives(group)) continue;
-    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+    auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+    // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
+    if (reads_all && part_bytes && !projection.keeps_rows)
+      count = std::max(count, plan_.PartsAhead(group, selected_, part_bytes, contexts));
     if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
     split(g, count);
   }
@@ -3254,7 +3259,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
               ReadLocations(*context.file, context.chunks[i], group.Indexes(c),
                             layout.footer_start, group.rows, selection.locations[i]);
             }
-            if (parts_ahead_ && !use_bounds) context.located = context.group;
+            // With more parts than contexts, the next one can be in the same row group.
+            if (!use_bounds && plan_.metadata.groups.size() + boundaries_.size() > contexts_.size()) context.located = context.group;
           }
         } catch (const EngineError& e) {
           if (!context.CanIgnore(e)) throw;
