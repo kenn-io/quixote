@@ -181,7 +181,8 @@ def test_sorted_through_disk(tmp_path, unit):
         session.register("t", table)
         for direction, nulls in itertools.product(("ASC", "DESC"), ("FIRST", "LAST")):
             before = runtime.stats()["total_spilled_bytes"]
-            found = answer(session.sql(f"SELECT i, x, wide FROM t ORDER BY x {direction} NULLS {nulls}, i"))
+            # The wide column goes through the sort and is not in the result, which has to fit into the memory.
+            found = answer(session.sql(f"SELECT i, x FROM (SELECT * FROM t ORDER BY x {direction} NULLS {nulls}, i) WHERE length(wide) = 100"))
             sign = 1 if direction == "ASC" else -1
             order = sorted(range(rows), key=lambda i: ((ticks[i] is None) == (nulls == "LAST"), 0 if ticks[i] is None else sign * ticks[i], i))
             assert found["i"].to_pylist() == order and found["x"].cast(pa.int64()).to_pylist() == [ticks[i] for i in order], (direction, nulls)
