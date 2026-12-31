@@ -219,7 +219,8 @@ threads. By default the runtime keeps up to a quarter of its `memory_limit` and
 at most 8 GiB.
 
 The memory goes back to the system when a query or its result needs the room,
-after about two seconds without use, and when the runtime closes. The runtime
+after about two seconds without use, and when the runtime closes. While queries
+go on, what none of them has needed for about ten seconds goes back. The runtime
 only keeps what still fits within `memory_limit` beside the memory that queries
 use and results hold, and no query fails or spills to disk because of it.
 `runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
