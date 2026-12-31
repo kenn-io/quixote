@@ -277,15 +277,15 @@ void BackToManyGroups() {
         Outcome got;
         // If the stage before cannot do without the memory, the write ends in the error.
         if (!Same(sql, write(c.threads, seed, {usual.asked * 50 * times / 1000, times, again}), expected, {ErrorCode::ResourceLimit}, &got)) continue;
-        const auto near = [&](size_t groups) { return got.alone + 3 >= groups && got.alone <= groups + 3; };
+        const auto is_about = [&](size_t groups) { return got.alone + 3 >= groups && got.alone <= groups + 3; };
         if (got.alone == usual.alone) continue;  // The query did without the memory.
-        if (near(c.once)) {
+        if (is_about(c.once)) {
           ++once;
         } else if (later < 100) {
           CHECK(later && got.alone > c.once && got.alone < c.once + 17);
           ++anew;
         } else {
-          CHECK(near(c.twice));
+          CHECK(is_about(c.twice));
           ++twice;
         }
       }
