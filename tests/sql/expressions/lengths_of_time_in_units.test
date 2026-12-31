@@ -92,7 +92,7 @@ skipif duckdb
 statement error Invalid
 SELECT ns - s FROM t
 ----
-cast overflow: a value does not fit timestamp(ns)
+a time or a length of time does not fit into duration(ns)
 
 # A timestamp without a zone is one of UTC.
 query
