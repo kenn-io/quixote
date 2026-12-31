@@ -28,4 +28,7 @@ IntervalValue ReadInterval(const ExprAst& ast, const std::string& what);
 // two lengths are compared a month counts 30 days, as in DuckDB and PostgreSQL.
 int64_t MicrosOfInterval(const ExprAst& ast, bool compared = false);
 
+// The nanoseconds of the length of time in a text, which has no unit yet. INTERVAL '...' has microseconds instead.
+__int128 NanosOfText(std::string_view text, Position pos, bool compared = false);
+
 }  // namespace quixote::sql

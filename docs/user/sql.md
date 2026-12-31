@@ -656,7 +656,8 @@ is special about some of them.
   microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
   `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
   comparison a month counts as 30 days, as in DuckDB and PostgreSQL. A text column cannot be
-  cast to `INTERVAL`, and a text constant can.
+  cast to `INTERVAL`, and a text constant can. Beside a length, such a constant is one, too, as
+  in `x > '1.5 seconds'`, with all digits up to nanoseconds. `INTERVAL '...'` has microseconds.
 
 Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or

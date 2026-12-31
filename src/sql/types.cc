@@ -158,6 +158,16 @@ int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, 
   return ScaleTicks(seconds, parts.nanos, unit, "timestamp", text, pos);
 }
 
+TimeUnit UnitOfText(std::string_view text, const Type& type, Position pos) {
+  int64_t nanos = 0;
+  if (type.is_time()) detail::ParseTemporal(text, Type::Time(TimeUnit::Nano), nanos);  // The cast says what is wrong with it.
+  else nanos = ParseIsoTimestampParts(text, pos).nanos;
+  auto unit = type.unit();
+  for (const auto finer : {TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+    if (nanos % (1'000'000'000 / detail::TicksPerSecond(unit))) unit = detail::FinerUnit(unit, finer);
+  return unit;
+}
+
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos) {
   while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
   while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
@@ -447,8 +457,11 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
                                             !target_type.timezone().empty()),
                         target_type);
-      if (target_type.is_duration())
-        return LitTicks(MicrosOfInterval(*literal_ast), Type::Duration(TimeUnit::Micro)).Cast(target_type);
+      if (target_type.is_duration()) {
+        const auto ticks = NanosOfText(literal_ast->text, literal_ast->pos) / (1'000'000'000 / detail::TicksPerSecond(target_type.unit()));
+        if (ticks < INT64_MIN || ticks > INT64_MAX) Fail(literal_ast->pos, "INTERVAL '" + literal_ast->text + "' does not fit into " + target_type.ToString());
+        return LitTicks(static_cast<int64_t>(ticks), target_type);
+      }
       if (target_type.is_time()) {
         int64_t ticks = 0;
         if (detail::ParseTemporal(literal_ast->text, target_type, ticks)) return LitTicks(ticks, target_type);

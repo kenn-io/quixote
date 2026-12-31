@@ -864,19 +864,24 @@ class TimeArithmetic {
       for (const auto& type : {finer, a, b})
         if ((type == finer || op == Op::Divide || op == Op::IntDivide) && Has(left, type) && Has(right, type))
           return Make(node, op, Ticks(left, type), Ticks(right, type), result);
-      return Mixed(node, left, right, result);
+      return Wide(node, left, right, result);
     }
     if ((op == Op::Add && (Instant(a) || Instant(b))) || (op == Op::Subtract && Instant(a))) {
       const auto& instant = Instant(a) ? a : b;
       const auto unit = FinerUnit(UnitOf(instant), (Instant(a) ? b : a).unit());
       const auto type = Type::Timestamp(unit, instant.timezone());
       const auto length = Type::Duration(unit), &x = Instant(a) ? type : length, &y = Instant(a) ? length : type;
-      return Has(left, x) && Has(right, y) ? Make(node, op, Ticks(left, x), Ticks(right, y), type) : Mixed(node, left, right, type);
+      return Has(left, x) && Has(right, y) ? Make(node, op, Ticks(left, x), Ticks(right, y), type) : Wide(node, left, right, type);
     }
     if ((op == Op::Multiply && (Numeric(a) || Numeric(b))) || (op == Op::Divide && Numeric(b))) {
       const auto type = a.is_duration() ? a : b;
+      if (const auto& number = a.is_duration() ? b : a; number == Type::UInt64 || number.id() == TypeId::Decimal128) {
+        auto wide = a.is_duration() ? Wide(node, left, right, type) : Wide(node, right, left, type);
+        wide.field.name = Name(node, left, right);
+        return wide;
+      }
       const auto factor = [&](const Binding& x) {  // A whole number keeps the result exact.
-        return x.field.type.is_duration() ? Ticks(x, type) : x.field.type.integer_bits() && x.field.type != Type::UInt64 ? As(x, Type::Int64) : As(x, Type::Float64);
+        return x.field.type.is_duration() ? Ticks(x, type) : x.field.type.integer_bits() ? As(x, Type::Int64) : As(x, Type::Float64);
       };
       auto x = factor(left), y = factor(right);
       if (x.field.type == Type::Int64 && y.field.type == Type::Int64)
@@ -933,12 +938,12 @@ class TimeArithmetic {
     const auto &a = left.field.type, &b = right.field.type;
     const auto unit = FinerUnit(UnitOf(a), UnitOf(b));
     if (a.is_time()) return a.unit() == b.unit() ? Make(node, node.op, Ticks(left, Type::Duration(unit)), Ticks(right, Type::Duration(unit)), Type::Duration(unit))
-                                                 : Mixed(node, left, right, Type::Duration(unit));
+                                                 : Wide(node, left, right, Type::Duration(unit));
     if (!a.is_date() && !b.is_date() && a.timezone().empty() != b.timezone().empty())
       throw EngineError(ErrorCode::Type, "a timestamp with a time zone and one without have no difference; cast one of them");
     const auto type = Type::Timestamp(unit, a.is_date() ? b.timezone() : a.timezone());
     // Two zones name the same instants.
-    if (!Has(left, type) || !Has(right, type)) return Mixed(node, left, right, Type::Duration(unit));
+    if (!Has(left, type) || !Has(right, type)) return Wide(node, left, right, Type::Duration(unit));
     const auto ticks = [&](const Binding& x) { return Ticks(x, x.field.type.is_date() ? type : Type::Timestamp(unit, x.field.type.timezone())); };
     return Make(node, node.op, ticks(left), ticks(right), Type::Duration(unit));
   }
@@ -948,9 +953,9 @@ class TimeArithmetic {
     const auto* symbol = op == Op::Add ? " + " : op == Op::Subtract ? " - " : op == Op::Multiply ? " * " : op == Op::Modulo ? " % " : op == Op::IntDivide ? " // " : " / ";
     return "(" + left.field.name + symbol + right.field.name + ")";
   }
-  static Binding Mixed(const ExprNode& node, const Binding& left, const Binding& right, const Type& type) {
+  static Binding Wide(const ExprNode& node, const Binding& left, const Binding& right, const Type& type) {
     const bool nullable = left.field.nullable || right.field.nullable;
-    auto expr = std::make_shared<BoundExpr>(BoundExpr{Op::OfTwoUnits, type, nullable, 0, static_cast<int64_t>(node.op)});
+    auto expr = std::make_shared<BoundExpr>(BoundExpr{Op::WideTicks, type, nullable, 0, static_cast<int64_t>(node.op)});
     expr->left = left.expr;
     expr->right = right.expr;
     expr->place = node.place;

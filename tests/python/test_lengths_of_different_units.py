@@ -43,6 +43,14 @@ def constant(length, unit):
     return f"({kind} '{end}' - {kind} '1970-01-01 00:00:00')"
 
 
+def quoted(length):
+    """The text of a length, which has no unit of its own."""
+    if length is None:
+        return "NULL"
+    seconds, rest = divmod(abs(length), SECOND)
+    return f"'{'-' if length < 0 else ''}{seconds}{f'.{rest:09}'.rstrip('0').rstrip('.')} seconds'"
+
+
 def nanos(array):
     """The numbers of a column, and lengths as nanoseconds."""
     array = array.combine_chunks() if isinstance(array, pa.ChunkedArray) else array
@@ -164,6 +172,44 @@ def test_constants(session, tmp_path, a, b):
             for source in ("f", "t"):
                 kept = pa.table(session.sql(f"SELECT n FROM {source} WHERE {sql} ORDER BY n").collect())["n"].to_pylist()
                 assert kept == [n for n, x in enumerate(left) if SCALARS[text](x, y, z) is True], (text, source, a, b, y, z)
+
+
+@pytest.mark.parametrize(("a", "b"), PAIRS)
+def test_quoted_constants(session, a, b):
+    """A text beside a length is one too, and keeps the digits that the unit of the other does not have."""
+    left = [*values(a), None]
+    session.register("t", pa.table({"n": range(len(left)), "x": column(left, a)}))
+    right = [*values(b), None]
+    for number, y in enumerate(right):
+        z = right[(number * 5 + 2) % len(right)]
+        for other in (constant, lambda length, _: quoted(length)):
+            # Texts that are alone in a list, or beside each other, are only texts.
+            alone = other is not constant and z is not None
+            if other is constant and z is not None and z not in values(b, False):
+                continue
+            fill = lambda text: "".join({"y": quoted(y), "z": other(z, b)}.get(part, part) for part in re.split(r"\b([yz])\b", text))  # noqa: B023, E731
+            written = {text: fill(text) for text in SCALARS if not (("[" in text and (alone or None in (y, z))) or (None in (y, z) and "(x, y)" in text))}
+            result = pa.table(session.sql(f"SELECT {', '.join(f'{sql} AS v{i}' for i, sql in enumerate(written.values()))} FROM t ORDER BY n").collect())
+            for i, text in enumerate(written):
+                check(nanos(result[f"v{i}"]), [SCALARS[text](x, y, z) for x in left], left, (text, a, b, y, z))
+            for text in ("x < y", "x BETWEEN y AND z", "x IN (y, z)"):
+                kept = pa.table(session.sql(f"SELECT n FROM t WHERE {fill(text)} ORDER BY n").collect())["n"].to_pylist()
+                assert kept == [n for n, x in enumerate(left) if SCALARS[text](x, y, z) is True], (text, a, b, y, z)
+
+
+@pytest.mark.parametrize(("a", "b"), PAIRS)
+def test_results_of_quoted_constants(session, a, b):
+    """The unit of the result is as fine as the text needs it."""
+    left = [*values(a, False), None]
+    session.register("t", pa.table({"n": range(len(left)), "x": column(left, a)}))
+    texts = {**{text.replace("z", "x"): model for text, model in CHOICES.items()}, "y - x": lambda x, y, z: None if x is None else y - x, "CASE WHEN n % 2 = 0 THEN x ELSE y END": None,
+             "x % y": lambda x, y, z: None if x is None else x - y * divide(x, y), "x // y": lambda x, y, z: None if x is None else divide(x, y)}
+    for y in values(b, False):
+        for text, model in texts.items():
+            if y == 0 and ("%" in text or "//" in text) and model:
+                continue
+            result = pa.table(session.sql(f"SELECT {text.replace('y', quoted(y))} AS v FROM t ORDER BY n").collect())["v"]
+            check(nanos(result), [model(x, y, x) if model else (y if n % 2 else x) for n, x in enumerate(left)], left, (text, a, b, y))
 
 
 @pytest.mark.parametrize(("a", "b"), PAIRS)

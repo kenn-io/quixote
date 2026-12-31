@@ -396,9 +396,10 @@ timestamp with a time zone and one without have no difference: cast one of them.
 one without a zone counts as UTC.
 
 A Duration can be added to and subtracted from a date or a timestamp, which gives a timestamp.
-Multiplied or divided by a number it stays a Duration, rounded to the nearest tick for a
-fraction and cut toward zero for a division by an integer. Divided by another Duration it is
-a Float64. `int_divide()` gives the whole quotient of two of them, and `%` the rest.
+Multiplied or divided by a number it stays a Duration. An integer and a Decimal give the exact
+result, cut toward zero after a division by an integer and rounded to the nearest tick for a
+Decimal. A float has 53 bits, so more ticks than that are not exact. Divided by another
+Duration it is a Float64. `int_divide()` gives the whole quotient of two of them, and `%` the rest.
 `abs()` and a minus sign work, too. `epoch()` returns the seconds as Float64. `day()` is the
 number of whole days, and `hour()`, `minute()` and `second()` are the parts beside them, all
 with the sign of the length.

@@ -137,9 +137,9 @@ enum class Op {
   AtTimeZone,
   DateAddInterval,
   DateDiff,
-  // The arithmetic operator `value` for times and lengths of time with two units, which are those of the operands. Only the result
-  // has to fit into its type.
-  OfTwoUnits,
+  // The arithmetic operator `value` for times and lengths of time that is computed in more than 64 bits, as only the result has to
+  // fit into its type: for two units, which are those of the operands, or for a length and a number, a UInt64 or a Decimal128.
+  WideTicks,
   Strftime,
   Strptime,
   MakeDate,
@@ -308,7 +308,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::AtTimeZone:
     case Op::DateAddInterval:
     case Op::DateDiff:
-    case Op::OfTwoUnits:
+    case Op::WideTicks:
     case Op::Strptime:
     case Op::MakeDate:
     case Op::MakeTime:

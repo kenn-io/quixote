@@ -1,0 +1,80 @@
+# A length of time from a text. DuckDB has microseconds only, and rounds the text to them.
+skipif duckdb
+query
+SELECT CAST('0.000000001 seconds' AS INTERVAL(9)) AS nano, CAST('-1.123456789 seconds' AS INTERVAL(9)) AS nine, CAST('0.0000000006 seconds' AS INTERVAL(9)) AS nearest, CAST('1 day 02:03:04.5' AS INTERVAL(3)) AS millis, CAST('-1.9 seconds' AS INTERVAL(0)) AS cut, CAST('1.0000005 weeks' AS INTERVAL(9)) AS weeks
+----
+nano duration(ns)   nine duration(ns)    nearest duration(ns)  millis duration(ms)  cut duration(s)  weeks duration(ns)
+00:00:00.000000001  -00:00:01.123456789  00:00:00.000000001    1 day 02:03:04.5     -00:00:01        7 days 00:00:00.3024
+
+statement ok
+CREATE TABLE t (id INTEGER, a TIMESTAMP_S, b TIMESTAMP_S, n TIMESTAMP_NS)
+
+statement count 3
+INSERT INTO t VALUES (1, '2024-01-01 00:00:01', '2024-01-01', '2024-01-01'), (2, '2024-01-31', '2024-01-01', '2024-01-30 23:59:59.999999999'), (3, NULL, '2024-01-01', NULL)
+
+# All digits count, also those that the other side does not have. INTERVAL '...' is in microseconds, and a month has 30 days here.
+skipif duckdb
+query
+SELECT id, a - b = '1.0 seconds' AS same, a - b = '1.5 seconds' AS cut, a - b < '1.000000001 seconds' AS less, a - b IN ('1 second', '30 days') AS any, a - b BETWEEN '0.9 seconds' AND '1.1 seconds' AS between, a - b = '1 month' AS month, a - n = '0.000000001 seconds' AS nano, nullif(a - b, '1 second') AS other FROM t ORDER BY id
+----
+id int32  same boolean  cut boolean  less boolean  any boolean  between boolean  month boolean  nano boolean  other duration(s)
+1         true          false        true          true         true             false          false         NULL
+2         false         false        false         true         false            true           true          30 days
+3         NULL          NULL         NULL          NULL         NULL             NULL           NULL          NULL
+
+# The result has a unit that holds the text. As a number, a text multiplies or divides.
+skipif duckdb
+query
+SELECT id, coalesce(a - b, '1.5 seconds') AS filled, greatest(a - b, '1.25 seconds') AS most, (a - b) + '0.5 seconds' AS longer, (a - b) % '0.3 seconds' AS rest, (a - b) // '0.4 seconds' AS times, (a - b) * '1.5' AS more FROM t ORDER BY id
+----
+id int32  filled duration(ms)  most duration(ms)  longer duration(ms)  rest duration(ms)  times int64  more duration(s)
+1         00:00:01             00:00:01.25        00:00:01.5           00:00:00.1         2            00:00:02
+2         30 days              30 days            30 days 00:00:00.5   00:00:00           6480000      45 days
+3         00:00:01.5           00:00:01.25        NULL                 NULL               NULL         NULL
+
+# So has the difference from a quoted time.
+skipif duckdb
+query
+SELECT id, a - '2024-01-01 00:00:00.5' AS after, '2024-01-01 00:00:00.000000001' - b AS before, CAST(a AS TIME(0)) - '00:00:00.25' AS clock FROM t ORDER BY id
+----
+id int32  after duration(ms)  before duration(ns)  clock duration(ms)
+1         00:00:00.5          00:00:00.000000001   00:00:00.75
+2         29 days 23:59:59.5  00:00:00.000000001   -00:00:00.25
+3         NULL                00:00:00.000000001   NULL
+
+statement error Invalid
+SELECT 1 FROM t WHERE a - b > '1 parsec'
+----
+unknown unit 'parsec' in INTERVAL '1 parsec'
+
+statement error Invalid
+SELECT a - b + '1 month' AS x FROM t
+----
+an INTERVAL with months or years has no fixed length
+
+# 292 years are the most in nanoseconds.
+statement error Invalid
+SELECT CAST('110000 days' AS INTERVAL(9)) AS x
+----
+INTERVAL '110000 days' does not fit into duration(ns)
+
+# As above.
+skipif duckdb
+query
+SELECT TRY_CAST('110000 days' AS INTERVAL(9)) AS none, CAST('110000 days' AS INTERVAL(0)) AS days
+----
+none duration(ns)  days duration(s)
+NULL               110000 days
+
+# DuckDB multiplies by a DOUBLE.
+skipif duckdb
+query
+SELECT INTERVAL 9007199254740993 MICROSECOND * 1.0 AS decimal, INTERVAL 9007199254740993 MICROSECOND * CAST(1 AS UBIGINT) AS unsigned, INTERVAL 5 MICROSECOND / 2.0 AS half, INTERVAL 7 MICROSECOND / 2.0 AS even, INTERVAL 7 MICROSECOND / CAST(2 AS UBIGINT) AS cut
+----
+decimal duration(us)         unsigned duration(us)        half duration(us)  even duration(us)  cut duration(us)
+104249 days 23:47:34.740993  104249 days 23:47:34.740993  00:00:00.000002    00:00:00.000004    00:00:00.000003
+
+statement error Invalid
+SELECT INTERVAL 1 SECOND / 0.0 AS x
+----
+invalid division of a length of time: division by zero, or the result does not fit into duration(us)
