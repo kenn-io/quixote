@@ -235,7 +235,7 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   CHECK((run("", true, 8000, 2) == Looks{{2}, {2}}));
   CHECK((run("WHERE twice >= 0", true, 8000, 2) == Looks{{1}, {1, 2}, {1, 2}}));
   CHECK((run("WHERE twice < 100", true, 50, 1) == Looks{{1}}));
-  CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}}));
+  CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}, {2}}));
   CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
   detail::RowsForGroupLook() = before;
 }

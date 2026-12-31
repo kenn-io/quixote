@@ -28,8 +28,7 @@ struct GroupLook {
   // Some of the rows below that: so many from each of these positions, which increase. Their number is even.
   std::vector<uint64_t> begins;
   uint64_t piece_rows = 0;
-  // Whether there is a filter that reads other columns than the keys. Then the query first counts the rows that it leaves.
-  bool count_first = false;
+  bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.
 std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> rows, std::span<const Expr> keys);

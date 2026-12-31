@@ -147,10 +147,9 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
       count = std::min(count, left->surviving_rows);
   if (count < least || HasFewValues(*rows, keys)) return {};
   auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
-  const auto wanted = ColumnsFor(input, BindSelect(*rows->plan, look->keys));
-  ChoosePieces(*look, input, wanted);
+  ChoosePieces(*look, input, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
   if (look->begins.empty()) return {};
-  look->count_first = filtered && ColumnsFor(input, BindSelect(*rows->plan, {CountRows().Alias("rows")})) != wanted;
+  look->filtered = filtered;
   return look;
 }
 
@@ -286,7 +285,7 @@ class Looks {
       look_output_ = std::make_shared<OutputState>();
       look_output_->internal_sink = true;
       const auto& look = *looks_[next_].look;
-      counts_ = !std::exchange(counted_, false) && look.count_first;
+      counts_ = !std::exchange(counted_, false) && look.filtered;
       SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
       gate_.Open();
     } else {
