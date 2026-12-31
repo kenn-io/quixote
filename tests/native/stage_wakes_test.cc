@@ -12,10 +12,12 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "iterate.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "runtime_factory.h"
 #include "shared_subplan.h"
 #include "test_platform.h"
 
@@ -370,10 +372,61 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+// A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.
+struct SmallSteps {
+  ~SmallSteps() { ReadAheadSettings().step_rows = rows, RoundRowsPerContext() = round_rows; }
+  const uint64_t rows = ReadAheadSettings().step_rows.exchange(2), round_rows = RoundRowsPerContext().exchange(1);
+};
+
+// When all threads sleep because the caller has not taken its rows, one more wake must find nothing to do. Else somebody slept
+// beside work: whoever knew of it was stopped by the full output and told nobody. Several threads run the steps, since each
+// step alone leaves nothing half done.
+void NobodySleepsBesideWork() {
+  const SmallSteps small;
+  constexpr size_t kThreads = 3;
+  Session writes(MakeTestRuntime());
+  const auto edges = writes.Sql("SELECT i AS a, i + 1 AS b, 'n' || i AS s FROM range(12) AS r(i)").Collect();
+  const std::string one = "WITH RECURSIVE s(id, d) AS (SELECT 0, 0 UNION ALL SELECT e.b, d + 1 FROM s JOIN e ON e.a = s.id WHERE d < 9) ";
+  const std::string some = "WITH RECURSIVE s(id, d) AS (SELECT a, 0 FROM t WHERE a < 9 UNION ALL SELECT e.b, d + 1 FROM s JOIN e ON e.a = s.id WHERE d < 4) ";
+  const std::vector<std::string> queries{
+      one + "SELECT * FROM s", one + "SELECT id + 1 AS x FROM s", one + "SELECT s.id, e.s FROM s JOIN e ON e.a = s.id", some + "SELECT * FROM s",
+      some + "SELECT upper('x' || id) AS x FROM s", one + "SELECT * FROM s UNION ALL SELECT a, b FROM t", "SELECT t.a + 1 AS x FROM t JOIN e USING (a) WHERE t.b > 0",
+      "SELECT x + 1 AS y FROM (SELECT a AS x FROM t UNION ALL SELECT b FROM e) u", "SELECT x.a FROM (SELECT t.a, t.b FROM t JOIN e USING (a)) x JOIN t y ON x.b = y.b"};
+  Fixture f;
+  RegisterRows(f.session);
+  f.session.RegisterTable("e", edges);
+  for (uint64_t seed = 0; seed < 20; ++seed)
+    for (const auto& sql : queries) {
+      f.order->Seed(seed);
+      f.order->LetSomeWait(seed % 2 ? 8 : 1);
+      const auto output = std::make_shared<OutputState>();
+      auto plan = PrepareQuery(QueryAccess::Data(f.session.Sql(sql)), output, false, kContexts, 128 << 20);
+      const auto query = RuntimeAccess::Start(f.session, std::move(plan.invoke), {}, [output] { output->Fail(); }, kContexts);
+      for (bool ended = false; !ended;) {
+        f.order->RunAll(kThreads);
+        const auto steps = f.order->steps();
+        query->Wake();
+        f.order->RunAll(kThreads);
+        if (f.order->steps() - steps > kContexts) throw std::runtime_error("seed " + std::to_string(seed) + ", somebody slept beside work: " + sql);
+        bool blocked = false;
+        std::optional<Batch> taken;
+        {
+          std::lock_guard lock(output->mutex);
+          taken = output->TakeBatch(&blocked);
+          ended = !taken;
+        }
+        CHECK(!ended || output->finished);
+        if (blocked) query->Wake();
+      }
+      f.order->RunToEnd(*query, kThreads);
+    }
+}
+
 // The rounds of a recursion can give one row each. If all threads woke for each of these rows, that would take far longer than the
 // rows. So whoever takes a batch wakes the others only if there is something that they can wait for.
 void NobodyWakesForASingleRow() {
   constexpr uint64_t kLimit = 64 << 20;
+  const SmallSteps small;
   const auto batch = [](int64_t first, size_t rows) {
     std::vector<Cells> columns(2);
     for (size_t i = 0; i < rows; ++i) columns[0].push_back(first + int64_t(i)), columns[1].push_back(1);
@@ -385,7 +438,7 @@ void NobodyWakesForASingleRow() {
   // Whoever takes the row carries it on to the next stage, here a sort.
   for (const auto& [kind, bound] : {std::pair{"grouped", BindGroupBy(input, {Col("a")}, {Col("b").Sum()})}, std::pair{"computed", sums},
                                     std::pair{"sorted", BindSort(sums, {{"a", true}})}})
-    for (const auto& news : {News{"one row", {1}, false, false}, News{"many rows", {200000}, false, true}, News{"two batches", {1, 1}, false, true},
+    for (const auto& news : {News{"one row", {1}, false, false}, News{"more than one step", {3}, false, true}, News{"two batches", {1, 1}, false, true},
                              News{"one row and little memory", {1}, true, true}}) {
       Fixture f(kContexts, {}, kLimit);
       const auto channel = std::make_shared<OutputState>();
@@ -532,7 +585,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
-      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
+      {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }
