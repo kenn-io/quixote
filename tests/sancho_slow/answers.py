@@ -201,7 +201,7 @@ class Reader:
             table = lookup["table"]
             series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]] if lookup["keys"] else []
             return Rows(f"row of step {e['step']}", self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
-                        [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]], self.expr(lookup["where"], whose) if "where" in lookup else None)
+                        [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]], self.expr(lookup["where"], whose) if "where" in lookup else None, valid=lookup.get("valid", False))
         way, *of = e["along"].split(" ", 1)
         if way == "within":
             return Own("walked", way, within=[self.expr(peer, whose) for peer in e["within"]])

@@ -66,7 +66,9 @@ PLACES = [
     Place("(r{n} is present)", "text", "bool", ROW + "keyed[{h}]"),
     # Many rows.
     Place("max(m{n}.{c})", "text", above=MANY + "{Q} of ({h}) through {t}"), Place("last(m{n}.{c})", "instant", above=MANY + "{Q} of {s} through {h}"),
-    Place("max(m{n}.{c})", "instant", above=MANY + "{Q} as p{n} from {h} through {t}"), Place("max(m{n}.{c})", "instant", above=MANY + "{Q} as p{n} known by {h}"),
+    Place("max(m{n}.{c})", "instant", above=MANY + "{Q} as p{n} from {h} through {t}"), Place("first(m{n}.{c})", "instant", above=MANY + "{Q} of {s} valid from {h} through {t}"),
+    Place("max(m{n}.{c})", "bool", above=MANY + "{Q} of {s} as p{n} valid from {t} - 2 s through {t} where {h}"), Place("count(m{n})", "instant", "int", MANY + "{Q} of {s} valid from {t} - 1 s through {h} for up to 2 s"),
+    Place("max(m{n}.{c})", "instant", above=MANY + "{Q} as p{n} known by {h}"),
     Place("max(m{n}.{c})", "bool", above=MANY + "{Q} as p{n} through {t} where {h}"), Place("first(m{n}.{c})", "text", above=MANY + "raw as p{n} where p{n}.sym == {h}"),
     Place("max(m{n}.{c})", "int", above=MANY + "{Q} as p{n} through {t} where p{n}.size < {h} or p{n}.flag"),
     Place("count({Q} of ({h}) through {t})", "text", "int"), Place("count({Q} of {s} before {h})", "instant", "int"), Place("count(raw as p{n} where {h})", "bool", "int"),

@@ -152,7 +152,7 @@ class Anywhere:
         if not table.time or self.one_in(12):
             return ""
         near = self.value("instant") if not self.source.time or self.keys is not None or self.one_in(2) else self.source.time
-        return self.pick([f" through {near}"] * 3 + [f" before {near}", f" known by {near}", f" at {near}", f" from {self.value('instant')} before {near}"])
+        return self.pick([f" through {near}"] * 3 + [f" before {near}", f" known by {near}", f" at {near}", f" from {self.value('instant')} before {near}", f" valid from {self.value('instant')} through {near}{self.pick(['', ' for up to 2 s'])}"])
 
     def found(self, kind: str) -> str:
         """A column of one row of another table."""

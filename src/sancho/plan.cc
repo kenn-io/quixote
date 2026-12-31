@@ -131,6 +131,9 @@ std::vector<Needs> FindNeeds(const Core& core) {
         if (!lookup.keys.empty())
           for (const auto column : core[lookup.table].series) other.columns[column] = true;
         if (lookup.lower || lookup.upper || lookup.known) other.columns[*core[lookup.table].time] = true;
+        if (!lookup.valid) continue;
+        other.order = true;  // Of several rows with one time the last one is valid.
+        for (const auto column : OrderOf(core[lookup.table])) other.columns[column] = true;
         continue;
       }
       if (lookup.by_key) {
@@ -991,6 +994,7 @@ class Planner {
   };
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
+    int64_t start = 0;
     if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
@@ -1001,6 +1005,8 @@ class Planner {
       const auto [moment, by] = Apart(work, *lookup.lower);
       if (!same(moment)) return {};
       out.range.start = {by, "nanosecond"}, out.range.include_start = lookup.from;
+      out.range.valid_at_start = lookup.valid, start = by;
+      if (lookup.valid_for) out.range.valid_for = {*lookup.valid_for, "nanosecond"};
     }
     std::optional<int64_t> end;
     if (lookup.upper) {
@@ -1011,6 +1017,7 @@ class Planner {
     if (lookup.known) {
       auto [moment, by] = Apart(work, *lookup.known);
       if (!same(moment) || __builtin_sub_overflow(by, core_[lookup.table].delay, &by)) return {};
+      if (lookup.valid && by < start) return {};  // Among the rows that are known by then one is still valid at the start.
       if (!end || by < *end) end = by, out.range.include_end = true;
     }
     if (end) out.range.end = {*end, "nanosecond"};
@@ -1055,7 +1062,7 @@ class Planner {
     if (around) {
       // The engine keeps rows of one time as they come, which matters for the first and the last one. The columns of the join are the same in all.
       std::erase_if(order, [&](const SortKey& key) { return key.name == other.found[*table.time] || std::ranges::find(other.right, key.name) != other.right.end(); });
-      if (!order.empty() && std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; })) rows = rows.Sort(order);
+      if (!order.empty() && (lookup.valid || std::ranges::any_of(other.values, [](const Value* value) { return value->op >= Op::First; }))) rows = rows.Sort(order);
       const auto moment = PlainThere(work, *around->moment);
       work.query = work.query.WindowJoin(rows, other.left, other.right, moment, There(work, other.found, *table.time), aggregates(true), around->range);
     } else if (!cut && alone) {
@@ -1071,6 +1078,8 @@ class Planner {
         join(rows.GroupBy(std::move(keys), aggregates(false, true)), other.left, names);
       }
     } else {
+      const auto number_of_row = lookup.valid ? Fresh() : std::string();
+      if (lookup.valid) rows = rows.Sort(order).Window({}, {}, {RowNumber().Alias(number_of_row)});
       if (other.left.empty()) {
         // Each row with all rows of the other table.
         other.left.push_back(OnlyKey(work.query));
@@ -1083,6 +1092,16 @@ class Planner {
         if (lookup.lower) conditions.push_back(lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)));
         if (lookup.upper) conditions.push_back(lookup.through ? time.LessEqual(Col(other.upper)) : time.Less(Col(other.upper)));
         if (lookup.known) conditions.push_back(time.LessEqual(LatestKnown(table, Col(other.known))));
+        if (lookup.valid) {
+          auto valid = Col(number_of_row).Equal(Col(ValidAt(work, lookup, other, rows, number_of_row)));
+          if (lookup.upper) valid = valid.And(Col(other.lower).LessEqual(Col(other.upper)));
+          if (lookup.valid_for) {
+            // A beginning that has no earlier time so far away lets in all rows before it.
+            const auto least = LitTicks(std::numeric_limits<int64_t>::min() + *lookup.valid_for, quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
+            valid = valid.And(time.GreaterEqual(Earlier(Greatest({Col(other.lower), least}), *lookup.valid_for)));
+          }
+          conditions = {sql::FoldBalanced(std::move(conditions), &Expr::And).Or(std::move(valid))};
+        }
       }
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
       auto both = work.query.Join(rows, other.left, other.right, JoinType::Inner);
@@ -1093,15 +1112,34 @@ class Planner {
     work.steps[step].clear();
   }
 
-  // Adds a column that is the same for all rows, so that a join finds them all.
-  std::string OnlyKey(Query& query) {
+  // Adds a column with the number of the row that is valid where a cut begins: the last one up to then that is known. `rows` are in their order.
+  std::string ValidAt(Work& work, const Lookup& lookup, const Other& other, const Query& rows, const std::string& number) {
+    const auto& table = core_[lookup.table];
+    auto start = Col(other.lower);
+    if (lookup.known) {
+      const auto known = LatestKnown(table, Col(other.known));
+      start = IfElse(known.Less(start), known, IfElse(known.IsNull(), known, start));
+    }
+    Names keys;
+    const auto time = Fresh(), valid = Fresh();
+    std::vector<Expr> columns{Col(number).Alias(valid), Col(There(work, other.found, *table.time)).Alias(time)};
+    for (const auto& key : other.right) columns.push_back(Col(key).Alias(keys.emplace_back(Fresh())));
+    const auto until = Add(work.query, std::move(start));
+    work.query = work.query.AsofJoin(rows.Select(std::move(columns)), other.left, std::move(keys), until, time);
+    return valid;
+  }
+
+  // Adds a column, and gives its name.
+  std::string Add(Query& query, const Expr& value) {
     std::vector<Expr> columns;
     for (const auto& field : query.schema().fields) columns.push_back(Col(field.name));
     auto name = Fresh();
-    columns.push_back(Lit(true).Alias(name));
+    columns.push_back(value.Alias(name));
     query = query.Select(std::move(columns));
     return name;
   }
+  // The same for all rows, so that a join finds them all.
+  std::string OnlyKey(Query& query) { return Add(query, Lit(true)); }
 
   void Join(Work& work, const Lookup& lookup, Names& found) {
     const auto& other = core_[lookup.table];

@@ -115,7 +115,7 @@ std::string Show(const Step& step) {
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
   return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + (lookup.many ? ", \"many\": true" : "") + (lookup.where ? ", \"where\": " + Show(lookup.where) : "") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
-         ", \"cut\": [" + cut + "]}}";
+         ", \"cut\": [" + cut + "]" + (lookup.valid ? ", \"valid\": " + (lookup.valid_for ? std::to_string(*lookup.valid_for) : "true") : "") + "}}";
 }
 
 std::string Show(const TableCore& table) {

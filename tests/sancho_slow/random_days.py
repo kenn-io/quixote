@@ -136,6 +136,9 @@ class Program:
         name, time, days, columns = pick(self.tables)
         word = pick(["through", "before", "before", "at", "known by"])
         cut = self.edge(days) if self.random.random() < 0.4 else f"{word} {self.moment() if not days or word == 'known by' else self.day()}"
+        if cut.startswith(("through ", "before ")) and self.random.random() < 0.3:  # Many rows, with the one that is valid at the beginning.
+            begins = self.day() if days else self.moment()
+            return [f"  let many_{number_} = {name} of sym {pick(['', 'valid ', 'valid '])}{pick(['from', 'after'])} {begins} {cut}", f"  v{number_} = {pick(['count', 'first', 'last', 'max'])}(many_{number_}.{pick(columns)})"]
         self.found[days].append(f"found_{number_}.{time}")
         return [f"  let found_{number_} = last({name} of sym {cut})", f"  v{number_} = found_{number_}.{pick(columns)}"]
 

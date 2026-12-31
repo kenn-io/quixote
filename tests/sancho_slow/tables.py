@@ -9,7 +9,7 @@ from . import functions, zones
 from .aggregates import Options, Step, aggregate
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
 from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
-                    stretches, with_keys)
+                    stretches, valid_row, with_keys)
 from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
 
@@ -351,12 +351,18 @@ class Making:
             return rows, line.full and len(rows) < line.count
         table = line.table
         rows = self.program.rows_with(table, [name for name, _ in line.keys], [self.value(e, row, walked) for _, e in line.keys])
+        chosen, valid = rows, None
+        if line.valid:  # The condition says first which rows there are.
+            chosen = [r for r in rows if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
         if line.cut:
             time, clock = table.seen.order[0][0], table.seen.clock
-            rows = cut_rows(rows, [(word, self.value(e, row, walked)) for word, e in line.cut], column(time),
-                            lambda r: end_of_time(r.values[time], clock) + table.delay)
+            cut = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: end_of_time(r.values[time], clock) + table.delay
+            rows = cut_rows(rows, *cut)
+            valid = valid_row(chosen, *cut, None if line.valid is True else line.valid) if line.valid else None
         if line.condition is not None:
             rows = [r for r in rows if self.holds(line.condition, row, {**walked, line.row: r})]
+        if valid and all(r is not valid for r in rows):
+            rows = [valid, *rows]
         if line.last is None:
             return rows, False
         return rows[max(0, len(rows) - line.last):], line.full and len(rows) < line.last

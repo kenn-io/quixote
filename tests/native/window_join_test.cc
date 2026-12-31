@@ -91,6 +91,38 @@ void AroundEvents() {
   CHECK(Aggregates(events, trades, {1, {}})[0] == (V{1, 0, 0, 0, 0}));
 }
 
+// The row that was valid when a range begins, such as a quote that holds until the next one comes.
+void ValidAtStart() {
+  // Quotes of series 1 at 5, 9, 9, 12 and 14. The second one at 9 has no value.
+  const Rows quotes{{1, 1, 1, 1, 1, 2}, {5, 9, 9, 12, 14, 30}, {50, 90, {}, 120, 140, 7}};
+  const auto of = [&](V times, TimeRange range) {
+    range.valid_at_start = true;
+    const auto rows = times.size();
+    const auto all = Aggregates({V(rows, 1), times, V(rows, 0)}, quotes, std::move(range));
+    return Rows{all[0], all[1], all[4], all[5]};  // The number of rows, the sum, and the first and the last value.
+  };
+  // [ts - 2, ts]: 1 is before all quotes, and 5 has one exactly at its end. At 8 the quote of 5 is valid, and nothing comes. At 11 both
+  // quotes of 9 stand exactly at the start, so none is added. At 12 the last of them is, whose value is missing.
+  CHECK(of({1, 5, 8, 11, 12, 20}, {-2, 0}) == (Rows{{0, 1, 1, 2, 2, 1}, {{}, 50, 50, 90, 120, 140}, {{}, 50, 50, 90, {}, 140}, {{}, 50, 50, {}, 120, 140}}));
+  // (ts - 2, ts]: of the quotes at the start only the last one is valid.
+  CHECK(of({11}, {-2, 0, false, true}) == (Rows{{1}, {{}}, {{}}, {{}}}));
+  // At most 3 old at the start: at 10 the quote of 5 is, and at 20 the one of 14 is not.
+  TimeRange limited{-2, 0};
+  limited.valid_for = 3;
+  CHECK(of({8, 10, 17, 19, 20}, limited)[0] == (V{1, 3, 1, 1, 0}));
+  // A range without any length has the one row that is valid then, whichever ends count, and one that ends before it starts has none.
+  for (const bool from : {false, true})
+    for (const bool to : {false, true}) {
+      CHECK(of({4, 12, 13}, {0, 0, from, to}) == (Rows{{0, 1, 1}, {{}, 120, 120}, {{}, 120, 120}, {{}, 120, 120}}));
+      CHECK(of({13}, {0, -1, from, to})[0] == V{0});
+    }
+  CHECK(of({13}, {0, {}})[0] == V{2} && of({20}, {0, {}})[0] == V{1});
+  const Rows ends{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}};
+  TimeRange first{0, 0}, before{-1, 0};
+  first.valid_at_start = before.valid_at_start = true;
+  CHECK(Aggregates({{1, 1}, {INT64_MIN, INT64_MAX}, {0, 0}}, ends, before)[1] == (V{1, 3}) && Aggregates({{1}, {INT64_MAX - 1}, {0}}, ends, first)[1] == V{1});
+}
+
 void ExtremeTimes() {
   const Rows right{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}}, left{{1, 1}, {INT64_MIN, INT64_MAX}, {0, 0}};
   CHECK(Aggregates(left, right, {-1, 1})[1] == (V{1, 2}));
@@ -121,16 +153,23 @@ void AgreesWithAllPairs() {
     if (from) range.start = *from;
     if (to) range.end = *to;
     range.include_start = pick(0, 1), range.include_end = pick(0, 1);
+    range.valid_at_start = from && pick(0, 1);
+    const Cell age = range.valid_at_start && pick(0, 1) ? Cell{pick(0, 6)} : Cell{};
+    if (age) range.valid_for = *age;
     Rows expected(7), prepared(5), of_two(6);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
+      std::optional<std::pair<int64_t, size_t>> valid;  // The last row up to the start.
       for (size_t j = 0; j < right[0].size(); ++j) {
         if (!left[0][i] || !left[1][i] || !right[1][j] || left[0][i] != right[0][j]) continue;
         const auto distance = *right[1][j] - *left[1][i];
+        if (from && distance <= *from) valid = std::max(valid.value_or(std::pair{*right[1][j], j}), std::pair{*right[1][j], j});
         if (from && (range.include_start ? distance < *from : distance <= *from)) continue;
         if (to && (range.include_end ? distance > *to : distance >= *to)) continue;
         rows.emplace_back(*right[1][j], j);
       }
+      // It is not there yet if it lies before the start, or at a start that does not count.
+      if (range.valid_at_start && valid && std::ranges::find(rows, *valid) == rows.end() && (!age || *left[1][i] + *from - valid->first <= *age)) rows.push_back(*valid);
       std::ranges::sort(rows);  // By time, and then in the order of the input.
       Cell sum, low, high;
       int64_t count = 0;
@@ -327,6 +366,14 @@ void DistancesOfOtherUnits() {
   }
   CHECK(around(0, {1, "second"}, true, false) == (Rows{{1}, {10}, {10}}) && around({-1, "second"}, {1, "second"}, false, false) == (Rows{{1}, {10}, {10}}));
   CHECK(around({-1, "second"}, {1, "second"}, true, true) == (Rows{{3}, {9}, {11}}));
+  // No row can stand exactly at a start between two units, so the one before it is valid there. Its age counts from the start.
+  const auto valid = [&](FrameBound start, FrameBound valid_for) {
+    TimeRange range{std::move(start), 0};
+    range.valid_at_start = true, range.valid_for = std::move(valid_for);
+    return counted(Type::Timestamp(TimeUnit::Second), {10}, seconds, std::move(range));
+  };
+  CHECK(valid({-1500, "millisecond"}, {}) == (Rows{{3}, {8}, {10}}) && valid({-1, "second"}, {}) == (Rows{{2}, {9}, {10}}));
+  CHECK(valid({-1500, "millisecond"}, {1, "second"}) == (Rows{{3}, {8}, {10}}) && valid({-1500, "millisecond"}, {400, "millisecond"}) == (Rows{{2}, {9}, {10}}));
   for (const auto& [from, to, n] : std::vector<std::tuple<bool, bool, int64_t>>{{true, true, 2}, {true, false, 1}, {false, true, 1}, {false, false, 0}})
     CHECK(counted(Type::Date32, {20001}, {20000, 20001, 20002}, {{-1, "day"}, 0, from, to})[0] == V{n});
   // The first and the last nanosecond of a timestamp lie 18,446,744,073.7 seconds apart.
@@ -377,11 +424,15 @@ void Rejects() {
   CHECK(code({Col("v").ArgMin(Col("nope")).Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").ListAgg().Alias("x")}, {-1, 0}) == ErrorCode::NotImplemented);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
+  TimeRange without_start{{}, 0}, negative{-1, 0};
+  without_start.valid_at_start = negative.valid_at_start = true, negative.valid_for = -1;
+  CHECK(code({CountRows().Alias("n")}, without_start) == ErrorCode::Invalid && code({CountRows().Alias("n")}, negative) == ErrorCode::Invalid);
 }
 }  // namespace
 
 int main() {
   AroundEvents();
+  ValidAtStart();
   ExtremeTimes();
   AgreesWithAllPairs();
   OrdersWindows();
