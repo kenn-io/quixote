@@ -67,7 +67,7 @@ void FlatLists::Gather(KernelScratch& scratch, const BoundExpr& expr) {
     store.nested->rows.resize(total);
   }
   Elements all(item_, total, item_.is_nested() ? store.nested->rows.data() : nullptr, store.validity.data(), store);
-  StopCheck stop(scratch.query, "a function over lists cancelled");
+  StopCheck stop(scratch.query, kListsCancelled);
   if (expr.op == Op::ListPack && !item_.is_nested()) {
     // All of these lists point to the same vectors, one for each element.
     const Vector* parts = nullptr;

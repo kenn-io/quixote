@@ -114,6 +114,31 @@ SELECT map_from_entries(list_zip(['a', 'b'], [1::BIGINT, 2])) AS a, map_from_ent
 a map<utf8, int64>  b map<utf8, date32>
 {"a" = 1, "b" = 2}  {"x" = NULL}
 
+# A NULL or [] in these takes its type from what the result meets.
+query
+SELECT flatten([[NULL]])::DATE[] AS a, flatten([])::DATE[] AS b, flatten(NULL)::DATE[] AS c, coalesce(flatten([[NULL]]), ['x']) AS d, flatten([[1], [NULL]])::DOUBLE[] AS e, coalesce(flatten([[[NULL]]]), [[DATE '2026-01-01']]) AS f
+----
+a list<item: date32>  b list<item: date32>  c list<item: date32>  d list<item: utf8>  e list<item: float64>  f list<item: list<item: date32>>
+[NULL]                []                    NULL                  [NULL]              [1.0, NULL]            [[NULL]]
+
+query
+SELECT list_intersect([], [])::DATE[] AS a, list_intersect([NULL], [NULL])::DATE[] AS b, coalesce(list_intersect([], []), [DATE '2026-01-01']) AS c, list_sort(NULL)::DATE[] AS d, coalesce(list_reverse([NULL]), ['x']) AS e, list_sort([{'a': NULL, 'b': 2}, {'a': NULL, 'b': 1}])::STRUCT(a DATE, b INTEGER)[] AS f
+----
+a list<item: date32>  b list<item: date32>  c list<item: date32>  d list<item: date32>  e list<item: utf8>  f list<item: struct<a: date32, b: int32>>
+[]                    []                    []                    NULL                  [NULL]              [{a: NULL, b: 1}, {a: NULL, b: 2}]
+
+query
+SELECT list_zip([NULL], [1])::STRUCT(element1 DATE, element2 INTEGER)[] AS a, coalesce(list_zip([NULL], ['x']), [{'element1': DATE '2026-01-01', 'element2': 'y'}]) AS b, list_zip(NULL, ['x'])::STRUCT(element1 DATE, element2 TEXT)[] AS c
+----
+a list<item: struct<element1: date32, element2: int32>>  b list<item: struct<element1: date32, element2: utf8>>  c list<item: struct<element1: date32, element2: utf8>>
+[{element1: NULL, element2: 1}]                          [{element1: NULL, element2: "x"}]                       [{element1: NULL, element2: "x"}]
+
+query
+SELECT map_entries(MAP {'a': NULL})::STRUCT(key TEXT, value DATE)[] AS a, coalesce(map_entries(MAP {'a': NULL}), [{'key': 'b', 'value': DATE '2026-01-01'}]) AS b, map_from_entries([{'k': 'a', 'v': NULL}])::MAP(TEXT, DATE) AS c, map_from_entries(list_zip(['a'], [NULL]))::MAP(TEXT, DATE) AS d
+----
+a list<item: struct<key: utf8, value: date32>>  b list<item: struct<key: utf8, value: date32>>  c map<utf8, date32>  d map<utf8, date32>
+[{key: "a", value: NULL}]                       [{key: "a", value: NULL}]                       {"a" = NULL}         {"a" = NULL}
+
 # All types, and values that are equal though they look different.
 query
 SELECT list_sort([1.5::DOUBLE, 'nan'::DOUBLE, -1, NULL, 'inf'::DOUBLE]) AS a, list_unique(['nan'::DOUBLE, 'nan'::DOUBLE, 0.0, -0.0])::BIGINT AS b, list_sort([DATE '2026-02-01', DATE '2026-01-01']) AS c, list_sort([true, false]) AS d,
@@ -190,6 +215,19 @@ statement error Type
 SELECT list_has_any(l, ['a']) FROM posts
 ----
 incompatible SQL types: int64 and utf8
+
+# Structs that are compared need the same fields, in any order. DuckDB gives NULL to the others.
+skipif duckdb
+statement error Type
+SELECT list_has_any([{'a': NULL::INTEGER}], [{'b': NULL::INTEGER}])
+----
+only one of the compared structs has a field
+
+query
+SELECT list_has_any([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}]) AS a, list_has_all([[]], [[NULL]]) AS b, list_has_any([{'a': 1}], []) AS c
+----
+a boolean  b boolean  c boolean
+true       false      false
 
 statement error Invalid
 SELECT map_from_entries([{'k': 1, 'v': 1}, {'k': 1, 'v': 2}])

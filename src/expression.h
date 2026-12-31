@@ -277,6 +277,8 @@ inline bool IsVariance(Op op) {
 inline bool IsBitwiseAggregate(Op op) { return op == Op::BitAnd || op == Op::BitOr || op == Op::BitXor; }
 // Of a count, sum, average or variance of values of this type, or of one of them.
 Type AggregateType(Op op, const Type& value);
+// A map as a list of structs with the fields `key` and `value`, whatever a file or Arrow calls them.
+Type MapEntriesType(const Type& map);
 inline bool OwnsStringBytes(Op op) {
   switch (op) {
     case Op::Replace:

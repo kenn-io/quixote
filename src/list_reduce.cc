@@ -16,7 +16,7 @@ class ListReduction {
  public:
   ListReduction(const BoundExpr& expr, const FlatLists& lists, KernelScratch::Slot& out, const QueryState* query)
       : expr_(expr), op_(static_cast<Op>(expr.value)), item_(expr.left->type.value_field().type), lists_(lists), elements_(lists.elements),
-        out_(out), stop_(query, "a function over lists cancelled") {}
+        out_(out), stop_(query, kListsCancelled) {}
 
   void Compute() {
     switch (op_) {

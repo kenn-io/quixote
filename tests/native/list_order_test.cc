@@ -2,8 +2,10 @@
 // list_sort and other functions that make new lists of the same elements, over lists of all types in many layouts, see nested_rows.h.
 // What such a function means is in tests/sql/lists/sort_and_sets.test.
 #include "check.h"
+#include "kernels_visit.h"
 #include "nested_rows.h"
 #include "run_test.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 
 using namespace nested_rows;
@@ -141,10 +143,52 @@ void LongAndCollectedLists() {
                 "list('é' || x ORDER BY x) AS t FROM generate_series(1, 4) AS g(x) GROUP BY x % 2) v ORDER BY k"),
             {"0 | [2, 4] | [2, 2, 4, 4] | [{4, 'é2'}, {2, 'é4'}]", "1 | [1, 3] | [1, 1, 3, 3] | [{3, 'é1'}, {1, 'é3'}]"}, "lists of a group");
 }
+
+// One list can have billions of elements, so each function has to look whether its query still wants it, also where it copies nothing.
+void StopsWithItsQuery() {
+  const auto list = Type::List(Type::Int64);
+  const Schema schema{{{"l", list}, {"m", list}, {"ll", Type::List(list)}}, {}};
+  Maker maker(1);
+  maker.plain = true;
+  const auto l = Of({Number(3), Number(1), Number(2)});
+  const auto table = maker.Batches(schema, {{l}, {Of({Number(1)})}, {Of({l, l})}}, {1});
+  const auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  const std::vector<Expr> functions{
+      ExprAccess::ListOrder(Col("l"), kListSorts), ExprAccess::ListOrder(Col("l"), kListOnce), ExprAccess::ListOrder(Col("l"), kListReverses),
+      ExprAccess::ListMeet(Col("l"), Col("m"), kFirstHasAny), ExprAccess::ListMeet(Col("l"), Col("m"), kListsShare),
+      ExprAccess::ListZip({{"a", Col("l")}, {"b", Col("l")}}, false), ExprAccess::ListZip({{"a", Col("l")}, {"b", Col("m")}}, false), ExprAccess::ListFlatten(Col("ll"))};
+  size_t stopped = 0;
+  const auto run = RuntimeAccess::Start(session, [&](QueryState& query, size_t) {
+    const auto evaluate = [&](const Expr& function) {
+      const auto plan = BindSelect(BindInput(schema), {function});
+      BudgetResource resource(query.budget());
+      KernelScratch scratch(&resource);
+      scratch.query = &query;
+      (void)Evaluate(scratch, *plan.values.front(), Columns(table.batches().front()), 0, 1, {});
+    };
+    for (const auto& function : functions) evaluate(function);
+    query.Cancel();
+    for (const auto& function : functions) {
+      try {
+        evaluate(function);
+      } catch (const EngineError& error) {
+        stopped += error.code() == ErrorCode::Cancelled;
+      }
+    }
+    return InvokeResult::Finished;
+  });
+  try {
+    run->Wait();
+  } catch (const EngineError&) {
+  }
+  CHECK(stopped == functions.size());
+}
 }  // namespace
 
 int main() {
   for (const auto& type : kTypes)
     for (const unsigned nulls : {0, 3}) RUN(ElementsOfAnyType(type, nulls));
   RUN(LongAndCollectedLists());
+  RUN(StopsWithItsQuery());
 }

@@ -1073,6 +1073,12 @@ Type ConditionalType(Binding& yes, Binding& no) {
 
 }  // namespace
 
+Type MapEntriesType(const Type& map) {
+  std::vector<Field> fields{map.key_field(), map.item_field()};
+  fields[0].name = "key";
+  fields[1].name = "value";
+  return Type::List(Type::Struct(std::move(fields)));
+}
 Type AggregateType(Op op, const Type& value) {
   if (op == Op::Min || op == Op::Max || op == Op::AnyValue || IsBitwiseAggregate(op)) return value;
   if (value.is_duration() && (op == Op::Sum || op == Op::Avg)) return value;
@@ -1663,7 +1669,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (left.field.type.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map_entries requires a map");
     result->left = left.expr;
     result->nullable = left.field.nullable;
-    result->type = Type::List(left.field.type.fields().front().type);
+    result->type = MapEntriesType(left.field.type);
     return {result, {"map_entries(" + left.field.name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::ListOrder || node.op == Op::ListFlatten || node.op == Op::ListMeet) return [&]() QUIXOTE_OWN_FRAME -> Binding {

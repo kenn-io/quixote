@@ -11,8 +11,6 @@
 
 namespace quixote::detail {
 namespace {
-constexpr const char* kCancelled = "a function over lists cancelled";
-
 NestedScratch& NestedOf(KernelScratch::Slot& slot, std::pmr::memory_resource* resource) {
   if (!slot.nested) slot.nested = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
   return *slot.nested;
@@ -57,9 +55,12 @@ template <class Key>
 class KeyOrder {
  public:
   KeyOrder(const Type& type, StopCheck& stop) : type_(type), stop_(stop) {}
-  int operator()(const Key& a, const Key& b) {
-    // A long list is sorted in one go, which has to stop for a cancelled query too.
+  // Call it for each two values that are compared. A long list is sorted in one go, which has to stop for a cancelled query too.
+  void Count() {
     if (++compared_ % kElementBlock == 0) stop_.Add(kElementBlock * sizeof(int64_t));
+  }
+  int operator()(const Key& a, const Key& b) {
+    Count();
     if constexpr (std::is_same_v<Key, NestedElement>) {
       return CompareCells(type_, CellAt(type_, *a.elements, a.place), CellAt(type_, *b.elements, b.place), &stop_);
     } else if constexpr (std::is_same_v<Key, std::string_view>) {
@@ -160,12 +161,9 @@ class NewLists {
   }
 
   Vector FinishPlaces(const Vector& elements) {
-    StopCheck stop(scratch_.query, kCancelled);
+    StopCheck stop(scratch_.query, kListsCancelled);
     return Finish(CopyElements(scratch_, type_.value_field().type, elements, places.size(), [&](const auto& copy) {
-      for (uint64_t i = 0; i < places.size(); ++i) {
-        if (i % kElementBlock == 0) stop.Add(std::min(kElementBlock, places.size() - i) * sizeof(int64_t));
-        copy(i, places[i], 1);
-      }
+      ForElements(places.size(), stop, [&](uint64_t i) { copy(i, places[i], 1); });
     }, kNoGaps));
   }
   Vector Finish(const Vector& elements) {
@@ -201,7 +199,10 @@ void KeepOnce(std::pmr::vector<typename ListValues<Key>::Entry>& entries, KeyOrd
   });
   const auto rest = std::ranges::unique(entries, [&](const Entry& a, const Entry& b) { return !order(a.key, b.key); });
   entries.erase(rest.begin(), rest.end());
-  std::ranges::sort(entries, {}, &Entry::place);
+  std::ranges::sort(entries, [&](const Entry& a, const Entry& b) {
+    order.Count();
+    return a.place < b.place;
+  });
 }
 
 // The values of one list, for questions whether it has another one.
@@ -231,14 +232,13 @@ Vector OrderLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, st
   const FlatLists lists(scratch, *expr.left, values, count, selection);
   auto* resource = scratch.slots.get_allocator().resource();
   const auto& item = expr.type.value_field().type;
-  StopCheck stop(scratch.query, kCancelled);
+  StopCheck stop(scratch.query, kListsCancelled);
   NewLists out(scratch, slot, expr.type, count);
   auto& places = out.places;
   if (expr.value == kListReverses) {
     out.ForLists(lists, nullptr, [&](uint64_t row) {
       const auto run = lists.runs[row];
-      stop.Add(run.size * sizeof(int64_t));
-      for (auto i = run.size; i-- > 0;) places.push_back(run.first + i);
+      ForElements(run.size, stop, [&](uint64_t i) { places.push_back(run.first + run.size - 1 - i); });
     });
     return out.FinishPlaces(lists.elements);
   }
@@ -247,17 +247,17 @@ Vector OrderLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, st
     KeyOrder<Key> order(item, stop);
     using Entry = typename ListValues<Key>::Entry;
     const bool descends = expr.value & kListDescends;
+    const auto add_values = [&] { ForElements(list.entries.size(), stop, [&](uint64_t i) { places.push_back(list.entries[i].place); }); };
     out.ForLists(lists, nullptr, [&](uint64_t row) {
       const auto run = lists.runs[row];
       list.Read(item, lists.elements, run, stop);
       if (expr.value & kListOnce) {
         KeepOnce<Key>(list.entries, order);
-        for (const auto& entry : list.entries) places.push_back(entry.place);
-        return;
+        return add_values();
       }
       const auto add_nulls = [&] {
         if (list.entries.size() == run.size) return;
-        for (uint64_t i = 0; i < run.size; ++i) if (!IsValid(lists.elements, run.first + i)) places.push_back(run.first + i);
+        ForElements(run.size, stop, [&](uint64_t i) { if (!IsValid(lists.elements, run.first + i)) places.push_back(run.first + i); });
       };
       // Equal values keep their order.
       std::ranges::sort(list.entries, [&](const Entry& a, const Entry& b) {
@@ -265,7 +265,7 @@ Vector OrderLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, st
         return by ? (by < 0) != descends : a.place < b.place;
       });
       if (expr.value & kListNullsFirst) add_nulls();
-      for (const auto& entry : list.entries) places.push_back(entry.place);
+      add_values();
       if (!(expr.value & kListNullsFirst)) add_nulls();
     });
   });
@@ -279,7 +279,7 @@ Vector MeetLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, std
   const FlatLists first(scratch, *expr.left, left, count, selection), second(scratch, *expr.right, right, count, selection);
   auto* resource = scratch.slots.get_allocator().resource();
   const auto& item = expr.left->type.value_field().type;
-  StopCheck stop(scratch.query, kCancelled);
+  StopCheck stop(scratch.query, kListsCancelled);
   Vector result;
   WithKey(item, [&]<class Key>(Key) {
     ListValues<Key> a(resource), b(resource);
@@ -325,6 +325,7 @@ Vector FlattenLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
                     uint64_t count, Selection selection) {
   const auto values = Evaluate(scratch, *expr.left, batch, begin, count, selection);
   const FlatLists outer(scratch, *expr.left, values, count, selection);
+  StopCheck stop(scratch.query, kListsCancelled);  // One list can have billions of lists.
   // The lists inside are rows of their own, so that their elements get into one vector as well. They count from the first one that
   // the batch reads: a table can have more of them than a selection can number.
   uint64_t base = UINT64_MAX, end = 0;
@@ -335,16 +336,18 @@ Vector FlattenLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
   base = std::min(base, end);
   if (end - base > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "flatten has too many lists in one batch");
   std::pmr::vector<uint32_t> rows(scratch.slots.get_allocator().resource());
-  each_list([&](ListRun run) { for (uint64_t i = 0; i < run.size; ++i) rows.push_back(static_cast<uint32_t>(run.first - base + i)); });
+  each_list([&](ListRun run) { ForElements(run.size, stop, [&](uint64_t i) { rows.push_back(static_cast<uint32_t>(run.first - base + i)); }); });
   auto lists_inside = outer.elements;
   lists_inside.offset += base;
   if (lists_inside.nested_rows) lists_inside.nested_rows += base;
-  const BoundExpr inside{Op::CastPart, expr.type, true};
-  const FlatLists inner(scratch, inside, lists_inside, end - base, Selection(rows));
+  const BoundExpr element{Op::CastPart, expr.type, true};
+  const FlatLists inner(scratch, element, lists_inside, end - base, Selection(rows));
   const auto each_run = [&](uint64_t row, const auto& fn) {
     const auto lists = outer.runs[row];
-    for (auto i = lists.first; i < lists.first + lists.size; ++i)
-      if (inner.Has(i - base) && inner.runs[i - base].size) fn(inner.runs[i - base]);
+    ForElements(lists.size, stop, [&](uint64_t i) {
+      const auto inside = lists.first - base + i;
+      if (inner.Has(inside) && inner.runs[inside].size) fn(inner.runs[inside]);
+    });
   };
   NewLists out(scratch, slot, expr.type, count);
   // The lists in one list of a column mostly follow each other there. Then the new list has the same elements in the same place.
@@ -370,7 +373,6 @@ Vector FlattenLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
     each_run(row, [&](ListRun run) { total += run.size; });
     return ListRun{first, total - first};
   });
-  StopCheck stop(scratch.query, kCancelled);
   return out.Finish(CopyElements(scratch, expr.type.value_field().type, inner.elements, total, [&](const auto& copy) {
     uint64_t to = 0;
     outer.ForRows([&](uint64_t row) {
@@ -414,13 +416,16 @@ Vector ZipLists(KernelScratch& scratch, size_t slot, const BoundExpr& expr, std:
     together &= !size || std::ranges::all_of(lists, [&](const FlatLists& list) { return list.runs[row].first == first.runs[row].first && list.runs[row].size >= size; });
   });
   if (together) first.ForRows([&](uint64_t row) { nested.rows[row].row = first.runs[row].first; });
-  StopCheck stop(scratch.query, kCancelled);
+  StopCheck stop(scratch.query, kListsCancelled);
   for (size_t i = 0; i < lists.size(); ++i) {
     const auto& list = lists[i];
     const auto part = [&](uint64_t row) { return ListRun{list.runs[row].first, std::min<uint64_t>(list.runs[row].size, nested.rows[row].size)}; };
     nested.fields[1 + i] = together ? list.elements : CopyElements(scratch, expr.fields[i]->type.value_field().type, list.elements, total,
       [&](const auto& copy) { list.ForRows([&](uint64_t row) { CopyRun(copy, nested.rows[row].row, part(row), stop); }); },
-      [&](const auto& fill) { list.ForRows([&](uint64_t row) { for (auto e = part(row).size; e < nested.rows[row].size; ++e) fill(nested.rows[row].row + e); }); });
+      [&](const auto& fill) { list.ForRows([&](uint64_t row) { 
+        const auto there = part(row).size;
+        ForElements(nested.rows[row].size - there, stop, [&](uint64_t e) { fill(nested.rows[row].row + there + e); });
+      }); });
   }
   const auto& done = scratch.slots[slot];  // There can be more slots now, and in another place.
   return {.validity = done.validity.data(), .errors = failed ? done.errors.data() : nullptr, .nested_rows = nested.rows.data()};

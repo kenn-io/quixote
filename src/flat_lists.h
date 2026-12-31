@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include "kernels_ext.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_copy.h"
 
 namespace quixote::detail {
 // How many elements are done between two looks at whether the query is cancelled. One list can have billions of them.
 inline constexpr uint64_t kElementBlock = 1 << 16;
+inline constexpr const char* kListsCancelled = "a function over lists cancelled";
+// Calls fn(i) for each of so many elements.
+template <class Fn>
+void ForElements(uint64_t size, StopCheck& stop, const Fn& fn) {
+  for (uint64_t i = 0; i < size; ++i) {
+    if (i % kElementBlock == 0) stop.Add(std::min(kElementBlock, size - i) * sizeof(int64_t));
+    fn(i);
+  }
+}
 // The elements of a list: `size` from `first` on, in the vector that all lists of a batch share.
 struct ListRun {
   uint64_t first = 0, size = 0;
@@ -17,7 +28,7 @@ class FlatLists {
  public:
   FlatLists(KernelScratch& scratch, const BoundExpr& expr, const Vector& lists, uint64_t count, Selection selection)
       : runs(count, scratch.slots.get_allocator().resource()), type_(expr.type), item_(type_.value_field().type), lists_(lists),
-        count_(count), selection_(selection) {
+        count_(count), selection_(selection), query_(scratch.query) {
     if (lists.nested_column) ReadColumn();
     else if (lists.nested_rows && !ReadPlaces()) Gather(scratch, expr);  // The elements of empty lists have neither.
   }
@@ -34,7 +45,14 @@ class FlatLists {
 
  private:
   template <class Fn>
-  void ForLists(const Fn& fn) const { ForRows([&](uint64_t row) { if (Has(row)) fn(row); }); }
+  void ForLists(const Fn& fn) const {
+    // The lists in one long list are the rows here too.
+    StopCheck stop(query_, kListsCancelled);
+    ForRows([&](uint64_t row) {
+      stop.Add(sizeof(ListRun));
+      if (Has(row)) fn(row);
+    });
+  }
 
   void ReadColumn();
   // For lists that are places in one column or in one vector. False if some are not, as those that a group has collected.
@@ -46,6 +64,7 @@ class FlatLists {
   const Vector& lists_;
   const uint64_t count_;
   const Selection selection_;
+  const QueryState* const query_;
 };
 
 // Calls fn(read), where read(i) is a number as its type has it: a double, an integer of 64 bits, or an Int128 for a decimal.
