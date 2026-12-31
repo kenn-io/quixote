@@ -59,9 +59,15 @@ struct JoinPlan {
 struct JoinReplaySteps {
   uint64_t context_bytes = 2 << 20;
   uint32_t rows = 1024;
+  bool always = false;  // For tests: with a directory, each join goes to disk, also if it would fit.
   std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
 };
 inline thread_local JoinReplaySteps join_replay_steps;
+// For tests, as long as it lives: the joins of this thread go to disk.
+struct JoinsGoToDisk {
+  explicit JoinsGoToDisk(bool always = true) { join_replay_steps.always = always; }
+  ~JoinsGoToDisk() { join_replay_steps.always = false; }
+};
 
 // Whether a join reads its build side in the order of the scan below it, although nobody
 // needs that order for the result. The join then has fewer cache misses, and it indexes

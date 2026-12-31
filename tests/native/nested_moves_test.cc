@@ -6,6 +6,7 @@
 #include <numeric>
 
 #include "check.h"
+#include "join.h"
 #include "nested_rows.h"
 #include "quixote/error.h"
 #include "run_test.h"
@@ -196,6 +197,7 @@ void LargeRowsOfAJoinOnDisk(JoinType how) {
   Session session(runtime, 256ULL << 20);
   const auto query = session.FromTable(maker.Batches(keys, probe, {probe[0].size()}))
       .Join(session.FromTable(maker.Batches(schema, build, std::vector<size_t>(kRows / 500, 500))), {"k"}, {"k"}, how).Select({Col("t"), Col("v")});
+  const detail::JoinsGoToDisk always;
   auto stream = query.Stream({.memory_limit = 14 << 20});
   size_t rows = 0, nulls = 0, alone = 0;
   while (const auto batch = stream.Next()) {

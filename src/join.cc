@@ -1716,6 +1716,22 @@ class BuildStore {
     filter_insert_distinct_.clear();
   }
 
+  // Whether the keys are single integers. Then the index can take far less than usual.
+  bool SingleInteger() const { return integer_.enabled && plan_.right_keys.size() == 1; }
+  // What the index of so many rows takes, with its largest arrays beside the ones before. Most keys take about kIndexRow bytes
+  // for a row. Single integers without a null are known better, above all if they lie so close together in `range` that each
+  // value has a slot.
+  static constexpr uint64_t kIndexRow = 56, kClosestRow = 12;
+  uint64_t IndexBytes(uint64_t rows, size_t contexts, bool nulls, const KeyRange* range) const {
+    if (!SingleInteger() || nulls || !rows) return rows * kIndexRow;
+    const uint64_t keys = rows * (integer_.membership() ? sizeof(int64_t) : sizeof(int64_t) + sizeof(uint32_t));
+    if (range && Int128(range->high) - range->low < Int128(rows) * 2)
+      return keys + (uint64_t(range->high) - uint64_t(range->low) + 1) * sizeof(uint32_t);
+    // A table for each part, and beside it a list of the keys that doubles.
+    const uint64_t parts = std::min<uint64_t>({contexts, 8, (rows + 32767) / 32768}), each = (rows + parts - 1) / parts;
+    return std::min(rows * kIndexRow, keys + parts * (index_.GrowthBytes(each) + std::bit_ceil(each) / 2 * 3 * sizeof(Chain)));
+  }
+
   bool CanDeferIntegerKeys() const { return integer_.enabled && !integer_.membership(); }
   bool staged() const { return staged_; }
   size_t PrepareExtract(size_t contexts, QueryState& query) {
@@ -2650,8 +2666,11 @@ class GraceJoin {
     }
   }
 
+  ~GraceJoin() { Claim(0); }
   bool spilled() const { return spilled_; }
   bool settled() const { return settled_; }
+  // The index has its memory now.
+  void IndexIsBuilt() { if (claimed_.load(std::memory_order_relaxed)) Claim(0); }
   // Whether the store has the rows of the build side but not their integer keys.
   bool keys_wait() const { return keys_wait_; }
   void StartScanFilter(const JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource) {
@@ -2668,7 +2687,7 @@ class GraceJoin {
     std::array<int64_t, 32> sample;
     const auto n = filters.scan->SampleKeyBounds(filters.keys.front().source_column, sample);
     filter_ = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-        std::span(sample).first(n), index_bytes_ / index_row_bytes_, cap, resource.get());
+        std::span(sample).first(n), build_rows_, cap, resource.get());
   }
   std::shared_ptr<const RuntimeFilter> TakeScanFilter() { return std::move(filter_); }
 
@@ -2716,29 +2735,26 @@ class GraceJoin {
     }
     if (batch && batch->num_rows()) {
       staged_.push_back(*batch);
+      build_rows_ += batch->num_rows();
       if (!spilled_) {
-        // Include space for retained foreign keys, duplicate chains and index
-        // growth. Keep room for upstream scan buffers and probe output.
-        index_bytes_ += batch->num_rows() * index_row_bytes_;
         for (auto key : plan_.right_keys) {
           const auto& col = Columns(*batch)[key];
+          null_keys_ |= col.validity.size() != 0;
+          // The join keeps a copy of texts that belong to somebody else.
           if (batch->schema().fields[key].type.has_byte_offsets() && !col.values.ChargedTo(*budget_))
-            index_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
-                            StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
+            key_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
+                          StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
         }
         for (size_t c = 0; c < Columns(*batch).size(); ++c) {
           const auto& col = Columns(*batch)[c];
           owned_ &= col.ChargedTo(*budget_);
           staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
         }
-        if (may_settle_ || Pressure(index_bytes_ + probe_bytes_)) {
-          may_settle_ = MaySettleLater(store, filters);
-          spilled_ = !may_settle_;
-          if (spilled_) AddPartitions(0);
-        }
+        if (may_settle_ || steps_.always || !MayFit(store, right)) SettleOrSpill(store, filters);
       }
     } else if (!batch) {
       build_eof_ = true;
+      if (!spilled_ && !may_settle_ && !Fits(store)) SettleOrSpill(store, filters);
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
@@ -2816,7 +2832,7 @@ class GraceJoin {
     auto& part = parts_.back();
     if (part.null_keys) return EmitNullKeys(q, index, part, p);
     if (!chunk_ && part.depth < 3 && part.different_hashes &&
-        Full(part.build_rows * index_row_bytes_ + part.build->size())) {
+        Full(part.build_rows * BuildStore::kIndexRow + part.build->size())) {
       split_.emplace(std::move(part));
       parts_.pop_back();
       AddPartitions(split_->depth + 1);
@@ -2892,11 +2908,64 @@ class GraceJoin {
   bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
     const auto limit = budget_->state()->limit;
     if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
-    for (; ranged_ < staged_.size(); ++ranged_) {
-      store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
+    for (;; LookAtKeys(store)) {
       if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
+      if (ranged_ == staged_.size()) return true;
     }
-    return true;
+  }
+
+  // Those of one more batch.
+  void LookAtKeys(const BuildStore& store) {
+    store.VisitKeys(staged_[ranged_++], [&](int64_t value) { range_.Include(value); ++keys_; });
+  }
+
+  void SettleOrSpill(const BuildStore& store, const JoinFilters* filters) {
+    may_settle_ = !steps_.always && MaySettleLater(store, filters);
+    spilled_ = !may_settle_;
+    Claim(0);
+    if (spilled_) AddPartitions(0);
+  }
+
+  // What the index will take. Others leave that out when they look for free memory, so they have to hear of it before this join
+  // looks at them.
+  void Claim(uint64_t bytes) {
+    auto& all = budget_->state()->will_need;
+    if (const auto old = claimed_.exchange(bytes); bytes > old) all.fetch_add(bytes - old);
+    else if (bytes < old) all.fetch_sub(old - bytes);
+  }
+
+  // What the join finds free for its index, if `held` bytes of the used ones will be free by then. If its own rows and all others
+  // take half of the limit, that is nothing.
+  uint64_t FreeForIndex(uint64_t held = 0) const {
+    const auto& state = *budget_->state();
+    const auto used = std::min(state.Used(), state.limit), below = std::min(held, used);
+    // Until then the rows must still be able to go to disk.
+    if (used - below >= state.limit / 2 || (below && state.limit - used < state.limit / 8)) return 0;
+    const auto free = state.limit - (used - below), others = state.will_need.load() - claimed_.load();
+    return free - std::min(free, others);
+  }
+
+  // While rows come in, they can go to disk at any time. So wait unless the index cannot fit any more. The stages below hold
+  // much of their memory until their last row is out, such as a sort, and the index comes only after that.
+  bool MayFit(const BuildStore& store, const OutputState& right) {
+    Claim(store.IndexBytes(build_rows_, all_contexts_, null_keys_, nullptr) + key_bytes_);
+    const auto least = build_rows_ * (store.SingleInteger() && !null_keys_ ? BuildStore::kClosestRow : BuildStore::kIndexRow);
+    return least + key_bytes_ + probe_bytes_ < FreeForIndex(right.Held());
+  }
+
+  // With all rows, whether to keep them and make the index. That is for good: once the probe has begun, nothing of it can go to
+  // disk. So leave half of what is free for the others, and for the output.
+  bool Fits(const BuildStore& store) {
+    const auto fits = [&](const KeyRange* range) {
+      const auto index = store.IndexBytes(build_rows_, all_contexts_, null_keys_, range) + key_bytes_;
+      Claim(index);
+      return index + probe_bytes_ < FreeForIndex() / 2;
+    };
+    if (fits(nullptr)) return true;
+    if (!store.SingleInteger() || null_keys_) return false;
+    // It takes a moment to look at all keys, so only if it matters.
+    while (ranged_ < staged_.size()) LookAtKeys(store);
+    return fits(&range_);
   }
 
   void AddPartitions(uint8_t depth) {
@@ -3311,7 +3380,7 @@ class GraceJoin {
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * index_row_bytes_, build_reader_.offset() - chunk_begin_))) {
+    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * BuildStore::kIndexRow, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
@@ -3546,8 +3615,11 @@ class GraceJoin {
   uint64_t buffered_bytes_ = 0;
   size_t filter_key_ = 0;
   std::shared_ptr<RuntimeFilter> filter_;
-  static constexpr size_t index_row_bytes_ = 56;
-  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
+  // Of the build side: its rows, the texts to copy, and what this join has claimed for the index.
+  uint64_t build_rows_ = 0, key_bytes_ = 0;
+  std::atomic<uint64_t> claimed_{0};
+  bool null_keys_ = false;
+  uint64_t input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false, keys_wait_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;
@@ -4842,7 +4914,10 @@ class SpillableJoinState final : public JoinState {
 
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
-    if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
+    if (in_memory_) {
+      if (built.load(std::memory_order_acquire)) grace_.IndexIsBuilt();
+      return JoinState::Invoke(query, index, left, right, output, built, filters);
+    }
     // First what comes after the join, so that it does not run ahead.
     if (built && order_)
       if (const auto result = order_->Invoke(query, index, output); result != InvokeResult::Waiting || order_->rows().finished) return result;

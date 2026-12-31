@@ -409,8 +409,8 @@ struct SortMemory {
   const OutputState* input;
 };
 
-// What a sort has, and what it will ask for once it orders that. It has no other use for its rows, so the other sorts of the
-// query must not count on the same free memory. Each says what it needs before it looks at the others. So of two that take in
+// What a sort has, and what it will ask for once it orders that. It has no other use for its rows, so the other sorts and the
+// joins of the query must not count on the same free memory. Each says what it needs before it looks at the others. So of two that take in
 // rows at the same moment, at least one sees both.
 class SortClaims {
  public:
@@ -419,10 +419,10 @@ class SortClaims {
   SortClaims(const SortClaims&) = delete;
   SortClaims& operator=(const SortClaims&) = delete;
   void Has(uint64_t bytes) noexcept { Change(state_->in_sorts, has_, bytes); }
-  void Needs(uint64_t bytes) noexcept { Change(state_->sorts_need, needs_, bytes); }
+  void Needs(uint64_t bytes) noexcept { Change(state_->will_need, needs_, bytes); }
   void OnDisk(bool runs) noexcept { Change(state_->sorts_on_disk, runs_, runs); }
   uint64_t has() const noexcept { return has_; }
-  uint64_t OthersNeed() const noexcept { return state_->sorts_need.load() - needs_; }
+  uint64_t OthersNeed() const noexcept { return state_->will_need.load() - needs_; }
   uint64_t AllHave() const noexcept { return state_->in_sorts.load(); }
  private:
   static void Change(std::atomic<uint64_t>& all, uint64_t& own, uint64_t bytes) noexcept {
