@@ -25,16 +25,24 @@ struct ValueEncoding {
   // Not 0 for texts and bytes that are all as long, so that the file has no lengths: how many bytes each has there. The
   // reader puts a length before each one, and whatever comes after it sees them as in a BYTE_ARRAY.
   uint32_t fixed = 0;
-  bool uuid = false;  // The column has the texts of these UUIDs.
-  bool unmarked = false;  // The file has bytes and does not say what they are.
-  bool only_nulls = false;  // The file says that the column has no values.
+  // Each file has several of these for each column, so they are small.
+  bool uuid : 1 = false;  // The column has the texts of these UUIDs.
+  bool unmarked : 1 = false;  // The file has bytes and does not say what they are.
+  bool only_nulls : 1 = false;  // The file says that the column has no values.
   // More about `stored` numbers: whether they are integers and those of the column DOUBLE, whether they are UINT32 or UINT64,
-  // and how many ticks of the column one of them is, if they are days or the ticks of a coarser unit.
-  bool integers = false, no_sign = false;
-  int64_t factor = 1;
+  // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
+  bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
+  uint8_t thousandths = 0;
+  // How many ticks of the column one of them is.
+  int64_t factor() const {
+    int64_t ticks = days ? 86400 : 1;
+    for (int i = 0; i < thousandths; ++i) ticks *= 1000;
+    return ticks;
+  }
   // How many bytes each of them has in the column.
   uint32_t fixed_length() const { return uuid ? 36 : fixed; }
 };
+static_assert(sizeof(ValueEncoding) == 12);
 constexpr uint32_t kUuidBytes = 16;
 // Writes 36 characters: lower case, with hyphens. Texts have the same order as the bytes.
 void WriteUuid(const std::byte* from, std::byte* to);

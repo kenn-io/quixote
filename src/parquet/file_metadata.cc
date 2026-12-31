@@ -635,7 +635,7 @@ void WriteUuid(const std::byte* from, std::byte* to) {
 bool ConvertNumbers(Type to_type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
   const auto stored = encoding.stored;
   if (stored == kInt96Bytes) return ConvertInt96(to_type.unit(), from, to);
-  if (encoding.factor != 1) return stored == sizeof(int32_t) ? ToFinerTicks<int32_t>(encoding.factor, from, to) : ToFinerTicks<int64_t>(encoding.factor, from, to);
+  if (const auto factor = encoding.factor(); factor != 1) return stored == sizeof(int32_t) ? ToFinerTicks<int32_t>(factor, from, to) : ToFinerTicks<int64_t>(factor, from, to);
   if (encoding.integers) {
     if (stored == sizeof(int32_t)) return encoding.no_sign ? ToDoubles<uint32_t>(from, to) : ToDoubles<int32_t>(from, to);
     return encoding.no_sign ? ToDoubles<uint64_t>(from, to) : ToDoubles<int64_t>(from, to);
@@ -1952,11 +1952,14 @@ void ReadAs(const Type& want, const Type& type, ValueEncoding& encoding) {
   const auto time = [](const Type& t) { return t == Type::Date32 || t.id() == TypeId::Timestamp; };
   const bool known = type.integer_bits() ? want == Type::Float64 || (want == Type::Int64 && type.integer_bits() < 64) : (time(type) && want.id() == TypeId::Timestamp) || (type.is_time() && want.is_time()) || (type.is_duration() && want.is_duration());
   if (!known) throw EngineError(ErrorCode::Internal, "a Parquet column of type " + type.ToString() + " cannot be read as " + want.ToString());
-  const auto ticks = [](const Type& t) { return t == Type::Date32 ? Int128{1} : Int128{86400} * TicksPerSecond(t.unit()); };  // in a day
   ValueEncoding numbers{.bytes = 8, .big_endian = false, .stored = encoding.bytes, .no_sign = type.is_unsigned_integer()};
-  if (type.integer_bits()) numbers.integers = want == Type::Float64;
-  else numbers.factor = static_cast<int64_t>(ticks(want) / ticks(type));
-  if (numbers.factor != 1 || type.integer_bits()) encoding = numbers;
+  if (type.integer_bits()) {
+    numbers.integers = want == Type::Float64;
+  } else {
+    numbers.days = type == Type::Date32;
+    for (auto ticks = TicksPerSecond(want.unit()) / (numbers.days ? 1 : TicksPerSecond(type.unit())); ticks > 1; ticks /= 1000) ++numbers.thousandths;
+  }
+  if (numbers.factor() != 1 || type.integer_bits()) encoding = numbers;
 }
 
 // Fails unless a file holds a column as the table has it, or with a narrower type. A file can give the items of a
