@@ -37,6 +37,17 @@ def cut_rows(rows: list, bounds: list[tuple], time, known_at) -> list:
     return kept
 
 
+def valid_row(rows: list, bounds: list[tuple], time, known_at, most: int | None):
+    """The last row up to the beginning of a cut, of those that all its other bounds keep, or None. `rows` are in their order, and at most `most` nanoseconds old then."""
+    given = dict(bounds)
+    begins, ends = given.get("from", given.get("after")), given.get("through", given.get("before"))
+    if None in given.values() or ends is not None and compare(ends, begins) < 0:
+        return None
+    others = [(word, value) for word, value in bounds if word not in ("from", "after")]
+    there = [row for row in cut_rows(rows, others, time, known_at) if time(row) is not None and compare(time(row), begins) <= 0]
+    return there[-1] if there and (most is None or begins - time(there[-1]) <= most) else None
+
+
 def with_keys(rows: list, wanted: list, keys) -> list:
     """The rows whose series or key are the same as these values, so missing finds missing."""
     return [row for row in rows if all_same(keys(row), wanted)]

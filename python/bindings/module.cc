@@ -1515,19 +1515,23 @@ void Bind(nb::module_& module) {
        "The result has the keys in by once, and both times.")
     .def("window_join", [](const PyQuery& self, const PyQuery& other, nb::args aggregates, nb::object start, nb::object end,
                            nb::object on, nb::object by, std::string closed, nb::object left_on, nb::object right_on,
-                           nb::object left_by, nb::object right_by) {
+                           nb::object left_by, nb::object right_by, nb::object valid_at_start) {
       auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
         throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
       auto functions = Functions(aggregates, "window_join() takes each aggregate as an argument of its own, not as a list or a name");
       TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
+      if (nb::isinstance<nb::bool_>(valid_at_start)) range.valid_at_start = nb::cast<bool>(valid_at_start);
+      else range.valid_at_start = true, range.valid_for = FrameEdge(valid_at_start);
       return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
           std::move(left_time), std::move(right_time), std::move(functions), std::move(range)), self.session);
     }, "other"_a, "aggregates"_a, nb::kw_only(), "start"_a.none(), "end"_a.none(), "on"_a = nb::none(), "by"_a = nb::none(),
        "closed"_a = "both", "left_on"_a = nb::none(), "right_on"_a = nb::none(), "left_by"_a = nb::none(),
-       "right_by"_a = nb::none(),
+       "right_by"_a = nb::none(), "valid_at_start"_a = false,
        "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
        "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
+       "valid_at_start=True also takes the last row before the start, which was still valid then, unless one lies\n"
+       "exactly at the start. Instead of True it can be a length of time: how old that row may be at the start.\n"
        "Neither input needs an order. All rows stay, in their order.")
     .def("fill_gaps", [](const PyQuery& self, std::string on, nb::object by, nb::object every, nb::object carry,
                          nb::object zero, nb::object within) {

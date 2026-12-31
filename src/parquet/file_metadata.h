@@ -95,9 +95,13 @@ class FooterColumns {
 
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
-  FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
-                std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns,
-                std::shared_ptr<MemoryLedger>);
+  FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources> sources,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns made_up,
+                std::shared_ptr<MemoryLedger> ledger)
+      : FooterColumns(std::move(footer), footer_bytes, std::move(sources), std::move(rows), std::move(positions),
+                      std::move(made_up), std::move(ledger), nullptr) {}
+  // The same with more columns, whose leaves are among those of `all`.
+  FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
@@ -121,8 +125,13 @@ class FooterColumns {
     double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
   };
   Extent ExtentOf(size_t column, size_t group) const;
+  const Source& source(size_t column) const { return (*sources_)[column]; }
 
  private:
+  // `counted` holds the same footer, and its bytes are part of the memory that it has reported.
+  FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns,
+                std::shared_ptr<MemoryLedger>, std::shared_ptr<const FooterColumns> counted);
   struct Column {
     std::vector<ColumnRange> ranges;
     // The bounds side by side. In the footer they are too far apart to go through quickly.
@@ -135,6 +144,7 @@ class FooterColumns {
   const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
     return footer_.get() + positions_[group * slots_ + leaf.slot];
   }
+  std::shared_ptr<const FooterColumns> counted_;
   std::shared_ptr<const uint8_t[]> footer_;
   size_t footer_bytes_;
   std::shared_ptr<const Sources> sources_;
@@ -167,11 +177,18 @@ struct FileLayout {
   Schema schema;
   std::vector<ValueEncoding> encodings;
   int64_t footer_start;
-  std::vector<std::vector<NestedLeaf>> leaves;
+  std::vector<std::vector<NestedLeaf>> leaves;  // Of a column that is not nested only if it is a field of a struct.
   std::shared_ptr<const FooterColumns> columns;
   // The other columns of the file, if nobody has chosen some and Quixote cannot read these.
   std::shared_ptr<const UnreadColumns> unread;
+  // The definition level of the values of a column that is not nested.
+  int16_t Definition(size_t c) const { return leaves[c].empty() ? schema.fields[c].nullable : leaves[c].front().path.definition; }
 };
+// The same with a column for each field, see ScanPlan::WithFields. The types are those of `scan`. The groups of a FileMetadata
+// still refer to the old columns.
+FileLayout WithFields(const FileLayout& file, std::span<const FieldPath> fields, const Schema& scan);
+// The new column for a field, with the type that it has in `schema`.
+Field ColumnOf(const FieldPath& field, const Schema& schema);
 struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
   uint32_t footer_bytes;
