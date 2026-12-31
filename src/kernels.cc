@@ -213,6 +213,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow && !expr.text.empty()) return "a time or a length of time does not fit into " + expr.text;
   if (expr.can_overflow) {
     const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
     return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
@@ -570,6 +571,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   Vector left;
   if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
     left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (expr.op == Op::Cast && KeepsLanes(expr)) return left;
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its

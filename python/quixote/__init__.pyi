@@ -9,7 +9,7 @@ from typing import Any, Final, Literal, Never, TypeAlias, TypedDict, overload
 __version__: str
 _ScanPath: TypeAlias = str | _PathLike[str]
 _Bytes: TypeAlias = int | str
-_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _time | _Decimal
+_Scalar: TypeAlias = int | float | str | bytes | bool | _date | _time | _timedelta | _Decimal
 _Operand: TypeAlias = Expr | _Scalar
 _Boolean: TypeAlias = Expr | bool
 _Selection: TypeAlias = str | _Operand
@@ -45,6 +45,7 @@ class TypeId(_Enum):
     Int32 = 4
     TIME32 = 23
     TIME64 = 24
+    DURATION = 25
 
 class Type:
     int8: Final[Type]
@@ -98,6 +99,8 @@ class Type:
     def timestamp(unit: Literal["s", "ms", "us", "ns"], tz: str | None = None) -> Type: ...
     @staticmethod
     def time(unit: Literal["s", "ms", "us", "ns"]) -> Type: ...
+    @staticmethod
+    def duration(unit: Literal["s", "ms", "us", "ns"]) -> Type: ...
     @property
     def unit(self) -> Literal["s", "ms", "us", "ns"] | None: ...
     @property

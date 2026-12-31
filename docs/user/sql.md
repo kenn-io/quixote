@@ -631,8 +631,28 @@ is special about some of them.
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
   dividing elapsed days by 7 toward zero, matching DuckDB); nanosecond inputs
   floor to the target unit rather than rounding through microseconds.
-- Subtracting two timestamps (`ts1 - ts2`) is not supported yet because the
-  engine has no `INTERVAL` column type; use `date_diff(unit, start, end)`.
+- **The difference of two times.** `dropoff - pickup` is an `INTERVAL`: a length of time, such
+  as `33 days 01:30:00.5`. Dates and timestamps can be mixed, and two `TIME` values work, too.
+  Two dates give the number of days between them, a `BIGINT`, as in DuckDB and PostgreSQL.
+  You can compare lengths, sort, group and join by them, store them in a table, and use
+  `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
+
+  ```sql
+  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+  FROM trips
+  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+  GROUP BY zone;
+  ```
+
+  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+  days, and `hour`, `minute` and `second` are those beside the days.
+- **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
+  microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
+  `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
+  comparison a month counts as 30 days, as in DuckDB and PostgreSQL. A text column cannot be
+  cast to `INTERVAL`, and a text constant can.
 
 Not supported yet: unquoted columns named `current_date` or
 `current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
@@ -725,7 +745,7 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
 - `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
-  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  distance is a number, or an `INTERVAL` for dates, timestamps, times and intervals. Integer
   and decimal keys take only integer and decimal distances, so write `0.5` and
   not `5e-1`. DuckDB compares those keys in floating point instead. As in
   PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB

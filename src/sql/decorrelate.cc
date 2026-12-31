@@ -218,6 +218,12 @@ bool IsIntervalOrMultiple(const ExprAst& ast) {
   return ast.kind == ExprKind::Interval || (ast.kind == ExprKind::Binary && ast.text == "*" && FindInterval(ast));
 }
 
+// A constant INTERVAL as a value.
+BoundVal IntervalAsValue(const ExprAst& ast, bool compared = false) {
+  const auto type = Type::Duration(TimeUnit::Micro);
+  return {LitTicks(MicrosOfInterval(ast, compared), type), type, false, nullptr};
+}
+
 bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& cols,
                          const ExprAst& ast, std::chrono::sys_days& out) {
   if (ast.kind == ExprKind::Date) {
@@ -1914,6 +1920,11 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
         st, {RewriteUntypedNullExpr(std::move(val.expr), target), target, false, val.literal_ast, {}, val.has_param});
   }
   if (val.type == target) return val;
+  // The number of a length depends on its unit, which nobody sees.
+  if (val.type.is_duration() && IsNumeric(target))
+    Fail(pos, "cannot cast an INTERVAL to a number; use epoch(x) for its seconds, or x / INTERVAL 1 MINUTE", ErrorCode::Type);
+  if (IsNumeric(val.type) && target.is_duration())
+    Fail(pos, "cannot cast a number to INTERVAL; use to_seconds(n) or n * INTERVAL 1 MINUTE", ErrorCode::Type);
   const detail::PlaceScope here(PlaceOf(pos));
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
@@ -1984,7 +1995,7 @@ Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted,
 }
 
 bool QuotedStringCoercesTo(const Type& t) {
-  return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
+  return t.is_date() || t.has_unit() || t.id() == TypeId::Decimal128 ||
          t == Type::Boolean || t.is_binary();
 }
 
@@ -2066,6 +2077,36 @@ void RequireSameFields(const Type& a, const Type& b, Position pos) {
 }
 
 // Two values that are compared.
+std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);
+
+// Whether a calculation has a length of time in it, or the difference of two times as its result.
+bool IsAboutLengths(const std::string& op, const BoundVal& l, const BoundVal& r) {
+  if ((l.type.is_duration() && !l.is_untyped_null) || (r.type.is_duration() && !r.is_untyped_null)) return true;
+  if (op != "-") return false;
+  const auto time = [](const BoundVal& v) { return !v.is_untyped_null && (v.type.id() == TypeId::Timestamp || v.type.is_time()); };
+  const auto fits = [&](const BoundVal& v) { return time(v) || v.is_untyped_null || v.type.is_date() || IsQuotedStringLiteral(v); };
+  return (time(l) && fits(r)) || (time(r) && fits(l));
+}
+
+BoundVal BindLengths(PlannerState& st, const std::string& op, BoundVal l, BoundVal r, Position pos) {
+  const auto open = [](const BoundVal& v) { return v.is_untyped_null || IsQuotedStringLiteral(v); };
+  const bool scales = op == "*" || op == "/";
+  // What has no type gets the one that goes with the other side.
+  if (open(l)) l = CoerceTo(st, std::move(l), scales && r.type.is_duration() ? Type::Float64 : r.type, pos);
+  if (open(r)) r = CoerceTo(st, std::move(r), scales && l.type.is_duration() ? Type::Float64 : l.type, pos);
+  const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
+  if (op == "-" && instant(l.type) && instant(r.type)) std::tie(l, r) = UnifyPair(st, std::move(l), std::move(r), pos);
+  const auto apply = [&](const Expr& a, const Expr& b) {
+    return op == "+" ? a.Add(b) : op == "-" ? a.Subtract(b) : op == "*" ? a.Multiply(b) : op == "/" ? a.Divide(b) : op == "//" ? a.IntDivide(b) : a.Modulo(b);
+  };
+  try {  // The engine has the rules for the types.
+    const auto type = detail::BindSelect(detail::BindInput({{{"l", l.type}, {"r", r.type}}, {}}), {apply(Col("l"), Col("r"))}).schema.fields.front().type;
+    return {apply(l.expr, r.expr), type, false, nullptr, {}, l.has_param || r.has_param};
+  } catch (const EngineError& error) {
+    Fail(pos, error.what(), error.code());
+  }
+}
+
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, pos);
   return UnifyValues(st, std::move(a), std::move(b), pos);
@@ -2075,6 +2116,8 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // precision and scale, because the engine compares mixed-scale decimals exactly and a
 // shared type may need more than 38 digits.
 std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  // The engine compares lengths in the unit of the column if the constant allows that.
+  if (!a.is_untyped_null && !b.is_untyped_null && a.type.is_duration() && b.type.is_duration()) return {std::move(a), std::move(b)};
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
@@ -3383,8 +3426,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       return {std::move(expr), t, false, &ast};
     }();
 
-    case ExprKind::Interval:
-      Fail(ast.pos, "INTERVAL can only be added to or subtracted from a DATE or TIMESTAMP");
+    case ExprKind::Interval: return IntervalAsValue(ast);
 
     case ExprKind::Param: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       const size_t idx = static_cast<size_t>(ast.param_index - 1);
@@ -3540,20 +3582,29 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         ConstTimestamp cts;
         if (TryExtractConstTimestamp(st, cols, ast, cts)) return ConstTimestampValue(cts, ast.pos);
         const bool lhs_intv = IsIntervalOrMultiple(ast.args[0]);
-        if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract temporal value from INTERVAL");
+        if (lhs_intv && (op == "-" || IsIntervalOrMultiple(ast.args[1])))
+          return BindLengths(st, op, BindExpr(st, ast.args[0], cols, group_env, windows), BindExpr(st, ast.args[1], cols, group_env, windows), ast.pos);
         std::vector<const ExprAst*> factors;
         const auto& intv = *FindInterval(lhs_intv ? ast.args[0] : ast.args[1], &factors);
-        if (!intv.args.empty()) Fail(intv.pos, "an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY", ErrorCode::NotImplemented);
         const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
+        if (!intv.args.empty()) {
+          if (auto length = BindExpr(st, dt_ast, cols, group_env, windows); length.type.is_duration())
+            return BindLengths(st, op, std::move(length), BindExpr(st, ast.args[lhs_intv ? 0 : 1], cols, group_env, windows), ast.pos);
+          Fail(intv.pos, "an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY", ErrorCode::NotImplemented);
+        }
         const std::string unit = NormalizeIntervalUnit(intv.text, intv.pos, "interval");
         const bool date_only = IsDateOnlyIntervalUnit(unit);
         auto dt = BindExpr(st, dt_ast, cols, group_env, windows, date_only ? Type::Date32 : Type::TimestampUs());
         if (dt.is_untyped_null)
           dt = CoerceTo(st, std::move(dt), date_only ? Type::Date32 : Type::TimestampUs(), ast.pos);
+        if (dt.type.is_duration()) {
+          auto interval = BindExpr(st, ast.args[lhs_intv ? 0 : 1], cols, group_env, windows);
+          return lhs_intv ? BindLengths(st, op, std::move(interval), std::move(dt), ast.pos) : BindLengths(st, op, std::move(dt), std::move(interval), ast.pos);
+        }
         if (dt.literal_ast && dt.literal_ast->kind == ExprKind::String)
           dt = CoerceTo(st, std::move(dt), Type::TimestampUs(), ast.pos);
         if (!dt.type.is_date() && dt.type.id() != TypeId::Timestamp)
-          Fail(ast.pos, "INTERVAL arithmetic requires DATE or TIMESTAMP operand");
+          Fail(ast.pos, "INTERVAL arithmetic requires DATE, TIMESTAMP or INTERVAL operand");
         int64_t cnt = ParseSqlInt64(intv.extra, intv.pos);
         if (op == "-") cnt = NegateIntervalCount(cnt, ast.pos);
         int64_t checked = 0;
@@ -3583,8 +3634,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {dt.expr.DateAddInterval(unit, std::move(count)), out_type, false, nullptr, {}, has_param};
       }();
-      auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
-      auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
+      const bool compares = op == "=" || op == "!=" || op.starts_with("<") || op.starts_with(">") || op.starts_with("is_");
+      const auto side = [&](const ExprAst& arg) {
+        return compares && IsInterval(arg) ? IntervalAsValue(arg, true) : BindExpr(st, arg, cols, group_env, windows);
+      };
+      auto l = side(ast.args[0]);
+      auto r = side(ast.args[1]);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         NarrowComparisonLiterals(l, r);
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
@@ -3608,6 +3663,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         }
+        if (IsAboutLengths(op, l, r)) return BindLengths(st, op, std::move(l), std::move(r), ast.pos);
         // A NULL or a parameter added to a date, or subtracted from one, is a number of days, as in DuckDB.
         // Only a date can have a date subtracted from it, so that one is left to take the date's type below.
         if (op == "+" && l.is_untyped_null && r.type.is_date()) l = CoerceTo(st, std::move(l), Type::Int64, ast.pos);
@@ -3676,11 +3732,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                : (std::max(l.type.precision() - l.type.scale(), r.type.precision() - r.type.scale()) + scale + 1);
           return {std::move(res), Type::Decimal128(std::min(38, prec), scale), false, nullptr};
         }
-        if (op == "-" && l.type.id() == TypeId::Timestamp && r.type.id() == TypeId::Timestamp) {
-          Fail(ast.pos,
-               "timestamp subtraction requires an interval type (not yet supported); use date_diff(unit, start, end)",
-               ErrorCode::NotImplemented);
-        }
         auto [lu, ru] = UnifyPair(st, std::move(l), std::move(r), ast.pos);
         if (op == "+") {
           Expr res = lu.expr.Add(ru.expr);
@@ -3740,9 +3791,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     }();
 
     case ExprKind::Between: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-      std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
-                                  BindExpr(st, ast.args[1], cols, group_env, windows),
-                                  BindExpr(st, ast.args[2], cols, group_env, windows)};
+      const auto side = [&](const ExprAst& arg) { return IsInterval(arg) ? IntervalAsValue(arg, true) : BindExpr(st, arg, cols, group_env, windows); };
+      std::array<BoundVal, 3> ops{side(ast.args[0]), side(ast.args[1]), side(ast.args[2])};
       if (const auto steps = ast.flag2 ? std::nullopt : StepComparison::Find(st, ops[0], std::span(ops).subspan(1), cols, ast.pos)) {
         Expr res = steps->Between();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
@@ -3896,7 +3946,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::vector<BoundVal> items;
       items.reserve(ast.args.size() - 1);
       for (size_t i = 1; i < ast.args.size(); ++i) {
-        items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
+        items.push_back(IsInterval(ast.args[i]) ? IntervalAsValue(ast.args[i], true) : BindExpr(st, ast.args[i], cols, group_env, windows, hint));
       }
       // A test of many ranges would cost more than the function and one look into a list.
       if (const auto steps = items.size() > 4 ? std::nullopt : StepComparison::Find(st, probe, items, cols, ast.pos)) {
@@ -4160,6 +4210,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
               return "TIMESTAMP";
             case TypeId::kTime32: case TypeId::kTime64:
               return t.unit() == TimeUnit::Nano ? "TIME_NS" : "TIME";
+            case TypeId::kDuration: return "INTERVAL";
             case TypeId::kList: case TypeId::kLargeList:
               return self(self, t.value_field().type) + "[]";
             case TypeId::kMap:

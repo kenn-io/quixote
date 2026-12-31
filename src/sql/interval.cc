@@ -238,4 +238,13 @@ IntervalValue ReadInterval(const ExprAst& ast, const std::string& what) {
   return value;
 }
 
+int64_t MicrosOfInterval(const ExprAst& ast, bool compared) {
+  const auto [months, days, micros] = ReadInterval(ast, "a length of time");
+  if (months && !compared)
+    Fail(ast.pos, "an INTERVAL with months or years has no fixed length, so it can only be added to a DATE or TIMESTAMP, subtracted from one, or compared with another INTERVAL");
+  const auto total = (months * 30 + days) * kDay + micros;
+  if (total < INT64_MIN || total > INT64_MAX) Fail(ast.pos, "an INTERVAL is longer than 292,000 years");
+  return static_cast<int64_t>(total);
+}
+
 }  // namespace quixote::sql

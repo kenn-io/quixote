@@ -215,7 +215,7 @@ bool ReduceLanes(const BoundExpr& expr, const Vector& values, uint64_t count, Se
     ReduceFloat<double>(values, count, selection, expr.op, state);
     return true;
   }
-  if (!(type.integer_bits() && type != Type::UInt64) && !(type == Type::Date32 && (minimum || maximum))) return false;
+  if (!(type.integer_bits() && type != Type::UInt64) && !((type == Type::Date32 || type.has_unit()) && (minimum || maximum))) return false;
   if (minimum || maximum) {
     Extremes<int64_t>(values, count, selection, minimum ? &state : nullptr, maximum ? &state : nullptr);
     return true;
@@ -443,7 +443,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         continue;
       }
       if ((expr.op == Op::Min || expr.op == Op::Max) &&
-          (type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp)) {
+          (type.integer_bits() || type.is_date() || type.has_unit())) {
         auto* minimum = &state[c];
         Accumulator* maximum = nullptr;
         if (c + 1 < plan.values.size()) {

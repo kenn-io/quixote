@@ -297,10 +297,10 @@ map key flag. Readers that ignore this metadata use their own offset widths.
 Each selected nested column is assembled one row group at a time against the
 query memory limit. Reduce the row group size when writing very large values.
 
-A file can also have columns of a type that is not in this table, such as INTERVAL.
-SQL reads the other columns, and a query that needs such a column fails and names
-it. `SELECT *` needs all of them. Leave some out with `SELECT * EXCLUDE (name)`, or
-name the columns that you want. In Python and C++, pass the columns to read to the scan.
+A file can also have columns of a type that is not in this table, such as the
+INTERVAL of Parquet with its months. SQL reads the other columns, and a query that needs such
+a column fails and names it. `SELECT *` needs all of them. Leave some out with
+`SELECT * EXCLUDE (name)`, or name the columns that you want. In Python and C++, pass the columns to read to the scan.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
@@ -314,6 +314,7 @@ name the columns that you want. In Python and C++, pass the columns to read to t
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96, from older versions of Impala, Hive and Spark, reads as microseconds without a time zone. Further digits, which files of Impala and Hive can have, are cut off. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Time | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), legacy TIME_MILLIS or legacy TIME_MICROS. Values keep the unit of the file. Whether the file marks them as UTC makes no difference. | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), marked as local and not as UTC. `TIME(0)` is written in milliseconds. A value outside of the day is an error. |
+| Duration, the `INTERVAL` of SQL | INT64, if the Arrow schema in the file says so, as in files from PyArrow, Polars and pandas. Without that schema, as for other readers, it is a number | INT64, with the Arrow schema beside it. The unit is kept |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |

@@ -1989,10 +1989,7 @@ class Parser {
       const Position p = Peek().pos;
       std::string op = Advance().text;
       auto right = ParseMul();
-      if (left.kind == ExprKind::Interval && !left.args.empty()) {
-        if (op == "-") Fail(p, "cannot subtract temporal value from INTERVAL");
-        std::swap(left, right);
-      }
+      if (left.kind == ExprKind::Interval && !left.args.empty() && op == "+" && right.kind != ExprKind::Interval) std::swap(left, right);
       left = AddTerm(std::move(left), std::move(op), std::move(right), p);
     }
     return left;
@@ -2000,11 +1997,9 @@ class Parser {
 
   // left + right or left - right. The parts of INTERVAL '1 year 2 months' apply in turn.
   ExprAst AddTerm(ExprAst left, std::string op, ExprAst right, Position p) {
-    if (left.kind == ExprKind::Interval && right.kind == ExprKind::Interval)
-      Fail(p, "adding two intervals is not supported; write them as one, as in INTERVAL '1 month 2 days'",
-           ErrorCode::NotImplemented);
-    if (left.kind == ExprKind::Interval && op == "+") std::swap(left, right);
-    if (right.kind == ExprKind::Interval && !right.args.empty()) {
+    const bool both = left.kind == ExprKind::Interval && right.kind == ExprKind::Interval;
+    if (left.kind == ExprKind::Interval && op == "+" && !both) std::swap(left, right);
+    if (right.kind == ExprKind::Interval && !right.args.empty() && !both) {
       for (auto& part : right.args) left = AddTerm(std::move(left), op, std::move(part), p);
       return left;
     }

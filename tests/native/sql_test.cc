@@ -3725,14 +3725,6 @@ void IntervalsAndDateDiffSqlTests() {
   CHECK(IntValues(r, 3) == (std::vector<std::optional<int64_t>>{1, 1, std::nullopt}));
   CHECK(IntValues(r, 4) == (std::vector<std::optional<int64_t>>{12, 0, std::nullopt}));
   CHECK(IntValues(r, 5) == (std::vector<std::optional<int64_t>>{30, -524940, std::nullopt}));
-
-  bool threw_not_impl = false;
-  try {
-    (void)s.Sql("SELECT ts - TIMESTAMP '2024-01-01 00:00:00' FROM dt").Collect();
-  } catch (const EngineError& err) {
-    threw_not_impl = err.code() == ErrorCode::NotImplemented;
-  }
-  CHECK(threw_not_impl);
 }
 
 // DESCRIBE, SHOW TABLES and EXPLAIN build a Utf8 result through MakeUtf8Table.

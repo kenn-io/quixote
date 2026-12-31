@@ -89,6 +89,14 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = ticks;
     return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
   }
+  if ((from.is_duration() || from.is_time()) && to.is_duration()) {
+    int64_t ticks;
+    const auto part = TicksPerSecond(from.unit()) / TicksPerSecond(to.unit());
+    if (part > 1) ticks = static_cast<int64_t>(input) / part;  // toward zero, so that a length and its negative stay equally long
+    else if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), to.unit(), ticks)) return false;
+    result = ticks;
+    return true;
+  }
   if (from == Type::Date32 && to.id() == TypeId::Timestamp) {
     int64_t ticks;
     if (__builtin_mul_overflow(static_cast<int64_t>(input), 86400LL * TicksPerSecond(to.unit()), &ticks)) return false;
@@ -545,7 +553,7 @@ bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selecti
     });
     return true;
   }
-  if (!type.integer_bits() && !type.is_floating() && !type.is_date() && !type.is_time() && type.id() != TypeId::Timestamp)
+  if (!type.integer_bits() && !type.is_floating() && !type.is_date() && !type.has_unit())
     return false;
   const auto each = [&](auto add) {
     static constexpr std::array<uint32_t, kLaneBlock> kFirst{};
@@ -644,6 +652,6 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
 }
 
 void ThrowSumOverflow(const Place& sum) {
-  ThrowAt(sum, ErrorCode::Invalid, "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it");
+  ThrowAt(sum, ErrorCode::Invalid, "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. For lengths of time, add up their seconds, as in sum(epoch(x))");
 }
 }  // namespace quixote::detail

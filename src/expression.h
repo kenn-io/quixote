@@ -611,7 +611,9 @@ using NestedKeys = std::vector<std::optional<Type>>;
 NestedKeys NestedTypes(const Schema& schema);
 // The input with keys for its nested columns, and the plan with values again for such keys.
 BoundPlan BindNestedKeys(const BoundPlan& input);
+// The sum or average of lengths of time is a number until then, and `types` has its Duration.
 BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
+std::shared_ptr<const BoundExpr> LengthFromTicks(std::shared_ptr<const BoundExpr> number, const Type& type);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);

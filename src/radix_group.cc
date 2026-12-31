@@ -90,8 +90,7 @@ inline bool StagesRowState(const BoundExpr& agg) { return StoresBytes(agg.op) &&
 namespace {
 // Whether LoadLanes has all of a value.
 bool HasLane(const Type& type) {
-  return (type.integer_bits() && type != Type::UInt64) || type.is_floating() || type.is_date() || type.is_time() ||
-      type.id() == TypeId::Timestamp;
+  return (type.integer_bits() && type != Type::UInt64) || type.is_floating() || type.is_date() || type.has_unit();
 }
 }  // namespace
 

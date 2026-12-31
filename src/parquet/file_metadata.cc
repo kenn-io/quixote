@@ -1202,6 +1202,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   encodings.push_back(encoding);
   if (hint && type == Type::Utf8 && (hint->kind == TypeId::kLargeUtf8 || hint->kind == TypeId::kLargeBinary)) type = Type::LargeUtf8();
   if (hint && type == Type::Binary() && hint->kind == TypeId::kLargeBinary) type = Type::LargeBinary();
+  if (hint && type == Type::Int64 && hint->kind == TypeId::kDuration) type = Type::Duration(hint->unit);
   return {f.name, type, nullable};
 }
 

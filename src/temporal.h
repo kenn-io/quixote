@@ -19,6 +19,7 @@ constexpr int64_t TicksPerSecond(TimeUnit unit) {
   }
   return 1000000;
 }
+constexpr TimeUnit FinerUnit(TimeUnit a, TimeUnit b) { return TicksPerSecond(a) >= TicksPerSecond(b) ? a : b; }
 // Ticks of a date, timestamp or time of day per day.
 inline int64_t TicksPerDay(const Type& type) {
   if (type == Type::Date32) return 1;
@@ -89,6 +90,21 @@ inline __int128 AddMonths(int64_t ticks, int64_t months, int64_t ticks_per_day) 
 }
 
 inline size_t FormatTemporal(int64_t value, const Type& type, char* buf) {
+  if (type.is_duration()) {
+    // As DuckDB does: "33 days 01:30:00.5", and "-33 days -01:30:00.5" for as long before.
+    char* p = buf;
+    const auto day = 86400 * TicksPerSecond(type.unit());
+    const auto days = value / day, rest = value % day;
+    if (days) {
+      p = std::to_chars(p, p + 24, days).ptr;
+      const std::string_view name = days == 1 || days == -1 ? " day" : " days";
+      std::memcpy(p, name.data(), name.size());
+      p += name.size();
+      if (!rest) return static_cast<size_t>(p - buf);
+      *p++ = ' ';
+    }
+    return static_cast<size_t>(p - buf) + FormatTemporal(rest, Type::Time(type.unit()), p);
+  }
   char* p = buf;
   const auto write2 = [&](uint64_t v) {
     *p++ = static_cast<char>('0' + v / 10);
