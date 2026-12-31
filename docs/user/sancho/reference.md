@@ -472,7 +472,7 @@ stand at the end of an input or a table, and every table below can use them:
 | in `each row of trades` | `paid`, like a column | |
 | in a table of groups of `trades` | `max(paid)`, or a definition behind `by` | `vwap` |
 | for many rows of `trades`, `let near = trades of …` | `max(near.paid)` | `near.vwap` |
-| for one row of `trades`, `let t = last(trades of …)` | `t.paid` | |
+| for one row of `trades`, `let t = last(trades of …)` | `t.paid`, missing if there is no such row | |
 
 - **They are no columns.** Nothing is calculated for one that nobody uses. `keep over` makes a column of it.
 - **A definition can be a row,** as `quote` above. Then `quote.bid` is a value.

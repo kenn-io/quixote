@@ -131,6 +131,7 @@ struct Node {
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.
+  bool accepted = false;               // Of an Otherwise in a definition. It was checked where it stands, and can be of no use where that is used.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;
@@ -237,7 +238,8 @@ Program Parse(std::string_view text, Uses& uses);
 class WrittenOut {
  public:
   using At = std::function<NodePtr(const Node&, WrittenOut&)>;
-  WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at);
+  // `accepted` says that the body has been checked where it stands.
+  WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at);
   // For the aggregates over the rows that the body is about: one more condition, and the name of these rows. Both can be null.
   NodePtr Body(const Node& body, const Node* also = nullptr, const Node* over = nullptr);
   // A copy of what the caller has written. That keeps its place.
@@ -251,6 +253,7 @@ class WrittenOut {
   Uses& uses_;
   const std::uint32_t use_;
   const std::size_t most_levels_;
+  const bool accepted_;
   const At at_;
   const Node *also_ = nullptr, *over_ = nullptr;
   std::size_t written_ = 0;

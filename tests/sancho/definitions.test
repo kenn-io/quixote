@@ -353,6 +353,106 @@ sym utf8  closing float64?  small float64?
 A  20.0  14.0
 B  NULL  NULL
 
+# The name of a row in a body is that of no other row or value where it is used.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define q = 1
+  define higher = count(quotes as q where q.sym == sym and q.bid > bid)
+
+table result: each row of quotes
+  keep q
+  let o = last(quotes of sym before ts)
+  hindsight a = higher
+  hindsight b = o.higher
+----
+sym utf8  ts timestamp(ns, UTC)  q int64  a int64  b int64?
+A  2026-01-05 14:31:00+00  1  2  NULL
+A  2026-01-05 14:36:00+00  1  1  2
+A  2026-01-05 14:49:00+00  1  0  1
+
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define higher = count(quotes as q where q.sym == sym and q.bid > bid)
+
+table result: each row of quotes
+  let q = last(quotes of sym before ts)
+  hindsight a = higher
+  hindsight b = q.higher
+  c = q.bid
+----
+sym utf8  ts timestamp(ns, UTC)  a int64  b int64?  c float64?
+A  2026-01-05 14:31:00+00  2  NULL  NULL
+A  2026-01-05 14:36:00+00  1  2  10.0
+A  2026-01-05 14:49:00+00  0  1  14.0
+
+# Of a row that is not there a definition is missing, as a column is. What was accepted where it stands works also where a value is known to be there.
+statement ok
+CREATE TABLE costs AS SELECT * FROM (VALUES (1, 'A', 5.0::DOUBLE), (2, 'A', NULL), (3, 'B', NULL)) AS t(id, sym, fee)
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each row of costs
+  let following = costs[id + 1]
+  a = paid
+  b = seen
+  c = following.paid
+  d = following.high
+  e = following.id
+----
+id int64  a float64  b float64  c float64?  d int64?  e int64?
+1  5.0  5.0  0.0  0  2
+2  0.0  1.5  0.0  0  3
+3  0.0  1.5  NULL  NULL  NULL
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each group of costs by sym
+  keep total
+  b = total(where fee is present)
+----
+sym utf8  total float64  b float64
+A  5.0  5.0
+B  0.0  0.0
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each row of costs where fee is present
+  keep paid
+  a = seen
+----
+id int64  paid float64  a float64
+1  5.0  5.0
+
 # The condition is for the rows of the table, also if each of them looks into another one.
 statement ok
 CREATE TABLE limits AS SELECT * FROM (VALUES ('A', 10.0::DOUBLE), ('B', 4.0)) AS t(sym, most)
@@ -1108,6 +1208,64 @@ table r: each row of trades
 ----
 line 18, column 34: the rows need a name for a measure
     write for example `let near = …` above, and then `near.vwap`
+
+# An `otherwise` without brackets, beside another definition.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define x = bid - wide otherwise 0
+table r: each row of quotes
+  y = x
+----
+line 7, column 25: `otherwise` can be read in two ways here
+    write `(bid - wide) otherwise 0`, or `bid - (wide otherwise 0)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define x = wide otherwise bid + 1
+table r: each row of quotes
+  y = x
+----
+line 7, column 19: `otherwise` can be read in two ways here
+    write `wide otherwise (bid + 1)`, or `(wide otherwise bid) + 1`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  measure top = max(wide)
+  measure x = 1 if count() > 5 else top otherwise 0
+table r: one group of quotes
+  keep x
+----
+line 8, column 41: `otherwise` can be read in two ways here
+    write `(1 if count() > 5 else top) otherwise 0`, or `1 if count() > 5 else (top otherwise 0)`
+
+program error NotImplemented
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define higher = count(quotes as q where q.bid > bid)
+table r: each row of quotes
+  hindsight y = count(quotes as q where q.higher > 0)
+----
+line 7, column 25: a lookup in a condition about other rows is not supported yet
+    in `higher`, used in line 9, column 43
 
 # Only a measure takes a condition, and nothing else.
 program error Invalid

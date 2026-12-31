@@ -31,7 +31,8 @@ the third one gives them to the engine. DuckDB makes the tables for both. The ni
 
 In about a third of the random programs, some calculations stand in functions: values of columns, keys of groups and the delay of an input.
 `roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series. In about as many,
-some calculations stand in a `define` or a `measure` of the table that they read.
+some calculations stand in a `define` or a `measure` of the table that they read. The checker has to make the same core of the program with functions and
+definitions and of the one without. Some programs lack a pair of brackets, most often beside an `otherwise`.
 
 ## No program looks ahead
 

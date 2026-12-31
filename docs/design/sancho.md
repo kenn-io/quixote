@@ -231,8 +231,11 @@ of many of its rows. A use means the tree of `E` in brackets, and is written out
 for types, missing values or later data either.
 
 - **Each name in `E` is settled in `T`:** a row of a condition inside of `E`, a column of `T`, a definition of `T` above it, or a value or a table
-  of the program above it. At the use, the columns are those of the row or the rows for which `E` is asked.
+  of the program above it. At the use, the columns are those of the row or the rows for which `E` is asked. A row with a name in
+  `E` is another one than a row with the same name at the use.
 - `E` is checked where it stands, also if nobody uses it: for `define` as a line of `each row of T`, for `measure` as one of `one group of T`.
+  What was accepted there works at each use. So an `otherwise` in it can be of no use where a value is known to be there.
+- **Of a row that is not there, `r.d` is missing,** as a column of it is. It means `E if r is present else missing`.
 - `define` is a value of one row and looks at no neighbors. It can be a row of another table. `measure` is not the same as a column:
   it is computed from the members each time, so `m` for a group of groups is right where a mean of means is not.
 - `m(where C)` adds `C` to the condition of each aggregate in `E` that goes over the rows of `T`.

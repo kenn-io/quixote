@@ -98,8 +98,8 @@ NodePtr WithDepth(Node node, std::size_t most_levels) {
   return std::make_unique<Node>(std::move(node));
 }
 
-WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, At at)
-    : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), at_(std::move(at)), moved_{{0, use_}} {
+WrittenOut::WrittenOut(Uses& uses, Use use, std::size_t most_levels, bool accepted, At at)
+    : uses_(uses), use_(static_cast<std::uint32_t>(uses.size())), most_levels_(most_levels), accepted_(accepted), at_(std::move(at)), moved_{{0, use_}} {
   uses_.push_back(std::move(use));
 }
 NodePtr WrittenOut::Body(const Node& body, const Node* also, const Node* over) {
@@ -125,7 +125,8 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
             .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .lower_word = node.lower_word,
-            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .first = node.first, .sign = node.sign,
+            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias,
+            .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
   for (const auto& part : node.parts) made.parts.push_back(copy(part));
   if (const auto& along = node.along) {
@@ -961,7 +962,7 @@ class Parser {
       value->bracketed = true;
       return value;
     };
-    auto node = WrittenOut(declared_.uses, {std::make_shared<const std::string>(name), at}, most_levels_, argument).Body(*function.body);
+    auto node = WrittenOut(declared_.uses, {std::make_shared<const std::string>(name), at}, most_levels_, false, argument).Body(*function.body);
     node->first = node->sign = first;
     node->bracketed = true;
     return node;
