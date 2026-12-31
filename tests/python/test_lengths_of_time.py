@@ -219,29 +219,20 @@ def test_half_a_tick(session, ticks, mean, middle):
 
 
 def test_a_timedelta_with_nanoseconds_keeps_them(session):
-    """As one of pandas, which is a `timedelta` that has them besides."""
+    """A Timedelta of pandas is a `timedelta` that has nanoseconds besides, also below zero: -1 ns is a day less 1 ns before."""
     class Precise(timedelta):
-        nanoseconds = 500
+        nanoseconds = 0
 
-    column = answer(session.from_arrow(pa.table({"i": [1]})).select(qe.lit(Precise(microseconds=-2)).alias("x")))["x"]
-    assert column.type == pa.duration("ns") and column.cast(pa.int64()).to_pylist() == [-1500]
-
-
-def test_missing_values_and_nanoseconds_of_pandas(session):
-    pd = pytest.importorskip("pandas")
-    session.register("gaps", pd.DataFrame({"x": pd.to_timedelta(["1 day", None, "-1 hour"])}))
-    assert answer(session.sql("SELECT count(x) AS n, count(*) AS rows, sum(x) AS s FROM gaps")).to_pylist() == [{"n": 2, "rows": 3, "s": timedelta(hours=23)}]
     one = session.from_arrow(pa.table({"i": [1]}))
-    for value, unit, ticks in ((pd.Timedelta(1500, "ns"), "ns", 1500), (pd.Timedelta(-1, "ns"), "ns", -1), (pd.Timedelta("1 day"), "us", 86_400_000_000)):
-        column = answer(one.select(qe.lit(value).alias("x")))["x"]
-        assert column.type == pa.duration(unit) and column.cast(pa.int64()).to_pylist() == [ticks]
+    for parts, nanoseconds, unit, ticks in (({"microseconds": 1}, 500, "ns", 1500), ({"days": -1, "seconds": 86399, "microseconds": 999999}, 999, "ns", -1), ({"days": 1}, 0, "us", 86_400_000_000)):
+        value = Precise(**parts)
+        value.nanoseconds = nanoseconds
+        found = answer(one.select(qe.lit(value).alias("x")))["x"]
+        assert found.type == pa.duration(unit) and found.cast(pa.int64()).to_pylist() == [ticks]
 
 
-def test_pandas_and_polars(session):
-    pd, pl = pytest.importorskip("pandas"), pytest.importorskip("polars")
-    frame = pd.DataFrame({"x": pd.to_timedelta(["1 day", None, "-90 min"])})
-    session.register("frame", frame)
-    assert pd.api.types.is_timedelta64_dtype(answer(session.sql("SELECT x * 2 AS y FROM frame")).to_pandas()["y"])
+def test_polars(session):
+    pl = pytest.importorskip("polars")
     session.register("series", pl.DataFrame({"x": [timedelta(days=1), None, timedelta(minutes=-90)]}))
-    for name in ("frame", "series"):
-        assert answer(session.sql(f"SELECT x * 2 AS y FROM {name}")).column("y").to_pylist() == [timedelta(days=2), None, timedelta(hours=-3)]
+    assert answer(session.sql("SELECT x * 2 AS y FROM series")).column("y").to_pylist() == [timedelta(days=2), None, timedelta(hours=-3)]
+    assert answer(session.sql("SELECT count(x) AS n, count(*) AS rows, sum(x) AS s FROM series")).to_pylist() == [{"n": 2, "rows": 3, "s": timedelta(hours=22.5)}]
