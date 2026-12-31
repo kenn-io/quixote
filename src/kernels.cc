@@ -3,6 +3,7 @@
 #include "kernels_visit.h"
 #include "expression_reuse.h"
 #include "list_join.h"
+#include "list_reduce.h"
 #include "list_search.h"
 #include "list_series.h"
 #include "map_pack.h"
@@ -195,6 +196,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
+  if (expr.op == Op::ListReduce)
+    return expr.type.integer_bits() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -263,7 +266,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
       if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
-      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
@@ -560,6 +563,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))

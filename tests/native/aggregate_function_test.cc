@@ -876,6 +876,8 @@ void Names() {
   CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("a b"); }, ErrorCode::Invalid), "letters, digits and underscores"));
+  CHECK(Has(ErrorOf([&] { scalar("list_max"); }, ErrorCode::Invalid), "built-in function with that name"));
+  scalar("list_median");  // The error for this name tells another way, but there is no such function.
   scalar("acme_f");
   CHECK(Has(ErrorOf([&] { add("ACME_F"); }, ErrorCode::Invalid), "a scalar function with that name"));
   CHECK(Has(ErrorOf([&] { scalar("Acme_Sum"); }, ErrorCode::Invalid), "an aggregate function with that name"));

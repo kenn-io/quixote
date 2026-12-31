@@ -1,0 +1,276 @@
+# list_max and its relatives make one value of the elements of each list, as the aggregate of the same name does of rows.
+statement ok
+CREATE TABLE posts AS
+SELECT * FROM (VALUES
+  (1, [3, NULL, 1], ['b', NULL, 'a'], [{'name': 'sql', 'n': 4}, {'name': NULL, 'n': 9}], MAP {'x': 1.5, 'y': 2.25}),
+  (2, [], [], [NULL, {'name': 'c++', 'n': 1}], MAP {'z': -1.25}),
+  (3, NULL, NULL, NULL, NULL),
+  (4, [NULL, NULL], [NULL], [], MAP {}),
+  (5, [2, 4, 6, 8], ['', 'arrow', ''], [{'name': 'arrow', 'n': NULL}], MAP {'x': NULL, 'y': 0.5})) AS v(id, l, t, tags, m)
+
+query
+SELECT id, list_max(l) AS most, list_min(l) AS least, list_sum(l)::BIGINT AS total, list_avg(l) AS mean, list_count(l) AS n FROM posts ORDER BY id
+----
+id int64  most int64  least int64  total int64  mean float64  n int64
+1         3           1            4            2.0           2
+2         NULL        NULL         NULL         NULL          0
+3         NULL        NULL         NULL         NULL          NULL
+4         NULL        NULL         NULL         NULL          0
+5         8           2            20           5.0           4
+
+query
+SELECT id, list_first(l) AS first, list_last(l) AS last, list_any_value(l) AS one, list_first(t) AS t1, list_last(t) AS t2, list_any_value(t) AS t3 FROM posts ORDER BY id
+----
+id int64  first int64  last int64  one int64  t1 utf8  t2 utf8  t3 utf8
+1         3            1           3          b        a        b
+2         NULL         NULL        NULL       NULL     NULL     NULL
+3         NULL         NULL        NULL       NULL     NULL     NULL
+4         NULL         NULL        NULL       NULL     NULL     NULL
+5         2            8           2          ""       ""       ""
+
+query
+SELECT id, list_max(t) AS most, list_min(t) AS least, list_count(t) AS n, list_string_agg(t) AS joined FROM posts ORDER BY id
+----
+id int64  most utf8  least utf8  n int64  joined utf8
+1         b          a           2        b,a
+2         NULL       NULL        0        NULL
+3         NULL       NULL        NULL     NULL
+4         NULL       NULL        0        NULL
+5         arrow      ""          3        ,arrow,
+
+# A list without elements has an empty text, but one with NULLs alone has none.
+query
+SELECT id, array_to_string(t, '-') AS t, array_to_string(l, ', ') AS l, array_to_string(t, '') AS bare FROM posts ORDER BY id
+----
+id int64  t utf8   l utf8      bare utf8
+1         b-a      3, 1        ba
+2         ""       ""          ""
+3         NULL     NULL        NULL
+4         NULL     NULL        NULL
+5         -arrow-  2, 4, 6, 8  arrow
+
+# The names that DuckDB has for any aggregate.
+query
+SELECT id, list_aggregate(l, 'max') AS a, list_aggr(l, 'SUM')::BIGINT AS b, array_aggregate(l, 'mean') AS c, array_aggr(l, 'count') AS d, aggregate(l, 'first') AS e FROM posts ORDER BY id
+----
+id int64  a int64  b int64  c float64  d int64  e int64
+1         3        4        2.0        2        3
+2         NULL     NULL     NULL       0        NULL
+3         NULL     NULL     NULL       NULL     NULL
+4         NULL     NULL     NULL       0        NULL
+5         8        20       5.0        4        2
+
+query
+SELECT list_aggregate(l, 'string_agg') AS a, list_aggregate(l, 'string_agg', ' + ') AS b, list_aggregate(t, 'group_concat', '|') AS c, list_aggregate(t, 'listagg') AS d FROM posts WHERE id IN (1, 5) ORDER BY id
+----
+a utf8   b utf8         c utf8   d utf8
+3,1      3 + 1          b|a      b,a
+2,4,6,8  2 + 4 + 6 + 8  |arrow|  ,arrow,
+
+# Elements of structs and maps, and lists that the query makes.
+query
+SELECT id, list_max(map_values(m)) AS price, list_sum(map_values(m)) AS total, list_max(map_keys(m)) AS k, list_max(tags).n AS n, list_min(tags).name AS name, list_count(tags) AS tags FROM posts ORDER BY id
+----
+id int64  price decimal128(3, 2)  total decimal128(38, 2)  k utf8  n int64  name utf8  tags int64
+1         2.25                    3.75                     y       9        sql        2
+2         -1.25                   -1.25                    z       1        c++        1
+3         NULL                    NULL                     NULL    NULL     NULL       NULL
+4         NULL                    NULL                     NULL    NULL     NULL       0
+5         0.50                    0.50                     y       NULL     arrow      1
+
+query
+SELECT id, list_max(l[2:3]) AS slice, list_sum(l || [10])::BIGINT AS more, list_sum([id, l[1], 5])::BIGINT AS row, list_max(['x', t[1]]) AS text, list_max(CASE WHEN id < 4 THEN l ELSE [id] END) AS v FROM posts ORDER BY id
+----
+id int64  slice int64  more int64  row int64  text utf8  v int64
+1         1            14          9          x          3
+2         NULL         10          7          x          NULL
+3         NULL         NULL        8          x          NULL
+4         NULL         10          9          x          4
+5         6            30          12         x          5
+
+query
+SELECT id % 2 AS odd, list_sum(list(id ORDER BY id))::BIGINT AS total, list_max(list(t ORDER BY id)) AS texts, list_string_agg(list(id::VARCHAR ORDER BY id)) AS ids FROM posts GROUP BY id % 2 ORDER BY odd
+----
+odd int64  total int64  texts list<item: utf8>  ids utf8
+0          6            [NULL]                  2,4
+1          9            ["b", NULL, "a"]        1,3,5
+
+query
+SELECT list_sum(range(1, 101))::BIGINT AS a, list_avg(range(5)) AS b, list_max(generate_series(DATE '2026-01-01', DATE '2026-03-15', INTERVAL 1 MONTH)) AS c, list_count(string_split('a,b,,c', ',')) AS d
+----
+a int64  b float64  c timestamp(us)      d int64
+5050     2.0        2026-03-01 00:00:00  4
+
+# Each type gives what the aggregate gives.
+query
+SELECT list_sum([1::TINYINT, 2])::BIGINT AS a, list_sum([1.5, 2.25]) AS b, list_sum([1.5::DOUBLE, 2.25]) AS c, list_sum([1.5::FLOAT, 2.25::FLOAT]) AS d, list_sum([true, false, true, NULL])::BIGINT AS e, list_sum([200::UTINYINT, 100::UTINYINT])::BIGINT AS f
+----
+a int64  b decimal128(38, 2)  c float64  d float64  e int64  f int64
+3        3.75                 3.75       3.75       2        300
+
+query
+SELECT list_avg([1::TINYINT, 2]) AS a, list_avg([1.5, 2.25]) AS b, list_avg([0.1::FLOAT, 0.2::FLOAT]) AS c, list_avg([9223372036854775807, 9223372036854775807]) AS d, list_avg([18446744073709551615::UBIGINT, 1::UBIGINT]) AS e
+----
+a float64  b float64  c float64            d float64              e float64
+1.5        1.875      0.15000000223517418  9.223372036854776e+18  9.223372036854776e+18
+
+query
+SELECT list_max([DATE '2026-01-02', DATE '2025-01-01']) AS a, list_min([TIMESTAMP '2026-01-02 10:00:00', NULL]) AS b, list_max([true, false]) AS c, list_min(['b'::BLOB, 'a'::BLOB]) AS d,
+       list_max([1.5::FLOAT, -2.5::FLOAT]) AS e, list_max([18446744073709551615::UBIGINT, 1::UBIGINT]) AS f, list_min([-9223372036854775807, 5]) AS g, list_max([TIME '10:00:00', TIME '09:00:00']) AS h
+----
+a date32    b timestamp(us)      c boolean  d binary  e float32  f uint64              g int64               h time64(us)
+2026-01-02  2026-01-02 10:00:00  true       0x61      1.5        18446744073709551615  -9223372036854775807  10:00:00
+
+# A NaN is the greatest number.
+query
+SELECT list_max(['nan'::DOUBLE, 1, 'inf'::DOUBLE]) AS a, list_min([1, 'nan'::DOUBLE, NULL]) AS b, list_min(['nan'::DOUBLE]) AS c, list_min(['inf'::DOUBLE, NULL]) AS d, list_max(['-inf'::DOUBLE, NULL]) AS e, list_sum(['inf'::DOUBLE, '-inf'::DOUBLE]) AS f
+----
+a float64  b float64  c float64  d float64  e float64  f float64
+nan        1.0        nan        inf        -inf       nan
+
+# A sum of doubles goes from the first element to the last.
+query
+SELECT list_sum([1e16::DOUBLE, 1, -1e16]) AS a, list_sum([1e16::DOUBLE, -1e16, 1]) AS b
+----
+a float64  b float64
+0.0        1.0
+
+query
+SELECT list_max([[1, NULL], [1, 2]]) AS a, list_min([[1, 5], NULL, [1, 2]]) AS b, list_max([{'a': 1, 'b': 'x'}, {'a': 2, 'b': 'w'}]) AS c, list_any_value([NULL, [3]]) AS d, list_first([[1], [2]]) AS e, list_max([[], [NULL]]::INTEGER[][]) AS f
+----
+a list<item: int64>  b list<item: int64>  c struct<a: int64, b: utf8>  d list<item: int64>  e list<item: int64>  f list<item: int32>
+[1, NULL]            [1, 2]               {a: 2, b: "w"}               [3]                  [1]                  [NULL]
+
+query
+SELECT list_bool_and([true, false]) AS a, list_bool_or([false, true]) AS b, list_bool_and([true, NULL]) AS c, list_bool_or([NULL]::BOOLEAN[]) AS d, list_bool_and([]::BOOLEAN[]) AS e, list_aggregate([true], 'bool_or') AS f
+----
+a boolean  b boolean  c boolean  d boolean  e boolean  f boolean
+false      true       true       NULL       NULL       true
+
+# In a condition, an order, a group, an aggregate and a join.
+query
+SELECT id, list_max(l) AS most FROM posts WHERE list_sum(l) > 3 ORDER BY list_min(l) DESC
+----
+id int64  most int64
+5         8
+1         3
+
+query
+SELECT list_count(l) AS n, count(*) AS rows, sum(list_sum(l))::BIGINT AS total FROM posts GROUP BY list_count(l) ORDER BY n NULLS LAST
+----
+n int64  rows int64  total int64
+0        2           NULL
+2        1           4
+4        1           20
+NULL     1           NULL
+
+query
+SELECT a.id, b.id AS other FROM posts a JOIN posts b ON list_max(a.l) = b.id + 1 ORDER BY a.id, b.id
+----
+id int64  other int64
+1         2
+
+# Only a sum that a row needs can fail.
+query
+SELECT CASE WHEN id = 1 THEN 0 ELSE list_sum(l)::BIGINT END AS a FROM (VALUES (1, [9223372036854775807, 1]), (2, [9223372036854775807, -1])) AS v(id, l) ORDER BY id
+----
+a int64
+0
+9223372036854775806
+
+query
+SELECT list_sum(l)::BIGINT AS a FROM (SELECT * FROM (VALUES (1, [9223372036854775807, 1]), (2, [9223372036854775807, 1, -1])) AS v(id, l) WHERE id = 2) w
+----
+a int64
+9223372036854775807
+
+# DuckDB has a sum of 128 bits for integers, and the text of a list in a list.
+skipif duckdb
+statement error Invalid
+SELECT list_sum([9223372036854775807, 1])
+----
+a sum of integers does not fit into 64 bits
+
+query
+SELECT list_sum([9223372036854775807, 1]::DECIMAL(38, 0)[]) AS a, list_sum([-9223372036854775807, -1])::BIGINT AS b
+----
+a decimal128(38, 0)  b int64
+9223372036854775808  -9223372036854775808
+
+statement error Invalid
+SELECT list_sum([99999999999999999999999999999999999999::DECIMAL(38, 0), 1])
+----
+decimal sum overflow
+
+# An empty list and a bare NULL have no type of their own in DuckDB either. They take that of what they meet.
+query
+SELECT list_max([]) IS NULL AS a, list_sum([]) IS NULL AS b, list_count([]) AS c, list_max(NULL) IS NULL AS d, list_sum([NULL]) IS NULL AS e, array_to_string([], ',') AS f, list_first(NULL) IS NULL AS g
+----
+a boolean  b boolean  c int64  d boolean  e boolean  f utf8  g boolean
+true       true       0        true       true       ""      true
+
+query
+SELECT coalesce(list_max([]), DATE '2026-01-01') AS a, coalesce(list_first([NULL]), 'x') AS b, coalesce(list_any_value([NULL, NULL]), 2.5) AS c
+----
+a date32    b utf8  c decimal128(2, 1)
+2026-01-01  x       2.5
+
+query
+SELECT max(x) AS a, list_max(list(x)) AS b FROM (SELECT list_max(l) AS x FROM posts) v
+----
+a int64  b int64
+8        8
+
+statement error Type
+SELECT list_sum(t) FROM posts
+----
+list_sum requires a list of numbers, got
+
+statement error Type
+SELECT list_max(id) FROM posts
+----
+list_max requires a list, got
+
+statement error Type
+SELECT list_bool_and(l) FROM posts
+----
+list_bool_and requires a list of booleans, got
+
+statement error Invalid
+SELECT list_max(l, 2) FROM posts
+----
+list_max requires 1 argument
+
+statement error Invalid
+SELECT array_to_string(t) FROM posts
+----
+array_to_string requires a list and a separator
+
+# DuckDB takes all of its aggregates.
+skipif duckdb
+statement error NotImplemented
+SELECT list_median(l) FROM posts
+----
+list_median is not supported; a subquery takes any aggregate, as in (SELECT median(x) FROM unnest(l) AS u(x))
+
+query
+SELECT id, (SELECT median(x) FROM unnest(l) AS u(x)) AS middle FROM posts ORDER BY id
+----
+id int64  middle float64
+1         2.0
+2         NULL
+3         NULL
+4         NULL
+5         5.0
+
+# DuckDB takes all of its aggregates.
+skipif duckdb
+statement error NotImplemented
+SELECT list_aggregate(l, 'stddev') FROM posts
+----
+list_aggregate has no aggregate 'stddev'
+
+statement error Invalid
+SELECT list_aggregate(l, t[1]) FROM posts
+----
+requires a constant string literal

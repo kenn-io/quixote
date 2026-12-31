@@ -188,6 +188,9 @@ Expr detail::ExprAccess::ListPosition(Expr list, Expr value) {
 Expr detail::ExprAccess::ListAny(Expr list, Expr value, int64_t orders) {
   return Make({Op::ListAny, {}, orders, {}, list.node_, value.node_});
 }
+Expr detail::ExprAccess::ListReduce(Expr list, Op aggregate, std::string separator, bool empty_text) {
+  return Make({.op = Op::ListReduce, .name = std::move(separator), .value = static_cast<int64_t>(aggregate), .left = list.node_, .length = empty_text});
+}
 Expr detail::ExprAccess::PartsOfMinute(Expr value, int64_t parts) {
   return Make({Op::Second, {}, parts, Type::Int64, value.node_});
 }
@@ -883,6 +886,16 @@ Type ConditionalType(Binding& yes, Binding& no) {
   return type;
 }
 
+}  // namespace
+
+Type AggregateType(Op op, const Type& value) {
+  if (op == Op::Min || op == Op::Max || op == Op::AnyValue || IsBitwiseAggregate(op)) return value;
+  if (IsVariance(op) || op == Op::Avg || (op == Op::Sum && value.is_floating())) return Type::Float64;
+  if (op == Op::Sum && value.id() == TypeId::Decimal128) return Type::Decimal128(38, value.scale());
+  return op == Op::Sum && value.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
+}
+
+namespace {
 bool IsAggregate(Op op) {
   return IsVariance(op) || IsBitwiseAggregate(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
          op == Op::Count || op == Op::CountRows || StoresBytes(op) || op == Op::KeepNumber || IsDistinctAggregate(op) ||
@@ -1100,12 +1113,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
       if (IsBitwiseAggregate(node.op) && !child.field.type.integer_bits())
         throw EngineError(ErrorCode::Type, "bitwise aggregate requires integer input");
-      if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
-        result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
-      if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
-      if (IsVariance(node.op) || node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
-        result->type = binding.field.type = Type::Float64;
-      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue || IsBitwiseAggregate(node.op)) result->type = binding.field.type = child.field.type;
+      result->type = binding.field.type = AggregateType(node.op, child.field.type);
       if (KeepsKey(node.op) && node.type.is_nested()) result->type = binding.field.type = node.type;  // reads keys
       result->left = child.expr;
       result->exact_sum = node.op == Op::Sum && result->type.integer_bits() && !SumAlwaysFits(*child.expr);
@@ -1355,6 +1363,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
           throw EngineError(ErrorCode::Type, std::string(name) + " requires a compatible " + (item.is_nested() ? "" : "scalar ") + "needle");
       }
     }
+    return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::ListReduce) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto op = static_cast<Op>(node.value);
+    const char* const name = op == Op::Count ? "list_count" : op == Op::Sum ? "list_sum" : op == Op::Avg ? "list_avg" : op == Op::Min ? "list_min"
+                           : op == Op::Max ? "list_max" : op == Op::AnyValue ? "list_any_value" : "list_string_agg";
+    if (!left.field.type.is_list()) throw EngineError(ErrorCode::Type, std::string(name) + " requires a list");
+    const auto& item = left.field.type.value_field().type;
+    // A sum of booleans counts those that are true.
+    if (op == Op::StringAgg ? !item.has_byte_offsets() : (op == Op::Sum || op == Op::Avg) && !Numeric(item) && (op == Op::Avg || item != Type::Boolean))
+      throw EngineError(ErrorCode::Type, std::string(name) + " does not take the elements of a " + left.field.type.ToString());
+    result->left = left.expr;
+    result->value = node.value;
+    result->text = node.name;
+    result->length = node.length;
+    result->nullable = left.field.nullable || op != Op::Count;
+    result->type = op == Op::StringAgg ? item : AggregateType(op, item);
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
   }();
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
