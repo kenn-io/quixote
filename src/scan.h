@@ -234,6 +234,7 @@ struct UnreadColumn {
   std::string name, type, why;  // The type as the file or the data call it, and a sentence for an error.
   bool is_struct;
   ErrorCode code = ErrorCode::NotImplemented;
+  bool no_values = false;  // Its type has none, as that of a column of only None in PyArrow.
   bool operator==(const UnreadColumn&) const = default;
 };
 using UnreadColumns = std::vector<UnreadColumn>;
@@ -341,6 +342,9 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Whether the metadata say that no row has a null in this column. False if they do not tell.
   virtual bool HasNoNulls(size_t /*column*/) const { return false; }
+  // Whether it is known before the first row that this column has no value at all: its type has none, or there are rows and all are
+  // null. False for a column of another type without any row.
+  virtual bool HasNoValues(size_t /*column*/) const { return false; }
   // Whether Next leaves out rows of the source even if the query has no condition.
   virtual bool HidesRows() const { return false; }
   // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.

@@ -116,6 +116,8 @@ struct QueryAccess {
   // Whether no row of the query can have a null in this column, by the schema, the metadata of the files or the buffers of a table.
   // False if a look at the rows would have to tell.
   static bool HasNoNulls(const Query&, std::string_view column);
+  // Whether no row has a value there, see ScanPlan::HasNoValues(). This looks at the nulls of a table in memory.
+  static bool HasNoValues(const Query&, std::string_view column);
   static const struct QueryData& Data(const Query&);
   static const std::shared_ptr<const struct QueryData>& Share(const Query&);
   static Query Of(std::shared_ptr<const struct QueryData>);

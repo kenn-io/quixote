@@ -1961,6 +1961,18 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  bool HasNoValues(size_t column) const override {
+    const auto batches = table_->rows ? table_->open(std::span(&column, 1)) : nullptr;
+    if (!batches) return false;
+    CheckBatches(*batches, table_->schema, std::span(&column, 1));
+    return std::ranges::all_of(batches->arrays, [&](const auto& batch) {
+      const auto& values = *batch.children[batches->places[0]];
+      if (values.null_count >= 0 || values.n_buffers < 1 || !values.buffers[0]) return values.null_count == values.length;
+      for (int64_t row = 0; row < values.length; ++row)  // Nobody has counted them.
+        if (bits::GetBit(static_cast<const uint8_t*>(values.buffers[0]), values.offset + row)) return false;
+      return true;
+    });
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);
   }
