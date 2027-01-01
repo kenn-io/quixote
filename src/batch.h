@@ -266,4 +266,21 @@ uint64_t ExportTableBuffers(const Table& table);
 enum class Needed : uint8_t { No, AsText, AsNumbers, AsStored };
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input, bool check = true, std::span<const Needed> needed = {}, size_t threads = 1);
+// Each batch that goes from one stage to the next costs a few microseconds and wakes threads. That is more than it takes to copy a small
+// one. So if a table has at least kManyBatches with at most SmallBytes() on average, a step copies some of them into one. Only the
+// columns count that the query reads. Batches of 128 KiB gained from it with sorts and joins, and some of 200 KiB lost.
+inline constexpr uint64_t kManyBatches = 16;
+// If the next stage can keep the copies as they are, a sort takes up to twice the memory, for it would only point to the rows of the
+// table. With batches of 100 KiB it got a third faster for that, with 25 KiB two to three times, and with fewer bytes up to 20 times.
+constexpr uint64_t SmallBytes(bool copies_stay) { return copies_stay ? 32 << 10 : 128 << 10; }
+// How large that one is. The order of some results follows from it, so it does not depend on how many threads there are, nor on the
+// memory that is free right now.
+uint64_t JoinedBytes(const BudgetState& budget);
+// Whether the next stage can keep the copies of all rows, `row_bytes` for each. A sort keeps them all, while it only points to the batches
+// of the table, and from a third of the memory on it may have to write them to disk. So all `tables` of a query whose copies can stay
+// share a quarter of it. What the stage notes for each row counts too.
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes);
+// Copies the rows of these batches into one. With `needed`, only the columns that somebody reads, all as texts. The others stay empty. None of them may be
+// nested.
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const Needed> needed = {});
 }  // namespace quixote::detail

@@ -201,7 +201,8 @@ each statement takes effect when it finishes; a later failure does not undo it.
 - `MERGE INTO name USING source ON condition WHEN ... THEN ...`
   (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
 - `COPY name TO 'file.parquet'` and `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`, with
-  the options `COMPRESSION`, `COMPRESSION_LEVEL` and `OVERWRITE`
+  the options `COMPRESSION`, `COMPRESSION_LEVEL`, `OVERWRITE`, `BLOOM_FILTER_COLUMNS`,
+  `BLOOM_FILTER_FALSE_POSITIVE_RATIO` and `BLOOM_FILTER_MAX_BYTES`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
