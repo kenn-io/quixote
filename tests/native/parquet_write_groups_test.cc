@@ -381,9 +381,8 @@ int main(int argc, char** argv) {
   if (argc > 3) part = std::stoul(argv[2]), parts = std::stoul(argv[3]);
   CHECK(part < parts);
   RUN(RefusedRequests());  // Nearly all of the time.
-  // Each part has one of the others.
   size_t others = 0;
-  const auto mine = [&] { return parts == 1 || others++ == part % 9; };
+  const auto mine = [&] { return others++ % parts == part; };
   if (mine()) RUN(SameBytes());
   if (mine()) RUN(LastColumns());
   if (mine()) RUN(BackToManyGroups());
