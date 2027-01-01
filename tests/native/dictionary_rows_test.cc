@@ -234,6 +234,8 @@ const std::vector<std::string> kReads{
     "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
     "SELECT i, d, octet_length(d) AS o FROM t WHERE octet_length(d) > 3 ORDER BY i LIMIT 40",
     "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d <> e AND d LIKE '%2%' AND e >= d",
+    "SELECT i, d, e FROM t WHERE octet_length(d) < octet_length(e) ORDER BY i LIMIT 40",
+    "SELECT d, count(*) AS n FROM t WHERE d <> e AND d || e > 'x2' GROUP BY d",
 };
 
 // What is computed from a text with a LIMIT above is computed for the rows that stay. And a condition can compare two texts as they are.
