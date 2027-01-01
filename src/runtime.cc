@@ -387,6 +387,7 @@ struct RuntimeState : MemoryObserver {
     static thread_local constinit char place = 0;
     return reinterpret_cast<uintptr_t>(&place);
   }
+  static uint64_t Plus(uint64_t a, uint64_t b) noexcept { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
   static int64_t Now() noexcept { return IdleTimeSettings().now.load(std::memory_order_relaxed)(); }
 
   void GiveBackLocked(QueryState& query) noexcept {
@@ -449,7 +450,8 @@ struct RuntimeState : MemoryObserver {
       if (!query->counts_as_giver_) continue;
       auto& budget = *query->budget_;
       const auto needed = budget.state()->given_back.load(std::memory_order_relaxed);
-      if (!query->gave_back_) {  // It runs with less than it was promised.
+      if (!query->gave_back_) {  // It goes on with less than it was promised.
+        if (Rests(*query)) continue;
         if (needed && !missing) (void)budget.TakeBack(true);
         const auto still = budget.state()->given_back.load(std::memory_order_relaxed);
         missing += still;
@@ -458,7 +460,7 @@ struct RuntimeState : MemoryObserver {
       }
       if (!query->cpu_ready_ && !query->io_ready_) continue;
       // What callers hold does not count for a query that has begun.
-      bool whole = FindMemoryLocked(*query, needed, ledger->commitments().reserved + missing, false) && budget.TakeBack(false);
+      bool whole = FindMemoryLocked(*query, needed, Plus(ledger->commitments().reserved, missing), false) && budget.TakeBack(false);
       if (!whole) {
         const auto now = Now();
         if (missing || !OnlyReadersFreeLocked(*query, now)) {
@@ -524,7 +526,7 @@ struct RuntimeState : MemoryObserver {
               std::to_string(options.memory_limit) + "; release results and retry");
         }
         // A stream can stay for ever, so those that have begun before it must be able to go on beside it. Every other query ends.
-        if (!FindMemoryLocked(*query, query->reservation_, held + reserved + missing, query->has_reader_)) {
+        if (!FindMemoryLocked(*query, query->reservation_, Plus(Plus(held, reserved), missing), query->has_reader_)) {
           KeepWaitingLocked(*query);
           continue;
         }

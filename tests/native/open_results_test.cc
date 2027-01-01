@@ -53,6 +53,7 @@ struct Engine {
 struct Open {
   ResultStream stream;
   uint64_t rows = 0;
+  bool failed = false;
   bool Read() {
     const auto batch = stream.Next();
     if (!batch) return false;
@@ -209,13 +210,15 @@ void TwoThatNeverFitTogetherTakeTurns() {
   CHECK(a.rows == kRows && b.rows == kRows);
 }
 
-// It had to give memory back, and the others that have it hold on to it. What is left is enough to go on.
-void AReaderGoesOnWithLess() {
+// It had to give memory back, and the others that have it hold on to it. What is left is enough to go on. And while it rests with less
+// than it was promised, it is in nobody's way.
+void AReaderGoesOnWithLess(bool in_turns) {
   Engine engine;
   Open small{engine.Numbers().Stream({.memory_limit = 50 * M})};
   CHECK(small.Read());
   Open large{engine.Sorted(1'400'000).Stream({.memory_limit = 50 * M})};
   CHECK(large.Read() && engine.used() > 25 * M);
+  for (bool any = in_turns; any;) any = small.Read() | large.Read();
   CHECK(small.ReadAll() == kRows);
   CHECK(large.ReadAll() == 1'400'000);
 }
@@ -265,8 +268,8 @@ void GivingBackAndTakingBack() {
 }
 
 // Several threads, each with open results of its own. Each can wait for memory that the results of the others hold. Then a new query
-// fails in the end. A result that has given rows never does.
-void ManyThreads(uint32_t seed) {
+// fails in the end. A result that has given rows never does, unless there are some that may use more than half of the memory.
+void ManyThreads(uint32_t seed, bool large_limits) {
   Engine engine;
   std::atomic<uint64_t> read{0}, refused{0};
   std::vector<std::thread> threads;
@@ -275,7 +278,7 @@ void ManyThreads(uint32_t seed) {
       std::mt19937 random(seed * 100 + t);
       std::vector<Open> open;
       const auto begin = [&](const Query& query) {
-        Open one{query.Stream()};
+        Open one{query.Stream({.memory_limit = (large_limits && random() % 3 == 0 ? 40 : 16) * M})};
         try { CHECK(one.Read()); } catch (const EngineError& error) {
           CHECK(error.code() == ErrorCode::ResourceLimit && std::string(error.what()).find(" and nobody has read any of them for ") != std::string::npos);
           ++refused;
@@ -284,17 +287,27 @@ void ManyThreads(uint32_t seed) {
         }
         open.push_back(std::move(one));
       };
+      const auto go_on = [&](Open& one) {
+        try { return !one.failed && one.Read(); } catch (const EngineError& error) {
+          CHECK(large_limits && std::string(error.what()).find("gave memory back while nobody read its rows") != std::string::npos);
+          one.failed = true;
+          return false;
+        }
+      };
       for (int step = 0; step < 60; ++step) {
         const auto what = random() % 10;
         if (open.size() < 4 && what < 4) begin(random() % 3 ? engine.Numbers(100'000) : engine.Sorted(100'000));
         else if (!open.empty()) {
           const auto place = random() % open.size();
-          if (random() % 8 && open[place].Read()) continue;
+          if (random() % 8 && go_on(open[place])) continue;
           open.erase(open.begin() + static_cast<std::ptrdiff_t>(place));
           ++read;
         }
       }
-      for (; !open.empty(); open.pop_back(), ++read) CHECK(open.back().ReadAll() == 100'000);
+      for (; !open.empty(); open.pop_back(), ++read) {
+        while (go_on(open.back())) {}
+        CHECK(open.back().rows == 100'000 || open.back().failed);
+      }
     });
   for (auto& thread : threads) thread.join();
   CHECK(read > 20);
@@ -311,9 +324,10 @@ int main() {
   RUN(AQueryFailsIfOnlyReadersCouldHelp());
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());
-  RUN(AReaderGoesOnWithLess());
+  for (const bool in_turns : {false, true}) RUN(AReaderGoesOnWithLess(in_turns));
   RUN(GivingBackAndTakingBack());
   // Nobody else is there to move it: each look takes a fifth of a millisecond.
   settings.now = [] { return clock_now.fetch_add(200'000); };
-  for (const uint32_t seed : {1, 2, 3}) RUN(ManyThreads(seed));
+  settings.patience = 1'000'000'000;
+  for (const uint32_t seed : {1, 2, 3}) for (const bool large_limits : {false, true}) RUN(ManyThreads(seed, large_limits));
 }

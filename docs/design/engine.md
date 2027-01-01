@@ -717,13 +717,31 @@ and escaping projection output need their own complete bounds.
 
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a
-certified prepared bound, stays in A for continued work. Transfer only
+certified prepared bound, stays in A for continued work, unless it is idle. Transfer only
 independently owned, export-ready storage. Count full retained allocations once
 across aliases and slices, and materialize if output shares mutable working
 storage. The query can reuse its freed working capacity immediately, without
 waiting for the caller to release earlier batches. Consumer backpressure is
 waiting for the next pull from a bounded queue, never for exported-buffer
 release.
+
+**Who does nothing keeps only what it uses.** A stream is idle when no context has anything to do
+and nobody reads: its output is full, and its reader may never come back. If a request does not fit,
+idle streams return their unused reservation, no more of them than it takes, and none if that is not
+enough. So a stream alone keeps its reservation.
+
+- A stream takes the whole back before a context of it runs again. Finished batches are delivered without
+  that. It waits for active queries and comes before queued ones.
+- A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
+  can never fit together. So a stream that has begun can go on, whatever was started after it. Queries
+  that end by themselves need not leave that room.
+- If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
+  is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
+- The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and
+  those of other threads after 50 ms without a read. Otherwise streams that several threads read would pass
+  memory to and fro with each batch.
+- If only readers can free memory and none has read for 30 seconds, a queued request fails with `ResourceLimit` and
+  names the open results. It never waits for ever. The thread that waits looks at both times, so there is no timer.
 
 **H + A may exceed R after streaming handoffs, and H itself may exceed R.**
 `Runtime.memory_limit` governs admission and active working reservations, not a
