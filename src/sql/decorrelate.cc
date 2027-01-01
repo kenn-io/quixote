@@ -2002,9 +2002,26 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
 }
 
 namespace {
+// A condition that has to be computed even if nobody needs its result could fail. One of these cannot.
+bool NeverFails(const detail::ExprNode& node) {
+  detail::CheckStack();
+  switch (node.op) {
+    case detail::Op::Column: case detail::Op::Literal: case detail::Op::TypedNull:
+      return true;
+    case detail::Op::Equal: case detail::Op::NotEqual: case detail::Op::Less: case detail::Op::LessEqual: case detail::Op::IsDistinctFrom:
+    case detail::Op::And: case detail::Op::Or:
+      return NeverFails(*node.left) && NeverFails(*node.right);
+    case detail::Op::Not: case detail::Op::IsNull: case detail::Op::IsNotNull: case detail::Op::IsIn:
+      return NeverFails(*node.left);
+    default:
+      return false;
+  }
+}
+
 // True when an untyped-null expression contains no conditions or operands that
 // could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
 bool IsPureUntypedNullNode(const detail::ExprNode& node) {
+  detail::CheckStack();
   switch (node.op) {
     case detail::Op::TypedNull:
       return true;
@@ -2013,6 +2030,12 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
     case detail::Op::Least:
     case detail::Op::NullIf:
       return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
+    case detail::Op::IfElse:
+      return NeverFails(*node.left) && IsPureUntypedNullNode(*node.right) && IsPureUntypedNullNode(*node.otherwise);
+    case detail::Op::SimpleCase:
+      for (size_t i = 0; i + 1 < node.fields.size(); i += 2)
+        if (!NeverFails(*node.fields[i].second) || !IsPureUntypedNullNode(*node.fields[i + 1].second)) return false;
+      return NeverFails(*node.left) && IsPureUntypedNullNode(*node.otherwise);
     case detail::Op::ListElement: case detail::Op::StructField:
       return node.left && (node.left->op == detail::Op::ListPack || node.left->op == detail::Op::StructPack) &&
              std::ranges::all_of(node.left->fields, [](const auto& value) { return IsPureUntypedNullNode(*value.second); });
@@ -2986,7 +3009,10 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
 
 // The value of a constant integer expression, or nullopt for NULL.
 std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
-  const auto value = CoerceTo(st, BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64), Type::Int64, ast.pos);
+  auto given = BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64);
+  if (!given.is_untyped_null && !given.has_param && !given.type.integer_bits() && !IsQuotedStringLiteral(given))
+    Fail(ast.pos, what + " must be an integer, not " + given.type.ToString(), ErrorCode::Type);
+  const auto value = CoerceTo(st, std::move(given), Type::Int64, ast.pos);
   if (st.inferred_params && st.params.empty() && value.has_param) return 1;
   const auto& node = detail::ExprAccess::Get(value.expr);
   if (node.op == detail::Op::TypedNull) return std::nullopt;
@@ -3272,7 +3298,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(val, untyped_params);
-        val = DefaultUntypedNull(st, std::move(val), Type::Float64);
+        val = DefaultUntypedNull(st, std::move(val), Type::Int32);
       }
     }
     auto value = filtered(std::move(val));
@@ -3349,6 +3375,8 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
                                           order_type->id() == TypeId::Decimal128);
   const Type expected = counts || !numeric_key ? Type(Type::Int64) : *order_type;
   auto offset = BindExpr(st, *ast.offset, cols, nullptr, nullptr, expected);
+  if (counts && !offset.is_untyped_null && !offset.has_param && !IsNumeric(offset.type) && !IsQuotedStringLiteral(offset))
+    Fail(pos, "the offset of a ROWS or GROUPS frame must be a number, not " + offset.type.ToString(), ErrorCode::Type);
   if (counts || offset.is_untyped_null) offset = CoerceTo(st, std::move(offset), expected, pos);
   if (st.inferred_params && st.params.empty() && offset.has_param) return 0;
   const auto& node = detail::ExprAccess::Get(offset.expr);
@@ -3926,6 +3954,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           lists.push_back(std::move(r));
           return JoinLists(st, std::move(lists), at, op, false);
         }
+        // Two of them are neither, and stay a NULL without a type.
+        if (!expected_type && !st.inferred_params && l.is_untyped_null && r.is_untyped_null && IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr))
+          return {LitNull(Type::Int32), Type::Int32, true, nullptr};
         l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
         r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
@@ -4724,7 +4755,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         KeepColumnType(st, v);
-        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "abs" ? Type(Type::Int64) : Type(Type::Float64), ast.pos);
         if (fn == "abs") return {v.expr.Abs(), v.type, false, nullptr};
         const Type out_t = (v.type.id() == TypeId::Decimal128) ? Type::Decimal128(v.type.precision(), 0) : v.type;
         if (fn == "floor") return {v.expr.Floor(), out_t, false, nullptr};

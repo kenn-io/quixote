@@ -96,6 +96,15 @@ VALUES = [
     # row for no input stays.
     "SELECT id, (SELECT t.v + count(*) FROM u WHERE u.k < t.k GROUP BY ALL) AS a FROM t",
     "SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY u.k ORDER BY u.k, t.v LIMIT 1) AS a FROM t",
+    # GROUP BY does, and then no input gives no row.
+    "SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY t.k) AS a FROM t",
+    "SELECT id, (SELECT t.v + sum(w) FROM u WHERE u.k < t.k GROUP BY t.v) AS a FROM t",
+    "SELECT id, (SELECT t.v FROM u WHERE u.k < t.k GROUP BY 1) AS a FROM t",
+    "SELECT id, (SELECT sum(w) FROM u WHERE u.k < t.k GROUP BY t.k, u.k ORDER BY u.k DESC, t.v LIMIT 1) AS a FROM t",
+    "SELECT id, (SELECT max(w) FROM u WHERE u.k < t.k GROUP BY t.k HAVING count(*) > t.id) AS a FROM t",
+    "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k < t.k GROUP BY t.k)",
+    "SELECT t.id, l.c FROM t, LATERAL (SELECT count(*) AS c FROM u WHERE u.k < t.k GROUP BY t.k) l",
+    "SELECT k, count(*) AS n FROM t GROUP BY k HAVING 1 < (SELECT max(t.v) FROM u WHERE u.k = 1 GROUP BY 1)",
     # A subquery beside an equality with the outer query.
     "SELECT id, (SELECT count(*) FROM u WHERE u.k = t.k + (SELECT min(k) FROM x)) AS a FROM t",
     "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND t.v + 2 IN (SELECT m FROM x))",
@@ -421,7 +430,6 @@ NOT_YET = [
     ("SELECT id, (SELECT u.w FROM u WHERE u.k = 1 UNION ALL SELECT 1 WHERE false ORDER BY t.v) FROM t", "'t.v' in a set operation"),
     ("SELECT id FROM t WHERE k IN (VALUES (t.v))", "'t.v' in VALUES"),
     ("SELECT a.id, l.w FROM t a, x b JOIN LATERAL (SELECT u.w FROM u WHERE u.k = a.k AND u.w > b.m) l ON true", "'a.k' from a table before the comma; write CROSS JOIN"),
-    ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY t.k) FROM t", "in GROUP BY"),
     ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY u.k + t.k LIMIT 1) FROM t", "in GROUP BY"),
     ("SELECT id, (SELECT u.k + t.k FROM u WHERE u.k < t.k GROUP BY ALL LIMIT 1) FROM t", "in GROUP BY"),
     ("SELECT id, (SELECT count(*) FROM u WHERE u.k < t.k GROUP BY ALL HAVING count(*) >= t.v) FROM t", "GROUP BY ALL with an outer column in HAVING"),

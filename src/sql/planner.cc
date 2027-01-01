@@ -3584,6 +3584,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       const auto& target = items[static_cast<size_t>(idx - 1)].expr;
       if (ContainsAggregate(target) || ContainsWindow(target)) {
+        // One of the query around has the same value in each row here. Then that query is planned again, and passes it on.
+        if (!st.outer_scopes.empty()) RefuseOuterAggregates(st, target, rel.columns);
         Fail(g.pos, "GROUP BY cannot reference an aggregate or window expression");
       }
       return target;
@@ -3629,7 +3631,14 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   }
 
   if (rows) {
-    for (const auto& g : resolved_group_by) {
+    for (auto& g : resolved_group_by) {
+      // It has one value for all rows of a group here, like a constant.
+      if (g.kind == ExprKind::Outer) {
+        const auto pos = g.pos;
+        g = {};
+        g.kind = ExprKind::Boolean;
+        g.pos = pos;
+      }
       if (ReadsOuter(g)) {
         Fail(g.pos, "a correlated subquery cannot read the outer query in GROUP BY", ErrorCode::NotImplemented);
       }

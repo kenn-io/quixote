@@ -1,0 +1,73 @@
+# A NULL without a type takes the type of what it meets, also if it comes out of a CASE, a || or an aggregate.
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER)
+
+statement count 3
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 5)
+
+query rowsort
+SELECT DATE '2024-01-01' AS d UNION ALL SELECT CASE WHEN a > 1 THEN NULL END FROM t
+----
+d date32
+2024-01-01
+NULL
+NULL
+NULL
+
+query rowsort
+SELECT 'x' AS s UNION ALL SELECT CASE WHEN a IN (1, 7) OR b IS NULL THEN NULL ELSE CASE WHEN NOT (b > 5) THEN NULL END END FROM t WHERE a = 1
+----
+s utf8
+x
+NULL
+
+query rowsort
+SELECT [1, 2] AS l UNION ALL SELECT n FROM (SELECT CASE WHEN true THEN NULL END AS n)
+----
+l list<item: int64>
+[1, 2]
+NULL
+
+# One arm with a type is enough to keep it.
+statement error Type
+SELECT DATE '2024-01-01' UNION ALL SELECT CASE WHEN a > 1 THEN NULL ELSE a END FROM t
+----
+incompatible SQL types: date32 and int32
+
+query
+SELECT coalesce(NULL || NULL, 3) AS n, coalesce(NULL || NULL, 'x') AS s, coalesce(NULL || NULL, DATE '2024-01-01') AS d
+----
+n int64  s utf8  d date32
+3        x       2024-01-01
+
+# A condition that fails is not passed over.
+statement error Invalid
+SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t
+----
+division by zero
+
+# The absolute value of a NULL is a whole number, and so // stays a division of whole numbers.
+query
+SELECT 7 // coalesce(abs(NULL), 3) AS a, 7 // coalesce(abs(NULL::DOUBLE), 3) AS d
+----
+a int64  d float64
+2        2.3333333333333335
+
+# An aggregate has the same type with OVER as without.
+query
+SELECT typeof(min(NULL) OVER ()) = typeof(min(NULL)) AS low, typeof(max(NULL) OVER ()) = typeof(max(NULL)) AS high
+----
+low boolean  high boolean
+true         true
+
+# An aggregate of the query around a subquery has one value there, so the subquery can group by it.
+query
+SELECT a, count(*) AS n FROM t o GROUP BY a HAVING 15 < (SELECT max(o.b) FROM t WHERE t.a = 1 GROUP BY 1) ORDER BY a
+----
+a int32  n int64
+2        2
+
+statement error Invalid
+SELECT max(b) FROM t GROUP BY 1
+----
+GROUP BY cannot reference an aggregate or window expression

@@ -1,0 +1,40 @@
+# How many rows a window function goes back is a whole number. A time or a fraction there is a mistake, such as a default in the wrong place.
+statement ok
+CREATE TABLE t (i INTEGER)
+
+statement count 3
+INSERT INTO t VALUES (1), (2), (3)
+
+statement error Type
+SELECT lag(i, TIMESTAMP '2024-01-01') OVER (ORDER BY i) FROM t
+----
+lag offset must be an integer, not timestamp
+
+statement error Type
+SELECT lead(i, 1.5) OVER (ORDER BY i) FROM t
+----
+lead offset must be an integer, not decimal128(2, 1)
+
+statement error Type
+SELECT nth_value(i, DATE '2024-01-01') OVER (ORDER BY i) FROM t
+----
+nth_value position must be an integer, not date32
+
+statement error Type
+SELECT sum(i) OVER (ORDER BY i ROWS TIMESTAMP '2024-01-01' PRECEDING) FROM t
+----
+the offset of a ROWS or GROUPS frame must be a number, not timestamp
+
+statement error Type
+SELECT sum(i) OVER (ORDER BY i GROUPS BETWEEN 1 PRECEDING AND true FOLLOWING) FROM t
+----
+the offset of a ROWS or GROUPS frame must be a number, not bool
+
+# Whole numbers of every type, and those in quotes.
+query
+SELECT i, lag(i, 1::UTINYINT) OVER (ORDER BY i) AS a, lag(i, '1') OVER (ORDER BY i) AS b, lead(i, 2 - 1) OVER (ORDER BY i) AS c, nth_value(i, 2::BIGINT) OVER (ORDER BY i) AS d, sum(i) OVER (ORDER BY i ROWS '1' PRECEDING) AS e FROM t ORDER BY i
+----
+i int32  a int32  b int32  c int32  d int32  e int64
+1        NULL     NULL     2        NULL     1
+2        1        1        3        2        3
+3        2        2        NULL     2        5
