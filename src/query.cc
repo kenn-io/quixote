@@ -1244,7 +1244,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
              overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
     };
     // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
-    const auto ahead = MaxReadAhead(producers, limit), with_ahead = bound.working_bytes + ahead;
+    const auto ahead = HasPlenty(producers, limit) ? MaxReadAhead(producers, limit) : 0, with_ahead = bound.working_bytes + ahead;
     output->ahead_bytes = (overlaps(bound.working_bytes) ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
   }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {

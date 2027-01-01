@@ -239,6 +239,7 @@ you already have an Arrow C Stream of the requested columns, return
     the day before, and for `time < TIMESTAMP '2025-01-01 05:00:00'` on a microsecond
     column, it is `2025-01-01 04:59:59.999999`. Text is compared byte by byte, zeros
     included.
+
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
@@ -264,10 +265,11 @@ you already have an Arrow C Stream of the requested columns, return
       whole-number type if the other side has one of these.
     - The query reads your table only once, and the other side fits in memory.
 
-  It is off because it shows your source values of another table: with a single key, the
-  key itself. If the source asks a server, the server sees them. So the application
-  should decide about it. A library that provides the source should ask and not turn it
-  on by itself.
+    It is off because it shows your source values of another table: with a single key, the
+    key itself. If the source asks a server, the server sees them. So the application
+    should decide about it. A library that provides the source should ask and not turn it
+    on by itself.
+
 - **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
   call runs on a thread that has nothing else to do, so other queries, files and
   [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
