@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: quixote-alpha-candidate
+          name: quixote-release-bundle
           path: build/release/candidate
       - name: Verify candidate bundle and stage PyPI distributions
         env:
