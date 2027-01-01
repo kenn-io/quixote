@@ -16,6 +16,13 @@
 #include "group_look.h"
 #include "quixote/query.h"
 
+// The first 64 columns as a mask.
+inline uint64_t ColumnMask(const std::vector<bool>& columns) {
+  uint64_t mask = 0;
+  for (size_t c = 0; c < std::min<size_t>(64, columns.size()); ++c) mask |= uint64_t{columns[c]} << c;
+  return mask;
+}
+
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
