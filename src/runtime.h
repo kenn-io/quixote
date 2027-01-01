@@ -251,6 +251,8 @@ struct RuntimeAccess {
   static std::size_t CpuCapacity(const SessionBinding& binding);
   // How many queries the runtime has now, those that wait for memory included.
   static std::size_t Queries(const SessionBinding& binding);
+  // Whether a thread from outside is handing steps to the CPU executor now, and has not finished. For a test that runs them.
+  static bool HandsOverSteps(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
   // The limit of this session is the usual one, and nobody has asked for it.
   static void LetQueriesGrow(const Session& session) noexcept;

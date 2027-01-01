@@ -1523,6 +1523,12 @@ std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
   return state.queries.size();
 }
 
+bool RuntimeAccess::HandsOverSteps(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.external_cpu_submitting;  // Each step goes without the lock, but this stays set until the last one has gone.
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }

@@ -120,7 +120,11 @@ RowSums Plainly(const Case& test) {
   return Sums(Ask(session, test).Collect());
 }
 
-struct Counts { uint64_t answers = 0, written = 0, limited = 0, stood = 0; };
+struct Counts {
+  uint64_t answers = 0, written = 0, limited = 0, stood = 0;
+  uint64_t choices = 0;  // Which steps came in which order.
+  bool operator==(const Counts&) const = default;
+};
 
 // Runs the query with what the seed says: how much memory it has, in which order the steps come, and who stands still.
 void Run(const Case& test, const RowSums& want, uint64_t seed, const std::filesystem::path& directory, Counts& counts) {
@@ -136,6 +140,10 @@ void Run(const Case& test, const RowSums& want, uint64_t seed, const std::filesy
   const auto stood = StandsAtWakes::Times();
   const auto file = (directory / "rows.parquet").generic_string();
   RowSums rows;
+  const auto count = [&, order = order] {
+    if (test.to != kStream) order->Rest();
+    counts.stood += StandsAtWakes::Times() - stood, counts.choices = counts.choices * 1000003 + order->choices();
+  };
   try {
     const TestSession session(runtime);
     const auto query = Ask(session, test);
@@ -147,14 +155,17 @@ void Run(const Case& test, const RowSums& want, uint64_t seed, const std::filesy
       order->RunAll();
       while (const auto batch = stream.Next()) rows.Add(*batch), order->RunAll();
     } else {
-      rows = Sums(query.Collect(options));
+      auto table = QueryAccess::StartCollect(query, options);
+      order->Rest();  // Otherwise this thread takes the table while the last steps still run, and they can differ.
+      rows = Sums(table.Finish());
     }
     ++counts.answers;
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     ++counts.limited;
-    return;
+    return count();
   }
+  count();
   if (test.to == kFile) {
     const auto sql = "SELECT * FROM read_parquet('" + file + "')";
     rows = Plainly({sql.c_str(), 0, 0});
@@ -163,7 +174,7 @@ void Run(const Case& test, const RowSums& want, uint64_t seed, const std::filesy
   CHECK(rows.SameRows(want) && (!test.ordered || rows.ordered == want.ordered));
   const auto stats = runtime->stats();
   CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(directory));
-  counts.written += stats.total_spilled_bytes > 0, counts.stood += StandsAtWakes::Times() - stood;
+  counts.written += stats.total_spilled_bytes > 0;
 }
 
 void SameAnswers(const Case& test, uint64_t from, uint64_t to, const std::filesystem::path& directory) {
@@ -181,6 +192,17 @@ void SameAnswers(const Case& test, uint64_t from, uint64_t to, const std::filesy
             << counts.stood << " times one stood still\n";
   CHECK(counts.stood);
 }
+
+// Otherwise a seed that has failed would be of little use.
+void TheSameSeedDoesTheSame(const std::filesystem::path& directory) {
+  for (const auto& test : {kCases[0], kCases[1], kCases[4], kCases[9], kCases[12]}) {
+    const auto want = Plainly(test);
+    Counts first, second;
+    for (uint64_t seed = 0; seed < 4; ++seed) Run(test, want, seed, directory, first);
+    for (uint64_t seed = 0; seed < 4; ++seed) Run(test, want, seed, directory, second);
+    CHECK(first == second);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -188,6 +210,7 @@ int main(int argc, char** argv) {
   if (!StandsAtWakes::kCanStand) return std::cerr << "nobody can stand still here\n", 0;
   const Directory directory;
   const uint64_t from = argc > 2 ? std::stoul(argv[1]) : 0, to = argc > 2 ? std::stoul(argv[2]) : 6;
+  if (argc == 1) RUN(TheSameSeedDoesTheSame(directory.path));
   for (size_t i = 0; i < std::size(kCases); ++i) {
     if (argc > 3 && std::stoul(argv[3]) != i) continue;
     std::cerr << i << " ";

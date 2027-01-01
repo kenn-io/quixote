@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <semaphore>
 #include <thread>
 #include <utility>
 
@@ -63,14 +64,40 @@ class StandsAtWakes {
     else Stand();
   }
 
+  // Runs the others while the thread that it belongs to stands still. They need a thread of their own, since the engine remembers
+  // some things for each thread, such as whom a wake is for. If one of them stands still too, that thread has a helper as well.
+  class Helper {
+   public:
+    ~Helper() {
+      order_ = nullptr;
+      begin_.release();
+      thread_.join();
+    }
+    void RunOthers(ChosenOrder* order) {
+      order_ = order;
+      begin_.release();
+      end_.acquire();
+    }
+
+   private:
+    void Work() {
+      for (;; end_.release()) {
+        begin_.acquire();
+        if (!order_) return;
+        if (order_->RunSteps(kMostSteps) < kMostSteps) continue;
+        std::fputs("while one context stands still, the others run on and on\n", stderr);
+        std::abort();
+      }
+    }
+    ChosenOrder* order_ = nullptr;
+    std::binary_semaphore begin_{0}, end_{0};
+    std::thread thread_{[this] { Work(); }};
+  };
+
   static void Stand() noexcept {
     ++times_;
-    // A thread of their own, since the engine remembers some things for each thread, such as whom a wake is for.
-    std::thread([order = ChosenOrder::Current()] {
-      if (order->RunSteps(kMostSteps) < kMostSteps) return;
-      std::fputs("while one context stands still, the others run on and on\n", stderr);
-      std::abort();
-    }).join();
+    static thread_local Helper helper;
+    helper.RunOthers(ChosenOrder::Current());
   }
 
   static inline std::atomic<uint64_t> times_ = 0;
