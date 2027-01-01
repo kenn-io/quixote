@@ -200,6 +200,8 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
+  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
+  bool before_sort = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
@@ -221,6 +223,9 @@ struct OutputState {
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
+  // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
+  // next stages. Copies of them share the memory, see CopiesFit.
+  uint32_t kept_tables = 0;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
