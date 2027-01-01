@@ -55,6 +55,8 @@ def main():
             for name in (command, second):
                 result = subprocess.run([name, *arguments], capture_output=True, text=True)
                 assert (result.returncode, result.stdout) == (code, answer) and bool(result.stderr) == bool(code), result
+        if sys.platform == "linux":
+            run(*python, ROOT / "tests/wheel/start_code.py")
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",

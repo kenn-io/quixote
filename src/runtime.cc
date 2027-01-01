@@ -1752,6 +1752,18 @@ uint64_t Runtime::kept_memory_limit() const noexcept {
   return pages ? pages->cap() : 0;
 }
 
+Database::Database(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::DatabaseCatalog> catalog)
+    : runtime_(std::move(runtime)), catalog_(std::move(catalog)) {}
+Database::~Database() = default;
+std::shared_ptr<Database> Database::Make(std::shared_ptr<Runtime> runtime) {
+  if (!runtime) throw EngineError(ErrorCode::Invalid, "database needs a runtime");
+  detail::RuntimeAccess::CheckOpen(*runtime);
+  return std::shared_ptr<Database>(new Database(std::move(runtime), std::make_shared<detail::DatabaseCatalog>()));
+}
+std::unique_ptr<Session> Database::Connect(uint64_t query_memory_limit) const {
+  return detail::CatalogAccess::NewSession(runtime_, query_memory_limit, catalog_);
+}
+
 Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
     : runtime_(std::move(runtime)) {
   if (!runtime_ || query_memory_limit == 0) {
@@ -1945,6 +1957,11 @@ bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return sess
 void RuntimeAccess::CheckOpen(const Session& session) {
   if (session.runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   if (session.state_->closed) throw EngineError(ErrorCode::Invalid, "session is closed");
+}
+void RuntimeAccess::CheckOpen(const Runtime& runtime) {
+  if (runtime.state_->IsForkedChild()) throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  std::lock_guard lock(runtime.state_->mutex);
+  if (runtime.state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
 }
 void RuntimeAccess::LetQueriesGrow(const Session& session) noexcept { session.state_->default_limit = true; }
 uint64_t RuntimeAccess::MostMemory(const SessionBinding& binding, std::optional<uint64_t> override) {
