@@ -292,8 +292,6 @@ struct StatementState {
   // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
   // statement around it. Comes before it reads anything.
   void ReadAlone() noexcept;
-  // What registering files has left for the first statement that reads any.
-  std::unique_ptr<detail::OpenedFilesMap> left_open;
   // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
   // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
   // also parses its footer, so all references share the immutable scan.

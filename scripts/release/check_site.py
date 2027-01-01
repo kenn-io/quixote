@@ -1,4 +1,4 @@
-"""Every internal link, picture and anchor of the built website leads somewhere."""
+"""Every internal link, picture and anchor of the built website leads somewhere, and each list is a list."""
 from __future__ import annotations
 
 import argparse
@@ -49,6 +49,15 @@ def check_links(folder: Path) -> tuple[int, list[tuple[str, str]]]:
     return count, sorted(broken)
 
 
+def lost_items(folder: Path) -> list[tuple[str, str]]:
+    """Items of a list that stand in a paragraph. In the source, there has to be an empty line before the first item, and before the
+    item after one with several paragraphs. Those paragraphs need four spaces. GitHub shows such a list correctly all the same."""
+    return [(page, html.unescape(re.sub(r"<[^>]+>", "", item)).strip())
+            for page, text in pages(folder).items()
+            for paragraph in re.findall(r"(?s)<p>(.*?)</p>", text)
+            for item in re.findall(r"\n((?:[-*]|\d+\.) \S[^\n]*)", paragraph)]
+
+
 def mentions(folder: Path, versions: list[str]):
     for page, text in pages(folder).items():
         if page.startswith("/changelog"):
@@ -65,9 +74,12 @@ def main(folder: Path, versions: list[str]) -> int:
     print(len(pages(folder)), "pages,", count, "links inside of the website,", len(broken), "broken")
     for page, link in broken:
         print("FAIL", page, link)
+    lost = lost_items(folder)
+    for page, item in lost:
+        print("FAIL", page, "an item of a list is in the middle of a paragraph:", item[:80])
     for page, words in mentions(folder, versions):
         print(f"     {page}: …{words}…")
-    return int(bool(broken) or count == 0)
+    return int(bool(broken or lost) or count == 0)
 
 
 if __name__ == "__main__":

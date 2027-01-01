@@ -54,7 +54,7 @@ jobs:
       # ccache starts every compile, so its own folder is on PATH and not a shim.
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           add_shims_to_path: false
           cache: false
       - name: Prepare workspace-local tools
@@ -66,9 +66,14 @@ jobs:
       - name: Build and run native tests
         run: |
           uv run --no-sync python scripts/workspace.py check
-          # CMake finds the oneTBB of mise.toml, because mise puts its folder on PATH.
+          # CMake finds the oneTBB of mise.toml, because mise puts its folder on PATH. The tests that compare with the Arrow C++ library
+          # take the one that PyArrow has inside.
           cmake --preset parquet \
             -DQUIXOTE_BUILD_TBB=ON \
+            -DQUIXOTE_TEST_ARROW_REFERENCE=ON \
+            -DQUIXOTE_BUILD_ARROW_ADAPTER=ON \
+            -DArrow_DIR="$PWD/tests/qualification/pyarrow" \
+            -DParquet_DIR="$PWD/tests/qualification/pyarrow" \
             -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG" \
             -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
           cmake --build --preset parquet

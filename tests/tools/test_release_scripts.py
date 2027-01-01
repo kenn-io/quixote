@@ -115,5 +115,15 @@ def test_a_link_that_leads_nowhere_is_found_with_its_page(site, link):
     assert check_site.check_links(site) == (5, [("/sql/", link)])
 
 
+def test_an_item_of_a_list_in_a_paragraph_is_found(site):
+    page = site / "sql/index.html"
+    good = page.read_text() + "<p>One\n-1 is less, and 2. is not.</p>\n<ul>\n<li>\n<p>An item\nwith two lines</p>\n</li>\n</ul>\n<pre>\n- code\n</pre>"
+    page.write_text(good)
+    assert check_site.lost_items(site) == [] and check_site.main(site, []) == 0
+    page.write_text(good + "<p>These:\n- <strong>first</strong> &amp; more\n  text\n2. second</p>")
+    assert check_site.lost_items(site) == [("/sql/", "- first & more"), ("/sql/", "2. second")]
+    assert check_site.main(site, []) == 1
+
+
 def test_only_the_whole_name_of_a_version_is_a_mention(site):
     assert [page for page, _ in check_site.mentions(site, ["1.1.0"])] == ["/"]

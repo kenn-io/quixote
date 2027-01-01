@@ -183,11 +183,17 @@ struct Records {
 bool IsHidden(const Records* records, int64_t row) {
   for (; records; records = records->outer) {
     const ArrowArray& array = *records->array;
-    if (array.offset < 0 || array.length < 0 || array.n_buffers != 1 || !array.buffers) return false;
+    if (array.offset < 0 || array.length < 0 || array.length > std::numeric_limits<int64_t>::max() - array.offset ||
+        array.n_buffers != 1 || !array.buffers)
+      return false;
     row = records->first + row / records->items;
     if (row < array.offset || row - array.offset >= array.length) return true;
     // The import does not read the bitmap either if there are no nulls.
     const auto* validity = array.null_count ? static_cast<const uint8_t*>(array.buffers[0]) : nullptr;
+    if (validity) {
+      const uint64_t rec_end = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+      (void)CheckedSize(rec_end / 8 + (rec_end % 8 != 0));
+    }
     if (validity && !(validity[row / 8] & (1u << (row % 8)))) return true;
     row -= array.offset;
   }
@@ -314,7 +320,28 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     charge(product(static_cast<uint64_t>(rows), 16));  // at most a Decimal128 per row
   }
 
+  ArrowSchemaView target_view{};
+  Check(ArrowSchemaViewInit(&target_view, target, &error), error);
   // Reserve exactly what was charged, so appending never grows a buffer past it.
+  // Nanoarrow's reserve takes int64_t but allocates through malloc(size_t), so verify
+  // address-space bounds before reserving.
+  const uint64_t urows = static_cast<uint64_t>(rows);
+  (void)CheckedSize(urows / 8 + 1);
+  if (bytes) {
+    (void)CheckedSize(urows + 1, large ? 8 : 4);
+    uint64_t data_alloc = 0;
+    if (__builtin_add_overflow(data_bytes, padding, &data_alloc))
+      throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+    (void)CheckedSize(data_alloc);
+  } else {
+    const int64_t bits = target_view.layout.element_size_bits[1];
+    if (bits > 0) {
+      if (urows > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - 7) / static_cast<uint64_t>(bits))
+        throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+      if (bits == 1) (void)CheckedSize(urows / 8 + (urows % 8 != 0));
+      else (void)CheckedSize(urows, static_cast<uint64_t>(bits / 8));
+    }
+  }
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
   if (bytes) {
     CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes + padding)), "array");
@@ -350,8 +377,6 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
     built.MoveTo(out);
     return output;
   }
-  ArrowSchemaView target_view{};
-  Check(ArrowSchemaViewInit(&target_view, target, &error), error);
   for (int64_t row = 0; row < rows; ++row) {
     check_cancelled(row);
     bool null;
@@ -460,6 +485,7 @@ void CheckTextEnd(const ArrowSchema* schema, const ArrowArray& array, int64_t en
   if (schema->dictionary || !(large || format == "u" || format == "z") || end == array.length) return;
   if (array.n_buffers != 3 || !array.buffers || !array.buffers[1]) return;
   if (!RowsFit(array, large ? 64 : 32)) Malformed("array extent overflows");
+  (void)CheckedSize(static_cast<uint64_t>(array.offset + array.length) + 1, large ? 8 : 4);
   const auto at = [&](int64_t row) -> int64_t {
     return large ? Load<int64_t>(array.buffers[1], array.offset + row) : Load<int32_t>(array.buffers[1], array.offset + row);
   };
@@ -486,7 +512,10 @@ ArrowArray* NormalizeSlice(const ArrowSchema* schema, const ArrowSchema* normali
 // The bitmap from the byte that has the bit of the first row. The rows then start at `offset % 8`.
 const void* SliceValidity(const ArrowArray& array) {
   const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
-  return validity ? validity + array.offset / 8 : nullptr;
+  if (!validity) return nullptr;
+  const uint64_t uend = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+  (void)CheckedSize(uend / 8 + (uend % 8 != 0));
+  return validity + static_cast<std::size_t>(array.offset / 8);
 }
 
 // The same for a column, and for the columns whose rows depend on those of a record or a fixed-size list. Those two have
@@ -507,7 +536,10 @@ bool RowsFit(const ArrowSchema* schema, const ArrowArray* array) {
 // Whether one of the rows is null. Without a null, the import does not need the bitmap.
 bool HasNulls(const ArrowArray& array) {
   const auto* validity = static_cast<const uint8_t*>(array.buffers[0]);
-  return validity && array.null_count && ArrowBitCountSet(validity, array.offset, array.length) < array.length;
+  if (!validity || !array.null_count) return false;
+  const uint64_t uend = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+  (void)CheckedSize(uend / 8 + (uend % 8 != 0));
+  return ArrowBitCountSet(validity, array.offset, array.length) < array.length;
 }
 
 // Whether a record array has more values than its rows need. An array that cannot be right is left for the import to reject.
@@ -538,7 +570,7 @@ const void** WriteOffsets(const ArrowArray& array, Wrapper& wrapper, NormalizeLi
     throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
   CheckCancelled(remaining);
   auto& list = wrapper.buffers.emplace_back();
-  list.offsets = std::make_unique_for_overwrite<std::byte[]>(bytes);
+  list.offsets = std::make_unique_for_overwrite<std::byte[]>(CheckedSize(bytes));
   auto* out = reinterpret_cast<Offset*>(list.offsets.get());
   std::fill_n(out, skipped, Offset{0});
   for (int64_t row = 0; row <= array.length;) {
@@ -598,6 +630,9 @@ std::optional<Items> ItemsOfRows(const ArrowArray* array, ArrowArray& out, Wrapp
                                  uint64_t& total_converted) {
   if (array->n_buffers != 2 || !array->buffers || array->n_children != 1 || !array->children[0]) return {};
   if (!RowsFit(*array, sizeof(Offset) * 8)) return {};
+  if (static_cast<uint64_t>(array->offset + array->length) + 1 >
+      std::numeric_limits<std::size_t>::max() / sizeof(Offset))
+    return {};
   const ArrowArray& items = *array->children[0];
   if (items.length < 0 || items.offset < 0 || items.length > std::numeric_limits<int64_t>::max() - items.offset) return {};
   if (!array->length) {

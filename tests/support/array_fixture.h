@@ -64,7 +64,7 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
 // The same rows in batches of at most `rows`, of which the first can be smaller.
 inline quixote::Table InBatchesOf(uint64_t rows, const quixote::Table& table, uint64_t first = UINT64_MAX) {
   using namespace quixote::detail;
-  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
   std::vector<quixote::Batch> batches;
   for (const auto& batch : table.batches())
     for (uint64_t at = 0, count; at < batch.num_rows(); at += count) {
