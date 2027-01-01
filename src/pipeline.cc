@@ -4868,7 +4868,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t more = 0, largest = 0, together = 0;
     for (size_t i = 0; i < spill_->collected.size(); ++i) {
       const auto& memory = spill_->context_memory[i];
-      const auto room = spill_->collected[i].value_or(GroupState::CollectedRoom{.more = memory.size(), .largest = memory.largest()});
+      const auto room = spill_->collected[i].value_or(GroupState::CollectedRoom{.more = memory.size(), .largest = std::min(memory.size(), memory.largest())});
       more += room.more;
       together += room.largest;
       largest = std::max(largest, room.largest);
