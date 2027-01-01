@@ -25,16 +25,18 @@ Open problems are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
 Each issue states what is wrong, how it was measured, and what counts as done.
 
-Two areas need the most work right now:
+Four kinds of work help the most:
 
-- **Closing the remaining SQL gap to hand-written plans.** Quixote runs
-  DuckDB's unmodified TPC-H SQL with correct answers. It finishes all 22 SF 100
-  queries inside the 8 GiB per-query budget in 13.01 s at 64 cores with 1.8 GiB
-  peak memory, compared with 10.71 s and 1.4 GiB peak for the hand-written plans
-  in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q07,
-  and Q20, along with multi-key `GROUP BY` performance (#148).
-- **Scaling past 32 cores.** Issue #151 lists the queries and waits that still
-  leave cores idle.
+- **Something that people reach for and do not find.** A SQL function, a name in
+  Python, or an error that does not say what to write instead. Many of these are small
+  and good for a first pull request.
+- **Queries that fail or crawl when memory is short.** They should go to disk in good
+  time, and more threads should not need a larger limit.
+- **Queries on real data that take longer than they need.** An issue with a small
+  program that shows the time is half of the work. Look at data of your own, too, and
+  not only at benchmarks.
+- **Tests that could find a wrong answer.** Random queries against a second way to the
+  same result have found most of our faults.
 
 Comment on an issue before you start so two agents do not spend tokens on the
 same work.
