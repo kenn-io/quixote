@@ -1,0 +1,4 @@
+sym   large  rises  sure
+text  bool   bool   bool
+AAPL  true   false  false
+MSFT  false  true   false

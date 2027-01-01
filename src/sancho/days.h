@@ -16,7 +16,13 @@ struct DayLengths {
   int64_t longest = 0;  // From the beginning to the end of a day.
   int64_t step = 0;     // Between the ends of two days that follow each other.
   int64_t back = 0;     // From the beginning of a day to the end of the one before. More than 0 if a date can come back after it seemed over.
+  int64_t apart = 0;    // Between two distances of its clocks from UTC.
 };
 // The most that each of them is in the zone. The zone exists.
 DayLengths LengthsOfDays(std::string_view zone);
+
+struct Period;
+// How much later than its first day such a period ends, or than its beginning if that is a `moment`: at most, and at least.
+int64_t RestOfPeriod(const Period& period, bool moment);
+int64_t LeastRestOfPeriod(const Period& period, bool moment);
 }  // namespace quixote::sancho

@@ -80,6 +80,10 @@ PLACES = [
     # The members of a group, or rows of this table.
     Place("max({h})"), Place("first({h})"), Place("count({h})", "int", "int"), Place("max({c} where {h})", "bool"), Place("arg_max({c}, {h})", "int"), Place("arg_max({h}, size)"),
     Place("(median({h}) > 1)", "int", "bool"), Place("(quantile(size, {h}) > 1)", "int", "bool"), Place("(std({h}) == 0)", "int", "bool"), Place("(corr({h}, size) is missing)", "int", "bool"),
+    Place("any({h})", "bool", "bool"), Place("every({flag} where {h})", "bool", "bool"), Place("count(distinct {h})", "text", "int"), Place("count(distinct {c} where {h})", "bool", "int"),
+    Place("every(last 2 rows of {h})", "bool", "bool"), Place("any(history of {h})", "bool", "bool"), Place("count(distinct last 2 s of {h})", "text", "int"), Place("count(distinct {c} within ({h}))", "text", "int"),
+    Place("any(m{n}.size < {h})", "int", "bool", MANY + "{Q} as p{n} through {t}"), Place("every(m{n}.flag where {h})", "bool", "bool", MANY + "{Q} of {s} through {t}"),
+    Place("count(distinct m{n}.{c} where {h})", "bool", "int", MANY + "{Q} of {s} through {t}"), Place("count(distinct greatest(m{n}.size, {h}))", "int", "int", MANY + "{Q} as p{n} through {t}"),
     Place("max(last 2 rows of {h})"), Place("last(last up to 3 rows of {h})"), Place("max(history of {h})"), Place("min(last 2 s of {h})"), Place("max(next 2 rows of {h})"), Place("max(next 2 s of {h})"),
     Place("max(last 2 rows of {c} where {h})", "bool"), Place("arg_max(history of {c}, {h})", "int"), Place("max({c} within ({h}))", "text"), Place("max({c} within (sym, {h}))", "instant"),
     Place("max({h} within ({s}, {t}))"), Place("max({c} within ({s}, {t}) where {h})", "bool"), Place("prior({h})"), Place("prior({h}, 2)"), Place("next({h})"),

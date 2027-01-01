@@ -49,7 +49,7 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check, bool cut) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check, bool cut, uint64_t most_bytes) {
   // The first also checks that all of the schema is there.
   if (NeedsNormalize(schema) || (cut && std::any_of(schema->children, schema->children + schema->n_children, [](const auto* c) { return c->n_children != 0; }))) {
     // Convert columns the engine stores in another layout; the caller keeps its
@@ -57,7 +57,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<vo
     Owned<ArrowSchema> normalized_schema;
     NormalizeSchema(schema, &normalized_schema.value);
     ArrowArray normalized{};
-    NormalizeArray(schema, &normalized_schema.value, array, &normalized, {.cut = cut});
+    NormalizeArray(schema, &normalized_schema.value, array, &normalized, {.max_bytes = most_bytes, .cut = cut});
     try {
       auto batch = ReadArray(&normalized_schema.value, &normalized, kept, check);
       return batch;

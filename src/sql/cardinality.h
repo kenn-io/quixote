@@ -66,6 +66,9 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();
+// But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
+// as well, if two of the tables have so many pairs.
+inline constexpr double kPairsWorthALook = 1e8;
 
 // The NDVs of two columns that a join compares. Bounds can be far too high, so they only make NDVs smaller than they are without them. The
 // larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of

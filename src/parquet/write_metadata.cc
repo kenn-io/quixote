@@ -523,8 +523,9 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       }
       if (type.is_floating()) I64(p, 9, column.nan_count);
       End(p);
-      // With that, a dictionary shows which zero the column has. A bound of zero stands for both.
-      if (type.is_floating() && column.coded_pages) {
+      // All pages use the dictionary. So it has every value of the column: a reader can look for one there, and sees about how many there
+      // are. That of floats shows which zero the column has, because a bound of zero stands for both.
+      if (column.coded_pages) {
         p.writeFieldBegin("encoding_stats", T_LIST, 13); p.writeListBegin(T_STRUCT, 2);
         const auto pages = [&](format::PageType::type kind, ValueEncoding encoding, int32_t count) {
           p.writeStructBegin("PageEncodingStats");

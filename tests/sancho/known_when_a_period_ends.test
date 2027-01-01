@@ -1,0 +1,403 @@
+# A row of a week, a month or another period is known when the last day of it has ended in its time zone. February 2026 has 28 days, and nobody waits for a 31st.
+statement ok
+CREATE TABLE daily AS SELECT 'A' AS sym, DATE '2026-01-01' + i::INTEGER AS day FROM range(100) AS r(i)
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  (1::BIGINT, 'A', TIMESTAMPTZ '2026-03-01 04:59:59.999999Z'),  -- the last moment of February in New York
+  (2, 'A', TIMESTAMPTZ '2026-03-01 05:00:00Z'), (3, 'A', TIMESTAMPTZ '2026-03-01 06:59:59Z'), (4, 'A', TIMESTAMPTZ '2026-03-01 07:00:00Z'),
+  (5, 'A', TIMESTAMPTZ '2026-04-01 03:59:59Z'), (6, 'A', TIMESTAMPTZ '2026-04-01 04:00:00Z')) AS t(id, sym, ts)
+
+# The ways to ask for the month before, and for the quarter that its months make.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table quarterly: each group of monthly by sym, quarter = floor(month, 1 quarter)
+  days = sum(days)
+
+table result: each row of trades
+  keep id
+  let this_month = floor(date(ts, "America/New_York"), 1 month)
+  known   = last(monthly of sym known by ts).days
+  before_ = last(monthly of sym before this_month).days
+  key_    = monthly[sym, this_month - 1 month].days
+  upto    = last(monthly of sym through this_month - 1 day).days
+  quarter = last(quarterly of sym known by ts).days
+  by_quarter = last(monthly of sym before floor(date(ts, "America/New_York"), 1 quarter)).month
+  keep only id, known, before_, key_, upto, quarter, by_quarter
+----
+id int64  known int64?  before_ int64?  key_ int64?  upto int64?  quarter int64?  by_quarter date32?
+1         31            31              31           31           NULL            NULL
+2         28            28              28           28           NULL            NULL
+3         28            28              28           28           NULL            NULL
+4         28            28              28           28           NULL            NULL
+5         28            28              28           28           NULL            NULL
+6         31            31              31           31           90              2026-03-01
+
+# The delay of an input comes on top, and a week can reach into the next month. So that month is known up to 150 hours after its end: on 7 March at 11:00Z.
+statement ok
+CREATE TABLE later AS SELECT * FROM trades UNION ALL SELECT * FROM (VALUES (7::BIGINT, 'A', TIMESTAMPTZ '2026-03-07 10:59:59Z'), (8, 'A', TIMESTAMPTZ '2026-03-07 11:00:00Z')) AS t(id, sym, ts)
+
+statement ok
+CREATE VIEW late AS SELECT * FROM daily
+
+program
+input late
+  series sym : text
+  time day : date in "America/New_York"
+  known day + 2 h
+
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input later
+  key id : int
+  series sym : text
+  time ts : instant
+
+table monthly: each group of late by sym, month = floor(day, 1 month)
+  days = count()
+
+table weekly: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table by_week: each group of weekly by sym, month = floor(week, 1 month)
+  weeks = count()
+
+table result: each row of later
+  keep id
+  known = last(monthly of sym known by ts).month
+  weeks = last(by_week of sym known by ts).month
+  keep only id, known, weeks
+----
+id int64  known date32?  weeks date32?
+1         2026-01-01     2026-01-01
+2         2026-01-01     2026-01-01
+3         2026-01-01     2026-01-01
+4         2026-02-01     2026-01-01
+7         2026-02-01     2026-01-01
+8         2026-02-01     2026-02-01
+5         2026-02-01     2026-02-01
+6         2026-02-01     2026-02-01
+
+# Months that are made from moments. In Paris the clocks went back on the last day of October 2021. Kiritimati had no 31 December 1994, so its year was over with the 30th.
+statement ok
+CREATE TABLE events AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2021-09-10 12:00:00Z', 1), ('A', TIMESTAMPTZ '2021-10-31 01:30:00Z', 2), ('A', TIMESTAMPTZ '2021-10-31 22:59:59Z', 3),
+  ('A', TIMESTAMPTZ '1994-11-20 12:00:00Z', 4), ('A', TIMESTAMPTZ '1994-12-31 09:59:59Z', 5), ('A', TIMESTAMPTZ '1994-12-31 10:00:00Z', 6)) AS t(sym, ts, n)
+
+statement ok
+CREATE TABLE asks AS SELECT * FROM (VALUES (1::BIGINT, 'A', TIMESTAMPTZ '1994-12-31 09:59:59.999999Z'), (2, 'A', TIMESTAMPTZ '1994-12-31 10:00:00Z'),
+  (3, 'A', TIMESTAMPTZ '2021-10-31 22:59:59.999999Z'), (4, 'A', TIMESTAMPTZ '2021-10-31 23:00:00Z')) AS t(id, sym, ts)
+
+program
+input events
+  series sym : text
+  time ts : instant
+  n : int
+
+input asks
+  key id : int
+  series sym : text
+  time ts : instant
+
+table paris: each group of events by sym, month = floor(ts, 1 month, "Europe/Paris")
+  n = sum(n)
+
+table island: each group of events by sym, year = floor(ts, 1 year, "Pacific/Kiritimati")
+  n = sum(n)
+
+table result: each row of asks
+  keep id
+  month   = last(paris of sym known by ts).n
+  before_ = last(paris of sym before floor(ts, 1 month, "Europe/Paris")).n
+  year    = last(island of sym known by ts).n
+  last_   = last(island of sym before floor(ts, 1 year, "Pacific/Kiritimati")).n
+  some = count(paris of sym from ts - 2400 h known by ts)
+  keep only id, month, before_, year, last_, some
+----
+id int64  month int64?  before_ int64?  year int64?  last_ int64?  some int64
+1         4             4               NULL         NULL          1
+2         4             4               9            9             1
+3         1             1               6            6             1
+4         5             5               6            6             2
+
+# A row of a month can use all days of it, and none after that.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  let to_come = month + 1 month
+  end_    = last(daily of sym before to_come).day
+  same    = last(daily of sym through to_come - 1 day).day
+  by_time = last(daily of sym known by midnight(to_come, "America/New_York")).day
+  day_28  = last(daily of sym through month + 27 days).day
+  others  = count(daily of sym from month before to_come)
+  before_ = last(monthly of sym before month).month
+  own     = monthly[sym, month].days
+----
+sym utf8  month date32  end_ date32?  same date32?  by_time date32?  day_28 date32?  others int64  before_ date32?  own int64?
+A         2026-01-01    2026-01-31    2026-01-31    2026-01-31       2026-01-28      31            NULL             31
+A         2026-02-01    2026-02-28    2026-02-28    2026-02-28       2026-02-28      28            2026-01-01       28
+A         2026-03-01    2026-03-31    2026-03-31    2026-03-31       2026-03-28      31            2026-02-01       31
+A         2026-04-01    2026-04-10    2026-04-10    2026-04-10       2026-04-10      10            2026-03-01       10
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  day_29 = last(daily of sym through month + 28 days).day
+----
+line 9, column 12: 'day_29' is not known yet when its row is (at the end of its month): it uses rows of 'daily' that can become known up to 53 h after this row
+    a month can end before that: write `before month + 1 month` for the whole month, or write `hindsight day_29 = …` if that is meant
+
+# The advice is one that helps: what comes two hours late is known here, and the week of a moment ends with a midnight.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  known day + 2 h
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  days = count(daily of sym from month through month + 1 month)
+----
+line 10, column 16: 'days' is not known yet when its row is (2 h after the end of its month): the rows of 'daily' have no end in time that can be compared with this row
+    a month can end before that: write `before month + 1 month` for the whole month, or write `hindsight days = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+
+table weekly: each group of trades by sym, week = floor(ts, 1 week, "America/New_York")
+  n = count()
+
+table result: each row of weekly
+  ts = last(trades of sym known by week + 175 h).ts
+----
+line 9, column 8: 'ts' is not known yet when its row is (at the end of its week): it uses rows of 'trades' that can become known up to 8 h after this row
+    a week can end before that: write `before midnight(date(week, "America/New_York") + 1 week, "America/New_York")` for the whole week, or write `hindsight ts = …` if that is meant
+
+# The first midnight of November 2009 in St. John's came before the last hour of October, so that is not the whole month.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of trades by sym, month = floor(ts, 1 month, "America/St_Johns")
+  n = count()
+
+table result: each row of monthly
+  ts = last(trades of sym before midnight(date(month, "America/St_Johns") + 31 days, "America/St_Johns")).ts
+----
+line 9, column 8: 'ts' is not known yet when its row is (at the end of its month): it uses rows of 'trades' that can become known up to 162 h after this row
+    a month can end before that: write `before midnight(date(month, "America/St_Johns") + 1 month, "America/St_Johns")` for what comes before that midnight, after which a day in America/St_Johns can come back for 2 h, or write `hindsight ts = …` if that is meant
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+table weekly: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  week = last(weekly of sym before month + 1 month).week
+----
+line 12, column 10: 'week' is not known yet when its row is (at the end of its month): it uses rows of 'weekly' that can become known up to 150 h after this row
+    a row of 'weekly' is known at the end of its week: write `known by midnight(month + 1 month, "America/New_York")` at the end of the cut, or write `hindsight week = …` if that is meant
+
+# The month of today still goes on, whatever its last day is.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of trades
+  days = last(monthly of sym before date(ts, "America/New_York")).days
+----
+line 13, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'monthly' that can become known up to 750 h after this row
+    a row of 'monthly' is known at the end of its month: write `known by ts` at the end of the cut, or write `hindsight days = …` if that is meant
+
+# In St. John's the last day of a month can come back after midnight.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/St_Johns"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of trades
+  days = last(monthly of sym before floor(date(ts, "America/St_Johns"), 1 month)).days
+----
+line 13, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'monthly' that can become known up to 2 h after this row
+    a day in America/St_Johns can come back for 2 h after it seemed over: write `known by ts`, or write `hindsight days = …` if that is meant
+
+# The same for months that begin with a moment.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of trades by sym, month = floor(ts, 1 month, "America/St_Johns")
+  n = count()
+
+table result: each row of trades
+  n = last(monthly of sym before floor(ts, 1 month, "America/St_Johns")).n
+----
+line 9, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'monthly' that can become known up to 2 h after this row
+
+# A day of this month, or the month of the key, is not over. The beginning of a month is none of a quarter, and a quarter reaches over the end of a month.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table quarterly: each group of monthly by sym, quarter = floor(month, 1 quarter)
+  days = sum(days)
+
+table result: each row of trades
+  days = last(monthly of sym before floor(date(ts, "America/New_York"), 1 month) + 1 day).days
+----
+line 16, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'monthly' that
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table quarterly: each group of monthly by sym, quarter = floor(month, 1 quarter)
+  days = sum(days)
+
+table result: each row of trades
+  days = monthly[sym, floor(date(ts, "America/New_York"), 1 month)].days
+----
+line 16, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'monthly' that
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table quarterly: each group of monthly by sym, quarter = floor(month, 1 quarter)
+  days = sum(days)
+
+table result: each row of trades
+  days = last(quarterly of sym before floor(date(ts, "America/New_York"), 1 month)).days
+----
+line 16, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'quarterly' that
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table quarterly: each group of monthly by sym, quarter = floor(month, 1 quarter)
+  days = sum(days)
+
+table result: each row of monthly
+  last_ = last(daily of sym before month + 1 quarter).day
+----
+line 16, column 11: 'last_' is not known yet when its row is (at the end of its month): the rows of 'daily' have no end
+
+# A group of weeks by their first day is known when the week is, and that is so much later than its time.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+
+table weekly: each group of trades by sym, week = floor(ts, 1 week, "America/New_York")
+  n = count()
+
+table by_day: each group of weekly by sym, day = date(week, "America/New_York")
+  n = sum(n)
+
+table result: each row of trades
+  n = last(by_day of sym before date(ts, "America/New_York")).n
+----
+line 12, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'by_day' that can become known up to 175 h after this row
+
+# The key is a day that has ended. But if it is a Monday, its week still goes on.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table weekly: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table result: each row of trades
+  days = weekly[sym, date(ts - 48 h, "America/New_York")].days
+----
+line 13, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'weekly' that can become known up to 127 h after this row
