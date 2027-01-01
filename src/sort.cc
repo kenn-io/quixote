@@ -2158,7 +2158,7 @@ class SortState {
   // one stand for as many rows as the limit, no later row can be in the result.
   struct Mark {
     Bound row;
-    uint64_t rows = 0;
+    uint64_t rows = 0, bytes = 0;  // `bytes` is what the mark itself takes.
   };
   static constexpr uint64_t kMarksOfRun = 16;
 
@@ -2939,7 +2939,7 @@ class SortState {
   void ForgetBound() {
     cut_.bound.reset();
     marks_.clear();
-    marked_rows_ = 0;
+    marked_rows_ = marked_bytes_ = 0;
   }
 
   // Keeps marks of the run that has been written, and the bound that follows from all of them.
@@ -2947,7 +2947,9 @@ class SortState {
     if (!plan_->row_limit || input_finished_) return;
     const auto limit = *plan_->row_limit, rows = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), limit);
     // The sort can do without a bound, so the marks take little. If there is not room for many, each stands for more rows.
-    const uint64_t room = budget_->state()->limit / 128, each = sizeof(Mark) + plan_->schema.fields.size() * sizeof(Column);
+    // Each has its place in a list that can be half empty, a column for each field, and for each key a buffer and what belongs to it.
+    const uint64_t room = budget_->state()->limit / 128,
+                   each = 2 * sizeof(Mark) + plan_->schema.fields.size() * sizeof(Column) + plan_->order.size() * 192;
     const auto step = std::max<uint64_t>({1, rows / kMarksOfRun, std::min(rows, 2 * limit / std::max<uint64_t>(1, room / each))});
     const auto later = [this](const Mark& a, const Mark& b) { return BeforeBound(a.row, b.row); };
     GetsMemory([&] {
@@ -2957,15 +2959,18 @@ class SortState {
         for (const auto& key : plan_->order)
           if (const auto& column = Columns(batches_[row.batch])[key.column]; plan_->schema.fields[key.column].type.has_byte_offsets() && Valid(column, row.row))
             bytes += StringAt(column, row.row)->size();
-        if (bytes * (marks_.size() + 1) > room || row.row > UINT32_MAX) return;  // A long text can be most of the memory.
-        marks_.push_back({BoundAt(row), step});
+        if (marked_bytes_ + bytes > room || row.row > UINT32_MAX) return;  // A long text can be most of the memory.
+        marks_.push_back({BoundAt(row), step, bytes});
         std::ranges::push_heap(marks_, later);
         marked_rows_ += step;
+        marked_bytes_ += bytes;
+        if (marked_bytes_ > MostBytesOfMarks().load(std::memory_order_relaxed)) MostBytesOfMarks().store(marked_bytes_, std::memory_order_relaxed);
       }
     });
     // The last mark is not needed if the others stand for enough rows.
     while (!marks_.empty() && marked_rows_ - marks_.front().rows >= limit) {
       marked_rows_ -= marks_.front().rows;
+      marked_bytes_ -= marks_.front().bytes;
       std::ranges::pop_heap(marks_, later);
       marks_.pop_back();
     }
@@ -3408,7 +3413,7 @@ class SortState {
   std::optional<Batch> pending_;
   Cut cut_;
   std::pmr::vector<Mark> marks_;  // A heap with the last one in the order on top. Together they stand for these rows:
-  uint64_t marked_rows_ = 0;
+  uint64_t marked_rows_ = 0, marked_bytes_ = 0;
   Split split_;
   std::atomic<bool> split_refused_{false};
   // Of a pass over the batches: how many nobody has claimed yet, how many are not done, and the rows before the candidate.
@@ -5733,6 +5738,10 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
 std::atomic<uint64_t>& SortsSplit() {
   static constinit std::atomic<uint64_t> count{0};
   return count;
+}
+std::atomic<uint64_t>& MostBytesOfMarks() {
+  static constinit std::atomic<uint64_t> most{0};
+  return most;
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
   const auto k = limit.row_limit.value_or(0);

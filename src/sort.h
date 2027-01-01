@@ -62,6 +62,8 @@ std::atomic<uint64_t>& HeapsBytes();
 
 // How often a sort has kept the first rows in memory and written the others to disk, for tests.
 std::atomic<uint64_t>& SortsSplit();
+// The most bytes that the marks of a sort have taken (see SortState::Mark), for tests.
+std::atomic<uint64_t>& MostBytesOfMarks();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);

@@ -28,6 +28,7 @@
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "sort.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
@@ -277,8 +278,28 @@ void ShortRunsBoundTheScan(size_t contexts, const std::string& key, int64_t limi
   const auto rows = read(stream);
   CHECK(rows == read(in_memory) && int64_t(rows.size()) == limit);
   const auto profile = *stream.profile();
-  CHECK(profile.total_spilled_bytes > 0 && Find(profile, "ParquetScan")->rows_out < kRows * 2 / 3);
+  CHECK(profile.total_spilled_bytes > 0);
+  // With several threads, the scan can be far ahead of the sort.
+  CHECK(contexts > 1 || Find(profile, "ParquetScan")->rows_out < kRows * 2 / 3);
   CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The texts of the key get shorter from run to run, and the longest ones come first in the order. So the marks of the first runs stay,
+// and those of later ones must not count as if all were as short.
+void MarksOfLongTextsTakeLittle() {
+  constexpr uint64_t kMemory = 2 << 20;
+  constexpr int64_t kLimit = 3000;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  const auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.Sql("SELECT repeat('a', 4000 // (1 + range // 500)) || range AS s, range AS id FROM range(20000)"), folder / "t.parquet", {.row_group_rows = 500, .page_rows = 50});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  detail::MostBytesOfMarks() = 0;
+  int64_t rows = 0;
+  auto stream = session.Sql("SELECT s, id FROM t ORDER BY s DESC LIMIT " + std::to_string(kLimit)).Stream({.memory_limit = kMemory, .max_contexts = 1});
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == kLimit && detail::MostBytesOfMarks() > 0 && detail::MostBytesOfMarks() <= kMemory / 128);
 }
 
 // Threads share the rows of a large group in the second pass too. A row where two parts meet must neither be lost nor come
@@ -723,8 +744,9 @@ int main() {
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
   for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 10000, 2 << 20));
-  RUN(ShortRunsBoundTheScan(4, "k", 40000, 3 << 20));
+  for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 40000, 3 << 20));
   RUN(ShortRunsBoundTheScan(1, "ties DESC, id", 10000, 2 << 20));
+  RUN(MarksOfLongTextsTakeLittle());
   RUN(ReadsOnlyGroupsThatCanWin());
   RUN(AllHearOfTheFetch());
   RUN(FewRowsBoundTheScanOfManyContexts());
