@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <iostream>
 #include <numeric>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "array_fixture.h"
@@ -155,6 +157,31 @@ void APageNeedsNoOtherRows() {
       CHECK(!fits && std::ranges::equal(page, std::span(all).subspan(2100, 20)));
     }
 }
+
+// A page far down in a table of very many small batches. What the sort notes about the batches takes more memory than what it needs for
+// the rows. But a heap for all rows up to the end of the page is slow, and can need more than that. So the sort may only go on with one if
+// the whole table does not fit.
+void PagesOfTinyBatches() {
+  constexpr uint64_t kAll = 45'000;
+  struct Case { std::string value; uint64_t rows; Page page; uint64_t memory; };
+  Session session(MakeTestRuntime({4, 1, 256 << 20}), 128 << 20);
+  for (const auto& [value, rows, page, memory] : {Case{"range / 3.0", 100, {2250, 15'000}, 3 << 20}, {"range / 3.0", 15, {2250, 15'000}, 3 << 20}, {"[range]", 15, {15'000, 5625}, 4 << 20}}) {
+    session.RegisterTable("t", InBatchesOf(rows, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, " + value + " AS d FROM range(" + std::to_string(kAll) + ")").Collect()));
+    const std::string sorted = "SELECT i, d FROM t ORDER BY s, i";
+    const auto all = Values(session.Sql(sorted).Collect());
+    const auto looks = BatchesAddedUp().load();
+    const auto got = session.Sql(sorted + Sql(page)).Collect({.memory_limit = memory, .profile = true});
+    CHECK(std::ranges::equal(Values(got), std::span(all).subspan(page.offset, page.limit)));
+    CHECK(BatchesAddedUp() - looks < 5 * kAll / rows);  // Not all of them again for each new one.
+    const auto profile = got.profile();
+    const auto steps = [&](std::string_view name) { return std::ranges::count(profile->spans, name, &TraceSpan::name); };
+    CHECK(steps("Sort.Order") > 0 && steps("TopK.Order") == 0);
+  }
+  // Behind a filter nobody knows how many rows come, and all batches may be too many. A heap for a few rows lets go of most of them.
+  session.RegisterTable("t", InBatchesOf(15, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s FROM range(90000)").Collect()));
+  const std::string first = "SELECT i, s FROM t WHERE i >= 0 ORDER BY s, i LIMIT 2100";
+  CHECK(Values(session.Sql(first).Collect({.memory_limit = 1000 << 10})) == Values(session.Sql(first).Collect()));
+}
 }  // namespace
 
 int main() {
@@ -162,4 +189,5 @@ int main() {
   RUN(EveryPageHasItsRows(disk.path));
   RUN(PagesOnDisk(disk.path));
   RUN(APageNeedsNoOtherRows());
+  RUN(PagesOfTinyBatches());
 }

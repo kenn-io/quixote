@@ -2260,14 +2260,21 @@ class SortState {
       // can win, and more than twice as many until it looks again.
       const auto note = double(64 + plan_->schema.fields.size() * sizeof(Column)), batches = double(batches_.size());
       const auto expected = note * double(limit) * std::max(1.0, double(cut_times_) * batches / double(cut_.rows));
-      const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4;
-      if (!many && (state.Used() < state.limit / 3 ||
-                    std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); }))) return false;
+      const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4 && !AllFit();
+      if (!many && (state.Used() < state.limit / 3 || !AnyTakesMemory())) return false;
       if (!many && StartCutForRoom(query)) return true;
     }
     StartHeap();
     query.Wake();
     return true;
+  }
+
+  // Whether the sort knows how many rows come and has room for all of them and an index, if the others take as much as those that it has.
+  // To order them can take as much again as the index. If that fails, the rows still go through a heap, see RetryWithHeap().
+  bool AllFit() const {
+    const auto& state = *budget_->state();
+    const auto all = double(input_->channel->all_rows), share = std::max(all / double(cut_.rows), 1.0);
+    return all && share * (double(state.Used()) + double(cut_.rows) * sizeof(SortRow)) <= double(state.limit);
   }
 
   bool StartCutForRoom(QueryState& query) {
@@ -2287,6 +2294,14 @@ class SortState {
   // Whether any column of a batch counts towards the memory of the query. Those of a table in memory do not.
   bool TakesMemory(const Batch& batch) const {
     return std::ranges::any_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); });
+  }
+
+  // The same for all batches. This is asked for each new one, so it looks at each only once.
+  bool AnyTakesMemory() {
+    const auto from = foreign_batches_;
+    while (foreign_batches_ < batches_.size() && !TakesMemory(batches_[foreign_batches_])) ++foreign_batches_;
+    BatchesAddedUp().fetch_add(foreign_batches_ - from, std::memory_order_relaxed);
+    return foreign_batches_ < batches_.size();
   }
 
   // Goes on with a heap, which takes the rows that the sort has first.
@@ -2517,7 +2532,7 @@ class SortState {
     batch_numbers_.resize(kept);
     if (external_) claims_.Has(OwnBytes(batches_));
     if (cut_.phase == Cut::Phase::Copy) {
-      indexed_batches_ = 0;
+      indexed_batches_ = foreign_batches_ = 0;
       cut_.next = 2 * cut_.rows;
       if (cut_.rows <= cut_.had / 5 * 4) cut_.for_room = false;
       return EndCut(query);
@@ -3456,6 +3471,7 @@ class SortState {
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
+  std::size_t foreign_batches_ = 0;  // So many batches from the first on take no memory of the query.
   std::shared_ptr<ExternalSort> external_;
   std::atomic<bool> merges_in_parts_{false};
   std::atomic<bool> writes_run_{false};
