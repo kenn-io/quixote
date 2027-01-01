@@ -74,6 +74,8 @@ struct RadixGroupLayout {
   bool foldable = false;
   // Whether the only key is one whole number, and all aggregates are count(*). See ScatterNumber.
   bool counts_of_number = false;
+  // Whether the only key is a column of texts, and all aggregates are count(*). See ScatterText.
+  bool counts_of_text = false;
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
@@ -656,6 +658,7 @@ class RadixGroupState {
   static_assert(sizeof(Partition) < 2048);
 
   template <class T> void ScatterNumber(WorkerState& w, const Vector& v, size_t rows, Selection selection, const auto& batch_row);
+  void ScatterText(WorkerState& w, const Column& column, uint64_t begin, size_t rows, Selection selection, const auto& batch_row);
   static size_t InitialPartitionCount(const BoundPlan& plan,
                                       std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
                                       size_t partitions, bool allow_direct_dict);

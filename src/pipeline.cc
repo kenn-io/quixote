@@ -985,6 +985,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
+      // A limit directly above tells the scan how many rows it needs. Behind a join, nobody knows that.
+      near_ = filtered_ && (output_->may_stop & OutputState::kLimit) && output_->ordered_output && !plan_->aggregate && !plan_->single_row;
       if (host) scan_->SetOwner(*this);
       if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -1505,6 +1507,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool pass = PassesGroups();
       if (!plan_->aggregate || pass) {
         std::lock_guard output_lock(output_->mutex);
+        // Rows that it still holds back can be the next ones.
+        if (near_ && !(held_ && (*held_)[index].due))
+          if (const auto row = scan_->WaitsForRow(index, ordered_.next(), locals_.size())) {
+            near_row_ = std::min(near_row_, *row);
+            return ordered_.front_ready() ? output_->BlockProducer() : InvokeResult::Waiting;
+          }
         // A later row group may finish its first page before the preceding
         // group. Allow one more filtered batch per context in a staged scan.
         // A filtered scan may finish later row groups while an earlier one is
@@ -3344,9 +3352,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether contexts that wait for their turn can go on, now that the scan has got further. `drained` says
   // that rows went out.
   bool TakeWaiting(bool drained) {
-    const bool in_window = ahead_ && ahead_->wanted < ordered_.next() + ahead_->rows;
+    const bool in_window = (ahead_ && ahead_->wanted < ordered_.next() + ahead_->rows) || ordered_.next() >= near_row_;
     if (!in_window && !(drained && ordered_waiting_)) return false;
     if (ahead_) ahead_->wanted = UINT64_MAX;
+    near_row_ = UINT64_MAX;
     ordered_waiting_ = false;
     return true;
   }
@@ -5852,6 +5861,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, finished_ = false, ordered_waiting_ = false;
+  // Whether contexts stay near the first rows that are not out yet, see ScanState::WaitsForRow(), and the first row that one of them
+  // waits for.
+  bool near_ = false;
+  uint64_t near_row_ = UINT64_MAX;
   // Of the source: a call is under way, somebody has come in vain since then, and `source_` has something to take. After
   // each batch most contexts come in vain, with the lock held. They need only these, which lie beside what the lock guards
   // anyway. `source_` is on a cache line that the thread of the call has just changed.
@@ -6653,6 +6666,8 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
     }
     if (moved) output_->Notify();
     lock.unlock();
+    // For a context that sleeps with a batch. Each one comes here before it reads, so its branch is full only if another one has
+    // put a batch there in the meantime. That takes two threads at the same moment, and no test gets there at will.
     if (wake) query.Wake();
     return moved || !retired.empty() ? InvokeResult::Ready : InvokeResult::Waiting;
   }
@@ -6830,6 +6845,7 @@ class RankGatherState {
       }
       phase_ = Phase::CollectPayload;
       fetch_gate_->store(true, std::memory_order_release);
+      // All have to come to this scan, because it ends only when each has seen its end.
       query.Wake();
       return InvokeResult::Waiting;
     }

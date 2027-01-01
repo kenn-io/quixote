@@ -250,6 +250,8 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan,
   layout.counts_of_number = K == 1 && layout.mergeable && layout.keys.front().kind == KeyKind::Fixed64 && HasLane(number.type) &&
       !number.type.is_floating() && number.type.id() != TypeId::Decimal128 &&
       std::ranges::all_of(layout.aggs, [](const auto& agg) { return agg.kind == AggKind::CountRows; });
+  layout.counts_of_text = K == 1 && layout.mergeable && layout.hashed_text_key == 0 && number.op == Op::Column &&
+      std::ranges::all_of(layout.aggs, [](const auto& agg) { return agg.kind == AggKind::CountRows; });
   return layout;
 }
 
@@ -1224,6 +1226,75 @@ void RadixGroupState::ScatterNumber(WorkerState& w, const Vector& v, size_t rows
   }
 }
 
+// The same for one text that is a column.
+void RadixGroupState::ScatterText(WorkerState& w, const Column& column, uint64_t begin, size_t rows, Selection selection, const auto& batch_row) {
+  constexpr uint64_t kPresent = uint64_t{1} << 32, kRepeat = uint64_t{1} << (8 * kRepeatOffset);
+  const size_t stride = layout_.row_stride, offset = layout_.keys.front().offset;
+  const StringColumnView view(column);
+  const auto get = [&](size_t r) { return view.Get(begin + (selection ? uint64_t{(*selection)[r]} : r)); };
+  const uint64_t empty = HashText({});
+  // Where equal numbers next to each other mean equal texts: the entries of a dictionary, or the ends of empty texts.
+  const auto* dictionary = Dictionary(column);
+  const std::byte* numbers = nullptr;
+  if (!selection && !column.validity.size()) {
+    if (dictionary) numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+    else if (column.offset_width == sizeof(uint32_t)) numbers = column.offsets.data() + (column.offset + begin + 1) * sizeof(uint32_t);
+  }
+  StringValue next = get(0);
+  for (size_t r = 0; r < rows;) {
+    const size_t first = r;
+    const bool present = next.has_value();
+    const std::string_view text = present ? *next : std::string_view();
+    ++r;
+    if (numbers && (dictionary || text.empty())) {
+      const auto number = [&](size_t i) { return LoadSlot<uint32_t>(numbers + i * sizeof(uint32_t)); };
+      const auto same = number(first);
+      const size_t end = std::min(rows, first + kMaxRepeats + 1);
+      while (r < end && number(r) == same) ++r;
+    }
+    for (; r < rows; ++r) {
+      next = get(r);
+      if (next.has_value() != present || r - first > kMaxRepeats) break;
+      if (present && (next->size() != text.size() || (next->data() != text.data() && std::memcmp(next->data(), text.data(), text.size()) != 0))) break;
+    }
+    if (text.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "string key exceeds 4 GiB");
+    const uint64_t lane = !present ? 0 : text.empty() ? empty : HashText(text);
+    const uint64_t hash = MixRadixHash64(RadixStepHash(0, present ? lane : 0x9e3779b97f4a7c15ULL));
+    const size_t p = static_cast<uint8_t>(hash >> part_shift_);
+    if (w.own_part[p]) [[unlikely]] {
+      for (size_t i = first; i < r; ++i) w.own_rows.push_back(batch_row(i));
+      continue;
+    }
+    // The first word of the staged row: hash, validity, repeats, and where its text starts.
+    const uint64_t head = static_cast<uint32_t>(hash) | (present ? kPresent : 0) | (r - first - 1) * kRepeat;
+    const uint32_t tag = static_cast<uint32_t>(hash >> 32) & 0xffff0000u;
+    uint32_t& entry = w.recent[(hash >> 20) & (kRecentSlots - 1)];
+    auto& st = w.staging[p];
+    if (const size_t place = entry & 0xffff; place && place <= st.count && (entry & 0xffff0000u) == tag) {
+      auto* staged = st.rows.data() + (place - 1) * stride;
+      const size_t repeats = static_cast<uint8_t>(staged[kRepeatOffset]) + (r - first);
+      if (!((LoadWord(staged) ^ head) & (kRepeat - 1)) && LoadWord(staged + offset) == lane && repeats <= kMaxRepeats) {
+        const auto [from, to] = HashedTextRange(st.view(), place - 1);
+        if (to - from == text.size() && (text.empty() || std::memcmp(st.text.data() + from, text.data(), text.size()) == 0)) {
+          staged[kRepeatOffset] = static_cast<std::byte>(repeats);
+          continue;
+        }
+      }
+    }
+    // Every text starts below 64 KiB, as in ScatterBatch.
+    if (st.count && st.text.size() + text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+    if (st.text.capacity() < 4096) st.text.reserve(4096);
+    if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+    auto* to = st.rows.data() + size_t{st.count} * stride;
+    const uint64_t word = head | uint64_t{st.text.size()} << (8 * kTextOffset);
+    std::memcpy(to, &word, sizeof(word));
+    std::memcpy(to + offset, &lane, sizeof(lane));
+    st.text.append(text);
+    if (++st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+    else entry = tag | st.count;
+  }
+}
+
 std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
                                                         std::span<const Column> input, uint64_t begin,
                                                         uint64_t count, Selection selection,
@@ -1279,6 +1350,10 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     if (layout_.counts_of_number) {
       const auto v = evaluate(*plan_.keys.front());
       WithSlotType(layout_.keys.front().bytes, [&](auto lane) { ScatterNumber<decltype(lane)>(w, v, tile_n, tile_sel, batch_row); });
+      continue;
+    }
+    if (layout_.counts_of_text) {
+      ScatterText(w, input[plan_.keys.front()->column], eval_begin, tile_n, tile_sel, batch_row);
       continue;
     }
 
