@@ -4669,11 +4669,15 @@ class GraceJoin {
     uint64_t distinct = 0;
     if (filter) {
       const auto& col = columns[filter_key_];
-      const bool wide = schema.fields[filter_key_].type == Type::Int64;
+      const auto key_type = schema.fields[filter_key_].type;
+      const auto key = [&](uint32_t i) -> int64_t {
+        if (key_type == Type::Int64) return Read<int64_t>(col, i);
+        return IntegerKey(key_type) ? Read<int32_t>(col, i) : static_cast<int64_t>(KeyValue(key_type, col, i));
+      };
       std::array<int64_t, 256> values;
       size_t count = 0;
       for (uint32_t i = 0; i < n; ++i) {
-        if (Valid(col, i)) values[count++] = wide ? Read<int64_t>(col, i) : Read<int32_t>(col, i);
+        if (Valid(col, i)) values[count++] = key(i);
         if (count == values.size() || (count && i + 1 == n)) {
           distinct += filter->InsertRangeAtomic(std::span(values).first(count));
           count = 0;

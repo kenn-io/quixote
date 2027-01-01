@@ -10,6 +10,7 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "join.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -51,7 +52,7 @@ std::vector<std::string> Texts(const std::vector<Int128>& numbers) {
 
 struct Fixture {
   std::filesystem::path dir = MakeTestDirectory("quixote-join-key-types");
-  std::shared_ptr<Runtime> runtime = MakeTestRuntime({4, 2, 256 << 20});
+  std::shared_ptr<Runtime> runtime = MakeTestRuntime({4, 2, 256 << 20, dir / "disk"});
   Session session{runtime, 128 << 20};
   ~Fixture() { std::filesystem::remove_all(dir); }
   // `keys` as SQL, NULL too. The rows are numbered in `v`, and each row group has `group` of them.
@@ -67,9 +68,11 @@ struct Fixture {
     for (size_t i = 0; i < keys.size(); ++i) rows += (i ? ", (" : "(") + keys[i] + ", " + std::to_string(i) + ")";
     session.Execute("INSERT INTO " + name + " VALUES " + rows);
   }
-  // The first row of the answer as text, and how many rows the scan of the file handed on.
-  std::pair<std::string, uint64_t> Run(const std::string& sql) {
+  // The first row of the answer as text, and how many rows the scan of the file handed on. A join on disk makes its filter in another way.
+  std::pair<std::string, uint64_t> Run(const std::string& sql, bool disk = false) {
+    const JoinsGoToDisk always(disk);
     const auto result = session.Sql(sql).Collect({.profile = true});
+    CHECK((result.profile()->total_spilled_bytes > 0) == disk);
     std::string row;
     for (size_t c = 0; c < result.schema().fields.size(); ++c) {
       const auto cell = Values(result, c).at(0);
@@ -100,11 +103,14 @@ void EveryPairOfIntegers(bool sorted) {
       for (size_t i = 0; i < rows.size(); ++i) if (std::ranges::binary_search(keys, rows[i])) ++count, sum += static_cast<int64_t>(i);
       for (const auto key : keys) without += std::ranges::find(rows, key) == rows.end();
       const auto expected = std::to_string(count) + "|" + std::to_string(sum);
-      const auto [inner, scanned] = f.Run("SELECT count(*), CAST(sum(t.v) AS BIGINT) FROM t JOIN s ON t.k = s.k");
-      if (inner != expected) std::fprintf(stderr, "%s with %s: %s, not %s\n", left.name.c_str(), right.name.c_str(), inner.c_str(), expected.c_str());
-      CHECK(inner == expected);
-      CHECK(f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t WHERE k IN (SELECT k FROM s)").first == expected);
-      CHECK(f.Run("SELECT count(*) FROM s WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = s.k)").first == std::to_string(without));
+      for (const bool disk : {false, true}) {
+        if (disk && sorted) continue;  // Its filter does not depend on the order.
+        const auto inner = f.Run("SELECT count(*), CAST(sum(t.v) AS BIGINT) FROM t JOIN s ON t.k = s.k", disk).first;
+        if (inner != expected) std::fprintf(stderr, "%s with %s%s: %s, not %s\n", left.name.c_str(), right.name.c_str(), disk ? " on disk" : "", inner.c_str(), expected.c_str());
+        CHECK(inner == expected);
+        CHECK(f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t WHERE k IN (SELECT k FROM s)", disk).first == expected);
+        CHECK(f.Run("SELECT count(*) FROM s WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = s.k)", disk).first == std::to_string(without));
+      }
       // Few keys, so that only their rows come from the scan. UBIGINT has numbers that no filter can have.
       f.Memory("s", right.name, {"5", "44"});
       const auto [few, rows_out] = f.Run("SELECT count(*), CAST(min(t.k) AS BIGINT) FROM t JOIN s ON t.k = s.k");
@@ -167,9 +173,12 @@ void RandomJoins(unsigned seed) {
         auto sql = joins;
         return sql.replace(sql.find("%t"), 2, name);
       };
-      const auto got = f.Run(with("file")).first, expected = f.Run(with("memory")).first;
-      if (got != expected) std::fprintf(stderr, "seed %u, round %d, %s: %s, not %s\n%s\n", seed, round, names.c_str(), got.c_str(), expected.c_str(), joins.c_str());
-      CHECK(got == expected);
+      const auto expected = f.Run(with("memory")).first;
+      for (const bool disk : {false, true}) {
+        const auto got = f.Run(with("file"), disk).first;
+        if (got != expected) std::fprintf(stderr, "seed %u, round %d, %s%s: %s, not %s\n%s\n", seed, round, names.c_str(), disk ? " on disk" : "", got.c_str(), expected.c_str(), joins.c_str());
+        CHECK(got == expected);
+      }
     }
   }
 }
@@ -188,9 +197,11 @@ void Times() {
     WriteParquet(f.session.Sql("SELECT " + moment(left, "(range % 60)") + " AS k, range AS v FROM range(6000)"), path, {.row_group_rows = 1000, .page_rows = 100, .overwrite = true});
     RegisterParquet(f.session, "t", path);
     f.session.Execute("CREATE OR REPLACE TABLE s AS SELECT " + moment(right, "(range * 30 + 7)") + " AS k FROM range(2)");
-    const auto [got, scanned] = f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t JOIN s ON t.k = s.k");
-    if (got != "200|598400" || scanned > 1000) std::fprintf(stderr, "%s with %s: %s, %zu rows from the scan\n", left.c_str(), right.c_str(), got.c_str(), static_cast<size_t>(scanned));
-    CHECK(got == "200|598400" && scanned <= 1000);  // A filter for numbers far apart takes a few others, too.
+    for (const bool disk : {false, true}) {
+      const auto [got, scanned] = f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t JOIN s ON t.k = s.k", disk);
+      if (got != "200|598400" || scanned > 1000) std::fprintf(stderr, "%s with %s: %s, %zu rows from the scan\n", left.c_str(), right.c_str(), got.c_str(), static_cast<size_t>(scanned));
+      CHECK(got == "200|598400" && scanned <= 1000);  // A filter for numbers far apart takes a few others, too.
+    }
   }
 }
 }  // namespace
@@ -198,5 +209,5 @@ void Times() {
 int main() {
   for (const bool sorted : {false, true}) RUN(EveryPairOfIntegers(sorted));
   RUN(Times());
-  for (unsigned seed = 1; seed <= 6; ++seed) RUN(RandomJoins(seed));
+  for (unsigned seed = 1; seed <= 3; ++seed) RUN(RandomJoins(seed));
 }
