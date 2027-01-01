@@ -41,6 +41,10 @@ inline bool StoresBytes(Op op) { return op == Op::Collect || op == Op::KeepFirst
 // For string_agg and list, BoundExpr::value is whether to take each value once, text is the
 // separator, and decimal has two bits for each ordering key: descending, then nulls first.
 inline bool OrdersCollected(Op op) { return op == Op::StringAgg || op == Op::ListAgg || op == Op::FirstKept; }
+// BoundExpr::value of an Op::Collect if all that read it take each value once. So one row for each value of a group is enough, and
+// DistinctInTwoSteps sees to that.
+inline constexpr int64_t kEachOnce = 1;
+inline bool CollectsEachOnce(const BoundExpr& expr) { return expr.op == Op::Collect && expr.value == kEachOnce; }
 
 // The number of some pairs of y and x, their means, and the totals of the products of their distances from these.
 struct PairMoments {

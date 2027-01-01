@@ -1877,6 +1877,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t rows_added = 0;  // By all batches of this step, after the filter.
     // One batch, or several small ones of a table.
     do {
+      const KeptResults::SameColumns same(local.scratch, !scan_);
       if (!scan_) {
         columns = Columns(work->input);
         local.scratch.place = work->place;
@@ -2360,6 +2361,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void AddToSums(std::size_t index, std::span<const Column> columns, uint64_t begin, uint64_t count) {
     auto& local = locals_[index];
     local.scratch.place = 0;
+    const KeptResults::SameColumns same(local.scratch);
     uint64_t reduced_rows = 0;
     if (decimal_product_ ? ReduceDecimal(local, columns, begin, count, index, reduced_rows)
                          : masked_reduction_ && ReduceMasked(local, columns, columns, begin, count, reduced_rows)) {
@@ -2396,6 +2398,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
   // Between two joins, a stage computes the key of the second one or takes the columns that are still needed.
   void GiveColumns(QueryState& query, std::size_t index, std::span<const Column> columns, uint64_t begin, uint64_t count) {
+    const KeptResults::SameColumns same(locals_[index].scratch);
     const auto selection = Passing(index, columns, begin, count);
     const auto rows = selection ? selection->size() : count;
     if (output_->op && rows) output_->op->Input(rows);
@@ -2760,6 +2763,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->scan_op->Output(work.count);
       }
       remaining -= std::min(remaining, work.count);
+      const KeptResults::SameColumns same(local.scratch);
       const auto selection = Passing(index, columns, work.begin, work.count);
       const auto rows = selection ? selection->size() : work.count;
       if (!rows) continue;
@@ -3719,6 +3723,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<Batch> result;
     uint64_t rows = own.now;
     try {
+      const KeptResults::SameColumns same(local.scratch);
       const auto selected = SelectRows(local.scratch, *plan_, columns, own.begin, own.now, local.selection, output_->filter_op);
       if (filters) rows = selected.size();
       if (rows) {
@@ -7674,9 +7679,21 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
       !IsPassThroughValues(sort, scan.schema)) return {};
   const auto& key = sort.order.front();
   const auto& value = *scan.values[key.column];
-  if (value.op != Op::Column || !TopKCutoff::Supports(value.type) || !input.scan->CanUseCutoff(value.column)) return {};
-  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide); };
+  // A conversion such as epoch_ms(t * 1000) gives a bound of its column. Most can only fail for values that the file does not have.
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    std::vector<bool> wanted(input.scan->schema().fields.size());
+    wanted[c] = true;
+    const auto known = input.scan->EstimateScan({}, wanted);
+    if (!known || !known->columns.at(c).has_total_bounds) return {};
+    return std::pair(known->columns[c].total_min_int, known->columns[c].total_max_int);
+  };
+  const auto back = WayBack::Of(value, bounds);
+  if (value.op != Op::Column && !back) return {};
+  const auto column = back ? back->column : value.column;
+  if (!TopKCutoff::Supports(input.scan->schema().fields[column].type) || !input.scan->CanUseCutoff(column)) return {};
+  auto safe = [&](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide) || WayBack::Of(*expr, bounds); };
   if (!std::ranges::all_of(scan.predicates, safe) || !std::ranges::all_of(scan.values, safe)) return {};
+  if (back) return std::make_shared<TopKCutoff>(back, key, sort.order.size() == 1);
   return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
 }
 
@@ -8222,9 +8239,11 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
 
 void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input, const StageChoices& choices) {
   for (size_t at = plans.size(); at-- > 0;) {
-    if (!choices.InTwoSteps(*plans[at])) continue;
-    const auto steps = DistinctInTwoSteps(*plans[at], input);
+    const auto stage = plans[at];
+    if (!AlwaysInTwoSteps(*stage) && !choices.InTwoSteps(*stage)) continue;
+    const auto steps = DistinctInTwoSteps(*stage, input);
     if (steps.empty()) continue;
+    if (at && AlwaysInTwoSteps(*stage)) plans[at - 1] = ReadingEachOnce(plans[at - 1], *stage);
     plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
     plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), steps.begin(), steps.end());
     for (size_t p = at; p-- > 0;) {
@@ -8276,14 +8295,13 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
-// For OutputState::gathers_text: the texts that a sort does not read itself. All of its rows leave it through one function, which takes
-// both forms.
+// For OutputState::gathers_text: a sort compares its keys in both forms, and all of its rows leave it through one function, which takes
+// both, too.
 std::vector<bool> TextsToGather(const Schema& input_schema, const BoundPlan& consumer) {
   if (consumer.order.empty() || consumer.aggregate || consumer.ExtendsRows() || consumer.single_row || !consumer.predicates.empty() ||
       consumer.distinct != BoundPlan::Distinct::None || !IsPassThroughValues(consumer, input_schema)) return {};
   std::vector<bool> texts;
   for (const auto& field : input_schema.fields) texts.push_back(field.type.has_byte_offsets());
-  for (const auto& key : consumer.order) texts[key.column] = false;
   if (std::ranges::find(texts, true) == texts.end()) texts.clear();
   return texts;
 }
