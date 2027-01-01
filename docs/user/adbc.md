@@ -214,4 +214,5 @@ C and C++ programs can load the driver three ways:
   includes `<arrow-adbc/adbc.h>`. Pass `QuixoteAdbcDriverInit` to the driver
   manager with `AdbcDriverManagerDatabaseSetInitFunc`.
 - **By shared library path.** Load `libquixote_adbc` from the SDK's library
-  directory.
+  directory. From the Python package, load the file that `quixote.adbc.driver_path()` names. On
+  Linux and macOS that is the package's own module, which also works in a program without Python.
