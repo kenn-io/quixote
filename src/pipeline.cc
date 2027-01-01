@@ -1898,6 +1898,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               // these for the disk writer before that jump.
               // Other contexts can be at the same point, and each sees the same
               // free memory. So they only go on together if it is enough for all.
+              // That is asked once in a batch at most, or a context would wait for its
+              // own lock: such sums have no bitmap, and begin only with an empty state
+              // or go on from the batch before, at the start of AccumulateNarrowSum.
               std::shared_lock<std::shared_mutex> together;
               std::unique_lock<std::shared_mutex> alone;
               const auto make_room = [&] {
