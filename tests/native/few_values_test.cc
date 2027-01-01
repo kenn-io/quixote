@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Columns with few different values, such as a country or a status. A join over one of them alone makes very many pairs of rows, so the
 // planner has to know of them. For a file it goes by the size of the dictionaries, which the footer
-// tells. See also parquet_footer_test.
+// tells. See also parquet_footer_test. Of a table in memory it looks at a few rows.
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "runtime_factory.h"
 #include "scan.h"
 #include "show_row.h"
+#include "sql/cardinality.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -41,32 +43,74 @@ int64_t Number(const Table& table) {
 }
 
 // The condition on `c` leaves fewer rows. It must not make the planner join two tables over `c` alone, which would give millions of pairs.
-void NoJoinOverFewValues() {
-  const Folder folder;
-  Session session(MakeTestRuntime({2, 2, 512 << 20}), 256 << 20);
-  EnableParquetSql(session);
-  WriteParquet(session.Sql("SELECT i * 7919 % 6000 AS k FROM range(20000) AS t(i)"), folder.File("a"));
-  const std::map<std::string, std::string> columns{
-      {"a text", "'zone ' || i * 31 % 7"}, {"a long text", "repeat('a long name of a zone ', 20) || i * 31 % 7"}, {"a text or NULL", "CASE WHEN i % 5 > 0 THEN 'zone ' || i * 31 % 7 END"},
-      {"a flag", "i * 31 % 7 > 2"}, {"a double", "i * 31 % 7 / 3"}};
-  const auto join = [&](const std::string& b) {
-    return "SELECT count(*) AS n FROM '" + folder.File("a") + "' a JOIN " + b + " b ON a.k = b.k JOIN " + b + " e ON a.k = e.k JOIN " + b + " h ON e.x = h.k";
-  };
-  for (const auto& [name, value] : columns) for (const uint32_t group : {131072u, 2000u}) {
-    const auto rows = session.Sql("SELECT i * 7919 % 2000 AS k, i * 13 % 100 AS x, " + value + " AS c FROM range(6000) AS t(i)");
-    WriteParquet(rows, folder.File("b"), {.row_group_rows = group, .page_rows = 1000, .overwrite = true});
-    const auto sql = join("'" + folder.File("b") + "'") + " WHERE b.c = h.c";
-    const auto result = session.Sql(sql).Collect({.profile = true});
+// Each table can be a file or in memory. All columns have 7 different values or fewer, in any order or sorted.
+const std::map<std::string, std::string> kColumns{
+    {"a text", "'zone ' || i * 31 % 7"}, {"a long text", "repeat('a long name of a zone ', 20) || i * 31 % 7"}, {"a text or NULL", "CASE WHEN i % 5 > 0 THEN 'zone ' || i * 31 % 7 END"},
+    {"a flag", "i * 31 % 7 > 2"}, {"a double", "i * 31 % 7 / 3"}, {"a sorted text", "'zone ' || i // 900"}};
+// Our own files have no dictionaries for these.
+const std::map<std::string, std::string> kOnlyInMemory{{"integers far apart", "i * 31 % 7 * 1000000007"}, {"a decimal", "(i * 31 % 7 * 1000000007)::DECIMAL(30, 2)"}};
+std::string Rows(const std::string& value) { return "SELECT i * 7919 % 2000 AS k, i * 13 % 100 AS x, " + value + " AS c FROM range(6000) AS t(i)"; }
+
+void NoJoinOverFewValues(Session& session, const std::string& name, const std::string& a, const std::string& b) {
+  for (const auto& from : {a + " a JOIN " + b + " b ON a.k = b.k JOIN " + b + " e ON a.k = e.k JOIN " + b + " h ON e.x = h.k WHERE b.c = h.c",
+                           a + " a JOIN " + b + " b ON a.x = b.k JOIN " + b + " h ON a.k = h.k WHERE b.c = h.c"}) {
+    const auto query = session.Sql("SELECT count(*) AS n FROM " + from);
+    const auto result = query.Collect({.profile = true});
     uint64_t most = 0;
     const auto profile = result.profile();
     for (const auto& op : profile->operators) if (op.name == "HashJoin") most = std::max(most, op.rows_out);
     // The joins over `k` and `x` give less than 200,000 rows each, and the one over `c` several millions.
-    if (most > 400'000) throw std::runtime_error(name + ", groups of " + std::to_string(group) + " rows: a join gives " + std::to_string(most) + " rows: " + session.Sql(sql).Explain());
+    if (most > 400'000) throw std::runtime_error(name + ": a join gives " + std::to_string(most) + " rows: " + query.Explain());
     CHECK(Number(result) > 0);
+  }
+}
+
+void InFiles(const Folder& folder, Session& session) {
+  for (const auto& [name, value] : kColumns) for (const uint32_t group : {131072u, 2000u}) {
+    WriteParquet(session.Sql(Rows(value)), folder.File("b"), {.row_group_rows = group, .page_rows = 1000, .overwrite = true});
+    NoJoinOverFewValues(session, name + ", groups of " + std::to_string(group) + " rows", "'" + folder.File("a") + "'", "'" + folder.File("b") + "'");
+  }
+}
+
+void InMemory(const Folder& folder, Session& session) {
+  session.Execute("CREATE TABLE a AS SELECT * FROM '" + folder.File("a") + "'");
+  auto columns = kColumns;
+  columns.insert(kOnlyInMemory.begin(), kOnlyInMemory.end());
+  auto& look = sql::RowsWorthALook();
+  const auto usual = look.load();
+  for (const auto& [name, value] : columns) for (const bool registered : {false, true}) for (const uint64_t worth : {usual, uint64_t{1}}) {
+    look = worth;
+    if (registered) session.RegisterTable("r", session.Sql(Rows(value)).Collect());
+    else session.Execute("CREATE OR REPLACE TABLE b AS " + Rows(value));
+    for (const auto& a : {std::string("a"), "'" + folder.File("a") + "'"}) NoJoinOverFewValues(session, name + (registered ? ", registered" : ", a table") + (worth == 1 ? ", looked at" : ""), a, registered ? "r" : "b");
+  }
+  look = usual;
+}
+// What the planner believes about a column of 60,000 rows in memory. It looks at 64 places that are spread over the table, and not only at
+// its first rows.
+void TheLookCountsValues(Session& session) {
+  struct Case { std::string name, value; std::optional<double> least, most; };
+  for (const auto& [name, value, least, most] : std::vector<Case>{
+           {"one value", "'same'", 1, 1}, {"seven", "'zone ' || i * 7919 % 7", 7, 7}, {"seven, sorted", "'zone ' || i // 8600", 7, 7}, {"integers far apart", "i * 7919 % 7 * 1000000007", 7, 7},
+           {"one value in the first half", "CASE WHEN i < 30000 THEN 0 ELSE i * 7919 % 50 END", 50, 75}, {"200 in any order", "'country ' || i * 7919 % 200", 190, 300},
+           {"3,000, sorted", "'city ' || i // 20", 3000, 7500}, {"half of them NULL", "CASE WHEN i % 2 = 0 THEN 'zone ' || i * 7919 % 14 END", 7, 7},
+           // These have many values, or the look cannot tell. Then each one counts as unique, as without a look.
+           {"a key", "'key ' || i", {}, {}}, {"a key in any order", "i * 7919 % 60000", {}, {}}, {"two rows for each value, sorted", "i // 2", {}, {}},
+           {"30,000 in any order", "'name ' || i * 7919 % 30000", {}, {}}, {"only NULL", "NULL::VARCHAR", {}, {}}, {"texts of 2,000 bytes", "repeat('x', 2000) || i % 7", {}, {}}}) {
+    const auto table = session.FromTable(session.Sql("SELECT " + value + " AS c FROM range(60000) AS t(i)").Collect());
+    const std::string column = "c";
+    const auto got = sql::EstimateQueryStats(table, std::span(&column, 1), true).col_most.at(0);
+    if (got.has_value() != least.has_value() || (got && (*got < *least || *got > *most))) throw std::runtime_error(name + ": " + (got ? std::to_string(*got) : "nothing"));
   }
 }
 }  // namespace
 
 int main() {
-  RUN(NoJoinOverFewValues());
+  const Folder folder;
+  Session session(MakeTestRuntime({2, 2, 512 << 20}), 256 << 20);
+  EnableParquetSql(session);
+  WriteParquet(session.Sql("SELECT i * 7919 % 6000 AS k, i * 17 % 100 AS x FROM range(20000) AS t(i)"), folder.File("a"));
+  RUN(TheLookCountsValues(session));
+  RUN(InFiles(folder, session));
+  RUN(InMemory(folder, session));
 }

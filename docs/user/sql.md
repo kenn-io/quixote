@@ -1050,10 +1050,10 @@ all 22 TPC-H queries. With Quixote 0.8.0 on 64 cores, SQL takes <!-- benchmarks:
 - **Rough cardinality estimates.** Cost-based join ordering uses the row-group
   metadata of Parquet files, without column histograms or distinct-value sketches.
   The size of the dictionaries there tells whether a column has few different values,
-  such as a country. Of a table in memory it looks at 1,024 rows, if the tables of a
-  join have a million rows or more together, and not at how often a text comes again.
-  Both can be far off, and a query then joins its
-  tables in a slower order.
+  such as a country. Of a table in memory it looks at 1,024 rows from all parts of it.
+  It does so if the tables of a join have a million rows or more together, or if there
+  are three or more and two of them make 100 million pairs of rows. All of this can be
+  far off, and a query then joins its tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
   [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.

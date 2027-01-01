@@ -66,6 +66,9 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();
+// But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
+// as well, if two of the tables have so many pairs.
+inline constexpr double kPairsWorthALook = 1e8;
 
 // The NDVs of two columns that a join compares. If one of them is a text with few values and nobody knows anything about the other one, it
 // stays unknown: that can be the key of a table, and then each row has one partner, however few values there are.

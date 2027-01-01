@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,6 +27,8 @@
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
+#include "string_ops_view.h"
+#include "text_hash.h"
 #include "window.h"
 
 namespace quixote::sql {
@@ -660,8 +663,71 @@ struct EstimateMemo {
 
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo);
 
+constexpr uint64_t kPieces = 64, kPieceRows = 16;  // At so many rows the planner looks.
+
+// Counts the different values of a column in pieces of a table.
+class ValueCount {
+ public:
+  explicit ValueCount(std::pmr::memory_resource* memory) : seen_(kSlots, memory) {}
+  void Add(const Type& type, const detail::Column& column, size_t piece, uint64_t row, uint64_t rows, uint64_t& text) {
+    if (type.has_byte_offsets()) {
+      const detail::StringColumnView texts(column);
+      for (; rows; --rows, ++row) {
+        const auto value = texts.Get(row);
+        if (!value) continue;
+        text += value->size();
+        Add(*value, piece);
+      }
+      return;
+    }
+    const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    const size_t width = column.value_width ? column.value_width : detail::ValueBitWidth(type) / 8;
+    for (row += column.offset; rows; --rows, ++row)
+      if (!valid || detail::bits::GetBit(valid, row)) Add({reinterpret_cast<const char*>(column.values.data()) + row * width, width}, piece);
+  }
+  // About how many there are in the whole table, if each one has many of its rows. The pieces are spread over the table. So if most of the
+  // values come again in another piece, there are few, and those in one or in two pieces only tell how many are missing (Chao's estimate).
+  // In a sorted table each piece can have a value of its own. Then that fills many of its rows.
+  std::optional<double> Most(double all) const {
+    if (!rows_) return {};
+    double different = 0, once = 0, twice = 0, places = 0;
+    for (const auto& value : seen_) {
+      different += value.pieces > 0;
+      once += value.pieces == 1;
+      twice += value.pieces == 2;
+      places += value.pieces;
+    }
+    const auto run = static_cast<double>(rows_) / places;
+    double most;
+    if (2 * once <= different) most = different + once * once / (2 * std::max(twice, 1.0));
+    else if (run >= kRun) most = all / run;
+    else return {};
+    return most * kRowsPerValue <= all ? std::optional(most) : std::nullopt;
+  }
+
+ private:
+  static constexpr double kRun = 8, kRowsPerValue = 4;
+  static constexpr size_t kSlots = 2 * kPieces * kPieceRows;
+  struct Value {
+    uint64_t hash = 0;
+    uint32_t last_piece = 0, pieces = 0;
+  };
+  void Add(std::string_view bytes, size_t piece) {
+    ++rows_;
+    const auto hash = detail::HashText64(bytes);
+    auto slot = hash % kSlots;
+    while (seen_[slot].pieces && seen_[slot].hash != hash) slot = (slot + 1) % kSlots;
+    auto& value = seen_[slot];
+    if (value.pieces && value.last_piece == piece) return;
+    value = {hash, static_cast<uint32_t>(piece), value.pieces + 1};
+  }
+  std::pmr::vector<Value> seen_;  // A hash table. It has room for twice as many values as there can be.
+  uint64_t rows_ = 0;
+};
+
 // What a few rows tell about a table in memory.
 struct FewRows {
+  std::vector<std::optional<double>> most;  // as in QueryStats
   detail::ScanFilterEstimate stats;  // the number of rows and the bounds of columns, as a file has them
   std::optional<double> share;       // of the rows that pass the conditions which were tried
   double error = 0.0;                // how far off the share can easily be
@@ -679,8 +745,7 @@ uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
 
 // Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
 // where it matters how sure this is.
-std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds) {
-  constexpr uint64_t kPieces = 64, kPieceRows = 16;
+std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds, const Columns& wanted) {
   constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
   const auto& fields = input.schema.fields;
   const uint64_t all = detail::RowsInMemory(input);
@@ -692,6 +757,9 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   std::pmr::vector<uint32_t> selection(&memory);
   BoundPlan test;
   Columns texts;
+  std::vector<std::optional<ValueCount>> values(fields.size());
+  for (size_t c = 0; c < fields.size(); ++c)
+    if (Has(wanted, c) && !fields[c].type.is_nested() && fields[c].type != Type::Boolean) values[c].emplace(&memory);
   for (const auto& predicate : plan.predicates) {
     const bool safe = detail::IsNonThrowingScanExpr(*predicate);
     FlattenAnd(*predicate, safe ? out.tried : out.untried);
@@ -702,7 +770,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     });
   }
   bool trying = !test.predicates.empty();
-  uint64_t text = 0, seen = 0;
+  uint64_t text = 0, text_of_values = 0, seen = 0;
   const uint64_t pieces = std::min(kPieces, (all + kPieceRows - 1) / kPieceRows);
   double sum = 0.0, squares = 0.0;
   std::vector<uint64_t> begins(pieces);
@@ -736,10 +804,14 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
       if (!bounds[c]) continue;
       detail::AddIntBounds(columns[c], fields[c].type, row, rows, out.stats.columns[c]);
+      if (values[c] && text_of_values <= kMostText) values[c]->Add(fields[c].type, columns[c], piece, row, rows, text_of_values);
     }
   });
   if (!looked) return {};
   finish_piece();
+  out.most.resize(fields.size());
+  for (size_t c = 0; c < fields.size() && text_of_values <= kMostText; ++c)
+    if (values[c]) out.most[c] = values[c]->Most(static_cast<double>(all));
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;
@@ -806,7 +878,7 @@ void AddRanges(const Input& input, const detail::ScanFilterEstimate& scan, Query
   }
 }
 
-QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
+QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan, const std::optional<FewRows>& seen,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
   const size_t ncols = input.schema.fields.size();
@@ -815,6 +887,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   for (size_t c = 0; c < std::min(ncols, wanted.size()); ++c) {
     if (!wanted[c]) continue;
     if (input.schema.fields[c].type == Type::Boolean) stats.col_most[c] = 2.0;
+    else if (seen) stats.col_most[c] = seen->most[c];
     else if (input.scan) stats.col_most[c] = input.scan->MostValues(c);
   }
 
@@ -1045,7 +1118,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
       detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
-    seen = LookAt(input, *bottom, bounds);
+    seen = LookAt(input, *bottom, bounds, needed);
     if (seen) scan = seen->stats;
   }
   if (input.scan && !in_memory) {
@@ -1063,7 +1136,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     bounds.resize(input.schema.fields.size());
     scan = input.scan->EstimateScan(bottom->predicates, bounds);
   }
-  QueryStats stats = EstimateInput(input, scan, std::move(needed), memo);
+  QueryStats stats = EstimateInput(input, scan, seen, std::move(needed), memo);
   const std::vector<ScanColumnStats> unknown;
   std::optional<double> having_cap;
 
