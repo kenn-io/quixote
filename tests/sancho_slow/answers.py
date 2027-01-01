@@ -196,11 +196,11 @@ class Reader:
             return Expr("round_to", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
-        if op in ("count", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"):
+        if op in ("count", "any", "every", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"):
             line = self.along(e, whose) if "along" in e else Members("member")
             inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one. Beside others it stays.
             condition = self.expr(e["where"], inside) if "where" in e else None
-            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own), {"quantile": Fraction(repr(float(e["q"])))} if op == "quantile" else {}))
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own), {"quantile": Fraction(repr(float(e["q"])))} if op == "quantile" else {"distinct": e.get("distinct", False)}))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
 
 

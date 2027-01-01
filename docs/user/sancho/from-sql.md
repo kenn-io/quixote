@@ -2,7 +2,7 @@
 type: Guide
 title: "Sancho for SQL users"
 description: "Write relational and time-series queries in Sancho, side by side with the SQL that returns the same rows."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T18:10:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T18:10:00Z" }
 ---
 
 # Sancho for SQL users
@@ -474,9 +474,9 @@ are kept automatically:
 
 </div>
 
-`COUNT(DISTINCT customer)` takes two tables in Sancho: deduplicate the pairs
-first, then count per group. `count(customer)` leaves out a missing customer, as
-SQL does; `count()` would count it.
+`COUNT(DISTINCT customer)` is `count(distinct customer)`. Both leave out a missing
+customer. To count different pairs, make a table with one row for each pair first,
+as above, and count its rows.
 
 <div class="qx-grid qx-rosetta" markdown>
 

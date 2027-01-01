@@ -1789,12 +1789,12 @@ class TableChecker {
       if (node.condition && node.parts.empty() && !node.along && node.place.use == table_.use) Refuse(node.place, "'" + source_.name + "' has no measure '" + node.text + "'", "a function of the program takes values, and has a `where` in its body");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
-    return by_itself([&] { return Aggregate(node, aggregate->second); });
+    return by_itself([&] { return Aggregate(node, node.distinct ? Op::CountDistinct : aggregate->second); });
   }
 
   static const std::map<std::string, Op, std::less<>>& kAggregates() {
     static const std::map<std::string, Op, std::less<>> all{{"count", Op::Count}, {"sum", Op::Sum}, {"mean", Op::Mean}, {"min", Op::Min}, {"max", Op::Max},
-                                                            {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr},
+                                                            {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr}, {"any", Op::Any}, {"every", Op::Every},
                                                             {"first", Op::First}, {"last", Op::Last}, {"time_mean", Op::TimeMean}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
     return all;
   }
@@ -2001,8 +2001,10 @@ class TableChecker {
       for (const auto& part : node.parts)
         if (!quantile || parts.empty()) parts.push_back(Finished(Bind(*part), part->place));
     auto share = !quantile ? "" : node.parts.size() == 1 ? "0.5" : Share(*node.parts[1]);
-    Type type{Kind::Int};
-    if (op != Op::Count) {
+    Type type{op == Op::Any || op == Op::Every ? Kind::Bool : Kind::Int};
+    if (type.kind == Kind::Bool) {
+      if (parts[0]->type.kind != Kind::Bool) Refuse(node.parts[0]->place, "`" + name + "` takes a condition, and this is " + Name(parts[0]->type.kind), "write for example `" + name + "(size > 100)`");
+    } else if (op != Op::Count && op != Op::CountDistinct) {
       const auto of = parts[0]->type;
       for (std::size_t i = 0; i < (of_floats ? parts.size() : op == Op::Sum || op == Op::Mean ? 1 : 0); ++i) {
         const auto kind = parts[i]->type.kind;
@@ -2013,9 +2015,8 @@ class TableChecker {
       }
       type = of_floats || (op == Op::Mean && of.kind != Kind::Duration) ? Type{Kind::Float} : op == Op::Mean ? of.With(false) : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
     }
-    // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
-    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
+    type.optional = OfNothing(op) ? window.full : !some || optional || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
     std::ranges::move(peers, std::back_inserter(parts));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));

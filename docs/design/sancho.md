@@ -105,8 +105,8 @@ An expression has no `?` only if a rule shows that it is never missing. It has o
   a number other than 0 that is written out;
 - as an aggregate that is missing for no values. Over all members of a group of `each group of`
   there is at least one, so with an argument without `?` and without `where` the result has none.
-  The same holds for a window that always has the current row in it. `count` and `sum` are never
-  missing for no values.
+  The same holds for a window that always has the current row in it. `count`, `sum`, `any` and `every`
+  are never missing for no values.
 
 **Whoever has asked knows.** Where `x is present` is known to be true, `x` has no `?`: in the
 branch of an `if`, to the right of an `and` or `or`, and below a `where`. Such a fact is about one
@@ -366,7 +366,10 @@ them stand as the table gives them. This is so for the members of a group, for `
 rows of another table. So in bars over all symbols `last(price)` is the last price of all, and not
 that of the last symbol. In a table without a time it is the last one after a `sort by`.
 
-- The `count` and the `sum` of nothing are 0, all others are missing.
+- The `count` and the `sum` of nothing are 0, `any` of nothing is false and `every` of nothing true. All others are missing.
+- `any(c)` is true if `c` is true for a row, and `every(c)` if it is false for none. A row for which
+  `c` is missing settles neither of them, so `every(c)` is always `not any(not c)`.
+- `count(distinct x)` counts the values of which no two are *the same as* each other.
 - `first` and `last` are the first and the last value that is there, in the order of the rows.
 
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows

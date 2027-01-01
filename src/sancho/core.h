@@ -86,8 +86,9 @@ struct Value {
     If,       // parts[1] if parts[0] is true, or parts[2]. Only that one is computed.
     Otherwise,  // parts[0], or parts[1] if it is missing.
     Function,   // `text` names it, see functions.h.
-    // Over the members of the group for which the part is there. A Count without a part counts them all. Without any, a Count and a Sum
-    // are 0, and the others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
+    // Over the members of the group for which the part is there. A Count without a part counts them all, and a CountDistinct each value once. Any and
+    // Every say whether the part is true for one, and whether it is false for none. Without any member a Count, a CountDistinct and a Sum are 0, an
+    // Any is false and an Every true. The others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
     // for the least and the greatest parts[1], and of several the first one. Both parts have to be there.
     // The parts of a Quantile, a Std and a Corr are floats, and so is the result. A Quantile has the share of the values below it in `text`, from
     // 0 to 1, and lies between two values in proportion. A Std is that of a sample. It is missing for one row, and a Corr also where a part is the
@@ -95,7 +96,7 @@ struct Value {
     // A TimeMean is one of floats, too, and only over rows of another table that is cut at an end. There the row that is valid at the start always
     // belongs to them. Each value counts from the time of its row, or the start, until the next row, or the end, and no longer than a row is valid. The
     // time of a missing one does not count. If no time does, it is the value of the last row if that is still valid at the end.
-    Count, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, TimeMean, ArgMin, ArgMax,
+    Count, CountDistinct, Any, Every, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, TimeMean, ArgMin, ArgMax,
     Prior, Next,  // The part, for the row that stands `index` places before or behind this one in its series.
   };
   Op op;
@@ -110,6 +111,8 @@ struct Value {
 };
 
 inline bool Aggregates(const Value& value) { return value.op >= Value::Op::Count && value.op <= Value::Op::ArgMax; }
+// Whether an aggregate has a value without any row, too.
+inline bool OfNothing(Value::Op op) { return op >= Value::Op::Count && op <= Value::Op::Sum; }
 // Whether it depends on other rows of its own table.
 inline bool LooksAlong(const Value& value) {
   return value.op == Value::Op::Prior || value.op == Value::Op::Next ||

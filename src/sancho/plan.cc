@@ -688,6 +688,9 @@ class Planner {
     const auto of = Argument(work, value, 0);
     switch (value.op) {
       case Op::Count: return of.Count();
+      case Op::CountDistinct: return of.CountDistinct();
+      // How many rows settle it. Compile() makes true or false of the number.
+      case Op::Any: case Op::Every: return IfElse(value.op == Op::Any ? of : of.Not(), Lit(true), LitNull(quixote::Type::Boolean)).Count();
       case Op::Sum: return of.Sum();
       case Op::Mean: return (value.type.kind == Kind::Duration ? of.Cast(quixote::Type::Duration(TimeUnit::Nano)) : of).Avg();
       case Op::Min: return of.Min();
@@ -795,7 +798,7 @@ class Planner {
   // The name of the column that has `value`, if there is one.
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
-    if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
+    if (OfOther(value) && OfNothing(value.op)) return {};
     if (value.op == Op::Mean && value.type.kind == Kind::Duration) return {};  // It is no number of nanoseconds yet.
     switch (value.op) {
       case Op::Source: return There(work, work.source, value.index);
@@ -806,7 +809,7 @@ class Planner {
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
-      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax:
       case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
@@ -1442,11 +1445,13 @@ class Planner {
         for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
-      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Any: case Op::Every: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
         if ((OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) || (value.op == Op::Mean && value.type.kind == Kind::Duration)) out = out.Cast(quixote::Type::Int64);
-        if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+        const bool any = value.op == Op::Any, settled = any || value.op == Op::Every;
+        if (OfNothing(value.op)) out = Coalesce({out, Constant({.op = Op::Literal, .type = settled ? Type{Kind::Int} : value.type, .text = "0"})});
+        if (settled) out = any ? out.Greater(Lit(int64_t{0})) : out.Equal(Lit(int64_t{0}));
         return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;
       }
       case Op::Missing: return LitNull(TypeOf(value.type));
