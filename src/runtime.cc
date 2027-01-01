@@ -204,6 +204,7 @@ struct RuntimeState : MemoryObserver {
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
     query->registry_position_ = queries.insert(queries.end(), query);
+    ++queued;
     if (ledger->pages) ledger->pages->QueryBegins();
   }
 
@@ -333,8 +334,19 @@ struct RuntimeState : MemoryObserver {
     ledger->waiting.fetch_add(1, std::memory_order_relaxed);
   }
 
+  void OpenLocked(QueryState& query) noexcept {
+    query.is_open_ = true;
+    open_results.Append(query, &QueryState::open_link_);
+    open_count.fetch_add(1, std::memory_order_release);
+  }
+
   void StopLocked(QueryState& query) noexcept {
     WaitsNoMore(query);
+    queued -= query.phase_ == QueryState::Phase::Admission;
+    if (std::exchange(query.is_open_, false)) {
+      open_results.Remove(query, &QueryState::open_link_);
+      open_count.fetch_sub(1, std::memory_order_relaxed);
+    }
     query.gave_back_ = false;  // What is left to do needs no more memory.
     givers -= std::exchange(query.counts_as_giver_, false);
     if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
@@ -390,127 +402,163 @@ struct RuntimeState : MemoryObserver {
   static uint64_t Plus(uint64_t a, uint64_t b) noexcept { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
   static int64_t Now() noexcept { return IdleTimeSettings().now.load(std::memory_order_relaxed)(); }
 
-  void GiveBackLocked(QueryState& query) noexcept {
+  // What one pass over the queries finds out about the open results once it has to know. Many queries can wait for the same memory, and
+  // each of them only needs two numbers from here nearly always.
+  struct OpenLook {
+    std::optional<int64_t> now;
+    std::optional<uint64_t> unused;  // By all that rest, whoever reads them.
+    int64_t Time() { return now ? *now : now.emplace(Now()); }
+  };
+  template <class Work> void EachOpen(Work&& work) const {
+    for (auto* query = open_results.first; query; query = query->open_link_.next)
+      if (!work(*query)) return;
+  }
+
+  void GiveBackLocked(QueryState& query, OpenLook& look) noexcept {
     query.budget_->GiveBack(query.profiler ? query.profiler->Reservation(0, query.limit_) : 0);
     query.gave_back_ = true;
     if (!std::exchange(query.counts_as_giver_, true)) ++givers;
+    look.unused.reset();
   }
   // Whether `bytes` fit beside the `taken` ones, or do so once streams that nobody reads have given back what they do not use. Then
   // these give it back, no more of them than it takes. If even all of them are not enough, none does. With `leaves_room`, there
   // has to be enough left for any one of the streams to go on.
-  bool FindMemoryLocked(const QueryState& query, uint64_t bytes, uint64_t taken, bool leaves_room) noexcept {
+  bool FindMemoryLocked(const QueryState& query, uint64_t bytes, uint64_t taken, bool leaves_room, OpenLook& look) noexcept {
     const auto all = options.memory_limit;
     // Two that can never have memory at the same time take turns.
     const auto counts = [&](uint64_t missing) { return leaves_room && missing <= all - std::min(all, bytes) ? missing : 0; };
     uint64_t missing = 0;
-    if (leaves_room && givers)
-      for (const auto& other : queries)
-        if (other->counts_as_giver_) missing = std::max(missing, counts(other->budget_->state()->given_back.load(std::memory_order_relaxed)));
-    const auto fits = [&] {
+    if (leaves_room && givers) EachOpen([&](const QueryState& other) {
+      if (other.counts_as_giver_) missing = std::max(missing, counts(other.budget_->state()->given_back.load(std::memory_order_relaxed)));
+      return true;
+    });
+    const auto fits = [&](uint64_t taken, uint64_t missing) {
       const auto free = all - std::min(all, taken);
       return bytes <= free && missing <= free - bytes;
     };
-    if (fits()) return true;
-    const auto now = Now();
-    const auto gives = [&](const QueryState& other) { return &other != &query && !other.gave_back_ && IsIdle(other, query, now); };
-    std::size_t givers_needed = 0;
-    for (const auto& other : queries) {
-      if (!gives(*other)) continue;
-      auto& state = *other->budget_->state();
+    if (fits(taken, missing)) return true;
+    if (!open_results.first) return false;
+    if (!look.unused) {
+      look.unused = 0;
+      EachOpen([&](const QueryState& other) {
+        if (!other.gave_back_ && Rests(other)) *look.unused += other.budget_->state()->Available();
+        return true;
+      });
+    }
+    if (!fits(taken - std::min(taken, *look.unused), 0)) return false;
+    const auto gives = [&](const QueryState& other) { return &other != &query && !other.gave_back_ && IsIdle(other, query, look.Time()); };
+    std::size_t needed = 0;
+    bool enough = false;
+    EachOpen([&](const QueryState& other) {
+      if (!gives(other)) return true;
+      auto& state = *other.budget_->state();
       const auto unused = state.Available();
       taken -= std::min(taken, unused);
       missing = std::max(missing, counts(unused + state.given_back.load(std::memory_order_relaxed)));
-      ++givers_needed;
-      if (!fits()) continue;
-      for (const auto& giver : queries) {
-        if (!gives(*giver)) continue;
-        GiveBackLocked(*giver);
-        if (!--givers_needed) break;
-      }
-      return true;
-    }
-    return false;
+      ++needed;
+      enough = fits(taken, missing);
+      return !enough;
+    });
+    if (enough) EachOpen([&](QueryState& giver) {
+      if (gives(giver)) GiveBackLocked(giver, look), --needed;
+      return needed > 0;
+    });
+    return enough;
   }
   // Whether nobody but the reader of an open result can free memory for this query: no other one runs or is about to end, and all
   // open results that could still give something back are too small.
-  bool OnlyReadersFreeLocked(const QueryState& query, int64_t now) const noexcept {
+  bool OnlyReadersFreeLocked(const QueryState& query, OpenLook& look) const noexcept {
+    if (queries.size() != queued + open_count.load(std::memory_order_relaxed)) return false;
     uint64_t known = 0;
-    for (const auto& other : queries) {
-      if (other->budget_) known += other->budget_->state()->reservation.load(std::memory_order_relaxed);
-      if (other.get() == &query || other->phase_ == QueryState::Phase::Admission) continue;
-      if (!other->gave_back_ && !IsIdle(*other, query, now)) return false;
-    }
-    return known >= ledger->commitments().reserved;  // Work outside of a query can have some too, and ends.
+    bool all_rest = true;
+    EachOpen([&](const QueryState& other) {
+      known += other.budget_->state()->reservation.load(std::memory_order_relaxed);
+      return all_rest = &other == &query || other.gave_back_ || IsIdle(other, query, look.Time());
+    });
+    return all_rest && known >= ledger->commitments().reserved;  // Work outside of a query can have some too, and ends.
   }
 
   // Gives streams that want to go on what they gave back, before any new query gets memory. Returns what is still missing for that.
-  [[gnu::noinline]] uint64_t ReturnMemoryLocked() noexcept {
+  [[gnu::noinline]] uint64_t ReturnMemoryLocked(OpenLook& look) noexcept {
     uint64_t missing = 0;
-    for (const auto& query : queries) {
-      if (!query->counts_as_giver_) continue;
-      auto& budget = *query->budget_;
+    EachOpen([&](QueryState& query) {
+      if (!query.counts_as_giver_) return true;
+      auto& budget = *query.budget_;
       const auto needed = budget.state()->given_back.load(std::memory_order_relaxed);
-      if (!query->gave_back_) {  // It goes on with less than it was promised.
-        if (Rests(*query)) continue;
+      if (!query.gave_back_) {  // It goes on with less than it was promised.
+        if (Rests(query)) return true;
         if (needed && !missing) (void)budget.TakeBack(true);
         const auto still = budget.state()->given_back.load(std::memory_order_relaxed);
         missing += still;
-        if (!still) query->counts_as_giver_ = false, --givers;
-        continue;
+        if (!still) query.counts_as_giver_ = false, --givers;
+        return true;
       }
-      if (!query->cpu_ready_ && !query->io_ready_) continue;
+      if (!query.cpu_ready_ && !query.io_ready_) return true;
       // What callers hold does not count for a query that has begun.
-      bool whole = FindMemoryLocked(*query, needed, Plus(ledger->commitments().reserved, missing), false) && budget.TakeBack(false);
+      const bool whole = FindMemoryLocked(query, needed, Plus(ledger->commitments().reserved, missing), false, look) && budget.TakeBack(false);
       if (!whole) {
-        const auto now = Now();
-        if (missing || !OnlyReadersFreeLocked(*query, now)) {
-          WaitsLocked(*query, now);
+        if (missing || !OnlyReadersFreeLocked(query, look)) {
+          WaitsLocked(query, look.Time());
           missing += needed;
-          continue;
+          return true;
         }
-        for (const auto& other : queries)
-          if (other != query && !other->gave_back_ && IsIdle(*other, *query, now)) GiveBackLocked(*other);
+        EachOpen([&](QueryState& other) {
+          if (&other != &query && !other.gave_back_ && IsIdle(other, query, look.Time())) GiveBackLocked(other, look);
+          return true;
+        });
         (void)budget.TakeBack(true);
         missing += budget.state()->given_back.load(std::memory_order_relaxed);
       }
-      query->gave_back_ = false;
-      if (whole) query->counts_as_giver_ = false, --givers;
-      WaitsNoMore(*query);
-      RefreshCpu(*query);
-      RefreshIo(*query);
-    }
+      query.gave_back_ = false;
+      if (whole) query.counts_as_giver_ = false, --givers;
+      WaitsNoMore(query);
+      RefreshCpu(query);
+      RefreshIo(query);
+      return true;
+    });
     return missing;
   }
 
   // A query that waits for its memory. If only the readers of open results can free some and none of them comes, it fails.
-  void KeepWaitingLocked(QueryState& query) noexcept {
-    const auto now = Now();
-    WaitsLocked(query, now);
-    if (!OnlyReadersFreeLocked(query, now)) return;
+  void KeepWaitingLocked(QueryState& query, OpenLook& look) noexcept {
+    WaitsLocked(query, look.Time());
+    if (!open_results.first || !OnlyReadersFreeLocked(query, look)) return;
     auto since = query.waits_since_;
-    uint64_t results = 0, bytes = 0, missing = 0;
-    for (const auto& other : queries) {
-      if (other.get() == &query || other->phase_ != QueryState::Phase::Active) continue;
-      since = std::max(since, other->last_read_.load(std::memory_order_acquire));
-      auto& state = *other->budget_->state();
+    uint64_t bytes = 0, missing = 0;
+    EachOpen([&](const QueryState& other) {
+      since = std::max(since, other.last_read_.load(std::memory_order_acquire));
+      auto& state = *other.budget_->state();
       const auto used = state.Used();
-      ++results;
       bytes += used;
       missing = std::max(missing, state.reservation.load(std::memory_order_relaxed) + state.given_back.load(std::memory_order_relaxed) - used);
-    }
+      return true;
+    });
     const auto patience = IdleTimeSettings().patience.load(std::memory_order_relaxed);
-    if (!results || now - since < patience) return;
+    if (look.Time() - since < patience) return;
     try {
       // A stream leaves room for the others, see FindMemoryLocked().
       const auto more = query.has_reader_ ? " and may need up to " + SizeText(missing) + " more to go on" : std::string();
-      throw EngineError(ErrorCode::ResourceLimit, OpenResults(results, bytes) + " of memory" + more + ", and nobody has read any of them for " +
-          std::to_string(patience / 1'000'000'000) + " seconds; this query may use " + SizeText(query.limit_) + " and does not fit beside them into the " +
-          SizeText(options.memory_limit) + " of the runtime; read one to its end or close it, or give queries a lower memory limit");
+      throw EngineError(ErrorCode::ResourceLimit, OpenResults(open_count.load(std::memory_order_relaxed), bytes) + " of memory" + more +
+          ", and nobody has read any of them for " + std::to_string(patience / 1'000'000'000) + " seconds; this query may use " + SizeText(query.limit_) +
+          " and does not fit beside them into the " + SizeText(options.memory_limit) +
+          " of the runtime; read one to its end or close it, or give queries a lower memory limit");
     } catch (...) { FailLocked(query, std::current_exception()); }
   }
 
+  // For a thread that waits for a query without memory. Only what open results do can depend on the time. One look is for all queries, so
+  // if somebody has just done that, this does nothing.
+  void Look(std::unique_lock<std::mutex>* lock = nullptr) noexcept {
+    if (!open_count.load(std::memory_order_acquire)) return;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+    auto last = last_look.load(std::memory_order_relaxed);
+    if (now - last < IdleTimeSettings().look.load(std::memory_order_relaxed) / 4 ||
+        !last_look.compare_exchange_strong(last, now, std::memory_order_relaxed)) return;
+    lock ? PumpTasksLocked(*lock) : PumpTasks();
+  }
+
   void AdmitLocked() noexcept {
-    const uint64_t missing = givers ? ReturnMemoryLocked() : 0;
+    OpenLook look;
+    const uint64_t missing = givers ? ReturnMemoryLocked(look) : 0;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
       try {
@@ -526,8 +574,8 @@ struct RuntimeState : MemoryObserver {
               std::to_string(options.memory_limit) + "; release results and retry");
         }
         // A stream can stay for ever, so those that have begun before it must be able to go on beside it. Every other query ends.
-        if (!FindMemoryLocked(*query, query->reservation_, Plus(Plus(held, reserved), missing), query->has_reader_)) {
-          KeepWaitingLocked(*query);
+        if (!FindMemoryLocked(*query, query->reservation_, Plus(Plus(held, reserved), missing), query->has_reader_, look)) {
+          KeepWaitingLocked(*query, look);
           continue;
         }
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
@@ -536,7 +584,7 @@ struct RuntimeState : MemoryObserver {
         query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_, true);
         if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
           query->budget_.reset();
-          WaitsLocked(*query, Now());
+          WaitsLocked(*query, look.Time());
           continue;
         }
         if (query->profiler) query->profiler->Admit(query->budget_);
@@ -558,6 +606,8 @@ struct RuntimeState : MemoryObserver {
           query->wake_state_.fetch_or(1);
         }
         query->phase_ = QueryState::Phase::Active;
+        --queued;
+        if (query->has_reader_) OpenLocked(*query);
         WaitsNoMore(*query);
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
         RefreshCpu(*query);
@@ -1374,7 +1424,12 @@ struct RuntimeState : MemoryObserver {
   std::size_t cpu_away = 0;
   KeptContext* kept_contexts = nullptr;  // See ReleaseBetweenTurns().
   std::size_t stopping_queries = 0;
-  std::size_t givers = 0;  // Streams that do not have all the memory that they were promised.
+  // Streams that have begun, and how many there are. Changes under the mutex.
+  ReadyQueue open_results;
+  std::atomic<std::size_t> open_count{0};
+  std::size_t givers = 0;  // Those of them that do not have all the memory that they were promised.
+  std::size_t queued = 0;  // Queries that have not begun.
+  std::atomic<int64_t> last_look{0};
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
   bool handed_over = false;  // A task of HandOverLocked is on its way and has not started.
@@ -1632,23 +1687,27 @@ void QueryState::EndRead() noexcept {
   last_read_.store(RuntimeState::Now(), std::memory_order_release);
   reading_.store(false, std::memory_order_seq_cst);
 }
-void QueryState::LookForMemory() noexcept {
+void QueryState::LookForMemory() const noexcept {
   reader_.store(RuntimeState::ThisThread(), std::memory_order_release);
-  runtime_->PumpTasks();
+  runtime_->Look();
+}
+std::chrono::nanoseconds QueryState::LookTime() const noexcept {
+  const auto waiting = std::clamp<int64_t>(runtime_->ledger->waiting.load(std::memory_order_relaxed), 1, 20);
+  return std::chrono::nanoseconds(waiting * IdleTimeSettings().look.load(std::memory_order_relaxed));
 }
 
 // Until the query is done, or `end`. If it waits for memory, somebody has to look again now and then.
 bool QueryState::WaitUntil(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::steady_clock::time_point> end) const {
   const auto done = [&] { return phase_ == Phase::Done; };
-  const auto waits_or_done = [&] { return done() || waits_.load(std::memory_order_relaxed); };
+  const auto waits_or_done = [&] { return done() || WaitsForMemory(); };
   for (;;) {
     if (!end) runtime_->changed.wait(lock, waits_or_done);
     else if (!runtime_->changed.wait_until(lock, *end, waits_or_done)) return false;
     if (done()) return true;
     // Before it waits, since a caller can come for a few milliseconds at a time.
     reader_.store(RuntimeState::ThisThread(), std::memory_order_release);
-    runtime_->PumpTasksLocked(lock);
-    const auto look = std::chrono::steady_clock::now() + std::chrono::nanoseconds(IdleTimeSettings().look.load(std::memory_order_relaxed));
+    runtime_->Look(&lock);
+    const auto look = std::chrono::steady_clock::now() + LookTime();
     if (runtime_->changed.wait_until(lock, end ? std::min(look, *end) : look, done)) return true;
     if (end && std::chrono::steady_clock::now() >= *end) return false;
   }

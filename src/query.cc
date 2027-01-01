@@ -122,7 +122,7 @@ struct StreamData {
       lock.unlock();
       query->LookForMemory();
       lock.lock();
-      const auto look = std::chrono::steady_clock::now() + std::chrono::nanoseconds(IdleTimeSettings().look.load(std::memory_order_relaxed));
+      const auto look = std::chrono::steady_clock::now() + query->LookTime();
       if (output->changed.wait_until(lock, end ? std::min(look, *end) : look, done)) return true;
       if (end && std::chrono::steady_clock::now() >= *end) return false;
     }

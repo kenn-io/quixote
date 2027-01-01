@@ -50,8 +50,8 @@ struct IdleTimes {
   std::atomic<int64_t> until_idle{50'000'000};
   // So long a query waits if only open results are in its way and nobody reads any of them. Then it fails.
   std::atomic<int64_t> patience{30'000'000'000};
-  // How often a thread looks that waits for a query without memory: nothing else happens when one of these times is over. This one
-  // is real time.
+  // How often somebody looks whether one of these times is over, because nothing else happens then. This one is real time. The
+  // threads that wait for memory do that, and share it: with many, each of them comes less often, see QueryState::LookTime().
   std::atomic<int64_t> look{50'000'000};
   std::atomic<int64_t (*)()> now;
   IdleTimes();
@@ -189,10 +189,12 @@ class QueryState {
   // The reader takes rows or waits for some. Only one thread at a time reads.
   void BeginRead() noexcept;
   void EndRead() noexcept;
-  // Whether the query has no memory to run with: it has not begun, or has given some back and wants to go on. While that is so, the
-  // thread that waits for it calls LookForMemory() now and then.
-  bool WaitsForMemory() const noexcept { return waits_.load(std::memory_order_acquire); }
-  void LookForMemory() noexcept;
+  // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
+  // for it calls LookForMemory() and comes back after LookTime(). What has given memory back may only be waiting for news from
+  // outside, and nobody tells the reader if there is no memory when they come. While it reads, nothing more is given back.
+  bool WaitsForMemory() const noexcept { return waits_.load(std::memory_order_acquire) || gave_back_.load(std::memory_order_acquire); }
+  void LookForMemory() const noexcept;
+  std::chrono::nanoseconds LookTime() const noexcept;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
   // Both return the bytes that the caller holds now, without storage that it shares with others.
@@ -259,8 +261,10 @@ class QueryState {
   int64_t waits_since_ = 0;
   // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.
   bool has_reader_ = false;
-  bool gave_back_ = false;  // Its contexts do not run until it has its memory again.
-  bool counts_as_giver_ = false;  // In RuntimeState::givers.
+  bool is_open_ = false;  // In RuntimeState::open_results.
+  QueryQueueLink open_link_;
+  std::atomic<bool> gave_back_{false};  // Its contexts do not run until it has its memory again. Changes under the lock.
+  bool counts_as_giver_ = false;        // In RuntimeState::givers.
   std::atomic<bool> reading_{false};
   std::atomic<int64_t> last_read_{0};
   // The thread that waits for this query, or reads its rows, or did so last. At first the one that has started it.
