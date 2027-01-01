@@ -981,6 +981,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool stops_early = filtered_ && (output_->may_stop & OutputState::kLimit);
       if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
+      parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
+      // Nobody knows how long texts and lists will be.
+      if (!plan_->aggregate)
+        for (const auto& value : plan_->values)
+          if (const auto& type = value->type; value->op != Op::Column)
+            parts.made_row_bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
+      parts.consumer_rows = output_->retained_rows / 2;
+      parts.consumer_bytes = output_->sink_bytes;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
@@ -1060,8 +1068,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!column || !input_->scan || eof_ || !runtime_filters_.empty() ||
         !std::ranges::all_of(plan_->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); })) return;
     const auto source = projection.outputs[*column];
-    // An output slot can hold the byte lengths of a string column.
-    if (std::ranges::find(projection.byte_lengths, source) != projection.byte_lengths.end()) return;
+    // An output slot can hold the byte or character lengths of a string column.
+    if (std::ranges::find(projection.byte_lengths, source) != projection.byte_lengths.end() ||
+        std::ranges::find(projection.char_lengths, source) != projection.char_lengths.end())
+      return;
     const auto bounds = input_->scan->LateFilterBounds(source);
     // The filter saves little if the column has not many more values than the
     // page has groups, and its rows are then read through a filter for nothing.
@@ -1518,7 +1528,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, filtered_ ? locals_.size() * RowsHeldBack() : 0);
+        slot = ordered_.FreeSlot(index, filtered_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
         bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
         if (ahead_ && scan_) {
@@ -2969,7 +2979,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // need the text.
       const auto is_text = [&](size_t c) { return input_->scan->schema().fields[c].type.has_byte_offsets(); };
       found |= std::ranges::any_of(projection.filters, is_text) || std::ranges::any_of(projection.outputs, [&](size_t c) {
-        return is_text(c) && std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end();
+        return is_text(c) &&
+               std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end() &&
+               std::ranges::find(projection.char_lengths, c) == projection.char_lengths.end();
       });
     }
     if (!found) return;
@@ -3280,6 +3292,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
   }
 
+  // Whether the rows that wait for their turn leave room for one more batch.
+  bool OneMoreCanWait(size_t index) const { return !scan_ || scan_->OneMoreCanWait(index, ordered_.waiting_rows()); }
+
   // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
   // keeps all rows anyway, contexts need not wait for each other.
   size_t SlotAhead(size_t index, std::optional<uint64_t> next) {
@@ -3293,7 +3308,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const bool fits = HasRoom() && (rows_stay_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    const bool fits = HasRoom() && (rows_stay_ || (ordered_.waiting_bytes() < ahead_->max_bytes && OneMoreCanWait(index)));
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;
@@ -5992,7 +6007,8 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
 static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || !projection.byte_lengths.empty()) return {};
+  if (!plan.aggregate || !plan.keys.empty() || !projection.byte_lengths.empty() || !projection.char_lengths.empty())
+    return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;

@@ -908,13 +908,14 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
   only one end. The value to look for can be calculated, but from the columns of one
   table. Or write the distance: `t.ts - q.ts < INTERVAL 5 MINUTE` and
-  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of floating-point
-  numbers or decimals, or with two ranges and an `OR`, the join tests all rows with
-  equal keys. Without an equality and a range between the two tables, it tests every
+  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of decimals, or with two
+  ranges and an `OR`, the join tests all rows with equal keys. Without an equality and
+  a range between the two tables, it tests every
   pair of rows, so its time grows with the product of their row counts. Comparisons of
   numbers, dates and times are much faster there than functions and texts. Without an
-  equality, the join keeps one of the tables in memory
-  and does not spill. An outer join keeps the one it estimates to be smaller.
+  equality, the join keeps one of the tables in memory. If that does not fit, it goes to
+  disk if there is a range, and else the query fails. An outer join keeps the table that it
+  estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
   same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in

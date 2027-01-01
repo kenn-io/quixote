@@ -48,6 +48,8 @@ std::shared_ptr<BatchSource> ImportReadable(ArrowArrayStream* stream, UnreadColu
 Batch ImportReadable(const ArrowSchema* schema, Owned<ArrowArray>& array, UnreadColumns& unread);
 // Whether a source is from ImportStream and has record batches, so that SelectColumns can take it.
 bool HasColumns(const BatchSource& source);
+// Per-column flag (1/0) indicating which columns of an ImportStream have Arrow dictionaries.
+std::vector<uint8_t> DictionaryColumns(const BatchSource& source);
 // Takes over such a source, which nobody has read yet, and imports only these columns of each batch, in this order.
 // Nothing looks at the others: they are not checked or converted, and no batch has them.
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns);
