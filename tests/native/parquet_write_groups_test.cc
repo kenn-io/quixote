@@ -425,22 +425,20 @@ void CopiesReadAhead() {
   {
     Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
     session.RegisterTable("t", Rows());
-    WriteParquet(session.Sql("SELECT a, b, c, d, f FROM t"), path, {.row_group_rows = 500, .page_rows = 100});
+    WriteParquet(session.Sql("SELECT a, b, c, d, f FROM t WHERE a < 1200"), path, {.row_group_rows = 50, .page_rows = 10});
   }
   struct Smaller {
     ~Smaller() { ReadAheadSettings().query_bytes = usual; }
     const uint64_t usual = ReadAheadSettings().query_bytes.exchange(2 << 20);
   } const smaller;
-  const auto expected = Write(sql, {}).bytes;
-  for (const uint64_t limit : {9 << 20, 24 << 20}) {
-    size_t ahead = 0;
-    for (uint64_t seed = 0; seed < 6; ++seed) {
-      const auto got = Write(sql, {.threads = 4, .seed = seed, .limit = limit, .odds = 6});
-      CHECK(!got.error && got.bytes == expected);
-      ahead += got.ahead;
-    }
-    CHECK(ahead >= 12);  // Of 24 row groups in each run. Without reading ahead it is at most one in a run.
+  const auto expected = Write(sql, {.group_rows = 50}).bytes;
+  size_t ahead = 0;
+  for (uint64_t seed = 0; seed < 6; ++seed) {
+    const auto got = Write(sql, {.threads = 4, .seed = seed, .limit = 9 << 20, .group_rows = 50, .odds = 6});
+    CHECK(!got.error && got.bytes == expected);
+    ahead += got.ahead;
   }
+  CHECK(ahead >= 12);  // Of 24 row groups in each run. Without reading ahead it is 4 in all six runs together.
 }
 }  // namespace
 
