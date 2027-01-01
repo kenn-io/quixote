@@ -902,8 +902,12 @@ class Planner {
     return name;
   }
 
+  // Missing if no moment is so early.
   static Expr Earlier(const Expr& time, int64_t by) {
-    return by ? time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(quixote::Type::Timestamp(TimeUnit::Nano, "UTC")) : time;
+    if (!by) return time;
+    const auto moment = quixote::Type::Timestamp(TimeUnit::Nano, "UTC");
+    const auto earlier = time.Cast(quixote::Type::Int64).Subtract(Lit(by)).Cast(moment);
+    return by < 0 ? earlier : IfElse(time.Less(LitTicks(std::numeric_limits<int64_t>::min() + by, moment)), LitNull(moment), earlier);
   }
 
   // The latest time that a row of the table can have if it is known by a moment.
