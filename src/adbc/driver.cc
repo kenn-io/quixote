@@ -2,6 +2,7 @@
 // ADBC 1.1 driver over Session::Sql/Execute. Every entry point is noexcept at
 // the C boundary and converts exceptions to ADBC status codes.
 #include "active_statement.h"
+#include "pipeline.h"
 #include "adbc/internal.h"
 
 #include <algorithm>
@@ -1016,8 +1017,16 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
   const auto rows = static_cast<int64_t>(data.num_rows());
   const auto status = [&] {
     try {
+      auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+        auto col = detail::QueryAccess::StartCollect(
+            detail::QueryAccess::Make(*st.connection->session, std::make_shared<detail::Input>(scan.plan)));
+        while (!col.WaitFor(std::chrono::milliseconds(10))) {
+          if (operation.Cancelled()) col.Cancel();
+        }
+        return col.Finish();
+      };
       return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
-                             [&] { return operation.Cancelled(); });
+                             [&] { return operation.Cancelled(); }, materialize_scan);
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Invalid) throw;
       throw EngineError(e.code(), "ingest into " + *st.target_table + ": " + e.what());

@@ -7,6 +7,10 @@
 #include "quixote/interchange.h"
 #include "query.h"
 
+namespace quixote::detail {
+struct RegisteredScan;
+}
+
 namespace quixote::python {
 namespace nb = nanobind;
 struct PyRuntime {
@@ -55,7 +59,13 @@ bool IsPolarsLazyFrame(nb::handle input);
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input);
 std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input);
 // The same for a table that is read once as a whole and then kept.
-std::unique_ptr<PyQuery> FromArrowToRegister(PySession& session, nanobind::handle input);
+struct PreparedArrowRegistration {
+  std::shared_ptr<const detail::RegisteredScan> scan;
+  std::shared_ptr<const std::vector<detail::UnreadColumn>> unread;
+  std::unique_ptr<PyQuery> query;
+};
+PreparedArrowRegistration PrepareArrowToRegister(PySession& session, std::string_view name, nanobind::handle input,
+                                                 const std::vector<std::string>& primary_key);
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input);
 // A Python producer's exception on its way through the engine, which may keep the
 // error and rethrow it on later calls. Copies share one holder, so restoring the Python

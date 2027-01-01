@@ -1323,4 +1323,9 @@ double EstimateCardinality(const Query& query) {
   return EstimateQueryStats(query).rows;
 }
 
+struct PartEstimates::Known { EstimateMemo memo; };
+PartEstimates::PartEstimates() : known_(std::make_unique<Known>()) {}
+PartEstimates::~PartEstimates() = default;
+double PartEstimates::RowsOf(const Input& input, const BoundPlan& plan) { return EstimatePlan(input, plan, {}, known_->memo).rows; }
+
 }  // namespace quixote::sql
