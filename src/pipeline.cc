@@ -1113,8 +1113,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!column || !input_->scan || eof_ || !runtime_filters_.empty() ||
         !std::ranges::all_of(plan_->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); })) return;
     const auto source = projection.outputs[*column];
-    // An output slot can hold the byte lengths of a string column.
-    if (std::ranges::find(projection.byte_lengths, source) != projection.byte_lengths.end()) return;
+    // An output slot can hold the byte or character lengths of a string column.
+    if (std::ranges::find(projection.byte_lengths, source) != projection.byte_lengths.end() ||
+        std::ranges::find(projection.char_lengths, source) != projection.char_lengths.end())
+      return;
     const auto bounds = input_->scan->LateFilterBounds(source);
     // The filter saves little if the column has not many more values than the
     // page has groups, and its rows are then read through a filter for nothing.
@@ -3134,7 +3136,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // need the text.
       const auto is_text = [&](size_t c) { return input_->scan->schema().fields[c].type.has_byte_offsets(); };
       found |= std::ranges::any_of(projection.filters, is_text) || std::ranges::any_of(projection.outputs, [&](size_t c) {
-        return is_text(c) && std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end();
+        return is_text(c) &&
+               std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end() &&
+               std::ranges::find(projection.char_lengths, c) == projection.char_lengths.end();
       });
     }
     if (!found) return;
@@ -6166,7 +6170,8 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
 static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || !projection.byte_lengths.empty()) return {};
+  if (!plan.aggregate || !plan.keys.empty() || !projection.byte_lengths.empty() || !projection.char_lengths.empty())
+    return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;

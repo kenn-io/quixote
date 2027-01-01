@@ -26,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <numeric>
@@ -2064,6 +2065,7 @@ class BuildStore {
   // value has a slot.
   static constexpr uint64_t kIndexRow = 56;
   uint64_t IndexBytes(uint64_t rows, size_t contexts, bool nulls, const KeyRange* range) const {
+    if (keyless_) return 0;
     if (!SingleInteger() || nulls || !rows) return rows * kIndexRow;
     if (range && Int128(range->high) - range->low < Int128(rows) * 2) return SlotBytes(rows, *range);
     // A table for each part, and beside it a list of the keys that grows with it.
@@ -4048,7 +4050,7 @@ class GraceJoin {
       }
     } else if (!batch) {
       build_eof_ = true;
-      if (build_rows_ && !spilled_ && !may_settle_ && budget_->state()->StaysShort([&] { return !Fits(store); })) SettleOrSpill(store, filters);
+      if (build_rows_ && !spilled_ && !may_settle_ && budget_->state()->StaysShort([&] { return !Fits(q, store); })) SettleOrSpill(store, filters);
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
@@ -4261,7 +4263,7 @@ class GraceJoin {
   // With all rows, whether to keep them and make the index. That is for good: once the probe has begun, nothing of it can go to
   // disk. So leave half of what is free for the others. If some of these have claimed theirs already, all of it has to fit, and
   // an eighth of the limit beside it.
-  bool Fits(const BuildStore& store) {
+  bool Fits(const QueryState& q, const BuildStore& store) {
     const auto fits = [&](const KeyRange* range) {
       const auto index = store.IndexBytes(build_rows_, all_contexts_, null_keys_, range) + key_bytes_;
       Claim(index);
@@ -4269,11 +4271,11 @@ class GraceJoin {
       const auto free = FreeForIndex(), others = state.will_need.load() - claimed_.load();
       return index + probe_bytes_ < free / 2 && (!others || index + probe_bytes_ + others + state.limit / 8 < free);
     };
-    if (fits(nullptr)) return !NeedsOrderOnDisk(store);
+    if (fits(nullptr)) return !NeedsOrderOnDisk(q, store);
     if (!store.SingleInteger() || null_keys_) return false;
     // It takes a moment to look at all keys, so only if it matters.
     while (ranged_ < staged_.size()) LookAtKeys(store);
-    return fits(&range_) && !NeedsOrderOnDisk(store);
+    return fits(&range_) && !NeedsOrderOnDisk(q, store);
   }
 
   bool HasRange() {
@@ -4282,7 +4284,7 @@ class GraceJoin {
   }
   // Whether the rows and their index fit into memory, but not the order that a join with a range needs, and it would compare so many pairs
   // one by one that it is faster on disk. There each part has an order that fits. With very little memory, that would need more than there is.
-  bool NeedsOrderOnDisk(const BuildStore& store) {
+  bool NeedsOrderOnDisk(const QueryState& q, const BuildStore& store) {
     if (build_rows_ < RangeSearch::kFewest || budget_->state()->limit < 1 << 19 || !HasRange()) return false;
     const auto fits = [&, order = RangeSearch::Bytes(*terms_, build_rows_)] {
       const auto index = claimed_.load(), free = FreeForIndex();
@@ -4295,16 +4297,43 @@ class GraceJoin {
       Claim(store.IndexBytes(build_rows_, all_contexts_, null_keys_, &range_) + key_bytes_);
       if (fits()) return false;
     }
-    KeyCounts keys{};
-    for (const auto& batch : staged_)
-      for (uint32_t row = 0; row < batch.num_rows(); ++row) {
+    // To write a row and read it takes about as long as to compare 16 pairs, or 64 if the join can take them in runs because there is no
+    // key. All threads compare pairs, and writing takes as long with several of them.
+    const double pairs_for_a_row = (plan_.right_keys.empty() ? 64.0 : 16.0) * all_contexts_, known = KnownRows(*plan_.left.input), asking = known ? known : build_rows_;
+    return asking * RowsOfAKey(q) > pairs_for_a_row * (asking + build_rows_);
+  }
+  // Among how many build rows with its key a row stands, on average. If there are many, it looks at a random part of them, and at how
+  // many pairs of these have the same key. With 20 million rows that takes 20 ms and not 400.
+  double RowsOfAKey(const QueryState& q) {
+    if (plan_.right_keys.empty()) return static_cast<double>(build_rows_);
+    if (rows_of_a_key_) return *rows_of_a_key_;
+    const auto most = std::max<uint64_t>(RangeLimits().counted.load(std::memory_order_relaxed), build_rows_ / 256);
+    const auto share = std::min(1.0, static_cast<double>(most) / static_cast<double>(build_rows_));
+    std::pmr::vector<uint64_t> hashes(r_);
+    hashes.reserve(std::min(most + most / 8 + 64, build_rows_));
+    // Each row has the same chance, also beside one that was taken. Otherwise rows that come sorted by their key would seem to have fewer
+    // partners.
+    auto gap = [state = uint64_t{0}, scale = 1 / std::log1p(-share)]() mutable {
+      const auto random = (Mix(state += 0x9e3779b97f4a7c15) >> 11) + 1;
+      return static_cast<uint64_t>(std::log(static_cast<double>(random) * 0x1p-53) * scale);
+    };
+    uint64_t row = gap(), begin = 0;
+    for (const auto& batch : staged_) {
+      if (q.IsTerminal()) return 0;
+      const auto end = begin + batch.num_rows();
+      for (; row < end && hashes.size() < hashes.capacity(); row += 1 + gap()) {
         uint8_t valid;
-        if (const auto hash = JoinHash(Columns(batch), batch.schema(), plan_.right_keys, row, valid); valid) keys.Add(hash);
+        if (const auto hash = JoinHash(Columns(batch), batch.schema(), plan_.right_keys, static_cast<uint32_t>(row - begin), valid); valid) hashes.push_back(hash);
       }
-    // To write a row and read it takes about as long as to compare 16 pairs. All threads compare pairs, and writing takes as long with
-    // several of them.
-    const double pairs_for_a_row = 16.0 * all_contexts_, known = KnownRows(*plan_.left.input), asking = known ? known : build_rows_;
-    return asking * keys.RowsOfAKey() > pairs_for_a_row * (asking + build_rows_);
+      begin = end;
+    }
+    std::ranges::sort(hashes);
+    double others = 0;  // that have the same key, for all of them together
+    for (size_t i = 0, end; i < hashes.size(); i = end) {
+      for (end = i + 1; end < hashes.size() && hashes[end] == hashes[i];) ++end;
+      others += static_cast<double>(end - i) * static_cast<double>(end - i - 1);
+    }
+    return *(rows_of_a_key_ = 1 + others / std::max<double>(1, static_cast<double>(hashes.size())) / share);
   }
 
   void AddPartitions(uint8_t depth) {
@@ -4508,9 +4537,11 @@ class GraceJoin {
       ++counts[bucket];
     };
     const auto& schema = slice.schema();
-    const auto& type = schema.fields[keys.front()].type;
-    const auto& key = columns[keys.front()];
-    if (keys.size() == 1 && (type == Type::Int32 || type == Type::Int64)) {
+    const auto type = keys.empty() ? Type::Boolean : schema.fields[keys.front()].type;
+    if (keys.empty()) {  // Each row can meet all others, so they stay together.
+      for (uint32_t i = 0; i < n; ++i) assign(i, 0, true);
+    } else if (keys.size() == 1 && (type == Type::Int32 || type == Type::Int64)) {
+      const auto& key = columns[keys.front()];
       const auto hash = [&]<class T>() {
         const auto* values = key.values.data() + key.offset * sizeof(T);
         const auto* valid = key.validity.size() ? reinterpret_cast<const uint8_t*>(key.validity.data()) : nullptr;
@@ -4751,7 +4782,8 @@ class GraceJoin {
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    const auto row_bytes = BuildStore::kIndexRow + (wants_order_ ? RangeSearch::kRowBytes : 0);
+    const uint64_t index_bytes = plan_.right_keys.empty() ? 0 : BuildStore::kIndexRow;
+    const auto row_bytes = wants_order_ ? RangeSearch::RowBytes(*terms_, index_bytes) : index_bytes;
     if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * row_bytes, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
@@ -5088,6 +5120,7 @@ class GraceJoin {
   std::shared_ptr<RuntimeFilter> filter_;
   // Of the build side: its rows, the texts to copy, and what this join has claimed for the index.
   uint64_t build_rows_ = 0, key_bytes_ = 0;
+  std::optional<double> rows_of_a_key_;  // of the build side, once it was asked for
   std::atomic<uint64_t> claimed_{0};
   bool null_keys_ = false;
   uint64_t input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
@@ -5549,28 +5582,37 @@ class JoinState {
       if (wake) query.Wake();
       return result;
     };
-    const bool assigned = taken && (taken->left || taken->tail);
+    bool assigned = taken && (taken->left || taken->tail);
     if (!assigned || taken->pending || taken->Done()) {
       if (assigned) {
         auto& local = *taken;
-        if (local.pending) {
+        const bool had_pending = local.pending.has_value();
+        if (had_pending) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           if (!publisher_.Add(local.ordinal, local.pending, output, ordered, [&](const Batch& batch) { return ParkedSize(batch); }))
             return leave(InvokeResult::OutputBlocked);
         }
+        bool ordered_published = false;
         if (local.Done()) {
           reserved_ -= local.share;
           probed.swap(local.left);
           wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
-          if (ordered) wake |= publisher_.Publish(output);
+          if (ordered) {
+            ordered_published = publisher_.Publish(output);
+            wake |= ordered_published;
+          }
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
-          if (!plenty_ && !HasRoom(index)) locals_[index].reset();
+          if (!plenty_ && !HasRoom(index)) {
+            locals_[index].reset();
+            taken = nullptr;
+          }
+          assigned = false;
         }
         wake |= !current_ && left.finished && publisher_.Idle();
-        return leave(InvokeResult::Ready);
+        if (had_pending || ordered_published || assigned) return leave(InvokeResult::Ready);
       }
       if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
@@ -5687,6 +5729,23 @@ class JoinState {
     }
     lock.unlock();
     if (consumed || wake) query.Wake();
+    probed.reset();
+    // For unordered output, publish the finished batch directly under output.mutex (outside JoinState::mutex_)
+    // so MakePipeline can hop immediately to the consumer and the next call can finish this range and claim
+    // the next one in a single JoinState::mutex_ acquisition.
+    auto publish_unordered = [&]() -> InvokeResult {
+      if (!ordered && local.pending) {
+        std::lock_guard out(output.mutex);
+        if (output.stopped) return InvokeResult::Finished;
+        if (output.failed) return InvokeResult::Cancelled;
+        if (output.Full()) return output.BlockProducer();
+        output.CountOutput(local.pending->num_rows());
+        output.PushBatch(std::move(*local.pending));
+        output.Notify();
+        local.pending.reset();
+      }
+      return InvokeResult::Ready;
+    };
     ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (local.tail) {
       local.pending = store_->GatherBuildRange(
@@ -5694,12 +5753,12 @@ class JoinState {
           plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query,
           false, active_coded_, counted_mask_);
       local.result.clear();
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
       ExpandUnfiltered(local, query, output.keeps_rows);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     const bool start = local.lane == 0 && local.next == missing;
     if (start && range_ && range_->ready() && plan_.right_keys.empty())
@@ -5713,7 +5772,7 @@ class JoinState {
       // Such a test takes a fraction of the time of one in Expand.
       if (range_ && range_->ready()) CountKeyTests(index, 0, tests / 4, query);
       else if (range_) CountTests(index, tests / 4, 0, query);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
@@ -5724,18 +5783,18 @@ class JoinState {
         local.range->enters = true;
       }
     }
-    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? InvokeResult::Ready : InvokeResult::Waiting;
+    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? publish_unordered() : InvokeResult::Waiting;
     if (range_ && InRuns() && local.next == 0 && !local.matched && local.result.empty()) {
       // The query took back the memory of the order, or the search cannot do these probe rows. So they go through ExpandRuns again.
       local.in_runs = true;
       ExpandRuns(local, query);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     const auto first = local.lane;
     const bool expands = local.result.empty();
     Expand(local, query);
     if (range_ && expands) CountTests(index, local.candidates.size(), local.lane - first + 1, query);
-    return InvokeResult::Ready;
+    return publish_unordered();
   }
 
  private:
@@ -6796,7 +6855,8 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
   return [=, steps = join_replay_steps, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
-      if (r->ledger()->spill && !plan->right_keys.empty()) {
+      // Without a key, only a join with a range goes to disk. The others compare all pairs anyway, which they do faster in memory.
+      if (r->ledger()->spill && (!plan->right_keys.empty() || RangeTerms::Find(*plan))) {
         // Grace can submit a partition write while its input scan fills the
         // next slot. Use the same grant threshold as the probe channel.
         {
@@ -6807,6 +6867,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
             r, query.budget(), *plan, contexts, *output, steps);
         lazy->spill->SetBounds(bounds);
+        lazy->spill->SetOnlyRow(only_row);
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
