@@ -772,10 +772,11 @@ def make_early_or_late(random, inputs, input_lines):
     for number in range(pick([0, 1, 1])):
         if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):
             text.append(f"  a{number} = {value[0]}")
-    marked = chance() < 0.35
+    marked = chance() < 0.5
     if marked:
         table, found = lines.lookup(early=False)
-        text.append(f"  hindsight later_on = {found}.{pick(sorted(table.columns))}")
+        # The next row always comes later. So some marks hide a difference in each run, and a checker that forgets one is noticed.
+        text.append(f"  hindsight later_on = {pick([f'{found}.{pick(sorted(table.columns))}', f'next({time})', f'next({pick(sorted(source.columns))})'])}")
     # What decides which rows there are, and in which order.
     late = lines.along(pick(["int", "float", "text"]), 1, early=False) if chance() < 0.25 else None
     if late and (has := chance() < 0.5):
@@ -1248,7 +1249,7 @@ def write_file(sqltest, path, seed, count, counts):
         wrong.update(found)
 
     late, days, anywhere, chains, places, definitions, made, valid, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady"))
-    many = 21 * count if anywhere or places or valid else count
+    many = 21 * count if anywhere or places or valid else 3 * count if late else count  # Most of those with early and late values are refused.
     if days or places or valid or steady:
         if days:
             place, inputs, programs = random_days.day_programs(random, many)
