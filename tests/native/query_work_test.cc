@@ -174,6 +174,13 @@ void AQueryOverAFileTakesWhatItIsWorth() {
   CHECK(threads("SELECT k, count(*) FROM (SELECT k, [id] AS l FROM t) AS u WHERE list_contains(l, 7) GROUP BY k") == std::pair(uint32_t{40}, uint64_t{0}));
   // What the caller asks for counts, and nothing was estimated.
   CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 48}) == std::pair(uint32_t{48}, uint64_t{0}));
+  // The same query before a write. Who encodes the file has contexts of its own.
+  const auto written = [&](ExecutionOptions options) {
+    const auto profile = WriteParquetWithProfile(session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k"), (files.path / "out.parquet").string(), {.overwrite = true}, options);
+    return std::pair(profile.query_threads, profile.estimated_cpu_ns);
+  };
+  CHECK(written({}) == std::pair(uint32_t{detail::kFewestThreads}, estimate));
+  CHECK(written({.max_contexts = 48}) == std::pair(uint32_t{48}, uint64_t{0}));
   detail::RowsPerContext() = in_tests;
 }
 
