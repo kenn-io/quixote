@@ -1797,7 +1797,7 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
-    detail::ProjectCodedText(plan, projection);
+    detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
