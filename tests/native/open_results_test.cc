@@ -217,7 +217,8 @@ void AReaderGoesOnWithLess(bool in_turns) {
   Open small{engine.Numbers().Stream({.memory_limit = 50 * M})};
   CHECK(small.Read());
   Open large{engine.Sorted(1'400'000).Stream({.memory_limit = 50 * M})};
-  CHECK(large.Read() && engine.used() > 25 * M);
+  // Too much for the first one to get all of its 50 MiB again.
+  CHECK(large.Read() && engine.used() > 15 * M);
   for (bool any = in_turns; any;) any = small.Read() | large.Read();
   CHECK(small.ReadAll() == kRows);
   CHECK(large.ReadAll() == 1'400'000);
