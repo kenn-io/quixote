@@ -7025,6 +7025,7 @@ void StopStages(std::span<Stage> stages) {
     previous.output->stopped = true;
     std::optional<Batch> discard;
     std::vector<std::optional<Batch>> discard_extra;
+    std::optional<std::pmr::vector<Batch>> discard_returned;
     bool finished;
     {
       std::lock_guard lock(previous.output->mutex);
@@ -7035,6 +7036,8 @@ void StopStages(std::span<Stage> stages) {
       previous.output->extra_count = 0;
       discard.swap(previous.output->batch);
       discard_extra.swap(previous.output->extra);
+      discard_returned.emplace(std::move(previous.output->returned));
+      previous.output->next_returned = 0;
       previous.output->has_batch.store(false, std::memory_order_release);
     }
     if (previous.cancel && !finished) previous.cancel();
