@@ -846,7 +846,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                    input_->scan->HidesRows())),
         few_wait_(filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
-                    (HasPlenty(contexts, budget_->state()->limit) || ForTheCaller() || few_wait_)),
+                    (HasPlenty(contexts, budget_->state()->limit) || RowsCanWait() || few_wait_)),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, !scan_ahead_ ? 1 : few_wait_ || HasPlenty(contexts, budget_->state()->limit) ? kScanAhead : 2, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
@@ -1038,7 +1038,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (direct_unordered_ && (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) && GathersRows())
       MakeGathered(contexts);
     const bool plenty = HasPlenty(contexts, budget_->state()->limit);
-    if (scan_ahead_ && (plenty || ForTheCaller()) && !input_->scan->IsPositionFetch()) {
+    if (scan_ahead_ && (plenty || RowsCanWait()) && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
       ahead_->max_bytes = MaxReadAhead(contexts, budget_->state()->limit);
       ahead_->counts_steps = !plenty;
@@ -3738,8 +3738,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       };
       only_numbers_ = std::ranges::all_of(projection.filters, filters_numbers) && std::ranges::all_of(projection.outputs, gives_numbers) &&
           std::ranges::all_of(plan_->values, [](const auto& value) { return value->op == Op::Column || !HoldsText(value->type); });
-      // What goes to the caller, or to a table, has its texts. So no scan gets larger steps and also more batches that wait for the caller.
-      assert(!only_numbers_ || (!ForTheCaller() && !output_->stored));
+      // What goes to the caller, or to a table, has its texts.
+      assert(!only_numbers_ || (!collect_ && output_->internal_sink && !output_->stored));
     }
     if (scan) {
       // It decodes texts also for a number, as in length(s). If an output needs only the length, a filter can still
@@ -4058,8 +4058,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // each context that has none, which it can begin at any time.
     bool counts_steps = false;
   };
-  // The rows go to the caller, and not to a file or to a step that has to keep them.
-  bool ForTheCaller() const { return collect_ || !output_->internal_sink || output_->for_caller; }
+  // The rows go to the caller or to a join that keeps them, and not to a file or to a step that needs the memory for other things.
+  bool RowsCanWait() const { return collect_ || !output_->internal_sink || output_->can_wait; }
 
   // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
   // first ones.
@@ -8719,17 +8719,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   bool takes_first = false;  // Of rows that tie, the one that comes first from the input counts.
   // A limit stops its input early, unless a step in between needs all rows first.
   auto stops = output->may_stop;
-  std::vector<bool> stage_order, stage_for_caller;
+  std::vector<bool> stage_order, stage_can_wait;
   std::vector<uint8_t> stage_stops;
-  bool for_caller = collect || !output->internal_sink || output->for_caller;
+  bool can_wait = collect || !output->internal_sink || output->can_wait;
   // Only the rows of a scan, a table or a stream have places that mean something, and those of a join that keeps an order.
   // Others come in any order. What several parts of the query share is kept in the order of its own input.
   const bool has_places = input->scan || input->table || input->source || input->shared || (input->join && input->join->KeepsLeftOrder());
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
-    stage_for_caller.push_back(for_caller);
-    for_caller = for_caller && KeepsRows(*stage) && !stage->window && !stage->call && !stage->row_limit;
+    stage_can_wait.push_back(can_wait);
+    can_wait = can_wait && KeepsRows(*stage) && !stage->window && !stage->call && !stage->row_limit;
     stage_stops.push_back(stops);
     // So does a window, for example with the number of all rows. If it has keys, the sort below it needs them anyway.
     const auto& below = p + 1 < plans.size() ? plans[p + 1]->schema : input->schema;
@@ -8793,7 +8793,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto child = projection ? Channel(output->profiler) : branch.channel;
       child->may_stop = stops | (quota ? OutputState::kLimit : 0);
       child->rows_stay = rows_stay;
-      child->for_caller = for_caller;
+      child->can_wait = can_wait;
       if (any_order) child->ordered_output = false;
       if (at_once) {
         child->ordered_output = false;
@@ -8886,7 +8886,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
-    joined->for_caller = left->for_caller = for_caller;
+    joined->can_wait = left->can_wait = can_wait;
     // Of a limit right above the join, which can have the choice of columns between them.
     const bool chooses = plans.size() > 1 && IsProjection(*plans.back()) && plans.back()->distinct == BoundPlan::Distinct::None;
     joined->wanted_rows = FirstRowsRead(**(plans.end() - (chooses ? 2 : 1)));
@@ -8910,6 +8910,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool placed = join->asof && join->right.input->scan && !rows.upstream && !rows.aggregate && !rows.ExtendsRows() &&
                         !rows.single_row && !rows.row_limit && rows.order.empty() && rows.distinct == BoundPlan::Distinct::None;
     right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
+    right->can_wait = true;
     right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
     if (!join->asof && join->left_keys.size() == 1) {
@@ -9037,7 +9038,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
-      destination->for_caller = stage_for_caller[std::distance(it, plans.rend()) - 1];
+      destination->can_wait = stage_can_wait[std::distance(it, plans.rend()) - 1];
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       const bool by_place = destination->ordered_output && next != plans.rend() && KeepsRowByPlace(**next);
       destination->accepts_gathered = !by_place && next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
