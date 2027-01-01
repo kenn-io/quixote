@@ -17,6 +17,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "end_if_stuck.h"
 #include "executor.h"
 #include "memory.h"
@@ -276,6 +277,32 @@ void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& stateme
   try { Rows(session, statement); }
   catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
 }
+
+// That a step has let go of such rows is no news for the others, so nobody is woken for it. Whoever sleeps has to be awake in time all
+// the same: when all sleep, there is nothing left that one of them could do.
+// With little memory, steps also wait for the memory of others. That of the application is not among it: no query has to pay for it.
+void NobodySleepsBesideWork(const std::string& statement, uint64_t limit, uint64_t seeds) {
+  const auto directory = MakeTestDirectory("quixote-release-wakes");
+  const auto with_rows = [&](const std::shared_ptr<Runtime>& runtime, const auto& run) {
+    Session session(runtime, 32 << 20);
+    for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>()));
+    RegisterSeriesJoins(session);
+    return run(session);
+  };
+  const auto rows = with_rows(MakeTestRuntime({1, 1, 64 << 20}), [&](Session& session) { return Rows(session, statement); });
+  for (uint64_t seed = 0; seed < seeds; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20, directory}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    try {
+      CHECK(with_rows(runtime, [&, order = order](Session& session) { return order->RunForASlowCaller(session, Statement(session, statement), limit); }) == rows);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    } catch (const std::exception& error) {
+      throw std::runtime_error("seed " + std::to_string(seed) + " of " + statement + ": " + error.what());
+    }
+  }
+  CHECK(std::filesystem::remove(directory));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -285,6 +312,7 @@ int main(int argc, char** argv) {
   for (const auto& statement : kStatements) {
     if (!only.empty() && only != statement) continue;
     std::cerr << statement << "\n";
+    for (const uint64_t limit : {32 << 20, 600 << 10, 200 << 10}) NobodySleepsBesideWork(statement, limit, 3);
     Waits(runtime, statement, "t");
     if (ReadsU(statement)) Waits(runtime, statement, "u");
   }

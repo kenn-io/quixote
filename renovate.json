@@ -7,6 +7,7 @@
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
   "timezone": "America/New_York",
   "osvVulnerabilityAlerts": true,
+  "fetchChangeLogs": "off",
   "prCreation": "not-pending",
   "constraints": {
     "ghActionsLock": "v0.3.0"

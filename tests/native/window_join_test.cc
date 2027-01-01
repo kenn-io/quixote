@@ -287,27 +287,34 @@ void AgreesWithAllPairs() {
 }
 
 // The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
-// in the order of time stay as they are.
+// in the order of time stay as they are, and so do windows that are so short that the order is no gain. It is one for a count of different
+// values, which then need not look at the rows between the windows. A count of rows needs no order. It does not matter how long the series is
+// beside the part with the windows.
 void OrdersWindows() {
-  constexpr int64_t kLeft = 60, kRight = 300;
+  constexpr int64_t kLeft = 60;
   std::atomic<size_t> ordered{0};
-  const SmallSteps steps(kLeft, kRight, 3);
+  const SmallSteps steps(kLeft, 300, 3);
   detail::series_step_rows.ordered = &ordered;
-  for (const int64_t series : {1, 2, 3})
+  for (const auto [series, length, rows] : {std::array<int64_t, 3>{1, 100, 300}, {2, 100, 300}, {3, 100, 300}, {1, 100, 6000}, {3, 100, 6000}, {1, 2, 300}, {1, 2, 6000}})
     for (const bool by_time : {false, true}) {
       Rows left(3), right(3), expected(2);
-      for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
+      for (int64_t i = 0; i < rows; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
       for (int64_t i = 0; i < kLeft; ++i) {
         const auto sym = i % series, ts = by_time ? 5 * i : 5 * (i * 37 % kLeft);
         left[0].push_back(sym), left[1].push_back(ts), left[2].push_back(i);
         int64_t count = 0, sum = 0;
-        for (auto at = std::max<int64_t>(0, ts - 100); at <= ts; ++at)
+        for (auto at = std::max<int64_t>(0, ts - length); at <= ts; ++at)
           if (at % series == sym) ++count, sum += at;
         expected[0].push_back(count), expected[1].push_back(count ? Cell{sum} : Cell{});
       }
       ordered = 0;
       const std::vector<Expr> aggregates{CountRows().Alias("n"), Col("v").Sum().Alias("sum")};
-      CHECK(Aggregates(left, right, {-100, 0}, kRight, 1, aggregates) == expected);
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, aggregates) == expected);
+      CHECK(ordered == (by_time || length == 2 ? 0 : size_t(series)));
+      ordered = 0;
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, {CountRows().Alias("n")}) == Rows{expected[0]});
+      CHECK(ordered == 0);
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, {CountRows().Alias("n"), Col("v").CountDistinct().Alias("different")}) == (Rows{expected[0], expected[0]}));
       CHECK(ordered == (by_time ? 0 : size_t(series)));
     }
 }
@@ -427,6 +434,19 @@ void PreparesFewRows() {
   CHECK(prepared(24) <= 6);
   std::ranges::fill(left[0], 0);  // One series from its start to its end.
   CHECK(prepared(5) <= 6);
+
+  // Long series, and windows that lie far apart. Nobody looks at the rows between them, also if the left rows come in another order than that of time.
+  right = Rows(3);
+  for (int64_t i = 0; i < 6000; ++i) right[0].push_back(i % 3), right[1].push_back(i / 3), right[2].push_back(i);
+  for (const int64_t series : {1, 3})
+    for (const bool mixed : {false, true}) {
+      for (int64_t i = 0; i < 24; ++i) left[0][i] = i % series, left[1][i] = 80 * (mixed ? i * 7 % 24 : i) + 5;
+      CHECK(prepared(24) == 2);
+      CHECK(prepared(5) <= 6);  // To put so few in order is no gain.
+    }
+  // But two windows with common rows are looked at together.
+  for (int64_t i = 0; i < 24; ++i) left[0][i] = 0, left[1][i] = 80 * (i / 2) + 5 + i % 2;
+  CHECK(prepared(24) < 2);
 }
 
 // The planner runs a repeated input once and builds the join again on its result.
