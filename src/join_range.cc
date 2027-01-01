@@ -390,16 +390,17 @@ void RangeSearch::Free() noexcept {
 void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t rows, uint64_t free, const QueryState& query) {
   const auto places = Places(rows), words = (uint64_t{rows} + 63) / 64, bytes = Bytes(terms_, rows);
   const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / kShare : bytes <= free / kShare;
-  if (places >= kPlaced || !fits) return off_.store(true, std::memory_order_relaxed);
+  if (places >= kPlaced || bytes > std::numeric_limits<std::size_t>::max() || !fits)
+    return off_.store(true, std::memory_order_relaxed);
   try {
     budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
     registered_ = true;
     {
       const auto reading = Read(context);
       if (!reading) return;
-      block_ = resource_->TryAllocate(bytes, 64);
+      block_ = resource_->TryAllocate(static_cast<std::size_t>(bytes), 64);
       if (!block_) return off_.store(true, std::memory_order_relaxed);
-      block_bytes_ = bytes;
+      block_bytes_ = static_cast<std::size_t>(bytes);
       auto* at = static_cast<std::byte*>(block_);
       const auto take = [&]<class T>(T*& array, uint64_t count) { array = reinterpret_cast<T*>(std::exchange(at, at + count * sizeof(T))); };
       take(keys_, rows);
