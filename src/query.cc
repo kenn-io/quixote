@@ -1194,6 +1194,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   if (options.profile) execution->StartProfile(data.binding, producers, counts.seconds);
   auto output = execution->output;
   output->retained_rows = overlap.working_bytes ? overlap.retained_rows : 0;
+  output->sink_bytes = overlap.preparation_bytes;
   struct LazySink {
     std::mutex mutex;
     std::shared_ptr<QuerySink> value;

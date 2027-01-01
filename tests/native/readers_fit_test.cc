@@ -4,6 +4,7 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "parquet/file.h"
+#include "parquet/write.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/aggregate_function.h"
@@ -378,6 +379,39 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
   }
   ReadAheadSettings().query_bytes = query_bytes;
 }
+// A context keeps batches until the rows before them are out, and a file needs all rows of a row group at once. That counts when a
+// reader begins, and when a context goes on while rows wait. So if a limit is enough, each larger one is too, in every order of the
+// steps. Nearly all rows pass the condition. A row group has 1.5 MiB, and one thread can write it with a little more than 3 MiB.
+void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
+  struct Nowhere final : parquet_write::WriteFile {
+    void Write(std::span<const std::byte>) override {}
+    void Finish() override {}
+    void RequestCancel() noexcept override {}
+  };
+  constexpr uint32_t kRows = 65'536, kRowGroups = 12;
+  const auto path = (dir / "three.parquet").string();
+  WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql(
+                   "SELECT i, i * 7919 % 1000002 AS a, i * 7919 % 1000001 AS b FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
+               path, {.row_group_rows = kRows});
+  for (const bool writes : {false, true})
+    for (double limit = writes ? 3.3 : 1.2; limit < 10; limit *= 1.3)
+      for (uint64_t seed = 0; seed < 2; ++seed) {
+        const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
+        order->Seed(seed);
+        if (seed) order->LetSomeWait(10);
+        Session session(runtime, static_cast<uint64_t>(limit * (1 << 20)));
+        const auto query = ScanParquet(session, path).Filter(Col("i").Greater(Lit(int64_t{5})));
+        if (writes) {
+          auto write = parquet_write::StartWrite(query, std::make_shared<Nowhere>(), {.row_group_rows = kRows}, {});
+          order->RunAll();
+          CHECK(write.WaitFor(std::chrono::milliseconds(0)));
+          write.Finish();
+        } else {
+          auto stream = query.Stream();
+          CHECK(order->TakeAll(stream) == kRows * kRowGroups - 6);
+        }
+      }
+}
 }  // namespace
 
 int main() {
@@ -408,4 +442,5 @@ int main() {
   RUN(NoReadersWithoutAPart(path));
   RUN(FilesOfAUnionFitTogether(dir));
   RUN(RowsInUseCountAfterTheirReader(dir));
+  RUN(LargerLimitsAreEnoughToo(dir));
 }

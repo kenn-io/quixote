@@ -199,6 +199,8 @@ struct OutputState {
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
+  // The same. What a sink needs to work on a half of them, beside a copy.
+  uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
@@ -406,6 +408,7 @@ class OrderedBatches {
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
   uint64_t waiting_bytes() const { return ahead_ ? ahead_->waiting_bytes : 0; }
+  uint64_t waiting_rows() const { return ahead_ ? ahead_->waiting_rows : 0; }
   bool ordered() const { return ordered_; }
   uint64_t next() const { return next_; }
   // The rows from next() on went out without a slot.
