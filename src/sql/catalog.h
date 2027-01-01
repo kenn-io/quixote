@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "file_scan_options.h"
+#include "held_bytes.h"
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
@@ -43,22 +44,21 @@ bool KnownFileFormat(std::string_view format);
 std::string FileFormatLabel(std::string_view format);
 
 // What a file format has read of files to plan a statement, for later ones that read the same files. Only the format knows what is
-// inside. It holds no file open.
+// inside, and says in `held` how many bytes it takes. It can grow while statements use it. It holds no file open.
 struct OpenedFiles {
   virtual ~OpenedFiles() = default;
-  virtual uint64_t bytes() const = 0;  // It can grow while statements use it.
+  const std::shared_ptr<HeldBytes> held = std::make_shared<HeldBytes>();
 };
 // The same of all files that a session has read lately.
 struct KeptFiles {
   using Key = std::tuple<std::string, std::vector<std::string>, FileScanOptions>;  // The format, and the files in their order.
   struct Entry {
     std::shared_ptr<const OpenedFiles> files;
-    uint64_t bytes;
     std::map<Key, std::list<Entry>::iterator, std::less<>>::iterator place;
   };
   std::list<Entry> entries;  // The one that was used last comes first.
   std::map<Key, std::list<Entry>::iterator, std::less<>> places;
-  uint64_t bytes = 0;
+  const std::shared_ptr<HeldBytes::Sum> bytes = std::make_shared<HeldBytes::Sum>(0);  // Of all entries.
 };
 
 // Options parsed from SQL COPY ... TO ... (...).
@@ -337,9 +337,10 @@ class SessionCatalog {
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
   // A cache of what statements have read of their files to plan, such as the footers of Parquet files. It has a limit for the whole
-  // session, and what was not used for the longest time goes first. It does not know whether a file has changed: whoever takes something
-  // from here has to check each file, for each statement.
-  static constexpr uint64_t kMostKeptBytes = 64 << 20;
+  // session, and what was not used for the longest time goes first. If a statement makes something grow beyond the limit, the next one
+  // that asks for any files makes room. It does not know whether a file has changed: whoever takes something from here has to check each
+  // file, for each statement.
+  uint64_t most_kept_bytes = 64 << 20;  // Only tests change it, before the first statement.
   std::shared_ptr<const OpenedFiles> FindOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options);
   // Null files remove what is there for the same paths.
   void KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options, std::shared_ptr<const OpenedFiles> files);
@@ -361,7 +362,9 @@ class SessionCatalog {
   std::shared_ptr<const HostAggregates> aggregates_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
-  // Takes out entries from the end until the others fit. They go into `dropped`, to be released after the lock.
+  // What is taken out goes into `dropped`, to be released after the lock.
+  void Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept;
+  // From the end, until the others fit.
   void DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept;
   std::mutex kept_mutex_;
   std::unique_ptr<KeptFiles> kept_;  // Moving a map allocates on Windows, and Close must not.

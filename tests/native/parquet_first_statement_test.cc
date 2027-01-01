@@ -353,25 +353,42 @@ void FollowsRandomChanges(unsigned seed) {
   }
 }
 
-// Statements of several threads find, replace and drop the footers of the same files, while one of them changes.
+// Statements of several threads find the footers of the same files, while another one registers these files again and again. Every second
+// time the files are too new to keep them, and so the footers go. Then the readers keep them again, or not.
 void SeveralThreadsAtOnce() {
   Fixture f;
   const auto paths = Files(f, 3);
   for (const auto& path : paths) f.Write(path, 5000);
   RegisterParquet(*f.session, "t", paths);
   RegisterParquet(*f.session, "u", paths.front());
-  std::atomic<int> wrong{0};
+  constexpr int kReaders = 4;
+  std::atomic<int> wrong{0}, reading{0};
+  std::atomic<bool> done{false};
   std::vector<std::thread> threads;
-  for (int t = 0; t < 4; ++t)
+  for (int t = 0; t < kReaders; ++t)
     threads.emplace_back([&, t] {
       const ClockAhead clock{t % 2 ? std::chrono::hours(1) : -std::chrono::hours(1)};
-      for (int i = 0; i < 40; ++i) {
+      for (bool first = true; !done; first = false) {
         if (*Values(f.session->Sql("SELECT count(*) FROM t WHERE v < 5100").Collect())[0] != 300) ++wrong;
         if (*Values(f.session->Sql("SELECT count(*) FROM u WHERE v < 5100").Collect())[0] != 100) ++wrong;
+        if (first && ++reading == kReaders) reading.notify_all();
       }
     });
+  for (int seen = reading; seen < kReaders; seen = reading) reading.wait(seen);
+  auto& catalog = *detail::CatalogAccess::Get(*f.session);
+  int removed = 0, replaced = 0;
+  for (int i = 0; i < 100; ++i) {
+    const auto before = catalog.FindOpened("parquet", paths, {});
+    const ClockAhead clock{i % 2 ? std::chrono::hours(1) : -std::chrono::hours(1)};
+    RegisterParquet(*f.session, "t", paths);
+    RegisterParquet(*f.session, "u", paths.front());
+    const auto after = catalog.FindOpened("parquet", paths, {});
+    removed += before && !after;
+    replaced += after && after != before;
+  }
+  done = true;
   for (auto& thread : threads) thread.join();
-  CHECK(!wrong);
+  CHECK(!wrong && removed + replaced > 50);
 }
 
 // The same relative path means another file in another folder.
@@ -409,15 +426,46 @@ void CountsAllThatItKeeps() {
   for (const size_t count : {1, 3}) {
     Fixture f;
     const auto paths = Files(f, count);
-    for (const auto& path : paths) f.Write(path, 1000);
+    for (const auto& path : paths)
+      WriteParquet(f.session->Sql("SELECT range % 200 * 2 AS v FROM range(12000)"), path,
+                   {.compression = ParquetCompression::Uncompressed, .row_group_rows = 4000, .page_rows = 1000, .overwrite = true, .bloom_filter_columns = {"v"}});
     f.before = f.held();
     RegisterParquet(*f.session, "t", paths);
     const auto kept = detail::CatalogAccess::Get(*f.session)->FindOpened("parquet", paths, {});
-    CHECK(kept && kept->bytes() >= count * FooterBytes(paths.front()) && kept->bytes() == f.held() - f.before);
-    for (const std::string sql : {"SELECT min(v) FROM t", "SELECT count(*) FROM t WHERE v BETWEEN 1050 AND 1150", "SELECT v FROM t ORDER BY v DESC LIMIT 3"})
+    CHECK(kept && kept->held->bytes() >= count * FooterBytes(paths.front()) && kept->held->bytes() == f.held() - f.before);
+    uint64_t last = 0;
+    // The first one decodes more of the footers. The second one reads Bloom filters, and these stay too.
+    for (const std::string sql : {"SELECT min(v) FROM t", "SELECT count(*) FROM t WHERE v = 101"}) {
       (void)f.session->Sql(sql).Collect();
-    CHECK(kept->bytes() == f.held() - f.before);
+      CHECK(kept->held->bytes() == f.held() - f.before && kept->held->bytes() > last);
+      last = kept->held->bytes();
+    }
   }
+}
+
+// A statement makes what is kept of its files grow beyond the limit. The next one makes room, although it reads other files and never
+// asks for these again. Who still uses them has them as long as it needs them, and that does not count any more.
+void GrowthCountsWithoutAsking() {
+  Fixture f;
+  auto& catalog = *detail::CatalogAccess::Get(*f.session);
+  const auto large = f.Path("large"), small = f.Path("small");
+  f.Write(large, 1000, 2000, 1);
+  f.Write(small, 9000);
+  f.before = f.held();
+  RegisterParquet(*f.session, "large", large);
+  RegisterParquet(*f.session, "small", small);
+  const auto both = f.held() - f.before;
+  catalog.most_kept_bytes = both + 1000;
+  const auto kept = catalog.FindOpened("parquet", {large}, {});
+  CHECK(kept && f.Smallest("small") == 9000 && catalog.FindOpened("parquet", {large}, {}) == kept);
+  const auto running = f.session->Sql("SELECT sum(v) FROM large WHERE v < 1003");
+  CHECK(f.Smallest("large") == 1000 && f.held() - f.before > both + 1000);
+  CHECK(f.Smallest("small") == 9000);
+  CHECK(!catalog.FindOpened("parquet", {large}, {}) && catalog.FindOpened("parquet", {small}, {}));
+  kept->held->Add(1 << 20);
+  CHECK(*Values(running.Collect())[0] == 3003 && f.Smallest("small") == 9000);
+  CHECK(catalog.FindOpened("parquet", {small}, {}));
+  CHECK(f.Smallest("large") == 1000);  // It reads the footer again.
 }
 
 // Without memory at any point, the name reads either the old files or the new ones, as the
@@ -480,15 +528,13 @@ void NoFileIsLeftOut() {
 // One limit for all files of the session. Those go first that no statement has used for the longest time.
 void KeepsToTheLimit() {
   struct Fake final : detail::OpenedFiles {
-    Fake(uint64_t size, int& alive) : size(size), alive(alive) { ++alive; }
+    Fake(uint64_t size, int& alive) : alive(alive) { held->Add(size), ++alive; }
     ~Fake() override { --alive; }
-    uint64_t bytes() const override { return size; }
-    uint64_t size;
     int& alive;
   };
-  constexpr auto most = detail::SessionCatalog::kMostKeptBytes;
   int alive = 0;
   detail::SessionCatalog catalog;
+  const auto most = catalog.most_kept_bytes;
   const auto keep = [&](const char* path, uint64_t size, detail::FileScanOptions options = {}) {
     const auto files = std::make_shared<Fake>(size, alive);
     catalog.KeepOpened("parquet", {path}, options, files);
@@ -516,11 +562,12 @@ void KeepsToTheLimit() {
   const auto grows = keep("g", most / 2);
   keep("h", most / 2 - 1);
   CHECK(alive == 3 && has("h"));  // With the one byte of "e", that is exactly the limit.
-  grows->size = most;
+  grows->held->Add(most - most / 2);
   CHECK(has("g") && !has("h"));
-  grows->size = most + 1;
+  grows->held->Add(1);
   CHECK(has("g") && !has("g"));  // Who has found it can use it.
   keep("i", most);
+  grows->held->Add(1);  // The cache does not hold it any more.
   CHECK(has("i"));
   catalog.Close();
   keep("j", 1);
@@ -594,6 +641,7 @@ int main() {
   RUN(SeveralThreadsAtOnce());
   for (const unsigned seed : {1, 2, 3}) RUN(FollowsRandomChanges(seed));
   RUN(CountsAllThatItKeeps());
+  RUN(GrowthCountsWithoutAsking());
   RUN(FailsBeforeTheNameChanges());
   RUN(NoFileIsLeftOut());
   RUN(KeepsToTheLimit());

@@ -5584,12 +5584,6 @@ using detail::parquet_scan::LocalFile;
 struct OpenedParquet final : detail::OpenedFiles {
   std::shared_ptr<const detail::parquet_scan::BoundMetadata> bound;
   std::optional<LocalFile::Version> version;  // Of a single file. Several have theirs in `bound`.
-  uint64_t bytes() const override {
-    if (version) return bound->data.columns->held_bytes();
-    uint64_t bytes = 0;
-    for (const auto& part : bound->parts) bytes += part->layout.columns->held_bytes();
-    return bytes;
-  }
 };
 
 // The footers of a new scan, unless one of the files could change without a trace. `now` is
@@ -5600,10 +5594,13 @@ std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Pla
   kept->bound = plan.bound;
   if (plan.file) {
     kept->version = static_cast<const LocalFile&>(*plan.file).version();
-    return LocalFile::Settled(*kept->version, now) ? kept : nullptr;
+    if (!LocalFile::Settled(*kept->version, now)) return nullptr;
+    plan.bound->data.columns->CountIn(kept->held);
+    return kept;
   }
   for (const auto& part : plan.bound->parts)
     if (!LocalFile::Settled(*part->version, now)) return nullptr;
+  for (const auto& part : plan.bound->parts) part->layout.columns->CountIn(kept->held);
   return kept;
 }
 

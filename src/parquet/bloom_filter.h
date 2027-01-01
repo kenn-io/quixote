@@ -10,6 +10,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include "held_bytes.h"
 #include "memory.h"
 
 namespace quixote::detail::parquet_scan {
@@ -181,16 +182,14 @@ class BloomCache {
     std::shared_ptr<uint8_t[]> owned(new uint8_t[num_bytes]);
     std::memcpy(owned.get(), data.data(), num_bytes);
     entries_.emplace(key, Entry{std::shared_ptr<const uint8_t[]>(std::move(owned)), num_bytes, false});
-    used_bytes_ += cost;
-    if (ledger_) {
-      if (charge_) charge_->Resize(used_bytes_);
-      else charge_.emplace(ledger_, used_bytes_);
-    }
+    Grow(cost);
   }
 
-  uint64_t used_bytes() const {
+  // See FooterColumns::CountIn.
+  void CountIn(std::shared_ptr<HeldBytes> held) {
     std::lock_guard lock(mutex_);
-    return used_bytes_;
+    held->Add(used_bytes_);
+    held_ = std::move(held);
   }
 
   void PutUnusable(size_t group, size_t leaf_slot) {
@@ -199,14 +198,17 @@ class BloomCache {
     const auto key = Key(group, leaf_slot);
     if (entries_.contains(key) || cost > max_bytes_ || used_bytes_ > max_bytes_ - cost) return;
     entries_.emplace(key, Entry{{}, 0, true});
-    used_bytes_ += cost;
-    if (ledger_) {
-      if (charge_) charge_->Resize(used_bytes_);
-      else charge_.emplace(ledger_, used_bytes_);
-    }
+    Grow(cost);
   }
 
  private:
+  void Grow(uint64_t cost) {
+    used_bytes_ += cost;
+    if (held_) held_->Add(cost);
+    if (!ledger_) return;
+    if (charge_) charge_->Resize(used_bytes_);
+    else charge_.emplace(ledger_, used_bytes_);
+  }
   static constexpr uint64_t kEntryOverhead = 64;
   static uint64_t Key(size_t group, size_t leaf_slot) noexcept {
     return (static_cast<uint64_t>(group) << 32) | static_cast<uint32_t>(leaf_slot);
@@ -217,6 +219,7 @@ class BloomCache {
   mutable std::mutex mutex_;
   std::unordered_map<uint64_t, Entry> entries_;
   uint64_t used_bytes_ = 0;
+  std::shared_ptr<HeldBytes> held_;
   std::optional<MetadataCharge> charge_;
 };
 }  // namespace quixote::detail::parquet_scan

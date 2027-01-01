@@ -576,14 +576,12 @@ std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string&
   std::list<KeptFiles::Entry> dropped;
   std::lock_guard lock(kept_mutex_);
   if (!kept_) return {};
-  const auto found = kept_->places.find(std::tie(format, paths, options));
-  if (found == kept_->places.end()) return {};
-  auto& entry = *found->second;
-  kept_->entries.splice(kept_->entries.begin(), kept_->entries, found->second);
-  auto files = entry.files;
-  const auto bytes = files->bytes();
-  kept_->bytes += bytes - std::exchange(entry.bytes, bytes);
-  DropOldest(dropped);
+  std::shared_ptr<const OpenedFiles> files;
+  if (const auto found = kept_->places.find(std::tie(format, paths, options)); found != kept_->places.end()) {
+    kept_->entries.splice(kept_->entries.begin(), kept_->entries, found->second);
+    files = found->second->files;
+  }
+  DropOldest(dropped);  // Statements can have made any of them grow since the last time.
   return files;
 }
 
@@ -594,32 +592,30 @@ void SessionCatalog::KeepOpened(std::string format, std::vector<std::string> pat
   std::scoped_lock lock(admission_, kept_mutex_);
   if (closed_) return;
   if (!kept_) kept_ = std::make_unique<KeptFiles>();
-  auto& [entries, places, all] = *kept_;
-  if (const auto old = places.find(key); old != places.end()) {
-    all -= old->second->bytes;
-    dropped.splice(dropped.end(), entries, old->second);
-    places.erase(old);
+  auto& [entries, places, bytes] = *kept_;
+  if (const auto old = places.find(key); old != places.end()) Drop(old->second, dropped);
+  if (files && files->held->bytes() <= most_kept_bytes) {
+    entries.push_front({std::move(files), {}});
+    try {
+      entries.front().place = places.emplace(std::move(key), entries.begin()).first;
+    } catch (...) {
+      entries.pop_front();
+      throw;
+    }
+    entries.front().files->held->Join(bytes);
   }
-  const auto bytes = files ? files->bytes() : 0;
-  if (!files || bytes > kMostKeptBytes) return;
-  entries.push_front({std::move(files), bytes, {}});
-  try {
-    entries.front().place = places.emplace(std::move(key), entries.begin()).first;
-  } catch (...) {
-    entries.pop_front();
-    throw;
-  }
-  all += bytes;
   DropOldest(dropped);
 }
 
+void SessionCatalog::Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept {
+  entry->files->held->Leave();
+  kept_->places.erase(entry->place);
+  dropped.splice(dropped.end(), kept_->entries, entry);
+}
+
 void SessionCatalog::DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept {
-  while (kept_->bytes > kMostKeptBytes) {
-    const auto oldest = std::prev(kept_->entries.end());
-    kept_->bytes -= oldest->bytes;
-    kept_->places.erase(oldest->place);
-    dropped.splice(dropped.end(), kept_->entries, oldest);
-  }
+  while (!kept_->entries.empty() && kept_->bytes->load(std::memory_order_relaxed) > static_cast<int64_t>(most_kept_bytes))
+    Drop(std::prev(kept_->entries.end()), dropped);
 }
 
 bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
