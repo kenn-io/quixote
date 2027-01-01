@@ -334,17 +334,6 @@ i int64  note timestamp(ns, UTC)?  text utf8?  day date32
 1        NULL                      NULL        2026-01-05
 2        NULL                      NULL        2026-01-05
 
-program error Invalid
-input silent
-  i : int
-  note : text
-
-table result: each row of silent
-  keep note
-----
-line 3, column 3: silent.note has no value in the data, and its type allows none to be missing
-    write `text?`
-
 # The type of a key cannot allow missing values, so there is no hint to write one that does.
 statement ok
 CREATE TABLE holes AS SELECT * FROM (VALUES ('a', 1.5::DOUBLE), (NULL, 2.5)) AS t(name, x)

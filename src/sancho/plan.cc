@@ -251,7 +251,9 @@ class Planner {
     return false;
   }
 
-  [[noreturn]] static void RefuseType(const quixote::Type& type, const Column& column, const std::string& shown) {
+  [[noreturn]] static void RefuseType(const quixote::Type& type, const Column& column, const std::string& shown, bool no_values) {
+    if (no_values)
+      Refuse(column.place, shown + " is a " + type.ToString() + " without any value in the data, which is no " + Name(column.type), "write `" + Name(column.type) + "?` if the values can be missing", ErrorCode::Type);
     if (column.type.kind == Kind::Instant && type.id() == TypeId::Timestamp)
       // Not a CAST: that has microseconds, and then a row can find another one that is only later.
       Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
@@ -294,13 +296,15 @@ class Planner {
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
       // The type of a column without any value says nothing. PyArrow has one for that, and pandas makes numbers of it.
-      const bool untyped = at->untyped_null || (at->unreadable && at->unreadable->no_values);
-      if (at->unreadable && !untyped) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
-      const bool fits = !untyped && Fits(at->type, column), none = !fits && (untyped || detail::QueryAccess::HasNoValues(found->query, at->physical));
-      if (!fits && !none) RefuseType(at->type, column, shown);
+      using detail::NoValues;
+      auto known = at->untyped_null || (at->unreadable && at->unreadable->no_values) ? NoValues::OfType : NoValues::Unknown;
+      if (at->unreadable && known == NoValues::Unknown) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
+      const bool fits = known == NoValues::Unknown && Fits(at->type, column);
+      if (!fits && known == NoValues::Unknown) known = detail::QueryAccess::HasNoValues(found->query, at->physical);
+      if (!fits && known != NoValues::OfType && !(known == NoValues::InRows && column.type.optional)) RefuseType(at->type, column, shown, known == NoValues::InRows);
       if (!needs.columns[c]) continue;
-      if (none) {
-        if (!column.type.optional)  // That is right only if there is no row.
+      if (!fits) {
+        if (!column.type.optional)  // Then there may be no row.
           checks.push_back(detail::ExprAccess::Assert(Lit(false), Message(column.place, shown + " has no value in the data, and its type allows none to be missing",
                                                                           needed[c] ? "" : "write `" + Name(column.type) + "?`")));
         out.names[c] = Fresh();

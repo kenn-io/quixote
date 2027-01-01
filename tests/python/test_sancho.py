@@ -112,21 +112,39 @@ def test_a_column_without_any_value_fits_each_optional_input(session, tmp_path, 
         for kind, expected in types.items():
             result = pa.table(session.sancho(NOTES.format(kind), **source).collect())
             assert result.column("note").type == expected and result.to_pydict() == {"i": [1, 2, 3], "note": [None] * 3}
-        with pytest.raises(ValueError, match=r"line 3, column 3: days.note has no value in the data, and its type allows none to be missing\n    write `date\?`"):
+        if pa.types.is_null(note.type):
+            error, message = ValueError, r"days.note has no value in the data, and its type allows none to be missing\n    write `date\?`"
+        else:
+            error, message = TypeError, r"days.note is a \S+ without any value in the data, which is no date\n    write `date\?` if the values can be missing"
+        with pytest.raises(error, match="line 3, column 3: " + message):
             session.sancho(NOTES.format("date"), **source).collect()
-        # Nobody asks for the column here, as with a single value that is missing.
-        assert pa.table(session.sancho(NOTES.format("date").rpartition("  keep note")[0], **source).collect()).num_rows == 3
 
 
-def test_a_day_without_rows_has_no_types_either(session, tmp_path):
+def test_a_day_without_rows_has_no_value_either(session, tmp_path):
     empty = pa.table({"i": pa.array([], pa.int64()), "note": pa.nulls(0)})
     for source in sources(session, empty, tmp_path):
-        for kind in ("text", "text?"):
+        for kind in ("text", "text?"):  # pandas has this type for texts when no row is left.
             assert pa.table(session.sancho(NOTES.format(kind), **source).collect()).num_rows == 0
-    # But if there is a type, it says what rows would be.
     for source in sources(session, empty.set_column(1, "note", pa.array([], pa.float64())), tmp_path):
+        assert pa.table(session.sancho(NOTES.format("text?"), **source).collect()).num_rows == 0
+        with pytest.raises(TypeError, match="days.note is a float64 without any value in the data, which is no text"):
+            session.sancho(NOTES.format("text"), **source)
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_a_column_is_without_any_value_only_if_all_files_say_so(session, tmp_path):
+    import pyarrow.parquet as pq
+
+    def read(*notes, **options):
+        for day, note in enumerate(notes):
+            pq.write_table(pa.table({"i": [day], "note": note}), tmp_path / f"{day}.parquet", **options)
+        days = session.scan_parquet([tmp_path / f"{day}.parquet" for day in range(len(notes))])
+        return pa.table(session.sancho(NOTES.format("text?"), tables={"days": days}).collect()).column("note").to_pylist()
+    empty, full = pa.array([None], pa.float64()), pa.array([1.5])
+    assert read(empty, empty) == [None, None]
+    for notes, options in (((empty, full), {}), ((full, empty), {}), ((empty, empty), {"write_statistics": False})):
         with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
-            session.sancho(NOTES.format("text?"), **source)
+            read(*notes, **options)
 
 
 def test_rows_that_can_be_read_only_once_have_the_type_that_they_say(session):
@@ -136,8 +154,9 @@ def test_rows_that_can_be_read_only_once_have_the_type_that_they_say(session):
         session.sancho(NOTES.format("text?"), tables={"days": table.set_column(1, "note", pa.array([None, None], pa.float64())).to_reader()})
 
 
-def test_one_value_is_enough_for_a_type(session, tmp_path):
-    for source in sources(session, pa.table({"i": [1, 2, 3], "note": [None, None, 1.5]}), tmp_path):
+@pytest.mark.parametrize("value", [1.5, math.nan])
+def test_one_value_is_enough_for_a_type(session, tmp_path, value):
+    for source in sources(session, pa.table({"i": [1, 2, 3], "note": [None, None, value]}), tmp_path):
         with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
             session.sancho(NOTES.format("text?"), **source)
 

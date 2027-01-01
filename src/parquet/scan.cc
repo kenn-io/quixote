@@ -1802,17 +1802,12 @@ class Plan final : public ScanPlan {
     return !metadata.schema.fields[column].type.is_nested() &&
            std::ranges::all_of(metadata.groups, [&](const auto& group) { return group.rows <= 0 || group.Column(column).null_count == 0; });
   }
-  bool HasNoValues(size_t column) const override {
-    if (metadata.schema.fields[column].type.is_nested()) return false;
+  NoValues HasNoValues(size_t column) const override {
+    if (metadata.schema.fields[column].type.is_nested()) return NoValues::Unknown;
     const auto untyped = [&](const FileLayout& file) { return file.encodings[column].only_nulls; };
-    if (file ? untyped(metadata) : std::ranges::all_of(bound->parts, [&](const auto& part) { return untyped(part->layout); })) return true;
-    bool rows = false;
-    for (const auto& group : metadata.groups) {
-      if (group.rows <= 0) continue;
-      rows = true;
-      if (group.Column(column).null_count != group.rows && !untyped(Layout(group))) return false;
-    }
-    return rows;
+    if (file ? untyped(metadata) : std::ranges::all_of(bound->parts, [&](const auto& part) { return untyped(part->layout); })) return NoValues::OfType;
+    const auto only_nulls = [&](const auto& group) { return group.rows <= 0 || untyped(Layout(group)) || group.Column(column).null_count == group.rows; };
+    return std::ranges::all_of(metadata.groups, only_nulls) ? NoValues::InRows : NoValues::Unknown;
   }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,

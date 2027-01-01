@@ -1961,14 +1961,14 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
-  bool HasNoValues(size_t column) const override {
-    const auto batches = table_->rows ? table_->open(std::span(&column, 1)) : nullptr;
-    if (!batches) return false;
+  NoValues HasNoValues(size_t column) const override {
+    const auto batches = table_->open(std::span(&column, 1));
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
-    return std::ranges::all_of(batches->arrays, [&](const auto& batch) {
+    const auto only_nulls = [&](const auto& batch) {
       const auto& values = *batch.children[batches->places[0]];
       return values.null_count == values.length;  // PyArrow and Polars always count them.
-    });
+    };
+    return std::ranges::all_of(batches->arrays, only_nulls) ? NoValues::InRows : NoValues::Unknown;
   }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);

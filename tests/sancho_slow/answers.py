@@ -54,9 +54,9 @@ def must_fit(printed: dict, data: pa.Table) -> None:
         name, kind = column["name"], type_of(column)
         if name not in data.column_names:
             raise ProgramFails(f"the table {printed['name']} has no column {name}")
-        # The type of a column without any value does not matter. Only the type "null" says that without a row.
+        # The type "null" says nothing about the values, and another one only if there is a value. But a type that allows none to be missing has to fit.
         have = data.schema.field(name).type
-        if not holds(kind, have) and not pa.types.is_null(have) and not 0 < data.column(name).null_count == len(data):
+        if not holds(kind, have) and not pa.types.is_null(have) and not (kind.optional and data.column(name).null_count == len(data)):
             raise ProgramFails(f"{printed['name']}.{name} is {data.schema.field(name).type} in the data, which is no {kind}")
 
 
