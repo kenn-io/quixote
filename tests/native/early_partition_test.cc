@@ -247,14 +247,78 @@ bool PartitionsFrom(size_t limit, int64_t repeats, uint64_t claimed_rows = Repea
   return MadePartitions(stream.profile());
 }
 
-// The groups that a context has would have to move to the partitions. That does not pay if its table already makes one group
-// of several rows, or if most of the input is read.
-void ContextsKeepTablesThatPay() {
-  CHECK(PartitionsFrom(64, 1) && !PartitionsFrom(64, 4));
+// The groups that the contexts have would have to move to the partitions. Near the end of the input that does not pay.
+void ContextsKeepTheirTablesNearTheEnd() {
+  CHECK(PartitionsFrom(64, 1) && PartitionsFrom(64, 4));
   // The context that comes first reads all rows, so it has 2,048 groups after half of them.
-  CHECK(PartitionsFrom(1536, 1) && !PartitionsFrom(2560, 1));
+  CHECK(PartitionsFrom(2560, 1) && !PartitionsFrom(3200, 1));
   // More rows come than the scan has said, so the end can be far away.
-  CHECK(PartitionsFrom(2560, 1, 1024));
+  CHECK(PartitionsFrom(3200, 1, 1024));
+}
+
+// 4,096 rows in slices of 64, one after the other. Three of four slices have the same two keys, mostly a 1, and each row of the
+// fourth starts a group.
+struct TwoFrequentKeys : ScanPlan {
+  static constexpr uint64_t kSlices = 64, kSliceRows = 64, kRows = kSlices * kSliceRows;
+  struct Options {
+    size_t (*reader)(uint64_t slice);          // Which of two contexts gets a slice.
+    uint64_t first_new = 0;                    // No slice before this one starts groups.
+    uint64_t skipped = 0;                      // So many rows before the first slice are ruled out at once.
+    std::optional<uint64_t> claimed = kRows;  // What the scan says before it begins.
+  };
+  const Options options;
+  Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+  explicit TwoFrequentKeys(Options options) : options(options) {}
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return options.claimed; }
+  struct State : ScanState {
+    const TwoFrequentKeys& plan;
+    uint64_t slice = 0, to_skip = plan.options.skipped;
+    std::array<std::optional<Batch>, 2> outputs;
+    explicit State(const TwoFrequentKeys& plan) : plan(plan) {}
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork&) override {
+      if (slice == kSlices) return {ScanStatus::Finished, {}, 0, 0};
+      if (plan.options.reader(slice) != context) return {ScanStatus::Yield, {}, 0, 0};
+      if (to_skip) return {ScanStatus::Skipped, {}, std::exchange(to_skip, 0), 0};
+      const bool starts_groups = slice % 4 == 3 && slice >= plan.options.first_new;
+      std::vector<Cell> keys;
+      for (uint64_t row = 0; row < kSliceRows; ++row)
+        keys.push_back(starts_groups ? int64_t(slice * kSliceRows + row) * 1'000'003 : int64_t(row % 4 != 0));
+      outputs[context] = FixtureBatch(plan.fields, {keys});
+      return {ScanStatus::Ready, Columns(*outputs[context]), kSliceRows, plan.options.skipped + slice++ * kSliceRows};
+    }
+    ScanOutput Hydrate(size_t context, uint32_t, std::span<const uint32_t>) override { return {Columns(*outputs[context]), false}; }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
+};
+
+// The rows and their order decide whether there are partitions, and not which context reads them. One that has read much of the
+// frequent keys has several rows for each group, and another may have read only new ones.
+void AnyContextDecidesAlike() {
+  const auto partitions = [](TwoFrequentKeys::Options options, const std::string& where = "") {
+    PartitionedGroupingActivationGroups() = 64;
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
+    Session session(runtime, 384 << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<TwoFrequentKeys>(options))));
+    auto stream = session.Sql("SELECT k, count(*) AS n FROM t" + where + " GROUP BY k").Stream({.max_contexts = 2, .profile = true});
+    order->TakeAll(stream);
+    PartitionedGroupingActivationGroups() = 0;
+    return MadePartitions(stream.profile());
+  };
+  constexpr auto kRows = TwoFrequentKeys::kRows;
+  const std::array<size_t (*)(uint64_t), 4> readers{
+      [](uint64_t) -> size_t { return 0; }, [](uint64_t slice) -> size_t { return slice % 4 == 3; },
+      [](uint64_t slice) -> size_t { return slice % 8 < 4; }, [](uint64_t slice) -> size_t { return slice < 48; }};
+  for (const auto reader : readers) {
+    CHECK(partitions({reader}) && partitions({reader}, " WHERE k <> 1"));
+    // The new keys come near the end. That does not depend on how many rows before them a filter has left, or the scan has read.
+    CHECK(!partitions({reader, 50}) && !partitions({reader, 50}, " WHERE k <> 1"));
+    CHECK(!partitions({reader, 0, 9 * kRows, 10 * kRows}));
+    // Nobody knows how near the end is.
+    CHECK(partitions({reader, 0, 1'000'000, {}}));
+  }
 }
 
 // A key that needs the same part several times. Partitions compute it once for the rows of a tile, and once more for the
@@ -445,7 +509,8 @@ int main() try {
   ThreadsShareTheLastCaches();
   SmallInputsDoNotRepayPartitions();
   QueriesPartitionWhenItPays();
-  ContextsKeepTablesThatPay();
+  ContextsKeepTheirTablesNearTheEnd();
+  AnyContextDecidesAlike();
   PartitionsKeepRepeatedPartsForTheirRows();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
