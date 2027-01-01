@@ -21,6 +21,7 @@
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "shared_subplan.h"
+#include "show_row.h"
 #include "sql/catalog.h"
 #include "sql/rewrite.h"
 #include "test_platform.h"
@@ -110,13 +111,15 @@ struct Tables {
   Table Stored(const std::string& name) { return std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", name)->payload).table; }
   void Compare(const std::string& after) {
     for (const auto& query : kQueries) {
-      const auto want = session.Sql(With(query, "plain")).Collect();
-      session.RegisterTable("got", session.Sql(With(query, "numbered")).Collect());
-      session.RegisterTable("want", want);
-      const auto others = session.Sql("SELECT (SELECT count(*) FROM (SELECT * FROM got EXCEPT ALL SELECT * FROM want)) + "
-                                      "(SELECT count(*) FROM (SELECT * FROM want EXCEPT ALL SELECT * FROM got)) AS n").Collect();
-      if (Values(others).front() != 0) throw std::runtime_error("another answer after " + after + "\n" + query);
-      REQUIRE(want.num_rows());
+      const auto sums = [&](const char* table) {
+        RowSums all;
+        const auto rows = session.Sql(With(query, table)).Collect();
+        for (const auto& batch : rows.batches()) all.Add(batch);
+        return all;
+      };
+      const auto want = sums("plain");
+      if (!sums("numbered").SameRows(want)) throw std::runtime_error("another answer after " + after + "\n" + query);
+      REQUIRE(want.rows);
     }
   }
   const std::shared_ptr<Runtime> runtime;
