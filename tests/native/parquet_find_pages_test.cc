@@ -144,13 +144,12 @@ void SameRows(const KindRows& rows, const PageLayout& layout) {
   CHECK(more == expected && more_most == most);
   std::printf("  %ld parts, %ld with the pages, %ld with a filter\n", long(expected.parts), long(more.parts), long(more_most.parts));
   CHECK(more.parts > expected.parts && more_most.parts == more.parts);
-  // Only the first row groups are in memory.
-  const auto half = Ask(file, file->size() / 2, Most);
-  CHECK(half == most && half.parts > 0 && half.parts < more_most.parts);
-  // Of this column, only the front.
+  // Only the first row groups are in memory. Then the scan divides none of them.
+  CHECK(Ask(file, file->size() / 2, Most) == most && Ask(file, file->size() / 2, Most).parts == 0);
+  // Everything that a scan of this column reads, or not the end of it.
   const auto ids = [](Query query) { return Most(query.Select({Col("id")})); };
-  const auto end = std::ranges::find_if(places, [](const auto& place) { return place.column == 1; })->offset;
-  CHECK(Ask(file, end, ids).parts > 0 && Ask(file, end / 2, ids).parts == 0);
+  const auto last = std::ranges::find_if(places, [](const auto& place) { return place.group == 2 && place.column == 1; });
+  CHECK(Ask(file, last->offset, ids).parts > 0 && Ask(file, (last - 5)->offset, ids).parts == 0);
 }
 
 // A damaged page gives the same error as without the walk, and none if no row needs it.

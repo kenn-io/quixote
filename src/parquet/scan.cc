@@ -728,7 +728,7 @@ class State final : public ScanState {
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection);
-  bool SeemsInMemory(const RowGroup& group) const;
+  bool SeemInMemory(std::span<const size_t> large) const;
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
   // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
@@ -2284,24 +2284,28 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     }
   };
   const bool filters = !predicates_.empty() || !keys.empty();
-  // Whether contexts can find any page of the group at once. Without an index they go from header to header, and if these are not
-  // in memory, each one is a read that waits for the last one.
-  const auto located = [&](const RowGroup& group) { return group.indexed || (!plan_.positions && SeemsInMemory(group)); };
   // How many parts the group has if a context may read so much ahead. If the pages are not known, each part walks over all of them
   // before its own, and a filter can leave so little to do that this takes longer than all the rest.
   const auto parts_of = [&](const RowGroup& group, bool located) -> uint64_t {
     return located || !filters ? plan_.PartsAhead(group, selected_, part_bytes, contexts, located) : 1;
   };
+  // Divides the groups that `survives` names. `count_of` says into how many parts, if contexts can find any page at once or not.
+  const auto split_all = [&](const auto& survives, const auto& count_of) {
+    std::pmr::vector<size_t> large(&resource_);
+    for (size_t g = 0; g < groups.size(); ++g)
+      if (const auto& group = groups[GroupAt(g)]; count_of(group, true) > 1 && survives(group)) large.push_back(g);
+    // Without an index they go from header to header. If these are not in memory, each one is a read that waits for the last one.
+    const bool in_memory = !plan_.positions && SeemInMemory(large);
+    for (const auto g : large) {
+      const bool located = groups[GroupAt(g)].indexed || in_memory;
+      split(g, count_of(groups[GroupAt(g)], located), located);
+    }
+  };
   // All contexts have a row group to read, but few of these fit in memory at once.
   const auto split_ahead = [&](const auto& survives) {
     if (!part_bytes) return;
     parts_ahead_ = true;
-    for (size_t g = 0; g < groups.size(); ++g) {
-      const auto& group = groups[GroupAt(g)];
-      if (group.ordinal >= end_row_ || parts_of(group, true) == 1 || !survives(group)) continue;
-      const bool known = located(group);
-      split(g, parts_of(group, known), known);
-    }
+    split_all([&](const RowGroup& group) { return group.ordinal < end_row_ && survives(group); }, parts_of);
   };
   if (groups.size() > contexts / 2 && !filters && !plan_.positions) return split_ahead([](const RowGroup&) { return true; });
   GroupStats stats;
@@ -2319,30 +2323,28 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     if (survives(group) && ++survivors > contexts / 2) return split_ahead(survives);
   if (!survivors) return;
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
-  for (size_t g = 0; g < groups.size(); ++g) {
-    const auto& group = groups[GroupAt(g)];
-    if (!survives(group)) continue;
-    const auto count_of = [&](bool located) {
-      const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes, located), contexts / survivors);
-      // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
-      return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
-    };
-    if (count_of(true) == 1) continue;
-    const bool known = located(group);
-    const auto count = count_of(known);
-    if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
-    split(g, count, known);
-  }
+  split_all(survives, [&](const RowGroup& group, bool located) {
+    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes, located), contexts / survivors);
+    // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
+    return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
+  });
 }
 
-// Looks at eight places in the columns that the scan reads.
-bool State::SeemsInMemory(const RowGroup& group) const {
+// Looks at eight places in the columns that the scan reads, of 16 of these row groups at most. Opening a thousand files would take
+// longer than some queries.
+bool State::SeemInMemory(std::span<const size_t> large) const {
   if (nested_selected_ || plan_.ReadsHostFiles()) return false;
-  try {
-    const auto& part = *plan_.bound->parts[group.file_index];
+  const auto looks = std::min<size_t>(large.size(), 16);
+  for (size_t look = 0; look < looks; ++look) try {
+    const auto& group = plan_.metadata.groups[GroupAt(large[look * large.size() / looks])];
+    if (group.indexed) continue;
     std::unique_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
-    if (!plan_.file && !part.file) opened = std::make_unique<LocalFile>(part.path, false);
-    const File* file = plan_.file ? plan_.file.get() : part.file ? part.file.get() : opened.get();
+    const File* file = plan_.file.get();
+    if (!file) {
+      const auto& part = *plan_.bound->parts[group.file_index];
+      if (part.file) file = part.file.get();
+      else file = (opened = std::make_unique<LocalFile>(part.path, false)).get();
+    }
     if (!file->CanReadAvailable()) return false;
     for (size_t i = 0; i < 8; ++i) {
       const auto c = selected_[i * selected_.size() / 8];
@@ -2351,10 +2353,10 @@ bool State::SeemsInMemory(const RowGroup& group) const {
       std::byte one;
       if (column.length <= 0 || !file->ReadAvailable(column.offset + (column.length - 1) / 7 * i, {&one, 1})) return false;
     }
-    return true;
   } catch (const EngineError&) {
     return false;  // Something is wrong with the file. Its reader says so.
   }
+  return true;
 }
 
 std::optional<State::Range> State::RangeAt(size_t ticket) const {
