@@ -382,8 +382,13 @@ of them (`TakesArgument`). Without keys the two steps are a grouping by `x` and 
 A list stays in one step if it needs more than `x`, such as an order or a filter by another
 column, or if there is a second distinct argument beside it. The same goes for a filter, an
 order or a value that differs for equal `x` (`SameForEqual`): the first step keeps one of 0.0
-and -0.0, and their texts are not the same. If there are very many small groups and nearly all
-values differ, two steps take up to a third longer. Nobody knows that before.
+and -0.0, and their texts are not the same. The key itself is 0.0 for both. So the list takes
+`any_value(x)` of the first step instead, which is a value that is there.
+
+If there are very many small groups and nearly all values differ, two steps take up to a third
+longer. A look at some rows, as for `count(DISTINCT x)`, could find such a query. But it can be
+wrong, above all if the same rows come again further on, and then one step takes up to hundreds
+of times as long. That is too much to lose for a third.
 
 If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
