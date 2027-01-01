@@ -266,7 +266,8 @@ uint64_t MixKey(uint64_t hash, uint64_t value) {
 inline std::string_view KeyText(const Column& col, uint64_t row) {
   if (col.children) [[unlikely]] return TextOfEntry(col, row);
   const auto at = col.offset + row, start = static_cast<uint64_t>(StringOffset(col, at));
-  return {reinterpret_cast<const char*>(col.values.data()) + start, static_cast<uint64_t>(StringOffset(col, at + 1)) - start};
+  return {reinterpret_cast<const char*>(col.values.data()) + start,
+          static_cast<size_t>(static_cast<uint64_t>(StringOffset(col, at + 1)) - start)};
 }
 
 // `key(k)` is the column of the key k, and `type(k)` its type.
@@ -2062,7 +2063,7 @@ class BuildStore {
         if (query.IsTerminal()) return;
         const auto row = rows_[pos];
         const auto& batch = batches_[row.batch];
-        const auto n = std::min<size_t>({kLookup, t.key_end - pos, batch.num_rows() - row.offset});
+        const auto n = static_cast<size_t>(std::min<uint64_t>({kLookup, t.key_end - pos, batch.num_rows() - row.offset}));
         LoadKey(Columns(batch)[key], type, row.offset, n, keys.data());
         added += pf.filter->InsertRangeAtomic(std::span(keys).first(n));
         pos += n;

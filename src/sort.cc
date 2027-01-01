@@ -4696,7 +4696,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
         }
         {
           const auto rest = scratch[range.end];
-          range = {range.end, rest.word, rest.batch, rest.row};
+          range = {range.end, static_cast<size_t>(rest.word), rest.batch, rest.row};
         }
         position = run_begin = range.begin;
         phase = Walk::Phase::Runs;

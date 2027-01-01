@@ -56,13 +56,13 @@ struct Location { size_t word; uint64_t bits; };
 Location Locate(const RuntimeFilter& f, int64_t key) {
   uint64_t x = uint64_t(key) - uint64_t(f.low);
   if (f.bitmap()) {
-    const auto word = size_t(x >> 6) & f.index_mask();
+    const auto word = static_cast<size_t>((x >> 6) & f.index_mask());
     if (f.fold_shift()) x ^= (x >> f.fold_shift()) * RuntimeFilter::kFoldStride;
     return {word, UINT64_C(1) << (x & 63)};
   }
   x = uint32_t(x ^ (x >> 32)) * UINT64_C(0x9e3779b1);
   x ^= x >> 31;
-  return {size_t(x >> 12) & f.index_mask(),
+  return {static_cast<size_t>((x >> 12) & f.index_mask()),
           (UINT64_C(1) << (x & 63)) | (UINT64_C(1) << ((x >> 6) & 63))};
 }
 }

@@ -418,8 +418,8 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       const auto reading = Read(context);
       if (!reading) return;
       const auto columns = Columns(values);
-      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, count});
-      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, count});
+      ReadOrdered(build_values_.schema.fields[0].type, columns[0], 0, {keys_ + begin, static_cast<size_t>(count)});
+      if (terms_.end) ReadOrdered(build_values_.schema.fields[1].type, columns[1], 0, {ends_ + begin, static_cast<size_t>(count)});
       // Without a begin or an end, a row fits nobody. No number can stand for that, since each can be a value.
       if (has_differences_) {
         for (size_t c = 0; c < columns.size(); ++c) {
