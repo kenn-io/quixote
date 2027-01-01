@@ -2586,7 +2586,7 @@ class SortState {
   // of a text only the statistics.
   bool ScanDropped() const {
     const auto* cutoff = input_->channel->cutoff.get();
-    return cutoff && cutoff->only_key && !cutoff->is_text();
+    return cutoff && cutoff->drops_all();
   }
 
   // Drops the rows of a new batch that do not come before the bound. False if none are left.
