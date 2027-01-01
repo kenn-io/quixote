@@ -1254,7 +1254,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // progress from new batches/EOF on input_->channel (or cancellation/stop on output_).
   bool CanSkipEmptyChannel() const noexcept {
     return input_->channel && input_->channel->internal_sink && !scan_ && !replay_ && !texts_ && !eof_ &&
-           !finished_ && (!current_ || position_ == current_->num_rows()) && ordered_.empty() &&
+           !finished_ && !current_ && ordered_.empty() &&
            !radix_active_.load(std::memory_order_relaxed) &&
            (!spill_ || spill_->phase == GroupSpill::Phase::Input);
   }
@@ -2847,8 +2847,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       current_ = ImportBatch(budget_, resource_.get(), *current_, false);
       unbound_ = false;
     }
-    Work work{*current_, position_, count, place_, {}, unbound_};
+    const uint64_t current_rows = current_->num_rows();
+    Work work{whole && input_->channel ? std::move(*current_) : *current_, position_, count, place_, {}, unbound_};
     position_ += count;
+    if (input_->channel && position_ == current_rows) current_.reset();
     // A pure copy takes little time per row, and so do many aggregates. Claim adjacent small batches
     // together to avoid contending for the next one after each. An aggregate that can spill, or that
     // makes texts, looks at the size of each batch first. One that keeps groups or distinct values gets
@@ -2859,7 +2861,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (unbound_ && plan_->aggregate && !texts_ && !Page())
         most = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
     }
-    if (count < most && position_ == current_->num_rows()) {
+    if (count < most && current_ && position_ == current_->num_rows()) {
       const auto batches = input_->table->batches();
       const auto first = table_index_;
       auto left = most - count;

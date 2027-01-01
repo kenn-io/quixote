@@ -414,12 +414,99 @@ void EmptyChannelSkipsWithoutLosingWakes() {
       }
     }
   }
-  // 3. Sliced batch: channel empties on TakeBatch while rows remain in current_, so skip_empty_channel_ must flip false.
+  // 3. Sliced batch: 7 rows with step_rows = 2 and a producer that sends batch 2 only after all 7 rows
+  // of batch 1 are out AND batch 1's foreign release callback has run.
   {
     const struct ResetStep {
       ~ResetStep() { ReadAheadSettings().step_rows = rows; }
       const uint64_t rows = ReadAheadSettings().step_rows.exchange(2);
     } reset;
+    auto make_tracked_batch = [&](size_t rows, int64_t a_val, int64_t b_val, std::atomic<int>& released) {
+      struct Storage {
+        std::vector<int64_t> a, b;
+        std::atomic<int>* released;
+        ~Storage() { released->fetch_add(1, std::memory_order_relaxed); }
+      };
+      auto storage = std::make_shared<Storage>();
+      storage->a.assign(rows, a_val);
+      storage->b.assign(rows, b_val);
+      storage->released = &released;
+      auto* raw = storage.get();
+      std::shared_ptr<void> owner = std::move(storage);
+      auto ledger = std::make_shared<MemoryLedger>();
+      auto budget = std::make_shared<QueryBudget>(ledger, kLimit);
+      Column col_a{Buffer::Import(ledger, owner, std::as_bytes(std::span<const int64_t>(raw->a))), {}, 0, 0};
+      Column col_b{Buffer::Import(ledger, owner, std::as_bytes(std::span<const int64_t>(raw->b))), {}, 0, 0};
+      std::array<Column, 2> cols{std::move(col_a), std::move(col_b)};
+      return MakeBatch(budget, kPairs, rows, cols);
+    };
+    // 3a. Projection: wait for all 7 rows to be emitted and batch 1 to be released before pushing batch 2.
+    for (const size_t threads : {size_t{1}, size_t{3}}) {
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        Fixture f(kContexts, {}, kLimit);
+        f.order->Seed(seed);
+        const auto channel = std::make_shared<OutputState>();
+        channel->internal_sink = true;
+        const auto plan = std::make_shared<BoundPlan>(BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))}));
+        const auto output = std::make_shared<OutputState>();
+        output->internal_sink = true;
+        output->max_buffered = 16;
+        auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, false, kContexts, kLimit).invoke;
+        uint64_t emitted = 0;
+        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+          {
+            std::lock_guard lock(output->mutex);
+            while (output->batch) {
+              bool wake = false;
+              emitted += output->TakeBatch(&wake)->num_rows();
+              if (wake) state.Wake();
+            }
+            if (output->finished) return InvokeResult::Finished;
+          }
+          return invoke(state, index);
+        }, {}, [output] { output->Fail(); }, kContexts);
+        CHECK(f.order->waiting() == kContexts);
+        f.order->RunAll(threads);
+        CHECK(f.order->waiting() == 0);
+        std::atomic<int> released1{0}, released2{0};
+        {
+          std::lock_guard lock(channel->mutex);
+          channel->PushBatch(make_tracked_batch(7, 7, 3, released1));
+          channel->Notify();
+        }
+        query->Wake();
+        f.order->RunAll(threads);
+        {
+          std::lock_guard lock(output->mutex);
+          while (output->batch) {
+            bool wake = false;
+            emitted += output->TakeBatch(&wake)->num_rows();
+          }
+        }
+        CHECK(emitted == 7);
+        CHECK(released1.load() == 1);
+        {
+          std::lock_guard lock(channel->mutex);
+          channel->PushBatch(make_tracked_batch(3, 7, 5, released2));
+          channel->Notify();
+        }
+        query->Wake();
+        f.order->RunAll(threads);
+        channel->finished = true;
+        query->Wake();
+        f.order->RunToEnd(*query, threads);
+        {
+          std::lock_guard lock(output->mutex);
+          while (output->batch) {
+            bool wake = false;
+            emitted += output->TakeBatch(&wake)->num_rows();
+          }
+        }
+        CHECK(emitted == 10);
+        CHECK(released2.load() == 1);
+      }
+    }
+    // 3b. Aggregate: all 7 rows consumed and batch 1 released before batch 2 or EOF arrives.
     for (const size_t threads : {size_t{1}, size_t{3}}) {
       for (uint64_t seed = 0; seed < 4; ++seed) {
         Fixture f(kContexts, {}, kLimit);
@@ -438,17 +525,19 @@ void EmptyChannelSkipsWithoutLosingWakes() {
         CHECK(f.order->waiting() == kContexts);
         f.order->RunAll(threads);
         CHECK(f.order->waiting() == 0);
+        std::atomic<int> released1{0};
         {
           std::lock_guard lock(channel->mutex);
-          channel->PushBatch(FixtureBatch(kPairs, {Cells(12, Cell(int64_t{7})), Cells(12, Cell(int64_t{3}))}));
+          channel->PushBatch(make_tracked_batch(7, 7, 3, released1));
           channel->Notify();
         }
         query->Wake();
         f.order->RunAll(threads);
+        CHECK(released1.load() == 1);
         channel->finished = true;
         query->Wake();
         f.order->RunToEnd(*query, threads);
-        CHECK(output->table && Values(*output->table, 1) == Cells{int64_t{36}});
+        CHECK(output->table && Values(*output->table, 1) == Cells{int64_t{21}});
       }
     }
   }
