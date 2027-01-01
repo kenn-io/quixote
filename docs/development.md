@@ -612,6 +612,12 @@ side by side, each with every third line of the file (`--part 1/3`), and the
 check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
 
+The [Vortex workflow](../.github/workflows/vortex.yml) builds the optional Vortex
+scan and writer once a night, by hand, and for pull requests that change their own
+files. It runs the native and Python tests of Vortex and the example of the guide. A
+change of the engine alone does not start it, so start it by hand if you expect an
+effect on that scan. It takes the pins from `cmake/Vortex.cmake`.
+
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
 sdist, then one repaired and tested wheel for each supported version of Python
 on each of Linux x86-64, Linux aarch64, macOS, and Windows (`EXPECTED_CELLS` in

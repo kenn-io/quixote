@@ -3599,7 +3599,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // takes. But a join writes out all those of a batch at once, and with little memory it needs small batches for that. Where a thread has
     // next to none, even numbers need small batches.
     constexpr uint64_t kLeastForThread = 4 << 20;
-    const bool large_steps = scan && output_->before_sort && budget_->state()->limit / locals_.size() >= kLeastForThread;
+    const bool large_steps = scan && output_->keeps_numbers && budget_->state()->limit / locals_.size() >= kLeastForThread;
     const auto is_number = [&](size_t c) {
       return large_steps && input_->scan->ComesAsNumbers(c) && std::ranges::find(projection.gathered_text, c) != projection.gathered_text.end();
     };
@@ -3617,6 +3617,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     for (const auto& key : plan_->keys) look(look, *key);
     found |= makes;
+    if (scan && output_->keeps_numbers && !plan_->aggregate) {
+      // All or nothing: a heap of best rows keeps the batches that they are in, so beside other texts the steps have to stay small.
+      const auto is_text = [&](size_t c) { return input_->scan->schema().fields[c].type.has_byte_offsets(); };
+      const auto lists = [](const auto& columns, size_t c) { return std::ranges::find(columns, c) != columns.end(); };
+      // A filter that takes numbers looks at each entry, and not at the text of each row.
+      const auto filters_numbers = [&](size_t c) { return !is_text(c) || (input_->scan->ComesAsNumbers(c) && lists(projection.coded_filters, c)); };
+      const auto gives_numbers = [&](size_t c) {
+        return !is_text(c) || (input_->scan->ComesAsNumbers(c) && (lists(projection.gathered_text, c) || lists(projection.coded_text, c)));
+      };
+      only_numbers_ = std::ranges::all_of(projection.filters, filters_numbers) && std::ranges::all_of(projection.outputs, gives_numbers) &&
+          std::ranges::all_of(plan_->values, [](const auto& value) { return value->op == Op::Column || !HoldsText(value->type); });
+      // What goes to the caller, or to a table, has its texts. So no scan gets larger steps and also more batches that wait for the caller.
+      assert(!only_numbers_ || (!ForTheCaller() && !output_->stored));
+    }
     if (scan) {
       // It decodes texts also for a number, as in length(s). If an output needs only the length, a filter can still
       // need the text.
@@ -3712,7 +3726,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return bytes;
   }
 
-  uint64_t MakingShare() const { return budget_->state()->limit / (scan_ ? 8 : 4) / locals_.size(); }
+  // A step that hands on numbers from a table without a filter copies nothing. So it gets twice as much, but not more: a sort leaves the
+  // stages below it as much again as they take, and would have to write its rows to disk for that.
+  uint64_t MakingShare() const { return budget_->state()->limit / (scan_ && (filtered_ || !only_numbers_) ? 8 : 4) / locals_.size(); }
 
   // How many of the next rows this context can take. Zero if it has to wait: a row that is too large for a share, and for
   // the memory that is free, starts only when it has room beside all that the others make and that waits, or when there
@@ -3912,7 +3928,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t bytes = 0;
     for (size_t c = 0; c < plan_->values.size(); ++c)
       if (copied || plan_->values[c]->op != Op::Column)
-        bytes += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(result)[c], 0, result.num_rows());
+        bytes += only_numbers_ && Dictionary(Columns(result)[c]) ? result.num_rows() * (sizeof(uint32_t) + 1)
+                                                                 : ColumnRangeBytes(plan_->schema.fields[c].type, Columns(result)[c], 0, result.num_rows());
     return bytes;
   }
 
@@ -6552,6 +6569,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   const bool filtered_;
   const bool few_wait_;  // Whether rows that a filter has left can wait for their turn without a look at the memory.
   const bool scan_ahead_, direct_unordered_;
+  bool only_numbers_ = false;  // Whether all texts that come from the scan are numbers of dictionary entries, and stay numbers in the next step.
   std::unique_ptr<ReadAhead> ahead_;
   std::unique_ptr<LongTexts> texts_;  // Only if this stage makes some. Guarded by mutex_.
   OrderedBatches ordered_;
@@ -8437,6 +8455,17 @@ std::vector<bool> TextsToGather(const JoinPlan& join) {
   return texts;
 }
 
+// Whether all texts that a join takes from its left side as numbers go on as numbers.
+bool HandsOnNumbers(const JoinPlan& join, const OutputState& output) {
+  const auto taken = output.accepts_coded_text | ColumnMask(output.gathers_text);
+  const auto& left = join.left.plan->schema.fields;
+  for (size_t out = 0; out < join.schema.fields.size(); ++out) {
+    const auto source = join.output_columns.empty() ? out : join.output_columns[out];
+    if (source < left.size() && left[source].type.has_byte_offsets() && (out >= 64 || !(taken >> out & 1))) return false;
+  }
+  return true;
+}
+
 // For the left side of a join.
 ConsumerTextMasks PassedTexts(const JoinPlan& join, const OutputState& output) {
   if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
@@ -8663,6 +8692,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       joined->accepts_coded_text = text_masks.coded;
       joined->counted_text = text_masks.counted;
       for (size_t c = 0; text_masks.gathered && c < 64; ++c) joined->gathers_text.push_back(text_masks.gathered & (uint64_t{1} << c));
+      joined->keeps_numbers = next.aggregate || (plans.size() > 1 ? !plans[plans.size() - 2]->order.empty() : output->keeps_numbers);
     }
     // These need all probe rows before their first result.
     left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
@@ -8688,6 +8718,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->accepts_coded_text |= passed.coded;
     left->counted_text |= passed.counted & ~left->accepts_coded_text;
     left->gathers_text = TextsToGather(*join);
+    left->keeps_numbers = joined->keeps_numbers && HandsOnNumbers(*join, *joined);
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
@@ -8805,7 +8836,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->accepts_coded_text = text_masks.coded;
         destination->counted_text = text_masks.counted;
         destination->gathers_text = TextsToGather(stage->schema, **next);
-        destination->before_sort = !(*next)->order.empty();
+        destination->keeps_numbers = !(*next)->order.empty() || (*next)->aggregate;
       }
       // The batches of a scan carry their places, and need not wait for each other.
       if (by_place && input->scan && !stage->row_limit) {
