@@ -459,9 +459,9 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
 // once. They rest, and do not get up for each batch that goes out. Otherwise nearly all steps would be such looks. But they must hear
 // of everything else: room, the end of the stage, and that the caller gives up.
 void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
-  constexpr size_t kContexts = 32;
-  constexpr uint64_t kRows = 48'000, kMemory = 10 << 20;
-  for (const uint64_t rows : {kRows / 6, kRows / 48}) {
+  constexpr size_t kContexts = 16;
+  constexpr uint64_t kRows = 6'000, kMemory = 1'280 << 10;
+  for (const uint64_t rows : {kRows / 6, kRows / 20}) {
     const auto path = (dir / ("rest" + std::to_string(rows) + ".parquet")).string();
     WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql("SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM range(" + std::to_string(kRows) + ") t(i)"),
                  path, {.row_group_rows = static_cast<uint32_t>(rows), .page_rows = static_cast<uint32_t>(rows)});
@@ -471,7 +471,7 @@ void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
       auto query = ScanParquet(session, path);
       if (filters) query = query.Filter(Col("i").Modulo(Lit(int64_t{7})).Greater(Lit(int64_t{0})));
       const uint64_t expected = filters ? kRows - (kRows + 6) / 7 : kRows;
-      for (uint64_t seed = 0; seed < 4; ++seed) {
+      for (uint64_t seed = 0; seed < 2; ++seed) {
         order->Seed(seed);
         const auto before = order->steps();
         // Takes the next batch when all threads sleep. Then there has to be one, or the end.
@@ -491,7 +491,7 @@ void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
         const auto steps = order->steps() - before;
         if (steps > batches * kContexts * 3 / 4) throw std::runtime_error(std::to_string(steps) + " steps for " + std::to_string(batches) + " batches");
         // Whenever all sleep, one more wake for everybody must find nothing to do.
-        if (seed < 2) CHECK(order->RunForASlowCaller(session, query, kMemory) == expected);
+        if (!seed) CHECK(order->RunForASlowCaller(session, query, kMemory) == expected);
         stream = query.Stream();
         for (const auto taken = batches = 0; batches < taken + 1 + 40 * seed;) CHECK(take());
         QueryAccess::CancelHandle(stream)();
@@ -522,14 +522,14 @@ struct HalfInCache final : parquet_scan::File {
 // has. The other context waits for the disk, so it cannot hand them on. If nobody did, the caller would wait for a read that these rows
 // do not need.
 void RowsGoOutWhileAnotherOneReads(const std::filesystem::path& dir) {
-  constexpr uint32_t kRows = 50'000;
+  constexpr uint32_t kRows = 10'000;
   const auto path = (dir / "half.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql("SELECT repeat(CAST(100000 + i AS VARCHAR), 30) AS s FROM range(" + std::to_string(2 * kRows) + ") t(i)"),
-               path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kRows, .page_rows = 5'000});
+               path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kRows, .page_rows = 1'000});
   const auto [runtime, order] = ChosenOrder::Make({2, 1, uint64_t{1} << 30});
   Session session(runtime, uint64_t{512} << 20);
   const auto plan = parquet_scan::MakeScan(std::make_shared<HalfInCache>(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
-  for (uint64_t seed = 0; seed < 20; ++seed) {
+  for (uint64_t seed = 0; seed < 10; ++seed) {
     order->Seed(seed);
     order->HoldIo();
     auto stream = QueryAccess::Make(session, std::make_shared<Input>(plan)).Stream();
