@@ -146,16 +146,16 @@ def main():
     for cache in (args.native_build_dir, args.wheel_build_dir):
         if cache and not cache.resolve().is_relative_to(build_directory):
             parser.error("build directories must be inside workspace-build-directory")
-    ccache = shutil.which("ccache") or str(ROOT / "prefix/ccache/ccache")
-    if not os.access(ccache, os.X_OK):
-        parser.error("install ccache locally; see docs/development.md")
+    ccache = shutil.which("ccache")
+    if not ccache:
+        parser.error("put ccache on PATH; see docs/development.md")
     linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-Wl,-S"
                       for kind in ("EXE", "SHARED", "MODULE")] if MACOS else []
     if not MACOS:
-        mold = Path(shutil.which("ld.mold") or ROOT / "prefix/mold/bin/ld.mold")
-        if not os.access(mold, os.X_OK):
-            parser.error("install mold locally or add it to PATH; see docs/development.md")
-        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{mold.parent} -fuse-ld=mold -Wl,--strip-debug"
+        mold = shutil.which("ld.mold")
+        if not mold:
+            parser.error("put mold on PATH; see docs/development.md")
+        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{Path(mold).parent} -fuse-ld=mold -Wl,--strip-debug"
                           for kind in ("EXE", "SHARED", "MODULE")]
     if args.work_dir:
         work = args.work_dir.resolve()
