@@ -1017,6 +1017,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     FindLongTexts(projection);
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
+    direct_scan_agg_ = scan_ && plan_->aggregate && groups_.empty() && contexts > 1 &&
+                       !output_->joined && !plan_->row_limit && !Page() && !near_ && !ahead_ &&
+                       runtime_filters_.empty() && payload_filters_.empty() &&
+                       !spill_ && !has_distinct_ && !distinct_ && !replay_ &&
+                       !choice_ && !held_ && !PassesGroups() && !KeepsRowByPlace(*plan_) &&
+                       collections_.empty() && !eof_;
     direct_table_agg_ = input_->table && plan_->aggregate && groups_.empty() && contexts > 1 &&
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
@@ -1335,6 +1341,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
+    if (direct_scan_agg_ && !scan_eof_.load(std::memory_order_acquire))
+      return InvokeDirectScanAgg(query, index, remaining, scan_work);
     if (direct_table_agg_ && !table_eof_.load(std::memory_order_acquire))
       return InvokeDirectTableAgg(query, index, remaining);
     std::optional<Work> work;
@@ -2298,6 +2306,138 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const bool drained = (prev & kTableNextMask) >= total;
     if (drained && (prev >> kTableActiveShift) == 1) return EnterTableEof(query);
     return drained ? InvokeResult::Waiting : InvokeResult::Ready;
+  }
+
+  InvokeResult EnterScanEof(QueryState& query) {
+    {
+      StateLock lock(*this);
+      if (output_->stopped) return InvokeResult::Finished;
+      if (broken_) return InvokeResult::Waiting;
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (!eof_) {
+        eof_ = true;
+        scan_eof_.store(true, std::memory_order_release);
+      }
+      if (!finished_) Finish(query);
+      if (!finished_) return InvokeResult::OutputBlocked;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // Lock-free scan and accumulation for unordered scalar aggregates over a scan (no groups,
+  // LIMIT, runtime filters, spilling, distinct, or collections). Each context reads from `scan_`
+  // and accumulates into its own `locals_[index]` without taking `mutex_`; the last context whose
+  // acq_rel increment of `finished_inputs_` reaches `locals_.size()` synchronizes with all earlier
+  // contexts and transitions once into EOF.
+  InvokeResult InvokeDirectScanAgg(QueryState& query, std::size_t index,
+                                   uint64_t& remaining, ScanWork& scan_work) {
+    if (output_->stopped.load(std::memory_order_acquire)) return InvokeResult::Finished;
+    if (broken_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
+    if (output_->failed.load(std::memory_order_acquire)) return InvokeResult::Cancelled;
+    auto& local = locals_[index];
+    if (local.finished) return InvokeResult::Waiting;
+    if (scan_->IsReading(index) || scan_->HasToRest(query, index)) return InvokeResult::Waiting;
+    struct FailGuard {
+      Pipeline& self;
+      bool armed = true;
+      ~FailGuard() {
+        if (armed) self.broken_.store(true, std::memory_order_release);
+      }
+    } guard{*this};
+    PrepareScratch(local.scratch, query);
+    std::optional<ProfileScope> work_phase;
+    if (!plan_->predicates.empty()) {
+      scan_work.runtime_filters = {};
+      scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
+      scan_work.filter_plan = plan_.get();
+      scan_work.scratch = &local.scratch;
+      scan_work.selection = &local.selection;
+    }
+    if (output_->scan_op) work_phase.emplace(output_->scan_op);
+    auto next = NextScanned(query, index, remaining, scan_work);
+    if (work_phase) {
+      if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+      else work_phase.reset();
+    }
+    if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+      scan->Input(next.rows - next.hidden);
+      if (output_->filter_op) scan->Output(next.rows - next.hidden);
+    }
+    if (next.summary) {
+      AddSummary(local, *next.summary, next.rows);
+      if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
+      if (output_->op) output_->op->Input(next.rows);
+    }
+    if (next.status == ScanStatus::Skipped) {
+      if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
+      guard.armed = false;
+      remaining -= std::min(remaining, next.rows);
+      return InvokeResult::Ready;
+    }
+    if (next.status != ScanStatus::Ready) {
+      guard.armed = false;
+      if (next.status == ScanStatus::Finished) {
+        local.finished = true;
+        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == locals_.size())
+          return EnterScanEof(query);
+        return InvokeResult::Waiting;
+      }
+      if (next.status == ScanStatus::Yield) {
+        scan_work.read_bytes = 0;
+        return InvokeResult::Ready;
+      }
+      return InvokeResult::Waiting;
+    }
+    if (!next.rows || next.rows > remaining)
+      throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+    uint64_t count = next.rows;
+    const uint64_t filter_input = next.rows - next.hidden;
+    std::span<const Column> columns = next.columns;
+    Selection selection;
+    local.scratch.place = next.ordinal;
+    remaining -= count;
+    bool reduced = false, borrowed_output = false;
+    uint64_t reduction_rows = 0;
+    if (!next.selection && decimal_product_) {
+      reduced = ReduceDecimal(local, columns, 0, count, index, reduction_rows);
+    } else if (!next.selection && masked_reduction_) {
+      if (auto borrowed = scan_->BorrowOutput(index, count)) {
+        const auto filters = columns;
+        columns = *borrowed;
+        reduced = ReduceMasked(local, filters, columns, 0, count, reduction_rows);
+        if (!reduced)
+          selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection, output_->filter_op);
+        borrowed_output = true;
+      }
+    }
+    if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
+      const auto selected = next.selection ? *next.selection :
+          SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+      const auto hydrated = [&] {
+        ProfileScope scan(output_->scan_op);
+        return scan_->Hydrate(index, count, selected);
+      }();
+      columns = hydrated.columns;
+      if (hydrated.compacted) count = selected.size();
+      else selection = selected;
+    }
+    const auto survivors = reduced ? reduction_rows : selection ? selection->size() : count;
+    if (filter_input && output_->scan_op) {
+      if (output_->filter_op) {
+        output_->filter_op->Input(filter_input);
+        if (survivors) output_->filter_op->Output(survivors);
+      } else if (survivors) output_->scan_op->Output(survivors);
+    }
+    if (output_->op && survivors) output_->op->Input(survivors);
+    if (!reduced) {
+      SizeScalarState(local);
+      Accumulate(local.scratch, InputPlan(), columns, 0, count,
+                 selection, local.accumulators, local.decimals, collections_);
+    }
+    if (texts_) NoteScanned(scan_work, filter_input, index, local, nullptr);
+    guard.armed = false;
+    return InvokeResult::Ready;
   }
 
   InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
@@ -6101,6 +6241,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint32_t batch_count;
     uint64_t begin, count;
   };
+  bool direct_scan_agg_ = false;
+  std::atomic<bool> scan_eof_{false};
   bool direct_table_agg_ = false;
   std::pmr::vector<TableSlice> table_slices_{resource_.get()};
   alignas(64) std::atomic<uint64_t> table_state_{0};
